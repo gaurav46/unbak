@@ -1,9 +1,37 @@
-import { screen, waitFor, within } from '@testing-library/react';
+import { useState, type ReactElement } from 'react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { setRunPollIntervalMs } from '../api/hooks';
+import type { PipelineTag } from '../api/types';
+import {
+  InlinePipelineTagPicker,
+  MAX_PIPELINE_TAG_NAME_LEN,
+  MAX_TAGS_PER_PIPELINE,
+  PipelineTagPill,
+  PipelineTagSelector,
+  PipelineTagsFilterPopover,
+} from '../components/PipelineTagControls';
 import { PIPELINE_CLAIMS, PIPELINE_CLINICAL } from '../mocks/data';
 import { renderAppAs } from '../test/renderApp';
+
+function makeTag(index: number): PipelineTag {
+  return {
+    id: `tag-${index}`,
+    name: `tag-${index}`,
+    color: 'blue',
+    created_at: '2026-01-01T00:00:00Z',
+    created_by: 'casey.admin',
+  };
+}
+
+function renderWithQueryClient(ui: ReactElement) {
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+  });
+  return render(<QueryClientProvider client={queryClient}>{ui}</QueryClientProvider>);
+}
 
 describe('Pipeline tags and multi-tag filtering', () => {
   beforeEach(() => setRunPollIntervalMs(20));
@@ -153,5 +181,549 @@ describe('Pipeline tags and multi-tag filtering', () => {
       ).not.toBeInTheDocument();
     });
     expect(screen.getByRole('heading', { name: 'claims-to-iceberg-lake' })).toBeInTheDocument();
+  });
+
+  it('moves focus to the filter search input on Clear and exposes persistent live status regions in PipelineTagsFilterPopover', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'pipelines');
+
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+
+    await user.click(screen.getByTestId('pipeline-tags-filter-trigger'));
+    const popover = screen.getByTestId('pipeline-tags-filter-popover');
+    const searchInput = within(popover).getByRole('searchbox', { name: /search tags/i });
+
+    // Persistent role="status" container is mounted before any empty/no-match message appears
+    const statusRegion = within(popover).getByRole('status');
+    expect(statusRegion).toHaveAttribute('aria-live', 'polite');
+    expect(statusRegion).toHaveAttribute('aria-atomic', 'true');
+    expect(statusRegion).toHaveTextContent('');
+
+    // Selecting a tag and clicking Clear moves focus back to searchInput (not document.body)
+    await user.click(within(popover).getByLabelText(/clinical/i));
+    const clearBtn = within(popover).getByRole('button', { name: /^clear$/i });
+    await user.click(clearBtn);
+    expect(clearBtn).toBeDisabled();
+    expect(document.activeElement).toBe(searchInput);
+
+    // Typing a non-matching query populates the persistent status region
+    await user.click(searchInput);
+    await user.paste('nonexistent-tag-xyz');
+    expect(statusRegion).toHaveTextContent(/no tags match/i);
+  });
+
+  it('announces empty workspace state inside a persistent status region in PipelineTagsFilterPopover', async () => {
+    const user = userEvent.setup();
+    render(
+      <PipelineTagsFilterPopover
+        tags={[]}
+        selectedTagIds={[]}
+        usageCounts={new Map()}
+        canManage={true}
+        onToggleTag={vi.fn()}
+        onClear={vi.fn()}
+        onOpenManage={vi.fn()}
+      />,
+    );
+
+    await user.click(screen.getByTestId('pipeline-tags-filter-trigger'));
+    const popover = screen.getByTestId('pipeline-tags-filter-popover');
+    const statusRegion = within(popover).getByRole('status');
+    expect(statusRegion).toHaveAttribute('aria-live', 'polite');
+    expect(statusRegion).toHaveAttribute('aria-atomic', 'true');
+    expect(statusRegion).toHaveTextContent(/no workspace tags yet/i);
+  });
+
+  it('retains checkbox focus with aria-disabled during isUpdating, moves focus after quick-create, and announces max-length and atLimit in InlinePipelineTagPicker', async () => {
+    const user = userEvent.setup();
+    const tags = Array.from({ length: MAX_TAGS_PER_PIPELINE + 1 }, (_, i) => makeTag(i + 1));
+    const deferred: { resolve: (() => void) | null } = { resolve: null };
+    const onSaveTagIds = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          deferred.resolve = resolve;
+        }),
+    );
+
+    function PickerHarness() {
+      const [assigned, setAssigned] = useState<PipelineTag[]>(
+        tags.slice(0, MAX_TAGS_PER_PIPELINE - 1),
+      );
+      const [updating, setUpdating] = useState(false);
+
+      return (
+        <InlinePipelineTagPicker
+          pipelineId="pipe-1"
+          pipelineName="demo-pipeline"
+          assignedTags={assigned}
+          workspaceTags={tags}
+          canManage={true}
+          isUpdating={updating}
+          onSaveTagIds={async (nextIds) => {
+            setUpdating(true);
+            await onSaveTagIds();
+            setAssigned(tags.filter((t) => nextIds.includes(t.id)));
+            setUpdating(false);
+          }}
+          onOpenManage={vi.fn()}
+        />
+      );
+    }
+
+    renderWithQueryClient(<PickerHarness />);
+    await user.click(screen.getByTestId('pipeline-add-tag-pipe-1'));
+    const picker = screen.getByTestId('pipeline-tag-picker-pipe-1');
+
+    // Both persistent status regions (empty/max-length and atLimit) mount immediately
+    const statusRegions = within(picker).getAllByRole('status');
+    expect(statusRegions).toHaveLength(2);
+    for (const region of statusRegions) {
+      expect(region).toHaveAttribute('aria-live', 'polite');
+      expect(region).toHaveAttribute('aria-atomic', 'true');
+    }
+
+    // Typing a name exceeding MAX_PIPELINE_TAG_NAME_LEN announces max-length notice in status region
+    const searchInput = within(picker).getByRole('searchbox');
+    await user.click(searchInput);
+    await user.paste('x'.repeat(MAX_PIPELINE_TAG_NAME_LEN + 1));
+    expect(statusRegions[0]).toHaveTextContent(
+      new RegExp(`at most ${MAX_PIPELINE_TAG_NAME_LEN} characters`, 'i'),
+    );
+    await user.clear(searchInput);
+
+    // Toggling the 10th tag keeps focus on that checkbox with aria-disabled="true" while isUpdating
+    const tenthCheckbox = within(picker).getByLabelText('tag-10');
+    await user.click(tenthCheckbox);
+    expect(tenthCheckbox).not.toBeDisabled();
+    expect(tenthCheckbox).toHaveAttribute('aria-disabled', 'true');
+    expect(document.activeElement).toBe(tenthCheckbox);
+
+    // Clicking again while in-flight is ignored
+    await user.click(tenthCheckbox);
+    expect(onSaveTagIds).toHaveBeenCalledTimes(1);
+
+    // Resolving the save updates assigned tags and announces atLimit in the persistent status region
+    deferred.resolve?.();
+    await waitFor(() => {
+      expect(statusRegions[1]).toHaveTextContent(
+        new RegExp(`maximum ${MAX_TAGS_PER_PIPELINE} tags per pipeline reached`, 'i'),
+      );
+    });
+    expect(document.activeElement).toBe(tenthCheckbox);
+  });
+
+  it('moves focus back to the filter input after quick-create in InlinePipelineTagPicker', async () => {
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+    await user.click(screen.getByTestId(`pipeline-add-tag-${PIPELINE_CLINICAL}`));
+    const picker = screen.getByTestId(`pipeline-tag-picker-${PIPELINE_CLINICAL}`);
+    const searchInput = within(picker).getByRole('searchbox');
+
+    await user.click(searchInput);
+    await user.paste('focus-quick-tag');
+    await user.click(within(picker).getByRole('button', { name: /create .focus-quick-tag./i }));
+
+    await waitFor(() => {
+      expect(document.activeElement).toBe(searchInput);
+    });
+  });
+
+  it('returns focus to originating triggers when ManagePipelineTagsModal closes via Escape, backdrop click, or Done', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'pipelines');
+
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+
+    // 1. Open from PipelineTagsFilterPopover and close via Escape
+    const filterTrigger = screen.getByTestId('pipeline-tags-filter-trigger');
+    await user.click(filterTrigger);
+    await user.click(
+      within(screen.getByTestId('pipeline-tags-filter-popover')).getByRole('button', {
+        name: /manage tags/i,
+      }),
+    );
+    await screen.findByTestId('manage-pipeline-tags-modal');
+    await user.keyboard('{Escape}');
+    await waitFor(() => {
+      expect(screen.queryByTestId('manage-pipeline-tags-modal')).not.toBeInTheDocument();
+    });
+    expect(document.activeElement).toBe(filterTrigger);
+
+    // 2. Open from InlinePipelineTagPicker and close via Done button
+    const inlineTrigger = screen.getByTestId(`pipeline-add-tag-${PIPELINE_CLINICAL}`);
+    await user.click(inlineTrigger);
+    await user.click(
+      within(screen.getByTestId(`pipeline-tag-picker-${PIPELINE_CLINICAL}`)).getByRole('button', {
+        name: /manage tags/i,
+      }),
+    );
+    const modalFromInline = await screen.findByTestId('manage-pipeline-tags-modal');
+    await user.click(within(modalFromInline).getByRole('button', { name: /^done$/i }));
+    await waitFor(() => {
+      expect(screen.queryByTestId('manage-pipeline-tags-modal')).not.toBeInTheDocument();
+    });
+    expect(document.activeElement).toBe(inlineTrigger);
+
+    // 3. Open from PipelineTagSelector inside CreatePipelineForm and close via backdrop click
+    await user.click(screen.getByRole('button', { name: /new pipeline/i }));
+    const createSelector = await screen.findByTestId('create-pipeline-tag-selector');
+    const selectorManageBtn = within(createSelector).getByRole('button', { name: /manage tags/i });
+    await user.click(selectorManageBtn);
+    const modalFromSelector = await screen.findByTestId('manage-pipeline-tags-modal');
+    const backdrop = modalFromSelector.parentElement;
+    expect(backdrop).not.toBeNull();
+    if (backdrop) {
+      fireEvent.mouseDown(backdrop);
+    }
+    await waitFor(() => {
+      expect(screen.queryByTestId('manage-pipeline-tags-modal')).not.toBeInTheDocument();
+    });
+    expect(document.activeElement).toBe(selectorManageBtn);
+  });
+
+  it('manages focus across inline edit, delete confirmation, and row deletion inside ManagePipelineTagsModal', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'pipelines');
+
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+
+    await user.click(screen.getByTestId('pipeline-tags-filter-trigger'));
+    await user.click(
+      within(screen.getByTestId('pipeline-tags-filter-popover')).getByRole('button', {
+        name: /manage tags/i,
+      }),
+    );
+
+    const modal = await screen.findByTestId('manage-pipeline-tags-modal');
+
+    // Start inline edit -> focuses edit input; Cancel -> restores row edit button
+    await user.click(within(modal).getByRole('button', { name: /edit tag clinical/i }));
+    const editInput = within(modal).getByLabelText(/edit name for tag clinical/i);
+    expect(document.activeElement).toBe(editInput);
+
+    await user.click(within(modal).getByRole('button', { name: /^cancel$/i }));
+    expect(document.activeElement).toBe(
+      within(modal).getByRole('button', { name: /edit tag clinical/i }),
+    );
+
+    // Save inline edit -> restores row edit button
+    await user.click(within(modal).getByRole('button', { name: /edit tag clinical/i }));
+    const renameInput = within(modal).getByLabelText(/edit name for tag clinical/i);
+    await user.clear(renameInput);
+    await user.paste('clinical-renamed');
+    await user.click(within(modal).getByRole('button', { name: /^save$/i }));
+    await waitFor(() => {
+      expect(document.activeElement).toBe(
+        within(modal).getByRole('button', { name: /edit tag clinical-renamed/i }),
+      );
+    });
+
+    // Start delete confirmation -> focuses Cancel; Cancel -> restores row delete button
+    await user.click(within(modal).getByRole('button', { name: /delete tag clinical-renamed/i }));
+    const cancelDeleteBtn = within(modal).getByRole('button', { name: /^cancel$/i });
+    expect(document.activeElement).toBe(cancelDeleteBtn);
+
+    await user.click(cancelDeleteBtn);
+    expect(document.activeElement).toBe(
+      within(modal).getByRole('button', { name: /delete tag clinical-renamed/i }),
+    );
+
+    // Delete tags sequentially: next tag, previous tag, and finally New tag name input
+    const getEditButtons = () => within(modal).queryAllByRole('button', { name: /^edit tag /i });
+    const initialCount = getEditButtons().length;
+    expect(initialCount).toBeGreaterThanOrEqual(2);
+
+    // Delete first tag -> focuses next surviving tag's Edit button
+    const firstDeleteBtn = within(modal).getAllByRole('button', { name: /^delete tag /i })[0]!;
+    await user.click(firstDeleteBtn);
+    await user.click(within(modal).getByRole('button', { name: /^delete$/i }));
+    await waitFor(() => {
+      expect(getEditButtons()).toHaveLength(initialCount - 1);
+    });
+    expect(document.activeElement).toBe(getEditButtons()[0]);
+
+    // Delete remaining tags from the end -> focuses previous tag, and on last tag focuses New tag name
+    while (getEditButtons().length > 0) {
+      const remaining = getEditButtons().length;
+      const deleteBtns = within(modal).getAllByRole('button', { name: /^delete tag /i });
+      await user.click(deleteBtns[deleteBtns.length - 1]!);
+      await user.click(within(modal).getByRole('button', { name: /^delete$/i }));
+      await waitFor(() => {
+        expect(getEditButtons()).toHaveLength(remaining - 1);
+      });
+      if (remaining - 1 > 0) {
+        const nextEdits = getEditButtons();
+        expect(document.activeElement).toBe(nextEdits[nextEdits.length - 1]);
+      } else {
+        expect(document.activeElement).toBe(within(modal).getByLabelText(/new tag name/i));
+      }
+    }
+  });
+
+  it('moves focus deterministically on pill removal in PipelineTagSelector and renders 24x24px pill remove buttons', async () => {
+    const user = userEvent.setup();
+    const tags = [makeTag(1), makeTag(2), makeTag(3)];
+
+    function SelectorHarness() {
+      const [selectedIds, setSelectedIds] = useState<string[]>(['tag-1', 'tag-2', 'tag-3']);
+      return (
+        <PipelineTagSelector
+          idPrefix="test"
+          tags={tags}
+          selectedTagIds={selectedIds}
+          onChange={setSelectedIds}
+          onOpenManage={vi.fn()}
+        />
+      );
+    }
+
+    render(<SelectorHarness />);
+    const selector = screen.getByTestId('test-tag-selector');
+
+    // Every PipelineTagPill remove button has at least 24x24px target size classes (min-h-6 min-w-6)
+    const removeButtons = within(selector).getAllByRole('button', { name: /^remove tag /i });
+    expect(removeButtons).toHaveLength(3);
+    for (const btn of removeButtons) {
+      expect(btn.className).toContain('min-h-6');
+      expect(btn.className).toContain('min-w-6');
+    }
+
+    // Remove middle pill (tag-2) -> focuses next pill remove button (tag-3)
+    await user.click(within(selector).getByRole('button', { name: 'Remove tag tag-2' }));
+    expect(document.activeElement).toBe(
+      within(selector).getByRole('button', { name: 'Remove tag tag-3' }),
+    );
+
+    // Remove last pill (tag-3) -> focuses previous pill remove button (tag-1)
+    await user.click(within(selector).getByRole('button', { name: 'Remove tag tag-3' }));
+    expect(document.activeElement).toBe(
+      within(selector).getByRole('button', { name: 'Remove tag tag-1' }),
+    );
+
+    // Remove only remaining pill (tag-1) -> focuses fallback control inside selector
+    await user.click(within(selector).getByRole('button', { name: 'Remove tag tag-1' }));
+    expect(document.activeElement).toBe(within(selector).getByRole('button', { name: 'tag-1' }));
+  });
+
+  it('renders PipelineTagPill remove button with min-h-6 min-w-6 target-size classes', () => {
+    render(<PipelineTagPill tag={makeTag(1)} onRemove={vi.fn()} />);
+    const removeBtn = screen.getByRole('button', { name: 'Remove tag tag-1' });
+    expect(removeBtn.className).toContain('min-h-6');
+    expect(removeBtn.className).toContain('min-w-6');
+  });
+
+  it('auto-reconciles deleted tags in EditPipelineForm, shows a dismissible notice, and saves without 404', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'pipelines');
+
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+
+    await user.click(screen.getByRole('button', { name: /edit clinical-lowerenv-to-clickhouse/i }));
+    const editForm = await screen.findByRole('form', {
+      name: /edit pipeline clinical-lowerenv-to-clickhouse/i,
+    });
+    const selector = within(editForm).getByTestId(
+      `edit-pipeline-${PIPELINE_CLINICAL}-tag-selector`,
+    );
+    expect(within(selector).getByText('Tags (2/10)')).toBeInTheDocument();
+
+    // Open Manage tags from inside EditPipelineForm and delete `lower-env`
+    await user.click(within(selector).getByRole('button', { name: /manage tags/i }));
+    const modal = await screen.findByTestId('manage-pipeline-tags-modal');
+    await user.click(within(modal).getByRole('button', { name: /delete tag lower-env/i }));
+    await user.click(within(modal).getByRole('button', { name: /^delete$/i }));
+    await waitFor(() => {
+      expect(within(modal).queryByText('lower-env')).not.toBeInTheDocument();
+    });
+    await user.click(within(modal).getByRole('button', { name: /close tag manager/i }));
+
+    // EditPipelineForm reconciled the deleted tag, updated the counter, and shows the inline notice
+    expect(await within(selector).findByText('Tags (1/10)')).toBeInTheDocument();
+    const notice = within(selector).getByTestId(
+      `edit-pipeline-${PIPELINE_CLINICAL}-deleted-tags-notice`,
+    );
+    expect(notice).toHaveTextContent(
+      '1 deleted tag was automatically removed from this selection.',
+    );
+
+    // Dismissing the notice hides it cleanly
+    await user.click(within(notice).getByRole('button', { name: /dismiss/i }));
+    expect(
+      within(selector).queryByTestId(`edit-pipeline-${PIPELINE_CLINICAL}-deleted-tags-notice`),
+    ).not.toBeInTheDocument();
+
+    // Saving succeeds without a 404 error
+    await user.click(within(editForm).getByRole('button', { name: /save changes/i }));
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('form', { name: /edit pipeline clinical-lowerenv-to-clickhouse/i }),
+      ).not.toBeInTheDocument();
+    });
+  });
+
+  it('auto-reconciles deleted tags in CreatePipelineForm and submits cleanly without 404', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'pipelines');
+
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+
+    await user.click(screen.getByRole('button', { name: /new pipeline/i }));
+    const createForm = await screen.findByRole('form', { name: /create pipeline/i });
+    const selector = within(createForm).getByTestId('create-pipeline-tag-selector');
+
+    await user.type(within(createForm).getByLabelText(/pipeline name/i), 'reconciled-new-pipeline');
+    await user.click(within(selector).getByRole('button', { name: 'clinical' }));
+    await user.click(within(selector).getByRole('button', { name: 'lower-env' }));
+    expect(within(selector).getByText('Tags (2/10)')).toBeInTheDocument();
+
+    // Delete `lower-env` via Manage tags mid-creation
+    await user.click(within(selector).getByRole('button', { name: /manage tags/i }));
+    const modal = await screen.findByTestId('manage-pipeline-tags-modal');
+    await user.click(within(modal).getByRole('button', { name: /delete tag lower-env/i }));
+    await user.click(within(modal).getByRole('button', { name: /^delete$/i }));
+    await waitFor(() => {
+      expect(within(modal).queryByText('lower-env')).not.toBeInTheDocument();
+    });
+    await user.click(within(modal).getByRole('button', { name: /close tag manager/i }));
+
+    expect(await within(selector).findByText('Tags (1/10)')).toBeInTheDocument();
+    expect(within(selector).getByTestId('create-pipeline-deleted-tags-notice')).toHaveTextContent(
+      '1 deleted tag was automatically removed from this selection.',
+    );
+
+    await user.click(within(createForm).getByRole('button', { name: /create pipeline/i }));
+    expect(
+      await screen.findByRole('heading', { name: 'reconciled-new-pipeline' }),
+    ).toBeInTheDocument();
+  });
+
+  it('auto-reconciles deleted tags in ClonePipelineModal and clones cleanly without 404', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'pipelines');
+
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+
+    await user.click(
+      screen.getByRole('button', { name: /clone clinical-lowerenv-to-clickhouse/i }),
+    );
+    const cloneDialog = await screen.findByRole('dialog', { name: /clone pipeline/i });
+    const selector = within(cloneDialog).getByTestId('clone-pipeline-tag-selector');
+    expect(within(selector).getByText('Tags (2/10)')).toBeInTheDocument();
+
+    // Delete `lower-env` via Manage tags while ClonePipelineModal is open
+    await user.click(within(selector).getByRole('button', { name: /manage tags/i }));
+    const modal = await screen.findByTestId('manage-pipeline-tags-modal');
+    await user.click(within(modal).getByRole('button', { name: /delete tag lower-env/i }));
+    await user.click(within(modal).getByRole('button', { name: /^delete$/i }));
+    await waitFor(() => {
+      expect(within(modal).queryByText('lower-env')).not.toBeInTheDocument();
+    });
+    await user.click(within(modal).getByRole('button', { name: /close tag manager/i }));
+
+    expect(await within(selector).findByText('Tags (1/10)')).toBeInTheDocument();
+    expect(within(selector).getByTestId('clone-pipeline-deleted-tags-notice')).toHaveTextContent(
+      '1 deleted tag was automatically removed from this selection.',
+    );
+
+    await user.click(within(cloneDialog).getByRole('button', { name: /^clone pipeline$/i }));
+    expect(
+      await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse (Copy)' }),
+    ).toBeInTheDocument();
+  });
+
+  it('focuses search on open and dismisses PipelineTagsFilterPopover on Escape, outside mousedown, and outside focusin', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'pipelines');
+
+    const heading = await screen.findByRole('heading', {
+      name: 'clinical-lowerenv-to-clickhouse',
+    });
+
+    const trigger = screen.getByTestId('pipeline-tags-filter-trigger');
+    await user.click(trigger);
+
+    const popover = screen.getByTestId('pipeline-tags-filter-popover');
+    expect(within(popover).getByRole('searchbox', { name: /search tags/i })).toHaveFocus();
+
+    // Escape closes popover and restores focus to trigger
+    await user.keyboard('{Escape}');
+    expect(screen.queryByTestId('pipeline-tags-filter-popover')).not.toBeInTheDocument();
+    expect(trigger).toHaveFocus();
+
+    // Re-open: inside mousedown keeps popover open, outside mousedown dismisses
+    await user.click(trigger);
+    const reopened = screen.getByTestId('pipeline-tags-filter-popover');
+    fireEvent.mouseDown(within(reopened).getByRole('searchbox', { name: /search tags/i }));
+    expect(screen.getByTestId('pipeline-tags-filter-popover')).toBeInTheDocument();
+
+    fireEvent.mouseDown(heading);
+    expect(screen.queryByTestId('pipeline-tags-filter-popover')).not.toBeInTheDocument();
+
+    // Re-open: inside focusin keeps popover open, outside focusin dismisses
+    await user.click(trigger);
+    const focusedPopover = screen.getByTestId('pipeline-tags-filter-popover');
+    act(() => {
+      within(focusedPopover)
+        .getByRole('button', { name: /manage tags/i })
+        .focus();
+    });
+    expect(screen.getByTestId('pipeline-tags-filter-popover')).toBeInTheDocument();
+
+    act(() => {
+      screen.getByTestId(`pipeline-add-tag-${PIPELINE_CLINICAL}`).focus();
+    });
+    expect(screen.queryByTestId('pipeline-tags-filter-popover')).not.toBeInTheDocument();
+  });
+
+  it('focuses search on open and dismisses InlinePipelineTagPicker on Escape, outside mousedown, and outside focusin', async () => {
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+
+    const heading = await screen.findByRole('heading', {
+      name: 'clinical-lowerenv-to-clickhouse',
+    });
+
+    const trigger = screen.getByTestId(`pipeline-add-tag-${PIPELINE_CLINICAL}`);
+    await user.click(trigger);
+
+    const picker = screen.getByTestId(`pipeline-tag-picker-${PIPELINE_CLINICAL}`);
+    expect(within(picker).getByRole('searchbox')).toHaveFocus();
+
+    // Escape closes picker and restores focus to trigger
+    await user.keyboard('{Escape}');
+    expect(
+      screen.queryByTestId(`pipeline-tag-picker-${PIPELINE_CLINICAL}`),
+    ).not.toBeInTheDocument();
+    expect(trigger).toHaveFocus();
+
+    // Re-open: inside mousedown keeps picker open, outside mousedown dismisses
+    await user.click(trigger);
+    const reopened = screen.getByTestId(`pipeline-tag-picker-${PIPELINE_CLINICAL}`);
+    fireEvent.mouseDown(within(reopened).getByRole('searchbox'));
+    expect(screen.getByTestId(`pipeline-tag-picker-${PIPELINE_CLINICAL}`)).toBeInTheDocument();
+
+    fireEvent.mouseDown(heading);
+    expect(
+      screen.queryByTestId(`pipeline-tag-picker-${PIPELINE_CLINICAL}`),
+    ).not.toBeInTheDocument();
+
+    // Re-open: inside focusin keeps picker open, outside focusin dismisses
+    await user.click(trigger);
+    const focusedPicker = screen.getByTestId(`pipeline-tag-picker-${PIPELINE_CLINICAL}`);
+    act(() => {
+      within(focusedPicker)
+        .getByRole('button', { name: /manage tags/i })
+        .focus();
+    });
+    expect(screen.getByTestId(`pipeline-tag-picker-${PIPELINE_CLINICAL}`)).toBeInTheDocument();
+
+    act(() => {
+      screen.getByTestId('pipeline-tags-filter-trigger').focus();
+    });
+    expect(
+      screen.queryByTestId(`pipeline-tag-picker-${PIPELINE_CLINICAL}`),
+    ).not.toBeInTheDocument();
   });
 });

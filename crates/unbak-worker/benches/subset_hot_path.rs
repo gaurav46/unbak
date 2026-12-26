@@ -74,7 +74,7 @@ fn bench_root_sample(batches: &Arc<Vec<RecordBatch>>, worker_count: usize) -> (f
     };
     let transform = Arc::new(RootSampleTransform::new(
         table,
-        10,
+        10.0,
         "bench-seed-v1".to_owned(),
         vec!["id".to_owned(), "tenant".to_owned()],
         None,
@@ -178,7 +178,7 @@ fn populate_fk_store() -> (Arc<KeptKeyStore>, Vec<ForeignKeyFilter>) {
     .expect("batch_a");
     RootSampleTransform::new(
         ks_a.source_table.clone(),
-        100,
+        100.0,
         "seed".to_owned(),
         vec!["parent_a".to_owned()],
         None,
@@ -204,7 +204,7 @@ fn populate_fk_store() -> (Arc<KeptKeyStore>, Vec<ForeignKeyFilter>) {
     .expect("batch_b");
     RootSampleTransform::new(
         ks_b.source_table.clone(),
-        100,
+        100.0,
         "seed".to_owned(),
         vec!["parent_b".to_owned()],
         None,
@@ -232,7 +232,7 @@ fn populate_fk_store() -> (Arc<KeptKeyStore>, Vec<ForeignKeyFilter>) {
     .expect("batch_c");
     RootSampleTransform::new(
         ks_c.source_table.clone(),
-        100,
+        100.0,
         "seed".to_owned(),
         vec!["parent_c".to_owned()],
         None,

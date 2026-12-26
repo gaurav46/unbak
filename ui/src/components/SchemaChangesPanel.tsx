@@ -228,6 +228,8 @@ interface SchemaChangesPanelProps {
   onOpenPolicy?: (policyId: string, tableKey?: string) => void;
   emptyContext?: CatalogEmptyContext;
   onGoToConnections?: () => void;
+  onRefreshSchema?: () => void;
+  isRefreshingSchema?: boolean;
 }
 
 export function SchemaChangesPanel({
@@ -236,6 +238,8 @@ export function SchemaChangesPanel({
   onOpenPolicy,
   emptyContext,
   onGoToConnections,
+  onRefreshSchema,
+  isRefreshingSchema = false,
 }: SchemaChangesPanelProps) {
   const { hasPermission } = useSession();
   const canReadCatalog = hasPermission('catalog:read');
@@ -1248,13 +1252,24 @@ export function SchemaChangesPanel({
                   : undefined
               }
               action={
-                canManageConnections && onGoToConnections
-                  ? {
-                      label: 'Go to Connections & Snapshots',
-                      onClick: onGoToConnections,
-                      variant: 'primary',
-                    }
-                  : undefined
+                emptyContext.kind === 'no-snapshots' && canManageConnections && onRefreshSchema ? (
+                  <ActionButton
+                    tone="primary"
+                    pending={isRefreshingSchema}
+                    pendingLabel="Refreshing…"
+                    onClick={onRefreshSchema}
+                    icon={<RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />}
+                    className="rounded-full px-5 py-2 text-xs font-semibold"
+                  >
+                    Refresh Source Schema
+                  </ActionButton>
+                ) : canManageConnections && onGoToConnections ? (
+                  {
+                    label: 'Go to Connections & Snapshots',
+                    onClick: onGoToConnections,
+                    variant: 'primary',
+                  }
+                ) : undefined
               }
             />
           </div>

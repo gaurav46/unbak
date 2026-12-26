@@ -379,17 +379,6 @@ impl DeidTransform {
         }
     }
 
-    /// Attach pre-built [`CategoricalProfile`]s (for example merged across parallel worker
-    /// partitions) for Pass 2 resampling inside [`Transform::apply`].
-    #[must_use]
-    pub fn with_categorical_profiles(
-        mut self,
-        profiles: BTreeMap<String, CategoricalProfile>,
-    ) -> Self {
-        self.categorical_profiles = profiles;
-        self
-    }
-
     fn apply_inner(&self, batch: &RecordBatch) -> Result<RecordBatch> {
         self.apply_inner_impl(
             batch,

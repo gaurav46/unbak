@@ -8,6 +8,7 @@ import {
   useState,
   type Ref,
 } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   AlertCircle,
@@ -19,6 +20,7 @@ import {
   Lock,
   Pencil,
   Plus,
+  RefreshCw,
   ShieldAlert,
   ShieldCheck,
   Trash2,
@@ -32,7 +34,9 @@ import {
   useConnections,
   useCreateClassificationRulePack,
   useDeleteClassificationRulePack,
+  useDiscoveryJobs,
   useReviewClassifications,
+  useTriggerDiscovery,
   useUnmaskSample,
   useUpdateClassificationRulePack,
 } from '../api/hooks';
@@ -40,6 +44,7 @@ import type {
   ClassificationLabel,
   ClassificationRulePackRecord,
   ClassificationSuggestion,
+  Connection,
   ReviewDecision,
   SuggestionStatus,
   UnmaskSampleResponse,
@@ -367,10 +372,12 @@ export function ClassificationQueueScreen({
   onSelectTab,
 }: ClassificationQueueScreenProps) {
   const { user, hasPermission } = useSession();
+  const queryClient = useQueryClient();
   // UI hints only; the server enforces these rules.
   const canReadCatalog = hasPermission('catalog:read');
   const canReview = hasPermission('classifications:review');
   const canManageRules = hasPermission('classifications:rules_manage');
+  const canScan = hasPermission('connections:manage');
   const canViewMaskedSamples = hasPermission('samples:view_masked');
   const canUnmask = hasPermission('samples:unmask');
 
@@ -382,11 +389,143 @@ export function ClassificationQueueScreen({
   };
 
   const connectionsQuery = useConnections({ enabled: canReadCatalog });
+  const connections = useMemo(() => connectionsQuery.data ?? [], [connectionsQuery.data]);
+  const activeConnection = useMemo(() => {
+    if (selection.connectionId) {
+      return connections.find((c) => c.id === selection.connectionId) ?? connections[0] ?? null;
+    }
+    return connections[0] ?? null;
+  }, [connections, selection.connectionId]);
+
+  const discoveryJobsQuery = useDiscoveryJobs(
+    canReadCatalog ? (activeConnection?.id ?? null) : null,
+  );
+  const triggerDiscovery = useTriggerDiscovery(activeConnection?.id ?? '');
+  const { mutateAsync: triggerDiscoveryMutateAsync } = triggerDiscovery;
+  const latestDiscoveryJob = discoveryJobsQuery.data?.[0];
+  const isDiscoveryActive =
+    Boolean(activeConnection) &&
+    !discoveryJobsQuery.error &&
+    (latestDiscoveryJob?.status === 'pending' || latestDiscoveryJob?.status === 'leased');
+  const isScanPending = isDiscoveryActive || triggerDiscovery.isPending;
+
+  const rescanDisabled = !activeConnection || activeConnection.is_sample === true || !canScan;
+  const rescanDisabledReason = !activeConnection
+    ? connectionsQuery.isSuccess && connections.length === 0
+      ? 'No source connections available to scan.'
+      : 'Select a source connection to run a sensitivity re-scan.'
+    : activeConnection.is_sample === true
+      ? 'Sample dataset snapshots are pre-populated locally and do not run worker discovery.'
+      : !canScan
+        ? 'Re-scanning sensitivity requires the Operator or Admin role.'
+        : undefined;
+
+  const [queueRescanNotice, setQueueRescanNotice] = useState<{
+    connectionId: string;
+    message: string;
+    tone: LiveStatusTone;
+  } | null>(null);
+
   const suggestionsQuery = useClassifications(canReadCatalog ? selection.snapshotId : null);
   // `mutateAsync` settles once per call; per-call `mutate(vars, { onSuccess, onSettled })`
   // callbacks only fire for the latest call on a shared observer and drop earlier results.
   const { mutateAsync: reviewMutateAsync } = useReviewClassifications(selection.snapshotId);
   const announce = useLiveAnnounce();
+
+  const lastObservedJobRef = useRef<{
+    connectionId: string;
+    jobId: string | null;
+    status: string | null;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!activeConnection || !discoveryJobsQuery.isSuccess) return;
+    const prev = lastObservedJobRef.current;
+    const nextJobId = latestDiscoveryJob?.id ?? null;
+    const nextStatus = latestDiscoveryJob?.status ?? null;
+
+    if (!prev || prev.connectionId !== activeConnection.id) {
+      lastObservedJobRef.current = {
+        connectionId: activeConnection.id,
+        jobId: nextJobId,
+        status: nextStatus,
+      };
+      return;
+    }
+
+    const newlyCompleted =
+      nextStatus === 'completed' && (prev.jobId !== nextJobId || prev.status !== 'completed');
+    lastObservedJobRef.current = {
+      connectionId: activeConnection.id,
+      jobId: nextJobId,
+      status: nextStatus,
+    };
+
+    if (newlyCompleted) {
+      void queryClient.invalidateQueries({
+        queryKey: ['connections', activeConnection.id, 'snapshots'],
+      });
+      void queryClient.invalidateQueries({
+        queryKey: ['connections'],
+      });
+      if (latestDiscoveryJob?.snapshot_id) {
+        void queryClient.invalidateQueries({
+          queryKey: ['snapshots', latestDiscoveryJob.snapshot_id],
+        });
+      }
+      if (selection.snapshotId) {
+        void queryClient.invalidateQueries({
+          queryKey: ['snapshots', selection.snapshotId, 'classifications'],
+        });
+      }
+      announce(`Sensitivity re-scan completed for ${activeConnection.name}.`);
+    }
+  }, [
+    activeConnection,
+    announce,
+    discoveryJobsQuery.isSuccess,
+    latestDiscoveryJob?.id,
+    latestDiscoveryJob?.snapshot_id,
+    latestDiscoveryJob?.status,
+    queryClient,
+    selection.snapshotId,
+  ]);
+
+  const triggerRescan = useCallback(async () => {
+    if (!activeConnection || rescanDisabled || isScanPending) return;
+    await triggerDiscoveryMutateAsync();
+  }, [activeConnection, isScanPending, rescanDisabled, triggerDiscoveryMutateAsync]);
+
+  const handleQueueRescan = useCallback(() => {
+    if (!activeConnection || rescanDisabled || isScanPending) return;
+    const targetConnection = activeConnection;
+    setQueueRescanNotice(null);
+    void (async () => {
+      try {
+        await triggerDiscoveryMutateAsync();
+        const msg = `Sensitivity re-scan queued for ${targetConnection.name}.`;
+        setQueueRescanNotice({
+          connectionId: targetConnection.id,
+          message: msg,
+          tone: 'info',
+        });
+        announce(msg);
+      } catch (err: unknown) {
+        const msg = `Failed to start sensitivity re-scan: ${errorMessage(err)}`;
+        setQueueRescanNotice({
+          connectionId: targetConnection.id,
+          message: msg,
+          tone: 'error',
+        });
+        announce(msg);
+      }
+    })();
+  }, [activeConnection, announce, isScanPending, rescanDisabled, triggerDiscoveryMutateAsync]);
+
+  const visibleQueueRescanNotice =
+    queueRescanNotice && queueRescanNotice.connectionId === activeConnection?.id
+      ? queueRescanNotice
+      : null;
   const unmaskState = useSuggestionUnmaskState();
   const suggestionListRef = useRef<VirtualizedSuggestionListHandle | null>(null);
   const reviewRequestSeqRef = useRef(0);
@@ -1110,43 +1249,70 @@ export function ClassificationQueueScreen({
         ariaLabel="Classification sections"
         renderPanel={(tabId) =>
           tabId === 'rules' ? (
-            <CustomRulePacksPanel canManageRules={canManageRules} />
+            <CustomRulePacksPanel
+              canManageRules={canManageRules}
+              activeConnection={activeConnection}
+              isScanPending={isScanPending}
+              rescanDisabled={rescanDisabled}
+              rescanDisabledReason={rescanDisabledReason}
+              onRescan={triggerRescan}
+            />
           ) : (
             <div className="space-y-5">
               <div>
                 <div className="rounded-xl border border-slate-200 bg-white px-5 py-3.5 shadow-xs space-y-3">
-                  <SnapshotPicker
-                    idPrefix="classifications"
-                    value={selection}
-                    onChange={(next, options) => {
-                      if (
-                        (selection.snapshotId !== null &&
-                          next.snapshotId !== selection.snapshotId) ||
-                        (selection.connectionId !== null &&
-                          next.connectionId !== selection.connectionId)
-                      ) {
-                        setTableFilter('');
-                        unmaskState.resetUnmaskState();
-                        setQueueState({
-                          snapshotId: next.snapshotId,
-                          selectedIds: EMPTY_SELECTED_IDS,
-                          reviewMessage: null,
-                          reviewTone: 'success',
-                          failedReviewsById: EMPTY_FAILED_REVIEWS,
-                        });
-                        viewGenRef.current += 1;
-                        currentViewRef.current = {
-                          snapshotId: next.snapshotId,
-                          statusFilter,
-                          searchText,
-                          tableFilter: '',
-                          labelFilter,
-                          minScore,
-                        };
-                      }
-                      cancelQueueFocus();
-                      onChangeSelection(next, options);
-                    }}
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <SnapshotPicker
+                      idPrefix="classifications"
+                      value={selection}
+                      onChange={(next, options) => {
+                        if (
+                          (selection.snapshotId !== null &&
+                            next.snapshotId !== selection.snapshotId) ||
+                          (selection.connectionId !== null &&
+                            next.connectionId !== selection.connectionId)
+                        ) {
+                          setTableFilter('');
+                          unmaskState.resetUnmaskState();
+                          setQueueState({
+                            snapshotId: next.snapshotId,
+                            selectedIds: EMPTY_SELECTED_IDS,
+                            reviewMessage: null,
+                            reviewTone: 'success',
+                            failedReviewsById: EMPTY_FAILED_REVIEWS,
+                          });
+                          viewGenRef.current += 1;
+                          currentViewRef.current = {
+                            snapshotId: next.snapshotId,
+                            statusFilter,
+                            searchText,
+                            tableFilter: '',
+                            labelFilter,
+                            minScore,
+                          };
+                        }
+                        cancelQueueFocus();
+                        onChangeSelection(next, options);
+                      }}
+                    />
+                    <ActionButton
+                      tone="outlined-primary"
+                      disabled={rescanDisabled}
+                      disabledReason={rescanDisabledReason}
+                      pending={isScanPending}
+                      pendingLabel="Scanning…"
+                      onClick={handleQueueRescan}
+                      icon={<RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />}
+                      className="rounded-lg px-3.5 py-2 sm:py-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
+                    >
+                      Re-scan Sensitivity
+                    </ActionButton>
+                  </div>
+                  <LiveStatusRegion
+                    message={visibleQueueRescanNotice?.message ?? null}
+                    tone={visibleQueueRescanNotice?.tone ?? 'info'}
+                    testId="queue-rescan-status-region"
+                    onDismiss={() => setQueueRescanNotice(null)}
                   />
                   <div className="flex flex-wrap items-center justify-between gap-4">
                     <div
@@ -1495,6 +1661,11 @@ export function ClassificationQueueScreen({
 
 interface CustomRulePacksPanelProps {
   canManageRules: boolean;
+  activeConnection: Connection | null;
+  isScanPending: boolean;
+  rescanDisabled: boolean;
+  rescanDisabledReason?: string;
+  onRescan: () => Promise<void>;
 }
 
 interface FailedPackToggle {
@@ -1519,7 +1690,14 @@ function formatPackErrorBanner(
 
 const EMPTY_PACK_ERRORS: ReadonlyMap<string, FailedPackToggle> = new Map();
 
-function CustomRulePacksPanel({ canManageRules }: CustomRulePacksPanelProps) {
+function CustomRulePacksPanel({
+  canManageRules,
+  activeConnection,
+  isScanPending,
+  rescanDisabled,
+  rescanDisabledReason,
+  onRescan,
+}: CustomRulePacksPanelProps) {
   const { hasPermission } = useSession();
   const canReadCatalog = hasPermission('catalog:read');
   const announce = useLiveAnnounce();
@@ -1542,10 +1720,12 @@ function CustomRulePacksPanel({ canManageRules }: CustomRulePacksPanelProps) {
   const [packStatus, setPackStatus] = useState<{
     message: string | null;
     tone: LiveStatusTone;
+    offerRescan: boolean;
     errorsById: ReadonlyMap<string, FailedPackToggle>;
   }>({
     message: null,
     tone: 'success',
+    offerRescan: false,
     errorsById: EMPTY_PACK_ERRORS,
   });
 
@@ -1608,22 +1788,85 @@ function CustomRulePacksPanel({ canManageRules }: CustomRulePacksPanelProps) {
     setDrawerState((prev) => ({ ...prev, open: false }));
   };
 
-  const handleDrawerSubmit = (payload: RulePackFormSubmission) => {
+  const canTriggerRescanNow = !rescanDisabled && !isScanPending;
+
+  const handlePanelRescan = useCallback(() => {
+    if (!activeConnection || rescanDisabled || isScanPending) return;
+    const connectionName = activeConnection.name;
+    void (async () => {
+      try {
+        await onRescan();
+        const msg = `Sensitivity re-scan queued for ${connectionName}.`;
+        setPackStatus((prev) =>
+          prev.errorsById.size > 0
+            ? prev
+            : { ...prev, message: msg, tone: 'info', offerRescan: false },
+        );
+        announce(msg);
+      } catch (err: unknown) {
+        const msg = `Failed to start sensitivity re-scan: ${errorMessage(err)}`;
+        setPackStatus((prev) => ({
+          ...prev,
+          message: msg,
+          tone: 'error',
+          offerRescan: false,
+        }));
+        announce(msg);
+      }
+    })();
+  }, [activeConnection, announce, isScanPending, onRescan, rescanDisabled]);
+
+  const handleDrawerSubmit = (
+    payload: RulePackFormSubmission,
+    options?: { triggerRescan?: boolean },
+  ) => {
     setDrawerError(null);
+    const shouldTriggerRescan = Boolean(options?.triggerRescan && canTriggerRescanNow);
+    const targetConnectionName = activeConnection?.name ?? null;
+
     if (drawerState.mode === 'create') {
-      createPack.mutate(payload, {
-        onSuccess: (created) => {
+      setIsDrawerSaving(true);
+      void (async () => {
+        try {
+          const created = await createPack.mutateAsync(payload);
           setDrawerState({ open: false, mode: 'create', pack: null });
-          const msg = `Created custom rule pack ${created.name}.`;
-          setPackStatus((prev) =>
-            prev.errorsById.size > 0 ? prev : { ...prev, message: msg, tone: 'success' },
-          );
-          announce(msg);
-        },
-        onError: (err) => {
+          if (shouldTriggerRescan) {
+            try {
+              await onRescan();
+              const msg = targetConnectionName
+                ? `Created custom rule pack ${created.name} and queued sensitivity re-scan for ${targetConnectionName}.`
+                : `Created custom rule pack ${created.name} and queued sensitivity re-scan.`;
+              setPackStatus((prev) =>
+                prev.errorsById.size > 0
+                  ? prev
+                  : { ...prev, message: msg, tone: 'success', offerRescan: false },
+              );
+              announce(msg);
+            } catch (scanErr: unknown) {
+              const msg = `Created custom rule pack ${created.name}, but failed to start sensitivity re-scan: ${errorMessage(scanErr)}`;
+              setPackStatus((prev) => ({
+                ...prev,
+                message: msg,
+                tone: 'error',
+                offerRescan: false,
+              }));
+              announce(msg);
+            }
+          } else {
+            const msg = `Created custom rule pack ${created.name}. Run a sensitivity scan to apply updated rules.`;
+            setPackStatus((prev) =>
+              prev.errorsById.size > 0
+                ? prev
+                : { ...prev, message: msg, tone: 'success', offerRescan: true },
+            );
+            announce(msg);
+          }
+        } catch (err: unknown) {
           setDrawerError(errorMessage(err));
-        },
-      });
+        } finally {
+          setIsDrawerSaving(false);
+        }
+      })();
     } else if (drawerState.pack) {
       const targetPackId = drawerState.pack.id;
       setIsDrawerSaving(true);
@@ -1631,11 +1874,37 @@ function CustomRulePacksPanel({ canManageRules }: CustomRulePacksPanelProps) {
         try {
           const updated = await updatePackMutateAsync({ id: targetPackId, body: payload });
           setDrawerState({ open: false, mode: 'create', pack: null });
-          const msg = `Saved custom rule pack ${updated.name}.`;
-          setPackStatus((prev) =>
-            prev.errorsById.size > 0 ? prev : { ...prev, message: msg, tone: 'success' },
-          );
-          announce(msg);
+          if (shouldTriggerRescan) {
+            try {
+              await onRescan();
+              const msg = targetConnectionName
+                ? `Saved custom rule pack ${updated.name} and queued sensitivity re-scan for ${targetConnectionName}.`
+                : `Saved custom rule pack ${updated.name} and queued sensitivity re-scan.`;
+              setPackStatus((prev) =>
+                prev.errorsById.size > 0
+                  ? prev
+                  : { ...prev, message: msg, tone: 'success', offerRescan: false },
+              );
+              announce(msg);
+            } catch (scanErr: unknown) {
+              const msg = `Saved custom rule pack ${updated.name}, but failed to start sensitivity re-scan: ${errorMessage(scanErr)}`;
+              setPackStatus((prev) => ({
+                ...prev,
+                message: msg,
+                tone: 'error',
+                offerRescan: false,
+              }));
+              announce(msg);
+            }
+          } else {
+            const msg = `Saved custom rule pack ${updated.name}. Run a sensitivity scan to apply updated rules.`;
+            setPackStatus((prev) =>
+              prev.errorsById.size > 0
+                ? prev
+                : { ...prev, message: msg, tone: 'success', offerRescan: true },
+            );
+            announce(msg);
+          }
         } catch (err: unknown) {
           setDrawerError(errorMessage(err));
         } finally {
@@ -1660,6 +1929,7 @@ function CustomRulePacksPanel({ canManageRules }: CustomRulePacksPanelProps) {
         return {
           message: formatPackErrorBanner(nextErrors),
           tone: nextErrors.size > 0 ? 'error' : 'success',
+          offerRescan: false,
           errorsById: nextErrors,
         };
       });
@@ -1670,9 +1940,11 @@ function CustomRulePacksPanel({ canManageRules }: CustomRulePacksPanelProps) {
             id: packId,
             body: { enabled: nextEnabled },
           });
-          const msg = `${updated.name} ${updated.enabled ? 'enabled' : 'disabled'} for discovery workers.`;
+          const msg = `${updated.name} ${updated.enabled ? 'enabled' : 'disabled'} for discovery workers. Run a sensitivity scan to apply updated rules.`;
           setPackStatus((prev) =>
-            prev.errorsById.size > 0 ? prev : { ...prev, message: msg, tone: 'success' },
+            prev.errorsById.size > 0
+              ? prev
+              : { ...prev, message: msg, tone: 'success', offerRescan: true },
           );
           announce(msg);
         } catch (err: unknown) {
@@ -1683,6 +1955,7 @@ function CustomRulePacksPanel({ canManageRules }: CustomRulePacksPanelProps) {
             return {
               message: formatPackErrorBanner(nextErrors),
               tone: 'error',
+              offerRescan: false,
               errorsById: nextErrors,
             };
           });
@@ -1721,6 +1994,7 @@ function CustomRulePacksPanel({ canManageRules }: CustomRulePacksPanelProps) {
       return {
         message: formatPackErrorBanner(nextErrors),
         tone: nextErrors.size > 0 ? 'error' : 'success',
+        offerRescan: false,
         errorsById: nextErrors,
       };
     });
@@ -1749,10 +2023,16 @@ function CustomRulePacksPanel({ canManageRules }: CustomRulePacksPanelProps) {
             return {
               message: formatPackErrorBanner(nextErrors),
               tone: 'error',
+              offerRescan: false,
               errorsById: nextErrors,
             };
           }
-          return { message: msg, tone: 'success', errorsById: EMPTY_PACK_ERRORS };
+          return {
+            message: msg,
+            tone: 'success',
+            offerRescan: false,
+            errorsById: EMPTY_PACK_ERRORS,
+          };
         });
         announce(msg);
       },
@@ -1780,16 +2060,37 @@ function CustomRulePacksPanel({ canManageRules }: CustomRulePacksPanelProps) {
             rules.
           </p>
         </div>
-        {canManageRules && (
+        <div className="flex flex-wrap items-center gap-2.5">
           <ActionButton
-            tone="primary"
-            onClick={openCreateDrawer}
-            icon={<Plus className="h-4 w-4" aria-hidden="true" />}
-            className="rounded-lg px-4 py-2 text-sm font-semibold shadow-xs"
+            tone="outlined-primary"
+            disabled={rescanDisabled}
+            disabledReason={rescanDisabledReason}
+            pending={isScanPending}
+            pendingLabel="Scanning…"
+            onClick={handlePanelRescan}
+            icon={<RefreshCw className="h-4 w-4 shrink-0" aria-hidden="true" />}
+            className="rounded-lg px-3.5 py-2 text-sm font-semibold shadow-xs"
           >
-            Add Rule Pack
+            <span className="flex flex-col items-start text-left leading-tight">
+              <span>Re-scan Sensitivity</span>
+              {activeConnection && (
+                <span className="font-mono text-[11px] font-normal text-slate-500">
+                  {activeConnection.name}
+                </span>
+              )}
+            </span>
           </ActionButton>
-        )}
+          {canManageRules && (
+            <ActionButton
+              tone="primary"
+              onClick={openCreateDrawer}
+              icon={<Plus className="h-4 w-4" aria-hidden="true" />}
+              className="rounded-lg px-4 py-2 text-sm font-semibold shadow-xs"
+            >
+              Add Rule Pack
+            </ActionButton>
+          )}
+        </div>
       </div>
 
       {!canManageRules && (
@@ -1813,12 +2114,18 @@ function CustomRulePacksPanel({ canManageRules }: CustomRulePacksPanelProps) {
                 label: `Retry Failed (${packErrorsById.size})`,
                 onClick: handleRetryAllFailedPacks,
               }
-            : undefined
+            : packStatus.offerRescan && canTriggerRescanNow
+              ? {
+                  label: 'Re-scan Now',
+                  onClick: handlePanelRescan,
+                }
+              : undefined
         }
         onDismiss={() => {
           setPackStatus({
             message: null,
             tone: 'success',
+            offerRescan: false,
             errorsById: EMPTY_PACK_ERRORS,
           });
         }}
@@ -2065,6 +2372,8 @@ function CustomRulePacksPanel({ canManageRules }: CustomRulePacksPanelProps) {
         onClearServerError={clearDrawerError}
         onClose={closeDrawer}
         onSubmit={handleDrawerSubmit}
+        canRescan={canTriggerRescanNow}
+        onSubmitAndRescan={(payload) => handleDrawerSubmit(payload, { triggerRescan: true })}
       />
 
       <DeleteResourceDialog

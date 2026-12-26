@@ -42,8 +42,6 @@ use crate::error::{DeidError, Result};
 pub struct CategoricalProfiler {
     max_categories: usize,
     counts: HashMap<String, u64>,
-    null_count: u64,
-    total_rows: u64,
 }
 
 impl fmt::Debug for CategoricalProfiler {
@@ -51,8 +49,6 @@ impl fmt::Debug for CategoricalProfiler {
         f.debug_struct("CategoricalProfiler")
             .field("max_categories", &self.max_categories)
             .field("distinct_count", &self.counts.len())
-            .field("null_count", &self.null_count)
-            .field("total_rows", &self.total_rows)
             .finish_non_exhaustive()
     }
 }
@@ -64,21 +60,7 @@ impl CategoricalProfiler {
         Self {
             max_categories,
             counts: HashMap::new(),
-            null_count: 0,
-            total_rows: 0,
         }
-    }
-
-    /// Configured maximum distinct category count.
-    #[must_use]
-    pub const fn max_categories(&self) -> usize {
-        self.max_categories
-    }
-
-    /// Number of distinct non-null category values observed so far.
-    #[must_use]
-    pub fn distinct_count(&self) -> usize {
-        self.counts.len()
     }
 
     /// Observe all rows in an Arrow `Utf8` or `LargeUtf8` array.
@@ -111,9 +93,7 @@ impl CategoricalProfiler {
         arr: &GenericStringArray<O>,
     ) -> Result<()> {
         for i in 0..arr.len() {
-            self.total_rows = self.total_rows.saturating_add(1);
             if arr.is_null(i) {
-                self.null_count = self.null_count.saturating_add(1);
                 continue;
             }
             let val = arr.value(i);
@@ -127,30 +107,6 @@ impl CategoricalProfiler {
                     });
                 }
                 self.counts.insert(val.to_owned(), 1);
-            }
-        }
-        Ok(())
-    }
-
-    /// Merge another [`CategoricalProfiler`] into `self`, enforcing `self.max_categories`.
-    ///
-    /// # Errors
-    /// Returns [`DeidError::CategoricalCardinalityExceeded`] if the merged distinct count exceeds
-    /// `self.max_categories`.
-    pub fn merge(&mut self, other: Self, column: &str) -> Result<()> {
-        self.null_count = self.null_count.saturating_add(other.null_count);
-        self.total_rows = self.total_rows.saturating_add(other.total_rows);
-        for (val, count) in other.counts {
-            if let Some(existing) = self.counts.get_mut(val.as_str()) {
-                *existing = existing.saturating_add(count);
-            } else {
-                if self.counts.len() >= self.max_categories {
-                    return Err(DeidError::CategoricalCardinalityExceeded {
-                        column: column.to_owned(),
-                        max_categories: self.max_categories,
-                    });
-                }
-                self.counts.insert(val, count);
             }
         }
         Ok(())
@@ -177,8 +133,6 @@ impl CategoricalProfiler {
             values,
             cumulative_weights,
             total_weight: running,
-            null_count: self.null_count,
-            total_rows: self.total_rows,
         }
     }
 }
@@ -192,8 +146,6 @@ pub struct CategoricalProfile {
     values: Vec<String>,
     cumulative_weights: Vec<u64>,
     total_weight: u64,
-    null_count: u64,
-    total_rows: u64,
 }
 
 impl fmt::Debug for CategoricalProfile {
@@ -201,35 +153,15 @@ impl fmt::Debug for CategoricalProfile {
         f.debug_struct("CategoricalProfile")
             .field("distinct_count", &self.values.len())
             .field("total_weight", &self.total_weight)
-            .field("null_count", &self.null_count)
-            .field("total_rows", &self.total_rows)
             .finish_non_exhaustive()
     }
 }
 
 impl CategoricalProfile {
-    /// Number of distinct non-null categories in the profile.
-    #[must_use]
-    pub fn distinct_count(&self) -> usize {
-        self.values.len()
-    }
-
     /// Total non-null rows profiled.
     #[must_use]
     pub const fn total_weight(&self) -> u64 {
         self.total_weight
-    }
-
-    /// Total `NULL` rows profiled.
-    #[must_use]
-    pub const fn null_count(&self) -> u64 {
-        self.null_count
-    }
-
-    /// Total rows profiled (`total_weight + null_count`).
-    #[must_use]
-    pub const fn total_rows(&self) -> u64 {
-        self.total_rows
     }
 
     /// Select a category given an unbiased draw in `0..self.total_weight`.
@@ -1051,7 +983,7 @@ mod tests {
     }
 
     #[test]
-    fn categorical_profiler_finish_canonical_utf8_order_regardless_of_arrival_or_merge_order() {
+    fn categorical_profiler_finish_canonical_utf8_order_regardless_of_arrival_order() {
         let mut p1 = CategoricalProfiler::new(16);
         p1.observe_array(
             "tier",
@@ -1068,14 +1000,13 @@ mod tests {
         )
         .expect("observe p1");
 
-        let mut p2a = CategoricalProfiler::new(16);
-        p2a.observe_array(
+        let mut p2 = CategoricalProfiler::new(16);
+        p2.observe_array(
             "tier",
             &StringArray::from(vec![Some("Bravo"), Some("Zulu"), None, Some("Alpha")]),
         )
-        .expect("observe p2a");
-        let mut p2b = CategoricalProfiler::new(16);
-        p2b.observe_array(
+        .expect("observe p2 batch 1");
+        p2.observe_array(
             "tier",
             &StringArray::from(vec![
                 Some("Zulu"),
@@ -1084,17 +1015,14 @@ mod tests {
                 Some("Zulu"),
             ]),
         )
-        .expect("observe p2b");
-        p2a.merge(p2b, "tier").expect("merge");
+        .expect("observe p2 batch 2");
 
         let prof1 = p1.finish();
-        let prof2 = p2a.finish();
+        let prof2 = p2.finish();
         assert_eq!(prof1, prof2);
         assert_eq!(prof1.values, vec!["Alpha", "Bravo", "Mike", "Zulu"]);
         assert_eq!(prof1.cumulative_weights, vec![2, 3, 4, 7]);
         assert_eq!(prof1.total_weight(), 7);
-        assert_eq!(prof1.null_count(), 1);
-        assert_eq!(prof1.total_rows(), 8);
     }
 
     #[test]

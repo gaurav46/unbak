@@ -5,6 +5,7 @@ import type {
   PolicyExport,
   TransformPresetRecord,
 } from '../api/types';
+import { validateTransformParams } from '../mocks/data';
 import { diffPolicyDefinitions } from './policyDiff';
 import { formatPolicyExportJson, parsePolicyImportJson } from './policyJson';
 import {
@@ -13,6 +14,7 @@ import {
   allowedRegexGroupActions,
   applyRuleActionChange,
   compileRustRegexForJs,
+  defaultCustomCategories,
   defaultPathRuleForAction,
   defaultPathRulesForAction,
   defaultRegexCaptureGroup,
@@ -24,6 +26,7 @@ import {
   isLowerEnvLeafActionBlocked,
   isRegexGroupActionBlockedInLowerEnv,
   sanitizeTransformParamsForAction,
+  seedTransformParamsForAction,
   summarizeColumnParams,
   validateLinkGroupName,
 } from './transformParams';
@@ -1128,5 +1131,84 @@ describe('policyJson and policyDiff with transform_params', () => {
       }),
     );
     expect(blankImport.ok).toBe(false);
+  });
+
+  it('seeds server-valid default transform_params across all parameterized actions', () => {
+    expect(seedTransformParamsForAction('custom_categorical', null)).toEqual({
+      values: defaultCustomCategories(),
+    });
+    expect(seedTransformParamsForAction('custom_categorical', { consistent: true })).toEqual({
+      values: defaultCustomCategories(),
+      consistent: true,
+    });
+    expect(
+      seedTransformParamsForAction('custom_categorical', {
+        values: [{ value: 'VIP', weight: 5 }],
+      }),
+    ).toEqual({
+      values: [{ value: 'VIP', weight: 5 }],
+    });
+    expect(seedTransformParamsForAction('noise', null)).toEqual({
+      noise_mode: 'additive',
+      scale: 1,
+      preserve_nulls: true,
+    });
+    expect(seedTransformParamsForAction('constant', null)).toEqual({
+      value: '',
+      preserve_nulls: true,
+    });
+    expect(seedTransformParamsForAction('json_mask', null)).toEqual({
+      path_rules: defaultPathRulesForAction('json_mask'),
+      on_parse_error: 'null',
+    });
+    expect(seedTransformParamsForAction('xml_mask', null)).toEqual({
+      path_rules: defaultPathRulesForAction('xml_mask'),
+      on_parse_error: 'null',
+    });
+    expect(seedTransformParamsForAction('regex_mask', null)).toEqual({
+      regex_rules: defaultRegexRules(),
+      replace_all: true,
+      on_no_match: 'null',
+    });
+    expect(seedTransformParamsForAction('redact', { scale: 5 })).toBeNull();
+  });
+
+  it('validates custom_categorical in mock validateTransformParams when params or entries are missing/invalid', () => {
+    expect(
+      validateTransformParams('custom_categorical', 'lower-env', 'public', null, 'col'),
+    ).toMatch(/transform_params\.values/i);
+    expect(
+      validateTransformParams('custom_categorical', 'lower-env', 'public', undefined, 'col'),
+    ).toMatch(/transform_params\.values/i);
+    expect(
+      validateTransformParams('custom_categorical', 'lower-env', 'public', { values: [] }, 'col'),
+    ).toMatch(/at least one category value/i);
+    expect(
+      validateTransformParams(
+        'custom_categorical',
+        'lower-env',
+        'public',
+        { values: [{ value: '', weight: 1 }] },
+        'col',
+      ),
+    ).toMatch(/must be non-empty/i);
+    expect(
+      validateTransformParams(
+        'custom_categorical',
+        'lower-env',
+        'public',
+        { values: [{ value: 'Gold', weight: 0 }] },
+        'col',
+      ),
+    ).toMatch(/weight must be >= 1/i);
+    expect(
+      validateTransformParams(
+        'custom_categorical',
+        'lower-env',
+        'public',
+        seedTransformParamsForAction('custom_categorical', null),
+        'col',
+      ),
+    ).toBeNull();
   });
 });

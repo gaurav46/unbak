@@ -1,8 +1,10 @@
 import {
   useEffect,
   useId,
+  useRef,
   useState,
   type ComponentProps,
+  type KeyboardEvent,
   type ReactNode,
   type RefObject,
 } from 'react';
@@ -22,7 +24,7 @@ import {
   formatFakeKind,
   SIMPLE_CAST_TYPES,
 } from '../lib/transformParams';
-import { Checkbox, FormField, Select, TextInput } from './FormControls';
+import { Checkbox, FieldError, FormField, Select, TextInput } from './FormControls';
 import { QueryBackedSelect, type PickerQueryStatus } from './PickerQueryState';
 
 type GeneralizeModeKey = '' | 'zip3_safe_harbor' | 'year_only' | 'bucket';
@@ -32,6 +34,11 @@ type CastTypeKey = '' | (typeof SIMPLE_CAST_TYPES)[number] | 'decimal' | 'fixed_
 interface NumericDraft {
   source: string;
   value: string;
+}
+
+interface IndexedDraftMap {
+  source: string;
+  values: Record<number, string>;
 }
 
 function parseIntegerDraft(raw: string): number | null {
@@ -201,6 +208,7 @@ export interface LeafTransformParamsEditorProps {
 }
 
 const MAX_SHIFT_DAYS = 3650;
+const NOISE_MODE_OPTIONS = ['additive', 'multiplicative'] as const satisfies readonly NoiseMode[];
 
 interface ConsistentWithSelectorProps {
   action:
@@ -313,6 +321,12 @@ export function LeafTransformParamsEditor({
   const [noiseScaleDraft, setNoiseScaleDraft] = useState<NumericDraft | null>(null);
   const [noiseMinDraft, setNoiseMinDraft] = useState<NumericDraft | null>(null);
   const [noiseMaxDraft, setNoiseMaxDraft] = useState<NumericDraft | null>(null);
+  const [maxCategoriesDraft, setMaxCategoriesDraft] = useState<NumericDraft | null>(null);
+  const [categoryWeightDrafts, setCategoryWeightDrafts] = useState<IndexedDraftMap | null>(null);
+  const editorIdPrefix = useId();
+  const noiseModeLabelId = useId();
+  const noiseBoundsErrorId = useId();
+  const noiseModeRadioRefs = useRef<Map<NoiseMode, HTMLButtonElement>>(new Map());
 
   const gModeKey = generalizeModeKey(params?.mode);
   const cTypeKey = castTypeKey(params?.target_type);
@@ -379,6 +393,16 @@ export function LeafTransformParamsEditor({
       : params?.max !== undefined && params?.max !== null
         ? String(params.max)
         : '';
+  const displayedMaxCategories =
+    maxCategoriesDraft && maxCategoriesDraft.source === fullDraftSourceKey
+      ? maxCategoriesDraft.value
+      : params?.max_categories !== undefined && params?.max_categories !== null
+        ? String(params.max_categories)
+        : '';
+  const activeCategoryWeightDrafts =
+    categoryWeightDrafts && categoryWeightDrafts.source === fullDraftSourceKey
+      ? categoryWeightDrafts.values
+      : null;
 
   useEffect(() => {
     if (!flushRef) return;
@@ -511,6 +535,24 @@ export function LeafTransformParamsEditor({
         }
       }
 
+      if (
+        action === 'categorical' &&
+        maxCategoriesDraft &&
+        maxCategoriesDraft.source === fullDraftSourceKey
+      ) {
+        const trimmed = maxCategoriesDraft.value.trim();
+        if (!trimmed) {
+          const copy: TransformParams = { ...nextParams };
+          delete copy.max_categories;
+          nextParams = Object.keys(copy).length > 0 ? copy : null;
+        } else {
+          const parsed = parseIntegerDraft(trimmed);
+          if (parsed !== null && parsed >= 1 && parsed <= 100000) {
+            nextParams = { ...nextParams, max_categories: parsed };
+          }
+        }
+      }
+
       setKeepLastDraft(null);
       setMaxDaysDraft(null);
       setBucketWidthDraft(null);
@@ -520,6 +562,8 @@ export function LeafTransformParamsEditor({
       setNoiseScaleDraft(null);
       setNoiseMinDraft(null);
       setNoiseMaxDraft(null);
+      setMaxCategoriesDraft(null);
+      setCategoryWeightDrafts(null);
 
       return nextParams;
     };
@@ -547,6 +591,7 @@ export function LeafTransformParamsEditor({
     noiseScaleDraft,
     noiseMinDraft,
     noiseMaxDraft,
+    maxCategoriesDraft,
   ]);
 
   const inputClass = compact
@@ -1167,9 +1212,24 @@ export function LeafTransformParamsEditor({
         ? 'Maximum relative perturbation (e.g. 0.05 for ±5%)'
         : 'Maximum absolute perturbation';
 
+    const trimmedNoiseScale = displayedNoiseScale.trim();
+    const parsedNoiseScale = parseFiniteNumberDraft(displayedNoiseScale);
+    const hasNoiseScaleDraft =
+      noiseScaleDraft !== null && noiseScaleDraft.source === fullDraftSourceKey;
+    const noiseScaleError =
+      trimmedNoiseScale === ''
+        ? hasNoiseScaleDraft
+          ? 'Scale must be a positive number greater than 0.'
+          : null
+        : parsedNoiseScale === null || parsedNoiseScale <= 0
+          ? 'Scale must be a positive number greater than 0.'
+          : null;
+    const compactNoiseScaleErrorId = `${editorIdPrefix}-noise-scale-error`;
+
     const scaleInput = (extraProps?: Partial<ComponentProps<typeof TextInput>>) => (
       <TextInput
         {...extraProps}
+        invalid={extraProps?.invalid ?? Boolean(noiseScaleError)}
         disabled={!editable}
         type="number"
         step="any"
@@ -1190,13 +1250,15 @@ export function LeafTransformParamsEditor({
         }}
         onBlur={() => {
           const parsed = parseFiniteNumberDraft(displayedNoiseScale);
-          setNoiseScaleDraft(null);
-          if (parsed !== null && parsed > 0 && parsed !== params?.scale) {
-            onChange({
-              ...params,
-              noise_mode: noiseMode,
-              scale: parsed,
-            });
+          if (parsed !== null && parsed > 0) {
+            setNoiseScaleDraft(null);
+            if (parsed !== params?.scale) {
+              onChange({
+                ...params,
+                noise_mode: noiseMode,
+                scale: parsed,
+              });
+            }
           }
         }}
         className={inputClass}
@@ -1285,23 +1347,62 @@ export function LeafTransformParamsEditor({
       />
     );
 
+    const handleNoiseModeKeyDown = (
+      event: KeyboardEvent<HTMLButtonElement>,
+      currentIndex: number,
+    ) => {
+      if (!editable) return;
+      let nextIndex: number;
+      switch (event.key) {
+        case 'ArrowRight':
+        case 'ArrowDown':
+          nextIndex = (currentIndex + 1) % NOISE_MODE_OPTIONS.length;
+          break;
+        case 'ArrowLeft':
+        case 'ArrowUp':
+          nextIndex = (currentIndex - 1 + NOISE_MODE_OPTIONS.length) % NOISE_MODE_OPTIONS.length;
+          break;
+        default:
+          return;
+      }
+
+      event.preventDefault();
+      const nextMode = NOISE_MODE_OPTIONS[nextIndex];
+      if (!nextMode) return;
+      onChange({
+        ...params,
+        noise_mode: nextMode,
+      });
+      noiseModeRadioRefs.current.get(nextMode)?.focus();
+    };
+
     return (
       <div className={compact ? 'space-y-2' : 'space-y-3'}>
         <div className="space-y-1.5">
-          <span className={labelClass}>Noise Mode</span>
+          <span id={noiseModeLabelId} className={labelClass}>
+            Noise Mode
+          </span>
           <div
             role="radiogroup"
-            aria-label="Noise Mode"
+            aria-labelledby={noiseModeLabelId}
             className="grid grid-cols-2 gap-1 rounded-lg bg-slate-100 p-1"
           >
-            {(['additive', 'multiplicative'] as const).map((modeOption) => {
+            {NOISE_MODE_OPTIONS.map((modeOption, index) => {
               const active = noiseMode === modeOption;
               return (
                 <button
                   key={modeOption}
+                  ref={(el) => {
+                    if (el) {
+                      noiseModeRadioRefs.current.set(modeOption, el);
+                    } else {
+                      noiseModeRadioRefs.current.delete(modeOption);
+                    }
+                  }}
                   type="button"
                   role="radio"
                   aria-checked={active}
+                  tabIndex={active ? 0 : -1}
                   disabled={!editable}
                   onClick={() =>
                     onChange({
@@ -1309,6 +1410,7 @@ export function LeafTransformParamsEditor({
                       noise_mode: modeOption,
                     })
                   }
+                  onKeyDown={(event) => handleNoiseModeKeyDown(event, index)}
                   className={
                     active
                       ? 'rounded-md bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-900 shadow-xs transition-colors'
@@ -1323,12 +1425,25 @@ export function LeafTransformParamsEditor({
         </div>
 
         {compact ? (
-          <label className={labelClass}>
-            Scale
-            {scaleInput()}
-          </label>
+          <div>
+            <label className={labelClass}>
+              Scale
+              {scaleInput({
+                'aria-describedby': noiseScaleError ? compactNoiseScaleErrorId : undefined,
+              })}
+            </label>
+            {noiseScaleError && (
+              <p
+                id={compactNoiseScaleErrorId}
+                role="alert"
+                className="mt-1 text-[11px] font-medium text-rose-700"
+              >
+                {noiseScaleError}
+              </p>
+            )}
+          </div>
         ) : (
-          <FormField label="Scale" hint={scaleHint} className="space-y-1">
+          <FormField label="Scale" hint={scaleHint} error={noiseScaleError} className="space-y-1">
             {(controlProps) => scaleInput(controlProps)}
           </FormField>
         )}
@@ -1337,18 +1452,20 @@ export function LeafTransformParamsEditor({
           <div className="grid grid-cols-2 gap-2">
             <label className={labelClass}>
               Min bound
-              {minInput()}
+              {minInput({
+                invalid: Boolean(boundsError),
+                'aria-describedby': boundsError ? noiseBoundsErrorId : undefined,
+              })}
             </label>
             <label className={labelClass}>
               Max bound
-              {maxInput()}
+              {maxInput({
+                invalid: Boolean(boundsError),
+                'aria-describedby': boundsError ? noiseBoundsErrorId : undefined,
+              })}
             </label>
           </div>
-          {boundsError && (
-            <p role="alert" className="text-[11px] text-rose-600">
-              {boundsError}
-            </p>
-          )}
+          <FieldError id={noiseBoundsErrorId} error={boundsError} live="polite" />
         </div>
 
         <label
@@ -1478,7 +1595,14 @@ export function LeafTransformParamsEditor({
 
   if (action === 'categorical') {
     const consistent = Boolean(params?.consistent);
-    const maxCategories = params?.max_categories ?? '';
+    const trimmedMaxCategories = displayedMaxCategories.trim();
+    const parsedMaxCategories = parseIntegerDraft(displayedMaxCategories);
+    const maxCategoriesError =
+      trimmedMaxCategories !== '' &&
+      (parsedMaxCategories === null || parsedMaxCategories < 1 || parsedMaxCategories > 100000)
+        ? 'Max distinct categories must be a whole number between 1 and 100000.'
+        : null;
+    const maxCategoriesErrorId = `${editorIdPrefix}-max-categories-error`;
     return (
       <div className={compact ? 'space-y-2' : 'space-y-3'}>
         <label
@@ -1522,34 +1646,66 @@ export function LeafTransformParamsEditor({
             }}
           />
         )}
-        <label className={labelClass}>
-          Max distinct categories
-          <TextInput
-            disabled={!editable}
-            type="number"
-            min={1}
-            max={100000}
-            placeholder="10000"
-            value={maxCategories === '' ? '' : String(maxCategories)}
-            onChange={(e) => {
-              const raw = e.target.value.trim();
-              if (!raw) {
-                const next: TransformParams = { ...params };
-                delete next.max_categories;
-                onChange(Object.keys(next).length > 0 ? next : null);
-                return;
-              }
-              const parsed = Number.parseInt(raw, 10);
-              if (!Number.isNaN(parsed) && parsed >= 1 && parsed <= 100000) {
-                onChange({
-                  ...params,
-                  max_categories: parsed,
-                });
-              }
-            }}
-            className={inputClass}
-          />
-        </label>
+        <div>
+          <label className={labelClass}>
+            Max distinct categories
+            <TextInput
+              disabled={!editable}
+              invalid={Boolean(maxCategoriesError)}
+              aria-describedby={maxCategoriesError ? maxCategoriesErrorId : undefined}
+              type="number"
+              min={1}
+              max={100000}
+              placeholder="10000"
+              value={displayedMaxCategories}
+              onChange={(e) => {
+                const raw = e.target.value;
+                setMaxCategoriesDraft({ source: fullDraftSourceKey, value: raw });
+                const trimmed = raw.trim();
+                if (!trimmed) {
+                  const next: TransformParams = { ...params };
+                  delete next.max_categories;
+                  onChange(Object.keys(next).length > 0 ? next : null);
+                  return;
+                }
+                const parsed = parseIntegerDraft(trimmed);
+                if (parsed !== null && parsed >= 1 && parsed <= 100000) {
+                  onChange({
+                    ...params,
+                    max_categories: parsed,
+                  });
+                }
+              }}
+              onBlur={() => {
+                const trimmed = displayedMaxCategories.trim();
+                if (!trimmed) {
+                  setMaxCategoriesDraft(null);
+                  return;
+                }
+                const parsed = parseIntegerDraft(trimmed);
+                if (parsed !== null && parsed >= 1 && parsed <= 100000) {
+                  setMaxCategoriesDraft(null);
+                  if (parsed !== params?.max_categories) {
+                    onChange({
+                      ...params,
+                      max_categories: parsed,
+                    });
+                  }
+                }
+              }}
+              className={inputClass}
+            />
+          </label>
+          {maxCategoriesError && (
+            <p
+              id={maxCategoriesErrorId}
+              role="alert"
+              className="mt-1 text-[11px] font-medium text-rose-700"
+            >
+              {maxCategoriesError}
+            </p>
+          )}
+        </div>
         <p className="text-[11px] text-slate-500 leading-snug">
           Preserves observed column frequencies and NULL rates via two-pass profiling.
         </p>
@@ -1558,8 +1714,7 @@ export function LeafTransformParamsEditor({
   }
 
   if (action === 'custom_categorical') {
-    const entries: CustomCategoryValue[] =
-      params?.values && params.values.length > 0 ? params.values : defaultCustomCategories();
+    const entries: CustomCategoryValue[] = Array.isArray(params?.values) ? params.values : [];
     const consistent = Boolean(params?.consistent);
 
     const updateEntries = (nextValues: CustomCategoryValue[]) => {
@@ -1567,6 +1722,39 @@ export function LeafTransformParamsEditor({
         ...params,
         values: nextValues,
       });
+    };
+
+    const setRowWeightDraft = (rowIndex: number, raw: string | null) => {
+      setCategoryWeightDrafts((prev) => {
+        const currentValues = prev && prev.source === fullDraftSourceKey ? { ...prev.values } : {};
+        if (raw === null) {
+          delete currentValues[rowIndex];
+        } else {
+          currentValues[rowIndex] = raw;
+        }
+        return Object.keys(currentValues).length > 0
+          ? { source: fullDraftSourceKey, values: currentValues }
+          : null;
+      });
+    };
+
+    const handleRemoveEntry = (removeIndex: number) => {
+      setCategoryWeightDrafts((prev) => {
+        if (!prev || prev.source !== fullDraftSourceKey) return null;
+        const shifted: Record<number, string> = {};
+        for (const [key, val] of Object.entries(prev.values)) {
+          const numKey = Number(key);
+          if (numKey < removeIndex) {
+            shifted[numKey] = val;
+          } else if (numKey > removeIndex) {
+            shifted[numKey - 1] = val;
+          }
+        }
+        return Object.keys(shifted).length > 0
+          ? { source: fullDraftSourceKey, values: shifted }
+          : null;
+      });
+      updateEntries(entries.filter((_, i) => i !== removeIndex));
     };
 
     return (
@@ -1584,70 +1772,151 @@ export function LeafTransformParamsEditor({
               </button>
             )}
           </div>
-          <div className="space-y-1.5">
-            {entries.map((entry, idx) => (
-              <div key={idx} className="flex items-center gap-1.5">
-                <TextInput
-                  aria-label={`Category value ${idx + 1}`}
-                  disabled={!editable}
-                  placeholder="Value (e.g. Gold)"
-                  value={entry.value}
-                  onChange={(e) => {
-                    const next = entries.map((item, i) =>
-                      i === idx ? { ...item, value: e.target.value } : item,
-                    );
-                    updateEntries(next);
+          {entries.length === 0 ? (
+            <div
+              role="alert"
+              className="space-y-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2.5 text-xs text-rose-800"
+            >
+              <p className="font-medium">At least one category value is required before saving.</p>
+              {editable && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCategoryWeightDrafts(null);
+                    updateEntries(defaultCustomCategories());
                   }}
-                  className={
-                    compact
-                      ? 'flex-1 rounded-md bg-white px-2 py-1 text-xs'
-                      : 'flex-1 rounded-md px-2.5 py-1.5 text-xs'
-                  }
-                />
-                <TextInput
-                  aria-label={`Category weight ${idx + 1}`}
-                  disabled={!editable}
-                  type="number"
-                  min={1}
-                  placeholder="1"
-                  value={
-                    entry.weight !== undefined && entry.weight !== null ? String(entry.weight) : ''
-                  }
-                  onChange={(e) => {
-                    const raw = e.target.value.trim();
-                    const parsed = raw ? Number.parseInt(raw, 10) : undefined;
-                    const next = entries.map((item, i) => {
-                      if (i !== idx) return item;
-                      if (!raw) {
-                        const copy: CustomCategoryValue = { value: item.value };
-                        return copy;
-                      }
-                      if (parsed !== undefined && !Number.isNaN(parsed) && parsed >= 1) {
-                        return { ...item, weight: parsed };
-                      }
-                      return item;
-                    });
-                    updateEntries(next);
-                  }}
-                  className={
-                    compact
-                      ? 'w-16 rounded-md bg-white px-2 py-1 text-xs text-right font-mono'
-                      : 'w-20 rounded-md px-2 py-1.5 text-xs text-right font-mono'
-                  }
-                />
-                {editable && entries.length > 1 && (
-                  <button
-                    type="button"
-                    aria-label={`Remove category ${idx + 1}`}
-                    onClick={() => updateEntries(entries.filter((_, i) => i !== idx))}
-                    className="rounded px-1.5 py-1 text-xs text-slate-400 hover:bg-slate-100 hover:text-slate-600 cursor-pointer"
-                  >
-                    ×
-                  </button>
-                )}
-              </div>
-            ))}
-          </div>
+                  className="inline-flex items-center rounded-md border border-outline bg-white px-2.5 py-1 text-xs font-medium text-slate-800 hover:bg-slate-50 cursor-pointer"
+                >
+                  Load default categories
+                </button>
+              )}
+            </div>
+          ) : (
+            <div className="space-y-1.5">
+              {entries.map((entry, idx) => {
+                const draftWeight = activeCategoryWeightDrafts?.[idx];
+                const displayedWeight =
+                  draftWeight !== undefined
+                    ? draftWeight
+                    : entry.weight !== undefined && entry.weight !== null
+                      ? String(entry.weight)
+                      : '';
+                const valueError = entry.value.length === 0 ? 'Category value is required.' : null;
+                const trimmedWeight = displayedWeight.trim();
+                const parsedWeight = parseIntegerDraft(displayedWeight);
+                const weightError =
+                  trimmedWeight !== ''
+                    ? parsedWeight === null || parsedWeight < 1
+                      ? 'Weight must be at least 1.'
+                      : null
+                    : entry.weight !== undefined &&
+                        entry.weight !== null &&
+                        (!Number.isInteger(entry.weight) || entry.weight < 1)
+                      ? 'Weight must be at least 1.'
+                      : null;
+                const rowError = [valueError, weightError].filter(Boolean).join(' ') || null;
+                const rowErrorId = `${editorIdPrefix}-category-row-error-${idx}`;
+
+                return (
+                  <div key={idx}>
+                    <div className="flex items-center gap-1.5">
+                      <TextInput
+                        aria-label={`Category value ${idx + 1}`}
+                        invalid={Boolean(valueError)}
+                        aria-describedby={valueError ? rowErrorId : undefined}
+                        disabled={!editable}
+                        placeholder="Value (e.g. Gold)"
+                        value={entry.value}
+                        onChange={(e) => {
+                          const next = entries.map((item, i) =>
+                            i === idx ? { ...item, value: e.target.value } : item,
+                          );
+                          updateEntries(next);
+                        }}
+                        className={
+                          compact
+                            ? 'flex-1 rounded-md bg-white px-2 py-1 text-xs'
+                            : 'flex-1 rounded-md px-2.5 py-1.5 text-xs'
+                        }
+                      />
+                      <TextInput
+                        aria-label={`Category weight ${idx + 1}`}
+                        invalid={Boolean(weightError)}
+                        aria-describedby={weightError ? rowErrorId : undefined}
+                        disabled={!editable}
+                        type="number"
+                        min={1}
+                        placeholder="1"
+                        value={displayedWeight}
+                        onChange={(e) => {
+                          const raw = e.target.value;
+                          setRowWeightDraft(idx, raw);
+                          const trimmed = raw.trim();
+                          if (!trimmed) {
+                            const next = entries.map((item, i) => {
+                              if (i !== idx) return item;
+                              const copy: CustomCategoryValue = { value: item.value };
+                              return copy;
+                            });
+                            updateEntries(next);
+                            return;
+                          }
+                          const parsed = parseIntegerDraft(trimmed);
+                          if (parsed !== null && parsed >= 1) {
+                            const next = entries.map((item, i) =>
+                              i === idx ? { ...item, weight: parsed } : item,
+                            );
+                            updateEntries(next);
+                          }
+                        }}
+                        onBlur={() => {
+                          const trimmed = displayedWeight.trim();
+                          if (!trimmed) {
+                            setRowWeightDraft(idx, null);
+                            return;
+                          }
+                          const parsed = parseIntegerDraft(trimmed);
+                          if (parsed !== null && parsed >= 1) {
+                            setRowWeightDraft(idx, null);
+                            if (parsed !== entry.weight) {
+                              const next = entries.map((item, i) =>
+                                i === idx ? { ...item, weight: parsed } : item,
+                              );
+                              updateEntries(next);
+                            }
+                          }
+                        }}
+                        className={
+                          compact
+                            ? 'w-16 rounded-md bg-white px-2 py-1 text-xs text-right font-mono'
+                            : 'w-20 rounded-md px-2 py-1.5 text-xs text-right font-mono'
+                        }
+                      />
+                      {editable && entries.length > 1 && (
+                        <button
+                          type="button"
+                          aria-label={`Remove category ${idx + 1}`}
+                          onClick={() => handleRemoveEntry(idx)}
+                          className="rounded px-1.5 py-1 text-xs text-slate-400 hover:bg-slate-100 hover:text-slate-600 cursor-pointer"
+                        >
+                          ×
+                        </button>
+                      )}
+                    </div>
+                    {rowError && (
+                      <p
+                        id={rowErrorId}
+                        role="alert"
+                        className="mt-1 text-[11px] font-medium text-rose-700"
+                      >
+                        {rowError}
+                      </p>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
         <label
           className={
@@ -1663,7 +1932,7 @@ export function LeafTransformParamsEditor({
               const nextChecked = e.target.checked;
               const next: TransformParams = {
                 ...params,
-                values: entries,
+                ...(entries.length > 0 ? { values: entries } : {}),
                 consistent: nextChecked,
               };
               if (!nextChecked) {
@@ -1685,7 +1954,7 @@ export function LeafTransformParamsEditor({
             onChange={(nextRef) => {
               const next: TransformParams = {
                 ...params,
-                values: entries,
+                ...(entries.length > 0 ? { values: entries } : {}),
                 consistent_with: nextRef,
               };
               if (!nextRef) delete next.consistent_with;

@@ -79,10 +79,6 @@ impl PostgresBackend for CountingPostgresBackend {
         self.inner.key_bounds(ctx, table, key_column).await
     }
 
-    async fn copy_to_stdout(&self, ctx: &Ctx, request: CopyRequest) -> PgResult<Vec<u8>> {
-        self.inner.copy_to_stdout(ctx, request).await
-    }
-
     async fn copy_to_stdout_stream(
         &self,
         ctx: &Ctx,

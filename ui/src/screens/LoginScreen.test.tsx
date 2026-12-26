@@ -533,7 +533,9 @@ describe('LoginScreen', () => {
 
     const resetSection = screen.getByRole('region', { name: /reset password/i });
     await waitFor(() => {
-      expect(within(resetSection).getByRole('alert')).toHaveTextContent(/server unreachable/i);
+      expect(within(resetSection).getByRole('alert')).toHaveTextContent(
+        /unable to check password reset availability/i,
+      );
     });
     expect(
       within(resetSection).queryByRole('form', { name: /request password reset/i }),
@@ -563,7 +565,9 @@ describe('LoginScreen', () => {
 
     const reopenedSection = screen.getByRole('region', { name: /reset password/i });
     await waitFor(() => {
-      expect(within(reopenedSection).getByRole('alert')).toHaveTextContent(/server unreachable/i);
+      expect(within(reopenedSection).getByRole('alert')).toHaveTextContent(
+        /unable to check password reset availability/i,
+      );
     });
 
     statusResponse = 'smtp_disabled';
@@ -575,5 +579,235 @@ describe('LoginScreen', () => {
       ).toBeInTheDocument();
     });
     expect(within(reopenedSection).queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('moves focus to the reset heading when opening Forgot password and returns focus to the trigger when closing', async () => {
+    const user = userEvent.setup();
+
+    render(<App />);
+
+    const statusRegion = screen.getByRole('region', { name: /sign-in security status/i });
+    await waitFor(() => {
+      expect(statusRegion).toHaveTextContent(/encrypted sign-in active/i);
+    });
+
+    await user.click(screen.getByRole('button', { name: /forgot password\?/i }));
+
+    const resetHeading = screen.getByRole('heading', { name: /reset your password/i });
+    expect(resetHeading).toHaveAttribute('tabindex', '-1');
+    expect(resetHeading).toHaveFocus();
+
+    await user.click(screen.getByRole('button', { name: /back to sign in/i }));
+
+    expect(screen.getByRole('button', { name: /forgot password\?/i })).toHaveFocus();
+  });
+
+  it('restores focus to the username input instead of document.body after offline Retry recovers', async () => {
+    const user = userEvent.setup();
+    let offline = true;
+
+    server.use(
+      http.get(PQC_KEYS_URL, () => {
+        if (offline) {
+          return new HttpResponse('Bad Gateway', {
+            status: 502,
+            headers: { 'Content-Type': 'text/plain' },
+          });
+        }
+        return HttpResponse.json({
+          credential_kem: {
+            algorithm: 'ML-KEM-768',
+            key_id: 'kem-focus-retry',
+            public_key_b64: 'AAAA',
+            fingerprint_sha256: '0123456789abcdef0123456789abcdef',
+          },
+          audit_signature: {
+            algorithm: 'ML-DSA-65',
+            key_id: 'dsa-focus-retry',
+            public_key_b64: 'BBBB',
+            fingerprint_sha256: 'fedcba9876543210fedcba9876543210',
+          },
+        });
+      }),
+    );
+
+    render(<App />);
+
+    const statusRegion = await screen.findByRole('region', {
+      name: /sign-in security status/i,
+    });
+    await waitFor(() => {
+      expect(within(statusRegion).getByRole('alert')).toHaveTextContent(/server unreachable/i);
+    });
+
+    offline = false;
+    await user.click(within(statusRegion).getByRole('button', { name: /^retry$/i }));
+
+    await waitFor(() => {
+      expect(statusRegion).toHaveTextContent(/encrypted sign-in active/i);
+    });
+    expect(document.activeElement).not.toBe(document.body);
+    expect(screen.getByLabelText(/username/i)).toHaveFocus();
+  });
+
+  it('falls back focus to main when offline Retry recovers while the sign-in form is unmounted', async () => {
+    const user = userEvent.setup();
+    let offline = true;
+
+    server.use(
+      http.get(PQC_KEYS_URL, () => {
+        if (offline) {
+          return new HttpResponse('Bad Gateway', {
+            status: 502,
+            headers: { 'Content-Type': 'text/plain' },
+          });
+        }
+        return HttpResponse.json({
+          credential_kem: {
+            algorithm: 'ML-KEM-768',
+            key_id: 'kem-main-fallback',
+            public_key_b64: 'AAAA',
+            fingerprint_sha256: '0123456789abcdef0123456789abcdef',
+          },
+          audit_signature: {
+            algorithm: 'ML-DSA-65',
+            key_id: 'dsa-main-fallback',
+            public_key_b64: 'BBBB',
+            fingerprint_sha256: 'fedcba9876543210fedcba9876543210',
+          },
+        });
+      }),
+    );
+
+    render(<App />);
+
+    const statusRegion = await screen.findByRole('region', {
+      name: /sign-in security status/i,
+    });
+    await waitFor(() => {
+      expect(within(statusRegion).getByRole('alert')).toHaveTextContent(/server unreachable/i);
+    });
+
+    // Switch to the password reset view so the sign-in inputs are unmounted.
+    await user.click(screen.getByRole('button', { name: /forgot password\?/i }));
+    expect(screen.getByRole('heading', { name: /reset your password/i })).toHaveFocus();
+
+    offline = false;
+    await user.click(within(statusRegion).getByRole('button', { name: /^retry$/i }));
+
+    await waitFor(() => {
+      expect(statusRegion).toHaveTextContent(/encrypted sign-in active/i);
+    });
+    expect(document.activeElement).not.toBe(document.body);
+    expect(screen.getByRole('main')).toHaveFocus();
+  });
+
+  it('exposes polite status live regions for SMTP loading and disabled password reset notices', async () => {
+    const user = userEvent.setup();
+    let releaseResetStatus!: () => void;
+    const resetStatusGate = new Promise<void>((resolve) => {
+      releaseResetStatus = resolve;
+    });
+
+    server.use(
+      http.get(`${API_BASE}/auth/password-reset/status`, async () => {
+        await resetStatusGate;
+        return HttpResponse.json({
+          smtp_configured: false,
+          available: false,
+        });
+      }),
+    );
+
+    render(<App />);
+
+    const securityRegion = screen.getByRole('region', { name: /sign-in security status/i });
+    await waitFor(() => {
+      expect(securityRegion).toHaveTextContent(/encrypted sign-in active/i);
+    });
+
+    await user.click(screen.getByRole('button', { name: /forgot password\?/i }));
+
+    const resetSection = screen.getByRole('region', { name: /reset password/i });
+    const loadingStatus = within(resetSection).getByRole('status');
+    expect(loadingStatus).toHaveAttribute('aria-live', 'polite');
+    expect(loadingStatus).toHaveAttribute('aria-atomic', 'true');
+    expect(loadingStatus).toHaveTextContent(/checking workspace email configuration/i);
+
+    releaseResetStatus();
+
+    await waitFor(() => {
+      const disabledStatus = within(resetSection).getByRole('status');
+      expect(disabledStatus).toHaveAttribute('aria-live', 'polite');
+      expect(disabledStatus).toHaveAttribute('aria-atomic', 'true');
+      expect(disabledStatus).toHaveTextContent(/self-service email reset is not enabled/i);
+    });
+  });
+
+  it('shows an error banner with Retry when password reset status lookup fails and recovers on Retry', async () => {
+    const user = userEvent.setup();
+    let statusOffline = true;
+
+    server.use(
+      http.get(`${API_BASE}/auth/password-reset/status`, () => {
+        if (statusOffline) {
+          return new HttpResponse('Service Unavailable', {
+            status: 503,
+            headers: { 'Content-Type': 'text/plain' },
+          });
+        }
+        return HttpResponse.json({ smtp_configured: true });
+      }),
+    );
+
+    render(<App />);
+    await screen.findByRole('button', { name: /^sign in$/i });
+    await user.click(screen.getByRole('button', { name: /forgot password/i }));
+
+    const resetSection = screen.getByRole('region', { name: /reset password/i });
+    const alert = await within(resetSection).findByRole('alert');
+    expect(alert).toHaveTextContent(/unable to check password reset availability/i);
+    expect(
+      within(resetSection).queryByRole('form', { name: /request password reset/i }),
+    ).not.toBeInTheDocument();
+
+    statusOffline = false;
+    await user.click(within(resetSection).getByRole('button', { name: /^retry$/i }));
+
+    expect(
+      await within(resetSection).findByRole('form', { name: /request password reset/i }),
+    ).toBeInTheDocument();
+  });
+
+  it('renders an amber warning banner instead of green confirmation when password reset returns accepted: false', async () => {
+    const user = userEvent.setup();
+
+    server.use(
+      http.get(`${API_BASE}/auth/password-reset/status`, () =>
+        HttpResponse.json({ smtp_configured: true }),
+      ),
+      http.post(`${API_BASE}/auth/password-reset/request`, () =>
+        HttpResponse.json({
+          accepted: false,
+          smtp_configured: false,
+          message:
+            'Workspace SMTP relay is not configured. Contact a workspace administrator to reset your password in Users & Access.',
+        }),
+      ),
+    );
+
+    render(<App />);
+    await screen.findByRole('button', { name: /^sign in$/i });
+    await user.click(screen.getByRole('button', { name: /forgot password/i }));
+
+    const resetForm = await screen.findByRole('form', { name: /request password reset/i });
+    await user.type(within(resetForm).getByLabelText(/username or email/i), 'casey.admin');
+    await user.click(within(resetForm).getByRole('button', { name: /send reset link/i }));
+
+    const warningBanner = await within(resetForm).findByRole('alert');
+    expect(warningBanner).toHaveClass('bg-amber-50');
+    expect(warningBanner).not.toHaveClass('bg-emerald-50');
+    expect(warningBanner).toHaveTextContent(/contact a workspace administrator/i);
+    expect(within(resetForm).queryByRole('status')).not.toBeInTheDocument();
   });
 });

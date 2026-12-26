@@ -869,4 +869,171 @@ describe('Privacy Hub Summary & Recommended Rules Drawer', () => {
       downloadSpy.mockRestore();
     }
   });
+
+  it('updates PrivacyHubSummaryStrip counts and shows zero-row protection badges when switching a table to truncate or preserve_destination', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+
+    const strip = await screen.findByTestId('privacy-hub-strip');
+    const atRiskMetric = await within(strip).findByTestId('privacy-hub-at-risk-metric');
+    const protectedMetric = within(strip).getByTestId('privacy-hub-protected-metric');
+
+    const initialAtRisk = Number(atRiskMetric.textContent?.match(/(\d+) At-Risk/)?.[1] ?? 0);
+    const initialProtected = Number(
+      protectedMetric.textContent?.match(/(\d+) Protected/)?.[1] ?? 0,
+    );
+    expect(initialAtRisk).toBeGreaterThan(0);
+
+    // Switch dbo.Patients to truncate without saving a policy version.
+    const modeSelect = await screen.findByLabelText(/table mode for dbo\.Patients/i);
+    await user.selectOptions(modeSelect, 'truncate');
+
+    await waitFor(() => {
+      const nextAtRisk = Number(atRiskMetric.textContent?.match(/(\d+) At-Risk/)?.[1] ?? 0);
+      const nextProtected = Number(protectedMetric.textContent?.match(/(\d+) Protected/)?.[1] ?? 0);
+      expect(nextAtRisk).toBeLessThan(initialAtRisk);
+      expect(nextProtected).toBe(initialProtected + (initialAtRisk - nextAtRisk));
+    });
+
+    const modeBadge = screen.getByTestId('table-mode-protected-badge');
+    expect(modeBadge).toHaveTextContent(/protected via truncate \(no source rows emitted\)/i);
+    const sidebarBadge = screen.getByTestId('table-zero-row-protected-badge-dbo.Patients');
+    expect(sidebarBadge).toHaveTextContent(/protected · 0 rows/i);
+
+    // Switch dbo.Patients to preserve_destination — coverage stays protected and badge updates.
+    await user.selectOptions(modeSelect, 'preserve_destination');
+
+    await waitFor(() => {
+      expect(screen.getByTestId('table-mode-protected-badge')).toHaveTextContent(
+        /protected via preserve destination \(no source rows emitted\)/i,
+      );
+    });
+    expect(screen.getByTestId('table-zero-row-protected-badge-dbo.Patients')).toHaveTextContent(
+      /protected · 0 rows/i,
+    );
+    expect(screen.getByTestId('preserve-destination-notice')).toBeInTheDocument();
+  });
+
+  it('never mutates preserve_destination table rules when applying stale recommendations and reports skipped count', async () => {
+    const user = userEvent.setup();
+
+    // Serve a stale recommendation targeting dbo.Patients.first_name even after dbo.Patients is
+    // switched to preserve_destination, verifying handleApplyRecommendedRules skips preserved tables.
+    server.use(
+      http.post(`${API_BASE}/policies/:id/privacy-summary`, ({ params }) => {
+        const response: PolicyPrivacySummaryResponse = {
+          policy_id: String(params.id),
+          snapshot_id: '00000000-0000-4000-8004-000000000001',
+          environment: 'lower-env',
+          total_columns: 2,
+          at_risk_columns: 1,
+          protected_columns: 1,
+          not_sensitive_columns: 0,
+          at_risk_pct: 50,
+          protected_pct: 50,
+          not_sensitive_pct: 0,
+          total_recommendations: 1,
+          tables: [
+            {
+              schema_name: 'dbo',
+              table_name: 'Patients',
+              table_ref: 'dbo.Patients',
+              included: true,
+              total_columns: 2,
+              at_risk_columns: 1,
+              protected_columns: 1,
+              not_sensitive_columns: 0,
+              at_risk_column_names: ['first_name'],
+            },
+          ],
+          columns: [
+            {
+              schema_name: 'dbo',
+              table_name: 'Patients',
+              table_ref: 'dbo.Patients',
+              column_name: 'first_name',
+              logical_type: 'utf8',
+              table_included: true,
+              status: 'at_risk',
+              label: 'phi.direct',
+              label_source: 'approved',
+              current_action: null,
+              recommended_action: 'tokenize',
+              detector: 'person_name',
+              confidence_score: 0.96,
+            },
+          ],
+          recommendation_groups: [
+            {
+              label: 'phi.direct',
+              v1_action: 'tokenize_or_fake',
+              recommended_action: 'tokenize',
+              column_count: 1,
+              items: [
+                {
+                  schema_name: 'dbo',
+                  table_name: 'Patients',
+                  table_ref: 'dbo.Patients',
+                  column_name: 'first_name',
+                  logical_type: 'utf8',
+                  label: 'phi.direct',
+                  label_source: 'approved',
+                  current_action: null,
+                  v1_action: 'tokenize_or_fake',
+                  recommended_action: 'tokenize',
+                  detector: 'person_name',
+                  confidence_score: 0.96,
+                  rationale: 'phi.direct maps to tokenize',
+                },
+              ],
+            },
+          ],
+          similar_column_groups: [],
+        };
+        return HttpResponse.json(response);
+      }),
+    );
+
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+
+    // Confirm first_name is initially not allow-listed on dbo.Patients.
+    const tableBefore = await screen.findByRole('table');
+    const allowFirstNameBefore = await within(tableBefore).findByRole('checkbox', {
+      name: /allow column first_name/i,
+    });
+    expect(allowFirstNameBefore).not.toBeChecked();
+
+    // Switch dbo.Patients to preserve_destination so its column rules are read-only.
+    const modeSelect = await screen.findByLabelText(/table mode for dbo\.Patients/i);
+    await user.selectOptions(modeSelect, 'preserve_destination');
+    expect(await screen.findByTestId('preserve-destination-notice')).toBeInTheDocument();
+
+    // Open Recommendations Drawer and attempt to apply the stale recommendation for dbo.Patients.
+    const reviewBtn = await screen.findByTestId('privacy-hub-review-apply-btn');
+    await waitFor(() => expect(reviewBtn).toBeEnabled());
+    await user.click(reviewBtn);
+    const drawer = await screen.findByRole('dialog', { name: /recommended rules/i });
+    const applyBtn = within(drawer).getByTestId('recommended-rules-apply-btn');
+    await user.click(applyBtn);
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: /recommended rules/i })).not.toBeInTheDocument();
+    });
+
+    // Post-apply feedback banner and live region report the skipped preserved table count.
+    const skippedMessages = await screen.findAllByText(
+      /skipped 1 rule across 1 preserved table \(read-only\)/i,
+    );
+    expect(skippedMessages.length).toBeGreaterThanOrEqual(1);
+
+    // Switch back to de_identify and verify first_name was never mutated.
+    await user.selectOptions(modeSelect, 'de_identify');
+    const allowFirstNameAfter = within(screen.getByRole('table')).getByRole('checkbox', {
+      name: /allow column first_name/i,
+    });
+    expect(allowFirstNameAfter).not.toBeChecked();
+  });
 });

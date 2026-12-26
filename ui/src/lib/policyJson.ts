@@ -1199,13 +1199,13 @@ export function parsePolicyImportJson(raw: string): ParsePolicyImportResult {
       }
       if (
         typeof rawTarget.sample_percent !== 'number' ||
-        !Number.isInteger(rawTarget.sample_percent) ||
-        rawTarget.sample_percent < 1 ||
+        !Number.isFinite(rawTarget.sample_percent) ||
+        rawTarget.sample_percent < 0.01 ||
         rawTarget.sample_percent > 100
       ) {
         return {
           ok: false,
-          error: `Invalid ${context}: sample_percent must be an integer between 1 and 100.`,
+          error: `Invalid ${context}: sample_percent must be a finite number between 0.01 and 100.`,
         };
       }
       if (!isOptionalNullableString(rawTarget.root_predicate)) {
