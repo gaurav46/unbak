@@ -47,8 +47,8 @@ All plugin traits are `Send + Sync` and use Apache Arrow (`arrow_array::RecordBa
   - `to_logical(&self, native: &NativeType) -> Result<LogicalType, TypeError>`
   - `to_sink_ddl(&self, logical: &LogicalType, nullable: bool) -> Result<String, TypeError>`
 
-Type mappers register in-process via `TypeMapperRegistry` (`ConnectorRegistry` and
-`register_source` were later removed; see Implementation Updates below).
+Type mappers are wired directly in-process (`ConnectorRegistry`, `register_source`, and
+`TypeMapperRegistry` were later removed; see Implementation Updates below).
 
 ### 2. Versioning and change rules
 
@@ -183,4 +183,8 @@ Explicitly unsupported in P0 (`TypeError::Unsupported`): `datetimeoffset`, `xml`
 - **Removed `ConnectorRegistry` (`unbak-core`, Wave 50):** Wave 50 (`4186ade`) removed
   `crates/unbak-core/src/registry.rs` (`ConnectorRegistry` and `register_source`) and its
   re-exports from `crates/unbak-core/src/lib.rs`, leaving connectors to be wired directly
-  in-process while keeping `TypeMapperRegistry` active in `crates/unbak-types`.
+  in-process.
+
+- **Removed `TypeMapperRegistry` (`unbak-types`, Wave 55):** Wave 55 (#1157) removed the unused
+  `TypeMapperRegistry` helper from `crates/unbak-types/src/mapper.rs` and its re-export from
+  `crates/unbak-types/src/lib.rs`, leaving the five ADR-gated traits untouched.
