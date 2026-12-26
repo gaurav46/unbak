@@ -9124,7 +9124,7 @@ export const handlers: HttpHandler[] = [
           started_at: r.started_at,
           finished_at: r.finished_at ?? null,
         }));
-      const latest = recentRuns[recentRuns.length - 1];
+      const latest = recentRuns.at(-1);
       items.push({
         pipeline_id: p.id,
         health_status: healthStatus,
@@ -11779,7 +11779,7 @@ export const handlers: HttpHandler[] = [
         : matching;
     const page = afterCursor.slice(0, limit).map((e) => ({ ...e }));
     const hasMore = afterCursor.length > limit;
-    const nextCursor = hasMore && page.length > 0 ? page[page.length - 1]!.seq : null;
+    const nextCursor = hasMore && page.length > 0 ? page.at(-1)!.seq : null;
 
     const resp: RunLogsResponse = {
       run_id: run.id,

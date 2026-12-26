@@ -1984,9 +1984,7 @@ function SchemaChangesTable({
   const totalHeight = rowVirtualizer.getTotalSize();
   const topSpacerHeight = virtualRows.length > 0 ? virtualRows[0]!.start : 0;
   const bottomSpacerHeight =
-    virtualRows.length > 0
-      ? Math.max(0, totalHeight - virtualRows[virtualRows.length - 1]!.end)
-      : 0;
+    virtualRows.length > 0 ? Math.max(0, totalHeight - virtualRows.at(-1)!.end) : 0;
   const columnCount = canAuthorPolicies ? 7 : 6;
 
   return (

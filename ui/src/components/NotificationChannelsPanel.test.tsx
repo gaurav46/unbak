@@ -2459,7 +2459,7 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
     // Clicking Retry recovers the QueryBackedSelect dropdown
     failKeys = false;
     const retryButtons = within(editForm).getAllByRole('button', { name: /retry/i });
-    await user.click(retryButtons[retryButtons.length - 1]!);
+    await user.click(retryButtons.at(-1)!);
 
     await waitFor(() => {
       const recoveredSelect = within(editForm).getByLabelText(/custom header 1 secret/i);

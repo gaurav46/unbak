@@ -961,7 +961,7 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
 
     const resetButtons = within(auditSection).getAllByRole('button', { name: /reset filters/i });
     expect(resetButtons.length).toBeGreaterThanOrEqual(2);
-    await user.click(resetButtons[resetButtons.length - 1]!);
+    await user.click(resetButtons.at(-1)!);
 
     expect(within(auditSection).getByLabelText(/^action$/i)).toHaveValue('');
     expect(await within(auditSection).findByText('system.pqc.bootstrap')).toBeInTheDocument();
