@@ -741,7 +741,9 @@ describe('ConnectorFormFields validation', () => {
     expect(screen.getByLabelText(/endpoint url \(optional\)/i)).toHaveValue(
       'https://s3-a.synthetic.example',
     );
-    expect(screen.getAllByRole('status')).toHaveLength(2);
+    expect(
+      screen.getAllByRole('status').filter((el) => el.textContent.trim().length > 0),
+    ).toHaveLength(2);
 
     // Resolve catalog conflict via alias choice button and endpoint conflict via canonical choice button.
     await user.click(
@@ -754,7 +756,9 @@ describe('ConnectorFormFields validation', () => {
         name: /use endpoint_url: https:\/\/s3-a\.synthetic\.example/i,
       }),
     );
-    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+    expect(
+      screen.getAllByRole('status').filter((el) => el.textContent.trim().length > 0),
+    ).toHaveLength(0);
     expect(screen.getByLabelText(/catalog uri \(optional\)/i)).toHaveValue(
       'https://catalog-b.synthetic.example',
     );
@@ -816,7 +820,11 @@ describe('ConnectorFormFields validation', () => {
     }
 
     render(<ConnHarness />);
-    expect(screen.getByRole('status')).toHaveTextContent(/conflicting endpoint_url and endpoint/i);
+    expect(
+      screen
+        .getAllByRole('status')
+        .some((el) => /conflicting endpoint_url and endpoint/i.test(el.textContent)),
+    ).toBe(true);
 
     // Typing directly clears the conflict and validates scheme on submit.
     const connEndpointInput = screen.getAllByLabelText(/endpoint url \(optional\)/i)[1];
@@ -824,7 +832,9 @@ describe('ConnectorFormFields validation', () => {
     if (!connEndpointInput) return;
     await user.clear(connEndpointInput);
     await user.type(connEndpointInput, 'not-a-url');
-    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+    expect(
+      screen.getAllByRole('status').filter((el) => el.textContent.trim().length > 0),
+    ).toHaveLength(0);
 
     await user.click(screen.getByRole('button', { name: 'Save Connection' }));
     expect(connEndpointInput).toHaveAttribute('aria-invalid', 'true');
@@ -1650,7 +1660,9 @@ describe('UrlAliasConflictNotice focus restoration', () => {
       />,
     );
 
-    expect(screen.getByRole('status')).toHaveTextContent(/loading secrets/i);
+    expect(
+      screen.getAllByRole('status').some((el) => /loading secrets/i.test(el.textContent)),
+    ).toBe(true);
 
     rerender(
       <ConnectionStructuredFields
@@ -2218,6 +2230,128 @@ describe('ConnectorFormFields Azure account contract and S3 Iceberg region', () 
     expect(copyBtn.querySelector('.lucide-circle-alert')).not.toBeNull();
     expect(screen.getByTestId('live-announcer')).toHaveTextContent(
       /failed to copy ssh-keyscan command/i,
+    );
+  });
+});
+
+describe('ConnectorFormFields polite confirmation live regions', () => {
+  it('mounts a persistent polite status region for valid PostgreSQL mTLS secret confirmation', async () => {
+    const user = userEvent.setup();
+    const tlsSecretId = '00000000-0000-4000-8013-000000000511';
+    const keys = [
+      {
+        id: tlsSecretId,
+        name: 'pg-mtls-client-cert',
+        purpose: 'tls_client_cert',
+        kek_id: 'kek-primary-2026',
+        algorithm: 'AES-256-GCM',
+        version: 1,
+        created_by: '00000000-0000-4000-8001-000000000005',
+        created_at: '2026-11-02T09:46:00Z',
+        rotated_at: null,
+        used_by: [],
+      },
+    ];
+
+    function Harness() {
+      const [form, setForm] = useState(() => ({
+        ...emptyConnectionForm('postgres'),
+        sslMode: 'require',
+      }));
+      return (
+        <ConnectionStructuredFields
+          idPrefix="test-pg-mtls-live"
+          value={form}
+          onChange={setForm}
+          canReadKeys
+          canManageKeys={false}
+          keys={keys}
+        />
+      );
+    }
+
+    render(<Harness />);
+
+    await user.click(
+      screen.getByRole('button', { name: /client authentication \(mtls, optional\)/i }),
+    );
+
+    const statusRegion = screen.getByRole('status');
+    expect(statusRegion).toHaveAttribute('aria-live', 'polite');
+    expect(statusRegion).toHaveAttribute('aria-atomic', 'true');
+    expect(statusRegion).toBeEmptyDOMElement();
+
+    const tlsSelect = screen.getByLabelText(/tls client certificate secret/i);
+    await user.selectOptions(tlsSelect, tlsSecretId);
+
+    expect(statusRegion).toHaveTextContent(
+      /valid tls_client_cert secret — preserved on save for sslmode=require/i,
+    );
+  });
+
+  it('mounts a persistent polite status region for detected Azure storage account in ConnectionStructuredFields', async () => {
+    const user = userEvent.setup();
+
+    function Harness() {
+      const [form, setForm] = useState(() => emptyConnectionForm('mssql-bak'));
+      return (
+        <ConnectionStructuredFields
+          idPrefix="test-conn-az-live"
+          value={form}
+          onChange={setForm}
+          canReadKeys={false}
+          canManageKeys={false}
+          keys={[]}
+        />
+      );
+    }
+
+    render(<Harness />);
+
+    const statusRegion = screen.getByRole('status');
+    expect(statusRegion).toHaveAttribute('aria-live', 'polite');
+    expect(statusRegion).toHaveAttribute('aria-atomic', 'true');
+    expect(statusRegion).toBeEmptyDOMElement();
+
+    const uriInput = screen.getByLabelText('Backup URI');
+    await user.click(uriInput);
+    await user.paste('abfss://backups@prodstorage01.dfs.core.windows.net/sql/');
+
+    expect(statusRegion).toHaveTextContent(
+      /detected azure storage account: prodstorage01 \(from uri authority\)\./i,
+    );
+  });
+
+  it('mounts a persistent polite status region for detected Azure storage account in SinkStructuredFields', async () => {
+    const user = userEvent.setup();
+
+    function Harness() {
+      const [form, setForm] = useState(() => emptySinkForm('iceberg'));
+      return (
+        <SinkStructuredFields
+          idPrefix="test-sink-az-live"
+          value={form}
+          onChange={setForm}
+          canReadKeys={false}
+          canManageKeys={false}
+          keys={[]}
+        />
+      );
+    }
+
+    render(<Harness />);
+
+    const statusRegion = screen.getByRole('status');
+    expect(statusRegion).toHaveAttribute('aria-live', 'polite');
+    expect(statusRegion).toHaveAttribute('aria-atomic', 'true');
+    expect(statusRegion).toBeEmptyDOMElement();
+
+    const urlInput = screen.getByLabelText('Object Store URL');
+    await user.click(urlInput);
+    await user.paste('abfss://warehouse@lakeacct01.dfs.core.windows.net/iceberg/');
+
+    expect(statusRegion).toHaveTextContent(
+      /detected azure storage account: lakeacct01 \(from uri authority\)\./i,
     );
   });
 });
