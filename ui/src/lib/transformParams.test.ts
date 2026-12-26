@@ -7,7 +7,7 @@ import type {
 } from '../api/types';
 import { validateTransformParams } from '../mocks/data';
 import { diffPolicyDefinitions } from './policyDiff';
-import { formatPolicyExportJson, parsePolicyImportJson } from './policyJson';
+import { formatPolicyExportJson, parsePolicyImportJson, POLICY_COLUMN_ACTIONS } from './policyJson';
 import {
   actionSupportsConsistentWith,
   actionSupportsKeyName,
@@ -22,6 +22,7 @@ import {
   defaultRegexCaptureGroup,
   defaultRegexRules,
   FAKE_KINDS,
+  formatColumnActionLabel,
   formatFakeKind,
   formatTransformParamsForDiff,
   getConsistentWithFromParams,
@@ -124,6 +125,22 @@ describe('transformParams helpers', () => {
         transform_params: { link_group: 'patient_identity' },
       }),
     ).toBe('Auto · patient_identity');
+  });
+
+  it('formats every ColumnAction to a human-readable label without underscores', () => {
+    expect(formatColumnActionLabel('fake')).toBe('Fake');
+    expect(formatColumnActionLabel('date_shift')).toBe('Date shift');
+    expect(formatColumnActionLabel('custom_categorical')).toBe('Custom categorical');
+    expect(formatColumnActionLabel('character_scramble')).toBe('Character scramble');
+    expect(formatColumnActionLabel('json_mask')).toBe('JSON mask');
+    expect(formatColumnActionLabel('xml_mask')).toBe('XML mask');
+    expect(formatColumnActionLabel('regex_mask')).toBe('Regex mask');
+
+    for (const action of POLICY_COLUMN_ACTIONS) {
+      const label = formatColumnActionLabel(action);
+      expect(label.length).toBeGreaterThan(0);
+      expect(label).not.toContain('_');
+    }
   });
 
   it('validates and sanitizes fake link_group names', () => {
