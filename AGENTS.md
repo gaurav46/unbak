@@ -77,7 +77,7 @@ cargo deny --all-features --locked check
 cargo deny --manifest-path fuzz/Cargo.toml --all-features --locked --config deny.toml check
 ```
 
-### UI (`ui-checks`, `ui-e2e`, and `ui` jobs)
+### UI (`ui-checks`, `ui-unit`, `ui-e2e`, and `ui` jobs)
 
 ```bash
 cd ui
