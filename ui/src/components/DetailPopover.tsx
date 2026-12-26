@@ -21,6 +21,8 @@ export interface DetailPopoverProps {
   children: ReactNode;
   /** Optional class names applied to the native trigger button. */
   triggerClassName?: string;
+  /** Optional `data-testid` attribute applied to the native trigger button. */
+  triggerTestId?: string;
   /** Optional scroll container whose scroll events dismiss the open popover. */
   scrollContainerRef?: RefObject<HTMLElement | null>;
   /** Changing this value automatically closes the popover. */
@@ -37,6 +39,7 @@ export function DetailPopover({
   ariaLabel,
   children,
   triggerClassName,
+  triggerTestId,
   scrollContainerRef,
   resetKey = '',
 }: DetailPopoverProps) {
@@ -213,6 +216,7 @@ export function DetailPopover({
       <button
         ref={triggerRef}
         type="button"
+        data-testid={triggerTestId}
         aria-expanded={isOpen}
         aria-controls={isOpen ? popoverId : undefined}
         aria-describedby={isOpen ? popoverId : undefined}

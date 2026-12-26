@@ -10,8 +10,8 @@ use arrow_array::RecordBatch;
 use unbak_core::{ColumnMeta, TableMeta};
 
 use crate::error::{ClassifyError, Result};
-use crate::profilers::{ProfilerConfig, ProfilerHit, profile_column};
-use crate::rules::{CompiledRulePack, RuleMatch, RulePack};
+use crate::profilers::{BatchSchemaIndex, ProfilerConfig, ProfilerHit, profile_column_indexed};
+use crate::rules::{CompiledRulePack, RuleMatch, RulePack, normalize_column_name};
 use crate::types::{
     ClassificationSuggestion, EvidenceDigestInput, SensitivityLabel, compute_evidence_hash,
     severity_rank,
@@ -127,25 +127,50 @@ impl Classifier {
         table: &TableMeta,
         samples: &[RecordBatch],
     ) -> Vec<ClassificationSuggestion> {
+        self.classify_table_cancellable(table, samples, || false)
+            .unwrap_or_default()
+    }
+
+    /// Classify every column in `table` using metadata rules and bounded value profiling over
+    /// `samples`, invoking `is_cancelled` before each column.
+    ///
+    /// Returns `None` if `is_cancelled()` returns `true` before classification completes, or
+    /// `Some(suggestions)` with at most one highest-confidence [`ClassificationSuggestion`] per
+    /// column whose calibrated score meets [`ClassifierConfig::min_score_threshold`], in
+    /// deterministic order sorted by `(table, column)`.
+    #[must_use]
+    pub fn classify_table_cancellable<F>(
+        &self,
+        table: &TableMeta,
+        samples: &[RecordBatch],
+        mut is_cancelled: F,
+    ) -> Option<Vec<ClassificationSuggestion>>
+    where
+        F: FnMut() -> bool,
+    {
+        if is_cancelled() {
+            return None;
+        }
+
         let table_name = table.id.to_string();
+        let schema_index = BatchSchemaIndex::new(samples);
+        let mut col_indices = Vec::with_capacity(samples.len());
         let mut suggestions = Vec::new();
 
         for column in &table.columns {
-            let candidates = self.evaluate_column_candidates(&table_name, column, samples);
+            if is_cancelled() {
+                return None;
+            }
+            schema_index.resolve_column(&column.name, &mut col_indices);
+            let candidates =
+                self.evaluate_column_candidates(&table_name, column, samples, &col_indices);
             if let Some(best) = select_winning_candidate(candidates) {
                 suggestions.push(best);
             }
         }
 
-        suggestions.sort_by(|a, b| {
-            a.table
-                .cmp(&b.table)
-                .then_with(|| a.column.cmp(&b.column))
-                .then_with(|| a.suggested_label.cmp(&b.suggested_label))
-                .then_with(|| a.detector.cmp(&b.detector))
-        });
-
-        suggestions
+        sort_suggestions(&mut suggestions);
+        Some(suggestions)
     }
 
     /// Classify every column in `table` and return **all** candidate label suggestions above
@@ -159,20 +184,21 @@ impl Classifier {
         samples: &[RecordBatch],
     ) -> Vec<ClassificationSuggestion> {
         let table_name = table.id.to_string();
+        let schema_index = BatchSchemaIndex::new(samples);
+        let mut col_indices = Vec::with_capacity(samples.len());
         let mut suggestions = Vec::new();
 
         for column in &table.columns {
-            suggestions.extend(self.evaluate_column_candidates(&table_name, column, samples));
+            schema_index.resolve_column(&column.name, &mut col_indices);
+            suggestions.extend(self.evaluate_column_candidates(
+                &table_name,
+                column,
+                samples,
+                &col_indices,
+            ));
         }
 
-        suggestions.sort_by(|a, b| {
-            a.table
-                .cmp(&b.table)
-                .then_with(|| a.column.cmp(&b.column))
-                .then_with(|| a.suggested_label.cmp(&b.suggested_label))
-                .then_with(|| a.detector.cmp(&b.detector))
-        });
-
+        sort_suggestions(&mut suggestions);
         suggestions
     }
 
@@ -181,21 +207,27 @@ impl Classifier {
         table_name: &str,
         column: &ColumnMeta,
         samples: &[RecordBatch],
+        col_indices: &[Option<usize>],
     ) -> Vec<ClassificationSuggestion> {
         let mut by_label: BTreeMap<SensitivityLabel, LabelEvidence> = BTreeMap::new();
 
-        for pack in &self.packs {
-            for rule_hit in pack.evaluate_column(column) {
-                by_label
-                    .entry(rule_hit.label)
-                    .or_default()
-                    .add_rule(rule_hit);
+        if !self.packs.is_empty() {
+            let normalized_name = normalize_column_name(&column.name);
+            for pack in &self.packs {
+                for rule_hit in
+                    pack.evaluate_normalized_column(&normalized_name, &column.logical_type)
+                {
+                    by_label
+                        .entry(rule_hit.label)
+                        .or_default()
+                        .add_rule(rule_hit);
+                }
             }
         }
 
-        let profile = profile_column(
-            &column.name,
+        let profile = profile_column_indexed(
             samples,
+            col_indices,
             self.config.max_sample_rows,
             &self.config.profiler,
         );
@@ -213,6 +245,16 @@ impl Classifier {
         }
         candidates
     }
+}
+
+fn sort_suggestions(suggestions: &mut [ClassificationSuggestion]) {
+    suggestions.sort_by(|a, b| {
+        a.table
+            .cmp(&b.table)
+            .then_with(|| a.column.cmp(&b.column))
+            .then_with(|| a.suggested_label.cmp(&b.suggested_label))
+            .then_with(|| a.detector.cmp(&b.detector))
+    });
 }
 
 #[derive(Default)]
@@ -450,5 +492,77 @@ mod tests {
             Classifier::new(&[], cfg),
             Err(ClassifyError::InvalidConfig { .. })
         ));
+    }
+
+    #[test]
+    fn classify_table_cancellable_matches_classify_table_and_honors_cancellation() {
+        let classifier = Classifier::with_builtin_packs().expect("builtin classifier");
+        let table = make_table(&[
+            ("col_opaque_email", LogicalType::Utf8),
+            ("ssn", LogicalType::Utf8),
+            ("clinical_notes", LogicalType::Utf8),
+            ("status_code", LogicalType::Utf8),
+        ]);
+
+        // Two batches with different column orders to exercise BatchSchemaIndex across schemas.
+        let schema1 = Arc::new(Schema::new(vec![
+            Field::new("col_opaque_email", DataType::Utf8, true),
+            Field::new("ssn", DataType::Utf8, true),
+            Field::new("clinical_notes", DataType::Utf8, true),
+            Field::new("status_code", DataType::Utf8, true),
+        ]));
+        let batch1 = RecordBatch::try_new(
+            schema1,
+            vec![
+                Arc::new(StringArray::from(vec![Some("alpha@synthetic.invalid")])),
+                Arc::new(StringArray::from(vec![Some("900-11-0001")])),
+                Arc::new(StringArray::from(vec![Some(
+                    "Patient Alice Smith reported headache and confirmed phone 212-555-0199 during triage.",
+                )])),
+                Arc::new(StringArray::from(vec![Some("ACTIVE")])),
+            ],
+        )
+        .expect("batch1");
+
+        let schema2 = Arc::new(Schema::new(vec![
+            Field::new("status_code", DataType::Utf8, true),
+            Field::new("clinical_notes", DataType::Utf8, true),
+            Field::new("ssn", DataType::Utf8, true),
+            Field::new("col_opaque_email", DataType::Utf8, true),
+        ]));
+        let batch2 = RecordBatch::try_new(
+            schema2,
+            vec![
+                Arc::new(StringArray::from(vec![Some("CLOSED")])),
+                Arc::new(StringArray::from(vec![Some(
+                    "Routine checkup completed with no complications noted for this synthetic encounter.",
+                )])),
+                Arc::new(StringArray::from(vec![Some("900-11-0002")])),
+                Arc::new(StringArray::from(vec![Some("bravo@synthetic.invalid")])),
+            ],
+        )
+        .expect("batch2");
+
+        let batches = [batch1, batch2];
+        let direct = classifier.classify_table(&table, &batches);
+        let cancellable = classifier
+            .classify_table_cancellable(&table, &batches, || false)
+            .expect("not cancelled");
+        assert_eq!(cancellable, direct);
+
+        // Cancel immediately before starting.
+        assert_eq!(
+            classifier.classify_table_cancellable(&table, &batches, || true),
+            None
+        );
+
+        // Cancel mid-table after checking the initial guard + 2 columns.
+        let mut checks = 0_usize;
+        let cancelled = classifier.classify_table_cancellable(&table, &batches, || {
+            checks += 1;
+            checks > 3
+        });
+        assert_eq!(cancelled, None);
+        assert_eq!(checks, 4);
     }
 }

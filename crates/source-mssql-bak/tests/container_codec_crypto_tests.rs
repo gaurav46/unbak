@@ -17,16 +17,10 @@ use source_mssql_bak::error::BakError;
 use source_mssql_bak::mtf::extract_mqda_pages;
 use source_mssql_bak::page::PAGE_SIZE;
 use source_mssql_bak::reader::SliceReader;
-use source_mssql_bak::xpress::{
-    MAX_XPRESS_CHUNK_OUTPUT, XpressHuffmanDecoder, decompress_xpress_huffman,
-    decompress_xpress_huffman_budgeted,
-};
-use source_mssql_bak::zstd_codec::{
-    MAX_ZSTD_CHUNK_OUTPUT, ZSTD_FRAME_MAGIC, ZstdChunkDecoder, decompress_zstd,
-    decompress_zstd_budgeted,
-};
+use source_mssql_bak::xpress::{MAX_XPRESS_CHUNK_OUTPUT, XpressHuffmanDecoder};
+use source_mssql_bak::zstd_codec::{MAX_ZSTD_CHUNK_OUTPUT, ZSTD_FRAME_MAGIC, ZstdChunkDecoder};
 use tokio_util::sync::CancellationToken;
-use unbak_core::{ByteBudget, Error as CoreError, SecretBytes};
+use unbak_core::{Error as CoreError, SecretBytes};
 
 /// Pack a 512-symbol MS-XCA Huffman length table (256 bytes, 4 bits per symbol).
 fn pack_xpress_table(lengths: &[(usize, u8)]) -> [u8; 256] {
@@ -88,8 +82,8 @@ impl XpressBitWriter {
     }
 }
 
-#[tokio::test]
-async fn xpress_secondary_huffman_table_match_extensions_and_error_paths() {
+#[test]
+fn xpress_secondary_huffman_table_match_extensions_and_error_paths() {
     let mut dec = XpressHuffmanDecoder::default();
     let mut out = Vec::new();
 
@@ -97,20 +91,9 @@ async fn xpress_secondary_huffman_table_match_extensions_and_error_paths() {
     dec.decompress_into(&[], 0, &mut out).expect("zero len");
     assert!(out.is_empty());
 
-    // 2. Bomb limits (> MAX_XPRESS_CHUNK_OUTPUT) both direct and budgeted
+    // 2. Bomb limit (> MAX_XPRESS_CHUNK_OUTPUT)
     assert!(matches!(
         dec.decompress_into(&[0u8; 260], MAX_XPRESS_CHUNK_OUTPUT + 1, &mut out),
-        Err(BakError::DecompressionBomb { .. })
-    ));
-    let budget = ByteBudget::new(1024 * 1024).expect("budget");
-    assert!(matches!(
-        decompress_xpress_huffman_budgeted(
-            &mut dec,
-            &[0u8; 260],
-            MAX_XPRESS_CHUNK_OUTPUT + 1,
-            &budget,
-        )
-        .await,
         Err(BakError::DecompressionBomb { .. })
     ));
 
@@ -133,15 +116,16 @@ async fn xpress_secondary_huffman_table_match_extensions_and_error_paths() {
     bw.push_bits(0xFFE, 12);
     let mut stream_sec = table_sec.to_vec();
     stream_sec.extend_from_slice(&bw.finish());
-    let decoded_sec = decompress_xpress_huffman(&stream_sec, 4).expect("secondary decode");
-    assert_eq!(decoded_sec, b"LMAL");
+    dec.decompress_into(&stream_sec, 4, &mut out)
+        .expect("secondary decode");
+    assert_eq!(out, b"LMAL");
 
     // 4. Unassigned Huffman code (entry == 0): only 'A' has len 1 (code 0); bitstream starts with 1
     let table_unassigned = pack_xpress_table(&[(usize::from(b'A'), 1)]);
     let mut stream_unassigned = table_unassigned.to_vec();
     stream_unassigned.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF]);
     assert!(matches!(
-        decompress_xpress_huffman(&stream_unassigned, 1),
+        dec.decompress_into(&stream_unassigned, 1, &mut out),
         Err(BakError::InvalidXpress { .. })
     ));
 
@@ -179,9 +163,10 @@ async fn xpress_secondary_huffman_table_match_extensions_and_error_paths() {
     s5a.extend_from_slice(&bw_5a.finish());
     // Byte at `pos = 4` (right after initial 4-byte bitbuf load) is the u8 extra length byte = 1!
     s5a.push(1u8);
-    let dec5a = decompress_xpress_huffman(&s5a, 26).expect("5a match u8");
-    assert_eq!(&dec5a[..7], b"XYXYYXY");
-    assert_eq!(dec5a.len(), 26);
+    dec.decompress_into(&s5a, 26, &mut out)
+        .expect("5a match u8");
+    assert_eq!(&out[..7], b"XYXYYXY");
+    assert_eq!(out.len(), 26);
 
     // Case 5b: sym 303 with b=255, ext16=20 (len = 20 + 3 = 23) + odd trailing byte (read_u16_padded odd path)
     let mut bw_5b = XpressBitWriter::new();
@@ -195,8 +180,9 @@ async fn xpress_secondary_huffman_table_match_extensions_and_error_paths() {
     s5b.extend_from_slice(&bw_5b.finish());
     s5b.push(255u8);
     s5b.extend_from_slice(&20u16.to_le_bytes()); // ext16 = 20 -> match_len = 23
-    let dec5b = decompress_xpress_huffman(&s5b, 27).expect("5b match u16");
-    assert_eq!(dec5b.len(), 27);
+    dec.decompress_into(&s5b, 27, &mut out)
+        .expect("5b match u16");
+    assert_eq!(out.len(), 27);
 
     // Case 5c: sym 303 with b=255, ext16=0, ext32=25 (len = 25 + 3 = 28)
     let mut s5c = table_match.to_vec();
@@ -211,25 +197,27 @@ async fn xpress_secondary_huffman_table_match_extensions_and_error_paths() {
     s5c.push(255u8);
     s5c.extend_from_slice(&0u16.to_le_bytes());
     s5c.extend_from_slice(&25u32.to_le_bytes());
-    let dec5c = decompress_xpress_huffman(&s5c, 32).expect("5c match u32");
-    assert_eq!(dec5c.len(), 32);
+    dec.decompress_into(&s5c, 32, &mut out)
+        .expect("5c match u32");
+    assert_eq!(out.len(), 32);
 
     // Case 5d: odd-byte payload triggering read_u16_padded single-byte and 0-byte EOF fallback
     let mut s5d = table_match.to_vec();
     s5d.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00]); // 5 bytes (odd!) -> 16 'X's + refill hits 1-byte + 0-byte
-    let dec5d = decompress_xpress_huffman(&s5d, 20).expect("5d odd padded");
-    assert_eq!(dec5d, vec![b'X'; 20]);
+    dec.decompress_into(&s5d, 20, &mut out)
+        .expect("5d odd padded");
+    assert_eq!(out, vec![b'X'; 20]);
 }
 
 #[test]
 fn zstd_codec_debug_default_and_bomb_and_corrupt_paths() {
-    let dec = ZstdChunkDecoder::default();
+    let mut dec = ZstdChunkDecoder::default();
+    let mut out = Vec::new();
     assert!(format!("{dec:?}").contains("ZstdChunkDecoder"));
 
-    // Budgeted expected_len > MAX_ZSTD_CHUNK_OUTPUT -> DecompressionBomb
-    let budget = ByteBudget::new(1024 * 1024).expect("budget");
+    // expected_len > MAX_ZSTD_CHUNK_OUTPUT -> DecompressionBomb
     assert!(matches!(
-        decompress_zstd_budgeted(&ZSTD_FRAME_MAGIC, MAX_ZSTD_CHUNK_OUTPUT + 1, &budget),
+        dec.decompress_into(&ZSTD_FRAME_MAGIC, MAX_ZSTD_CHUNK_OUTPUT + 1, &mut out),
         Err(BakError::DecompressionBomb { .. })
     ));
 
@@ -242,7 +230,7 @@ fn zstd_codec_debug_default_and_bomb_and_corrupt_paths() {
     bomb_fcs_max.extend_from_slice(&big_fcs.to_le_bytes());
     bomb_fcs_max.extend_from_slice(&[0x01, 0x00, 0x00]); // empty last raw block
     assert!(matches!(
-        decompress_zstd(&bomb_fcs_max, 16),
+        dec.decompress_into(&bomb_fcs_max, 16, &mut out),
         Err(BakError::DecompressionBomb { .. })
     ));
 
@@ -253,7 +241,7 @@ fn zstd_codec_debug_default_and_bomb_and_corrupt_paths() {
     bomb_fcs_hdr.extend_from_slice(&1024u32.to_le_bytes());
     bomb_fcs_hdr.extend_from_slice(&[0x01, 0x00, 0x00]);
     assert!(matches!(
-        decompress_zstd(&bomb_fcs_hdr, 16),
+        dec.decompress_into(&bomb_fcs_hdr, 16, &mut out),
         Err(BakError::DecompressionBomb { .. })
     ));
 
@@ -266,7 +254,7 @@ fn zstd_codec_debug_default_and_bomb_and_corrupt_paths() {
     corrupt_blk.extend_from_slice(&[0x25, 0x00, 0x00]);
     corrupt_blk.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF]); // garbage compressed payload
     assert!(matches!(
-        decompress_zstd(&corrupt_blk, 16),
+        dec.decompress_into(&corrupt_blk, 16, &mut out),
         Err(BakError::InvalidZstd { .. })
     ));
 }

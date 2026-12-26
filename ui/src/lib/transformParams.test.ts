@@ -625,7 +625,7 @@ describe('policyJson and policyDiff with transform_params', () => {
 
   it('enforces lower-env regex capture-group guardrails and compliant defaults by classification', () => {
     const lowerSecret = { environment: 'lower-env' as const, classification: 'secret' as const };
-    for (const blocked of ['keep', 'cast', 'redact', 'generalize'] as const) {
+    for (const blocked of ['keep', 'cast', 'redact', 'generalize', 'noise'] as const) {
       expect(isRegexGroupActionBlockedInLowerEnv(blocked, lowerSecret)).toBe(true);
       expect(allowedRegexGroupActions(lowerSecret)).not.toContain(blocked);
     }
@@ -657,8 +657,9 @@ describe('policyJson and policyDiff with transform_params', () => {
 
     for (const phiLabel of ['phi.direct', 'free_text_possible_phi'] as const) {
       const ctx = { environment: 'lower-env' as const, classification: phiLabel };
-      for (const blocked of ['keep', 'cast', 'generalize'] as const) {
+      for (const blocked of ['keep', 'cast', 'generalize', 'noise'] as const) {
         expect(isRegexGroupActionBlockedInLowerEnv(blocked, ctx)).toBe(true);
+        expect(allowedRegexGroupActions(ctx)).not.toContain(blocked);
       }
       expect(isRegexGroupActionBlockedInLowerEnv('redact', ctx)).toBe(false);
       expect(defaultRegexCaptureGroup(ctx)).toEqual({
@@ -673,6 +674,7 @@ describe('policyJson and policyDiff with transform_params', () => {
     };
     expect(isRegexGroupActionBlockedInLowerEnv('redact', prodSecret)).toBe(false);
     expect(isRegexGroupActionBlockedInLowerEnv('keep', prodSecret)).toBe(false);
+    expect(isRegexGroupActionBlockedInLowerEnv('noise', prodSecret)).toBe(false);
   });
 
   it('supports noise and constant actions across key gating, sanitization, summaries, diffs, and JSON import', () => {
@@ -910,7 +912,7 @@ describe('policyJson and policyDiff with transform_params', () => {
 
   it('enforces lower-env semi-structured leaf guardrails and compliant path rule defaults', () => {
     const lowerSecret = { environment: 'lower-env' as const, classification: 'secret' as const };
-    for (const blocked of ['keep', 'cast', 'redact', 'generalize'] as const) {
+    for (const blocked of ['keep', 'cast', 'redact', 'generalize', 'noise'] as const) {
       expect(isLowerEnvLeafActionBlocked(blocked, lowerSecret)).toBe(true);
       expect(allowedLowerEnvLeafActions(lowerSecret)).not.toContain(blocked);
     }
@@ -959,10 +961,10 @@ describe('policyJson and policyDiff with transform_params', () => {
       });
     }
 
-    // Lower-env phi.direct and free_text_possible_phi block keep/cast/generalize but allow redact (keep_last: 4).
+    // Lower-env phi.direct and free_text_possible_phi block keep/cast/generalize/noise but allow redact (keep_last: 4).
     for (const phiLabel of ['phi.direct', 'free_text_possible_phi'] as const) {
       const ctx = { environment: 'lower-env' as const, classification: phiLabel };
-      for (const blocked of ['keep', 'cast', 'generalize'] as const) {
+      for (const blocked of ['keep', 'cast', 'generalize', 'noise'] as const) {
         expect(isLowerEnvLeafActionBlocked(blocked, ctx)).toBe(true);
         expect(allowedLowerEnvLeafActions(ctx)).not.toContain(blocked);
       }
@@ -994,6 +996,7 @@ describe('policyJson and policyDiff with transform_params', () => {
     ]) {
       expect(isLowerEnvLeafActionBlocked('keep', ctx)).toBe(false);
       expect(isLowerEnvLeafActionBlocked('redact', ctx)).toBe(false);
+      expect(isLowerEnvLeafActionBlocked('noise', ctx)).toBe(false);
       expect(defaultPathRulesForAction('json_mask', ctx)).toEqual([
         {
           path: '$.patient.ssn',

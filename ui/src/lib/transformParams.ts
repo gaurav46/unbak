@@ -104,6 +104,8 @@ export interface PolicyColumnContext {
   classification?: ClassificationLabel | null;
 }
 
+export const MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST = 4;
+
 /**
  * Return true when `action` is forbidden as a semi-structured or `regex_mask` leaf sub-rule
  * action under `lower-env` sensitivity guardrails (mirrors `is_lower_env_leaf_action_forbidden`
@@ -117,10 +119,16 @@ export function isLowerEnvLeafActionBlocked(
   if (context?.environment !== 'lower-env') return false;
   const label = context.classification;
   if (label === 'secret') {
-    return action === 'keep' || action === 'cast' || action === 'redact' || action === 'generalize';
+    return (
+      action === 'keep' ||
+      action === 'cast' ||
+      action === 'redact' ||
+      action === 'generalize' ||
+      action === 'noise'
+    );
   }
   if (label === 'phi.direct' || label === 'free_text_possible_phi') {
-    return action === 'keep' || action === 'cast' || action === 'generalize';
+    return action === 'keep' || action === 'cast' || action === 'generalize' || action === 'noise';
   }
   return false;
 }

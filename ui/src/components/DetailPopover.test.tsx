@@ -160,4 +160,35 @@ describe('DetailPopover', () => {
     expect(screen.queryByRole('dialog', { name: 'Documentation for mrn' })).not.toBeInTheDocument();
     expect(trigger).toHaveAttribute('aria-expanded', 'false');
   });
+
+  it('applies optional triggerTestId to the native trigger button', async () => {
+    const user = userEvent.setup();
+    render(
+      <DetailPopover
+        heading="All schedules"
+        content="Nightly: 0 2 * * * (UTC)"
+        ariaLabel="All schedules for demo-pipeline"
+        triggerTestId="pipeline-extra-schedules-demo"
+      >
+        +1 more
+      </DetailPopover>,
+    );
+
+    const trigger = screen.getByTestId('pipeline-extra-schedules-demo');
+    expect(trigger.tagName).toBe('BUTTON');
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
+
+    trigger.focus();
+    await user.keyboard('{Enter}');
+    expect(
+      screen.getByRole('dialog', { name: 'All schedules for demo-pipeline' }),
+    ).toBeInTheDocument();
+    expect(trigger).toHaveAttribute('aria-expanded', 'true');
+
+    await user.keyboard('{Escape}');
+    expect(
+      screen.queryByRole('dialog', { name: 'All schedules for demo-pipeline' }),
+    ).not.toBeInTheDocument();
+    expect(trigger).toHaveFocus();
+  });
 });

@@ -1,10 +1,17 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { describe, expect, it, vi } from 'vitest';
 import { API_BASE } from '../api/client';
-import type { ClassificationRulePackRecord, TransformPresetRecord } from '../api/types';
+import type {
+  ClassificationRulePackRecord,
+  TransformPresetRecord,
+  UserProfile,
+} from '../api/types';
+import { LiveAnnouncerProvider } from '../context/LiveAnnouncerContext';
+import { SessionProvider, useSession } from '../context/SessionContext';
+import { issueMockSession } from '../mocks/handlers';
 import { server } from '../mocks/server';
 import { RulePackEditorDrawer } from './RulePackEditorDrawer';
 
@@ -669,5 +676,550 @@ describe('RulePackEditorDrawer', () => {
       id: 'custom.member_mrn',
       recommended_preset_id: createdPreset.id,
     });
+  });
+
+  it('wires aria-controls, links Preset Name errors via FormField, shows FormErrorSummary on API failure, restores focus, and announces bound presets', async () => {
+    const user = userEvent.setup();
+    const createdPreset: TransformPresetRecord = {
+      id: '33333333-3333-3333-3333-333333333333',
+      name: 'Clinical MRN Token',
+      description: '',
+      action: 'tokenize',
+      key_name: 'clinical-mrn-key',
+      transform_params: null,
+      built_in: false,
+      created_by: null,
+      updated_by: null,
+      created_at: '2026-01-02T00:00:00Z',
+      updated_at: '2026-01-02T00:00:00Z',
+    };
+
+    let shouldFailCreate = true;
+    server.use(
+      http.get(`${API_BASE}/transform-presets`, () => HttpResponse.json([])),
+      http.post(`${API_BASE}/transform-presets`, () => {
+        if (shouldFailCreate) {
+          return HttpResponse.json(
+            { error: { code: 'CONFLICT', message: 'Preset name already exists.' } },
+            { status: 409 },
+          );
+        }
+        return HttpResponse.json(createdPreset, { status: 201 });
+      }),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+
+    render(
+      <LiveAnnouncerProvider>
+        <QueryClientProvider client={queryClient}>
+          <main id="main-content" tabIndex={-1}>
+            <RulePackEditorDrawer
+              open
+              mode="edit"
+              initialPack={makeRulePack()}
+              saving={false}
+              serverError={null}
+              onClose={() => {}}
+              onSubmit={() => {}}
+            />
+          </main>
+        </QueryClientProvider>
+      </LiveAnnouncerProvider>,
+    );
+
+    const dialog = screen.getByRole('dialog');
+    const rule1 = within(dialog).getByRole('group', { name: 'Rule #1' });
+    const presetSelect = within(rule1).getByLabelText('Recommended Transform Preset');
+    const newPresetBtn = within(rule1).getByRole('button', { name: /new preset/i });
+
+    // Closed: aria-expanded is false and aria-controls is omitted (no dangling ID reference).
+    expect(newPresetBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(newPresetBtn).not.toHaveAttribute('aria-controls');
+
+    // Open quick-create: aria-controls points to the mounted panel's ID.
+    await user.click(newPresetBtn);
+    const quickCard = screen.getByTestId('rule-quick-create-preset-0');
+    expect(quickCard.id).toBeTruthy();
+    expect(newPresetBtn).toHaveAttribute('aria-expanded', 'true');
+    expect(newPresetBtn).toHaveAttribute('aria-controls', quickCard.id);
+
+    // Cancel unmounts the panel, removes aria-controls, and restores focus to New Preset.
+    const cancelBtn = within(quickCard).getByRole('button', { name: /^cancel$/i });
+    cancelBtn.focus();
+    await user.keyboard('{Enter}');
+    expect(screen.queryByTestId('rule-quick-create-preset-0')).not.toBeInTheDocument();
+    expect(newPresetBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(newPresetBtn).not.toHaveAttribute('aria-controls');
+    expect(newPresetBtn).toHaveFocus();
+    expect(document.getElementById('main-content')).not.toHaveFocus();
+
+    // Re-open and submit with empty Preset Name -> FormField binds error & focuses Preset Name.
+    await user.click(newPresetBtn);
+    const reopenedCard = screen.getByTestId('rule-quick-create-preset-0');
+    const presetNameInput = within(reopenedCard).getByLabelText('Preset Name');
+    await user.click(within(reopenedCard).getByRole('button', { name: /save & bind/i }));
+
+    expect(presetNameInput).toHaveFocus();
+    expect(presetNameInput).toHaveAttribute('aria-invalid', 'true');
+    const describedById = presetNameInput.getAttribute('aria-describedby');
+    expect(describedById).toBeTruthy();
+    const fieldErrorEl = document.getElementById(describedById!);
+    expect(fieldErrorEl).not.toBeNull();
+    expect(fieldErrorEl).toHaveAttribute('role', 'alert');
+    expect(fieldErrorEl).toHaveTextContent('Preset name is required.');
+
+    // Typing clears the field error; API failure renders FormErrorSummary without marking input invalid.
+    await user.type(presetNameInput, 'Clinical MRN Token');
+    expect(presetNameInput).not.toHaveAttribute('aria-invalid', 'true');
+    await user.click(within(reopenedCard).getByRole('button', { name: /save & bind/i }));
+
+    const apiAlert = await within(reopenedCard).findByRole('alert');
+    expect(apiAlert).toHaveTextContent(/preset name already exists|failed to create/i);
+    expect(presetNameInput).not.toHaveAttribute('aria-invalid', 'true');
+
+    // Retry succeeds -> closes panel, restores focus to preset select, and announces via live-announcer.
+    shouldFailCreate = false;
+    await user.click(within(reopenedCard).getByRole('button', { name: /save & bind/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('rule-quick-create-preset-0')).not.toBeInTheDocument();
+    });
+    expect(presetSelect).toHaveValue(createdPreset.id);
+    expect(presetSelect).toHaveFocus();
+    expect(dialog.contains(document.activeElement)).toBe(true);
+    expect(document.getElementById('main-content')).not.toHaveFocus();
+    expect(screen.getByTestId('live-announcer')).toHaveTextContent(
+      /preset "clinical mrn token" created and bound\./i,
+    );
+  });
+
+  it('restores focus inside the drawer when dismissing or reloading from the stale-pack banner', async () => {
+    const user = userEvent.setup();
+    const initialPack = makeRulePack({ updated_at: '2026-01-01T00:00:00Z' });
+    const updatedPack = makeRulePack({
+      version: '1.3.0',
+      description: 'Teammate server description',
+      updated_at: '2026-01-02T00:00:00Z',
+    });
+    const newerPack = makeRulePack({
+      version: '1.4.0',
+      description: 'Newest server description',
+      updated_at: '2026-01-03T00:00:00Z',
+    });
+
+    const { rerender } = render(
+      <main id="main-content" tabIndex={-1}>
+        <RulePackEditorDrawer
+          open
+          mode="edit"
+          initialPack={initialPack}
+          latestPack={initialPack}
+          saving={false}
+          serverError={null}
+          onClose={() => {}}
+          onSubmit={() => {}}
+        />
+      </main>,
+    );
+
+    const dialog = screen.getByRole('dialog');
+    const nameInput = within(dialog).getByLabelText(/pack name/i);
+
+    // Show stale banner and activate Dismiss via keyboard -> focus returns to Pack Name.
+    rerender(
+      <main id="main-content" tabIndex={-1}>
+        <RulePackEditorDrawer
+          open
+          mode="edit"
+          initialPack={initialPack}
+          latestPack={updatedPack}
+          saving={false}
+          serverError={null}
+          onClose={() => {}}
+          onSubmit={() => {}}
+        />
+      </main>,
+    );
+
+    const banner = screen.getByTestId('rule-pack-stale-banner');
+    const dismissBtn = within(banner).getByRole('button', { name: /dismiss/i });
+    dismissBtn.focus();
+    await user.keyboard('{Enter}');
+
+    expect(screen.queryByTestId('rule-pack-stale-banner')).not.toBeInTheDocument();
+    expect(nameInput).toHaveFocus();
+    expect(dialog.contains(document.activeElement)).toBe(true);
+    expect(document.getElementById('main-content')).not.toHaveFocus();
+
+    // Show stale banner again and activate Reload latest via keyboard -> focus returns to Pack Name.
+    rerender(
+      <main id="main-content" tabIndex={-1}>
+        <RulePackEditorDrawer
+          open
+          mode="edit"
+          initialPack={initialPack}
+          latestPack={newerPack}
+          saving={false}
+          serverError={null}
+          onClose={() => {}}
+          onSubmit={() => {}}
+        />
+      </main>,
+    );
+
+    const newerBanner = screen.getByTestId('rule-pack-stale-banner');
+    const reloadBtn = within(newerBanner).getByRole('button', { name: /reload latest/i });
+    reloadBtn.focus();
+    await user.keyboard('{Enter}');
+
+    expect(screen.queryByTestId('rule-pack-stale-banner')).not.toBeInTheDocument();
+    expect(nameInput).toHaveFocus();
+    expect(dialog.contains(document.activeElement)).toBe(true);
+    expect(document.getElementById('main-content')).not.toHaveFocus();
+  });
+
+  it('leaves focus restoration to useListRemovalFocus when removing a rule with its quick-create panel open', async () => {
+    const user = userEvent.setup();
+    server.use(http.get(`${API_BASE}/transform-presets`, () => HttpResponse.json([])));
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <main id="main-content" tabIndex={-1}>
+          <RulePackEditorDrawer
+            open
+            mode="create"
+            initialPack={null}
+            saving={false}
+            serverError={null}
+            onClose={() => {}}
+            onSubmit={() => {}}
+          />
+        </main>
+      </QueryClientProvider>,
+    );
+
+    const dialog = screen.getByRole('dialog');
+    const addRuleBtn = within(dialog).getByRole('button', { name: /add rule/i });
+    await user.click(addRuleBtn);
+
+    const rule2 = within(dialog).getByRole('group', { name: 'Rule #2' });
+    await user.click(within(rule2).getByRole('button', { name: /new preset/i }));
+    expect(screen.getByTestId('rule-quick-create-preset-1')).toBeInTheDocument();
+
+    const removeRule2 = within(rule2).getByRole('button', { name: 'Remove rule 2' });
+    removeRule2.focus();
+    await user.keyboard('{Enter}');
+
+    expect(screen.queryByTestId('rule-quick-create-preset-1')).not.toBeInTheDocument();
+    expect(addRuleBtn).toHaveFocus();
+    expect(dialog.contains(document.activeElement)).toBe(true);
+    expect(document.getElementById('main-content')).not.toHaveFocus();
+  });
+
+  it('shows inline error with Retry on preset fetch failure without flagging a bound preset as deleted, and recovers on Retry', async () => {
+    const user = userEvent.setup();
+    const onSubmit = vi.fn<(payload: { rules: unknown[] }) => void>();
+    const boundPresetId = '11111111-1111-1111-1111-111111111111';
+    const customPreset: TransformPresetRecord = {
+      id: boundPresetId,
+      name: 'Tokenize Clinical MRN',
+      description: 'MRN tokenization',
+      action: 'tokenize',
+      key_name: 'patient-token-key',
+      transform_params: null,
+      built_in: false,
+      created_by: null,
+      updated_by: null,
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:00:00Z',
+    };
+
+    let fetchCount = 0;
+    server.use(
+      http.get(`${API_BASE}/transform-presets`, () => {
+        fetchCount += 1;
+        if (fetchCount === 1) {
+          return HttpResponse.json(
+            { message: 'Database temporarily unavailable' },
+            { status: 500 },
+          );
+        }
+        return HttpResponse.json([customPreset]);
+      }),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+
+    const packWithPreset = makeRulePack({
+      rules: [
+        {
+          id: 'custom.member_mrn',
+          description: 'Member MRN',
+          label: 'phi.direct',
+          name_pattern: '(?:^|_)member_mrn(?:$|_)',
+          preferred_types: ['string'],
+          required_types: [],
+          base_score: 0.9,
+          type_match_bonus: 0.05,
+          recommended_preset_id: boundPresetId,
+        },
+      ],
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <RulePackEditorDrawer
+          open
+          mode="edit"
+          initialPack={packWithPreset}
+          saving={false}
+          serverError={null}
+          onClose={() => {}}
+          onSubmit={onSubmit}
+        />
+      </QueryClientProvider>,
+    );
+
+    const rule1 = screen.getByRole('group', { name: 'Rule #1' });
+    const presetSelect = within(rule1).getByLabelText('Recommended Transform Preset');
+
+    // Error alert with Retry appears; deleted-preset warning does NOT appear.
+    const errorBanner = await within(rule1).findByTestId('rule-preset-error-0');
+    expect(errorBanner).toHaveTextContent(
+      /could not load transform presets\. your saved preset binding is preserved\./i,
+    );
+    expect(within(rule1).queryByText(/no longer available/i)).not.toBeInTheDocument();
+
+    // Select keeps the bound preset as a neutral Saved preset option.
+    expect(presetSelect).toHaveValue(boundPresetId);
+    expect(
+      within(presetSelect).getByRole('option', { name: 'Saved preset (11111111…)' }),
+    ).toBeInTheDocument();
+
+    // Users can still save other edits while presets fail to load without unbinding the preset.
+    await user.click(screen.getByRole('button', { name: /save rule pack/i }));
+    expect(onSubmit).toHaveBeenCalledTimes(1);
+    expect(onSubmit.mock.calls[0]?.[0].rules[0]).toMatchObject({
+      id: 'custom.member_mrn',
+      recommended_preset_id: boundPresetId,
+    });
+
+    // Clicking Retry refetches presets, clears the error alert, and resolves the preset name.
+    await user.click(within(errorBanner).getByRole('button', { name: /retry/i }));
+    await waitFor(() => {
+      expect(within(rule1).queryByTestId('rule-preset-error-0')).not.toBeInTheDocument();
+    });
+    expect(
+      within(presetSelect).getByRole('option', { name: 'Tokenize Clinical MRN' }),
+    ).toBeInTheDocument();
+    expect(presetSelect).toHaveValue(boundPresetId);
+    expect(screen.getByTestId('rule-preset-summary-0')).toHaveTextContent(
+      /Tokenize.*patient-token-key/i,
+    );
+  });
+
+  it('blocks Save Rule Pack and Save & Re-scan when a bound preset UUID was deleted and clears the error on change', async () => {
+    const user = userEvent.setup();
+    const onSubmit = vi.fn<(payload: { rules: unknown[] }) => void>();
+    const onSubmitAndRescan = vi.fn<(payload: { rules: unknown[] }) => void>();
+    const deletedPresetId = '99999999-9999-9999-9999-999999999999';
+    const validPreset: TransformPresetRecord = {
+      id: '11111111-1111-1111-1111-111111111111',
+      name: 'Tokenize Clinical MRN',
+      description: 'MRN tokenization',
+      action: 'tokenize',
+      key_name: 'patient-token-key',
+      transform_params: null,
+      built_in: false,
+      created_by: null,
+      updated_by: null,
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:00:00Z',
+    };
+
+    server.use(http.get(`${API_BASE}/transform-presets`, () => HttpResponse.json([validPreset])));
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+
+    const packWithDeletedPreset = makeRulePack({
+      rules: [
+        {
+          id: 'custom.member_mrn',
+          description: 'Member MRN',
+          label: 'phi.direct',
+          name_pattern: '(?:^|_)member_mrn(?:$|_)',
+          preferred_types: ['string'],
+          required_types: [],
+          base_score: 0.9,
+          type_match_bonus: 0.05,
+          recommended_preset_id: deletedPresetId,
+        },
+      ],
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <RulePackEditorDrawer
+          open
+          mode="edit"
+          initialPack={packWithDeletedPreset}
+          saving={false}
+          serverError={null}
+          onClose={() => {}}
+          onSubmit={onSubmit}
+          canRescan
+          onSubmitAndRescan={onSubmitAndRescan}
+        />
+      </QueryClientProvider>,
+    );
+
+    const rule1 = screen.getByRole('group', { name: 'Rule #1' });
+    const presetSelect = within(rule1).getByLabelText('Recommended Transform Preset');
+
+    // Wait for presets to load so the missing preset warning renders.
+    await waitFor(() => {
+      expect(
+        within(presetSelect).getByRole('option', { name: 'Unavailable preset (99999999…)' }),
+      ).toBeInTheDocument();
+    });
+    expect(
+      within(rule1).getByText(/previously bound preset is no longer available/i),
+    ).toBeInTheDocument();
+
+    // Save Rule Pack is blocked, marks the select invalid, and focuses it.
+    await user.click(screen.getByRole('button', { name: /save rule pack/i }));
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(presetSelect).toHaveAttribute('aria-invalid', 'true');
+    expect(presetSelect).toHaveFocus();
+    expect(
+      within(rule1).getByText(/selected transform preset is no longer available/i),
+    ).toBeInTheDocument();
+
+    // Save & Re-scan is also blocked.
+    await user.click(screen.getByRole('button', { name: /save & re-scan/i }));
+    expect(onSubmitAndRescan).not.toHaveBeenCalled();
+
+    // Selecting a valid preset clears the error and allows submission.
+    await user.selectOptions(presetSelect, validPreset.id);
+    expect(presetSelect).not.toHaveAttribute('aria-invalid', 'true');
+    expect(
+      within(rule1).queryByText(/selected transform preset is no longer available/i),
+    ).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /save rule pack/i }));
+    expect(onSubmit).toHaveBeenCalledTimes(1);
+    expect(onSubmit.mock.calls[0]?.[0].rules[0]).toMatchObject({
+      id: 'custom.member_mrn',
+      recommended_preset_id: validPreset.id,
+    });
+  });
+
+  it('hides New Preset without policies:author and closes quick-create immediately if permission is revoked live', async () => {
+    const user = userEvent.setup();
+    server.use(http.get(`${API_BASE}/transform-presets`, () => HttpResponse.json([])));
+
+    // 1. User with classifications:rules:manage but without policies:author cannot create presets.
+    const baseSession = issueMockSession('alex.steward');
+    const rulesOnlySession = {
+      ...baseSession,
+      user: {
+        ...baseSession.user,
+        permissions: baseSession.user.permissions.filter((p) => p !== 'policies:author'),
+      },
+    };
+    const queryClientNoPerm = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+
+    const { unmount } = render(
+      <QueryClientProvider client={queryClientNoPerm}>
+        <SessionProvider initialSession={rulesOnlySession}>
+          <RulePackEditorDrawer
+            open
+            mode="edit"
+            initialPack={makeRulePack()}
+            saving={false}
+            serverError={null}
+            onClose={() => {}}
+            onSubmit={() => {}}
+          />
+        </SessionProvider>
+      </QueryClientProvider>,
+    );
+
+    const rule1NoPerm = screen.getByRole('group', { name: 'Rule #1' });
+    await waitFor(() => {
+      expect(
+        within(rule1NoPerm).getByLabelText('Recommended Transform Preset'),
+      ).toBeInTheDocument();
+    });
+    expect(within(rule1NoPerm).queryByRole('button', { name: /new preset/i })).toBeNull();
+    unmount();
+
+    // 2. User with policies:author sees New Preset; revoking it live closes the open quick-create panel.
+    let updateProfile: ((updated: UserProfile) => void) | null = null;
+    function ProfileUpdater() {
+      const { applyLiveProfileUpdate } = useSession();
+      updateProfile = applyLiveProfileUpdate;
+      return null;
+    }
+
+    const queryClientWithPerm = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    const stewardWithPolicyAuthor = {
+      ...baseSession,
+      user: {
+        ...baseSession.user,
+        permissions: baseSession.user.permissions.includes('policies:author')
+          ? baseSession.user.permissions
+          : [...baseSession.user.permissions, 'policies:author' as const],
+      },
+    };
+
+    render(
+      <QueryClientProvider client={queryClientWithPerm}>
+        <SessionProvider initialSession={stewardWithPolicyAuthor}>
+          <ProfileUpdater />
+          <RulePackEditorDrawer
+            open
+            mode="edit"
+            initialPack={makeRulePack()}
+            saving={false}
+            serverError={null}
+            onClose={() => {}}
+            onSubmit={() => {}}
+          />
+        </SessionProvider>
+      </QueryClientProvider>,
+    );
+
+    const rule1WithPerm = screen.getByRole('group', { name: 'Rule #1' });
+    const newPresetBtn = within(rule1WithPerm).getByRole('button', { name: /new preset/i });
+    await user.click(newPresetBtn);
+    expect(screen.getByTestId('rule-quick-create-preset-0')).toBeInTheDocument();
+
+    // Revoke policies:author via live session update.
+    act(() => {
+      updateProfile?.({
+        ...stewardWithPolicyAuthor.user,
+        permissions: stewardWithPolicyAuthor.user.permissions.filter(
+          (p) => p !== 'policies:author',
+        ),
+      });
+    });
+
+    expect(screen.queryByTestId('rule-quick-create-preset-0')).not.toBeInTheDocument();
+    expect(within(rule1WithPerm).queryByRole('button', { name: /new preset/i })).toBeNull();
   });
 });

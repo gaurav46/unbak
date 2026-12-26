@@ -4794,6 +4794,16 @@
               "null"
             ]
           },
+          "schedules": {
+            "items": {
+              "$ref": "#/components/schemas/PipelineScheduleEntryInput"
+            },
+            "maxItems": 10,
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "sink_id": {
             "format": "uuid",
             "type": "string"

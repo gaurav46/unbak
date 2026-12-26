@@ -88,6 +88,7 @@ import type {
   TransformPresetRecord,
 } from '../api/types';
 import type { ScreenId } from '../components/AppShell';
+import { ActionGuardrailField, LowerEnvGuardrailNotice } from '../components/ActionGuardrailField';
 import { AsyncSection } from '../components/AsyncSection';
 import { ColumnPreviewDrawer } from '../components/ColumnPreviewDrawer';
 import { TransformPresetDrawer } from '../components/TransformPresetDrawer';
@@ -148,6 +149,7 @@ import {
   type ActiveSimilarityFilter,
   type RowSimilarityInfo,
 } from '../lib/columnSimilarity';
+import { useHoverFocusTooltip } from '../lib/useHoverFocusTooltip';
 import {
   asLabel,
   buildColumnRows,
@@ -160,6 +162,7 @@ import {
 import {
   formatLowerEnvBlockedHint,
   getLowerEnvForbiddenActions,
+  getPresetLowerEnvBlockReason,
   getUnionLowerEnvForbiddenActions,
 } from '../lib/lowerEnvGuardrails';
 import { diffPolicyDefinitions } from '../lib/policyDiff';
@@ -1005,7 +1008,12 @@ function BulkTableActionBar({
         </button>
       </div>
       {selectedExcludedCount > 0 && !autoIncludeExcluded && (
-        <p className="text-[11px] text-amber-800" data-testid="bulk-table-excluded-guardrail-note">
+        <p
+          role="status"
+          aria-live="polite"
+          className="text-[11px] text-amber-800"
+          data-testid="bulk-table-excluded-guardrail-note"
+        >
           {formatNumber(selectedExcludedCount)} selected{' '}
           {selectedExcludedCount === 1 ? 'table is' : 'tables are'} excluded and will be skipped
           unless &ldquo;Auto-include excluded tables&rdquo; is enabled.
@@ -1053,7 +1061,7 @@ const PolicyTableSchemaHeaderRow = memo(function PolicyTableSchemaHeaderRow({
         aria-expanded={!collapsed}
         aria-label={`${collapsed ? 'Expand' : 'Collapse'} schema ${displaySchema}`}
         onClick={() => onToggleCollapse(schemaName)}
-        className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-slate-500 hover:bg-slate-100 hover:text-slate-700"
+        className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded text-slate-500 hover:bg-slate-100 hover:text-slate-700"
       >
         {collapsed ? (
           <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
@@ -1070,6 +1078,7 @@ const PolicyTableSchemaHeaderRow = memo(function PolicyTableSchemaHeaderRow({
       />
       <button
         type="button"
+        aria-expanded={!collapsed}
         onClick={() => onToggleCollapse(schemaName)}
         className="min-w-0 flex-1 truncate text-left text-xs font-bold text-slate-800"
       >
@@ -4441,6 +4450,7 @@ interface BulkColumnActionBarProps {
   onChangeBulkKeyName: (value: string) => void;
   canApplyBulkAttributes: boolean;
   forbiddenActions?: readonly ColumnAction[];
+  bulkAlertMessage?: string | null;
   onBulkAllow: () => void;
   onBulkDeny: () => void;
   onBulkApply: () => void;
@@ -4459,12 +4469,14 @@ function BulkColumnActionBar({
   onChangeBulkKeyName,
   canApplyBulkAttributes,
   forbiddenActions = [],
+  bulkAlertMessage = null,
   onBulkAllow,
   onBulkDeny,
   onBulkApply,
   beforeApplyControls,
   extraControls,
 }: BulkColumnActionBarProps) {
+  const guardrailNoticeId = useId();
   const forbiddenSet = new Set<ColumnAction>(forbiddenActions);
   const isSelectedBulkActionForbidden = bulkAction !== UNCHANGED && forbiddenSet.has(bulkAction);
   const blockedHint = formatLowerEnvBlockedHint(forbiddenActions);
@@ -4507,28 +4519,21 @@ function BulkColumnActionBar({
           </option>
         ))}
       </Select>
-      <Select
-        aria-label="Bulk action"
-        aria-invalid={isSelectedBulkActionForbidden || undefined}
-        disabled={!editable || selectedCount === 0}
+      <ActionGuardrailField
+        ariaLabel="Bulk action"
         value={bulkAction}
-        onChange={(e) => onChangeBulkAction(e.target.value as BulkActionValue)}
-        className={`rounded-md px-2 py-1 text-xs ${
-          isSelectedBulkActionForbidden
-            ? 'border-rose-500 text-rose-900 focus:border-rose-600 focus:ring-rose-500'
-            : ''
-        }`}
-      >
-        <option value={UNCHANGED}>Keep action</option>
-        {COLUMN_ACTIONS.map((a) => {
-          const isOptionForbidden = forbiddenSet.has(a);
-          return (
-            <option key={a} value={a} disabled={isOptionForbidden}>
-              {isOptionForbidden ? `${a} (Blocked in lower-env)` : a}
-            </option>
-          );
-        })}
-      </Select>
+        actions={COLUMN_ACTIONS}
+        leadingOption={{ value: UNCHANGED, label: 'Keep action' }}
+        forbiddenSet={forbiddenSet}
+        isCurrentActionForbidden={isSelectedBulkActionForbidden}
+        disabled={!editable || selectedCount === 0}
+        onChange={(nextValue) => onChangeBulkAction(nextValue as BulkActionValue)}
+        forbiddenReason={isSelectedBulkActionForbidden ? blockedHint : null}
+        blockedHint={isSelectedBulkActionForbidden ? null : blockedHint}
+        noticeId={guardrailNoticeId}
+        renderNotice={false}
+        selectClassName="rounded-md px-2 py-1 text-xs"
+      />
       {bulkAction !== UNCHANGED && actionSupportsKeyName(bulkAction) && (
         <TextInput
           aria-label="Bulk key name"
@@ -4549,16 +4554,17 @@ function BulkColumnActionBar({
         Apply
       </button>
       {extraControls}
-      {blockedHint && (
-        <p
-          role={isSelectedBulkActionForbidden ? 'alert' : undefined}
-          className={`w-full text-[11px] ${
-            isSelectedBulkActionForbidden ? 'font-medium text-rose-800' : 'text-slate-600'
-          }`}
-        >
-          {blockedHint}
+      {bulkAlertMessage && (
+        <p role="alert" className="w-full text-[11px] font-medium text-rose-800">
+          {bulkAlertMessage}
         </p>
       )}
+      <LowerEnvGuardrailNotice
+        id={guardrailNoticeId}
+        forbiddenReason={isSelectedBulkActionForbidden && !bulkAlertMessage ? blockedHint : null}
+        blockedHint={isSelectedBulkActionForbidden ? null : blockedHint}
+        className="w-full"
+      />
     </div>
   );
 }
@@ -4640,13 +4646,15 @@ function TableRuleEditor({
   const [ruleColumn, setRuleColumn] = useState('');
   const [ruleAction, setRuleAction] = useState<ColumnAction>('null');
   const [ruleError, setRuleError] = useState<{
-    field: 'expr' | 'column';
+    field: 'expr' | 'column' | 'action';
     message: string;
   } | null>(null);
   const ruleErrorId = useId();
+  const rowOverrideGuardrailNoticeId = useId();
   const rowRuleKindSelectRef = useRef<HTMLSelectElement | null>(null);
   const rowRuleExprInputRef = useRef<HTMLInputElement | null>(null);
   const rowRuleColumnSelectRef = useRef<HTMLSelectElement | null>(null);
+  const rowRuleActionSelectRef = useRef<HTMLSelectElement | null>(null);
   const { armRemovalFocus: armRowRuleRemovalFocus, getItemRef: getRowRuleDeleteBtnRef } =
     useListRemovalFocus({
       itemCount: (rule.rows ?? []).length,
@@ -4691,6 +4699,7 @@ function TableRuleEditor({
   );
 
   const visibleNameSet = useMemo(() => new Set(visible.map((r) => r.name)), [visible]);
+  const getTableRowRule = useCallback((index: number) => visible[index]?.rule, [visible]);
   const visibleSelectedNames = useMemo(
     () => visible.filter((r) => selectedColumns.has(r.name)).map((r) => r.name),
     [visible, selectedColumns],
@@ -4859,29 +4868,42 @@ function TableRuleEditor({
     );
   };
 
-  const bulkForbiddenActions = useMemo(() => {
+  const bulkTargetClassifications = useMemo<
+    readonly (ClassificationLabel | null | undefined)[]
+  >(() => {
     if (selectedCount === 0) return [];
     if (bulkClassification !== UNCHANGED) {
-      return getLowerEnvForbiddenActions(environment, asLabel(bulkClassification));
+      return [asLabel(bulkClassification)];
     }
     const existingByName = new Map(rule.columns.map((c) => [c.column, c]));
-    return getUnionLowerEnvForbiddenActions(
-      environment,
-      visibleSelectedNames.map(
-        (name) => existingByName.get(name)?.classification ?? asLabel(catalogLabelByName.get(name)),
-      ),
+    return visibleSelectedNames.map(
+      (name) => existingByName.get(name)?.classification ?? asLabel(catalogLabelByName.get(name)),
     );
-  }, [
-    selectedCount,
-    bulkClassification,
-    environment,
-    rule.columns,
-    visibleSelectedNames,
-    catalogLabelByName,
-  ]);
+  }, [selectedCount, bulkClassification, rule.columns, visibleSelectedNames, catalogLabelByName]);
+
+  const bulkForbiddenActions = useMemo(
+    () => getUnionLowerEnvForbiddenActions(environment, bulkTargetClassifications),
+    [environment, bulkTargetClassifications],
+  );
+
+  const bulkBlockedPresetReasons = useMemo(() => {
+    const map = new Map<string, string>();
+    if (selectedCount === 0 || environment !== 'lower-env') return map;
+    for (const preset of transformPresets) {
+      const reason = getPresetLowerEnvBlockReason(environment, bulkTargetClassifications, preset);
+      if (reason) {
+        map.set(preset.id, reason);
+      }
+    }
+    return map;
+  }, [selectedCount, environment, transformPresets, bulkTargetClassifications]);
+
+  const bulkPresetBlockReason =
+    bulkPresetId !== UNCHANGED ? (bulkBlockedPresetReasons.get(bulkPresetId) ?? null) : null;
 
   const isBulkActionForbidden =
-    bulkAction !== UNCHANGED && bulkForbiddenActions.includes(bulkAction);
+    (bulkAction !== UNCHANGED && bulkForbiddenActions.includes(bulkAction)) ||
+    Boolean(bulkPresetBlockReason);
 
   const canApplyBulkAttributes =
     editable &&
@@ -4895,6 +4917,12 @@ function TableRuleEditor({
     const trimmedKey = bulkKeyName.trim();
     const chosenPreset =
       bulkPresetId !== UNCHANGED ? (presetsById.get(bulkPresetId) ?? null) : null;
+    if (
+      chosenPreset &&
+      getPresetLowerEnvBlockReason(environment, bulkTargetClassifications, chosenPreset)
+    ) {
+      return;
+    }
     const existingByName = new Map(rule.columns.map((c) => [c.column, c]));
 
     const updatedExisting = rule.columns.map((col) => {
@@ -5020,10 +5048,10 @@ function TableRuleEditor({
     }
     if (ruleKind === 'when' && rowOverrideForbiddenSet.has(ruleAction)) {
       setRuleError({
-        field: 'column',
+        field: 'action',
         message: `\`${ruleAction}\` is blocked in lower-env for ${rowOverrideClassification ?? 'this'} column.`,
       });
-      rowRuleColumnSelectRef.current?.focus();
+      rowRuleActionSelectRef.current?.focus();
       return;
     }
     setRuleError(null);
@@ -5366,12 +5394,14 @@ function TableRuleEditor({
                   onChangeBulkKeyName={setBulkKeyName}
                   canApplyBulkAttributes={canApplyBulkAttributes}
                   forbiddenActions={bulkForbiddenActions}
+                  bulkAlertMessage={bulkPresetBlockReason}
                   onBulkAllow={applyBulkAllow}
                   onBulkDeny={applyBulkDeny}
                   onBulkApply={applyBulkAttributes}
                   beforeApplyControls={
                     <QueryBackedSelect
                       aria-label="Apply preset to selected columns"
+                      aria-invalid={Boolean(bulkPresetBlockReason) || undefined}
                       isLoading={presetsQueryStatus?.isLoading}
                       error={presetsQueryStatus?.error}
                       isFetching={presetsQueryStatus?.isFetching}
@@ -5386,10 +5416,17 @@ function TableRuleEditor({
                         setBulkPresetId(next);
                         if (next !== UNCHANGED) setBulkAction(UNCHANGED);
                       }}
-                      className="rounded-md px-2 py-1 text-xs"
+                      className={`rounded-md px-2 py-1 text-xs ${
+                        bulkPresetBlockReason
+                          ? 'border-rose-500 text-rose-900 focus:border-rose-600 focus:ring-rose-500'
+                          : ''
+                      }`}
                     >
                       <option value={UNCHANGED}>Apply preset…</option>
-                      <TransformPresetOptions presets={transformPresets} />
+                      <TransformPresetOptions
+                        presets={transformPresets}
+                        disabledPresetReasons={bulkBlockedPresetReasons}
+                      />
                     </QueryBackedSelect>
                   }
                 />
@@ -5404,6 +5441,8 @@ function TableRuleEditor({
                 rowCount={visible.length}
                 estimateRowHeight={48}
                 initialRect={TABLE_GRID_INITIAL_RECT}
+                rowHeightDataKey={visible}
+                getRowRule={getTableRowRule}
                 getRow={(index): PolicyColumnGridRow | undefined => {
                   const item = visible[index];
                   if (!item) return undefined;
@@ -5659,29 +5698,24 @@ function TableRuleEditor({
                             </option>
                           ))}
                         </Select>
-                        <Select
-                          aria-label="Override action"
-                          aria-invalid={rowOverrideForbiddenSet.has(ruleAction) || undefined}
+                        <ActionGuardrailField
+                          selectRef={rowRuleActionSelectRef}
+                          ariaLabel="Override action"
                           value={ruleAction}
-                          onChange={(e) => {
-                            setRuleAction(e.target.value as ColumnAction);
+                          actions={ROW_OVERRIDE_ACTIONS}
+                          forbiddenSet={rowOverrideForbiddenSet}
+                          isCurrentActionForbidden={rowOverrideForbiddenSet.has(ruleAction)}
+                          invalid={ruleError?.field === 'action'}
+                          extraDescribedBy={ruleError?.field === 'action' ? ruleErrorId : undefined}
+                          blockedHint={rowOverrideBlockedHint}
+                          noticeId={rowOverrideGuardrailNoticeId}
+                          renderNotice={false}
+                          onChange={(nextValue) => {
+                            setRuleAction(nextValue as ColumnAction);
                             setRuleError(null);
                           }}
-                          className={`rounded-md px-2 py-1 text-xs ${
-                            rowOverrideForbiddenSet.has(ruleAction)
-                              ? 'border-rose-500 text-rose-900 focus:border-rose-600 focus:ring-rose-500'
-                              : ''
-                          }`}
-                        >
-                          {ROW_OVERRIDE_ACTIONS.map((a) => {
-                            const isOptionForbidden = rowOverrideForbiddenSet.has(a);
-                            return (
-                              <option key={a} value={a} disabled={isOptionForbidden}>
-                                {isOptionForbidden ? `${a} (Blocked in lower-env)` : a}
-                              </option>
-                            );
-                          })}
-                        </Select>
+                          selectClassName="rounded-md px-2 py-1 text-xs"
+                        />
                       </>
                     )}
                     <button
@@ -5692,8 +5726,11 @@ function TableRuleEditor({
                       Add Rule
                     </button>
                   </div>
-                  {ruleKind === 'when' && rowOverrideBlockedHint && (
-                    <p className="text-[11px] text-slate-600">{rowOverrideBlockedHint}</p>
+                  {ruleKind === 'when' && (
+                    <LowerEnvGuardrailNotice
+                      id={rowOverrideGuardrailNoticeId}
+                      blockedHint={rowOverrideBlockedHint}
+                    />
                   )}
                   <FieldError id={ruleErrorId} error={ruleError?.message} />
                 </div>
@@ -5824,6 +5861,10 @@ function AllColumnsRuleEditor({
   const announce = useLiveAnnounce();
   const filterInputRef = useRef<HTMLInputElement | null>(null);
   const similarityFilterClearRef = useRef<HTMLButtonElement | null>(null);
+  const similarityReasonTooltipId = useId();
+  const similarityTooltip = useHoverFocusTooltip({
+    itemCount: activeSimilarityFilter ? 1 : 0,
+  });
   const lastFocusedPivotVersionRef = useRef(0);
   const presetsById = useMemo(
     () => new Map(transformPresets.map((p) => [p.id, p])),
@@ -5936,6 +5977,7 @@ function AllColumnsRuleEditor({
   );
 
   const visibleRowKeySet = useMemo(() => new Set(visible.map((r) => r.rowKey)), [visible]);
+  const getAllColumnsRowRule = useCallback((index: number) => visible[index]?.rule, [visible]);
   const visibleSelectedRows = useMemo(
     () => visible.filter((r) => selectedRowKeys.has(r.rowKey)),
     [visible, selectedRowKeys],
@@ -6553,31 +6595,50 @@ function AllColumnsRuleEditor({
                 Hide preserved tables
               </label>
               {activeSimilarityFilter && (
-                <span
-                  data-testid="active-similarity-filter-chip"
-                  title={activeSimilarityFilter.matchReason}
-                  className="inline-flex items-center gap-1.5 rounded-full border border-sky-200 bg-sky-50 pl-2.5 pr-1.5 py-0.5 text-xs font-medium text-sky-900"
-                >
-                  <span>
-                    Similar to{' '}
-                    <span className="font-mono font-semibold">
-                      {activeSimilarityFilter.anchorTableKey}.
-                      {activeSimilarityFilter.anchorColumnName}
-                    </span>{' '}
-                    ({activeSimilarityFilter.matchCount})
-                  </span>
-                  <button
-                    ref={similarityFilterClearRef}
-                    type="button"
-                    aria-label="Clear similar columns filter"
-                    onClick={() => {
-                      onClearSimilarityFilter?.();
-                      restoreFocusOrFallback(filterInputRef);
-                    }}
-                    className="inline-flex h-4 w-4 items-center justify-center rounded-full text-sky-700 hover:bg-sky-200/70 hover:text-sky-950 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-sky-600 cursor-pointer"
+                <span className="relative inline-flex">
+                  <span
+                    data-testid="active-similarity-filter-chip"
+                    onMouseEnter={() => similarityTooltip.onTriggerMouseEnter(0)}
+                    onMouseLeave={() => similarityTooltip.onTriggerMouseLeave(0)}
+                    className="inline-flex items-center gap-1.5 rounded-full border border-sky-200 bg-sky-50 pl-2.5 pr-1 py-0.5 text-xs font-medium text-sky-900"
                   >
-                    <X className="h-3 w-3" aria-hidden="true" />
-                  </button>
+                    <span>
+                      Similar to{' '}
+                      <span className="font-mono font-semibold">
+                        {activeSimilarityFilter.anchorTableKey}.
+                        {activeSimilarityFilter.anchorColumnName}
+                      </span>{' '}
+                      ({activeSimilarityFilter.matchCount})
+                    </span>
+                    <button
+                      ref={similarityFilterClearRef}
+                      type="button"
+                      aria-label="Clear similar columns filter"
+                      aria-describedby={
+                        similarityTooltip.activeIndex === 0 ? similarityReasonTooltipId : undefined
+                      }
+                      onFocus={() => similarityTooltip.onTriggerFocus(0)}
+                      onBlur={() => similarityTooltip.onTriggerBlur(0)}
+                      onClick={() => {
+                        onClearSimilarityFilter?.();
+                        restoreFocusOrFallback(filterInputRef);
+                      }}
+                      className="inline-flex h-6 w-6 items-center justify-center rounded-full text-sky-700 hover:bg-sky-200/70 hover:text-sky-950 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-sky-600 cursor-pointer"
+                    >
+                      <X className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                  </span>
+                  {similarityTooltip.activeIndex === 0 && (
+                    <div
+                      id={similarityReasonTooltipId}
+                      role="tooltip"
+                      onMouseEnter={similarityTooltip.onTooltipMouseEnter}
+                      onMouseLeave={similarityTooltip.onTooltipMouseLeave}
+                      className="absolute left-0 top-full z-30 mt-1.5 w-max max-w-xs rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] font-normal text-slate-700 shadow-md"
+                    >
+                      {activeSimilarityFilter.matchReason}
+                    </div>
+                  )}
                 </span>
               )}
             </>
@@ -6650,7 +6711,12 @@ function AllColumnsRuleEditor({
           }
         />
         {selectedExcludedCount > 0 && !autoIncludeExcludedTables && (
-          <p className="text-[11px] text-amber-800" data-testid="excluded-tables-guardrail-note">
+          <p
+            role="status"
+            aria-live="polite"
+            className="text-[11px] text-amber-800"
+            data-testid="excluded-tables-guardrail-note"
+          >
             {formatNumber(selectedExcludedCount)} selected{' '}
             {selectedExcludedCount === 1 ? 'column belongs' : 'columns belong'} to excluded tables
             and will be skipped unless &ldquo;Auto-include excluded tables&rdquo; is enabled.
@@ -6658,6 +6724,8 @@ function AllColumnsRuleEditor({
         )}
         {selectedPreservedCount > 0 && (
           <p
+            role="status"
+            aria-live="polite"
             className="flex items-center gap-1.5 rounded-md border border-amber-200 bg-amber-50/70 px-2.5 py-1.5 text-[11px] font-medium text-amber-900"
             data-testid="preserved-tables-guardrail-note"
           >
@@ -6680,6 +6748,8 @@ function AllColumnsRuleEditor({
         rowCount={visible.length}
         estimateRowHeight={50}
         initialRect={ALL_COLUMNS_GRID_INITIAL_RECT}
+        rowHeightDataKey={visible}
+        getRowRule={getAllColumnsRowRule}
         getRow={(index): PolicyColumnGridRow | undefined => {
           const item = visible[index];
           if (!item) return undefined;

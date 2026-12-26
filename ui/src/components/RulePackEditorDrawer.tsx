@@ -10,6 +10,7 @@ import {
 } from 'react';
 import { QueryClientContext } from '@tanstack/react-query';
 import { AlertTriangle, Plus, RefreshCw, Sparkles, Trash2, X } from 'lucide-react';
+import { errorMessage } from '../api/client';
 import { useCreateTransformPreset, useTransformPresets } from '../api/hooks';
 import type {
   ClassificationLabel,
@@ -20,12 +21,15 @@ import type {
   CreateTransformPresetRequest,
   TransformPresetRecord,
 } from '../api/types';
+import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
+import { useOptionalSession } from '../context/SessionContext';
 import { formatClassificationLabel, formatColumnAction } from '../lib/presentation';
 import { actionSupportsKeyName, formatTransformParamsForDiff } from '../lib/transformParams';
-import { useListRemovalFocus } from '../lib/useDismissFocusRestore';
+import { useDismissFocusRestore, useListRemovalFocus } from '../lib/useDismissFocusRestore';
 import {
   ActionButton,
   Checkbox,
+  FieldError,
   FormErrorSummary,
   FormField,
   OutlinedButton,
@@ -69,7 +73,8 @@ interface QuickCreatePresetDraft {
   name: string;
   action: ColumnAction;
   key_name: string;
-  error: string | null;
+  nameError: string | null;
+  submitError: string | null;
 }
 
 function emptyQuickCreateDraft(): QuickCreatePresetDraft {
@@ -77,7 +82,8 @@ function emptyQuickCreateDraft(): QuickCreatePresetDraft {
     name: '',
     action: 'tokenize',
     key_name: '',
-    error: null,
+    nameError: null,
+    submitError: null,
   };
 }
 
@@ -262,13 +268,17 @@ export function RulePackEditorDrawer({
       canRescan={canRescan}
       onSubmitAndRescan={onSubmitAndRescan}
       presets={[]}
-      presetsLoading={false}
+      presetsLoaded={false}
+      presetsError={null}
+      presetsFetching={false}
       creatingPreset={false}
     />
   );
 }
 
 function RulePackEditorDrawerWithPresets(props: Omit<RulePackEditorDrawerProps, 'open'>) {
+  const session = useOptionalSession();
+  const canCreatePreset = session ? session.hasPermission('policies:author') : true;
   const presetsQuery = useTransformPresets(true);
   const createPresetMutation = useCreateTransformPreset();
 
@@ -276,16 +286,30 @@ function RulePackEditorDrawerWithPresets(props: Omit<RulePackEditorDrawerProps, 
     <RulePackEditorDrawerContent
       {...props}
       presets={presetsQuery.data ?? []}
-      presetsLoading={presetsQuery.isLoading}
+      presetsLoaded={presetsQuery.isSuccess}
+      presetsError={
+        presetsQuery.isError
+          ? errorMessage(presetsQuery.error, 'Could not load transform presets.')
+          : null
+      }
+      presetsFetching={presetsQuery.isFetching}
+      onRetryPresets={() => {
+        void presetsQuery.refetch();
+      }}
       creatingPreset={createPresetMutation.isPending}
-      onCreatePreset={(body) => createPresetMutation.mutateAsync(body)}
+      onCreatePreset={
+        canCreatePreset ? (body) => createPresetMutation.mutateAsync(body) : undefined
+      }
     />
   );
 }
 
 interface RulePackEditorDrawerContentProps extends Omit<RulePackEditorDrawerProps, 'open'> {
   presets: readonly TransformPresetRecord[];
-  presetsLoading: boolean;
+  presetsLoaded: boolean;
+  presetsError: string | null;
+  presetsFetching: boolean;
+  onRetryPresets?: () => void;
   creatingPreset: boolean;
   onCreatePreset?: (body: CreateTransformPresetRequest) => Promise<TransformPresetRecord>;
 }
@@ -302,18 +326,28 @@ function RulePackEditorDrawerContent({
   canRescan = false,
   onSubmitAndRescan,
   presets,
-  presetsLoading,
+  presetsLoaded,
+  presetsError,
+  presetsFetching,
+  onRetryPresets,
   creatingPreset,
   onCreatePreset,
 }: RulePackEditorDrawerContentProps) {
   const titleId = useId();
   const baseId = useId();
+  const announce = useLiveAnnounce();
   const nameInputRef = useRef<HTMLInputElement | null>(null);
   const addRuleBtnRef = useRef<HTMLButtonElement | null>(null);
   const closeButtonRef = useRef<HTMLButtonElement | null>(null);
   const cancelButtonRef = useRef<HTMLButtonElement | null>(null);
   const keepEditingButtonRef = useRef<HTMLButtonElement | null>(null);
   const shouldRestoreCancelFocusRef = useRef(false);
+  const quickCreateToggleRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const presetSelectRefs = useRef<Map<string, HTMLSelectElement>>(new Map());
+  const pendingQuickCreateFocusRef = useRef<{
+    ruleKey: string;
+    target: 'toggle' | 'select';
+  } | null>(null);
 
   const [initialRules] = useState<RuleDraft[]>(() => buildInitialDrafts(initialPack));
   const [name, setName] = useState(initialPack?.name ?? '');
@@ -380,6 +414,31 @@ function RulePackEditorDrawerContent({
       ? latestPack.updated_at
       : null;
   const showStaleBanner = !saving && staleToken !== null && dismissedStaleToken !== staleToken;
+
+  const armStaleBannerFocusRestore = useDismissFocusRestore({
+    isVisible: showStaleBanner,
+    returnFocusRef: nameInputRef,
+    fallbackRef: closeButtonRef,
+    fallbackToMainContent: false,
+  });
+
+  useEffect(() => {
+    if (quickCreateRuleKey !== null || creatingPreset) return;
+    const pending = pendingQuickCreateFocusRef.current;
+    if (!pending) return;
+    pendingQuickCreateFocusRef.current = null;
+
+    const targetElement =
+      pending.target === 'select'
+        ? presetSelectRefs.current.get(pending.ruleKey)
+        : quickCreateToggleRefs.current.get(pending.ruleKey);
+
+    for (const element of [targetElement, closeButtonRef.current]) {
+      if (!element || !element.isConnected || element.disabled) continue;
+      element.focus();
+      if (document.activeElement === element) return;
+    }
+  }, [quickCreateRuleKey, creatingPreset]);
 
   useEffect(() => {
     if (effectiveConfirmingDiscard) {
@@ -519,12 +578,14 @@ function RulePackEditorDrawerContent({
     });
     setRules((prev) => (prev.length > 1 ? prev.filter((r) => r.key !== key) : prev));
     if (quickCreateRuleKey === key) {
+      pendingQuickCreateFocusRef.current = null;
       setQuickCreateRuleKey(null);
       setQuickCreateDraft(emptyQuickCreateDraft());
     }
   };
 
   const handleToggleQuickCreate = (ruleKey: string) => {
+    pendingQuickCreateFocusRef.current = null;
     if (quickCreateRuleKey === ruleKey) {
       setQuickCreateRuleKey(null);
       setQuickCreateDraft(emptyQuickCreateDraft());
@@ -534,17 +595,28 @@ function RulePackEditorDrawerContent({
     }
   };
 
+  const handleCancelQuickCreate = (ruleKey: string) => {
+    pendingQuickCreateFocusRef.current = { ruleKey, target: 'toggle' };
+    setQuickCreateRuleKey(null);
+    setQuickCreateDraft(emptyQuickCreateDraft());
+  };
+
   const handleQuickCreateSave = async (ruleKey: string) => {
     if (!onCreatePreset || creatingPreset) return;
     const trimmedName = quickCreateDraft.name.trim();
     if (!trimmedName) {
-      setQuickCreateDraft((prev) => ({ ...prev, error: 'Preset name is required.' }));
+      setQuickCreateDraft((prev) => ({
+        ...prev,
+        nameError: 'Preset name is required.',
+        submitError: null,
+      }));
+      focusFieldById(`${baseId}-${ruleKey}-quick-preset-name`);
       return;
     }
     const keyName = actionSupportsKeyName(quickCreateDraft.action)
       ? quickCreateDraft.key_name.trim() || null
       : null;
-    setQuickCreateDraft((prev) => ({ ...prev, error: null }));
+    setQuickCreateDraft((prev) => ({ ...prev, nameError: null, submitError: null }));
     try {
       const created = await onCreatePreset({
         name: trimmedName,
@@ -554,18 +626,22 @@ function RulePackEditorDrawerContent({
         transform_params: null,
       });
       setLocalCreatedPresets((prev) => [...prev, created]);
-      updateRule(ruleKey, { recommended_preset_id: created.id });
+      updateRule(ruleKey, { recommended_preset_id: created.id }, `${baseId}-${ruleKey}-preset`);
+      announce(`Preset "${created.name}" created and bound.`);
+      pendingQuickCreateFocusRef.current = { ruleKey, target: 'select' };
       setQuickCreateRuleKey(null);
       setQuickCreateDraft(emptyQuickCreateDraft());
     } catch (err: unknown) {
       const message =
         err instanceof Error && err.message ? err.message : 'Failed to create transform preset.';
-      setQuickCreateDraft((prev) => ({ ...prev, error: message }));
+      setQuickCreateDraft((prev) => ({ ...prev, submitError: message }));
     }
   };
 
   const handleReloadLatest = () => {
     if (!latestPack) return;
+    armStaleBannerFocusRestore();
+    pendingQuickCreateFocusRef.current = null;
     const nextDrafts = buildInitialDrafts(latestPack);
     setName(latestPack.name);
     setVersion(latestPack.version);
@@ -678,8 +754,20 @@ function RulePackEditorDrawerContent({
         );
         ruleValid = false;
       }
+      const trimmedPresetId = draft.recommended_preset_id.trim();
+      if (
+        presetsLoaded &&
+        presetsError === null &&
+        trimmedPresetId &&
+        !presetById.has(trimmedPresetId)
+      ) {
+        recordFieldError(
+          `${rulePrefix}-preset`,
+          `${ruleRef}: selected transform preset is no longer available. Choose another preset or clear the selection.`,
+        );
+        ruleValid = false;
+      }
       if (ruleValid) {
-        const trimmedPresetId = draft.recommended_preset_id.trim();
         parsedRules.push({
           id: ruleId,
           description: draft.description.trim(),
@@ -866,7 +954,10 @@ function RulePackEditorDrawerContent({
             )}
             <button
               type="button"
-              onClick={() => setDismissedStaleToken(staleToken)}
+              onClick={() => {
+                armStaleBannerFocusRestore();
+                setDismissedStaleToken(staleToken);
+              }}
               className="rounded-md px-1.5 py-1 text-xs font-semibold text-amber-900 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-700"
             >
               Dismiss
@@ -1085,13 +1176,20 @@ function RulePackEditorDrawerContent({
                 </div>
 
                 {(() => {
+                  const presetFieldId = `${rulePrefix}-preset`;
+                  const presetFieldError = fieldErrors[presetFieldId];
                   const selectedPresetId = rule.recommended_preset_id.trim();
                   const selectedPreset = selectedPresetId
                     ? presetById.get(selectedPresetId)
                     : undefined;
                   const isMissingPreset =
-                    Boolean(selectedPresetId) && !presetsLoading && !selectedPreset;
-                  const isQuickCreateOpen = quickCreateRuleKey === rule.key;
+                    Boolean(selectedPresetId) &&
+                    presetsLoaded &&
+                    presetsError === null &&
+                    !selectedPreset;
+                  const hasUnresolvedPreset = Boolean(selectedPresetId) && !selectedPreset;
+                  const isQuickCreateOpen =
+                    Boolean(onCreatePreset) && quickCreateRuleKey === rule.key;
                   const paramSummary = selectedPreset
                     ? formatTransformParamsForDiff(selectedPreset.transform_params)
                     : [];
@@ -1099,35 +1197,60 @@ function RulePackEditorDrawerContent({
                   return (
                     <div className="min-w-0 rounded-lg border border-slate-200 bg-white p-3 space-y-2.5">
                       <label
-                        htmlFor={`${rulePrefix}-preset`}
+                        htmlFor={presetFieldId}
                         className="block text-xs font-semibold text-slate-800"
                       >
                         Recommended Transform Preset
                       </label>
                       <div className="flex min-w-0 items-center gap-2">
                         <Select
-                          id={`${rulePrefix}-preset`}
+                          ref={(node) => {
+                            if (node) {
+                              presetSelectRefs.current.set(rule.key, node);
+                            } else {
+                              presetSelectRefs.current.delete(rule.key);
+                            }
+                          }}
+                          id={presetFieldId}
                           value={rule.recommended_preset_id}
+                          invalid={Boolean(presetFieldError)}
+                          aria-describedby={presetFieldError ? `${presetFieldId}-error` : undefined}
                           onChange={(e) =>
-                            updateRule(rule.key, { recommended_preset_id: e.target.value })
+                            updateRule(
+                              rule.key,
+                              { recommended_preset_id: e.target.value },
+                              presetFieldId,
+                            )
                           }
                           className="min-w-0 flex-1 rounded-lg px-2.5 py-1.5 text-xs"
                           disabled={saving || creatingPreset}
                         >
                           <option value="">None (use sensitivity label default)</option>
-                          {isMissingPreset && (
+                          {hasUnresolvedPreset && (
                             <option value={selectedPresetId}>
-                              Unavailable preset ({selectedPresetId.slice(0, 8)}…)
+                              {isMissingPreset
+                                ? `Unavailable preset (${selectedPresetId.slice(0, 8)}…)`
+                                : `Saved preset (${selectedPresetId.slice(0, 8)}…)`}
                             </option>
                           )}
                           <TransformPresetOptions presets={availablePresets} />
                         </Select>
                         {onCreatePreset && (
                           <OutlinedButton
+                            ref={(node) => {
+                              if (node) {
+                                quickCreateToggleRefs.current.set(rule.key, node);
+                              } else {
+                                quickCreateToggleRefs.current.delete(rule.key);
+                              }
+                            }}
                             type="button"
                             onClick={() => handleToggleQuickCreate(rule.key)}
                             disabled={saving || creatingPreset}
                             aria-expanded={isQuickCreateOpen}
+                            aria-controls={
+                              isQuickCreateOpen ? `${rulePrefix}-quick-create-panel` : undefined
+                            }
                             className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-xs font-semibold"
                           >
                             <Plus className="h-3.5 w-3.5" aria-hidden="true" />
@@ -1135,6 +1258,41 @@ function RulePackEditorDrawerContent({
                           </OutlinedButton>
                         )}
                       </div>
+
+                      <FieldError id={`${presetFieldId}-error`} error={presetFieldError} />
+
+                      {presetsError && (
+                        <div
+                          role="alert"
+                          data-testid={`rule-preset-error-${index}`}
+                          className="flex items-center justify-between gap-2 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-2 text-[11px] text-rose-900"
+                        >
+                          <div className="flex min-w-0 items-start gap-2">
+                            <AlertTriangle
+                              className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-600"
+                              aria-hidden="true"
+                            />
+                            <span className="min-w-0 leading-snug">
+                              Could not load transform presets.
+                              {selectedPresetId ? ' Your saved preset binding is preserved.' : ''}
+                            </span>
+                          </div>
+                          {onRetryPresets && (
+                            <OutlinedButton
+                              type="button"
+                              onClick={onRetryPresets}
+                              disabled={saving || presetsFetching}
+                              className="inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold"
+                            >
+                              <RefreshCw
+                                className={`h-3 w-3 ${presetsFetching ? 'animate-spin' : ''}`}
+                                aria-hidden="true"
+                              />
+                              {presetsFetching ? 'Retrying…' : 'Retry'}
+                            </OutlinedButton>
+                          )}
+                        </div>
+                      )}
 
                       {selectedPreset && (
                         <div
@@ -1161,7 +1319,7 @@ function RulePackEditorDrawerContent({
                         </div>
                       )}
 
-                      {isMissingPreset && (
+                      {isMissingPreset && !presetFieldError && (
                         <div
                           role="alert"
                           className="rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-900"
@@ -1173,6 +1331,7 @@ function RulePackEditorDrawerContent({
 
                       {isQuickCreateOpen && (
                         <div
+                          id={`${rulePrefix}-quick-create-panel`}
                           data-testid={`rule-quick-create-preset-${index}`}
                           className="rounded-lg border border-slate-200 bg-slate-50/70 p-3 space-y-2.5"
                         >
@@ -1180,38 +1339,33 @@ function RulePackEditorDrawerContent({
                             Quick-Create Preset
                           </div>
 
-                          {quickCreateDraft.error && (
-                            <div
-                              role="alert"
-                              className="rounded-md border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] text-rose-800"
-                            >
-                              {quickCreateDraft.error}
-                            </div>
-                          )}
+                          <FormErrorSummary error={quickCreateDraft.submitError} />
 
-                          <div>
-                            <label
-                              htmlFor={`${rulePrefix}-quick-preset-name`}
-                              className="block text-[11px] font-semibold text-slate-700"
-                            >
-                              Preset Name
-                            </label>
-                            <TextInput
-                              id={`${rulePrefix}-quick-preset-name`}
-                              type="text"
-                              value={quickCreateDraft.name}
-                              onChange={(e) =>
-                                setQuickCreateDraft((prev) => ({
-                                  ...prev,
-                                  name: e.target.value,
-                                  error: null,
-                                }))
-                              }
-                              placeholder="e.g. Tokenize Clinical MRN"
-                              className="mt-1 w-full rounded-lg px-2.5 py-1.5 text-xs"
-                              disabled={creatingPreset}
-                            />
-                          </div>
+                          <FormField
+                            id={`${rulePrefix}-quick-preset-name`}
+                            label="Preset Name"
+                            labelClassName="block text-[11px] font-semibold text-slate-700"
+                            error={quickCreateDraft.nameError}
+                          >
+                            {(controlProps) => (
+                              <TextInput
+                                {...controlProps}
+                                type="text"
+                                value={quickCreateDraft.name}
+                                onChange={(e) =>
+                                  setQuickCreateDraft((prev) => ({
+                                    ...prev,
+                                    name: e.target.value,
+                                    nameError: null,
+                                    submitError: null,
+                                  }))
+                                }
+                                placeholder="e.g. Tokenize Clinical MRN"
+                                className="mt-1 w-full rounded-lg px-2.5 py-1.5 text-xs"
+                                disabled={creatingPreset}
+                              />
+                            )}
+                          </FormField>
 
                           <div
                             className={`grid gap-2 ${
@@ -1238,7 +1392,7 @@ function RulePackEditorDrawerContent({
                                     key_name: actionSupportsKeyName(nextAction)
                                       ? prev.key_name
                                       : '',
-                                    error: null,
+                                    submitError: null,
                                   }));
                                 }}
                                 className="mt-1 w-full rounded-lg px-2.5 py-1.5 text-xs"
@@ -1268,7 +1422,7 @@ function RulePackEditorDrawerContent({
                                     setQuickCreateDraft((prev) => ({
                                       ...prev,
                                       key_name: e.target.value,
-                                      error: null,
+                                      submitError: null,
                                     }))
                                   }
                                   placeholder="patient-token-key"
@@ -1282,7 +1436,7 @@ function RulePackEditorDrawerContent({
                           <div className="flex items-center justify-end gap-2 pt-0.5">
                             <OutlinedButton
                               type="button"
-                              onClick={() => handleToggleQuickCreate(rule.key)}
+                              onClick={() => handleCancelQuickCreate(rule.key)}
                               disabled={creatingPreset}
                               className="rounded-lg px-2.5 py-1 text-xs font-medium"
                             >

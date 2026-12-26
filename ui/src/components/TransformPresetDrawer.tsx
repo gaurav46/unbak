@@ -51,12 +51,14 @@ import type {
 } from '../api/types';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useSession } from '../context/SessionContext';
+import { ActionGuardrailField } from './ActionGuardrailField';
 import { diffPathRules } from '../lib/policyDiff';
 import {
   formatLowerEnvBlockedHint,
   getLowerEnvForbiddenActionReason,
   getLowerEnvForbiddenActions,
   getLowerEnvRecommendedSafeAction,
+  getPresetLowerEnvBlockReason,
 } from '../lib/lowerEnvGuardrails';
 import { POLICY_COLUMN_ACTIONS, POLICY_ROW_OVERRIDE_ACTIONS } from '../lib/policyJson';
 import { isModifiedClick, serializeRoute } from '../lib/router';
@@ -316,6 +318,9 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
   const editPresetButtonRef = useRef<HTMLButtonElement | null>(null);
   const addPathRuleButtonRef = useRef<HTMLButtonElement | null>(null);
   const addRegexRuleButtonRef = useRef<HTMLButtonElement | null>(null);
+  const prevRegexSampleBtnRef = useRef<HTMLButtonElement | null>(null);
+  const nextRegexSampleBtnRef = useRef<HTMLButtonElement | null>(null);
+  const pendingRegexPagerFocusRef = useRef<'prev' | 'next' | null>(null);
   const predicateInputId = useId();
   const presetSelectId = useId();
   const presetNameInputId = useId();
@@ -400,6 +405,21 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     () => (isOverrideMode ? presets.filter((p) => p.action !== 'drop') : presets),
     [isOverrideMode, presets],
   );
+  const blockedPresetReasons = useMemo(() => {
+    const map = new Map<string, string>();
+    if (environment !== 'lower-env') return map;
+    for (const preset of availablePresets) {
+      const reason = getPresetLowerEnvBlockReason(
+        environment,
+        effectiveRule.classification,
+        preset,
+      );
+      if (reason) {
+        map.set(preset.id, reason);
+      }
+    }
+    return map;
+  }, [availablePresets, environment, effectiveRule.classification]);
 
   const { hasPermission } = useSession();
   const announce = useLiveAnnounce();
@@ -456,6 +476,9 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
         : null,
     [effectiveRule.preset_id, availablePresets],
   );
+  const activePresetBlockReason = activePreset
+    ? (blockedPresetReasons.get(activePreset.id) ?? null)
+    : null;
   const effectiveConfirmingDelete =
     isConfirmingDelete && Boolean(activePreset && !activePreset.built_in && canAuthor && editable);
 
@@ -697,6 +720,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     columnRule: effectivePreviewColumnRule,
     linkedColumns: linkedPreviewColumns,
     rowRuleIndex: conditionalOverride ? conditionalOverride.rowRuleIndex : null,
+    // Docked mode delegates live preview queries to the adjacent TablePreviewPanel, which drives `previewStatus`.
     enabled: canPreview && !docked,
   });
   const previewStatusMessage = useMemo(() => {
@@ -764,6 +788,13 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     }
     const chosen = availablePresets.find((p) => p.id === presetId);
     if (!chosen) return;
+    const blockReason =
+      blockedPresetReasons.get(chosen.id) ??
+      getPresetLowerEnvBlockReason(environment, effectiveRule.classification, chosen);
+    if (blockReason) {
+      setPresetError(blockReason);
+      return;
+    }
     const nextAction = chosen.action;
     const nextTransformParams = applyPresetTransformParams(
       nextAction,
@@ -1182,6 +1213,17 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
   const clampedRegexSampleIndex =
     totalRegexSamples > 0 ? Math.min(regexSampleIndex, totalRegexSamples - 1) : 0;
 
+  useEffect(() => {
+    const target = pendingRegexPagerFocusRef.current;
+    if (!target) return;
+    pendingRegexPagerFocusRef.current = null;
+    if (target === 'next' && clampedRegexSampleIndex < totalRegexSamples - 1) {
+      nextRegexSampleBtnRef.current?.focus();
+    } else if (target === 'prev' && clampedRegexSampleIndex > 0) {
+      prevRegexSampleBtnRef.current?.focus();
+    }
+  }, [clampedRegexSampleIndex, totalRegexSamples]);
+
   const drawerHeader = (
     <div className="flex items-start justify-between gap-3 border-b border-slate-200 px-5 py-4">
       <div className="min-w-0">
@@ -1268,6 +1310,8 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
           <div className="flex items-center justify-between gap-2 border-t border-slate-200 bg-slate-50 px-5 py-3 text-xs text-slate-600 rounded-b-xl">
             <span
               data-testid="drawer-preview-status"
+              role="status"
+              aria-live="polite"
               className={`inline-flex items-center gap-1.5 font-medium ${
                 previewStatus === 'error'
                   ? 'text-amber-900'
@@ -1363,10 +1407,18 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                       data-testid="regex-preview-pager"
                     >
                       <button
+                        ref={prevRegexSampleBtnRef}
                         type="button"
                         aria-label="Previous sample"
                         disabled={clampedRegexSampleIndex <= 0}
-                        onClick={() => setRegexSampleIndex((i) => Math.max(0, i - 1))}
+                        onClick={() => {
+                          const nextIndex = Math.max(0, clampedRegexSampleIndex - 1);
+                          if (nextIndex === 0 && totalRegexSamples > 1) {
+                            pendingRegexPagerFocusRef.current = 'next';
+                          }
+                          setRegexSampleIndex(nextIndex);
+                          announce(`Showing sample ${nextIndex + 1} of ${totalRegexSamples}`);
+                        }}
                         className="rounded p-0.5 text-slate-500 hover:bg-slate-100 hover:text-slate-800 disabled:opacity-35"
                       >
                         <ChevronLeft className="h-3.5 w-3.5" aria-hidden="true" />
@@ -1375,12 +1427,21 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                         Sample {clampedRegexSampleIndex + 1} of {totalRegexSamples}
                       </span>
                       <button
+                        ref={nextRegexSampleBtnRef}
                         type="button"
                         aria-label="Next sample"
                         disabled={clampedRegexSampleIndex >= totalRegexSamples - 1}
-                        onClick={() =>
-                          setRegexSampleIndex((i) => Math.min(totalRegexSamples - 1, i + 1))
-                        }
+                        onClick={() => {
+                          const nextIndex = Math.min(
+                            totalRegexSamples - 1,
+                            clampedRegexSampleIndex + 1,
+                          );
+                          if (nextIndex === totalRegexSamples - 1 && totalRegexSamples > 1) {
+                            pendingRegexPagerFocusRef.current = 'prev';
+                          }
+                          setRegexSampleIndex(nextIndex);
+                          announce(`Showing sample ${nextIndex + 1} of ${totalRegexSamples}`);
+                        }}
                         className="rounded p-0.5 text-slate-500 hover:bg-slate-100 hover:text-slate-800 disabled:opacity-35"
                       >
                         <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
@@ -1903,13 +1964,21 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                 </p>
               ) : undefined
             }
+            aria-invalid={Boolean(activePresetBlockReason) || undefined}
             disabled={!editable}
             value={effectiveRule.preset_id ?? ''}
             onChange={(e) => handlePresetChange(e.target.value)}
-            className="flex-1 min-w-0 rounded-md px-2.5 py-1.5 text-xs"
+            className={`flex-1 min-w-0 rounded-md px-2.5 py-1.5 text-xs ${
+              activePresetBlockReason
+                ? 'border-rose-500 text-rose-900 focus:border-rose-600 focus:ring-rose-500'
+                : ''
+            }`}
           >
             <option value="">Custom / no preset</option>
-            <TransformPresetOptions presets={availablePresets} />
+            <TransformPresetOptions
+              presets={availablePresets}
+              disabledPresetReasons={blockedPresetReasons}
+            />
           </QueryBackedSelect>
           {canAuthor && editable && (
             <OutlinedButton
@@ -1977,7 +2046,25 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
           </div>
         )}
 
-        {presetError && !presetFormMode && (
+        {activePresetBlockReason && (
+          <div
+            role="alert"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] font-medium text-rose-800"
+          >
+            <span className="min-w-0 flex-1">{activePresetBlockReason}</span>
+            {editable && (
+              <button
+                type="button"
+                onClick={() => handleActionChange(safeReplacementAction)}
+                className="shrink-0 rounded-md border border-indigo-600 bg-white px-2 py-0.5 text-[11px] font-medium text-indigo-700 hover:bg-indigo-50 whitespace-nowrap"
+              >
+                Use {safeReplacementAction}
+              </button>
+            )}
+          </div>
+        )}
+
+        {presetError && !presetFormMode && presetError !== activePresetBlockReason && (
           <p role="alert" className="text-xs text-rose-700">
             {presetError}
           </p>
@@ -2076,50 +2163,25 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
       </div>
 
       {/* Action */}
-      <div className="space-y-1.5">
-        <label htmlFor={actionSelectId} className="block text-xs font-medium text-slate-700">
-          Action
-        </label>
-        <div className="flex items-center gap-2">
-          <Select
-            id={actionSelectId}
-            aria-invalid={isCurrentActionForbidden || undefined}
-            disabled={!editable}
-            value={effectiveRule.action}
-            onChange={(e) => handleActionChange(e.target.value as ColumnAction)}
-            className={`min-w-0 flex-1 rounded-md px-2.5 py-1.5 text-xs ${
-              isCurrentActionForbidden
-                ? 'border-rose-500 text-rose-900 focus:border-rose-600 focus:ring-rose-500'
-                : ''
-            }`}
-          >
-            {availableActions.map((a) => {
-              const isOptionForbidden = lowerEnvForbiddenSet.has(a);
-              return (
-                <option key={a} value={a} disabled={isOptionForbidden}>
-                  {isOptionForbidden ? `${a} (Blocked in lower-env)` : a}
-                </option>
-              );
-            })}
-          </Select>
-          {isCurrentActionForbidden && editable && (
-            <button
-              type="button"
-              onClick={() => handleActionChange(safeReplacementAction)}
-              className="shrink-0 rounded-md border border-indigo-600 bg-white px-2.5 py-1.5 text-xs font-medium text-indigo-700 hover:bg-indigo-50 whitespace-nowrap"
-            >
-              Use {safeReplacementAction}
-            </button>
-          )}
-        </div>
-        {forbiddenActionReason ? (
-          <p role="alert" className="text-[11px] font-medium text-rose-800">
-            {forbiddenActionReason}
-          </p>
-        ) : blockedActionsHint ? (
-          <p className="text-[11px] text-slate-600">{blockedActionsHint}</p>
-        ) : null}
-      </div>
+      <ActionGuardrailField
+        id={actionSelectId}
+        label="Action"
+        value={effectiveRule.action}
+        actions={availableActions}
+        forbiddenSet={lowerEnvForbiddenSet}
+        isCurrentActionForbidden={isCurrentActionForbidden}
+        disabled={!editable}
+        onChange={(nextValue) => handleActionChange(nextValue as ColumnAction)}
+        safeReplacementAction={safeReplacementAction}
+        showQuickFix={editable}
+        onApplySafeReplacement={handleActionChange}
+        forbiddenReason={forbiddenActionReason}
+        blockedHint={blockedActionsHint}
+        containerClassName="space-y-1.5"
+        controlRowClassName="flex items-center gap-2"
+        selectClassName="min-w-0 flex-1 rounded-md px-2.5 py-1.5 text-xs"
+        quickFixButtonClassName="px-2.5 py-1.5 text-xs"
+      />
 
       {/* Key name (tokenize, fake, date_shift, consistent character_scramble) */}
       {actionSupportsKeyName(effectiveRule.action, params) && (
@@ -2289,8 +2351,8 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                 In <span className="font-mono">lower-env</span>,{' '}
                 <span className="font-mono">{effectiveRule.classification}</span> columns block{' '}
                 {isLowerEnvSecret
-                  ? 'keep, cast, redact, and generalize leaf actions.'
-                  : 'keep, cast, and generalize leaf actions (redact keep_last is capped at 4).'}
+                  ? 'keep, cast, redact, generalize, and noise leaf actions.'
+                  : 'keep, cast, generalize, and noise leaf actions (redact keep_last is capped at 4).'}
               </p>
             )}
           </div>

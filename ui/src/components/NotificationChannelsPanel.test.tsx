@@ -1970,4 +1970,688 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
       payload_properties: [{ key: 'title', value_template: '{event_kind}: {summary}' }],
     });
   });
+
+  it('links custom header and payload property row errors via aria-invalid and aria-describedby', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'security');
+    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+    const formRegion = await screen.findByRole('region', { name: /new alert channel/i });
+
+    await user.click(within(formRegion).getByRole('button', { name: /generic https/i }));
+    const nameInput = within(formRegion).getByLabelText(/^name$/i);
+    await user.click(nameInput);
+    await user.paste('Webhook Error Links');
+    const urlInput = within(formRegion).getByLabelText(/endpoint url/i);
+    await user.click(urlInput);
+    await user.paste('https://hooks.example.com/errors');
+
+    // 1. Failing header name links error to name input
+    await user.click(within(formRegion).getByRole('button', { name: /add header/i }));
+    await user.click(within(formRegion).getByRole('button', { name: /save channel/i }));
+
+    const headerName = within(formRegion).getByLabelText(/custom header 1 name/i);
+    const headerValue = within(formRegion).getByLabelText(/custom header 1 value$/i);
+    const nameErrorId = headerName.getAttribute('aria-describedby');
+    expect(headerName).toHaveAttribute('aria-invalid', 'true');
+    expect(nameErrorId).toBeTruthy();
+    expect(document.getElementById(nameErrorId!)).toHaveTextContent(/header name is required/i);
+    expect(headerValue).not.toHaveAttribute('aria-invalid', 'true');
+
+    // 2. Failing plain header value links error to value input
+    await user.click(headerName);
+    await user.paste('X-Custom-Token');
+    await user.click(within(formRegion).getByRole('button', { name: /save channel/i }));
+
+    const valueErrorId = headerValue.getAttribute('aria-describedby');
+    expect(headerName).not.toHaveAttribute('aria-invalid', 'true');
+    expect(headerValue).toHaveAttribute('aria-invalid', 'true');
+    expect(valueErrorId).toBeTruthy();
+    expect(document.getElementById(valueErrorId!)).toHaveTextContent(
+      /enter a value for header "x-custom-token"/i,
+    );
+
+    // 3. Failing secret header links error to secret select
+    await user.selectOptions(
+      within(formRegion).getByLabelText(/custom header 1 value source/i),
+      'secret',
+    );
+    await user.click(within(formRegion).getByRole('button', { name: /save channel/i }));
+
+    const headerSecret = within(formRegion).getByLabelText(/custom header 1 secret/i);
+    const secretErrorId = headerSecret.getAttribute('aria-describedby');
+    expect(headerSecret).toHaveAttribute('aria-invalid', 'true');
+    expect(secretErrorId).toBeTruthy();
+    expect(document.getElementById(secretErrorId!)).toHaveTextContent(
+      /select a webhook_signing secret/i,
+    );
+
+    // 4. Failing secret header prefix links error to prefix input
+    await user.selectOptions(headerSecret, SECRET_PAGERDUTY_WEBHOOK);
+    const headerPrefix = within(formRegion).getByLabelText(/custom header 1 value prefix/i);
+    await user.click(headerPrefix);
+    await user.paste('Bearer\u0007 ');
+    await user.click(within(formRegion).getByRole('button', { name: /save channel/i }));
+
+    const prefixErrorId = headerPrefix.getAttribute('aria-describedby');
+    expect(headerSecret).not.toHaveAttribute('aria-invalid', 'true');
+    expect(headerPrefix).toHaveAttribute('aria-invalid', 'true');
+    expect(prefixErrorId).toBeTruthy();
+    expect(document.getElementById(prefixErrorId!)).toHaveTextContent(
+      /prefix must not contain control characters/i,
+    );
+
+    // Fix prefix so header passes, then verify payload property key error link
+    await user.clear(headerPrefix);
+    await user.click(headerPrefix);
+    await user.paste('Bearer ');
+
+    await user.click(within(formRegion).getByRole('tab', { name: /message body/i }));
+    await user.click(within(formRegion).getByRole('button', { name: /custom properties/i }));
+    const propKey = within(formRegion).getByLabelText(/property 1 json key/i);
+    await user.clear(propKey);
+    await user.click(within(formRegion).getByRole('button', { name: /save channel/i }));
+
+    const propErrorId = propKey.getAttribute('aria-describedby');
+    expect(propKey).toHaveAttribute('aria-invalid', 'true');
+    expect(propErrorId).toBeTruthy();
+    expect(document.getElementById(propErrorId!)).toHaveTextContent(
+      /json property key is required/i,
+    );
+  });
+
+  it('defers cross-tab validation focus on Save channel and Send test until the target tab mounts', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'security');
+    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+    const formRegion = await screen.findByRole('region', { name: /new alert channel/i });
+
+    await user.click(within(formRegion).getByRole('button', { name: /generic https/i }));
+    const nameInput = within(formRegion).getByLabelText(/^name$/i);
+    await user.click(nameInput);
+    await user.paste('Cross Tab Focus Hook');
+    const urlInput = within(formRegion).getByLabelText(/endpoint url/i);
+    await user.click(urlInput);
+    await user.paste('http://insecure.example.com/hook');
+
+    // Switch to Message Body tab and submit -> switches to Settings & Headers and focuses URL
+    await user.click(within(formRegion).getByRole('tab', { name: /message body/i }));
+    await user.click(within(formRegion).getByRole('button', { name: /save channel/i }));
+
+    await waitFor(() => {
+      expect(within(formRegion).getByLabelText(/endpoint url/i)).toHaveFocus();
+    });
+
+    // Fix URL, add header with missing value, switch to Message Body, click Send test -> focuses header value
+    const mountedUrlInput = within(formRegion).getByLabelText(/endpoint url/i);
+    await user.clear(mountedUrlInput);
+    await user.click(mountedUrlInput);
+    await user.paste('https://hooks.example.com/cross-tab');
+    await user.click(within(formRegion).getByRole('button', { name: /add header/i }));
+    const headerName = within(formRegion).getByLabelText(/custom header 1 name/i);
+    await user.click(headerName);
+    await user.paste('X-Api-Key');
+
+    await user.click(within(formRegion).getByRole('tab', { name: /message body/i }));
+    await user.click(within(formRegion).getByRole('button', { name: /send test/i }));
+
+    await waitFor(() => {
+      expect(within(formRegion).getByLabelText(/custom header 1 value$/i)).toHaveFocus();
+    });
+
+    // Fix header value, create invalid property on Message Body, return to Settings & Headers, test Save & Send test
+    const headerValue = within(formRegion).getByLabelText(/custom header 1 value$/i);
+    await user.click(headerValue);
+    await user.paste('token-123');
+
+    await user.click(within(formRegion).getByRole('tab', { name: /message body/i }));
+    await user.click(within(formRegion).getByRole('button', { name: /custom properties/i }));
+    await user.clear(within(formRegion).getByLabelText(/property 1 json key/i));
+
+    await user.click(within(formRegion).getByRole('tab', { name: /settings & headers/i }));
+    await user.click(within(formRegion).getByRole('button', { name: /save channel/i }));
+    await waitFor(() => {
+      expect(within(formRegion).getByLabelText(/property 1 json key/i)).toHaveFocus();
+    });
+
+    await user.click(within(formRegion).getByRole('tab', { name: /settings & headers/i }));
+    await user.click(within(formRegion).getByRole('button', { name: /send test/i }));
+    await waitFor(() => {
+      expect(within(formRegion).getByLabelText(/property 1 json key/i)).toHaveFocus();
+    });
+  });
+
+  it('preserves focus via useFocusHandoff when removing custom header and payload property rows', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'security');
+    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+    const formRegion = await screen.findByRole('region', { name: /new alert channel/i });
+
+    await user.click(within(formRegion).getByRole('button', { name: /generic https/i }));
+
+    // Add 3 custom headers
+    const addHeaderBtn = within(formRegion).getByRole('button', { name: /add header/i });
+    await user.click(addHeaderBtn);
+    await user.click(addHeaderBtn);
+    await user.click(addHeaderBtn);
+
+    const h1 = within(formRegion).getByLabelText(/custom header 1 name/i);
+    await user.click(h1);
+    await user.paste('X-First');
+    const h2 = within(formRegion).getByLabelText(/custom header 2 name/i);
+    await user.click(h2);
+    await user.paste('X-Second');
+    const h3 = within(formRegion).getByLabelText(/custom header 3 name/i);
+    await user.click(h3);
+    await user.paste('X-Third');
+
+    // Remove middle -> focus moves to next row (X-Third)
+    await user.click(within(formRegion).getByRole('button', { name: /remove header x-second/i }));
+    await waitFor(() => {
+      expect(within(formRegion).getByLabelText(/custom header 2 name/i)).toHaveValue('X-Third');
+      expect(within(formRegion).getByLabelText(/custom header 2 name/i)).toHaveFocus();
+    });
+
+    // Remove last -> focus moves to previous row (X-First)
+    await user.click(within(formRegion).getByRole('button', { name: /remove header x-third/i }));
+    await waitFor(() => {
+      expect(within(formRegion).getByLabelText(/custom header 1 name/i)).toHaveValue('X-First');
+      expect(within(formRegion).getByLabelText(/custom header 1 name/i)).toHaveFocus();
+    });
+
+    // Remove last remaining -> focus moves to Add header button
+    await user.click(within(formRegion).getByRole('button', { name: /remove header x-first/i }));
+    await waitFor(() => {
+      expect(addHeaderBtn).toHaveFocus();
+    });
+
+    // Payload properties handoff: next -> prev -> Add property
+    await user.click(within(formRegion).getByRole('tab', { name: /message body/i }));
+    await user.click(within(formRegion).getByRole('button', { name: /custom properties/i }));
+    const addPropBtn = within(formRegion).getByRole('button', { name: /add property/i });
+    await user.click(addPropBtn);
+    await user.click(addPropBtn);
+
+    const p2Key = within(formRegion).getByLabelText(/property 2 json key/i);
+    await user.click(p2Key);
+    await user.paste('severity');
+    const p3Key = within(formRegion).getByLabelText(/property 3 json key/i);
+    await user.click(p3Key);
+    await user.paste('source');
+
+    // Focus p2 value template first so removing p2 also clears lastFocusedPropInputRef
+    await user.click(within(formRegion).getByLabelText(/property 2 value template/i));
+    await user.click(within(formRegion).getByRole('button', { name: /remove property severity/i }));
+    await waitFor(() => {
+      expect(within(formRegion).getByLabelText(/property 2 json key/i)).toHaveValue('source');
+      expect(within(formRegion).getByLabelText(/property 2 json key/i)).toHaveFocus();
+    });
+
+    await user.click(within(formRegion).getByRole('button', { name: /remove property source/i }));
+    await waitFor(() => {
+      expect(within(formRegion).getByLabelText(/property 1 json key/i)).toHaveValue('title');
+      expect(within(formRegion).getByLabelText(/property 1 json key/i)).toHaveFocus();
+    });
+
+    await user.click(within(formRegion).getByRole('button', { name: /remove property title/i }));
+    await waitFor(() => {
+      expect(addPropBtn).toHaveFocus();
+    });
+  });
+
+  it('wires InlineDisclosure for Live JSON preview and announces variable chip insertions with focus', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'security');
+    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+    const formRegion = await screen.findByRole('region', { name: /new alert channel/i });
+
+    await user.click(within(formRegion).getByRole('button', { name: /generic https/i }));
+    await user.click(within(formRegion).getByRole('tab', { name: /message body/i }));
+    await user.click(within(formRegion).getByRole('button', { name: /custom properties/i }));
+
+    // Persistent polite status region is mounted before the first chip click
+    const chipStatus = within(formRegion).getByTestId('webhook-variable-chip-status');
+    expect(chipStatus).toHaveAttribute('role', 'status');
+    expect(chipStatus).toHaveAttribute('aria-live', 'polite');
+    expect(chipStatus).toHaveAttribute('aria-atomic', 'true');
+    expect(chipStatus).toHaveTextContent('');
+
+    // Fallback insertion (no property value input focused yet) focuses row 1 value input and announces status
+    await user.click(within(formRegion).getByRole('button', { name: '{severity}' }));
+    await waitFor(() => {
+      const prop1Val = within(formRegion).getByLabelText(/property 1 value template/i);
+      expect(prop1Val).toHaveValue('{event_kind}: {summary}{severity}');
+      expect(prop1Val).toHaveFocus();
+    });
+    expect(chipStatus).toHaveTextContent(/inserted \{severity\} into title/i);
+
+    // Removing the only property clears lastFocusedPropInputRef; next chip click creates a row, focuses its value input, and announces status
+    await user.click(within(formRegion).getByRole('button', { name: /remove property title/i }));
+    await user.click(within(formRegion).getByRole('button', { name: '{resource_id}' }));
+    await waitFor(() => {
+      expect(within(formRegion).getByLabelText(/property 1 json key/i)).toHaveValue('resource_id');
+      const createdVal = within(formRegion).getByLabelText(/property 1 value template/i);
+      expect(createdVal).toHaveValue('{resource_id}');
+      expect(createdVal).toHaveFocus();
+    });
+    expect(chipStatus).toHaveTextContent(/added property "resource_id" with \{resource_id\}/i);
+
+    // Live JSON preview uses InlineDisclosure: aria-expanded, aria-controls, Escape close, focusFirstOnOpen={false}
+    const previewToggle = within(formRegion).getByRole('button', { name: /live json preview/i });
+    expect(previewToggle).toHaveAttribute('aria-expanded', 'true');
+    const panelId = previewToggle.getAttribute('aria-controls');
+    expect(panelId).toBeTruthy();
+    const previewPanel = document.getElementById(panelId!);
+    expect(previewPanel).not.toBeNull();
+    expect(within(previewPanel!).getByTestId('webhook-live-json-preview')).toBeInTheDocument();
+
+    previewToggle.focus();
+    await user.keyboard('{Escape}');
+    expect(previewToggle).toHaveAttribute('aria-expanded', 'false');
+    expect(previewToggle).not.toHaveAttribute('aria-controls');
+    expect(within(formRegion).queryByTestId('webhook-live-json-preview')).not.toBeInTheDocument();
+    expect(previewToggle).toHaveFocus();
+
+    // Re-opening keeps focus on the toggle button instead of moving into read-only <pre>
+    await user.click(previewToggle);
+    expect(previewToggle).toHaveAttribute('aria-expanded', 'true');
+    expect(previewToggle).toHaveAttribute('aria-controls');
+    expect(within(formRegion).getByTestId('webhook-live-json-preview')).toBeInTheDocument();
+    expect(previewToggle).toHaveFocus();
+  });
+
+  it('locks target type, endpoint URL, and secret-backed custom headers for non-admins while keeping plain headers editable', async () => {
+    const user = userEvent.setup();
+    const patchBodies: Array<Record<string, unknown>> = [];
+    const headerSecretChannel = {
+      id: '00000000-0000-4000-8020-000000000077',
+      name: 'Header-Auth Security Webhook',
+      kind: 'generic_webhook' as const,
+      url: 'https://events.pagerduty.example.com/v2/enqueue',
+      recipients: [],
+      events: ['run_failed'],
+      pipeline_ids: [],
+      environments: [],
+      enabled: true,
+      secret_id: null,
+      custom_headers: [
+        {
+          name: 'Authorization',
+          value: null,
+          secret_id: SECRET_PAGERDUTY_WEBHOOK,
+          value_prefix: 'Bearer ',
+        },
+        {
+          name: 'X-Environment',
+          value: 'prod-analytics',
+          secret_id: null,
+          value_prefix: null,
+        },
+      ],
+      payload_properties: [],
+      created_at: '2026-12-01T10:00:00Z',
+      updated_at: '2026-12-01T10:00:00Z',
+    };
+
+    server.use(
+      http.get(`${API_BASE}/notifications/channels`, () =>
+        HttpResponse.json([headerSecretChannel]),
+      ),
+      http.patch(`${API_BASE}/notifications/channels/:id`, async ({ request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        patchBodies.push(body);
+        return HttpResponse.json({
+          ...headerSecretChannel,
+          ...body,
+          updated_at: '2026-12-26T00:00:00Z',
+        });
+      }),
+    );
+
+    // Operator (no keys:read, no keys:manage) editing a webhook with ONLY a header secret (secret_id: null)
+    renderAppAs('riley.operator', 'security');
+    const channelsRegion = await screen.findByRole('region', {
+      name: /configured alert channels/i,
+    });
+    const card = (await within(channelsRegion).findByText('Header-Auth Security Webhook')).closest(
+      'li',
+    )!;
+    await user.click(
+      within(card).getByRole('button', { name: /^edit header-auth security webhook$/i }),
+    );
+
+    const editForm = screen.getByRole('region', { name: /edit alert channel/i });
+    expect(within(editForm).getByRole('button', { name: /slack webhook/i })).toBeDisabled();
+    expect(within(editForm).getByRole('button', { name: /generic https/i })).toBeDisabled();
+    expect(within(editForm).getByRole('button', { name: /^email$/i })).toBeDisabled();
+    expect(within(editForm).getByText(/target type requires/i)).toHaveTextContent(
+      /signing or header secret is bound/i,
+    );
+    expect(within(editForm).getByLabelText(/endpoint url/i)).toBeDisabled();
+    expect(within(editForm).getByText(/endpoint url requires/i)).toHaveTextContent(
+      /signing or header secret is bound/i,
+    );
+
+    // Secret-backed custom header row controls are all locked
+    expect(within(editForm).getByLabelText(/custom header 1 name/i)).toBeDisabled();
+    expect(within(editForm).getByLabelText(/custom header 1 value source/i)).toBeDisabled();
+    expect(within(editForm).getByLabelText(/custom header 1 value prefix/i)).toBeDisabled();
+    expect(within(editForm).getByLabelText(/custom header 1 secret id/i)).toBeDisabled();
+    expect(
+      within(editForm).getByRole('button', { name: /remove header authorization/i }),
+    ).toBeDisabled();
+    expect(
+      within(editForm).getByText(/modifying secret-backed headers requires/i),
+    ).toHaveTextContent(/keys:manage.*admin role/i);
+
+    // Plain custom header row remains editable and removable, but its Secret mode option is disabled
+    const plainNameInput = within(editForm).getByLabelText(/custom header 2 name/i);
+    const plainModeSelect = within(editForm).getByLabelText(/custom header 2 value source/i);
+    const plainValueInput = within(editForm).getByLabelText(/custom header 2 value$/i);
+    expect(plainNameInput).toBeEnabled();
+    expect(plainModeSelect).toBeEnabled();
+    expect(plainValueInput).toBeEnabled();
+    expect(within(plainModeSelect).getByRole('option', { name: /^secret$/i })).toBeDisabled();
+    expect(
+      within(editForm).getByRole('button', { name: /remove header x-environment/i }),
+    ).toBeEnabled();
+
+    // Operator can still edit the plain header value and save the channel
+    await user.clear(plainValueInput);
+    await user.type(plainValueInput, 'staging-analytics');
+    await user.click(within(editForm).getByRole('button', { name: /update channel/i }));
+    expect(
+      await within(editForm).findByText(/updated alert channel "header-auth security webhook"/i),
+    ).toBeInTheDocument();
+    expect(patchBodies).toHaveLength(1);
+    expect(patchBodies[0]).toMatchObject({
+      custom_headers: [
+        {
+          name: 'Authorization',
+          value: null,
+          secret_id: SECRET_PAGERDUTY_WEBHOOK,
+          value_prefix: 'Bearer ',
+        },
+        {
+          name: 'X-Environment',
+          value: 'staging-analytics',
+          secret_id: null,
+          value_prefix: null,
+        },
+      ],
+    });
+  });
+
+  it('shows QueryBackedSelect error banner with Retry and fallback UUID input on custom header secrets, and locks inline creation to webhook_signing', async () => {
+    const user = userEvent.setup();
+    let failKeys = true;
+
+    server.use(
+      http.get(`${API_BASE}/keys`, ({ request }) => {
+        if (failKeys) {
+          return HttpResponse.json(
+            { error: { code: 'internal_error', message: 'Key catalog temporarily unavailable' } },
+            { status: 500 },
+          );
+        }
+        return HttpResponse.json([
+          {
+            id: SECRET_PAGERDUTY_WEBHOOK,
+            name: 'pagerduty-hmac-secret',
+            purpose: 'webhook_signing',
+            version: 2,
+            created_at: '2026-12-01T10:00:00Z',
+            updated_at: '2026-12-01T10:00:00Z',
+            url: request.url,
+          },
+        ]);
+      }),
+      http.get(`${API_BASE}/notifications/channels`, () =>
+        HttpResponse.json([
+          {
+            id: '00000000-0000-4000-8020-000000000088',
+            name: 'Retryable Header Webhook',
+            kind: 'generic_webhook',
+            url: 'https://hooks.example.com/retryable',
+            recipients: [],
+            events: ['run_failed'],
+            pipeline_ids: [],
+            environments: [],
+            enabled: true,
+            secret_id: null,
+            custom_headers: [
+              {
+                name: 'Authorization',
+                value: null,
+                secret_id: SECRET_PAGERDUTY_WEBHOOK,
+                value_prefix: 'Bearer ',
+              },
+            ],
+            payload_properties: [],
+            created_at: '2026-12-01T10:00:00Z',
+            updated_at: '2026-12-01T10:00:00Z',
+          },
+        ]),
+      ),
+    );
+
+    renderAppAs('casey.admin', 'security');
+    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+
+    const channelsRegion = await screen.findByRole('region', {
+      name: /configured alert channels/i,
+    });
+    const card = (await within(channelsRegion).findByText('Retryable Header Webhook')).closest(
+      'li',
+    )!;
+    await user.click(
+      within(card).getByRole('button', { name: /^edit retryable header webhook$/i }),
+    );
+
+    const editForm = screen.getByRole('region', { name: /edit alert channel/i });
+    // Fallback UUID TextInput preserves the bound secret ID while keysQuery is in error state
+    expect(
+      await within(editForm).findByText(/could not load webhook secrets/i),
+    ).toBeInTheDocument();
+    const fallbackInput = within(editForm).getByLabelText(/custom header 1 secret/i);
+    expect(fallbackInput.tagName).toBe('INPUT');
+    expect(fallbackInput).toHaveValue(SECRET_PAGERDUTY_WEBHOOK);
+
+    // Clicking Retry recovers the QueryBackedSelect dropdown
+    failKeys = false;
+    const retryButtons = within(editForm).getAllByRole('button', { name: /retry/i });
+    await user.click(retryButtons[retryButtons.length - 1]!);
+
+    await waitFor(() => {
+      const recoveredSelect = within(editForm).getByLabelText(/custom header 1 secret/i);
+      expect(recoveredSelect.tagName).toBe('SELECT');
+      expect(
+        within(recoveredSelect).getByRole('option', { name: /pagerduty-hmac-secret \(v2\)/i }),
+      ).toBeInTheDocument();
+    });
+
+    // Clicking "+ New Secret for this header" locks CreateSecretDialog purpose to webhook_signing
+    await user.click(
+      within(editForm).getByRole('button', { name: /\+ new secret for this header/i }),
+    );
+    const dialog = screen.getByRole('dialog');
+    const purposeSelect = within(dialog).getByLabelText(/purpose/i);
+    expect(purposeSelect).toHaveValue('webhook_signing');
+    expect(within(purposeSelect).getAllByRole('option')).toHaveLength(1);
+
+    await user.type(within(dialog).getByLabelText(/secret name/i), 'header-bearer-token');
+    await user.type(within(dialog).getByLabelText(/secret value/i), 'tok_inline_header_secret');
+    await user.click(within(dialog).getByRole('button', { name: /save secret/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+    await waitFor(() => {
+      expect(within(editForm).getByLabelText(/custom header 1 secret/i)).not.toHaveValue(
+        SECRET_PAGERDUTY_WEBHOOK,
+      );
+    });
+  });
+
+  it('defers cross-tab validation focus until tab mounts and rejects empty custom payload lists', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'security');
+    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+
+    const formRegion = await screen.findByRole('region', { name: /new alert channel/i });
+    await user.click(within(formRegion).getByRole('button', { name: /generic https/i }));
+    await user.type(within(formRegion).getByLabelText(/^name$/i), 'Cross-Tab Focus Webhook');
+    await user.type(
+      within(formRegion).getByLabelText(/endpoint url/i),
+      'http://insecure.example.com',
+    );
+
+    // Switch to Message Body tab while URL is invalid, then submit -> switches back and focuses URL
+    await user.click(within(formRegion).getByRole('tab', { name: /message body/i }));
+    await user.click(within(formRegion).getByRole('button', { name: /save channel/i }));
+
+    await waitFor(() => {
+      expect(within(formRegion).getByRole('tab', { name: /settings & headers/i })).toHaveAttribute(
+        'aria-selected',
+        'true',
+      );
+      expect(document.activeElement).toBe(within(formRegion).getByLabelText(/endpoint url/i));
+    });
+
+    // Fix URL to valid https://
+    const urlInput = within(formRegion).getByLabelText(/endpoint url/i);
+    await user.clear(urlInput);
+    await user.type(urlInput, 'https://secure.example.com/hook');
+
+    // Switch to Message Body -> Custom properties -> remove the default row so list is empty
+    await user.click(within(formRegion).getByRole('tab', { name: /message body/i }));
+    await user.click(within(formRegion).getByRole('button', { name: /custom properties/i }));
+    await user.click(within(formRegion).getByRole('button', { name: /remove property title/i }));
+
+    // Switch back to Settings & Headers and trigger Send test -> switches to Message Body, shows alert, focuses Add property
+    await user.click(within(formRegion).getByRole('tab', { name: /settings & headers/i }));
+    await user.click(within(formRegion).getByRole('button', { name: /send test/i }));
+
+    await waitFor(() => {
+      expect(within(formRegion).getByRole('tab', { name: /message body/i })).toHaveAttribute(
+        'aria-selected',
+        'true',
+      );
+      expect(within(formRegion).getByRole('alert')).toHaveTextContent(
+        /add at least one custom json property/i,
+      );
+      expect(document.activeElement).toBe(
+        within(formRegion).getByRole('button', { name: /add property/i }),
+      );
+    });
+
+    // Save channel also rejects empty custom payload and keeps focus on Add property
+    await user.click(within(formRegion).getByRole('button', { name: /save channel/i }));
+    expect(within(formRegion).getByRole('alert')).toHaveTextContent(
+      /add at least one custom json property/i,
+    );
+    expect(document.activeElement).toBe(
+      within(formRegion).getByRole('button', { name: /add property/i }),
+    );
+
+    // Adding a property clears the alert; leaving key blank and saving from Settings tab focuses the key input
+    await user.click(within(formRegion).getByRole('button', { name: /add property/i }));
+    expect(within(formRegion).queryByRole('alert')).not.toBeInTheDocument();
+
+    await user.click(within(formRegion).getByRole('tab', { name: /settings & headers/i }));
+    await user.click(within(formRegion).getByRole('button', { name: /save channel/i }));
+    await waitFor(() => {
+      expect(within(formRegion).getByRole('tab', { name: /message body/i })).toHaveAttribute(
+        'aria-selected',
+        'true',
+      );
+      expect(document.activeElement).toBe(
+        within(formRegion).getByLabelText(/property 1 json key/i),
+      );
+    });
+
+    // Manual tab switch back to Settings & Headers does not steal focus to a stale element
+    const settingsTab = within(formRegion).getByRole('tab', { name: /settings & headers/i });
+    await user.click(settingsTab);
+    expect(document.activeElement).toBe(settingsTab);
+  });
+
+  it('preserves existing name and events validation errors across draft-test failure and success', async () => {
+    const user = userEvent.setup();
+    const draftBodies: Array<Record<string, unknown>> = [];
+
+    server.use(
+      http.post(`${API_BASE}/notifications/channels/test`, async ({ request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        draftBodies.push(body);
+        return HttpResponse.json({
+          status: 'delivered',
+          channel_kind: body.kind,
+          event_kind: 'run_failed',
+          http_status: 200,
+          latency_ms: 25,
+          error_detail: null,
+          request_payload_preview: null,
+          response_body_snippet: 'ok',
+          tested_at: '2026-12-25T16:00:00Z',
+        });
+      }),
+    );
+
+    renderAppAs('casey.admin', 'security');
+    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+    const formRegion = await screen.findByRole('region', { name: /new alert channel/i });
+
+    await user.click(within(formRegion).getByRole('button', { name: /generic https/i }));
+
+    // Uncheck default events so both name and events fail save validation
+    await user.click(within(formRegion).getByLabelText(/run failed/i));
+    await user.click(within(formRegion).getByLabelText(/schema drift detected/i));
+
+    // Trigger save validation with empty name, empty URL, and no events
+    await user.click(within(formRegion).getByRole('button', { name: /save channel/i }));
+    expect(await within(formRegion).findByText('Channel name is required.')).toBeInTheDocument();
+    expect(
+      within(formRegion).getByText(
+        'Endpoint URL must start with https:// (plain HTTP is blocked in production).',
+      ),
+    ).toBeInTheDocument();
+    expect(
+      within(formRegion).getByText('Select at least one subscribed event.'),
+    ).toBeInTheDocument();
+
+    // Trigger draft-test validation failure (invalid http:// URL) -> keeps name & events errors
+    const urlInput = within(formRegion).getByLabelText(/endpoint url/i);
+    await user.click(urlInput);
+    await user.paste('http://insecure.example.com/hook');
+    await user.click(within(formRegion).getByRole('button', { name: /send test/i }));
+
+    expect(
+      within(formRegion).getByText(
+        'Endpoint URL must start with https:// (plain HTTP is blocked in production).',
+      ),
+    ).toBeInTheDocument();
+    expect(within(formRegion).getByText('Channel name is required.')).toBeInTheDocument();
+    expect(
+      within(formRegion).getByText('Select at least one subscribed event.'),
+    ).toBeInTheDocument();
+    expect(draftBodies).toHaveLength(0);
+
+    // Fix URL and send draft test -> clears URL error, succeeds, and still keeps name & events errors
+    await user.clear(urlInput);
+    await user.click(urlInput);
+    await user.paste('https://hooks.example.com/unbak-alerts');
+    await user.click(within(formRegion).getByRole('button', { name: /send test/i }));
+
+    expect(await within(formRegion).findByText(/draft test delivered/i)).toBeInTheDocument();
+    expect(draftBodies).toHaveLength(1);
+    expect(
+      within(formRegion).queryByText(
+        'Endpoint URL must start with https:// (plain HTTP is blocked in production).',
+      ),
+    ).not.toBeInTheDocument();
+    expect(within(formRegion).getByText('Channel name is required.')).toBeInTheDocument();
+    expect(
+      within(formRegion).getByText('Select at least one subscribed event.'),
+    ).toBeInTheDocument();
+  });
 });

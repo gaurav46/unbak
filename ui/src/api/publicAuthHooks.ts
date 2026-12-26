@@ -10,7 +10,6 @@ export function useValidateInvitation(token: string) {
   return useQuery({
     queryKey: ['invitations', 'validate', token],
     enabled: token.length > 0,
-    retry: false,
     queryFn: ({ signal }) =>
       apiCall('get', '/invitations/{token}', {
         path: { token },
@@ -58,7 +57,6 @@ export function useValidatePasswordReset(token: string) {
   return useQuery({
     queryKey: ['auth', 'password-reset', 'validate', token],
     enabled: token.length > 0,
-    retry: false,
     queryFn: ({ signal }) =>
       apiCall('get', '/auth/password-reset/{token}', {
         path: { token },

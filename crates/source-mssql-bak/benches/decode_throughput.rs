@@ -18,9 +18,11 @@ use std::time::{Duration, Instant};
 
 use arrow_array::RecordBatch;
 use futures::TryStreamExt;
+use ruzstd::encoding::{CompressionLevel, compress_to_vec};
 use source_mssql_bak::{
     BakContainer, CD_FLAG_HAS_LONG_DATA, CD_TAG_PRIMARY, CdRecordScratch, MssqlBakSource,
     PAGE_SYM_ANCHOR_PREFIX, PageCompressionInfoRef, SliceReader, XpressHuffmanDecoder,
+    container::{CHUNK_HEADER_SIZE, CompressionAlgorithm, MSSQLBAK_HEADER_SIZE},
     discover_catalog, extract_mqda_pages,
     page_compression::build_ci_bytes,
     parse_cd_record_into, parse_cd_record_page_into,
@@ -494,10 +496,139 @@ fn resolve_xpress_bak() -> Option<PathBuf> {
     None
 }
 
+fn build_synthetic_xpress_64k_rle_payload() -> Vec<u8> {
+    // 1 literal 'A' (sym 65 -> code 0, 1 bit) followed by 3,855 RLE matches of 17 bytes
+    // (sym 256 + 14 = 270 -> code 1, 1 bit, offset_bits = 0 => offset = 1):
+    // 1 + 3,855 * 17 = 65,536 bytes exact.
+    let mut table = [0u8; 256];
+    table[65 / 2] |= 1 << 4; // sym 65 (odd): len 1 -> code 0
+    table[270 / 2] |= 1; // sym 270 (even): len 1 -> code 1
+
+    let mut payload = Vec::with_capacity(256 + 241 * 2 + 4);
+    payload.extend_from_slice(&table);
+    payload.extend_from_slice(&0x7FFFu16.to_le_bytes()); // 1 zero bit + 15 one bits
+    for _ in 0..240 {
+        payload.extend_from_slice(&0xFFFFu16.to_le_bytes()); // 240 * 16 = 3,840 one bits
+    }
+    payload.extend_from_slice(&[0u8; 4]);
+    payload
+}
+
+fn build_synthetic_v2_multichunk(algorithm: CompressionAlgorithm, num_chunks: usize) -> Vec<u8> {
+    const CHUNK_LEN: usize = 64 * 1024;
+    const SECTOR_SIZE: usize = 512;
+    const FLAG_COMPRESSED_CHUNK: u8 = 0x21;
+    const FLAG_SEGMENT_END: u8 = 0x24;
+
+    let comp_payload = match algorithm {
+        CompressionAlgorithm::Xpress => build_synthetic_xpress_64k_rle_payload(),
+        CompressionAlgorithm::Zstd => {
+            let mut raw = Vec::with_capacity(CHUNK_LEN);
+            for i in 0..(CHUNK_LEN / 8) {
+                let v = u64::try_from(i % 256).expect("u64");
+                raw.extend_from_slice(&v.to_le_bytes());
+            }
+            compress_to_vec(raw.as_slice(), CompressionLevel::Fastest)
+        }
+    };
+
+    let algo_code: u32 = match algorithm {
+        CompressionAlgorithm::Xpress => 3,
+        CompressionAlgorithm::Zstd => 4,
+    };
+    let sectors_u32 = u32::try_from(CHUNK_LEN / SECTOR_SIZE).expect("sectors");
+    let comp_len_u32 = u32::try_from(comp_payload.len()).expect("comp_len");
+    let w0: u32 = u32::from(FLAG_COMPRESSED_CHUNK) | (sectors_u32 << 8) | (comp_len_u32 << 16);
+
+    let mut bak = Vec::with_capacity(
+        MSSQLBAK_HEADER_SIZE + num_chunks * (CHUNK_HEADER_SIZE + comp_payload.len()) + 4096,
+    );
+    bak.resize(MSSQLBAK_HEADER_SIZE, 0);
+    bak[0..8].copy_from_slice(b"MSSQLBAK");
+    bak[8..12].copy_from_slice(&2u32.to_le_bytes());
+    bak[12..16].copy_from_slice(&algo_code.to_le_bytes());
+
+    for _ in 0..num_chunks {
+        bak.extend_from_slice(&w0.to_le_bytes());
+        bak.extend_from_slice(&[0u8; CHUNK_HEADER_SIZE - 4]);
+        bak.extend_from_slice(&comp_payload);
+    }
+    bak.extend_from_slice(&u32::from(FLAG_SEGMENT_END).to_le_bytes());
+    bak.extend_from_slice(&[0u8; CHUNK_HEADER_SIZE - 4]);
+    let aligned = bak.len().div_ceil(4096) * 4096;
+    bak.resize(aligned, 0);
+    bak
+}
+
+#[expect(clippy::cast_precision_loss)]
+fn run_v2_multichunk_benchmarks() {
+    println!("\n=== MSSQLBAK v2 multi-chunk decompression benchmark (64 x 64 KiB = 4 MiB) ===");
+    for (label, algo) in [
+        ("v2_xpress 64x64KiB", CompressionAlgorithm::Xpress),
+        ("v2_zstd   64x64KiB", CompressionAlgorithm::Zstd),
+    ] {
+        let raw = build_synthetic_v2_multichunk(algo, 64);
+        let container = BakContainer::parse(&raw).expect("parse synthetic v2");
+        let uncomp_bytes = usize::try_from(container.total_uncompressed_bytes).expect("u64->usize");
+        let mut xpress = XpressHuffmanDecoder::new();
+        let mut zstd = None;
+        let mut comp_scratch = Vec::new();
+        let mut uncomp_scratch = Vec::new();
+        let mut out = Vec::with_capacity(uncomp_bytes);
+
+        // Warmup
+        container
+            .decompress_chunk_range_from_reader(
+                &SliceReader(&raw),
+                0,
+                container.chunks.len(),
+                uncomp_bytes,
+                &mut xpress,
+                &mut zstd,
+                &mut comp_scratch,
+                &mut uncomp_scratch,
+                &mut out,
+                None,
+            )
+            .expect("warmup");
+        assert_eq!(out.len(), uncomp_bytes);
+
+        let mut samples_ms = Vec::new();
+        let bench_start = Instant::now();
+        while bench_start.elapsed() < Duration::from_secs(1) || samples_ms.len() < 11 {
+            let t0 = Instant::now();
+            container
+                .decompress_chunk_range_from_reader(
+                    &SliceReader(black_box(&raw)),
+                    0,
+                    container.chunks.len(),
+                    uncomp_bytes,
+                    &mut xpress,
+                    &mut zstd,
+                    &mut comp_scratch,
+                    &mut uncomp_scratch,
+                    &mut out,
+                    None,
+                )
+                .expect("decompress");
+            black_box(out.as_slice());
+            samples_ms.push(t0.elapsed().as_secs_f64() * 1_000.0);
+        }
+        samples_ms.sort_by(f64::total_cmp);
+        let median_ms = samples_ms[samples_ms.len() / 2];
+        let mb_per_sec = (uncomp_bytes as f64) / (1_000_000.0 * (median_ms / 1_000.0));
+        println!(
+            "  {label:<24} median={median_ms:7.3} ms  output={mb_per_sec:8.2} MB/s  ({} samples)",
+            samples_ms.len()
+        );
+    }
+}
+
 #[expect(clippy::cast_precision_loss)]
 fn main() {
     run_string_decode_benchmarks();
     run_wide_cd_benchmarks();
+    run_v2_multichunk_benchmarks();
 
     let Some(bak_path) = resolve_xpress_bak() else {
         eprintln!(

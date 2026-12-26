@@ -10276,4 +10276,516 @@ describe('PipelinesRunsScreen', () => {
     expect(within(form).getByText(/max 10 reached/i)).toBeInTheDocument();
     expect(addBtn).toBeDisabled();
   });
+
+  it('preserves keyboard focus across row additions, Edit/Collapse toggles, and removals in InlineScheduleEditor', async () => {
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+
+    await user.click(
+      await screen.findByRole('button', { name: /edit schedule for claims-to-iceberg-lake/i }),
+    );
+    const form = await screen.findByRole('form', {
+      name: /edit schedule for claims-to-iceberg-lake/i,
+    });
+    const addBtn = within(form).getByRole('button', { name: /add configuration/i });
+
+    // Adding a row moves focus to the new row's label input.
+    await user.click(addBtn);
+    expect(within(form).getByLabelText(/configuration label for schedule 2/i)).toHaveFocus();
+
+    // Collapsing an expanded row moves focus to its Edit button; expanding moves focus to Collapse.
+    await user.click(within(form).getByRole('button', { name: /^collapse schedule 2$/i }));
+    expect(within(form).getByRole('button', { name: /^edit schedule 2$/i })).toHaveFocus();
+
+    await user.click(within(form).getByRole('button', { name: /^edit schedule 2$/i }));
+    expect(within(form).getByRole('button', { name: /^collapse schedule 2$/i })).toHaveFocus();
+
+    // Add a third row, then remove the middle row -> focus moves to the surviving row at the same index.
+    await user.click(addBtn);
+    expect(within(form).getByLabelText(/configuration label for schedule 3/i)).toHaveFocus();
+
+    await user.click(within(form).getByRole('button', { name: /^remove schedule 2$/i }));
+    expect(within(form).getByRole('button', { name: /^remove schedule 2$/i })).toHaveFocus();
+
+    // Remove the last row of 2 -> focus moves to the preceding row's Remove button.
+    await user.click(within(form).getByRole('button', { name: /^remove schedule 2$/i }));
+    expect(within(form).getByRole('button', { name: /^remove daily refresh$/i })).toHaveFocus();
+
+    // Single-row Edit fallback: collapse with 2 rows, remove row 2 so row 0 stays collapsed as the only row.
+    await user.click(addBtn);
+    await user.click(within(form).getByRole('button', { name: /^collapse schedule 2$/i }));
+    await user.click(within(form).getByRole('button', { name: /^remove schedule 2$/i }));
+    await user.click(within(form).getByRole('button', { name: /^edit daily refresh$/i }));
+    expect(within(form).getByLabelText(/configuration label for schedule 1/i)).toHaveFocus();
+
+    // Removing the last remaining row falls back to Add Configuration.
+    await user.click(within(form).getByRole('button', { name: /^remove daily refresh$/i }));
+    expect(addBtn).toHaveFocus();
+    expect(within(form).getByText(/no recurring schedules configured/i)).toBeInTheDocument();
+
+    // Adding up to the 10th schedule disables Add Configuration and focuses the 10th row's label input.
+    for (let i = 0; i < 10; i++) {
+      await user.click(addBtn);
+    }
+    expect(addBtn).toBeDisabled();
+    expect(within(form).getByLabelText(/configuration label for schedule 10/i)).toHaveFocus();
+  });
+
+  it('links validation errors and focuses invalid guardrail, retry, and duplicate schedule inputs on submit in InlineScheduleEditor', async () => {
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+
+    await user.click(
+      await screen.findByRole('button', { name: /edit schedule for claims-to-iceberg-lake/i }),
+    );
+    const form = await screen.findByRole('form', {
+      name: /edit schedule for claims-to-iceberg-lake/i,
+    });
+
+    const summaryId = `inline-schedule-error-summary-${PIPELINE_CLAIMS}`;
+    const warnCountInput = within(form).getByLabelText(/warn after failures/i);
+    const autoPauseCheckbox = within(form).getByLabelText(/auto-pause enabled/i);
+    const pauseCountInput = within(form).getByLabelText(/auto-pause after failures/i);
+    const maxAttemptsInput = within(form).getByLabelText(/max attempts/i);
+    const initialDelayInput = within(form).getByLabelText(/initial delay \(sec\)/i);
+    const maxBackoffInput = within(form).getByLabelText(/max backoff \(sec\)/i);
+
+    // Single-field guardrail error links to FormErrorSummary and focuses on submit.
+    await user.clear(warnCountInput);
+    await user.paste('0');
+    expect(warnCountInput).toHaveAttribute('aria-invalid', 'true');
+    expect(warnCountInput).toHaveAttribute('aria-describedby', summaryId);
+    expect(document.getElementById(summaryId)).toHaveTextContent(
+      /warning failure count must be at least 1/i,
+    );
+    fireEvent.submit(form);
+    expect(warnCountInput).toHaveFocus();
+
+    // Cross-field guardrail error marks both inputs invalid and clears when Auto-pause is unchecked.
+    if (!(autoPauseCheckbox as HTMLInputElement).checked) {
+      await user.click(autoPauseCheckbox);
+    }
+    expect(autoPauseCheckbox).toBeChecked();
+    await user.clear(warnCountInput);
+    await user.paste('30');
+    expect(warnCountInput).toHaveAttribute('aria-invalid', 'true');
+    expect(warnCountInput).toHaveAttribute('aria-describedby', summaryId);
+    expect(pauseCountInput).toHaveAttribute('aria-invalid', 'true');
+    expect(pauseCountInput).toHaveAttribute('aria-describedby', summaryId);
+    fireEvent.submit(form);
+    expect(warnCountInput).toHaveFocus();
+
+    await user.click(autoPauseCheckbox);
+    expect(warnCountInput).not.toHaveAttribute('aria-invalid', 'true');
+    expect(warnCountInput).not.toHaveAttribute('aria-describedby');
+    expect(pauseCountInput).not.toHaveAttribute('aria-invalid', 'true');
+    expect(pauseCountInput).not.toHaveAttribute('aria-describedby');
+
+    // Single-field retry policy error links to FormErrorSummary and focuses on submit.
+    await user.clear(maxAttemptsInput);
+    await user.paste('25');
+    expect(maxAttemptsInput).toHaveAttribute('aria-invalid', 'true');
+    expect(maxAttemptsInput).toHaveAttribute('aria-describedby', summaryId);
+    fireEvent.submit(form);
+    expect(maxAttemptsInput).toHaveFocus();
+
+    await user.clear(maxAttemptsInput);
+    await user.paste('5');
+
+    // Cross-field retry delay error marks both Initial delay and Max backoff invalid.
+    await user.clear(initialDelayInput);
+    await user.paste('500');
+    expect(initialDelayInput).toHaveAttribute('aria-invalid', 'true');
+    expect(initialDelayInput).toHaveAttribute('aria-describedby', summaryId);
+    expect(maxBackoffInput).toHaveAttribute('aria-invalid', 'true');
+    expect(maxBackoffInput).toHaveAttribute('aria-describedby', summaryId);
+    fireEvent.submit(form);
+    expect(maxBackoffInput).toHaveFocus();
+
+    await user.clear(initialDelayInput);
+    await user.paste('10');
+
+    // Duplicate schedule in Scheduled mode marks preset and timezone selects invalid and focuses preset on submit.
+    await user.click(within(form).getByRole('button', { name: /add configuration/i }));
+    const row1 = within(form).getByTestId('schedule-config-row-1');
+    const row1PresetSelect = within(row1).getByLabelText(/^interval preset$/i);
+    const row1TzSelect = within(row1).getByLabelText(/time zone/i);
+    await user.selectOptions(row1PresetSelect, '0 2 * * *');
+
+    const row1DupAlert = within(row1).getByRole('alert');
+    expect(row1DupAlert.id).toMatch(/^inline-schedule-duplicate-error-/);
+    expect(row1PresetSelect).toHaveAttribute('aria-invalid', 'true');
+    expect(row1PresetSelect).toHaveAttribute('aria-describedby', row1DupAlert.id);
+    expect(row1TzSelect).toHaveAttribute('aria-invalid', 'true');
+    expect(row1TzSelect).toHaveAttribute('aria-describedby', row1DupAlert.id);
+
+    // Collapsing row 1 and submitting expands the first duplicate row (row 0, scheduled mode) and focuses its preset select.
+    await user.click(within(row1).getByRole('button', { name: /^collapse schedule 2$/i }));
+    fireEvent.submit(form);
+    const row0Expanded = within(form).getByTestId('schedule-config-row-0');
+    expect(within(row0Expanded).getByLabelText(/^interval preset$/i)).toHaveFocus();
+
+    // Switching row 0 to Cron mode links cron input and timezone select to the duplicate alert and focuses cron on submit.
+    await user.click(within(row0Expanded).getByRole('tab', { name: /^cron$/i }));
+    const row0DupAlert = within(row0Expanded).getByRole('alert');
+    const row0CronInput = within(row0Expanded).getByLabelText(/cron expression/i);
+    const row0TzSelect = within(row0Expanded).getByLabelText(/time zone/i);
+    expect(row0CronInput).toHaveAttribute('aria-invalid', 'true');
+    expect(row0CronInput).toHaveAttribute('aria-describedby', row0DupAlert.id);
+    expect(row0TzSelect).toHaveAttribute('aria-invalid', 'true');
+    expect(row0TzSelect).toHaveAttribute('aria-describedby', row0DupAlert.id);
+    fireEvent.submit(form);
+    expect(row0CronInput).toHaveFocus();
+  });
+
+  it('gives each schedule switch a unique accessible name and announces schedule changes in InlineScheduleEditor', async () => {
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+
+    await user.click(
+      await screen.findByRole('button', { name: /edit schedule for claims-to-iceberg-lake/i }),
+    );
+    const form = await screen.findByRole('form', {
+      name: /edit schedule for claims-to-iceberg-lake/i,
+    });
+    const announcer = screen.getByTestId('live-announcer');
+
+    // Single expanded row keeps visible "Schedule active" text while naming the switch uniquely.
+    expect(within(form).getByText('Schedule active')).toBeInTheDocument();
+    expect(within(form).getByRole('switch', { name: 'Daily refresh active' })).toBeInTheDocument();
+
+    // Adding a second schedule announces the addition and gives both switches unique names.
+    await user.click(within(form).getByRole('button', { name: /add configuration/i }));
+    expect(announcer).toHaveTextContent(/added schedule 2\. 2 schedule configurations total/i);
+    expect(within(form).getByRole('switch', { name: 'Daily refresh active' })).toBeInTheDocument();
+    expect(within(form).getByRole('switch', { name: 'Schedule 2 active' })).toBeInTheDocument();
+
+    const row1LabelInput = within(form).getByLabelText(/configuration label for schedule 2/i);
+    await user.click(row1LabelInput);
+    await user.paste('Weekend nightly');
+    expect(
+      within(form).getByRole('switch', { name: 'Weekend nightly active' }),
+    ).toBeInTheDocument();
+
+    // Removing a row announces the removal; removing the final row announces the manual-only empty state.
+    await user.click(within(form).getByRole('button', { name: /^remove weekend nightly$/i }));
+    expect(announcer).toHaveTextContent(
+      /removed weekend nightly\. 1 schedule configuration remaining/i,
+    );
+
+    await user.click(within(form).getByRole('button', { name: /^remove daily refresh$/i }));
+    expect(announcer).toHaveTextContent(
+      /removed daily refresh\. no recurring schedules configured\. saving will set this pipeline to manual only/i,
+    );
+
+    // Saving announces completion before closing the editor.
+    await user.click(within(form).getByRole('button', { name: /save schedule/i }));
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('form', { name: /edit schedule for claims-to-iceberg-lake/i }),
+      ).not.toBeInTheDocument();
+    });
+    expect(announcer).toHaveTextContent(
+      /saved schedule for claims-to-iceberg-lake\. pipeline set to manual only/i,
+    );
+  });
+
+  it('exposes extra pipeline schedules via a keyboard-accessible DetailPopover', async () => {
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+
+    await user.click(
+      await screen.findByRole('button', { name: /edit schedule for claims-to-iceberg-lake/i }),
+    );
+    const form = await screen.findByRole('form', {
+      name: /edit schedule for claims-to-iceberg-lake/i,
+    });
+    await user.click(within(form).getByRole('button', { name: /add configuration/i }));
+    const row1 = within(form).getByTestId('schedule-config-row-1');
+    const labelInput = within(row1).getByLabelText(/label/i);
+    await user.click(labelInput);
+    await user.paste('Weekend nightly');
+    await user.click(within(row1).getByRole('tab', { name: /^cron$/i }));
+    const cronInput = within(row1).getByLabelText(/cron expression/i);
+    await user.clear(cronInput);
+    await user.paste('0 2 * * 0,6');
+    await user.selectOptions(within(row1).getByLabelText(/time zone/i), 'America/New_York');
+    await user.click(within(form).getByRole('button', { name: /save schedule/i }));
+
+    const trigger = await screen.findByTestId(`pipeline-extra-schedules-${PIPELINE_CLAIMS}`);
+    expect(trigger.tagName).toBe('BUTTON');
+    expect(trigger).toHaveTextContent('+1 more');
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
+
+    trigger.focus();
+    await user.keyboard('{Enter}');
+
+    const dialog = screen.getByRole('dialog', {
+      name: /all schedules for claims-to-iceberg-lake/i,
+    });
+    expect(dialog).toBeInTheDocument();
+    expect(dialog).toHaveTextContent('0 2 * * * (UTC)');
+    expect(dialog).toHaveTextContent('Weekend nightly: 0 2 * * 0,6 (America/New_York)');
+    expect(trigger).toHaveAttribute('aria-expanded', 'true');
+    expect(trigger).toHaveAttribute('aria-controls', dialog.id);
+
+    await user.keyboard('{Escape}');
+    expect(
+      screen.queryByRole('dialog', { name: /all schedules for claims-to-iceberg-lake/i }),
+    ).not.toBeInTheDocument();
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
+    expect(trigger).toHaveFocus();
+  });
+
+  it('exposes accurate disclosure state and aria-label on PipelineRunSparkline', async () => {
+    const user = userEvent.setup();
+    renderAppAs('pat.viewer', 'pipelines');
+
+    const sparkline = await screen.findByTestId(`pipeline-sparkline-${PIPELINE_CLINICAL}`);
+    expect(sparkline).toHaveAttribute('aria-expanded', 'false');
+    expect(sparkline).not.toHaveAttribute('aria-controls');
+    expect(sparkline).toHaveAttribute(
+      'aria-label',
+      expect.stringMatching(/Open Status & History\.$/),
+    );
+
+    await user.click(sparkline);
+    expect(sparkline).toHaveAttribute('aria-expanded', 'true');
+    expect(sparkline).toHaveAttribute(
+      'aria-controls',
+      `pipeline-status-panel-${PIPELINE_CLINICAL}`,
+    );
+    expect(sparkline).toHaveAttribute(
+      'aria-label',
+      expect.stringMatching(/Close Status & History\.$/),
+    );
+    expect(document.getElementById(`pipeline-status-panel-${PIPELINE_CLINICAL}`)).not.toBeNull();
+
+    await user.click(sparkline);
+    expect(sparkline).toHaveAttribute('aria-expanded', 'false');
+    expect(sparkline).not.toHaveAttribute('aria-controls');
+    expect(sparkline).toHaveAttribute(
+      'aria-label',
+      expect.stringMatching(/Open Status & History\.$/),
+    );
+  });
+
+  it('preserves focus and omits permission aria-describedby on Export JSON while exporting', async () => {
+    const createObjectUrlSpy = vi
+      .spyOn(URL, 'createObjectURL')
+      .mockReturnValue('blob:mock-pipeline-export');
+    const revokeObjectUrlSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+    let resolveExport: () => void = () => {};
+    let exportCalls = 0;
+    server.use(
+      http.get(`${API_BASE}/pipelines/${PIPELINE_CLINICAL}/export`, async () => {
+        exportCalls += 1;
+        await new Promise<void>((resolve) => {
+          resolveExport = resolve;
+        });
+        return HttpResponse.json({
+          schema_version: 1,
+          pipeline: { name: 'clinical-lowerenv-to-clickhouse' },
+        });
+      }),
+    );
+
+    try {
+      const user = userEvent.setup();
+      renderAppAs('riley.operator', 'pipelines');
+
+      const exportBtn = await screen.findByRole('button', {
+        name: /export json for clinical-lowerenv-to-clickhouse/i,
+      });
+      expect(exportBtn).not.toBeDisabled();
+      expect(exportBtn).not.toHaveAttribute('aria-disabled');
+      expect(exportBtn).not.toHaveAttribute('aria-busy');
+      expect(exportBtn).not.toHaveAttribute('aria-describedby');
+
+      exportBtn.focus();
+      await user.keyboard('{Enter}');
+
+      await waitFor(() => {
+        expect(exportBtn).toHaveTextContent('Exporting…');
+      });
+      expect(exportBtn).not.toBeDisabled();
+      expect(exportBtn).toHaveAttribute('aria-disabled', 'true');
+      expect(exportBtn).toHaveAttribute('aria-busy', 'true');
+      expect(exportBtn).not.toHaveAttribute('aria-describedby');
+      expect(exportBtn).toHaveFocus();
+
+      // Duplicate keyboard activation while exporting must be ignored.
+      await user.keyboard('{Enter}');
+      expect(exportCalls).toBe(1);
+
+      resolveExport();
+      await waitFor(() => {
+        expect(exportBtn).toHaveTextContent('Export JSON');
+      });
+      expect(exportBtn).not.toHaveAttribute('aria-disabled');
+      expect(exportBtn).not.toHaveAttribute('aria-busy');
+      expect(screen.getByTestId('live-announcer')).toHaveTextContent(
+        /exported pipeline "clinical-lowerenv-to-clickhouse"/i,
+      );
+    } finally {
+      createObjectUrlSpy.mockRestore();
+      revokeObjectUrlSpy.mockRestore();
+    }
+  });
+
+  it('focuses the target partition row and announces the jump when inspecting a retried partition from RunTimelinePanel', async () => {
+    const user = userEvent.setup();
+    const syntheticRunId = '00000000-0000-4000-8888-000000000991';
+    server.use(
+      http.get(`${API_BASE}/runs/${syntheticRunId}`, () =>
+        HttpResponse.json({
+          id: syntheticRunId,
+          pipeline_id: PIPELINE_CLINICAL,
+          pipeline_name: 'clinical-lowerenv-to-clickhouse',
+          policy_version_id: '00000000-0000-4000-8009-000000000002',
+          snapshot_id: null,
+          status: 'committed',
+          read_mode: 'selective',
+          partitions_total: 2,
+          partitions_completed: 2,
+          data_committed: true,
+          post_job_results: [],
+          destination_targets: [],
+          wave_order: [['dbo.claims']],
+          partitions: [
+            {
+              id: '00000000-0000-4000-800d-000000000991',
+              run_id: syntheticRunId,
+              table_schema: 'dbo',
+              table_name: 'claims',
+              partition_id: 'p_2026_01',
+              spec: {},
+              status: 'completed',
+              attempts: 1,
+              max_attempts: 3,
+              lease_owner: 'worker-01',
+              lease_expires_at: null,
+              next_attempt_at: null,
+              checkpoint: null,
+              error_kind: null,
+              error_detail: null,
+              write_manifest: {
+                partition_id: 'p_2026_01',
+                rows_in: 50,
+                rows_out: 50,
+                bytes_written: 1024,
+                artifact_ids: ['a1'],
+              },
+              started_at: '2026-12-06T00:00:05Z',
+              finished_at: '2026-12-06T00:00:40Z',
+              wave_index: 0,
+              attempt_history: [
+                {
+                  attempt: 1,
+                  worker_id: 'worker-01',
+                  started_at: '2026-12-06T00:00:05Z',
+                  finished_at: '2026-12-06T00:00:40Z',
+                  outcome: 'completed',
+                },
+              ],
+            },
+            {
+              id: '00000000-0000-4000-800d-000000000992',
+              run_id: syntheticRunId,
+              table_schema: 'dbo',
+              table_name: 'claims',
+              partition_id: 'p_2026_02',
+              spec: {},
+              status: 'completed',
+              attempts: 2,
+              max_attempts: 3,
+              lease_owner: 'worker-02',
+              lease_expires_at: null,
+              next_attempt_at: null,
+              checkpoint: null,
+              error_kind: null,
+              error_detail: null,
+              write_manifest: {
+                partition_id: 'p_2026_02',
+                rows_in: 50,
+                rows_out: 50,
+                bytes_written: 1024,
+                artifact_ids: ['a2'],
+              },
+              started_at: '2026-12-06T00:00:10Z',
+              finished_at: '2026-12-06T00:01:40Z',
+              wave_index: 0,
+              attempt_history: [
+                {
+                  attempt: 1,
+                  worker_id: 'worker-01',
+                  started_at: '2026-12-06T00:00:10Z',
+                  finished_at: '2026-12-06T00:00:50Z',
+                  outcome: 'failed',
+                  error_kind: 'transient_connection_reset',
+                },
+                {
+                  attempt: 2,
+                  worker_id: 'worker-02',
+                  started_at: '2026-12-06T00:01:00Z',
+                  finished_at: '2026-12-06T00:01:40Z',
+                  outcome: 'completed',
+                },
+              ],
+            },
+          ],
+          rows_in: 100,
+          rows_out: 100,
+          bytes_written: 2048,
+          key_versions: {},
+          triggered_by: '00000000-0000-4000-8001-000000000005',
+          started_at: '2026-12-06T00:00:00Z',
+          finished_at: '2026-12-06T00:02:00Z',
+          commit_id: 'commit-jump-991',
+          stage_id: 'stage-991',
+        }),
+      ),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+    const runIdInput = screen.getByLabelText(/open run by id/i);
+    await user.click(runIdInput);
+    await user.paste(syntheticRunId);
+    await user.click(screen.getByRole('button', { name: /^open$/i }));
+
+    // Table dbo.claims has only completed partitions, so it starts collapsed in Tables & Partitions.
+    const collapseOrExpand = await screen.findByRole('button', { name: /expand dbo\.claims/i });
+    expect(collapseOrExpand).toHaveAttribute('aria-expanded', 'false');
+
+    const timelineTab = await screen.findByRole('tab', { name: /^timeline$/i });
+    await user.click(timelineTab);
+
+    const panel = await screen.findByTestId('run-timeline-panel');
+    const retriedPartitionBtn = await within(panel).findByRole('button', { name: 'p_2026_02' });
+    await user.click(retriedPartitionBtn);
+
+    const partitionsTab = screen.getByRole('tab', { name: /tables.*partitions/i });
+    expect(partitionsTab).toHaveAttribute('aria-selected', 'true');
+
+    const highlightedRow = document.querySelector<HTMLTableRowElement>(
+      'tr[data-partition-id="p_2026_02"][data-highlighted="true"]',
+    );
+    expect(highlightedRow).not.toBeNull();
+    expect(highlightedRow).toHaveAttribute('tabindex', '-1');
+    expect(highlightedRow).toHaveFocus();
+
+    const announcer = screen.getByTestId('live-announcer');
+    expect(announcer).toHaveAttribute('role', 'status');
+    expect(announcer).toHaveAttribute('aria-live', 'polite');
+    expect(announcer).toHaveTextContent(/p_2026_02/i);
+    expect(announcer).toHaveTextContent(/dbo\.claims/i);
+
+    // Moving focus away and causing an unrelated re-render must not re-steal focus.
+    partitionsTab.focus();
+    expect(partitionsTab).toHaveFocus();
+    await user.click(screen.getByRole('button', { name: /collapse dbo\.claims/i }));
+    await user.click(screen.getByRole('button', { name: /expand dbo\.claims/i }));
+    expect(highlightedRow).not.toHaveFocus();
+  });
 });
