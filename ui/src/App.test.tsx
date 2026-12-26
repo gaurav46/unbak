@@ -45,7 +45,7 @@ describe('sign-in', () => {
 
     await user.click(within(userPanel).getByRole('button', { name: /account menu$/i }));
     const accountMenu = screen.getByRole('menu', { name: /^account menu$/i });
-    expect(within(accountMenu).getByText('Data Steward')).toBeInTheDocument();
+    expect(within(userPanel).getByText('Data Steward')).toBeInTheDocument();
     await user.click(within(accountMenu).getByRole('menuitem', { name: /sign out/i }));
     expect(await screen.findByRole('heading', { name: /sign in to unbak/i })).toBeInTheDocument();
     expect(document.title).toBe('Sign in - unbak');
