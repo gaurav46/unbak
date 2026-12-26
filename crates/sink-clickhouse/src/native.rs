@@ -1438,7 +1438,7 @@ mod tests {
     }
 
     #[test]
-    fn encodes_all_nineteen_logical_types_and_accounts_byte_budget() {
+    fn encodes_all_nineteen_logical_types() {
         let uuid_bytes: [u8; 16] = [
             0x55, 0x0e, 0x84, 0x00, 0xe2, 0x9b, 0x41, 0xd4, 0xa7, 0x16, 0x44, 0x66, 0x55, 0x44,
             0x00, 0x00,
@@ -1661,7 +1661,7 @@ mod tests {
     }
 
     #[test]
-    fn lake_mode_cancellation_max_block_bytes_nulls_and_overflow_checks() {
+    fn lake_mode_max_block_bytes_nulls_and_overflow_checks() {
         let simple_schema = Arc::new(Schema::new(vec![
             LogicalType::Int64.to_arrow_field("id", false).unwrap(),
             LogicalType::Utf8.to_arrow_field("note", false).unwrap(),
