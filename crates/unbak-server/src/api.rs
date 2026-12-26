@@ -3309,20 +3309,25 @@ fn validate_json_nesting_depth(bytes: &[u8], max_depth: usize) -> Result<()> {
     Ok(())
 }
 
+fn parse_import_transform_presets_bytes(bytes: &[u8]) -> Result<ImportTransformPresetsRequest> {
+    if bytes.len() > TRANSFORM_PRESET_IMPORT_MAX_BODY_BYTES {
+        return Err(ServerError::BadRequest(
+            "transform preset import payload exceeds the 1 MiB limit".to_owned(),
+        ));
+    }
+    validate_json_nesting_depth(bytes, MAX_TRANSFORM_PRESET_IMPORT_JSON_DEPTH)?;
+    serde_json::from_slice::<ImportTransformPresetsRequest>(bytes).map_err(|err| {
+        ServerError::Validation(sanitize_import_deser_error(&err, "transform preset"))
+    })
+}
+
 async fn import_transform_presets(
     user: AuthUser,
     State(state): State<AppState>,
     body: axum::body::Bytes,
 ) -> Result<Json<ImportTransformPresetsResponse>> {
     user.require_permission(Permission::PoliciesAuthor)?;
-    if body.len() > TRANSFORM_PRESET_IMPORT_MAX_BODY_BYTES {
-        return Err(ServerError::BadRequest(
-            "transform preset import payload exceeds the 1 MiB limit".to_owned(),
-        ));
-    }
-    validate_json_nesting_depth(&body, MAX_TRANSFORM_PRESET_IMPORT_JSON_DEPTH)?;
-    let req: ImportTransformPresetsRequest = serde_json::from_slice(&body)
-        .map_err(|err| ServerError::Validation(format!("invalid import JSON payload: {err}")))?;
+    let req = parse_import_transform_presets_bytes(&body)?;
     let response = state.store.import_transform_presets(&user, req).await?;
     let total_imported = response.created_count + response.renamed_count;
     if total_imported > 0 {
@@ -4146,19 +4151,19 @@ async fn export_pipeline(
     Ok(Json(exported))
 }
 
-fn sanitize_import_deser_error(err: &serde_json::Error) -> String {
+fn sanitize_import_deser_error(err: &serde_json::Error, resource: &str) -> String {
     let msg = err.to_string();
     if let Some(rest) = msg.strip_prefix("unknown field `")
         && let Some(field) = rest.split('`').next()
     {
-        return format!("unknown field `{field}` is not allowed in pipeline import payload");
+        return format!("unknown field `{field}` is not allowed in {resource} import payload");
     }
     if let Some(rest) = msg.strip_prefix("missing field `")
         && let Some(field) = rest.split('`').next()
     {
-        return format!("missing required field `{field}` in pipeline import payload");
+        return format!("missing required field `{field}` in {resource} import payload");
     }
-    "request body does not match the v1 pipeline import JSON schema".to_owned()
+    format!("request body does not match the v1 {resource} import JSON schema")
 }
 
 fn parse_import_pipeline_bytes(bytes: &[u8]) -> Result<ImportPipelineRequest> {
@@ -4193,7 +4198,7 @@ fn parse_import_pipeline_bytes(bytes: &[u8]) -> Result<ImportPipelineRequest> {
         }
     }
     serde_json::from_slice::<ImportPipelineRequest>(bytes)
-        .map_err(|err| ServerError::BadRequest(sanitize_import_deser_error(&err)))
+        .map_err(|err| ServerError::BadRequest(sanitize_import_deser_error(&err, "pipeline")))
 }
 
 async fn import_pipeline(
