@@ -10276,4 +10276,217 @@ describe('PipelinesRunsScreen', () => {
     expect(within(form).getByText(/max 10 reached/i)).toBeInTheDocument();
     expect(addBtn).toBeDisabled();
   });
+
+  it('preserves keyboard focus across row additions, Edit/Collapse toggles, and removals in InlineScheduleEditor', async () => {
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+
+    await user.click(
+      await screen.findByRole('button', { name: /edit schedule for claims-to-iceberg-lake/i }),
+    );
+    const form = await screen.findByRole('form', {
+      name: /edit schedule for claims-to-iceberg-lake/i,
+    });
+    const addBtn = within(form).getByRole('button', { name: /add configuration/i });
+
+    // Adding a row moves focus to the new row's label input.
+    await user.click(addBtn);
+    expect(within(form).getByLabelText(/configuration label for schedule 2/i)).toHaveFocus();
+
+    // Collapsing an expanded row moves focus to its Edit button; expanding moves focus to Collapse.
+    await user.click(within(form).getByRole('button', { name: /^collapse schedule 2$/i }));
+    expect(within(form).getByRole('button', { name: /^edit schedule 2$/i })).toHaveFocus();
+
+    await user.click(within(form).getByRole('button', { name: /^edit schedule 2$/i }));
+    expect(within(form).getByRole('button', { name: /^collapse schedule 2$/i })).toHaveFocus();
+
+    // Add a third row, then remove the middle row -> focus moves to the surviving row at the same index.
+    await user.click(addBtn);
+    expect(within(form).getByLabelText(/configuration label for schedule 3/i)).toHaveFocus();
+
+    await user.click(within(form).getByRole('button', { name: /^remove schedule 2$/i }));
+    expect(within(form).getByRole('button', { name: /^remove schedule 2$/i })).toHaveFocus();
+
+    // Remove the last row of 2 -> focus moves to the preceding row's Remove button.
+    await user.click(within(form).getByRole('button', { name: /^remove schedule 2$/i }));
+    expect(within(form).getByRole('button', { name: /^remove daily refresh$/i })).toHaveFocus();
+
+    // Single-row Edit fallback: collapse with 2 rows, remove row 2 so row 0 stays collapsed as the only row.
+    await user.click(addBtn);
+    await user.click(within(form).getByRole('button', { name: /^collapse schedule 2$/i }));
+    await user.click(within(form).getByRole('button', { name: /^remove schedule 2$/i }));
+    await user.click(within(form).getByRole('button', { name: /^edit daily refresh$/i }));
+    expect(within(form).getByLabelText(/configuration label for schedule 1/i)).toHaveFocus();
+
+    // Removing the last remaining row falls back to Add Configuration.
+    await user.click(within(form).getByRole('button', { name: /^remove daily refresh$/i }));
+    expect(addBtn).toHaveFocus();
+    expect(within(form).getByText(/no recurring schedules configured/i)).toBeInTheDocument();
+
+    // Adding up to the 10th schedule disables Add Configuration and focuses the 10th row's label input.
+    for (let i = 0; i < 10; i++) {
+      await user.click(addBtn);
+    }
+    expect(addBtn).toBeDisabled();
+    expect(within(form).getByLabelText(/configuration label for schedule 10/i)).toHaveFocus();
+  });
+
+  it('links validation errors and focuses invalid guardrail, retry, and duplicate schedule inputs on submit in InlineScheduleEditor', async () => {
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+
+    await user.click(
+      await screen.findByRole('button', { name: /edit schedule for claims-to-iceberg-lake/i }),
+    );
+    const form = await screen.findByRole('form', {
+      name: /edit schedule for claims-to-iceberg-lake/i,
+    });
+
+    const summaryId = `inline-schedule-error-summary-${PIPELINE_CLAIMS}`;
+    const warnCountInput = within(form).getByLabelText(/warn after failures/i);
+    const autoPauseCheckbox = within(form).getByLabelText(/auto-pause enabled/i);
+    const pauseCountInput = within(form).getByLabelText(/auto-pause after failures/i);
+    const maxAttemptsInput = within(form).getByLabelText(/max attempts/i);
+    const initialDelayInput = within(form).getByLabelText(/initial delay \(sec\)/i);
+    const maxBackoffInput = within(form).getByLabelText(/max backoff \(sec\)/i);
+
+    // Single-field guardrail error links to FormErrorSummary and focuses on submit.
+    await user.clear(warnCountInput);
+    await user.paste('0');
+    expect(warnCountInput).toHaveAttribute('aria-invalid', 'true');
+    expect(warnCountInput).toHaveAttribute('aria-describedby', summaryId);
+    expect(document.getElementById(summaryId)).toHaveTextContent(
+      /warning failure count must be at least 1/i,
+    );
+    fireEvent.submit(form);
+    expect(warnCountInput).toHaveFocus();
+
+    // Cross-field guardrail error marks both inputs invalid and clears when Auto-pause is unchecked.
+    if (!(autoPauseCheckbox as HTMLInputElement).checked) {
+      await user.click(autoPauseCheckbox);
+    }
+    expect(autoPauseCheckbox).toBeChecked();
+    await user.clear(warnCountInput);
+    await user.paste('30');
+    expect(warnCountInput).toHaveAttribute('aria-invalid', 'true');
+    expect(warnCountInput).toHaveAttribute('aria-describedby', summaryId);
+    expect(pauseCountInput).toHaveAttribute('aria-invalid', 'true');
+    expect(pauseCountInput).toHaveAttribute('aria-describedby', summaryId);
+    fireEvent.submit(form);
+    expect(warnCountInput).toHaveFocus();
+
+    await user.click(autoPauseCheckbox);
+    expect(warnCountInput).not.toHaveAttribute('aria-invalid', 'true');
+    expect(warnCountInput).not.toHaveAttribute('aria-describedby');
+    expect(pauseCountInput).not.toHaveAttribute('aria-invalid', 'true');
+    expect(pauseCountInput).not.toHaveAttribute('aria-describedby');
+
+    // Single-field retry policy error links to FormErrorSummary and focuses on submit.
+    await user.clear(maxAttemptsInput);
+    await user.paste('25');
+    expect(maxAttemptsInput).toHaveAttribute('aria-invalid', 'true');
+    expect(maxAttemptsInput).toHaveAttribute('aria-describedby', summaryId);
+    fireEvent.submit(form);
+    expect(maxAttemptsInput).toHaveFocus();
+
+    await user.clear(maxAttemptsInput);
+    await user.paste('5');
+
+    // Cross-field retry delay error marks both Initial delay and Max backoff invalid.
+    await user.clear(initialDelayInput);
+    await user.paste('500');
+    expect(initialDelayInput).toHaveAttribute('aria-invalid', 'true');
+    expect(initialDelayInput).toHaveAttribute('aria-describedby', summaryId);
+    expect(maxBackoffInput).toHaveAttribute('aria-invalid', 'true');
+    expect(maxBackoffInput).toHaveAttribute('aria-describedby', summaryId);
+    fireEvent.submit(form);
+    expect(maxBackoffInput).toHaveFocus();
+
+    await user.clear(initialDelayInput);
+    await user.paste('10');
+
+    // Duplicate schedule in Scheduled mode marks preset and timezone selects invalid and focuses preset on submit.
+    await user.click(within(form).getByRole('button', { name: /add configuration/i }));
+    const row1 = within(form).getByTestId('schedule-config-row-1');
+    const row1PresetSelect = within(row1).getByLabelText(/^interval preset$/i);
+    const row1TzSelect = within(row1).getByLabelText(/time zone/i);
+    await user.selectOptions(row1PresetSelect, '0 2 * * *');
+
+    const row1DupAlert = within(row1).getByRole('alert');
+    expect(row1DupAlert.id).toMatch(/^inline-schedule-duplicate-error-/);
+    expect(row1PresetSelect).toHaveAttribute('aria-invalid', 'true');
+    expect(row1PresetSelect).toHaveAttribute('aria-describedby', row1DupAlert.id);
+    expect(row1TzSelect).toHaveAttribute('aria-invalid', 'true');
+    expect(row1TzSelect).toHaveAttribute('aria-describedby', row1DupAlert.id);
+
+    // Collapsing row 1 and submitting expands the first duplicate row (row 0, scheduled mode) and focuses its preset select.
+    await user.click(within(row1).getByRole('button', { name: /^collapse schedule 2$/i }));
+    fireEvent.submit(form);
+    const row0Expanded = within(form).getByTestId('schedule-config-row-0');
+    expect(within(row0Expanded).getByLabelText(/^interval preset$/i)).toHaveFocus();
+
+    // Switching row 0 to Cron mode links cron input and timezone select to the duplicate alert and focuses cron on submit.
+    await user.click(within(row0Expanded).getByRole('tab', { name: /^cron$/i }));
+    const row0DupAlert = within(row0Expanded).getByRole('alert');
+    const row0CronInput = within(row0Expanded).getByLabelText(/cron expression/i);
+    const row0TzSelect = within(row0Expanded).getByLabelText(/time zone/i);
+    expect(row0CronInput).toHaveAttribute('aria-invalid', 'true');
+    expect(row0CronInput).toHaveAttribute('aria-describedby', row0DupAlert.id);
+    expect(row0TzSelect).toHaveAttribute('aria-invalid', 'true');
+    expect(row0TzSelect).toHaveAttribute('aria-describedby', row0DupAlert.id);
+    fireEvent.submit(form);
+    expect(row0CronInput).toHaveFocus();
+  });
+
+  it('gives each schedule switch a unique accessible name and announces schedule changes in InlineScheduleEditor', async () => {
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+
+    await user.click(
+      await screen.findByRole('button', { name: /edit schedule for claims-to-iceberg-lake/i }),
+    );
+    const form = await screen.findByRole('form', {
+      name: /edit schedule for claims-to-iceberg-lake/i,
+    });
+    const announcer = screen.getByTestId('live-announcer');
+
+    // Single expanded row keeps visible "Schedule active" text while naming the switch uniquely.
+    expect(within(form).getByText('Schedule active')).toBeInTheDocument();
+    expect(within(form).getByRole('switch', { name: 'Daily refresh active' })).toBeInTheDocument();
+
+    // Adding a second schedule announces the addition and gives both switches unique names.
+    await user.click(within(form).getByRole('button', { name: /add configuration/i }));
+    expect(announcer).toHaveTextContent(/added schedule 2\. 2 schedule configurations total/i);
+    expect(within(form).getByRole('switch', { name: 'Daily refresh active' })).toBeInTheDocument();
+    expect(within(form).getByRole('switch', { name: 'Schedule 2 active' })).toBeInTheDocument();
+
+    const row1LabelInput = within(form).getByLabelText(/configuration label for schedule 2/i);
+    await user.click(row1LabelInput);
+    await user.paste('Weekend nightly');
+    expect(
+      within(form).getByRole('switch', { name: 'Weekend nightly active' }),
+    ).toBeInTheDocument();
+
+    // Removing a row announces the removal; removing the final row announces the manual-only empty state.
+    await user.click(within(form).getByRole('button', { name: /^remove weekend nightly$/i }));
+    expect(announcer).toHaveTextContent(
+      /removed weekend nightly\. 1 schedule configuration remaining/i,
+    );
+
+    await user.click(within(form).getByRole('button', { name: /^remove daily refresh$/i }));
+    expect(announcer).toHaveTextContent(
+      /removed daily refresh\. no recurring schedules configured\. saving will set this pipeline to manual only/i,
+    );
+
+    // Saving announces completion before closing the editor.
+    await user.click(within(form).getByRole('button', { name: /save schedule/i }));
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('form', { name: /edit schedule for claims-to-iceberg-lake/i }),
+      ).not.toBeInTheDocument();
+    });
+    expect(announcer).toHaveTextContent(
+      /saved schedule for claims-to-iceberg-lake\. pipeline set to manual only/i,
+    );
+  });
 });
