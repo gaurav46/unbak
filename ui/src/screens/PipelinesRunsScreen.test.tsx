@@ -2786,8 +2786,10 @@ describe('PipelinesRunsScreen', () => {
 
     // Pause Selected updates the active claims pipeline and skips the manual-only clinical pipeline.
     await user.click(within(toolbar).getByRole('button', { name: /pause selected/i }));
-    const summary = await within(main).findByRole('status');
-    expect(summary).toHaveTextContent(/bulk pause complete: 1 updated, 1 skipped/i);
+    const summary = (
+      await within(main).findByText(/bulk pause complete: 1 updated, 1 skipped/i)
+    ).closest('[role="status"]');
+    expect(summary).not.toBeNull();
     expect(summary).toHaveTextContent(/manual-only pipeline has no cron schedule/i);
 
     // Selection is cleared after bulk action; re-select claims pipeline and resume it.
@@ -2797,8 +2799,10 @@ describe('PipelinesRunsScreen', () => {
     });
     await user.click(within(resumeToolbar).getByRole('button', { name: /resume selected/i }));
 
-    const resumeSummary = await within(main).findByRole('status');
-    expect(resumeSummary).toHaveTextContent(/bulk resume complete: 1 updated/i);
+    const resumeSummary = (
+      await within(main).findByText(/bulk resume complete: 1 updated/i)
+    ).closest('[role="status"]');
+    expect(resumeSummary).not.toBeNull();
     expect(document.activeElement).not.toBe(document.body);
     expect(within(main).getByLabelText(/search pipelines/i)).toHaveFocus();
   });
@@ -2969,8 +2973,10 @@ describe('PipelinesRunsScreen', () => {
 
     // One-click retry submits only the failed pipeline and clears selection once it succeeds.
     await user.click(within(toolbar).getByRole('button', { name: /pause selected/i }));
-    const successBanner = await within(main).findByRole('status');
-    expect(successBanner).toHaveTextContent(/bulk pause complete: 1 updated\./i);
+    const successBanner = (
+      await within(main).findByText(/bulk pause complete: 1 updated\./i)
+    ).closest('[role="status"]');
+    expect(successBanner).not.toBeNull();
     expect(submittedPayloads).toHaveLength(2);
     expect(submittedPayloads[1]).toEqual({
       pipeline_ids: [PIPELINE_CLAIMS],

@@ -1009,18 +1009,20 @@ function BulkTableActionBar({
           Apply
         </button>
       </div>
-      {selectedExcludedCount > 0 && !autoIncludeExcluded && (
-        <p
-          role="status"
-          aria-live="polite"
-          className="text-[11px] text-amber-800"
-          data-testid="bulk-table-excluded-guardrail-note"
-        >
-          {formatNumber(selectedExcludedCount)} selected{' '}
-          {selectedExcludedCount === 1 ? 'table is' : 'tables are'} excluded and will be skipped
-          unless &ldquo;Auto-include excluded tables&rdquo; is enabled.
-        </p>
-      )}
+      <LiveStatusRegion
+        message={
+          selectedExcludedCount > 0 && !autoIncludeExcluded
+            ? `${formatNumber(selectedExcludedCount)} selected ${selectedExcludedCount === 1 ? 'table is' : 'tables are'} excluded and will be skipped unless \u201cAuto-include excluded tables\u201d is enabled.`
+            : null
+        }
+        tone="warning"
+        variant="inline"
+        testId={
+          selectedExcludedCount > 0 && !autoIncludeExcluded
+            ? 'bulk-table-excluded-guardrail-note'
+            : undefined
+        }
+      />
     </div>
   );
 }
@@ -1842,10 +1844,11 @@ function PolicyVersionEditor({
         ? WHOLE_POLICY_UNDO_WINDOW_MS
         : UNDO_WINDOW_MS;
     const timer = window.setTimeout(() => {
+      armUndoFocusRestore();
       setPendingUndo(null);
     }, windowMs);
     return () => window.clearTimeout(timer);
-  }, [pendingUndo]);
+  }, [pendingUndo, armUndoFocusRestore]);
 
   // Warn before closing or reloading the browser tab while edits are unsaved.
   useEffect(() => {
@@ -3374,39 +3377,15 @@ function PolicyVersionEditor({
             </div>
           </div>
 
-          {pendingUndo && (
-            <div
-              role="status"
-              aria-live="polite"
-              data-testid="policy-undo-banner"
-              className="mt-3 w-full rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-sm font-medium text-amber-950"
-            >
-              <div className="flex items-center gap-2.5 min-w-0">
-                <RotateCcw className="h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
-                <span className="wrap-break-word">{pendingUndo.message}</span>
-              </div>
-              <div className="flex items-center gap-2 shrink-0">
-                <button
-                  type="button"
-                  onClick={handleUndo}
-                  className="inline-flex min-h-8 items-center gap-1.5 rounded-full bg-amber-700 px-3 py-1 text-xs font-semibold text-white hover:bg-amber-800 transition-colors"
-                >
-                  <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
-                  Undo
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    armUndoFocusRestore();
-                    setPendingUndo(null);
-                  }}
-                  className="min-h-8 rounded-full border border-amber-600 bg-white px-2.5 py-1 text-xs font-semibold text-amber-900 hover:bg-amber-100 transition-colors"
-                >
-                  Dismiss
-                </button>
-              </div>
-            </div>
-          )}
+          <LiveStatusRegion
+            message={pendingUndo?.message ?? null}
+            tone="warning"
+            icon={<RotateCcw className="h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />}
+            action={pendingUndo ? { label: 'Undo', onClick: handleUndo } : undefined}
+            onDismiss={() => setPendingUndo(null)}
+            bannerTestId="policy-undo-banner"
+            className="mt-3"
+          />
 
           {activePanel === 'edit' && canAuthor && !isArchived && (
             <form
@@ -6719,33 +6698,32 @@ function AllColumnsRuleEditor({
             </label>
           }
         />
-        {selectedExcludedCount > 0 && !autoIncludeExcludedTables && (
-          <p
-            role="status"
-            aria-live="polite"
-            className="text-[11px] text-amber-800"
-            data-testid="excluded-tables-guardrail-note"
-          >
-            {formatNumber(selectedExcludedCount)} selected{' '}
-            {selectedExcludedCount === 1 ? 'column belongs' : 'columns belong'} to excluded tables
-            and will be skipped unless &ldquo;Auto-include excluded tables&rdquo; is enabled.
-          </p>
-        )}
-        {selectedPreservedCount > 0 && (
-          <p
-            role="status"
-            aria-live="polite"
-            className="flex items-center gap-1.5 rounded-md border border-amber-200 bg-amber-50/70 px-2.5 py-1.5 text-[11px] font-medium text-amber-900"
-            data-testid="preserved-tables-guardrail-note"
-          >
-            <Lock className="h-3.5 w-3.5 shrink-0 text-amber-700" aria-hidden="true" />
-            <span>
-              {formatNumber(selectedPreservedCount)} selected{' '}
-              {selectedPreservedCount === 1 ? 'column belongs' : 'columns belong'} to preserved
-              tables and will be skipped.
-            </span>
-          </p>
-        )}
+        <LiveStatusRegion
+          message={
+            selectedExcludedCount > 0 && !autoIncludeExcludedTables
+              ? `${formatNumber(selectedExcludedCount)} selected ${selectedExcludedCount === 1 ? 'column belongs' : 'columns belong'} to excluded tables and will be skipped unless \u201cAuto-include excluded tables\u201d is enabled.`
+              : null
+          }
+          tone="warning"
+          variant="inline"
+          testId={
+            selectedExcludedCount > 0 && !autoIncludeExcludedTables
+              ? 'excluded-tables-guardrail-note'
+              : undefined
+          }
+        />
+        <LiveStatusRegion
+          message={
+            selectedPreservedCount > 0
+              ? `${formatNumber(selectedPreservedCount)} selected ${selectedPreservedCount === 1 ? 'column belongs' : 'columns belong'} to preserved tables and will be skipped.`
+              : null
+          }
+          tone="warning"
+          variant="compact"
+          icon={<Lock className="h-3.5 w-3.5 shrink-0 text-amber-700" aria-hidden="true" />}
+          className="flex rounded-md px-2.5 py-1.5 text-[11px] font-medium"
+          testId={selectedPreservedCount > 0 ? 'preserved-tables-guardrail-note' : undefined}
+        />
       </div>
 
       {/* Virtualized cross-table column grid */}

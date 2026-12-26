@@ -385,8 +385,10 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     const menuForDeleteConfirm = await openMoreMenu(user, alexCard);
     await user.click(within(menuForDeleteConfirm).getByRole('menuitem', { name: /^delete$/i }));
     await user.click(within(alexCard).getByRole('button', { name: /confirm delete/i }));
-    const userDeletedStatus = await within(screen.getByRole('main')).findByRole('status');
-    expect(userDeletedStatus).toHaveTextContent(/deleted user alex\.steward/i);
+    const userDeletedStatus = await within(screen.getByRole('main')).findByText(
+      /deleted user alex\.steward/i,
+    );
+    expect(userDeletedStatus).toHaveAttribute('role', 'status');
     await waitFor(() => expect(userDeletedStatus).toHaveFocus());
     expect(document.activeElement).not.toBe(document.body);
 
@@ -436,8 +438,10 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
 
     await user.click(within(roleEditor).getByRole('button', { name: /delete role/i }));
     await user.click(within(roleEditor).getByRole('button', { name: /confirm delete/i }));
-    const roleDeletedStatus = await within(screen.getByRole('main')).findByRole('status');
-    expect(roleDeletedStatus).toHaveTextContent(/deleted custom role "keyboard auditor"/i);
+    const roleDeletedStatus = await within(screen.getByRole('main')).findByText(
+      /deleted custom role "keyboard auditor"/i,
+    );
+    expect(roleDeletedStatus).toHaveAttribute('role', 'status');
     await waitFor(() => expect(roleDeletedStatus).toHaveFocus());
     expect(document.activeElement).not.toBe(document.body);
   });

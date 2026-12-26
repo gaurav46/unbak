@@ -264,8 +264,9 @@ describe('PolicyEditorScreen', () => {
       ),
     );
     await user.click(screen.getByRole('button', { name: /save as v4 \(draft\)/i }));
-    expect(await within(screen.getByRole('main')).findByRole('status')).toHaveTextContent(
-      /saved as draft v4/i,
+    expect(await within(screen.getByRole('main')).findByText(/saved as draft v4/i)).toHaveAttribute(
+      'role',
+      'status',
     );
 
     await user.click(await screen.findByRole('button', { name: /submit v4 for approval/i }));
@@ -1130,9 +1131,11 @@ describe('PolicyEditorScreen', () => {
           (t) => t.schema_name === 'dbo' && t.table_name === 'Patients',
         ),
       ).toBe(true);
-      expect(await within(screen.getByRole('main')).findByRole('status')).toHaveTextContent(
-        /exported lower-env-clinical-de-id-v3\.json\./i,
-      );
+      expect(
+        await within(screen.getByRole('main')).findByText(
+          /exported lower-env-clinical-de-id-v3\.json\./i,
+        ),
+      ).toHaveAttribute('role', 'status');
 
       // Make an unsaved edit and export again — dirty draft must be merged into version.definition.
       const entityType = screen.getByLabelText(/entity type/i);
@@ -1146,9 +1149,11 @@ describe('PolicyEditorScreen', () => {
         (t) => t.schema_name === 'dbo' && t.table_name === 'Patients',
       );
       expect(patientsTable?.entity_type).toBe('clinical_member');
-      expect(await within(screen.getByRole('main')).findByRole('status')).toHaveTextContent(
-        /exported lower-env-clinical-de-id-v3-draft\.json \(including unsaved draft changes\)\./i,
-      );
+      expect(
+        await within(screen.getByRole('main')).findByText(
+          /exported lower-env-clinical-de-id-v3-draft\.json \(including unsaved draft changes\)\./i,
+        ),
+      ).toHaveAttribute('role', 'status');
     } finally {
       createObjectUrlSpy.mockRestore();
       revokeObjectUrlSpy.mockRestore();
@@ -1190,9 +1195,11 @@ describe('PolicyEditorScreen', () => {
 
     expect(await screen.findByTestId('unsaved-changes-badge')).toBeInTheDocument();
     expect(screen.getByLabelText(/entity type/i)).toHaveValue('imported_patient');
-    expect(await within(screen.getByRole('main')).findByRole('status')).toHaveTextContent(
-      /imported 1 table from patients-def\.json as an unsaved draft/i,
-    );
+    expect(
+      await within(screen.getByRole('main')).findByText(
+        /imported 1 table from patients-def\.json as an unsaved draft/i,
+      ),
+    ).toHaveAttribute('role', 'status');
     // Input value is reset so re-importing the same file triggers onChange.
     expect(fileInput.value).toBe('');
 
@@ -1241,8 +1248,9 @@ describe('PolicyEditorScreen', () => {
 
     expect(screen.getByLabelText(/entity type/i)).toHaveValue('bundle_patient');
     await user.click(screen.getByRole('button', { name: /save as v4 \(draft\)/i }));
-    expect(await within(screen.getByRole('main')).findByRole('status')).toHaveTextContent(
-      /saved as draft v4/i,
+    expect(await within(screen.getByRole('main')).findByText(/saved as draft v4/i)).toHaveAttribute(
+      'role',
+      'status',
     );
   });
 
@@ -1369,8 +1377,9 @@ describe('PolicyEditorScreen', () => {
     expect(screen.getByLabelText(/entity type/i)).toHaveValue('patient');
 
     await user.click(screen.getByRole('button', { name: /save as v4 \(draft\)/i }));
-    expect(await within(screen.getByRole('main')).findByRole('status')).toHaveTextContent(
-      /saved as draft v4/i,
+    expect(await within(screen.getByRole('main')).findByText(/saved as draft v4/i)).toHaveAttribute(
+      'role',
+      'status',
     );
   });
 
@@ -1399,8 +1408,9 @@ describe('PolicyEditorScreen', () => {
     await user.clear(entityType);
     await user.type(entityType, 'clinical_patient');
     await user.click(screen.getByRole('button', { name: /save as v4 \(draft\)/i }));
-    expect(await within(screen.getByRole('main')).findByRole('status')).toHaveTextContent(
-      /saved as draft v4/i,
+    expect(await within(screen.getByRole('main')).findByText(/saved as draft v4/i)).toHaveAttribute(
+      'role',
+      'status',
     );
 
     // Click Submit v4 for Approval -> opens pre-submit diff dialog comparing against v2 (Last approved).
@@ -1420,9 +1430,9 @@ describe('PolicyEditorScreen', () => {
         screen.queryByRole('dialog', { name: /review changes before submitting v4/i }),
       ).not.toBeInTheDocument();
     });
-    expect(await within(screen.getByRole('main')).findByRole('status')).toHaveTextContent(
-      /v4 submitted for approval/i,
-    );
+    expect(
+      await within(screen.getByRole('main')).findByText(/v4 submitted for approval/i),
+    ).toHaveAttribute('role', 'status');
   });
 
   it('switches to a historical version in read-only mode while preserving unsaved local edits and returning to latest', async () => {
@@ -4561,8 +4571,9 @@ describe('PolicyEditorScreen', () => {
 
     // Save draft succeeds without validation errors (proves backend-valid lower-env secret regex_mask + json_mask + xml_mask).
     await user.click(screen.getByRole('button', { name: /save as v4 \(draft\)/i }));
-    expect(await within(screen.getByRole('main')).findByRole('status')).toHaveTextContent(
-      /saved as draft v4/i,
+    expect(await within(screen.getByRole('main')).findByText(/saved as draft v4/i)).toHaveAttribute(
+      'role',
+      'status',
     );
 
     // Table Preview tab renders without validation error alerts.

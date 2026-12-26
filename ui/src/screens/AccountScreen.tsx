@@ -53,7 +53,11 @@ import {
   focusFirstCheckbox,
 } from '../components/FormControls';
 import { InlineConfirmAction } from '../components/InlineConfirmAction';
-import { LoadingStatus, restoreFocusOrFallback } from '../components/LiveStatusRegion';
+import {
+  LiveStatusRegion,
+  LoadingStatus,
+  restoreFocusOrFallback,
+} from '../components/LiveStatusRegion';
 import { ModalDialog } from '../components/ModalDialog';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import { ScrollableRegion } from '../components/ScrollableRegion';
@@ -1423,30 +1427,15 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
             </div>
           )}
 
-          {sessionConfirmation && (
-            <div
-              role="status"
-              data-testid="session-revoke-confirmation-banner"
-              className="flex items-center justify-between gap-4 rounded-xl border border-emerald-300 bg-emerald-50 px-4 py-2.5 text-xs font-medium text-emerald-900"
-            >
-              <div className="flex items-center gap-2.5 min-w-0">
-                <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-700" aria-hidden="true" />
-                <span className="wrap-break-word">{sessionConfirmation}</span>
-              </div>
-              <button
-                type="button"
-                aria-label="Dismiss session revocation confirmation"
-                onClick={() => {
-                  setSessionConfirmation(null);
-                  restoreFocusOrFallback(sessionsHeadingRef);
-                }}
-                className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-emerald-900 hover:bg-emerald-100 transition-colors shrink-0"
-              >
-                <span>Dismiss</span>
-                <X className="h-3.5 w-3.5" aria-hidden="true" />
-              </button>
-            </div>
-          )}
+          <LiveStatusRegion
+            message={sessionConfirmation}
+            tone="success"
+            bannerTestId="session-revoke-confirmation-banner"
+            onDismiss={() => setSessionConfirmation(null)}
+            dismissLabel="Dismiss"
+            returnFocusRef={sessionsHeadingRef}
+            className="text-xs"
+          />
 
           {sessionsQuery.isError ? (
             <QueryErrorBanner
