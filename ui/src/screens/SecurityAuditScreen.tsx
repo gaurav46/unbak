@@ -88,6 +88,8 @@ const AUDIT_ACTION_OPTIONS: readonly string[] = [
   'auth.login',
   'auth.logout',
   'auth.password_changed',
+  'auth.password_reset.confirm',
+  'auth.password_reset.request',
   'auth.session_revoked',
   'auth.sessions_revoked_other',
   'auth.token.create',
@@ -100,42 +102,81 @@ const AUDIT_ACTION_OPTIONS: readonly string[] = [
   'connection.create',
   'connection.delete',
   'connection.update',
+  'discovery.cancel',
   'discovery.complete',
   'discovery.enqueue',
   'discovery.fail',
   'key.create',
+  'key.delete',
   'key.rotate',
+  'key.update',
   'notification.channel.create',
   'notification.channel.delete',
   'notification.channel.update',
   'notification.delivery.retry',
   'notification.smtp.clear',
   'notification.smtp.update',
+  'onboarding.sample_dataset.delete',
+  'onboarding.sample_dataset.seed',
+  'pipeline.clear',
+  'pipeline.clone',
   'pipeline.create',
   'pipeline.delete',
+  'pipeline.export',
+  'pipeline.import',
+  'pipeline.post_job_script.create',
+  'pipeline.post_job_script.delete',
+  'pipeline.post_job_script.update',
+  'pipeline.schedule.auto_disabled',
+  'pipeline.schedule.bulk_update',
+  'pipeline.schedule.deferred',
   'pipeline.schedule.skipped',
   'pipeline.schedule.update',
   'pipeline.update',
+  'pipeline_tag.create',
+  'pipeline_tag.delete',
+  'pipeline_tag.update',
+  'policy.archive',
+  'policy.clone',
   'policy.create',
+  'policy.restore',
+  'policy.update',
   'policy.version.approve',
   'policy.version.draft',
   'policy.version.reject',
   'policy.version.submit',
   'pqc.keys.rotate',
+  'probe.complete',
+  'probe.fail',
   'role.create',
   'role.delete',
   'role.update',
   'run.abort',
   'run.commit',
   'run.commit_rejected',
+  'run.post_job_script.executed',
+  'run.post_job_start',
+  'run.retry_failed',
   'run.start',
   'sample.preview_unmasked',
   'sample.unmask',
+  'schema_change.acknowledge',
+  'schema_change.apply_to_draft',
+  'schema_change.resolve',
   'sink.create',
   'sink.delete',
   'sink.update',
+  'transform_preset.create',
+  'transform_preset.delete',
+  'transform_preset.import',
+  'transform_preset.propagate',
+  'transform_preset.update',
   'user.create',
   'user.delete',
+  'user.invitation.create',
+  'user.invitation.redeem',
+  'user.invitation.resend',
+  'user.invitation.revoke',
   'user.password_reset',
   'user.sessions_revoke',
   'user.update',
@@ -152,20 +193,27 @@ const AUDIT_RESOURCE_OPTIONS: readonly string[] = [
   'doc',
   'glossary',
   'notification_channel',
+  'notification_delivery',
   'pipeline',
+  'pipeline_tag',
   'policy',
   'policy_version',
   'pqc_key',
+  'probe_job',
   'role',
   'run',
   'sample',
+  'sample_dataset',
   'schema_change',
   'secret',
+  'session',
   'sink',
   'smtp_settings',
   'system',
   'table',
+  'transform_preset',
   'user',
+  'user_invitation',
 ];
 
 const DEFAULT_AUDIT_ACTOR_ROLE_OPTIONS: readonly string[] = [
@@ -485,7 +533,7 @@ export function SecurityAuditScreen({
 
   const handleFilterByResource = useCallback((resourceKind: string, resourceId: string) => {
     abortClientVerify();
-    setResourceFilter(resourceKind);
+    setResourceFilter(resourceKind.trim());
     setResourceIdFilter(resourceId);
     setAuditOffset(0);
     setSelectedEntry(null);
@@ -715,6 +763,24 @@ export function SecurityAuditScreen({
     }
     return Array.from(seen).sort((a, b) => a.localeCompare(b));
   }, [rolesQuery.data, entries]);
+  const actionOptions = useMemo(() => {
+    const seen = new Set<string>(AUDIT_ACTION_OPTIONS);
+    for (const entry of entries) {
+      const action = entry.action.trim();
+      if (action) seen.add(action);
+    }
+    return Array.from(seen).sort((a, b) => a.localeCompare(b));
+  }, [entries]);
+  const resourceOptions = useMemo(() => {
+    const seen = new Set<string>(AUDIT_RESOURCE_OPTIONS);
+    for (const entry of entries) {
+      const resourceKind = entry.resource_kind.trim();
+      if (resourceKind) seen.add(resourceKind);
+    }
+    const activeResource = resourceFilter.trim();
+    if (activeResource) seen.add(activeResource);
+    return Array.from(seen).sort((a, b) => a.localeCompare(b));
+  }, [entries, resourceFilter]);
   const totalEntries = auditQuery.data?.total ?? entries.length;
   const effectiveOffset = auditQuery.data?.offset ?? auditOffset;
   const effectiveLimit = auditQuery.data?.limit ?? AUDIT_PAGE_SIZE;
@@ -1208,7 +1274,7 @@ export function SecurityAuditScreen({
                         className="h-9 w-full rounded-lg px-2.5 py-1 text-xs"
                       />
                       <datalist id="audit-action-options">
-                        {AUDIT_ACTION_OPTIONS.map((act) => (
+                        {actionOptions.map((act) => (
                           <option key={act} value={act} />
                         ))}
                       </datalist>
@@ -1228,7 +1294,7 @@ export function SecurityAuditScreen({
                         className="h-9 w-full rounded-lg px-2.5 py-1 text-xs"
                       >
                         <option value="">All resources</option>
-                        {AUDIT_RESOURCE_OPTIONS.map((res) => (
+                        {resourceOptions.map((res) => (
                           <option key={res} value={res}>
                             {res}
                           </option>
