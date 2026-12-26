@@ -1,6 +1,11 @@
 import { QueryClient } from '@tanstack/react-query';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildWsUrl } from '../../api/client';
+import {
+  RESOURCE_INVALIDATION_REGISTRY,
+  toInvalidateQueryFilter,
+  type ResourceInvalidationKey,
+} from '../../api/invalidationRegistry';
 import type {
   Permission,
   PolicyExport,
@@ -1397,5 +1402,71 @@ describe('canUserReceiveEvent RBAC parity', () => {
 
     expect(qc.getQueryState(['policies', policyId, 'versions', 2])?.isInvalidated).toBe(true);
     expect(qc.getQueryState(['policies', policyId, 'versions', 1])?.isInvalidated).toBe(true);
+  });
+
+  it('resolves realtime invalidation targets from the shared dependency registry for connection, sink, notification channel, policy, and pipeline events', () => {
+    const exactParityCases: readonly {
+      kind: RealtimeEvent['kind'];
+      registryKey: ResourceInvalidationKey;
+    }[] = [
+      { kind: 'connection_created', registryKey: 'connection_created' },
+      { kind: 'connection_updated', registryKey: 'connection_updated' },
+      { kind: 'connection_deleted', registryKey: 'connection_deleted' },
+      { kind: 'sink_created', registryKey: 'sink_mutated' },
+      { kind: 'sink_updated', registryKey: 'sink_mutated' },
+      { kind: 'sink_deleted', registryKey: 'sink_mutated' },
+      { kind: 'notification_channel_created', registryKey: 'notification_channel_mutated' },
+      { kind: 'notification_channel_updated', registryKey: 'notification_channel_mutated' },
+      { kind: 'notification_channel_deleted', registryKey: 'notification_channel_mutated' },
+      { kind: 'policy_created', registryKey: 'policy_mutated' },
+      { kind: 'policy_updated', registryKey: 'policy_mutated' },
+      { kind: 'policy_archived', registryKey: 'policy_mutated' },
+      { kind: 'policy_restored', registryKey: 'policy_mutated' },
+      { kind: 'pipeline_deleted', registryKey: 'pipeline_deleted' },
+    ];
+
+    for (const { kind, registryKey } of exactParityCases) {
+      const targets = resolveRealtimeInvalidations(makeEvent({ kind }));
+      const expected = RESOURCE_INVALIDATION_REGISTRY[registryKey].map((descriptor) => ({
+        lane: descriptor.lane,
+        filter: toInvalidateQueryFilter(descriptor),
+      }));
+      expect(
+        targets.map((target) => ({ lane: target.lane, filter: target.filter })),
+        `event ${kind} should match registry key ${registryKey}`,
+      ).toEqual(expected);
+    }
+
+    const pipelineLifecycleCases: readonly {
+      kind:
+        | 'pipeline_created'
+        | 'pipeline_updated'
+        | 'pipeline_failure_warning'
+        | 'pipeline_auto_disabled';
+      registryKey: 'pipeline_created' | 'pipeline_updated';
+    }[] = [
+      { kind: 'pipeline_created', registryKey: 'pipeline_created' },
+      { kind: 'pipeline_updated', registryKey: 'pipeline_updated' },
+      { kind: 'pipeline_failure_warning', registryKey: 'pipeline_updated' },
+      { kind: 'pipeline_auto_disabled', registryKey: 'pipeline_updated' },
+    ];
+
+    for (const { kind, registryKey } of pipelineLifecycleCases) {
+      const pipelineId = 'pipe-registry-1';
+      const targets = resolveRealtimeInvalidations(
+        makeEvent({ kind, resource_kind: 'pipeline', resource_id: pipelineId }),
+      );
+      const expected = [
+        ...RESOURCE_INVALIDATION_REGISTRY[registryKey].map((descriptor) => ({
+          lane: descriptor.lane,
+          filter: toInvalidateQueryFilter(descriptor),
+        })),
+        { lane: 'operational', filter: { queryKey: ['pipeline-timeline', pipelineId] } },
+      ];
+      expect(
+        targets.map((target) => ({ lane: target.lane, filter: target.filter })),
+        `event ${kind} should match registry key ${registryKey} plus scoped timeline`,
+      ).toEqual(expected);
+    }
   });
 });

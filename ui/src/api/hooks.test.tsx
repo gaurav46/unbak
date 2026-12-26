@@ -13,6 +13,11 @@ import { issueMockSession } from '../mocks/handlers';
 import { server } from '../mocks/server';
 import { API_BASE, apiCall, setBearerToken } from './client';
 import {
+  RESOURCE_INVALIDATION_REGISTRY,
+  toInvalidateQueryFilter,
+  type ResourceInvalidationKey,
+} from './invalidationRegistry';
+import {
   CONNECTIONS_HYDRATION_STALE_TIME_MS,
   DEFAULT_PROBE_POLL_INTERVAL_MS,
   DEFAULT_PROBE_POLL_TIMEOUT_MS,
@@ -25,21 +30,29 @@ import {
   setRunPollIntervalMs,
   useAbortRun,
   useApplySchemaChangesToDraft,
+  useArchivePolicy,
   useAuditLog,
   useBulkResolveSchemaChanges,
+  useBulkUpdatePipelineSchedule,
   useCatalog,
   useClearPipeline,
   useClonePipeline,
+  useClonePolicy,
   useCreateConnection,
   useCreateKey,
+  useCreateNotificationChannel,
   useCreatePipeline,
   useCreatePolicy,
   useCreatePolicyVersion,
+  useCreateSink,
   useDeleteConnection,
   useDeleteKey,
+  useDeleteNotificationChannel,
   useDeletePipeline,
   useDeleteSampleDataset,
+  useDeleteSink,
   useDiscoveryJobs,
+  useImportPipeline,
   usePipelines,
   usePolicyDecision,
   usePolicyPrivacySummary,
@@ -48,6 +61,7 @@ import {
   usePolicyVersionSummaries,
   useProbeJob,
   usePropagateTransformPreset,
+  useRestorePolicy,
   useRetryFailedPartitions,
   useReviewClassifications,
   useRotateKey,
@@ -61,7 +75,11 @@ import {
   useTestWorkspaceSmtpSettings,
   useUpdateConnection,
   useUpdateKey,
+  useUpdateNotificationChannel,
   useUpdatePipeline,
+  useUpdatePipelineSchedule,
+  useUpdatePolicy,
+  useUpdateSink,
 } from './hooks';
 import * as privacySummaryLib from '../lib/privacySummary';
 import type {
@@ -3588,5 +3606,408 @@ describe('usePolicyVersion staleTime and usePolicyDecision approval retirement i
     expect(qc.getQueryState(['policies', targetPolicyId, 'versions', 3])?.isInvalidated).toBe(
       false,
     );
+  });
+});
+
+describe('centralized resource mutation invalidation registry', () => {
+  function createTrackedClient() {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries');
+    const removeSpy = vi.spyOn(queryClient, 'removeQueries');
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    );
+    return { queryClient, invalidateSpy, removeSpy, wrapper };
+  }
+
+  function expectRegistryInvalidations(
+    invalidateSpy: ReturnType<typeof vi.spyOn>,
+    key: ResourceInvalidationKey,
+    extraFilters: readonly Record<string, unknown>[] = [],
+  ) {
+    const expectedFilters = [
+      ...RESOURCE_INVALIDATION_REGISTRY[key].map(toInvalidateQueryFilter),
+      ...extraFilters,
+    ];
+    expect(invalidateSpy).toHaveBeenCalledTimes(expectedFilters.length);
+    for (const filter of expectedFilters) {
+      expect(invalidateSpy).toHaveBeenCalledWith(filter);
+    }
+  }
+
+  it('invalidates coupled keys for connection create, update, and delete mutations', async () => {
+    const connId = '00000000-0000-4000-8002-000000000951';
+    const connPayload = {
+      id: connId,
+      name: 'conn-registry',
+      kind: 'postgres',
+      config: { host: 'db.example.com', port: 5432, database: 'claims' },
+      secret_id: null,
+      created_by: null,
+      created_at: '2026-12-26T00:00:00Z',
+    };
+
+    server.use(
+      http.post(`${API_BASE}/connections`, () => HttpResponse.json(connPayload, { status: 201 })),
+      http.patch(`${API_BASE}/connections/${connId}`, () => HttpResponse.json(connPayload)),
+      http.delete(`${API_BASE}/connections/${connId}`, () => HttpResponse.json({ deleted: true })),
+    );
+
+    const { invalidateSpy, removeSpy, wrapper } = createTrackedClient();
+
+    const createHook = renderHook(() => useCreateConnection(), { wrapper });
+    await createHook.result.current.mutateAsync({
+      name: 'conn-registry',
+      kind: 'postgres',
+      config: { host: 'db.example.com', port: 5432, database: 'claims' },
+      secret_id: null,
+    });
+    expectRegistryInvalidations(invalidateSpy, 'connection_created');
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['keys'] });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['audit'] });
+
+    invalidateSpy.mockClear();
+    const updateHook = renderHook(() => useUpdateConnection(), { wrapper });
+    await updateHook.result.current.mutateAsync({ id: connId, body: { name: 'conn-renamed' } });
+    expectRegistryInvalidations(invalidateSpy, 'connection_updated');
+    expect(invalidateSpy).not.toHaveBeenCalledWith({
+      queryKey: ['governance', 'readiness'],
+      exact: true,
+    });
+
+    invalidateSpy.mockClear();
+    const deleteHook = renderHook(() => useDeleteConnection(), { wrapper });
+    await deleteHook.result.current.mutateAsync(connId);
+    expectRegistryInvalidations(invalidateSpy, 'connection_deleted');
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['snapshots'] });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['policies'], exact: true });
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: ['policies', 'include-archived'],
+      exact: true,
+    });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['approvals', 'queue'] });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['pipelines'] });
+    expect(removeSpy).toHaveBeenCalledWith({ queryKey: ['connections', connId] });
+  });
+
+  it('invalidates sinks, keys, governance readiness, and audit for sink create, update, and delete mutations', async () => {
+    const sinkId = '00000000-0000-4000-8003-000000000951';
+    const sinkPayload = {
+      id: sinkId,
+      name: 'sink-registry',
+      kind: 'clickhouse',
+      object_store_url: null,
+      config: { endpoint: 'http://clickhouse.example:8123', database: 'analytics' },
+      secret_id: null,
+      created_at: '2026-12-26T00:00:00Z',
+    };
+
+    server.use(
+      http.post(`${API_BASE}/sinks`, () => HttpResponse.json(sinkPayload, { status: 201 })),
+      http.patch(`${API_BASE}/sinks/${sinkId}`, () => HttpResponse.json(sinkPayload)),
+      http.delete(`${API_BASE}/sinks/${sinkId}`, () => HttpResponse.json({ deleted: true })),
+    );
+
+    const { invalidateSpy, wrapper } = createTrackedClient();
+
+    const createHook = renderHook(() => useCreateSink(), { wrapper });
+    await createHook.result.current.mutateAsync({
+      name: 'sink-registry',
+      kind: 'clickhouse',
+      config: { endpoint: 'http://clickhouse.example:8123', database: 'analytics' },
+      secret_id: null,
+    });
+    expectRegistryInvalidations(invalidateSpy, 'sink_mutated');
+
+    invalidateSpy.mockClear();
+    const updateHook = renderHook(() => useUpdateSink(), { wrapper });
+    await updateHook.result.current.mutateAsync({ id: sinkId, body: { name: 'sink-renamed' } });
+    expectRegistryInvalidations(invalidateSpy, 'sink_mutated');
+
+    invalidateSpy.mockClear();
+    const deleteHook = renderHook(() => useDeleteSink(), { wrapper });
+    await deleteHook.result.current.mutateAsync(sinkId);
+    expectRegistryInvalidations(invalidateSpy, 'sink_mutated');
+  });
+
+  it('invalidates notification channels, deliveries, keys, and audit for notification channel mutations', async () => {
+    const channelId = '00000000-0000-4000-8015-000000000951';
+    const channelPayload = {
+      id: channelId,
+      name: 'ops-webhook',
+      kind: 'webhook',
+      enabled: true,
+      events: ['run_failed'],
+      pipeline_ids: [],
+      url: 'https://hooks.example.test/unbak',
+      signing_secret_id: null,
+      headers: [],
+      created_at: '2026-12-26T00:00:00Z',
+      updated_at: '2026-12-26T00:00:00Z',
+    };
+
+    server.use(
+      http.post(`${API_BASE}/notifications/channels`, () =>
+        HttpResponse.json(channelPayload, { status: 201 }),
+      ),
+      http.patch(`${API_BASE}/notifications/channels/${channelId}`, () =>
+        HttpResponse.json(channelPayload),
+      ),
+      http.delete(`${API_BASE}/notifications/channels/${channelId}`, () =>
+        HttpResponse.json({ deleted: true }),
+      ),
+    );
+
+    const { invalidateSpy, wrapper } = createTrackedClient();
+
+    const createHook = renderHook(() => useCreateNotificationChannel(), { wrapper });
+    await createHook.result.current.mutateAsync({
+      name: 'ops-webhook',
+      kind: 'generic_webhook',
+      enabled: true,
+      events: ['run_failed'],
+      environments: ['lower-env'],
+      pipeline_ids: [],
+      recipients: [],
+      url: 'https://hooks.example.test/unbak',
+    });
+    expectRegistryInvalidations(invalidateSpy, 'notification_channel_mutated');
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['keys'] });
+
+    invalidateSpy.mockClear();
+    const updateHook = renderHook(() => useUpdateNotificationChannel(), { wrapper });
+    await updateHook.result.current.mutateAsync({
+      id: channelId,
+      body: { name: 'ops-webhook-v2' },
+    });
+    expectRegistryInvalidations(invalidateSpy, 'notification_channel_mutated');
+
+    invalidateSpy.mockClear();
+    const deleteHook = renderHook(() => useDeleteNotificationChannel(), { wrapper });
+    await deleteHook.result.current.mutateAsync(channelId);
+    expectRegistryInvalidations(invalidateSpy, 'notification_channel_mutated');
+  });
+
+  it('invalidates policy lists, approval queue, pipelines, readiness, transform preset usage, and audit for all policy mutations', async () => {
+    const policyId = '00000000-0000-4000-8008-000000000961';
+    const policyPayload = {
+      id: policyId,
+      name: 'policy-registry',
+      description: '',
+      environment: 'lower-env',
+      target_mode: 'lake',
+      connection_id: '00000000-0000-4000-8002-000000000001',
+      sink_id: '00000000-0000-4000-8003-000000000001',
+      latest_version: 1,
+      latest_version_state: 'draft',
+      created_by: null,
+      created_at: '2026-12-26T00:00:00Z',
+    };
+
+    server.use(
+      http.post(`${API_BASE}/policies`, () => HttpResponse.json(policyPayload, { status: 201 })),
+      http.patch(`${API_BASE}/policies/${policyId}`, () => HttpResponse.json(policyPayload)),
+      http.post(`${API_BASE}/policies/${policyId}/clone`, () =>
+        HttpResponse.json(
+          { ...policyPayload, id: '00000000-0000-4000-8008-000000000962' },
+          { status: 201 },
+        ),
+      ),
+      http.post(`${API_BASE}/policies/${policyId}/archive`, () => HttpResponse.json(policyPayload)),
+      http.post(`${API_BASE}/policies/${policyId}/restore`, () => HttpResponse.json(policyPayload)),
+    );
+
+    const { invalidateSpy, wrapper } = createTrackedClient();
+
+    const createHook = renderHook(() => useCreatePolicy(), { wrapper });
+    await createHook.result.current.mutateAsync({
+      name: 'policy-registry',
+      description: '',
+      environment: 'lower-env',
+      target_mode: 'lake',
+      connection_id: '00000000-0000-4000-8002-000000000001',
+      sink_id: '00000000-0000-4000-8003-000000000001',
+    });
+    expectRegistryInvalidations(invalidateSpy, 'policy_mutated');
+
+    invalidateSpy.mockClear();
+    const updateHook = renderHook(() => useUpdatePolicy(policyId), { wrapper });
+    await updateHook.result.current.mutateAsync({ description: 'Updated' });
+    expectRegistryInvalidations(invalidateSpy, 'policy_mutated');
+
+    invalidateSpy.mockClear();
+    const cloneHook = renderHook(() => useClonePolicy(), { wrapper });
+    await cloneHook.result.current.mutateAsync({
+      sourcePolicyId: policyId,
+      body: { name: 'policy-registry-clone' },
+    });
+    expectRegistryInvalidations(invalidateSpy, 'policy_mutated');
+
+    invalidateSpy.mockClear();
+    const archiveHook = renderHook(() => useArchivePolicy(), { wrapper });
+    await archiveHook.result.current.mutateAsync(policyId);
+    expectRegistryInvalidations(invalidateSpy, 'policy_mutated');
+
+    invalidateSpy.mockClear();
+    const restoreHook = renderHook(() => useRestorePolicy(), { wrapper });
+    await restoreHook.result.current.mutateAsync(policyId);
+    expectRegistryInvalidations(invalidateSpy, 'policy_mutated');
+  });
+
+  it('invalidates audit, governance readiness, and notification channels (on delete) across all pipeline mutations', async () => {
+    const pipelineId = '00000000-0000-4000-800a-000000000961';
+    const clonedPipelineId = '00000000-0000-4000-800a-000000000962';
+    const importedPipelineId = '00000000-0000-4000-800a-000000000963';
+    const sinkId = '00000000-0000-4000-8003-000000000001';
+    const connId = '00000000-0000-4000-8002-000000000001';
+    const policyId = '00000000-0000-4000-8008-000000000001';
+
+    const makePipelineResponse = (id: string) => ({
+      id,
+      name: `pipe-${id}`,
+      connection_id: connId,
+      sink_id: sinkId,
+      policy_id: policyId,
+      policy_version: 1,
+      target_mode: 'lake',
+      drift_policy: 'warn',
+      created_by: null,
+      created_at: '2026-12-26T00:00:00Z',
+    });
+
+    server.use(
+      http.post(`${API_BASE}/pipelines`, () =>
+        HttpResponse.json(makePipelineResponse(pipelineId), { status: 201 }),
+      ),
+      http.post(`${API_BASE}/pipelines/${pipelineId}/clone`, () =>
+        HttpResponse.json(makePipelineResponse(clonedPipelineId), { status: 201 }),
+      ),
+      http.post(`${API_BASE}/pipelines/import`, () =>
+        HttpResponse.json(makePipelineResponse(importedPipelineId), { status: 201 }),
+      ),
+      http.patch(`${API_BASE}/pipelines/${pipelineId}`, () =>
+        HttpResponse.json(makePipelineResponse(pipelineId)),
+      ),
+      http.patch(`${API_BASE}/pipelines/${pipelineId}/schedule`, () =>
+        HttpResponse.json(makePipelineResponse(pipelineId)),
+      ),
+      http.post(`${API_BASE}/pipelines/bulk-schedule`, () =>
+        HttpResponse.json({ updated: 1, skipped: 0, failures: [] }),
+      ),
+      http.delete(`${API_BASE}/pipelines/${pipelineId}`, () =>
+        HttpResponse.json({ pipeline_id: pipelineId, deleted: true }),
+      ),
+    );
+
+    const { invalidateSpy, wrapper } = createTrackedClient();
+
+    const createHook = renderHook(() => useCreatePipeline(), { wrapper });
+    await createHook.result.current.mutateAsync({
+      name: 'pipe-create',
+      connection_id: connId,
+      sink_id: sinkId,
+      policy_id: policyId,
+      policy_version: 1,
+      target_mode: 'lake',
+    });
+    expectRegistryInvalidations(invalidateSpy, 'pipeline_created', [
+      { queryKey: ['pipeline-timeline', pipelineId] },
+    ]);
+
+    invalidateSpy.mockClear();
+    const cloneHook = renderHook(() => useClonePipeline(), { wrapper });
+    await cloneHook.result.current.mutateAsync({
+      sourcePipelineId: pipelineId,
+      body: { name: 'pipe-clone' },
+    });
+    expectRegistryInvalidations(invalidateSpy, 'pipeline_created', [
+      { queryKey: ['pipeline-timeline', clonedPipelineId] },
+    ]);
+
+    invalidateSpy.mockClear();
+    const importHook = renderHook(() => useImportPipeline(), { wrapper });
+    await importHook.result.current.mutateAsync({
+      export: {
+        export_version: '1',
+        pipeline: {
+          name: 'pipe-import',
+          connection_id: connId,
+          sink_id: sinkId,
+          policy_id: policyId,
+          policy_version: 1,
+          target_mode: 'lake',
+          drift_policy: 'warn',
+        },
+      },
+    });
+    expectRegistryInvalidations(invalidateSpy, 'pipeline_created', [
+      { queryKey: ['pipeline-timeline', importedPipelineId] },
+    ]);
+
+    invalidateSpy.mockClear();
+    const updateHook = renderHook(() => useUpdatePipeline(), { wrapper });
+    await updateHook.result.current.mutateAsync({
+      pipelineId,
+      body: { name: 'pipe-updated' },
+    });
+    expectRegistryInvalidations(invalidateSpy, 'pipeline_updated', [
+      { queryKey: ['pipeline-timeline', pipelineId] },
+    ]);
+
+    invalidateSpy.mockClear();
+    const scheduleHook = renderHook(() => useUpdatePipelineSchedule(), { wrapper });
+    await scheduleHook.result.current.mutateAsync({
+      pipelineId,
+      body: { schedule_cron: '0 * * * *', schedule_enabled: true },
+    });
+    expectRegistryInvalidations(invalidateSpy, 'pipeline_schedule_updated', [
+      { queryKey: ['pipeline-timeline', pipelineId] },
+    ]);
+
+    invalidateSpy.mockClear();
+    const bulkScheduleHook = renderHook(() => useBulkUpdatePipelineSchedule(), { wrapper });
+    await bulkScheduleHook.result.current.mutateAsync({
+      pipeline_ids: [pipelineId],
+      schedule_enabled: false,
+    });
+    expectRegistryInvalidations(invalidateSpy, 'pipeline_schedule_updated', [
+      { queryKey: ['pipeline-timeline'] },
+    ]);
+
+    invalidateSpy.mockClear();
+    const deleteHook = renderHook(() => useDeletePipeline(), { wrapper });
+    await deleteHook.result.current.mutateAsync(pipelineId);
+    expectRegistryInvalidations(invalidateSpy, 'pipeline_deleted');
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['notifications', 'channels'] });
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: ['governance', 'readiness'],
+      exact: true,
+    });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['audit'] });
+  });
+
+  it('invalidates policy lists, approval queue, and pipelines on useSeedSampleDataset to match useDeleteSampleDataset', async () => {
+    server.use(
+      http.post(`${API_BASE}/onboarding/sample-dataset`, () =>
+        HttpResponse.json({ created: true }),
+      ),
+      http.delete(`${API_BASE}/onboarding/sample-dataset`, () =>
+        HttpResponse.json({ deleted: true }),
+      ),
+    );
+
+    const { invalidateSpy, removeSpy, wrapper } = createTrackedClient();
+
+    const seedHook = renderHook(() => useSeedSampleDataset(), { wrapper });
+    await seedHook.result.current.mutateAsync();
+    expectRegistryInvalidations(invalidateSpy, 'sample_dataset');
+
+    invalidateSpy.mockClear();
+    const deleteHook = renderHook(() => useDeleteSampleDataset(), { wrapper });
+    await deleteHook.result.current.mutateAsync({ cascade: true });
+    expectRegistryInvalidations(invalidateSpy, 'sample_dataset');
+    expect(removeSpy).toHaveBeenCalledWith({ queryKey: ['snapshots'] });
   });
 });
