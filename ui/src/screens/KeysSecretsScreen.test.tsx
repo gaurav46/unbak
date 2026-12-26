@@ -379,7 +379,9 @@ describe('KeysSecretsScreen', () => {
     await user.click(within(pendingDialog).getByRole('button', { name: /confirm rotation/i }));
 
     await waitFor(() => {
-      expect(within(pendingDialog).getByRole('button', { name: /rotating/i })).toBeDisabled();
+      const rotatingBtn = within(pendingDialog).getByRole('button', { name: /rotating/i });
+      expect(rotatingBtn).toHaveAttribute('aria-disabled', 'true');
+      expect(rotatingBtn).toHaveAttribute('aria-busy', 'true');
     });
 
     await user.keyboard('{Escape}');

@@ -1322,7 +1322,7 @@ describe('PipelinesRunsScreen', () => {
       name: /starting run clinical-lowerenv-to-clickhouse/i,
     });
     expect(startingBtn).toHaveTextContent('Starting…');
-    expect(startingBtn).toBeDisabled();
+    expect(startingBtn).toHaveAttribute('aria-disabled', 'true');
     expect(startingBtn).toHaveAttribute('aria-busy', 'true');
     expect(within(claimsCard).getByRole('button', { name: /start run/i })).toBeEnabled();
     expect(within(claimsCard).getByRole('button', { name: /dry run/i })).toBeEnabled();

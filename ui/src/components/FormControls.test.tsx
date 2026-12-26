@@ -201,7 +201,8 @@ describe('FormControls', () => {
     );
 
     const pendingBtn = screen.getByRole('button', { name: 'Starting…' });
-    expect(pendingBtn).toBeDisabled();
+    expect(pendingBtn).not.toBeDisabled();
+    expect(pendingBtn).toHaveAttribute('aria-disabled', 'true');
     expect(pendingBtn).toHaveAttribute('aria-busy', 'true');
     expect(screen.queryByTestId('play-icon')).not.toBeInTheDocument();
     expect(pendingBtn.querySelector('.animate-spin')).toBeInTheDocument();
@@ -272,7 +273,9 @@ describe('FormControls', () => {
     );
 
     const pendingBtn = screen.getByRole('button', { name: 'Starting…' });
-    expect(pendingBtn).toBeDisabled();
+    expect(pendingBtn).not.toBeDisabled();
+    expect(pendingBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(pendingBtn).toHaveAttribute('aria-busy', 'true');
     expect(pendingBtn).not.toHaveAttribute('title');
     expect(pendingBtn).not.toHaveAttribute('aria-describedby');
 
@@ -282,15 +285,10 @@ describe('FormControls', () => {
     expect(enabledRotate).not.toHaveAttribute('aria-describedby');
   });
 
-  it('keeps ActionButton focusable with aria-disabled="true" when preserveFocusWhenPending is set', () => {
+  it('keeps ActionButton focusable with aria-disabled="true" by default while pending and supports preserveFocusWhenPending={false} opt-out', () => {
     const onClick = vi.fn();
     const { rerender } = render(
-      <ActionButton
-        tone="outlined-primary"
-        preserveFocusWhenPending
-        pendingLabel="Refreshing…"
-        onClick={onClick}
-      >
+      <ActionButton tone="outlined-primary" pendingLabel="Refreshing…" onClick={onClick}>
         Refresh
       </ActionButton>,
     );
@@ -302,13 +300,7 @@ describe('FormControls', () => {
     expect(btn).not.toHaveAttribute('aria-disabled');
 
     rerender(
-      <ActionButton
-        tone="outlined-primary"
-        pending
-        preserveFocusWhenPending
-        pendingLabel="Refreshing…"
-        onClick={onClick}
-      >
+      <ActionButton tone="outlined-primary" pending pendingLabel="Refreshing…" onClick={onClick}>
         Refresh
       </ActionButton>,
     );
@@ -322,13 +314,30 @@ describe('FormControls', () => {
     fireEvent.click(pendingBtn);
     expect(onClick).not.toHaveBeenCalled();
 
-    // Explicit disabled still applies native disabled even when preserveFocusWhenPending is set.
+    // Passing preserveFocusWhenPending={false} opts back into native disabled while pending.
+    rerender(
+      <ActionButton
+        tone="outlined-primary"
+        pending
+        preserveFocusWhenPending={false}
+        pendingLabel="Refreshing…"
+        onClick={onClick}
+      >
+        Refresh
+      </ActionButton>,
+    );
+
+    const nativeDisabledPendingBtn = screen.getByRole('button', { name: 'Refreshing…' });
+    expect(nativeDisabledPendingBtn).toBeDisabled();
+    expect(nativeDisabledPendingBtn).not.toHaveAttribute('aria-disabled');
+    expect(nativeDisabledPendingBtn).toHaveAttribute('aria-busy', 'true');
+
+    // Explicit disabled still applies native disabled even when preserveFocusWhenPending is true.
     rerender(
       <ActionButton
         tone="outlined-primary"
         disabled
         pending
-        preserveFocusWhenPending
         pendingLabel="Refreshing…"
         onClick={onClick}
       >
@@ -339,6 +348,31 @@ describe('FormControls', () => {
     const disabledBtn = screen.getByRole('button', { name: 'Refreshing…' });
     expect(disabledBtn).toBeDisabled();
     expect(disabledBtn).not.toHaveAttribute('aria-disabled');
+  });
+
+  it('blocks duplicate form submissions on pending type="submit" ActionButton while keeping focus', async () => {
+    const user = userEvent.setup();
+    const onSubmit = vi.fn((e: React.SubmitEvent<HTMLFormElement>) => e.preventDefault());
+
+    render(
+      <form onSubmit={onSubmit}>
+        <ActionButton type="submit" pending pendingLabel="Saving…">
+          Save
+        </ActionButton>
+      </form>,
+    );
+
+    const submitBtn = screen.getByRole('button', { name: 'Saving…' });
+    submitBtn.focus();
+    expect(submitBtn).toHaveFocus();
+    expect(submitBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(submitBtn).toHaveAttribute('aria-busy', 'true');
+
+    await user.click(submitBtn);
+    await user.keyboard('{Enter}');
+    await user.keyboard(' ');
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(submitBtn).toHaveFocus();
   });
 
   it('renders Switch with role="switch", aria-checked, Material 3 tokens, sizes, disabledReason, and ref forwarding', () => {
