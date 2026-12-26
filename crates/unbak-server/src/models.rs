@@ -6824,6 +6824,53 @@ pub struct TestWorkspaceSmtpSettingsResponse {
     pub tested_at: Timestamp,
 }
 
+/// Custom HTTP header attached to outbound `generic_webhook` requests.
+///
+/// Exactly one of `value` (plain text) or `secret_id` (envelope-encrypted `webhook_signing` secret
+/// reference) must be set. When `secret_id` is set, an optional `value_prefix` (for example
+/// `"Bearer "`) is prepended to the unwrapped secret at dispatch time.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebhookCustomHeader {
+    /// HTTP header name (RFC 7230 token; reserved headers such as `Host`, `Content-Length`,
+    /// `Content-Type`, and `X-Unbak-*` are rejected).
+    pub name: String,
+    /// Optional plain-text header value (mutually exclusive with `secret_id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    /// Optional envelope-encrypted `webhook_signing` secret UUID whose unwrapped value is sent in
+    /// this header (mutually exclusive with `value`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_id: Option<Uuid>,
+    /// Optional prefix prepended to the unwrapped secret value (for example `"Bearer "`). Only
+    /// permitted when `secret_id` is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_prefix: Option<String>,
+}
+
+impl fmt::Debug for WebhookCustomHeader {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WebhookCustomHeader")
+            .field("name", &self.name)
+            .field("value", &self.value.as_ref().map(|_| "<redacted>"))
+            .field("secret_id", &self.secret_id)
+            .field("value_prefix", &self.value_prefix)
+            .finish()
+    }
+}
+
+/// Top-level JSON property template for `generic_webhook` custom message bodies.
+///
+/// `value_template` supports `{variable}` substitution over the 14 metadata-only event fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebhookPayloadProperty {
+    /// Non-empty, unique top-level JSON object key.
+    pub key: String,
+    /// String template with optional `{variable}` placeholders.
+    pub value_template: String,
+}
+
 /// Request body for `POST /api/notifications/channels/test` (pre-save draft channel test).
 #[derive(Clone, Serialize, Deserialize)]
 pub struct TestNotificationChannelDraftRequest {
@@ -6847,9 +6894,15 @@ pub struct TestNotificationChannelDraftRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret_id: Option<Uuid>,
     /// Optional existing channel UUID when testing in-place edits so RBAC secret-binding checks
-    /// compare against the saved channel's `(url, secret_id)`.
+    /// compare against the saved channel's `(url, secret_id, custom_headers)`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel_id: Option<Uuid>,
+    /// Optional custom HTTP headers for `generic_webhook` channels (0..=16).
+    #[serde(default)]
+    pub custom_headers: Vec<WebhookCustomHeader>,
+    /// Optional custom top-level JSON body properties for `generic_webhook` channels (0..=32).
+    #[serde(default)]
+    pub payload_properties: Vec<WebhookPayloadProperty>,
 }
 
 impl fmt::Debug for TestNotificationChannelDraftRequest {
@@ -6862,6 +6915,8 @@ impl fmt::Debug for TestNotificationChannelDraftRequest {
             .field("events", &self.events)
             .field("secret_id", &self.secret_id)
             .field("channel_id", &self.channel_id)
+            .field("custom_headers", &self.custom_headers)
+            .field("payload_properties", &self.payload_properties)
             .finish()
     }
 }
@@ -6945,6 +7000,12 @@ pub struct NotificationChannel {
     /// Optional envelope-encrypted secret reference used for HMAC-SHA256 signing of generic webhooks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret_id: Option<Uuid>,
+    /// Optional custom HTTP headers for `generic_webhook` channels (0..=16).
+    #[serde(default)]
+    pub custom_headers: Vec<WebhookCustomHeader>,
+    /// Optional custom top-level JSON payload properties for `generic_webhook` channels (0..=32).
+    #[serde(default)]
+    pub payload_properties: Vec<WebhookPayloadProperty>,
     /// UTC creation timestamp.
     pub created_at: Timestamp,
     /// UTC last-modification timestamp.
@@ -6964,6 +7025,8 @@ impl fmt::Debug for NotificationChannel {
             .field("environments", &self.environments)
             .field("enabled", &self.enabled)
             .field("secret_id", &self.secret_id)
+            .field("custom_headers", &self.custom_headers)
+            .field("payload_properties", &self.payload_properties)
             .field("created_at", &self.created_at)
             .field("updated_at", &self.updated_at)
             .finish()
@@ -6997,6 +7060,12 @@ pub struct CreateNotificationChannelRequest {
     /// Optional envelope-encrypted signing secret ID (`keys:read` / `unbak-keys`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret_id: Option<Uuid>,
+    /// Optional custom HTTP headers for `generic_webhook` channels (0..=16).
+    #[serde(default)]
+    pub custom_headers: Vec<WebhookCustomHeader>,
+    /// Optional custom top-level JSON payload properties for `generic_webhook` channels (0..=32).
+    #[serde(default)]
+    pub payload_properties: Vec<WebhookPayloadProperty>,
 }
 
 impl fmt::Debug for CreateNotificationChannelRequest {
@@ -7011,6 +7080,8 @@ impl fmt::Debug for CreateNotificationChannelRequest {
             .field("environments", &self.environments)
             .field("enabled", &self.enabled)
             .field("secret_id", &self.secret_id)
+            .field("custom_headers", &self.custom_headers)
+            .field("payload_properties", &self.payload_properties)
             .finish()
     }
 }
@@ -7049,6 +7120,12 @@ pub struct UpdateNotificationChannelRequest {
         deserialize_with = "deserialize_double_option"
     )]
     pub secret_id: Option<Option<Uuid>>,
+    /// Optional replacement list of custom HTTP headers for `generic_webhook` channels (empty clears).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_headers: Option<Vec<WebhookCustomHeader>>,
+    /// Optional replacement list of custom top-level JSON payload properties (empty reverts to default payload).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_properties: Option<Vec<WebhookPayloadProperty>>,
 }
 
 impl fmt::Debug for UpdateNotificationChannelRequest {
@@ -7064,6 +7141,8 @@ impl fmt::Debug for UpdateNotificationChannelRequest {
             .field("environments", &self.environments)
             .field("enabled", &self.enabled)
             .field("secret_id", &self.secret_id)
+            .field("custom_headers", &self.custom_headers)
+            .field("payload_properties", &self.payload_properties)
             .finish()
     }
 }

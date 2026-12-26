@@ -87,6 +87,8 @@ async fn run_benchmark() {
                     environments: Vec::new(),
                     enabled,
                     secret_id: None,
+                    custom_headers: Vec::new(),
+                    payload_properties: Vec::new(),
                 },
             )
             .await
