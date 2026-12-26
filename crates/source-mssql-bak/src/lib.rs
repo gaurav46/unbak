@@ -111,11 +111,5 @@ pub use selective::{
     locate_chunk_via_seek_index, slice_page_from_runs,
 };
 pub use source::{DEFAULT_STREAM_CHANNEL_CAPACITY, MssqlBakConfig, MssqlBakSource};
-pub use xpress::{
-    MAX_XPRESS_CHUNK_OUTPUT, XpressHuffmanDecoder, decompress_xpress_huffman,
-    decompress_xpress_huffman_budgeted,
-};
-pub use zstd_codec::{
-    MAX_ZSTD_CHUNK_OUTPUT, ZSTD_FRAME_MAGIC, ZstdChunkDecoder, decompress_zstd,
-    decompress_zstd_budgeted,
-};
+pub use xpress::{MAX_XPRESS_CHUNK_OUTPUT, XpressHuffmanDecoder};
+pub use zstd_codec::{MAX_ZSTD_CHUNK_OUTPUT, ZSTD_FRAME_MAGIC, ZstdChunkDecoder};

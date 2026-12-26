@@ -12,12 +12,10 @@
 //!   any block so bombs fail fast without inflating memory.
 //! - Streams output in fixed-size reads, halting immediately with [`BakError::DecompressionBomb`]
 //!   the moment decoded output exceeds `expected_len` (even when `Frame_Content_Size` is omitted).
-//! - All budgeted helpers acquire permits from [`ByteBudget`] before allocating output buffers.
 
 use std::io::Read as _;
 
 use ruzstd::decoding::{FrameDecoder, StreamingDecoder};
-use unbak_core::{BudgetPermit, ByteBudget, Error as CoreError};
 
 use crate::error::{BakError, BakResult};
 
@@ -196,51 +194,6 @@ impl ZstdChunkDecoder {
     }
 }
 
-/// Decompress a single ZSTD chunk into a newly allocated buffer, enforcing
-/// [`MAX_ZSTD_CHUNK_OUTPUT`] and exact output length validation.
-///
-/// # Errors
-/// Returns [`BakError::DecompressionBomb`] or [`BakError::InvalidZstd`] on malformed or oversized
-/// input.
-pub fn decompress_zstd(input: &[u8], expected_len: usize) -> BakResult<Vec<u8>> {
-    let mut decoder = ZstdChunkDecoder::new();
-    let mut out = Vec::new();
-    decoder.decompress_into(input, expected_len, &mut out)?;
-    Ok(out)
-}
-
-/// Decompress a single ZSTD chunk while reserving `expected_len` bytes from `budget` before
-/// allocating the output buffer.
-///
-/// # Errors
-/// Returns [`BakError::DecompressionBomb`], [`BakError::InvalidZstd`], or [`BakError::Core`]
-/// (`BudgetExceeded`) if `budget` cannot satisfy the reservation.
-pub fn decompress_zstd_budgeted(
-    input: &[u8],
-    expected_len: usize,
-    budget: &ByteBudget,
-) -> BakResult<(Vec<u8>, BudgetPermit)> {
-    if expected_len > MAX_ZSTD_CHUNK_OUTPUT {
-        return Err(BakError::DecompressionBomb {
-            context: "zstd_budgeted_expected_len",
-            actual: expected_len,
-            limit: MAX_ZSTD_CHUNK_OUTPUT,
-        });
-    }
-
-    let permit = budget
-        .try_acquire(expected_len)?
-        .ok_or(CoreError::BudgetExceeded {
-            requested: expected_len,
-            capacity: budget.capacity(),
-        })?;
-
-    let mut decoder = ZstdChunkDecoder::new();
-    let mut out = Vec::with_capacity(expected_len);
-    decoder.decompress_into(input, expected_len, &mut out)?;
-    Ok((out, permit))
-}
-
 /// Parse the RFC 8878 §3.1.1.1.2 `Window_Size` from a ZSTD frame header when `Single_Segment_Flag`
 /// is cleared (`(fhd & 0x20) == 0`). Returns `Ok(None)` when `Single_Segment_Flag` is set (in
 /// which case `Window_Size == Frame_Content_Size`, validated via `content_size()`).
@@ -285,7 +238,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn roundtrips_real_zstd_frames_with_and_without_budget() {
+    fn roundtrips_real_zstd_frames() {
         // Build a synthetic 64 KiB payload mimicking 8 SQL Server pages.
         let mut payload = Vec::with_capacity(65_536);
         for page_idx in 0..8u32 {
@@ -304,24 +257,22 @@ mod tests {
             "expected ZSTD to compress repetitive pages"
         );
 
-        let decoded = decompress_zstd(&compressed, payload.len()).expect("zstd decode");
+        let mut dec = ZstdChunkDecoder::new();
+        let mut decoded = Vec::new();
+        dec.decompress_into(&compressed, payload.len(), &mut decoded)
+            .expect("zstd decode");
         assert_eq!(decoded, payload);
-
-        let budget = ByteBudget::new(128 * 1024).expect("budget");
-        let (budgeted_out, permit) =
-            decompress_zstd_budgeted(&compressed, payload.len(), &budget).expect("budgeted decode");
-        assert_eq!(budgeted_out, payload);
-        assert_eq!(permit.bytes(), payload.len());
-        drop(permit);
-        assert_eq!(budget.stats().in_use, 0);
     }
 
     #[test]
-    fn rejects_zstd_decompression_bombs_and_budget_exhaustion() {
+    fn rejects_zstd_decompression_bombs() {
+        let mut dec = ZstdChunkDecoder::new();
+        let mut out = Vec::new();
+
         // 1) Declared expected_len > MAX_ZSTD_CHUNK_OUTPUT.
         let tiny = compress_to_vec(&[0u8; 64][..], CompressionLevel::Fastest);
         assert!(matches!(
-            decompress_zstd(&tiny, MAX_ZSTD_CHUNK_OUTPUT + 1),
+            dec.decompress_into(&tiny, MAX_ZSTD_CHUNK_OUTPUT + 1, &mut out),
             Err(BakError::DecompressionBomb { .. })
         ));
 
@@ -329,41 +280,40 @@ mod tests {
         let bomb_raw = vec![0xAAu8; 65_536];
         let bomb_zstd = compress_to_vec(bomb_raw.as_slice(), CompressionLevel::Fastest);
         assert!(matches!(
-            decompress_zstd(&bomb_zstd, 512),
+            dec.decompress_into(&bomb_zstd, 512, &mut out),
             Err(BakError::DecompressionBomb { .. })
-        ));
-
-        // 3) Budget smaller than expected_len fails closed before allocating.
-        let small_budget = ByteBudget::new(1024).expect("budget");
-        assert!(matches!(
-            decompress_zstd_budgeted(&bomb_zstd, bomb_raw.len(), &small_budget),
-            Err(BakError::Core(CoreError::BudgetExceeded { .. }))
         ));
     }
 
     #[test]
     fn rejects_bad_magic_corrupt_payload_and_short_output() {
+        let mut dec = ZstdChunkDecoder::new();
+        let mut out = Vec::new();
+
         assert!(matches!(
-            decompress_zstd(b"NOT_ZSTD_DATA", 16),
+            dec.decompress_into(b"NOT_ZSTD_DATA", 16, &mut out),
             Err(BakError::InvalidZstd { .. })
         ));
 
         let mut corrupt = ZSTD_FRAME_MAGIC.to_vec();
         corrupt.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF]);
         assert!(matches!(
-            decompress_zstd(&corrupt, 16),
+            dec.decompress_into(&corrupt, 16, &mut out),
             Err(BakError::InvalidZstd { .. })
         ));
 
         let valid = compress_to_vec(&b"hello zstd"[..], CompressionLevel::Fastest);
         assert!(matches!(
-            decompress_zstd(&valid, 512),
+            dec.decompress_into(&valid, 512, &mut out),
             Err(BakError::InvalidZstd { .. })
         ));
     }
 
     #[test]
     fn rejects_huge_window_descriptor_before_block_decoding() {
+        let mut dec = ZstdChunkDecoder::new();
+        let mut out = Vec::new();
+
         // Craft a minimal ZSTD frame with Single_Segment_Flag=0, Frame_Content_Size omitted (0),
         // and Window_Descriptor=0xFF (exponent=31, mantissa=7 -> 3.75 TiB window!).
         let huge_window_frame = [
@@ -373,7 +323,7 @@ mod tests {
             0x01, 0x00, 0x00, // empty last raw block
         ];
         assert!(matches!(
-            decompress_zstd(&huge_window_frame, 64),
+            dec.decompress_into(&huge_window_frame, 64, &mut out),
             Err(BakError::DecompressionBomb {
                 context: "zstd_window_size",
                 ..
@@ -393,7 +343,7 @@ mod tests {
             0x00,
         ];
         assert!(matches!(
-            decompress_zstd(&over_4mib_frame, 64),
+            dec.decompress_into(&over_4mib_frame, 64, &mut out),
             Err(BakError::DecompressionBomb {
                 context: "zstd_window_size",
                 ..

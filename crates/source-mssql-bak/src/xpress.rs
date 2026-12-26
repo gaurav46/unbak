@@ -11,8 +11,6 @@
 //! - Uses checked arithmetic, `.get(...)` slicing, strict canonical code-tree validation, and
 //!   output-length bomb caps (`MAX_XPRESS_CHUNK_OUTPUT`).
 
-use unbak_core::{BudgetPermit, ByteBudget};
-
 use crate::error::{BakError, BakResult};
 
 /// Number of symbols in the `[MS-XCA]` LZ77+Huffman alphabet (`0..=255` literals, `256..=511`
@@ -502,53 +500,6 @@ fn consume_bits(bitbuf: &mut u32, extra_bits: &mut i32, n: u8, src: &[u8], pos: 
     }
 }
 
-/// One-shot convenience helper to decompress a single `[MS-XCA]` LZ77+Huffman chunk.
-///
-/// For hot loops, reuse an [`XpressHuffmanDecoder`] with [`XpressHuffmanDecoder::decompress_into`]
-/// to avoid per-chunk table allocation.
-///
-/// # Errors
-/// Returns [`BakError`] on malformed input or if `expected_out_len > MAX_XPRESS_CHUNK_OUTPUT`.
-pub fn decompress_xpress_huffman(src: &[u8], expected_out_len: usize) -> BakResult<Vec<u8>> {
-    if expected_out_len > MAX_XPRESS_CHUNK_OUTPUT {
-        return Err(BakError::DecompressionBomb {
-            context: "xpress_one_shot_len",
-            actual: expected_out_len,
-            limit: MAX_XPRESS_CHUNK_OUTPUT,
-        });
-    }
-    let mut decoder = XpressHuffmanDecoder::new();
-    let mut out = Vec::with_capacity(expected_out_len);
-    decoder.decompress_into(src, expected_out_len, &mut out)?;
-    Ok(out)
-}
-
-/// Decompress a single `[MS-XCA]` LZ77+Huffman chunk after reserving `expected_out_len` bytes from
-/// `budget`.
-///
-/// Returns both the decompressed buffer and its holding [`BudgetPermit`].
-///
-/// # Errors
-/// Returns [`BakError::Core`] if `budget` rejects or closes, or [`BakError`] on invalid XPRESS data.
-pub async fn decompress_xpress_huffman_budgeted(
-    decoder: &mut XpressHuffmanDecoder,
-    src: &[u8],
-    expected_out_len: usize,
-    budget: &ByteBudget,
-) -> BakResult<(Vec<u8>, BudgetPermit)> {
-    if expected_out_len > MAX_XPRESS_CHUNK_OUTPUT {
-        return Err(BakError::DecompressionBomb {
-            context: "xpress_budgeted_len",
-            actual: expected_out_len,
-            limit: MAX_XPRESS_CHUNK_OUTPUT,
-        });
-    }
-    let permit = budget.acquire(expected_out_len).await?;
-    let mut out = Vec::with_capacity(expected_out_len);
-    decoder.decompress_into(src, expected_out_len, &mut out)?;
-    Ok((out, permit))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -574,18 +525,23 @@ mod tests {
     #[test]
     fn decompresses_synthetic_rle_chunk() {
         let src = craft_rle_chunk();
-        let out = decompress_xpress_huffman(&src, 5).expect("valid synthetic chunk");
+        let mut dec = XpressHuffmanDecoder::new();
+        let mut out = Vec::new();
+        dec.decompress_into(&src, 5, &mut out)
+            .expect("valid synthetic chunk");
         assert_eq!(out, b"AAAAA");
     }
 
     #[test]
     fn rejects_short_and_empty_huffman_tables() {
+        let mut dec = XpressHuffmanDecoder::new();
+        let mut out = Vec::new();
         assert!(matches!(
-            decompress_xpress_huffman(&[0u8; 10], 16),
+            dec.decompress_into(&[0u8; 10], 16, &mut out),
             Err(BakError::UnexpectedEof { .. })
         ));
         assert!(matches!(
-            decompress_xpress_huffman(&[0u8; 256], 16),
+            dec.decompress_into(&[0u8; 256], 16, &mut out),
             Err(BakError::InvalidXpress { .. })
         ));
     }
@@ -596,8 +552,10 @@ mod tests {
         let mut src = vec![0u8; 260];
         src[0] = 0x11;
         src[1] = 0x11;
+        let mut dec = XpressHuffmanDecoder::new();
+        let mut out = Vec::new();
         assert!(matches!(
-            decompress_xpress_huffman(&src, 16),
+            dec.decompress_into(&src, 16, &mut out),
             Err(BakError::InvalidXpress { .. })
         ));
     }
@@ -605,13 +563,15 @@ mod tests {
     #[test]
     fn rejects_decompression_bomb_cap() {
         let src = craft_rle_chunk();
+        let mut dec = XpressHuffmanDecoder::new();
+        let mut out = Vec::new();
         assert!(matches!(
-            decompress_xpress_huffman(&src, MAX_XPRESS_CHUNK_OUTPUT + 1),
+            dec.decompress_into(&src, MAX_XPRESS_CHUNK_OUTPUT + 1, &mut out),
             Err(BakError::DecompressionBomb { .. })
         ));
         // Asking for 4 bytes when the chunk emits 1 + 4 = 5 bytes must trip overflow bomb check.
         assert!(matches!(
-            decompress_xpress_huffman(&src, 4),
+            dec.decompress_into(&src, 4, &mut out),
             Err(BakError::DecompressionBomb { .. })
         ));
     }
@@ -622,8 +582,10 @@ mod tests {
         // Only symbol 256 (match offset=1, len=3) with length 1 -> code 0.
         src[128] |= 1;
         src.extend_from_slice(&[0u8; 4]);
+        let mut dec = XpressHuffmanDecoder::new();
+        let mut out = Vec::new();
         assert!(matches!(
-            decompress_xpress_huffman(&src, 4),
+            dec.decompress_into(&src, 4, &mut out),
             Err(BakError::InvalidXpress { .. })
         ));
     }
@@ -633,19 +595,5 @@ mod tests {
         let mut buf = b"XYZ".to_vec();
         copy_match(&mut buf, 3, 10);
         assert_eq!(buf, b"XYZXYZXYZXYZX");
-    }
-
-    #[tokio::test]
-    async fn budgeted_decompression_tracks_and_releases_permits() {
-        let budget = ByteBudget::new(1024).expect("budget");
-        let mut dec = XpressHuffmanDecoder::new();
-        let src = craft_rle_chunk();
-        let (out, permit) = decompress_xpress_huffman_budgeted(&mut dec, &src, 5, &budget)
-            .await
-            .expect("budgeted decode");
-        assert_eq!(out, b"AAAAA");
-        assert_eq!(budget.stats().in_use, 5);
-        drop(permit);
-        assert_eq!(budget.stats().in_use, 0);
     }
 }
