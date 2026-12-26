@@ -13,6 +13,7 @@ import type {
   RecommendedColumnRule,
   SecretRef,
   SensitivityRecommendationGroup,
+  TransformParams,
 } from '../api/types';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useSession } from '../context/SessionContext';
@@ -90,6 +91,8 @@ export interface AppliedRecommendedRule {
   label: ClassificationLabel;
   action: ColumnAction;
   key_name: string | null;
+  transform_params?: TransformParams | null;
+  preset_id?: string | null;
 }
 
 export interface RecommendedRulesDrawerProps {
@@ -317,6 +320,18 @@ const RecommendationItemRow = memo(function RecommendationItemRow({
                 </span>
               )}
               {item.detector && <span className="font-mono truncate">· {item.detector}</span>}
+              {item.recommended_preset_name && (
+                <span
+                  data-testid={`recommendation-preset-badge-${rowKey}`}
+                  className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium ${
+                    action === item.recommended_action
+                      ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                      : 'border-slate-200 bg-slate-100 text-slate-600 line-through'
+                  }`}
+                >
+                  Preset: {item.recommended_preset_name}
+                </span>
+              )}
             </div>
           </div>
         </div>
@@ -340,6 +355,15 @@ const RecommendationItemRow = memo(function RecommendationItemRow({
         </Select>
       </div>
 
+      {item.rationale && (
+        <p
+          data-testid={`recommendation-rationale-${rowKey}`}
+          className="ml-6 text-[11px] leading-snug text-slate-600"
+        >
+          {item.rationale}
+        </p>
+      )}
+
       {actionSupportsKeyName(action) && (
         <div className="ml-6 flex items-center gap-2">
           <label
@@ -358,6 +382,9 @@ const RecommendationItemRow = memo(function RecommendationItemRow({
               className="flex-1 font-mono text-xs py-1 px-2"
             >
               <option value="">Default key</option>
+              {tokenKey && !tokenizationKeys.some((k) => k.name === tokenKey) && (
+                <option value={tokenKey}>{tokenKey}</option>
+              )}
               {tokenizationKeys.map((k) => (
                 <option key={k.id} value={k.name}>
                   {k.name}
@@ -691,6 +718,12 @@ function RecommendedRulesDrawerContent({
                 action,
                 entity_type: tableRule?.entity_type ?? null,
                 key_name: keyName,
+                ...(item.recommended_preset_id && action === item.recommended_action
+                  ? {
+                      transform_params: item.recommended_transform_params ?? null,
+                      preset_id: item.recommended_preset_id,
+                    }
+                  : {}),
               },
             ],
             rows: tableRule?.rows ?? [],
@@ -761,7 +794,13 @@ function RecommendedRulesDrawerContent({
       if (isLowerEnvActionForbidden(policy.environment, item.label, action)) {
         continue;
       }
-      const rawKey = Object.hasOwn(keyOverrides, key) ? (keyOverrides[key] ?? '') : defaultTokenKey;
+      const presetStillActive =
+        Boolean(item.recommended_preset_id) && action === item.recommended_action;
+      const defaultItemKey =
+        presetStillActive && item.recommended_key_name
+          ? item.recommended_key_name
+          : defaultTokenKey;
+      const rawKey = Object.hasOwn(keyOverrides, key) ? (keyOverrides[key] ?? '') : defaultItemKey;
       const keyName = actionSupportsKeyName(action) ? rawKey.trim() || null : null;
       rules.push({
         schema_name: item.schema_name,
@@ -770,6 +809,12 @@ function RecommendedRulesDrawerContent({
         label: item.label,
         action,
         key_name: keyName,
+        ...(presetStillActive
+          ? {
+              transform_params: item.recommended_transform_params ?? null,
+              preset_id: item.recommended_preset_id ?? null,
+            }
+          : {}),
       });
     }
     if (rules.length === 0) return;
@@ -820,9 +865,15 @@ function RecommendedRulesDrawerContent({
         item.label,
         actionOverrides[rowKey] ?? item.recommended_action,
       );
+      const defaultItemKey =
+        item.recommended_preset_id &&
+        action === item.recommended_action &&
+        item.recommended_key_name
+          ? item.recommended_key_name
+          : defaultTokenKey;
       const tokenKey = Object.hasOwn(keyOverrides, rowKey)
         ? (keyOverrides[rowKey] ?? '')
-        : defaultTokenKey;
+        : defaultItemKey;
 
       return (
         <RecommendationItemRow

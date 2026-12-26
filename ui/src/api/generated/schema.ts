@@ -2629,6 +2629,8 @@ export interface components {
             label: components["schemas"]["ClassificationLabel"];
             name_pattern: string;
             preferred_types?: components["schemas"]["ColumnTypeClass"][];
+            /** Format: uuid */
+            recommended_preset_id?: string | null;
             required_types?: components["schemas"]["ColumnTypeClass"][];
             type_match_bonus?: number;
         };
@@ -3952,6 +3954,11 @@ export interface components {
             logical_type: string;
             rationale: string;
             recommended_action: components["schemas"]["ColumnAction"];
+            recommended_key_name?: string | null;
+            /** Format: uuid */
+            recommended_preset_id?: string | null;
+            recommended_preset_name?: string | null;
+            recommended_transform_params?: components["schemas"]["TransformParams"] | null;
             schema_name: string;
             table_name: string;
             table_ref: string;

@@ -18,10 +18,11 @@ use unbak_classify::recommended_v1_action;
 use uuid::Uuid;
 
 use crate::models::{
-    CatalogTableDto, ClassificationLabel, ClassificationSuggestion, ColumnAction,
-    ColumnPrivacyStatus, PolicyDefinition, PolicyEnvironment, PolicyPrivacySummaryResponse,
-    PrivacyStatus, RecommendedColumnRule, SensitivityRecommendationGroup, SimilarColumnGroup,
-    SimilarColumnMember, SuggestionStatus, TableMode, TablePrivacySummary,
+    CatalogTableDto, ClassificationLabel, ClassificationRulePackRecord, ClassificationSuggestion,
+    ColumnAction, ColumnPrivacyStatus, PolicyDefinition, PolicyEnvironment,
+    PolicyPrivacySummaryResponse, PrivacyStatus, RecommendedColumnRule,
+    SensitivityRecommendationGroup, SimilarColumnGroup, SimilarColumnMember, SuggestionStatus,
+    TableMode, TablePrivacySummary, TransformParams, TransformPresetRecord,
 };
 
 /// Default minimum pairwise similarity score in `[0.0, 1.0]` required to link two columns from
@@ -158,6 +159,10 @@ pub struct PolicyPrivacySummaryInput<'a> {
     pub approved_labels: &'a BTreeMap<Uuid, ClassificationLabel>,
     /// Classification suggestions for the resolved snapshot (metadata only; samples ignored).
     pub suggestions: &'a [ClassificationSuggestion],
+    /// Enabled custom classification rule packs used to resolve rule-bound transform presets.
+    pub custom_rule_packs: &'a [ClassificationRulePackRecord],
+    /// Workspace transform presets (built-in and custom) available for rule-bound resolution.
+    pub transform_presets: &'a [TransformPresetRecord],
 }
 
 /// Owned metadata snapshot loaded from [`crate::store::MetadataStore`] so
@@ -182,6 +187,10 @@ pub struct PolicyPrivacySummaryContext {
     /// Non-rejected classification suggestions for the resolved snapshot (metadata only;
     /// samples stripped).
     pub suggestions: Vec<ClassificationSuggestion>,
+    /// Enabled custom classification rule packs for rule-bound preset resolution.
+    pub custom_rule_packs: Vec<ClassificationRulePackRecord>,
+    /// Workspace transform presets (built-in and custom).
+    pub transform_presets: Vec<TransformPresetRecord>,
 }
 
 impl PolicyPrivacySummaryContext {
@@ -197,7 +206,129 @@ impl PolicyPrivacySummaryContext {
             catalog_tables: self.catalog_tables.as_slice(),
             approved_labels: &self.approved_labels,
             suggestions: &self.suggestions,
+            custom_rule_packs: &self.custom_rule_packs,
+            transform_presets: &self.transform_presets,
         }
+    }
+}
+
+struct ResolvedRecommendation {
+    action: ColumnAction,
+    key_name: Option<String>,
+    transform_params: Option<TransformParams>,
+    preset_id: Option<Uuid>,
+    preset_name: Option<String>,
+    rationale: String,
+}
+
+struct PresetBindingIndex<'a> {
+    bound_rules: &'a BTreeMap<&'a str, (&'a str, &'a str)>,
+    presets_by_id: &'a BTreeMap<Uuid, &'a TransformPresetRecord>,
+}
+
+fn resolve_column_recommendation(
+    label: ClassificationLabel,
+    logical_type: &str,
+    column_name: &str,
+    v1_action: &str,
+    environment: PolicyEnvironment,
+    detector: Option<&str>,
+    index: &PresetBindingIndex<'_>,
+) -> ResolvedRecommendation {
+    let fallback_action = resolve_recommended_action(label, logical_type, column_name, environment);
+    let fallback_rationale = build_recommendation_rationale(
+        label,
+        logical_type,
+        v1_action,
+        fallback_action,
+        environment,
+    );
+
+    let matched_rule = detector.and_then(|det| {
+        det.split('+')
+            .map(str::trim)
+            .find_map(|token| index.bound_rules.get(token).copied())
+    });
+
+    let Some((rule_id, preset_id_str)) = matched_rule else {
+        return ResolvedRecommendation {
+            action: fallback_action,
+            key_name: None,
+            transform_params: None,
+            preset_id: None,
+            preset_name: None,
+            rationale: fallback_rationale,
+        };
+    };
+
+    let preset = Uuid::parse_str(preset_id_str.trim())
+        .ok()
+        .and_then(|id| index.presets_by_id.get(&id).copied());
+
+    let Some(preset) = preset else {
+        return ResolvedRecommendation {
+            action: fallback_action,
+            key_name: None,
+            transform_params: None,
+            preset_id: None,
+            preset_name: None,
+            rationale: format!(
+                "custom rule `{rule_id}` bound preset is unavailable (deleted or missing); fell back to {fallback_rationale}"
+            ),
+        };
+    };
+
+    if matches!(environment, PolicyEnvironment::LowerEnv)
+        && crate::store::is_lower_env_action_forbidden(label, preset.action)
+    {
+        return ResolvedRecommendation {
+            action: fallback_action,
+            key_name: None,
+            transform_params: None,
+            preset_id: None,
+            preset_name: None,
+            rationale: format!(
+                "custom rule `{rule_id}` bound preset `{}` (`{}`) is forbidden for {} in lower-env; fell back to {fallback_rationale}",
+                preset.name,
+                preset.action.as_str(),
+                label.as_str()
+            ),
+        };
+    }
+
+    if preset.action == ColumnAction::Keep {
+        return ResolvedRecommendation {
+            action: fallback_action,
+            key_name: None,
+            transform_params: None,
+            preset_id: None,
+            preset_name: None,
+            rationale: format!(
+                "custom rule `{rule_id}` bound preset `{}` uses `keep` and does not protect sensitive columns; fell back to {fallback_rationale}",
+                preset.name
+            ),
+        };
+    }
+
+    let key_suffix = preset
+        .key_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .map(|k| format!(" with key `{k}`"))
+        .unwrap_or_default();
+
+    ResolvedRecommendation {
+        action: preset.action,
+        key_name: preset.key_name.clone(),
+        transform_params: preset.transform_params.clone(),
+        preset_id: Some(preset.id),
+        preset_name: Some(preset.name.clone()),
+        rationale: format!(
+            "custom rule `{rule_id}` bound preset `{}` applies `{}`{key_suffix}",
+            preset.name,
+            preset.action.as_str()
+        ),
     }
 }
 
@@ -246,6 +377,37 @@ pub fn compute_policy_privacy_summary(
     for s in sorted_suggestions {
         best_suggestion_by_col.entry(s.column_id).or_insert(s);
     }
+
+    // Index enabled custom rules with bound transform presets in deterministic order
+    // (packs sorted by lowercase name then UUID, then rule order within each pack).
+    let mut enabled_packs: Vec<&ClassificationRulePackRecord> = input
+        .custom_rule_packs
+        .iter()
+        .filter(|pack| pack.enabled)
+        .collect();
+    enabled_packs.sort_by(|a, b| {
+        a.name
+            .to_ascii_lowercase()
+            .cmp(&b.name.to_ascii_lowercase())
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let mut bound_rules: BTreeMap<&str, (&str, &str)> = BTreeMap::new();
+    for pack in enabled_packs {
+        for rule in &pack.rules {
+            let Some(preset_id) = rule.recommended_preset_id.as_deref() else {
+                continue;
+            };
+            let rule_id = rule.id.trim();
+            if !rule_id.is_empty() && !preset_id.trim().is_empty() {
+                bound_rules.entry(rule_id).or_insert((rule_id, preset_id));
+            }
+        }
+    }
+    let presets_by_id: BTreeMap<Uuid, &TransformPresetRecord> = input
+        .transform_presets
+        .iter()
+        .map(|preset| (preset.id, preset))
+        .collect();
 
     let mut total_columns: u32 = 0;
     let mut at_risk_columns: u32 = 0;
@@ -355,18 +517,18 @@ pub fn compute_policy_privacy_summary(
                 at_risk_column_names.push(col.name.clone());
 
                 let v1_action = recommended_v1_action(label);
-                let recommended_action = resolve_recommended_action(
+                let preset_index = PresetBindingIndex {
+                    bound_rules: &bound_rules,
+                    presets_by_id: &presets_by_id,
+                };
+                let resolved = resolve_column_recommendation(
                     label,
                     &col.logical_type,
                     &col.name,
-                    input.environment,
-                );
-                let rationale = build_recommendation_rationale(
-                    label,
-                    &col.logical_type,
                     v1_action,
-                    recommended_action,
                     input.environment,
+                    best_sug.map(|s| s.detector.as_str()),
+                    &preset_index,
                 );
 
                 column_statuses.push(ColumnPrivacyStatus {
@@ -380,7 +542,7 @@ pub fn compute_policy_privacy_summary(
                     label: Some(label),
                     label_source: label_source.to_owned(),
                     current_action,
-                    recommended_action: Some(recommended_action),
+                    recommended_action: Some(resolved.action),
                     detector: best_sug.map(|s| s.detector.clone()),
                     confidence_score: best_sug.map(|s| s.score),
                     policy_comment,
@@ -399,10 +561,14 @@ pub fn compute_policy_privacy_summary(
                         label_source: label_source.to_owned(),
                         current_action,
                         v1_action: v1_action.to_owned(),
-                        recommended_action,
+                        recommended_action: resolved.action,
+                        recommended_key_name: resolved.key_name,
+                        recommended_transform_params: resolved.transform_params,
+                        recommended_preset_id: resolved.preset_id,
+                        recommended_preset_name: resolved.preset_name,
                         detector: best_sug.map(|s| s.detector.clone()),
                         confidence_score: best_sug.map(|s| s.score),
-                        rationale,
+                        rationale: resolved.rationale,
                     });
             } else {
                 tbl_protected = tbl_protected.saturating_add(1);
@@ -3267,5 +3433,312 @@ mod tests {
         assert_eq!(prod_summary.at_risk_columns, 0);
         assert_eq!(prod_summary.protected_columns, 3);
         assert_eq!(prod_summary.not_sensitive_columns, 1);
+    }
+
+    #[test]
+    fn resolves_bound_custom_rule_preset_and_handles_missing_and_lower_env_fallbacks() {
+        use crate::models::{CatalogColumnDto, PolicyTableRule};
+        use jiff::Timestamp;
+        use unbak_classify::{ColumnRule, ColumnTypeClass, SensitivityLabel};
+
+        let policy_id = Uuid::new_v4();
+        let snapshot_id = Uuid::new_v4();
+        let col_mrn_id = Uuid::new_v4();
+        let col_missing_id = Uuid::new_v4();
+        let col_forbidden_id = Uuid::new_v4();
+        let col_disabled_id = Uuid::new_v4();
+
+        let valid_preset_id = Uuid::new_v4();
+        let missing_preset_id = Uuid::new_v4();
+        let forbidden_preset_id = Uuid::new_v4();
+        let disabled_preset_id = Uuid::new_v4();
+
+        let transform_presets = vec![
+            TransformPresetRecord {
+                id: valid_preset_id,
+                name: "Tokenize Clinical MRN".to_owned(),
+                description: "Format-preserving MRN tokenization".to_owned(),
+                action: ColumnAction::Tokenize,
+                key_name: Some("patient-token-key".to_owned()),
+                transform_params: Some(TransformParams {
+                    format_preserving: Some(true),
+                    ..TransformParams::default()
+                }),
+                built_in: false,
+                created_by: None,
+                updated_by: None,
+                created_at: Timestamp::UNIX_EPOCH,
+                updated_at: Timestamp::UNIX_EPOCH,
+            },
+            TransformPresetRecord {
+                id: forbidden_preset_id,
+                name: "Generalize Only".to_owned(),
+                description: "Forbidden for phi.direct in lower-env".to_owned(),
+                action: ColumnAction::Generalize,
+                key_name: None,
+                transform_params: None,
+                built_in: false,
+                created_by: None,
+                updated_by: None,
+                created_at: Timestamp::UNIX_EPOCH,
+                updated_at: Timestamp::UNIX_EPOCH,
+            },
+            TransformPresetRecord {
+                id: disabled_preset_id,
+                name: "Disabled Pack Preset".to_owned(),
+                description: "Should not apply when pack is disabled".to_owned(),
+                action: ColumnAction::Null,
+                key_name: None,
+                transform_params: None,
+                built_in: false,
+                created_by: None,
+                updated_by: None,
+                created_at: Timestamp::UNIX_EPOCH,
+                updated_at: Timestamp::UNIX_EPOCH,
+            },
+        ];
+
+        let custom_rule_packs = vec![
+            ClassificationRulePackRecord {
+                id: Uuid::new_v4(),
+                name: "clinical-custom".to_owned(),
+                version: "1.0.0".to_owned(),
+                description: "Enabled custom rules".to_owned(),
+                enabled: true,
+                built_in: false,
+                rules: vec![
+                    ColumnRule {
+                        id: "custom.member_mrn_ext".to_owned(),
+                        description: "External member MRN".to_owned(),
+                        label: SensitivityLabel::PhiDirect,
+                        name_pattern: "member_mrn_ext".to_owned(),
+                        preferred_types: vec![ColumnTypeClass::String],
+                        required_types: Vec::new(),
+                        base_score: 0.9,
+                        type_match_bonus: 0.05,
+                        recommended_preset_id: Some(valid_preset_id.to_string()),
+                    },
+                    ColumnRule {
+                        id: "custom.deleted_preset_rule".to_owned(),
+                        description: "Rule pointing to deleted preset".to_owned(),
+                        label: SensitivityLabel::PhiDirect,
+                        name_pattern: "deleted_preset_col".to_owned(),
+                        preferred_types: Vec::new(),
+                        required_types: Vec::new(),
+                        base_score: 0.9,
+                        type_match_bonus: 0.0,
+                        recommended_preset_id: Some(missing_preset_id.to_string()),
+                    },
+                    ColumnRule {
+                        id: "custom.forbidden_lower_env".to_owned(),
+                        description: "Rule pointing to generalize preset".to_owned(),
+                        label: SensitivityLabel::PhiDirect,
+                        name_pattern: "forbidden_col".to_owned(),
+                        preferred_types: Vec::new(),
+                        required_types: Vec::new(),
+                        base_score: 0.9,
+                        type_match_bonus: 0.0,
+                        recommended_preset_id: Some(forbidden_preset_id.to_string()),
+                    },
+                ],
+                created_by: None,
+                updated_by: None,
+                created_at: Timestamp::UNIX_EPOCH,
+                updated_at: Timestamp::UNIX_EPOCH,
+            },
+            ClassificationRulePackRecord {
+                id: Uuid::new_v4(),
+                name: "disabled-custom".to_owned(),
+                version: "1.0.0".to_owned(),
+                description: "Disabled custom rules".to_owned(),
+                enabled: false,
+                built_in: false,
+                rules: vec![ColumnRule {
+                    id: "custom.disabled_rule".to_owned(),
+                    description: "Disabled rule".to_owned(),
+                    label: SensitivityLabel::PhiDirect,
+                    name_pattern: "disabled_col".to_owned(),
+                    preferred_types: Vec::new(),
+                    required_types: Vec::new(),
+                    base_score: 0.9,
+                    type_match_bonus: 0.0,
+                    recommended_preset_id: Some(disabled_preset_id.to_string()),
+                }],
+                created_by: None,
+                updated_by: None,
+                created_at: Timestamp::UNIX_EPOCH,
+                updated_at: Timestamp::UNIX_EPOCH,
+            },
+        ];
+
+        let make_col = |id: Uuid, name: &str, ordinal: u32| CatalogColumnDto {
+            id,
+            name: name.to_owned(),
+            ordinal,
+            native_type: "nvarchar".to_owned(),
+            logical_type: "Utf8".to_owned(),
+            nullable: false,
+            is_primary_key: false,
+            classification_label: None,
+            description: None,
+            unsupported_reason: None,
+        };
+
+        let catalog_tables = vec![CatalogTableDto {
+            id: Uuid::new_v4(),
+            schema_name: "dbo".to_owned(),
+            table_name: "Patients".to_owned(),
+            primary_key: Vec::new(),
+            estimated_rows: Some(100),
+            estimated_bytes: None,
+            description: None,
+            columns: vec![
+                make_col(col_mrn_id, "member_mrn_ext", 0),
+                make_col(col_missing_id, "deleted_preset_col", 1),
+                make_col(col_forbidden_id, "forbidden_col", 2),
+                make_col(col_disabled_id, "disabled_col", 3),
+            ],
+            foreign_keys: Vec::new(),
+        }];
+
+        let make_suggestion =
+            |col_id: Uuid, col_name: &str, detector: &str| ClassificationSuggestion {
+                id: Uuid::new_v4(),
+                snapshot_id,
+                column_id: col_id,
+                table_ref: "dbo.Patients".to_owned(),
+                column_name: col_name.to_owned(),
+                suggested_label: ClassificationLabel::PhiDirect,
+                recommended_action: "tokenize_or_fake".to_owned(),
+                detector: detector.to_owned(),
+                score: 0.95,
+                match_rate: Some(1.0),
+                evidence_hash: "hash".to_owned(),
+                masked_samples: Vec::new(),
+                status: SuggestionStatus::Pending,
+                approved_classification: None,
+            };
+
+        let suggestions = vec![
+            // `+`-joined detector with built-in rule + custom rule + profiler
+            make_suggestion(
+                col_mrn_id,
+                "member_mrn_ext",
+                "custom.member_mrn_ext+hipaa18.mrn+profiler.regex",
+            ),
+            make_suggestion(
+                col_missing_id,
+                "deleted_preset_col",
+                "custom.deleted_preset_rule",
+            ),
+            make_suggestion(
+                col_forbidden_id,
+                "forbidden_col",
+                "custom.forbidden_lower_env",
+            ),
+            make_suggestion(col_disabled_id, "disabled_col", "custom.disabled_rule"),
+        ];
+
+        let definition = PolicyDefinition {
+            tables: vec![PolicyTableRule {
+                schema_name: "dbo".to_owned(),
+                table_name: "Patients".to_owned(),
+                mode: crate::models::TableMode::DeIdentify,
+                entity_type: None,
+                entity_key_column: None,
+                columns: Vec::new(),
+                rows: Vec::new(),
+            }],
+            subsetting: None,
+        };
+
+        let lower_summary = compute_policy_privacy_summary(&PolicyPrivacySummaryInput {
+            policy_id,
+            snapshot_id: Some(snapshot_id),
+            environment: PolicyEnvironment::LowerEnv,
+            definition: &definition,
+            catalog_tables: &catalog_tables,
+            approved_labels: &BTreeMap::new(),
+            suggestions: &suggestions,
+            custom_rule_packs: &custom_rule_packs,
+            transform_presets: &transform_presets,
+        });
+
+        let items = &lower_summary.recommendation_groups[0].items;
+        let by_col: BTreeMap<&str, &RecommendedColumnRule> = items
+            .iter()
+            .map(|item| (item.column_name.as_str(), item))
+            .collect();
+
+        // 1. Valid bound preset resolves action, key, transform_params, preset_id, preset_name.
+        let mrn = by_col["member_mrn_ext"];
+        assert_eq!(mrn.recommended_action, ColumnAction::Tokenize);
+        assert_eq!(
+            mrn.recommended_key_name.as_deref(),
+            Some("patient-token-key")
+        );
+        assert_eq!(
+            mrn.recommended_transform_params
+                .as_ref()
+                .and_then(|p| p.format_preserving),
+            Some(true)
+        );
+        assert_eq!(mrn.recommended_preset_id, Some(valid_preset_id));
+        assert_eq!(
+            mrn.recommended_preset_name.as_deref(),
+            Some("Tokenize Clinical MRN")
+        );
+        assert!(mrn.rationale.contains("custom.member_mrn_ext"));
+        assert!(mrn.rationale.contains("Tokenize Clinical MRN"));
+
+        // 2. Deleted/missing bound preset falls back to label default with clear rationale.
+        let missing = by_col["deleted_preset_col"];
+        assert_eq!(missing.recommended_action, ColumnAction::Tokenize);
+        assert_eq!(missing.recommended_preset_id, None);
+        assert_eq!(missing.recommended_preset_name, None);
+        assert!(missing.rationale.contains("unavailable"));
+
+        // 3. Lower-env forbidden preset action (`generalize` for `phi.direct`) falls back safely.
+        let forbidden = by_col["forbidden_col"];
+        assert_eq!(forbidden.recommended_action, ColumnAction::Tokenize);
+        assert_eq!(forbidden.recommended_preset_id, None);
+        assert!(
+            forbidden
+                .rationale
+                .contains("forbidden for phi.direct in lower-env")
+        );
+
+        // 4. Disabled rule pack is ignored.
+        let disabled = by_col["disabled_col"];
+        assert_eq!(disabled.recommended_action, ColumnAction::Tokenize);
+        assert_eq!(disabled.recommended_preset_id, None);
+        assert!(!disabled.rationale.contains("Disabled Pack Preset"));
+
+        // 5. In prod-analytics, the `generalize` preset IS permitted for `phi.direct`.
+        let prod_summary = compute_policy_privacy_summary(&PolicyPrivacySummaryInput {
+            policy_id,
+            snapshot_id: Some(snapshot_id),
+            environment: PolicyEnvironment::ProdAnalytics,
+            definition: &definition,
+            catalog_tables: &catalog_tables,
+            approved_labels: &BTreeMap::new(),
+            suggestions: &suggestions,
+            custom_rule_packs: &custom_rule_packs,
+            transform_presets: &transform_presets,
+        });
+        let prod_forbidden = prod_summary.recommendation_groups[0]
+            .items
+            .iter()
+            .find(|i| i.column_name == "forbidden_col")
+            .expect("prod forbidden_col");
+        assert_eq!(prod_forbidden.recommended_action, ColumnAction::Generalize);
+        assert_eq!(
+            prod_forbidden.recommended_preset_id,
+            Some(forbidden_preset_id)
+        );
+        assert_eq!(
+            prod_forbidden.recommended_preset_name.as_deref(),
+            Some("Generalize Only")
+        );
     }
 }

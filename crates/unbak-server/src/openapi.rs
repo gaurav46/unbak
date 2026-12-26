@@ -3705,7 +3705,8 @@ fn build_schemas() -> Value {
                 "preferred_types": { "type": "array", "items": ref_schema("ColumnTypeClass") },
                 "required_types": { "type": "array", "items": ref_schema("ColumnTypeClass") },
                 "base_score": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
-                "type_match_bonus": { "type": "number", "minimum": 0.0, "maximum": 0.5 }
+                "type_match_bonus": { "type": "number", "minimum": 0.0, "maximum": 0.5 },
+                "recommended_preset_id": { "type": ["string", "null"], "format": "uuid" }
             }
         }),
     );
@@ -4762,6 +4763,10 @@ fn build_schemas() -> Value {
                 "current_action": { "anyOf": [ref_schema("ColumnAction"), { "type": "null" }] },
                 "v1_action": { "type": "string" },
                 "recommended_action": ref_schema("ColumnAction"),
+                "recommended_key_name": { "type": ["string", "null"] },
+                "recommended_transform_params": { "anyOf": [ref_schema("TransformParams"), { "type": "null" }] },
+                "recommended_preset_id": { "type": ["string", "null"], "format": "uuid" },
+                "recommended_preset_name": { "type": ["string", "null"] },
                 "detector": { "type": ["string", "null"] },
                 "confidence_score": { "type": ["number", "null"] },
                 "rationale": { "type": "string" }

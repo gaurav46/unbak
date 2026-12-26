@@ -86,6 +86,9 @@ pub struct ColumnRule {
     /// Additional confidence boost in `0.0..=0.5` applied when [`Self::preferred_types`] matches.
     #[serde(default)]
     pub type_match_bonus: f32,
+    /// Optional workspace transform preset UUID string recommended when this rule matches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended_preset_id: Option<String>,
 }
 
 /// Named, versioned collection of [`ColumnRule`] definitions.
@@ -328,6 +331,7 @@ fn build_rules(specs: &[BuiltinRuleSpec]) -> Vec<ColumnRule> {
                     required_types: Vec::new(),
                     base_score,
                     type_match_bonus: bonus,
+                    recommended_preset_id: None,
                 }
             },
         )
@@ -707,6 +711,7 @@ mod tests {
                 required_types: Vec::new(),
                 base_score: 0.5,
                 type_match_bonus: 0.0,
+                recommended_preset_id: None,
             }],
         };
         assert!(matches!(
@@ -727,11 +732,42 @@ mod tests {
                 required_types: Vec::new(),
                 base_score: 1.5,
                 type_match_bonus: 0.0,
+                recommended_preset_id: None,
             }],
         };
         assert!(matches!(
             bad_score.compile(),
             Err(ClassifyError::InvalidConfig { .. })
         ));
+    }
+
+    #[test]
+    fn column_rule_recommended_preset_id_is_optional_and_backward_compatible() {
+        let legacy_json = r#"{
+            "id": "custom.legacy_mrn",
+            "description": "Legacy MRN rule",
+            "label": "phi.direct",
+            "name_pattern": "(?:^|_)mrn(?:$|_)",
+            "base_score": 0.9
+        }"#;
+        let legacy: ColumnRule = serde_json::from_str(legacy_json).expect("deserialize legacy");
+        assert_eq!(legacy.recommended_preset_id, None);
+
+        let serialized_legacy = serde_json::to_string(&legacy).expect("serialize legacy");
+        assert!(!serialized_legacy.contains("recommended_preset_id"));
+
+        let bound_json = r#"{
+            "id": "custom.bound_mrn",
+            "description": "Bound MRN rule",
+            "label": "phi.direct",
+            "name_pattern": "(?:^|_)mrn(?:$|_)",
+            "base_score": 0.9,
+            "recommended_preset_id": "11111111-2222-3333-4444-555555555555"
+        }"#;
+        let bound: ColumnRule = serde_json::from_str(bound_json).expect("deserialize bound");
+        assert_eq!(
+            bound.recommended_preset_id.as_deref(),
+            Some("11111111-2222-3333-4444-555555555555")
+        );
     }
 }

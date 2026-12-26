@@ -164,8 +164,9 @@ use crate::store::{
     validate_notification_events, validate_notification_payload_properties,
     validate_notification_pipeline_ids, validate_notification_webhook_url,
     validate_object_store_url, validate_password_strength, validate_policy_definition,
-    validate_policy_definition_with_lookup, validate_role_slug, validate_smtp_host,
-    validate_smtp_port, validate_smtp_username, validate_username,
+    validate_policy_definition_with_lookup, validate_role_slug,
+    validate_rule_pack_preset_references, validate_smtp_host, validate_smtp_port,
+    validate_smtp_username, validate_username,
 };
 
 struct CredentialSecretRefCheck<'a> {
@@ -12663,7 +12664,7 @@ impl MetadataStore for InMemoryStore {
         let name = req.name.trim().to_owned();
         let version = req.version.trim().to_owned();
         let description = req.description.trim().to_owned();
-        let candidate = RulePack {
+        let mut candidate = RulePack {
             name: name.clone(),
             version: version.clone(),
             description: description.clone(),
@@ -12686,6 +12687,10 @@ impl MetadataStore for InMemoryStore {
                     "custom rule pack `{name}` already exists"
                 )));
             }
+            validate_rule_pack_preset_references(
+                &mut candidate.rules,
+                &guard.custom_transform_presets,
+            )?;
             let now = Timestamp::now();
             let id = Uuid::new_v4();
             let record = ClassificationRulePackRecord {
@@ -12761,7 +12766,7 @@ impl MetadataStore for InMemoryStore {
         let next_rules = req.rules.unwrap_or(existing.rules);
         let next_enabled = req.enabled.unwrap_or(existing.enabled);
 
-        let candidate = RulePack {
+        let mut candidate = RulePack {
             name: next_name.clone(),
             version: next_version.clone(),
             description: next_description.clone(),
@@ -12785,6 +12790,10 @@ impl MetadataStore for InMemoryStore {
                     "custom rule pack `{next_name}` already exists"
                 )));
             }
+            validate_rule_pack_preset_references(
+                &mut candidate.rules,
+                &guard.custom_transform_presets,
+            )?;
             let entry =
                 guard
                     .custom_rule_packs
@@ -14449,6 +14458,22 @@ impl MetadataStore for InMemoryStore {
             })
             .unwrap_or_default();
 
+        let mut custom_rule_packs: Vec<ClassificationRulePackRecord> = guard
+            .custom_rule_packs
+            .values()
+            .filter(|pack| pack.enabled)
+            .cloned()
+            .collect();
+        custom_rule_packs.sort_by(|a, b| {
+            a.name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase())
+                .then_with(|| a.id.cmp(&b.id))
+        });
+
+        let mut transform_presets = builtin_transform_presets();
+        transform_presets.extend(guard.custom_transform_presets.values().cloned());
+
         Ok(crate::privacy::PolicyPrivacySummaryContext {
             policy_id,
             snapshot_id,
@@ -14457,6 +14482,8 @@ impl MetadataStore for InMemoryStore {
             catalog_tables,
             approved_labels,
             suggestions,
+            custom_rule_packs,
+            transform_presets,
         })
     }
 

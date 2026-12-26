@@ -2471,31 +2471,50 @@ function PolicyVersionEditor({
             const applied = updateByCol.get(col.column);
             if (!applied) return col;
             seen.add(col.column);
-            return {
-              ...col,
-              classification: applied.label,
-              ...applyRuleActionChange(col, applied.action, {
+            const actionPatch = applyRuleActionChange(
+              {
+                key_name: col.key_name,
+                transform_params:
+                  applied.transform_params !== undefined
+                    ? applied.transform_params
+                    : col.transform_params,
+                classification: applied.label,
+              },
+              applied.action,
+              {
                 keyName: applied.key_name,
                 environment: policy.environment,
                 classification: applied.label,
-              }),
+              },
+            );
+            return {
+              ...col,
+              classification: applied.label,
+              ...actionPatch,
+              ...(applied.preset_id !== undefined ? { preset_id: applied.preset_id } : {}),
             };
           });
           for (const applied of tableUpdates) {
             if (seen.has(applied.column_name)) continue;
+            const actionPatch = applyRuleActionChange(
+              {
+                key_name: null,
+                transform_params: applied.transform_params ?? null,
+                classification: applied.label,
+              },
+              applied.action,
+              {
+                keyName: applied.key_name,
+                environment: policy.environment,
+                classification: applied.label,
+              },
+            );
             nextColumns.push({
               column: applied.column_name,
               classification: applied.label,
               entity_type: tbl.entity_type ?? null,
-              ...applyRuleActionChange(
-                { key_name: null, transform_params: null, classification: applied.label },
-                applied.action,
-                {
-                  keyName: applied.key_name,
-                  environment: policy.environment,
-                  classification: applied.label,
-                },
-              ),
+              ...actionPatch,
+              ...(applied.preset_id !== undefined ? { preset_id: applied.preset_id } : {}),
             });
           }
           return { ...tbl, columns: nextColumns };

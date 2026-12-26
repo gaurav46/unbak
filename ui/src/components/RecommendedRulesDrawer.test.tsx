@@ -907,4 +907,90 @@ describe('RecommendedRulesDrawer', () => {
     );
     expect(screen.getByTestId('recommended-rules-apply-btn')).toBeDisabled();
   });
+
+  it('displays bound preset badge and rationale, preselects preset key, and snapshots transform_params and preset_id on apply', async () => {
+    const user = userEvent.setup();
+    const onApplyRules = vi.fn();
+    const presetId = '33333333-3333-3333-3333-333333333333';
+
+    const presetSummary: PolicyPrivacySummaryResponse = {
+      ...SAMPLE_SUMMARY,
+      total_recommendations: 1,
+      recommendation_groups: [
+        {
+          label: 'phi.direct',
+          v1_action: 'tokenize_or_fake',
+          recommended_action: 'tokenize',
+          column_count: 1,
+          items: [
+            {
+              schema_name: 'dbo',
+              table_name: 'Patients',
+              table_ref: 'dbo.Patients',
+              column_name: 'mrn',
+              logical_type: 'utf8',
+              label: 'phi.direct',
+              label_source: 'suggested',
+              current_action: 'keep',
+              v1_action: 'tokenize_or_fake',
+              recommended_action: 'tokenize',
+              recommended_key_name: 'mrn-custom-key',
+              recommended_transform_params: { format_preserving: true },
+              recommended_preset_id: presetId,
+              recommended_preset_name: 'Tokenize Clinical MRN',
+              detector: 'custom.member_mrn_ext',
+              confidence_score: 0.96,
+              rationale:
+                'custom rule `custom.member_mrn_ext` bound preset `Tokenize Clinical MRN` applies `tokenize` with key `mrn-custom-key`',
+            },
+          ],
+        },
+      ],
+    };
+
+    renderDrawer({ summary: presetSummary, onApplyRules });
+
+    const row = screen.getByTestId('recommendation-row-dbo.Patients.mrn');
+    expect(
+      within(row).getByTestId('recommendation-preset-badge-dbo.Patients.mrn'),
+    ).toHaveTextContent('Preset: Tokenize Clinical MRN');
+    expect(within(row).getByTestId('recommendation-rationale-dbo.Patients.mrn')).toHaveTextContent(
+      /custom\.member_mrn_ext.*Tokenize Clinical MRN/i,
+    );
+    expect(within(row).getByLabelText('Tokenization key for dbo.Patients.mrn')).toHaveValue(
+      'mrn-custom-key',
+    );
+
+    // Applying with preset action kept snapshots action, key_name, transform_params, and preset_id.
+    await user.click(screen.getByTestId('recommended-rules-apply-btn'));
+    expect(onApplyRules).toHaveBeenCalledWith([
+      {
+        schema_name: 'dbo',
+        table_name: 'Patients',
+        column_name: 'mrn',
+        label: 'phi.direct',
+        action: 'tokenize',
+        key_name: 'mrn-custom-key',
+        transform_params: { format_preserving: true },
+        preset_id: presetId,
+      },
+    ]);
+
+    // Switching action away from the bound preset clears preset_id and transform_params on apply.
+    await user.selectOptions(
+      within(row).getByLabelText('Recommended action for dbo.Patients.mrn'),
+      'redact',
+    );
+    await user.click(screen.getByTestId('recommended-rules-apply-btn'));
+    expect(onApplyRules).toHaveBeenLastCalledWith([
+      {
+        schema_name: 'dbo',
+        table_name: 'Patients',
+        column_name: 'mrn',
+        label: 'phi.direct',
+        action: 'redact',
+        key_name: null,
+      },
+    ]);
+  });
 });

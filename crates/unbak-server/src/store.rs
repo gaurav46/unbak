@@ -6885,6 +6885,14 @@ pub fn validate_custom_rule_pack(pack: &RulePack) -> Result<()> {
                 "rule `{rule_id}` has invalid type_match_bonus: must be finite and within 0.0..=0.5"
             )));
         }
+        if let Some(ref raw_preset_id) = rule.recommended_preset_id {
+            let trimmed = raw_preset_id.trim();
+            if Uuid::parse_str(trimmed).is_err() {
+                return Err(ServerError::BadRequest(format!(
+                    "rule `{rule_id}` has invalid recommended_preset_id: must be a valid UUID"
+                )));
+            }
+        }
     }
 
     pack.compile().map_err(|err| match err {
@@ -6898,6 +6906,42 @@ pub fn validate_custom_rule_pack(pack: &RulePack) -> Result<()> {
         }
     })?;
 
+    Ok(())
+}
+
+/// Validate that every `recommended_preset_id` referenced by `rules` resolves to an existing
+/// workspace [`TransformPresetRecord`] (either built-in or custom) and canonicalize the UUID
+/// strings in place.
+///
+/// # Errors
+///
+/// Returns `ServerError::BadRequest` if any `recommended_preset_id` is not a valid UUID or does
+/// not match an existing workspace transform preset.
+pub fn validate_rule_pack_preset_references(
+    rules: &mut [unbak_classify::ColumnRule],
+    custom_presets: &BTreeMap<Uuid, TransformPresetRecord>,
+) -> Result<()> {
+    let builtin_ids: BTreeSet<Uuid> = builtin_transform_presets()
+        .into_iter()
+        .map(|p| p.id)
+        .collect();
+    for rule in rules {
+        let Some(ref raw_preset_id) = rule.recommended_preset_id else {
+            continue;
+        };
+        let rule_id = rule.id.trim();
+        let preset_uuid = Uuid::parse_str(raw_preset_id.trim()).map_err(|_| {
+            ServerError::BadRequest(format!(
+                "rule `{rule_id}` has invalid recommended_preset_id: must be a valid UUID"
+            ))
+        })?;
+        if !builtin_ids.contains(&preset_uuid) && !custom_presets.contains_key(&preset_uuid) {
+            return Err(ServerError::BadRequest(format!(
+                "rule `{rule_id}` references unknown transform preset `{preset_uuid}`"
+            )));
+        }
+        rule.recommended_preset_id = Some(preset_uuid.to_string());
+    }
     Ok(())
 }
 
@@ -10111,5 +10155,67 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn validates_rule_pack_recommended_preset_id_references() {
+        let builtin_id = builtin_transform_presets()[0].id;
+        let custom_id = Uuid::new_v4();
+        let unknown_id = Uuid::new_v4();
+
+        let mut custom_presets = BTreeMap::new();
+        custom_presets.insert(
+            custom_id,
+            TransformPresetRecord {
+                id: custom_id,
+                name: "Custom MRN Tokenize".to_owned(),
+                description: "Tokenize MRN".to_owned(),
+                action: ColumnAction::Tokenize,
+                key_name: Some("patient-token-key".to_owned()),
+                transform_params: None,
+                built_in: false,
+                created_by: None,
+                updated_by: None,
+                created_at: Timestamp::UNIX_EPOCH,
+                updated_at: Timestamp::UNIX_EPOCH,
+            },
+        );
+
+        let make_rule = |preset_id: Option<String>| unbak_classify::ColumnRule {
+            id: "custom.mrn".to_owned(),
+            description: "MRN".to_owned(),
+            label: unbak_classify::SensitivityLabel::PhiDirect,
+            name_pattern: "mrn".to_owned(),
+            preferred_types: Vec::new(),
+            required_types: Vec::new(),
+            base_score: 0.9,
+            type_match_bonus: 0.0,
+            recommended_preset_id: preset_id,
+        };
+
+        // Valid built-in and custom preset IDs pass and get canonicalized.
+        let mut valid_rules = vec![
+            make_rule(Some(format!(" {} ", builtin_id))),
+            make_rule(Some(custom_id.to_string())),
+            make_rule(None),
+        ];
+        validate_rule_pack_preset_references(&mut valid_rules, &custom_presets)
+            .expect("valid preset references must succeed");
+        assert_eq!(
+            valid_rules[0].recommended_preset_id.as_deref(),
+            Some(builtin_id.to_string().as_str())
+        );
+
+        // Unknown UUID fails with BadRequest.
+        let mut unknown_rules = vec![make_rule(Some(unknown_id.to_string()))];
+        let err = validate_rule_pack_preset_references(&mut unknown_rules, &custom_presets)
+            .expect_err("unknown preset UUID must fail");
+        assert!(err.to_string().contains("unknown transform preset"));
+
+        // Malformed UUID fails with BadRequest.
+        let mut malformed_rules = vec![make_rule(Some("not-a-uuid".to_owned()))];
+        let err = validate_rule_pack_preset_references(&mut malformed_rules, &custom_presets)
+            .expect_err("malformed preset UUID must fail");
+        assert!(err.to_string().contains("must be a valid UUID"));
     }
 }
