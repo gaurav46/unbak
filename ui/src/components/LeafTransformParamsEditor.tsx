@@ -298,6 +298,173 @@ function ConsistentWithSelector({
   );
 }
 
+type ConsistentWithAction = ConsistentWithSelectorProps['action'];
+type ToggleConsistentAction = Exclude<ConsistentWithAction, 'date_shift' | 'fake'>;
+
+interface ConsistentWithFieldProps {
+  action: ConsistentWithAction;
+  params: TransformParams | null | undefined;
+  compact: boolean;
+  tableColumns?: readonly TableColumnOption[];
+  currentColumnName?: string;
+  editable: boolean;
+  indented?: boolean;
+  collapseEmptyToNull?: boolean;
+  extraParams?: Partial<TransformParams>;
+  onChange: (nextParams: TransformParams | null) => void;
+}
+
+function ConsistentWithField({
+  action,
+  params,
+  compact,
+  tableColumns,
+  currentColumnName,
+  editable,
+  indented = true,
+  collapseEmptyToNull = false,
+  extraParams,
+  onChange,
+}: ConsistentWithFieldProps) {
+  if (compact || !tableColumns || tableColumns.length === 0) {
+    return null;
+  }
+
+  return (
+    <ConsistentWithSelector
+      action={action}
+      value={params?.consistent_with}
+      tableColumns={tableColumns}
+      currentColumnName={currentColumnName}
+      editable={editable}
+      indented={indented}
+      onChange={(nextRef) => {
+        const next: TransformParams = {
+          ...params,
+          ...extraParams,
+          consistent_with: nextRef,
+        };
+        if (!nextRef) delete next.consistent_with;
+        onChange(collapseEmptyToNull && Object.keys(next).length === 0 ? null : next);
+      }}
+    />
+  );
+}
+
+interface ConsistentControlSectionProps {
+  action: ToggleConsistentAction;
+  params: TransformParams | null | undefined;
+  compact: boolean;
+  compactLabel: string;
+  fullLabel: string;
+  tableColumns?: readonly TableColumnOption[];
+  currentColumnName?: string;
+  editable: boolean;
+  checkboxExtraParams?: Partial<TransformParams>;
+  selectorExtraParams?: Partial<TransformParams>;
+  onChange: (nextParams: TransformParams | null) => void;
+}
+
+function ConsistentControlSection({
+  action,
+  params,
+  compact,
+  compactLabel,
+  fullLabel,
+  tableColumns,
+  currentColumnName,
+  editable,
+  checkboxExtraParams,
+  selectorExtraParams,
+  onChange,
+}: ConsistentControlSectionProps) {
+  const consistent = Boolean(params?.consistent);
+
+  return (
+    <>
+      <label
+        className={
+          compact
+            ? 'flex items-center gap-1.5 text-xs text-slate-700 cursor-pointer'
+            : 'flex items-start gap-2 pt-0.5 cursor-pointer'
+        }
+      >
+        <Checkbox
+          disabled={!editable}
+          checked={consistent}
+          onChange={(e) => {
+            const nextChecked = e.target.checked;
+            const next: TransformParams = {
+              ...params,
+              ...checkboxExtraParams,
+              consistent: nextChecked,
+            };
+            if (!nextChecked) {
+              delete next.consistent_with;
+            }
+            onChange(next);
+          }}
+          className={compact ? undefined : 'mt-0.5'}
+        />
+        <span className="text-xs text-slate-700 leading-snug">
+          {compact ? compactLabel : fullLabel}
+        </span>
+      </label>
+      {consistent && (
+        <ConsistentWithField
+          action={action}
+          params={params}
+          compact={compact}
+          tableColumns={tableColumns}
+          currentColumnName={currentColumnName}
+          editable={editable}
+          extraParams={selectorExtraParams}
+          onChange={onChange}
+        />
+      )}
+    </>
+  );
+}
+
+interface PreserveNullsCheckboxProps {
+  params: TransformParams | null | undefined;
+  compact: boolean;
+  editable: boolean;
+  onChange: (nextParams: TransformParams | null) => void;
+}
+
+function PreserveNullsCheckbox({
+  params,
+  compact,
+  editable,
+  onChange,
+}: PreserveNullsCheckboxProps) {
+  const preserveNulls = params?.preserve_nulls !== false;
+
+  return (
+    <label
+      className={
+        compact
+          ? 'flex items-center gap-1.5 text-xs text-slate-700 cursor-pointer'
+          : 'flex items-start gap-2 pt-0.5 cursor-pointer'
+      }
+    >
+      <Checkbox
+        disabled={!editable}
+        checked={preserveNulls}
+        onChange={(e) =>
+          onChange({
+            ...params,
+            preserve_nulls: e.target.checked,
+          })
+        }
+        className={compact ? undefined : 'mt-0.5'}
+      />
+      <span className="text-xs text-slate-700 leading-snug">Preserve NULL values</span>
+    </label>
+  );
+}
+
 export function LeafTransformParamsEditor({
   action,
   params,
@@ -758,21 +925,17 @@ export function LeafTransformParamsEditor({
           </label>
         </div>
         {extraFakeContent}
-        {!compact && tableColumns && tableColumns.length > 0 && (
-          <ConsistentWithSelector
-            action="fake"
-            value={params?.consistent_with}
-            tableColumns={tableColumns}
-            currentColumnName={currentColumnName}
-            editable={editable}
-            indented={false}
-            onChange={(nextRef) => {
-              const next: TransformParams = { ...params, consistent_with: nextRef };
-              if (!nextRef) delete next.consistent_with;
-              onChange(Object.keys(next).length > 0 ? next : null);
-            }}
-          />
-        )}
+        <ConsistentWithField
+          action="fake"
+          params={params}
+          compact={compact}
+          tableColumns={tableColumns}
+          currentColumnName={currentColumnName}
+          editable={editable}
+          indented={false}
+          collapseEmptyToNull
+          onChange={onChange}
+        />
       </div>
     );
   }
@@ -852,21 +1015,17 @@ export function LeafTransformParamsEditor({
               : 'Generalize age > 89 (HIPAA Safe Harbor)'}
           </span>
         </label>
-        {!compact && tableColumns && tableColumns.length > 0 && (
-          <ConsistentWithSelector
-            action="date_shift"
-            value={params?.consistent_with}
-            tableColumns={tableColumns}
-            currentColumnName={currentColumnName}
-            editable={editable}
-            indented={false}
-            onChange={(nextRef) => {
-              const next: TransformParams = { ...params, consistent_with: nextRef };
-              if (!nextRef) delete next.consistent_with;
-              onChange(Object.keys(next).length > 0 ? next : null);
-            }}
-          />
-        )}
+        <ConsistentWithField
+          action="date_shift"
+          params={params}
+          compact={compact}
+          tableColumns={tableColumns}
+          currentColumnName={currentColumnName}
+          editable={editable}
+          indented={false}
+          collapseEmptyToNull
+          onChange={onChange}
+        />
       </div>
     );
   }
@@ -1127,7 +1286,6 @@ export function LeafTransformParamsEditor({
 
   if (action === 'character_scramble') {
     const preserveCase = params?.preserve_case !== false;
-    const consistent = Boolean(params?.consistent);
     return (
       <div className={compact ? 'flex flex-wrap items-center gap-x-4 gap-y-1.5' : 'space-y-2.5'}>
         <label
@@ -1150,55 +1308,23 @@ export function LeafTransformParamsEditor({
           />
           <span className="text-xs text-slate-700 leading-snug">Preserve case</span>
         </label>
-        <label
-          className={
-            compact
-              ? 'flex items-center gap-1.5 text-xs text-slate-700 cursor-pointer'
-              : 'flex items-start gap-2 pt-0.5 cursor-pointer'
-          }
-        >
-          <Checkbox
-            disabled={!editable}
-            checked={consistent}
-            onChange={(e) => {
-              const nextChecked = e.target.checked;
-              const next: TransformParams = {
-                ...params,
-                consistent: nextChecked,
-              };
-              if (!nextChecked) {
-                delete next.consistent_with;
-              }
-              onChange(next);
-            }}
-            className={compact ? undefined : 'mt-0.5'}
-          />
-          <span className="text-xs text-slate-700 leading-snug">
-            {compact ? 'Consistent' : 'Consistent (deterministic keyed scramble)'}
-          </span>
-        </label>
-        {!compact && consistent && tableColumns && tableColumns.length > 0 && (
-          <ConsistentWithSelector
-            action="character_scramble"
-            value={params?.consistent_with}
-            tableColumns={tableColumns}
-            currentColumnName={currentColumnName}
-            editable={editable}
-            onChange={(nextRef) => {
-              const next: TransformParams = { ...params, consistent_with: nextRef };
-              if (!nextRef) delete next.consistent_with;
-              onChange(next);
-            }}
-          />
-        )}
+        <ConsistentControlSection
+          action="character_scramble"
+          params={params}
+          compact={compact}
+          compactLabel="Consistent"
+          fullLabel="Consistent (deterministic keyed scramble)"
+          tableColumns={tableColumns}
+          currentColumnName={currentColumnName}
+          editable={editable}
+          onChange={onChange}
+        />
       </div>
     );
   }
 
   if (action === 'noise') {
     const noiseMode: NoiseMode = params?.noise_mode ?? 'additive';
-    const consistent = Boolean(params?.consistent);
-    const preserveNulls = params?.preserve_nulls !== false;
     const boundsError =
       params?.min !== undefined &&
       params?.min !== null &&
@@ -1468,75 +1594,29 @@ export function LeafTransformParamsEditor({
           <FieldError id={noiseBoundsErrorId} error={boundsError} live="polite" />
         </div>
 
-        <label
-          className={
-            compact
-              ? 'flex items-center gap-1.5 text-xs text-slate-700 cursor-pointer'
-              : 'flex items-start gap-2 pt-0.5 cursor-pointer'
-          }
-        >
-          <Checkbox
-            disabled={!editable}
-            checked={consistent}
-            onChange={(e) => {
-              const nextChecked = e.target.checked;
-              const next: TransformParams = {
-                ...params,
-                consistent: nextChecked,
-              };
-              if (!nextChecked) {
-                delete next.consistent_with;
-              }
-              onChange(next);
-            }}
-            className={compact ? undefined : 'mt-0.5'}
-          />
-          <span className="text-xs text-slate-700 leading-snug">
-            {compact ? 'Consistent (keyed)' : 'Consistent output (keyed)'}
-          </span>
-        </label>
+        <ConsistentControlSection
+          action="noise"
+          params={params}
+          compact={compact}
+          compactLabel="Consistent (keyed)"
+          fullLabel="Consistent output (keyed)"
+          tableColumns={tableColumns}
+          currentColumnName={currentColumnName}
+          editable={editable}
+          onChange={onChange}
+        />
 
-        {!compact && consistent && tableColumns && tableColumns.length > 0 && (
-          <ConsistentWithSelector
-            action="noise"
-            value={params?.consistent_with}
-            tableColumns={tableColumns}
-            currentColumnName={currentColumnName}
-            editable={editable}
-            onChange={(nextRef) => {
-              const next: TransformParams = { ...params, consistent_with: nextRef };
-              if (!nextRef) delete next.consistent_with;
-              onChange(next);
-            }}
-          />
-        )}
-
-        <label
-          className={
-            compact
-              ? 'flex items-center gap-1.5 text-xs text-slate-700 cursor-pointer'
-              : 'flex items-start gap-2 pt-0.5 cursor-pointer'
-          }
-        >
-          <Checkbox
-            disabled={!editable}
-            checked={preserveNulls}
-            onChange={(e) =>
-              onChange({
-                ...params,
-                preserve_nulls: e.target.checked,
-              })
-            }
-            className={compact ? undefined : 'mt-0.5'}
-          />
-          <span className="text-xs text-slate-700 leading-snug">Preserve NULL values</span>
-        </label>
+        <PreserveNullsCheckbox
+          params={params}
+          compact={compact}
+          editable={editable}
+          onChange={onChange}
+        />
       </div>
     );
   }
 
   if (action === 'constant') {
-    const preserveNulls = params?.preserve_nulls !== false;
     const valueInput = (extraProps?: Partial<ComponentProps<typeof TextInput>>) => (
       <TextInput
         {...extraProps}
@@ -1569,32 +1649,17 @@ export function LeafTransformParamsEditor({
             {(controlProps) => valueInput(controlProps)}
           </FormField>
         )}
-        <label
-          className={
-            compact
-              ? 'flex items-center gap-1.5 text-xs text-slate-700 cursor-pointer'
-              : 'flex items-start gap-2 pt-0.5 cursor-pointer'
-          }
-        >
-          <Checkbox
-            disabled={!editable}
-            checked={preserveNulls}
-            onChange={(e) =>
-              onChange({
-                ...params,
-                preserve_nulls: e.target.checked,
-              })
-            }
-            className={compact ? undefined : 'mt-0.5'}
-          />
-          <span className="text-xs text-slate-700 leading-snug">Preserve NULL values</span>
-        </label>
+        <PreserveNullsCheckbox
+          params={params}
+          compact={compact}
+          editable={editable}
+          onChange={onChange}
+        />
       </div>
     );
   }
 
   if (action === 'categorical') {
-    const consistent = Boolean(params?.consistent);
     const trimmedMaxCategories = displayedMaxCategories.trim();
     const parsedMaxCategories = parseIntegerDraft(displayedMaxCategories);
     const maxCategoriesError =
@@ -1605,47 +1670,17 @@ export function LeafTransformParamsEditor({
     const maxCategoriesErrorId = `${editorIdPrefix}-max-categories-error`;
     return (
       <div className={compact ? 'space-y-2' : 'space-y-3'}>
-        <label
-          className={
-            compact
-              ? 'flex items-center gap-1.5 text-xs text-slate-700 cursor-pointer'
-              : 'flex items-start gap-2 pt-0.5 cursor-pointer'
-          }
-        >
-          <Checkbox
-            disabled={!editable}
-            checked={consistent}
-            onChange={(e) => {
-              const nextChecked = e.target.checked;
-              const next: TransformParams = {
-                ...params,
-                consistent: nextChecked,
-              };
-              if (!nextChecked) {
-                delete next.consistent_with;
-              }
-              onChange(next);
-            }}
-            className={compact ? undefined : 'mt-0.5'}
-          />
-          <span className="text-xs text-slate-700 leading-snug">
-            {compact ? 'Consistent per entity' : 'Consistent per entity (keyed deterministic)'}
-          </span>
-        </label>
-        {!compact && consistent && tableColumns && tableColumns.length > 0 && (
-          <ConsistentWithSelector
-            action="categorical"
-            value={params?.consistent_with}
-            tableColumns={tableColumns}
-            currentColumnName={currentColumnName}
-            editable={editable}
-            onChange={(nextRef) => {
-              const next: TransformParams = { ...params, consistent_with: nextRef };
-              if (!nextRef) delete next.consistent_with;
-              onChange(next);
-            }}
-          />
-        )}
+        <ConsistentControlSection
+          action="categorical"
+          params={params}
+          compact={compact}
+          compactLabel="Consistent per entity"
+          fullLabel="Consistent per entity (keyed deterministic)"
+          tableColumns={tableColumns}
+          currentColumnName={currentColumnName}
+          editable={editable}
+          onChange={onChange}
+        />
         <div>
           <label className={labelClass}>
             Max distinct categories
@@ -1715,7 +1750,6 @@ export function LeafTransformParamsEditor({
 
   if (action === 'custom_categorical') {
     const entries: CustomCategoryValue[] = Array.isArray(params?.values) ? params.values : [];
-    const consistent = Boolean(params?.consistent);
 
     const updateEntries = (nextValues: CustomCategoryValue[]) => {
       onChange({
@@ -1918,50 +1952,19 @@ export function LeafTransformParamsEditor({
             </div>
           )}
         </div>
-        <label
-          className={
-            compact
-              ? 'flex items-center gap-1.5 text-xs text-slate-700 cursor-pointer'
-              : 'flex items-start gap-2 pt-0.5 cursor-pointer'
-          }
-        >
-          <Checkbox
-            disabled={!editable}
-            checked={consistent}
-            onChange={(e) => {
-              const nextChecked = e.target.checked;
-              const next: TransformParams = {
-                ...params,
-                ...(entries.length > 0 ? { values: entries } : {}),
-                consistent: nextChecked,
-              };
-              if (!nextChecked) {
-                delete next.consistent_with;
-              }
-              onChange(next);
-            }}
-            className={compact ? undefined : 'mt-0.5'}
-          />
-          <span className="text-xs text-slate-700 leading-snug">Consistent per entity</span>
-        </label>
-        {!compact && consistent && tableColumns && tableColumns.length > 0 && (
-          <ConsistentWithSelector
-            action="custom_categorical"
-            value={params?.consistent_with}
-            tableColumns={tableColumns}
-            currentColumnName={currentColumnName}
-            editable={editable}
-            onChange={(nextRef) => {
-              const next: TransformParams = {
-                ...params,
-                values: entries,
-                consistent_with: nextRef,
-              };
-              if (!nextRef) delete next.consistent_with;
-              onChange(next);
-            }}
-          />
-        )}
+        <ConsistentControlSection
+          action="custom_categorical"
+          params={params}
+          compact={compact}
+          compactLabel="Consistent per entity"
+          fullLabel="Consistent per entity"
+          tableColumns={tableColumns}
+          currentColumnName={currentColumnName}
+          editable={editable}
+          checkboxExtraParams={entries.length > 0 ? { values: entries } : undefined}
+          selectorExtraParams={{ values: entries }}
+          onChange={onChange}
+        />
         <p className="text-[11px] text-slate-500 leading-snug">
           Use action &apos;categorical&apos; to preserve observed column frequencies.
         </p>
