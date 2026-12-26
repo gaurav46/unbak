@@ -271,7 +271,7 @@ export function RunTimelinePanel({ run, onInspectPartition }: RunTimelinePanelPr
           onMouseLeave={() => clearHoverTooltip(segment.id)}
           onFocus={() => showTooltip(segment, true)}
           onBlur={() => clearFocusTooltip(segment.id)}
-          className="absolute top-1/2 -translate-y-1/2 h-4 flex items-center cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-primary"
+          className="absolute top-1/2 -translate-y-1/2 min-h-6 min-w-6 flex items-center cursor-pointer hover:z-20 focus-visible:z-20 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-primary"
           style={{
             left: `${segment.leftPct}%`,
             width: `${segment.widthPct}%`,
@@ -293,20 +293,24 @@ export function RunTimelinePanel({ run, onInspectPartition }: RunTimelinePanelPr
         onMouseLeave={() => clearHoverTooltip(segment.id)}
         onFocus={() => showTooltip(segment, true)}
         onBlur={() => clearFocusTooltip(segment.id)}
-        className={`absolute top-1/2 -translate-y-1/2 ${heightClass} rounded flex items-center overflow-hidden px-1.5 text-left transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary cursor-pointer ${barToneClasses(segment.tone, segment.inferred)}`}
+        className="group absolute top-1/2 -translate-y-1/2 min-h-6 min-w-6 flex items-center rounded text-left cursor-pointer hover:z-20 focus-visible:z-20 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-primary"
         style={{
           left: `${segment.leftPct}%`,
           width: `${segment.widthPct}%`,
         }}
       >
-        {segment.tone === 'error' && segment.widthPct >= 3 && (
-          <AlertCircle className="h-3 w-3 shrink-0 mr-1" aria-hidden="true" />
-        )}
-        {showInlineDuration && segment.widthPct >= 12 && (
-          <span className="font-mono text-[11px] font-medium tabular-nums truncate">
-            {formatCompactDuration(segment.durationMs)}
-          </span>
-        )}
+        <span
+          className={`w-full ${heightClass} rounded flex items-center overflow-hidden px-1.5 transition-opacity group-hover:opacity-90 ${barToneClasses(segment.tone, segment.inferred)}`}
+        >
+          {segment.tone === 'error' && segment.widthPct >= 3 && (
+            <AlertCircle className="h-3 w-3 shrink-0 mr-1" aria-hidden="true" />
+          )}
+          {showInlineDuration && segment.widthPct >= 12 && (
+            <span className="font-mono text-[11px] font-medium tabular-nums truncate">
+              {formatCompactDuration(segment.durationMs)}
+            </span>
+          )}
+        </span>
       </button>
     );
   };
@@ -398,7 +402,7 @@ export function RunTimelinePanel({ run, onInspectPartition }: RunTimelinePanelPr
               </span>
             )}
           </div>
-          <div className="flex-1 relative h-10" style={trackMinWidthStyle}>
+          <div className="flex-1 relative isolate h-10" style={trackMinWidthStyle}>
             {renderGridlines()}
             {row.bar && renderBarButton(row.bar, 'h-5', row.isBottleneck)}
           </div>
@@ -451,7 +455,7 @@ export function RunTimelinePanel({ run, onInspectPartition }: RunTimelinePanelPr
               </span>
             )}
           </div>
-          <div className="flex-1 relative h-9" style={trackMinWidthStyle}>
+          <div className="flex-1 relative isolate h-9" style={trackMinWidthStyle}>
             {renderGridlines()}
             {row.segments.map((segment) => renderBarButton(segment, 'h-4', false))}
           </div>
@@ -487,7 +491,7 @@ export function RunTimelinePanel({ run, onInspectPartition }: RunTimelinePanelPr
               </span>
             )}
           </div>
-          <div className="flex-1 relative h-10" style={trackMinWidthStyle}>
+          <div className="flex-1 relative isolate h-10" style={trackMinWidthStyle}>
             {renderGridlines()}
             {renderBarButton(row.bar, 'h-5', row.isBottleneck)}
           </div>
@@ -517,7 +521,7 @@ export function RunTimelinePanel({ run, onInspectPartition }: RunTimelinePanelPr
             </span>
           )}
         </div>
-        <div className="flex-1 relative h-10" style={trackMinWidthStyle}>
+        <div className="flex-1 relative isolate h-10" style={trackMinWidthStyle}>
           {renderGridlines()}
           {renderBarButton(row.bar, 'h-5', row.isBottleneck)}
         </div>
@@ -546,7 +550,7 @@ export function RunTimelinePanel({ run, onInspectPartition }: RunTimelinePanelPr
                 className={`px-3 py-1.5 rounded-full text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary ${
                   active
                     ? 'bg-primary text-on-primary border border-transparent'
-                    : 'bg-white border border-outline-variant text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface'
+                    : 'bg-white border border-outline text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface'
                 }`}
               >
                 {option.label}
@@ -567,7 +571,7 @@ export function RunTimelinePanel({ run, onInspectPartition }: RunTimelinePanelPr
         <div
           role="group"
           aria-label="Timeline zoom"
-          className="inline-flex items-center p-0.5 rounded-lg bg-surface-container-low border border-outline-variant"
+          className="inline-flex items-center p-0.5 rounded-lg bg-surface-container-low border border-outline"
         >
           {ZOOM_OPTIONS.map((option) => {
             const active = zoom === option.value;
@@ -579,7 +583,7 @@ export function RunTimelinePanel({ run, onInspectPartition }: RunTimelinePanelPr
                 onClick={() => setZoom(option.value)}
                 className={`px-3 py-1 rounded-md text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary ${
                   active
-                    ? 'bg-white text-on-surface border border-outline-variant shadow-2xs'
+                    ? 'bg-white text-on-surface border border-outline shadow-2xs'
                     : 'text-on-surface-variant hover:text-on-surface border border-transparent'
                 }`}
               >
