@@ -747,7 +747,7 @@ fn columnstore_rowgroups_partition_and_decode_within_byte_budget() {
     );
 
     let fac_dict =
-        ColumnstoreDictionary::Utf8(vec!["NORTH_CLINIC".to_owned(), "SOUTH_CLINIC".to_owned()]);
+        ColumnstoreDictionary::from_utf8(["NORTH_CLINIC", "SOUTH_CLINIC"]).expect("fac dict");
     let reading_dict = ColumnstoreDictionary::Float64(vec![98.6, 99.1, 100.4]);
 
     let ids: Vec<u64> = (0..64).collect();
