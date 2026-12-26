@@ -81,6 +81,7 @@ import type {
   PipelineTimelineItem,
   PipelineTimelineResponse,
   PolicyColumnRule,
+  TableMode,
   TableSyncStatus,
   PolicyDefinition,
   PolicyEnvironment,
@@ -7100,10 +7101,17 @@ export const handlers: HttpHandler[] = [
     const catalogTables = catalog?.tables ?? [];
     const tableRules = new Map<
       string,
-      Map<
-        string,
-        { action: ColumnAction; classification: ClassificationLabel | null; comment: string | null }
-      >
+      {
+        mode: TableMode;
+        columns: Map<
+          string,
+          {
+            action: ColumnAction;
+            classification: ClassificationLabel | null;
+            comment: string | null;
+          }
+        >;
+      }
     >();
     for (const t of resolvedDefinition.tables) {
       const colMap = new Map<
@@ -7117,7 +7125,10 @@ export const handlers: HttpHandler[] = [
           comment: c.comment?.trim() || null,
         });
       }
-      tableRules.set(`${t.schema_name}.${t.table_name}`, colMap);
+      tableRules.set(`${t.schema_name}.${t.table_name}`, {
+        mode: t.mode ?? 'de_identify',
+        columns: colMap,
+      });
     }
 
     const bestSuggestionByCol = new Map<string, (typeof state.suggestions)[number]>();
@@ -7186,6 +7197,7 @@ export const handlers: HttpHandler[] = [
       const tableRef = `${tbl.schema_name}.${tbl.table_name}`;
       const activeTable = tableRules.get(tableRef);
       const included = activeTable !== undefined;
+      const emitsSourceRows = (activeTable?.mode ?? 'de_identify') === 'de_identify';
       let tblTotal = 0;
       let tblAtRisk = 0;
       let tblProtected = 0;
@@ -7196,7 +7208,7 @@ export const handlers: HttpHandler[] = [
         tblTotal += 1;
         totalColumns += 1;
         const bestSug = bestSuggestionByCol.get(col.id);
-        const activeRule = activeTable?.get(col.name);
+        const activeRule = activeTable?.columns.get(col.name);
         const currentAction = activeRule?.action ?? null;
         const policyComment = activeRule?.comment?.trim() || null;
         const approvedLabel = (col.classification_label ?? null) as ClassificationLabel | null;
@@ -7257,7 +7269,7 @@ export const handlers: HttpHandler[] = [
           continue;
         }
 
-        if (currentAction === null || currentAction === 'keep') {
+        if (emitsSourceRows && (currentAction === null || currentAction === 'keep')) {
           tblAtRisk += 1;
           atRiskColumns += 1;
           atRiskNames.push(col.name);

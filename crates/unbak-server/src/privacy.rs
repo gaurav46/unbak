@@ -21,7 +21,7 @@ use crate::models::{
     CatalogTableDto, ClassificationLabel, ClassificationSuggestion, ColumnAction,
     ColumnPrivacyStatus, PolicyDefinition, PolicyEnvironment, PolicyPrivacySummaryResponse,
     PrivacyStatus, RecommendedColumnRule, SensitivityRecommendationGroup, SimilarColumnGroup,
-    SimilarColumnMember, SuggestionStatus, TablePrivacySummary,
+    SimilarColumnMember, SuggestionStatus, TableMode, TablePrivacySummary,
 };
 
 /// Default minimum pairwise similarity score in `[0.0, 1.0]` required to link two columns from
@@ -208,16 +208,17 @@ impl PolicyPrivacySummaryContext {
 /// 1. Its effective sensitivity label (approved -> highest-confidence non-rejected suggestion ->
 ///    policy rule classification) is sensitive (`secret`, `phi.direct`, `free_text_possible_phi`,
 ///    `pii`, `phi.quasi`, or `confidential`), AND
-/// 2. Its table is included in `input.definition.tables` and its column rule is either missing
-///    or set to [`ColumnAction::Keep`].
+/// 2. Its table is included in `input.definition.tables` in [`TableMode::DeIdentify`] mode (since
+///    [`TableMode::Truncate`] and [`TableMode::PreserveDestination`] emit zero source rows), AND
+/// 3. Its column rule is either missing or set to [`ColumnAction::Keep`].
 #[must_use]
 pub fn compute_policy_privacy_summary(
     input: &PolicyPrivacySummaryInput<'_>,
 ) -> PolicyPrivacySummaryResponse {
-    // Index included table rules by (schema_name, table_name).
+    // Index included table rules and execution modes by (schema_name, table_name).
     type ColumnRuleMap<'a> =
         BTreeMap<&'a str, (ColumnAction, Option<ClassificationLabel>, Option<String>)>;
-    let mut table_rules: BTreeMap<(&str, &str), ColumnRuleMap<'_>> = BTreeMap::new();
+    let mut table_rules: BTreeMap<(&str, &str), (TableMode, ColumnRuleMap<'_>)> = BTreeMap::new();
     for table in &input.definition.tables {
         let mut col_map = BTreeMap::new();
         for col in &table.columns {
@@ -229,7 +230,7 @@ pub fn compute_policy_privacy_summary(
         }
         table_rules.insert(
             (table.schema_name.as_str(), table.table_name.as_str()),
-            col_map,
+            (table.mode, col_map),
         );
     }
 
@@ -261,6 +262,8 @@ pub fn compute_policy_privacy_summary(
         let active_table =
             table_rules.get(&(table.schema_name.as_str(), table.table_name.as_str()));
         let included = active_table.is_some();
+        let emits_source_rows =
+            active_table.is_some_and(|(mode, _)| matches!(mode, TableMode::DeIdentify));
 
         let mut tbl_total: u32 = 0;
         let mut tbl_at_risk: u32 = 0;
@@ -273,7 +276,7 @@ pub fn compute_policy_privacy_summary(
             total_columns = total_columns.saturating_add(1);
 
             let best_sug = best_suggestion_by_col.get(&col.id).copied();
-            let active_rule = active_table.and_then(|cols| cols.get(col.name.as_str()));
+            let active_rule = active_table.and_then(|(_, cols)| cols.get(col.name.as_str()));
             let current_action = active_rule.map(|(action, _, _)| *action);
             let policy_comment = active_rule.and_then(|(_, _, comment)| comment.clone());
 
@@ -338,7 +341,8 @@ pub fn compute_policy_privacy_summary(
                 continue;
             }
 
-            let is_at_risk = matches!(current_action, None | Some(ColumnAction::Keep));
+            let is_at_risk =
+                emits_source_rows && matches!(current_action, None | Some(ColumnAction::Keep));
 
             if is_at_risk {
                 tbl_at_risk = tbl_at_risk.saturating_add(1);
@@ -2255,5 +2259,165 @@ mod tests {
         );
         // Raising or lowering configurable threshold behaves predictably.
         assert_eq!(compute_similar_column_groups(&incompatible, 0.45).len(), 1);
+    }
+
+    #[test]
+    fn treats_truncate_and_preserve_destination_tables_as_protected_with_zero_recommendations() {
+        let policy_id = Uuid::new_v4();
+        let snapshot_id = Uuid::new_v4();
+
+        let make_catalog_col =
+            |ordinal: u32, name: &str, logical_type: &str, label: &str| CatalogColumnDto {
+                id: Uuid::new_v4(),
+                ordinal,
+                name: name.to_owned(),
+                native_type: "nvarchar(255)".to_owned(),
+                logical_type: logical_type.to_owned(),
+                nullable: true,
+                is_primary_key: false,
+                unsupported_reason: None,
+                classification_label: Some(label.to_owned()),
+                description: None,
+            };
+
+        let catalog_tables = vec![
+            CatalogTableDto {
+                id: Uuid::new_v4(),
+                schema_name: "dbo".to_owned(),
+                table_name: "staging_events".to_owned(),
+                primary_key: vec!["id".to_owned()],
+                foreign_keys: vec![],
+                estimated_rows: Some(50),
+                estimated_bytes: Some(2048),
+                description: None,
+                columns: vec![
+                    make_catalog_col(0, "id", "int64", "public"),
+                    make_catalog_col(1, "email", "utf8", "pii"),
+                    make_catalog_col(2, "ssn", "utf8", "phi.direct"),
+                ],
+            },
+            CatalogTableDto {
+                id: Uuid::new_v4(),
+                schema_name: "dbo".to_owned(),
+                table_name: "audit_logs".to_owned(),
+                primary_key: vec!["id".to_owned()],
+                foreign_keys: vec![],
+                estimated_rows: Some(120),
+                estimated_bytes: Some(4096),
+                description: None,
+                columns: vec![
+                    make_catalog_col(0, "id", "int64", "public"),
+                    make_catalog_col(1, "actor_email", "utf8", "pii"),
+                    make_catalog_col(2, "api_token", "utf8", "secret"),
+                ],
+            },
+        ];
+
+        let definition = PolicyDefinition {
+            tables: vec![
+                PolicyTableRule {
+                    schema_name: "dbo".to_owned(),
+                    table_name: "staging_events".to_owned(),
+                    mode: TableMode::Truncate,
+                    entity_type: None,
+                    entity_key_column: None,
+                    columns: vec![PolicyColumnRule {
+                        column: "email".to_owned(),
+                        action: ColumnAction::Keep,
+                        classification: Some(ClassificationLabel::Pii),
+                        entity_type: None,
+                        key_name: None,
+                        preset_id: None,
+                        transform_params: None,
+                        comment: None,
+                    }],
+                    rows: vec![],
+                },
+                PolicyTableRule {
+                    schema_name: "dbo".to_owned(),
+                    table_name: "audit_logs".to_owned(),
+                    mode: TableMode::PreserveDestination,
+                    entity_type: None,
+                    entity_key_column: None,
+                    columns: vec![PolicyColumnRule {
+                        column: "actor_email".to_owned(),
+                        action: ColumnAction::Keep,
+                        classification: Some(ClassificationLabel::Pii),
+                        entity_type: None,
+                        key_name: None,
+                        preset_id: None,
+                        transform_params: None,
+                        comment: None,
+                    }],
+                    rows: vec![],
+                },
+            ],
+            subsetting: None,
+        };
+
+        let summary = compute_policy_privacy_summary(&PolicyPrivacySummaryInput {
+            policy_id,
+            snapshot_id: Some(snapshot_id),
+            environment: PolicyEnvironment::LowerEnv,
+            definition: &definition,
+            catalog_tables: &catalog_tables,
+            approved_labels: &BTreeMap::new(),
+            suggestions: &[],
+        });
+
+        assert_eq!(summary.total_columns, 6);
+        assert_eq!(summary.at_risk_columns, 0);
+        assert_eq!(summary.protected_columns, 4);
+        assert_eq!(summary.not_sensitive_columns, 2);
+        assert_eq!(summary.total_recommendations, 0);
+        assert!(summary.recommendation_groups.is_empty());
+
+        for tbl in &summary.tables {
+            assert!(tbl.included);
+            assert_eq!(tbl.at_risk_columns, 0);
+            assert_eq!(tbl.protected_columns, 2);
+            assert_eq!(tbl.not_sensitive_columns, 1);
+            assert!(tbl.at_risk_column_names.is_empty());
+        }
+
+        for col in &summary.columns {
+            assert!(col.table_included);
+            assert_eq!(col.recommended_action, None);
+            if col.column_name == "id" {
+                assert_eq!(col.status, PrivacyStatus::NotSensitive);
+            } else {
+                assert_eq!(col.status, PrivacyStatus::Protected);
+            }
+        }
+
+        // Saved column actions on truncated/preserved tables remain preserved in status output.
+        let email_status = summary
+            .columns
+            .iter()
+            .find(|c| c.table_name == "staging_events" && c.column_name == "email")
+            .expect("email column status");
+        assert_eq!(email_status.current_action, Some(ColumnAction::Keep));
+        let actor_email_status = summary
+            .columns
+            .iter()
+            .find(|c| c.table_name == "audit_logs" && c.column_name == "actor_email")
+            .expect("actor_email column status");
+        assert_eq!(actor_email_status.current_action, Some(ColumnAction::Keep));
+
+        // Switching a table back to DeIdentify restores AtRisk detection and recommendations.
+        let mut deid_definition = definition;
+        deid_definition.tables[1].mode = TableMode::DeIdentify;
+        let deid_summary = compute_policy_privacy_summary(&PolicyPrivacySummaryInput {
+            policy_id,
+            snapshot_id: Some(snapshot_id),
+            environment: PolicyEnvironment::LowerEnv,
+            definition: &deid_definition,
+            catalog_tables: &catalog_tables,
+            approved_labels: &BTreeMap::new(),
+            suggestions: &[],
+        });
+        assert_eq!(deid_summary.at_risk_columns, 2);
+        assert_eq!(deid_summary.protected_columns, 2);
+        assert_eq!(deid_summary.total_recommendations, 2);
     }
 }

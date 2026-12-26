@@ -2545,7 +2545,7 @@ describe('PolicyEditorScreen', () => {
     expect(initialWithDef?.definition).toBeDefined();
     expect('subsetting' in initialWithDef!.definition!).toBe(false);
     for (const tbl of initialWithDef!.definition!.tables) {
-      expect(Object.keys(tbl).sort()).toEqual(['columns', 'schema_name', 'table_name']);
+      expect(Object.keys(tbl).sort()).toEqual(['columns', 'mode', 'schema_name', 'table_name']);
       for (const col of tbl.columns) {
         expect(Object.keys(col).sort()).toEqual(['action', 'classification', 'column']);
       }
