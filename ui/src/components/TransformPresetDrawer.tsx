@@ -62,9 +62,11 @@ import { POLICY_COLUMN_ACTIONS, POLICY_ROW_OVERRIDE_ACTIONS } from '../lib/polic
 import { isModifiedClick, serializeRoute } from '../lib/router';
 import { useDismissFocusRestore, useListRemovalFocus } from '../lib/useDismissFocusRestore';
 import {
+  actionSupportsConsistentWith,
   actionSupportsKeyName,
   allowedLowerEnvLeafActions,
   allowedRegexGroupActions,
+  applyPresetTransformParams,
   applyRuleActionChange,
   compactRowOverride,
   compileRustRegexForJs,
@@ -74,6 +76,7 @@ import {
   defaultRegexRules,
   formatNoMatchFallback,
   formatParseErrorFallback,
+  getConsistentWithFromParams,
   inspectRegexPattern,
   isLowerEnvLeafActionBlocked,
   LEAF_COLUMN_ACTIONS,
@@ -81,6 +84,7 @@ import {
   PARSE_ERROR_FALLBACKS,
   sanitizeTransformParamsForAction,
   seedTransformParamsForAction,
+  stripConsistentWithFromParams,
   validateLinkGroupName,
 } from '../lib/transformParams';
 import {
@@ -761,15 +765,20 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     const chosen = availablePresets.find((p) => p.id === presetId);
     if (!chosen) return;
     const nextAction = chosen.action;
+    const nextTransformParams = applyPresetTransformParams(
+      nextAction,
+      chosen.transform_params,
+      effectiveRule.transform_params,
+    );
     const nextKeyName = chosen.key_name
       ? chosen.key_name
-      : actionSupportsKeyName(nextAction, chosen.transform_params)
+      : actionSupportsKeyName(nextAction, nextTransformParams)
         ? (effectiveRule.key_name ?? null)
         : null;
     applyRulePatch({
       action: nextAction,
       key_name: nextKeyName,
-      transform_params: cloneParams(chosen.transform_params),
+      transform_params: nextTransformParams,
       preset_id: chosen.id,
     });
   };
@@ -872,7 +881,8 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     }
     setPresetNameError(null);
     setPresetError(null);
-    const keyName = actionSupportsKeyName(effectiveRule.action, cleanedParams)
+    const presetParams = stripConsistentWithFromParams(cleanedParams);
+    const keyName = actionSupportsKeyName(effectiveRule.action, presetParams)
       ? effectiveRule.key_name?.trim() || null
       : null;
 
@@ -885,7 +895,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
             description: presetDescription.trim(),
             action: effectiveRule.action,
             key_name: keyName,
-            transform_params: cleanedParams,
+            transform_params: presetParams,
           },
         });
         applyRulePatch({ preset_id: updated.id });
@@ -895,7 +905,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
           description: presetDescription.trim(),
           action: effectiveRule.action,
           key_name: keyName,
-          transform_params: cleanedParams,
+          transform_params: presetParams,
         });
         applyRulePatch({ preset_id: created.id });
       }
@@ -930,6 +940,9 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
   const isSemiStructured =
     effectiveRule.action === 'json_mask' || effectiveRule.action === 'xml_mask';
   const isRegexMask = effectiveRule.action === 'regex_mask';
+  const activeConsistentWith = actionSupportsConsistentWith(effectiveRule.action, params)
+    ? getConsistentWithFromParams(params)
+    : null;
   const isLowerEnvSensitive =
     environment === 'lower-env' &&
     (effectiveRule.classification === 'phi.direct' ||
@@ -2011,6 +2024,21 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                 />
               </label>
             </div>
+            {activeConsistentWith && (
+              <div
+                role="note"
+                data-testid="preset-consistent-with-notice"
+                className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-2 text-xs text-amber-900"
+              >
+                <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700" aria-hidden="true" />
+                <p className="leading-snug">
+                  Column binding{' '}
+                  <code className="font-mono font-medium">{activeConsistentWith}</code> is
+                  table-specific and will not be saved in this workspace preset. This column rule
+                  keeps its binding.
+                </p>
+              </div>
+            )}
             {formPresetError && (
               <p role="alert" className="text-xs text-rose-700">
                 {formPresetError}

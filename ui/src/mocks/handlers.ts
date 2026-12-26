@@ -25,9 +25,12 @@ import {
 import { buildSubsetGraphPreview } from '../lib/subsetGraph';
 import {
   actionSupportsKeyName,
+  applyPresetTransformParams,
   compileRustRegexForJs,
+  getConsistentWithFromParams,
   inspectRegexPattern,
   normalizeRowOverride,
+  stripConsistentWithFromParams,
 } from '../lib/transformParams';
 import type {
   AcceptInvitationRequest,
@@ -7586,7 +7589,9 @@ export const handlers: HttpHandler[] = [
     const paramsEqual = (
       a: TransformParams | null | undefined,
       b: TransformParams | null | undefined,
-    ) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+    ) =>
+      JSON.stringify(stripConsistentWithFromParams(a) ?? null) ===
+      JSON.stringify(stripConsistentWithFromParams(b) ?? null);
     const configMatches = (
       preset: {
         action: ColumnAction;
@@ -7743,6 +7748,22 @@ export const handlers: HttpHandler[] = [
       }
       const description = item.description?.trim() ?? '';
       const keyName = item.key_name?.trim() || null;
+      if (
+        getConsistentWithFromParams(item.transform_params) !== null ||
+        item.transform_params?.consistent_with !== undefined
+      ) {
+        errorCount += 1;
+        results.push({
+          index,
+          original_name: rawName,
+          status: 'error',
+          final_name: null,
+          preset_id: null,
+          error:
+            'workspace transform presets cannot store table-scoped `consistent_with` column bindings',
+        });
+        continue;
+      }
       const paramProblem = validateTransformParams(
         item.action,
         null,
@@ -7870,6 +7891,12 @@ export const handlers: HttpHandler[] = [
     const paramsEqual = (
       a: TransformParams | null | undefined,
       b: TransformParams | null | undefined,
+    ) =>
+      JSON.stringify(stripConsistentWithFromParams(a) ?? null) ===
+      JSON.stringify(stripConsistentWithFromParams(b) ?? null);
+    const exactParamsEqual = (
+      a: TransformParams | null | undefined,
+      b: TransformParams | null | undefined,
     ) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
     const configMatches = (
       cfg: {
@@ -7905,12 +7932,15 @@ export const handlers: HttpHandler[] = [
       for (const table of nextDef.tables) {
         for (const col of table.columns) {
           if (col.preset_id !== preset.id) continue;
-          const alreadyMatches = configMatches(
-            preset,
-            col.action,
-            col.key_name,
+          const nextParams = applyPresetTransformParams(
+            preset.action,
+            preset.transform_params,
             col.transform_params,
           );
+          const alreadyMatches =
+            col.action === preset.action &&
+            normalizeKey(col.key_name) === normalizeKey(preset.key_name) &&
+            exactParamsEqual(col.transform_params, nextParams);
           if (alreadyMatches) continue;
           const matchesPrev = prevConfigs.some((prev) =>
             configMatches(prev, col.action, col.key_name, col.transform_params),
@@ -7920,19 +7950,22 @@ export const handlers: HttpHandler[] = [
           }
           col.action = preset.action;
           col.key_name = preset.key_name ?? null;
-          col.transform_params = preset.transform_params ? { ...preset.transform_params } : null;
+          col.transform_params = nextParams;
           updatedCols += 1;
         }
         for (const row of table.rows ?? []) {
           for (const [colName, rawOv] of Object.entries(row.column_overrides ?? {})) {
             const ov = normalizeRowOverride(rawOv);
             if (ov.preset_id !== preset.id) continue;
-            const alreadyMatches = configMatches(
-              preset,
-              ov.action,
-              ov.key_name,
+            const nextParams = applyPresetTransformParams(
+              preset.action,
+              preset.transform_params,
               ov.transform_params,
             );
+            const alreadyMatches =
+              ov.action === preset.action &&
+              normalizeKey(ov.key_name) === normalizeKey(preset.key_name) &&
+              exactParamsEqual(ov.transform_params, nextParams);
             if (alreadyMatches) continue;
             const matchesPrev = prevConfigs.some((prev) =>
               configMatches(prev, ov.action, ov.key_name, ov.transform_params),
@@ -7945,7 +7978,7 @@ export const handlers: HttpHandler[] = [
               [colName]: {
                 action: preset.action,
                 key_name: preset.key_name ?? null,
-                transform_params: preset.transform_params ? { ...preset.transform_params } : null,
+                transform_params: nextParams,
                 preset_id: preset.id,
               },
             };
@@ -8059,6 +8092,14 @@ export const handlers: HttpHandler[] = [
         throw validation('transform preset description exceeds 512 characters');
       }
       const keyName = body.key_name?.trim() || null;
+      if (
+        getConsistentWithFromParams(body.transform_params) !== null ||
+        body.transform_params?.consistent_with !== undefined
+      ) {
+        throw validation(
+          'workspace transform presets cannot store table-scoped `consistent_with` column bindings',
+        );
+      }
       const paramProblem = validateTransformParams(
         body.action,
         null,
@@ -8135,8 +8176,16 @@ export const handlers: HttpHandler[] = [
         ? body.transform_params
           ? { ...body.transform_params }
           : null
-        : (existing.transform_params ?? null);
+        : stripConsistentWithFromParams(existing.transform_params);
 
+    if (
+      getConsistentWithFromParams(nextParams) !== null ||
+      nextParams?.consistent_with !== undefined
+    ) {
+      throw validation(
+        'workspace transform presets cannot store table-scoped `consistent_with` column bindings',
+      );
+    }
     const paramProblem = validateTransformParams(
       nextAction,
       null,

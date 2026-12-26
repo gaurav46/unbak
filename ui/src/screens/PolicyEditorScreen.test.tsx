@@ -5272,4 +5272,46 @@ describe('PolicyEditorScreen', () => {
       ),
     ).toBeInTheDocument();
   });
+
+  it('never stamps legacy preset consistent_with onto target columns during bulk apply', async () => {
+    const user = userEvent.setup();
+    const legacyPresetId = '00000000-0000-0000-0000-000000000995';
+
+    server.use(
+      http.get(`${API_BASE}/transform-presets`, () =>
+        HttpResponse.json([
+          {
+            id: legacyPresetId,
+            name: 'Legacy Shift With Foreign Key',
+            description: 'Legacy preset with foreign consistent_with',
+            action: 'date_shift',
+            key_name: null,
+            transform_params: { max_days: 45, consistent_with: 'foreign_col' },
+            built_in: false,
+            created_by: 'u-steward',
+            updated_by: 'u-steward',
+            created_at: '2026-01-01T00:00:00Z',
+            updated_at: '2026-01-01T00:00:00Z',
+          },
+        ]),
+      ),
+    );
+
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+
+    await user.click(await screen.findByRole('checkbox', { name: /select column mrn/i }));
+    const bulkBar = screen.getByRole('region', { name: /bulk column actions/i });
+    const bulkPresetSelect = within(bulkBar).getByLabelText(/apply preset to selected columns/i);
+    await user.selectOptions(bulkPresetSelect, legacyPresetId);
+    await user.click(within(bulkBar).getByRole('button', { name: /^apply$/i }));
+
+    // Open mrn's TransformPresetDrawer and confirm foreign_col was never stamped.
+    const grid = screen.getByTestId('policy-column-grid');
+    await user.click(within(grid).getByRole('button', { name: /configure parameters for mrn/i }));
+    const drawer = screen.getByRole('dialog');
+    const consistentSelect = within(drawer).getByLabelText(/^consistent with$/i);
+    expect(consistentSelect).toHaveValue('');
+    expect(within(drawer).queryByText(/foreign_col/i)).not.toBeInTheDocument();
+  });
 });

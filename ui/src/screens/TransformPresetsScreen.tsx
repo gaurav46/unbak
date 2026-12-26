@@ -72,7 +72,12 @@ import { formatTimestamp } from '../lib/format';
 import { POLICY_COLUMN_ACTIONS } from '../lib/policyJson';
 import { isModifiedClick, serializeRoute, type AppRoute } from '../lib/router';
 import { buildDefaultScreenAction } from '../lib/screenAccess';
-import { actionSupportsKeyName, sanitizeTransformParamsForAction } from '../lib/transformParams';
+import {
+  actionSupportsKeyName,
+  getConsistentWithFromParams,
+  sanitizeTransformParamsForAction,
+  stripConsistentWithFromParams,
+} from '../lib/transformParams';
 
 export interface TransformPresetsScreenProps {
   selectedPresetId?: string | null;
@@ -394,6 +399,17 @@ export function TransformPresetsScreen({
     return filteredPresets[0] ?? null;
   }, [filteredPresets, effectiveSelectedId]);
 
+  const selectedLegacyConsistentWith = selectedPreset
+    ? getConsistentWithFromParams(selectedPreset.transform_params)
+    : null;
+  const editingPreset = useMemo(
+    () => (editingPresetId ? (presets.find((p) => p.id === editingPresetId) ?? null) : null),
+    [editingPresetId, presets],
+  );
+  const editingLegacyConsistentWith =
+    getConsistentWithFromParams(draftParams) ??
+    (editorMode === 'edit' ? getConsistentWithFromParams(editingPreset?.transform_params) : null);
+
   const selectedUsage = useMemo<TransformPresetUsage | null>(() => {
     if (!selectedPreset) return null;
     return (
@@ -519,8 +535,12 @@ export function TransformPresetsScreen({
       return;
     }
     const flushedParams = flushParamsRef.current ? flushParamsRef.current() : draftParams;
-    const sanitizedParams = sanitizeTransformParamsForAction(draftAction, flushedParams);
-    const keyName = actionSupportsKeyName(draftAction) ? draftKeyName?.trim() || null : null;
+    const sanitizedParams = stripConsistentWithFromParams(
+      sanitizeTransformParamsForAction(draftAction, flushedParams),
+    );
+    const keyName = actionSupportsKeyName(draftAction, sanitizedParams)
+      ? draftKeyName?.trim() || null
+      : null;
 
     try {
       if (editorMode === 'create') {
@@ -1090,6 +1110,25 @@ export function TransformPresetsScreen({
                     drafts for four-eyes approval.
                   </div>
                 )}
+
+                {selectedLegacyConsistentWith && (
+                  <div
+                    role="status"
+                    data-testid="legacy-preset-consistent-with-banner"
+                    className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900"
+                  >
+                    <AlertTriangle
+                      className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700"
+                      aria-hidden="true"
+                    />
+                    <p className="leading-snug">
+                      This legacy preset stores table-scoped column binding{' '}
+                      <code className="font-mono font-medium">{selectedLegacyConsistentWith}</code>.
+                      Workspace presets cannot store column bindings; it is ignored when applied and
+                      will be removed when you edit and save this preset.
+                    </p>
+                  </div>
+                )}
               </div>
 
               {/* Configuration Card */}
@@ -1464,6 +1503,23 @@ export function TransformPresetsScreen({
 
             <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3.5">
               <div className="text-xs font-semibold text-slate-700 mb-2">Transform parameters</div>
+              {editingLegacyConsistentWith && (
+                <div
+                  role="status"
+                  data-testid="legacy-preset-edit-warning"
+                  className="mb-3 flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900"
+                >
+                  <AlertTriangle
+                    className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700"
+                    aria-hidden="true"
+                  />
+                  <p className="leading-snug">
+                    Legacy column binding{' '}
+                    <code className="font-mono font-medium">{editingLegacyConsistentWith}</code> is
+                    table-specific and will be removed automatically when you save this preset.
+                  </p>
+                </div>
+              )}
               <LeafTransformParamsEditor
                 action={draftAction}
                 params={draftParams}

@@ -191,6 +191,7 @@ import type { AppRoute, PolicyPanel } from '../lib/router';
 import { buildDefaultScreenAction } from '../lib/screenAccess';
 import {
   actionSupportsKeyName,
+  applyPresetTransformParams,
   applyRuleActionChange,
   compactRowOverride,
   normalizeRowOverride,
@@ -4902,9 +4903,14 @@ function TableRuleEditor({
         bulkClassification !== UNCHANGED ? asLabel(bulkClassification) : col.classification;
       if (chosenPreset) {
         const nextAction = chosenPreset.action;
+        const nextTransformParams = applyPresetTransformParams(
+          nextAction,
+          chosenPreset.transform_params,
+          col.transform_params,
+        );
         const nextKeyName = chosenPreset.key_name
           ? chosenPreset.key_name
-          : actionSupportsKeyName(nextAction)
+          : actionSupportsKeyName(nextAction, nextTransformParams)
             ? (col.key_name ?? null)
             : null;
         return {
@@ -4912,11 +4918,7 @@ function TableRuleEditor({
           action: nextAction,
           classification: nextClassification,
           key_name: nextKeyName,
-          transform_params: chosenPreset.transform_params
-            ? (JSON.parse(
-                JSON.stringify(chosenPreset.transform_params),
-              ) as PolicyColumnRule['transform_params'])
-            : null,
+          transform_params: nextTransformParams,
           preset_id: chosenPreset.id,
         };
       }
@@ -4950,11 +4952,11 @@ function TableRuleEditor({
           action: chosenPreset.action,
           classification: nextClassification,
           key_name: chosenPreset.key_name ?? null,
-          transform_params: chosenPreset.transform_params
-            ? (JSON.parse(
-                JSON.stringify(chosenPreset.transform_params),
-              ) as PolicyColumnRule['transform_params'])
-            : null,
+          transform_params: applyPresetTransformParams(
+            chosenPreset.action,
+            chosenPreset.transform_params,
+            null,
+          ),
           preset_id: chosenPreset.id,
         });
         continue;

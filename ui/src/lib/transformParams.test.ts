@@ -9,9 +9,11 @@ import { validateTransformParams } from '../mocks/data';
 import { diffPolicyDefinitions } from './policyDiff';
 import { formatPolicyExportJson, parsePolicyImportJson } from './policyJson';
 import {
+  actionSupportsConsistentWith,
   actionSupportsKeyName,
   allowedLowerEnvLeafActions,
   allowedRegexGroupActions,
+  applyPresetTransformParams,
   applyRuleActionChange,
   compileRustRegexForJs,
   defaultCustomCategories,
@@ -22,11 +24,13 @@ import {
   FAKE_KINDS,
   formatFakeKind,
   formatTransformParamsForDiff,
+  getConsistentWithFromParams,
   inspectRegexPattern,
   isLowerEnvLeafActionBlocked,
   isRegexGroupActionBlockedInLowerEnv,
   sanitizeTransformParamsForAction,
   seedTransformParamsForAction,
+  stripConsistentWithFromParams,
   summarizeColumnParams,
   validateLinkGroupName,
 } from './transformParams';
@@ -1210,5 +1214,67 @@ describe('policyJson and policyDiff with transform_params', () => {
       }),
     );
     expect(blankImport.ok).toBe(false);
+  });
+
+  it('strips legacy consistent_with from presets and preserves compatible target bindings', () => {
+    expect(actionSupportsConsistentWith('date_shift', null)).toBe(true);
+    expect(actionSupportsConsistentWith('fake', { kind: 'full_name' })).toBe(true);
+    expect(actionSupportsConsistentWith('noise', { consistent: true })).toBe(true);
+    expect(actionSupportsConsistentWith('noise', { consistent: false })).toBe(false);
+    expect(actionSupportsConsistentWith('redact', null)).toBe(false);
+
+    expect(getConsistentWithFromParams({ max_days: 60, consistent_with: '  account_id  ' })).toBe(
+      'account_id',
+    );
+    expect(getConsistentWithFromParams({ max_days: 60 })).toBeNull();
+
+    expect(stripConsistentWithFromParams({ max_days: 60, consistent_with: 'account_id' })).toEqual({
+      max_days: 60,
+    });
+    expect(stripConsistentWithFromParams({ consistent_with: 'account_id' })).toBeNull();
+
+    // Never copies legacy consistent_with from preset onto a target without one.
+    expect(
+      applyPresetTransformParams(
+        'date_shift',
+        { max_days: 60, consistent_with: 'account_id' },
+        null,
+      ),
+    ).toEqual({ max_days: 60 });
+
+    // Preserves target column's existing consistent_with when new action supports it.
+    expect(
+      applyPresetTransformParams(
+        'date_shift',
+        { max_days: 60, consistent_with: 'account_id' },
+        { max_days: 30, consistent_with: 'member_id' },
+      ),
+    ).toEqual({ max_days: 60, consistent_with: 'member_id' });
+
+    // Preserves target consistent_with on toggleable action only when consistent === true.
+    expect(
+      applyPresetTransformParams(
+        'noise',
+        { noise_mode: 'additive', scale: 5, consistent: true },
+        { max_days: 30, consistent_with: 'member_id' },
+      ),
+    ).toEqual({ noise_mode: 'additive', scale: 5, consistent: true, consistent_with: 'member_id' });
+
+    expect(
+      applyPresetTransformParams(
+        'noise',
+        { noise_mode: 'additive', scale: 5, consistent: false },
+        { max_days: 30, consistent_with: 'member_id' },
+      ),
+    ).toEqual({ noise_mode: 'additive', scale: 5, consistent: false });
+
+    // Drops target consistent_with when switching to an unsupported action.
+    expect(
+      applyPresetTransformParams(
+        'redact',
+        { mask_char: '*', keep_last: 4 },
+        { max_days: 30, consistent_with: 'member_id' },
+      ),
+    ).toEqual({ mask_char: '*', keep_last: 4 });
   });
 });
