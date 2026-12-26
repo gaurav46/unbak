@@ -6041,12 +6041,20 @@ struct AuditLogState {
     by_action: BTreeMap<String, Vec<usize>>,
     by_resource_kind: HashMap<String, Vec<usize>>,
     by_resource_id: HashMap<String, Vec<usize>>,
+    by_pipeline_id: HashMap<Uuid, Vec<usize>>,
     by_occurred_at: BTreeMap<Timestamp, Vec<usize>>,
     checkpoint: AuditVerifyCheckpoint,
     mutation_epoch: u64,
 }
 
 impl AuditLogState {
+    fn index_pipeline_id(&mut self, pipeline_id: Uuid, idx: usize) {
+        let positions = self.by_pipeline_id.entry(pipeline_id).or_default();
+        if positions.last() != Some(&idx) {
+            positions.push(idx);
+        }
+    }
+
     fn push(&mut self, entry: AuditEntry) {
         let idx = self.entries.len();
         if let Some(actor_id) = entry.actor_id {
@@ -6068,6 +6076,31 @@ impl AuditLogState {
             .entry(entry.resource_id.to_ascii_lowercase())
             .or_default()
             .push(idx);
+        if entry.resource_kind == "pipeline"
+            && let Ok(pipeline_id) = Uuid::parse_str(&entry.resource_id)
+        {
+            self.index_pipeline_id(pipeline_id, idx);
+        }
+        if let Some(pid_str) = entry
+            .metadata
+            .get("pipeline_id")
+            .and_then(serde_json::Value::as_str)
+            && let Ok(pipeline_id) = Uuid::parse_str(pid_str)
+        {
+            self.index_pipeline_id(pipeline_id, idx);
+        }
+        if entry.action == "pipeline.schedule.bulk_update"
+            && let Some(updated_ids) = entry
+                .metadata
+                .get("updated_ids")
+                .and_then(serde_json::Value::as_array)
+        {
+            for pid_str in updated_ids.iter().filter_map(serde_json::Value::as_str) {
+                if let Ok(pipeline_id) = Uuid::parse_str(pid_str) {
+                    self.index_pipeline_id(pipeline_id, idx);
+                }
+            }
+        }
         self.by_occurred_at
             .entry(entry.occurred_at)
             .or_default()
@@ -11190,15 +11223,43 @@ impl MetadataStore for InMemoryStore {
             changes.push(change);
         }
 
+        let existing_rules: HashMap<(&str, &str, &str), &PolicyColumnRule> = if let Some(def) =
+            base_definition
+        {
+            let referenced_tables: HashSet<(&str, &str)> = changes
+                .iter()
+                .filter(|c| c.change_kind != SchemaChangeKind::TableRemoved)
+                .map(|c| (c.schema_name.as_str(), c.table_name.as_str()))
+                .collect();
+            let mut map = HashMap::new();
+            if !referenced_tables.is_empty() {
+                let mut seen_tables = HashSet::with_capacity(referenced_tables.len());
+                for t in &def.tables {
+                    let table_key = (t.schema_name.as_str(), t.table_name.as_str());
+                    if !referenced_tables.contains(&table_key) || !seen_tables.insert(table_key) {
+                        continue;
+                    }
+                    map.reserve(t.columns.len());
+                    for c in &t.columns {
+                        map.entry((
+                            t.schema_name.as_str(),
+                            t.table_name.as_str(),
+                            c.column.as_str(),
+                        ))
+                        .or_insert(c);
+                    }
+                }
+            }
+            map
+        } else {
+            HashMap::new()
+        };
+
         let existing_rule_for =
             |schema_name: &str, table_name: &str, col_name: &str| -> Option<PolicyColumnRule> {
-                base_definition?
-                    .tables
-                    .iter()
-                    .find(|t| t.schema_name == schema_name && t.table_name == table_name)?
-                    .columns
-                    .iter()
-                    .find(|c| c.column == col_name)
+                existing_rules
+                    .get(&(schema_name, table_name, col_name))
+                    .copied()
                     .cloned()
             };
 
@@ -11243,6 +11304,27 @@ impl MetadataStore for InMemoryStore {
                 None => ColumnAction::Drop,
             }
         };
+
+        let mut catalog_tables_by_key: HashMap<(Uuid, &str, &str), &CatalogTableDto> =
+            HashMap::new();
+        let mut indexed_snapshots: HashSet<Uuid> = HashSet::new();
+        for change in &changes {
+            if change.change_kind == SchemaChangeKind::TableAdded
+                && indexed_snapshots.insert(change.snapshot_id)
+                && let Some(tables) = guard.catalog_tables.get(&change.snapshot_id)
+            {
+                catalog_tables_by_key.reserve(tables.len());
+                for table in tables.iter() {
+                    catalog_tables_by_key
+                        .entry((
+                            change.snapshot_id,
+                            table.schema_name.as_str(),
+                            table.table_name.as_str(),
+                        ))
+                        .or_insert(table);
+                }
+            }
+        }
 
         let mut rows = Vec::new();
         for change in &changes {
@@ -11290,16 +11372,13 @@ impl MetadataStore for InMemoryStore {
                     });
                 }
                 SchemaChangeKind::TableAdded => {
-                    let catalog_table =
-                        guard
-                            .catalog_tables
-                            .get(&change.snapshot_id)
-                            .and_then(|tables| {
-                                tables.iter().find(|t| {
-                                    t.schema_name == change.schema_name
-                                        && t.table_name == change.table_name
-                                })
-                            });
+                    let catalog_table = catalog_tables_by_key
+                        .get(&(
+                            change.snapshot_id,
+                            change.schema_name.as_str(),
+                            change.table_name.as_str(),
+                        ))
+                        .copied();
                     if let Some(cat_tbl) = catalog_table
                         && !cat_tbl.columns.is_empty()
                     {
@@ -16175,20 +16254,107 @@ impl MetadataStore for InMemoryStore {
                 .is_none_or(|set| set.contains(&cat))
         };
 
-        struct RunTimelineSnapshot {
+        struct RunTimelineMeta {
             run_id: Uuid,
             status: RunStatus,
             started_at: Timestamp,
             finished_at: Option<Timestamp>,
             duration_secs: Option<u64>,
             rows_out: u64,
+        }
+
+        #[derive(Default)]
+        struct RunPartitionStats {
             tables_total: u32,
             tables_synced: u32,
             tables_failed: u32,
             error_kind: Option<String>,
         }
 
-        let (pipeline_policy_id, run_snapshots, schema_changes, user_names) = {
+        enum TimelineCandidateSource {
+            SchemaChangeDetected(usize),
+            AuditEntry {
+                idx: usize,
+                parsed_run_id: Option<Uuid>,
+            },
+            SynthesizedRunFailed(Uuid),
+            SynthesizedRunFallback(Uuid),
+        }
+
+        struct TimelineCandidate {
+            occurred_at: Timestamp,
+            id: String,
+            source: TimelineCandidateSource,
+        }
+
+        enum TimelinePageDraft {
+            SchemaChangeDetected(usize),
+            AuditRun {
+                id: String,
+                occurred_at: Timestamp,
+                action: String,
+                actor_id: Option<Uuid>,
+                actor_role: Option<String>,
+                parsed_run_id: Option<Uuid>,
+                resource_id: String,
+                metadata: serde_json::Value,
+            },
+            AuditConfigSchedule {
+                id: String,
+                occurred_at: Timestamp,
+                action: String,
+                actor_id: Option<Uuid>,
+                actor_role: Option<String>,
+                metadata: serde_json::Value,
+            },
+            AuditBulkSchedule {
+                id: String,
+                occurred_at: Timestamp,
+                action: String,
+                actor_id: Option<Uuid>,
+                actor_role: Option<String>,
+                metadata: serde_json::Value,
+            },
+            AuditAutoPause {
+                id: String,
+                occurred_at: Timestamp,
+                action: String,
+                actor_id: Option<Uuid>,
+                actor_role: Option<String>,
+                metadata: serde_json::Value,
+            },
+            AuditSchemaApply {
+                id: String,
+                occurred_at: Timestamp,
+                action: String,
+                actor_id: Option<Uuid>,
+                actor_role: Option<String>,
+                metadata: serde_json::Value,
+            },
+            SynthesizedRunFailed {
+                id: String,
+                occurred_at: Timestamp,
+                run_id: Uuid,
+                actor: Option<(Option<Uuid>, Option<String>)>,
+            },
+            SynthesizedRunFallback {
+                id: String,
+                occurred_at: Timestamp,
+                run_id: Uuid,
+                actor: Option<(Option<Uuid>, Option<String>)>,
+            },
+        }
+
+        let in_time_range = |ts: Timestamp| -> bool {
+            params.from.is_none_or(|from| ts >= from) && params.to.is_none_or(|to| ts <= to)
+        };
+
+        let want_run = want_category(PipelineTimelineCategory::Run);
+        let want_config = want_category(PipelineTimelineCategory::ConfigSchedule);
+        let want_auto_pause = want_category(PipelineTimelineCategory::AutoPause);
+        let want_schema_change = want_category(PipelineTimelineCategory::SchemaChange);
+
+        let (pipeline_policy_id, run_metas, schema_changes) = {
             let guard = self.read()?;
             let pipeline = guard
                 .pipelines
@@ -16198,67 +16364,33 @@ impl MetadataStore for InMemoryStore {
                     id: pipeline_id.to_string(),
                 })?;
 
-            let mut run_snapshots: HashMap<Uuid, RunTimelineSnapshot> = HashMap::new();
-            if let Some(index) = guard.runs_by_pipeline.get(&pipeline_id) {
+            let mut run_metas: HashMap<Uuid, RunTimelineMeta> = HashMap::new();
+            if want_run && let Some(index) = guard.runs_by_pipeline.get(&pipeline_id) {
+                run_metas.reserve(index.len());
                 for (_, run_id) in index.iter() {
                     let Some(run) = guard.runs.get(run_id) else {
                         continue;
                     };
-                    let mut per_table: BTreeMap<(&str, &str), (u32, u32, u32)> = BTreeMap::new();
-                    let mut first_error_kind: Option<String> = None;
-                    for part in guard.run_partitions_iter(run.id) {
-                        let entry = per_table
-                            .entry((part.table_schema.as_str(), part.table_name.as_str()))
-                            .or_default();
-                        entry.0 = entry.0.saturating_add(1);
-                        match part.status {
-                            PartitionStatus::Completed => {
-                                entry.1 = entry.1.saturating_add(1);
-                            }
-                            PartitionStatus::Failed => {
-                                entry.2 = entry.2.saturating_add(1);
-                                if first_error_kind.is_none() {
-                                    first_error_kind.clone_from(&part.error_kind);
-                                }
-                            }
-                            PartitionStatus::Pending | PartitionStatus::Leased => {}
-                        }
-                    }
-                    let mut tables_total: u32 = 0;
-                    let mut tables_synced: u32 = 0;
-                    let mut tables_failed: u32 = 0;
-                    for (total_parts, completed_parts, failed_parts) in per_table.into_values() {
-                        tables_total = tables_total.saturating_add(1);
-                        if failed_parts > 0 {
-                            tables_failed = tables_failed.saturating_add(1);
-                        } else if total_parts > 0 && completed_parts == total_parts {
-                            tables_synced = tables_synced.saturating_add(1);
-                        }
-                    }
                     let duration_secs = run.finished_at.map(|fin| {
                         let diff = fin.as_second().saturating_sub(run.started_at.as_second());
                         u64::try_from(diff.max(0)).unwrap_or(0)
                     });
-                    run_snapshots.insert(
+                    run_metas.insert(
                         run.id,
-                        RunTimelineSnapshot {
+                        RunTimelineMeta {
                             run_id: run.id,
                             status: run.status,
                             started_at: run.started_at,
                             finished_at: run.finished_at,
                             duration_secs,
                             rows_out: run.rows_out,
-                            tables_total,
-                            tables_synced,
-                            tables_failed,
-                            error_kind: first_error_kind,
                         },
                     );
                 }
             }
 
             let mut matching_schema_changes: Vec<SchemaChange> = Vec::new();
-            if want_category(PipelineTimelineCategory::SchemaChange)
+            if want_schema_change
                 && let Some(keys) = guard
                     .schema_changes_by_connection
                     .get(&pipeline.connection_id)
@@ -16281,6 +16413,9 @@ impl MetadataStore for InMemoryStore {
                     let Some(change) = guard.schema_changes.get(&key.5) else {
                         continue;
                     };
+                    if !in_time_range(change.detected_at) {
+                        continue;
+                    }
                     let in_policy = change.affected_policy_ids.contains(&pipeline.policy_id)
                         || policy_tables
                             .contains(&(change.schema_name.as_str(), change.table_name.as_str()))
@@ -16293,93 +16428,69 @@ impl MetadataStore for InMemoryStore {
                 }
             }
 
-            let user_names: HashMap<Uuid, String> = guard
-                .users
-                .iter()
-                .map(|(uid, u)| (*uid, u.username.clone()))
-                .collect();
-
-            (
-                pipeline.policy_id,
-                run_snapshots,
-                matching_schema_changes,
-                user_names,
-            )
+            (pipeline.policy_id, run_metas, matching_schema_changes)
         };
 
         let pipeline_id_str = pipeline_id.to_string();
         let policy_id_str = pipeline_policy_id.to_string();
-        let mut items: Vec<PipelineTimelineItem> = Vec::new();
+        let mut candidates: Vec<TimelineCandidate> = Vec::new();
 
         // 1. Policy-scoped schema changes detected on the pipeline's source connection.
-        if want_category(PipelineTimelineCategory::SchemaChange) {
-            for change in schema_changes {
-                let target = match change.column_name.as_deref() {
-                    Some(col) => format!("{}.{} ({})", change.schema_name, change.table_name, col),
-                    None => format!("{}.{}", change.schema_name, change.table_name),
-                };
-                let severity_prefix = match change.severity {
-                    SchemaChangeSeverity::Breaking => "Breaking schema change detected on",
-                    SchemaChangeSeverity::NonBreaking => "Schema change detected on",
-                };
-                let summary = if change.details.trim().is_empty() {
-                    format!("{severity_prefix} {target}")
-                } else {
-                    format!(
-                        "{severity_prefix} {}.{} ({})",
-                        change.schema_name, change.table_name, change.details
-                    )
-                };
-                items.push(PipelineTimelineItem {
-                    id: format!("schema_change:{}", change.id),
+        if want_schema_change {
+            candidates.reserve(schema_changes.len());
+            for (idx, change) in schema_changes.iter().enumerate() {
+                candidates.push(TimelineCandidate {
                     occurred_at: change.detected_at,
-                    category: PipelineTimelineCategory::SchemaChange,
-                    action: "schema_change.detected".to_owned(),
-                    summary,
-                    actor_display: "System".to_owned(),
-                    actor_role: Some("system".to_owned()),
-                    run_id: None,
-                    schema_change_id: Some(change.id),
-                    metadata: json!({
-                        "schema_name": change.schema_name,
-                        "table_name": change.table_name,
-                        "column_name": change.column_name,
-                        "change_kind": change.change_kind,
-                        "severity": change.severity,
-                        "status": change.status,
-                    }),
+                    id: format!("schema_change:{}", change.id),
+                    source: TimelineCandidateSource::SchemaChangeDetected(idx),
                 });
             }
         }
 
-        // 2. Pipeline-scoped audit events across runs, config/schedule, auto-pause, and schema_change.apply_to_draft.
-        let mut runs_with_any_audit: BTreeSet<Uuid> = BTreeSet::new();
-        let mut runs_with_start_actor: HashMap<Uuid, (String, Option<String>)> = HashMap::new();
-        {
+        // 2. Indexed pipeline-scoped audit events and synthesized run entries.
+        let (total_usize, has_more, page_drafts) = {
             let log = self.audit_read()?;
-            for entry in &log.entries {
-                let actor_display = entry
-                    .actor_id
-                    .and_then(|uid| user_names.get(&uid).cloned())
-                    .unwrap_or_else(|| "System".to_owned());
-                let actor_role = if entry.actor_role.trim().is_empty() {
-                    None
-                } else {
-                    Some(entry.actor_role.clone())
-                };
+            let mut audit_indices: Vec<usize> = Vec::new();
+            if (want_run || want_config || want_auto_pause)
+                && let Some(indices) = log.by_pipeline_id.get(&pipeline_id)
+            {
+                audit_indices.extend_from_slice(indices);
+            }
+            if want_run {
+                for run_id in run_metas.keys() {
+                    if let Some(indices) = log.by_resource_id.get(&run_id.to_string()) {
+                        audit_indices.extend_from_slice(indices);
+                    }
+                }
+            }
+            if want_schema_change
+                && let Some(indices) = log.by_action.get("schema_change.apply_to_draft")
+            {
+                audit_indices.extend_from_slice(indices);
+            }
+            audit_indices.sort_unstable();
+            audit_indices.dedup();
 
+            let mut runs_with_any_audit: BTreeSet<Uuid> = BTreeSet::new();
+            let mut runs_with_start_actor: HashMap<Uuid, (Option<Uuid>, Option<String>)> =
+                HashMap::new();
+
+            for idx in audit_indices {
+                let Some(entry) = log.entries.get(idx) else {
+                    continue;
+                };
                 match entry.action.as_str() {
                     "run.start"
                     | "run.commit"
                     | "run.commit_rejected"
                     | "run.abort"
                     | "run.retry_failed" => {
-                        if entry.resource_kind != "run" {
+                        if !want_run || entry.resource_kind != "run" {
                             continue;
                         }
                         let parsed_run_id = Uuid::parse_str(&entry.resource_id).ok();
                         let matches_pipeline = parsed_run_id
-                            .is_some_and(|rid| run_snapshots.contains_key(&rid))
+                            .is_some_and(|rid| run_metas.contains_key(&rid))
                             || entry
                                 .metadata
                                 .get("pipeline_id")
@@ -16391,116 +16502,21 @@ impl MetadataStore for InMemoryStore {
                         if let Some(rid) = parsed_run_id {
                             runs_with_any_audit.insert(rid);
                             if entry.action == "run.start" {
-                                runs_with_start_actor
-                                    .insert(rid, (actor_display.clone(), actor_role.clone()));
+                                let actor_role = if entry.actor_role.trim().is_empty() {
+                                    None
+                                } else {
+                                    Some(entry.actor_role.clone())
+                                };
+                                runs_with_start_actor.insert(rid, (entry.actor_id, actor_role));
                             }
                         }
-                        if !want_category(PipelineTimelineCategory::Run) {
+                        if !in_time_range(entry.occurred_at) {
                             continue;
                         }
-                        let short_id = parsed_run_id.map_or_else(
-                            || entry.resource_id.clone(),
-                            |rid| format!("run-{}", &rid.to_string()[..6]),
-                        );
-                        let run_snap = parsed_run_id.and_then(|rid| run_snapshots.get(&rid));
-                        let (summary, meta) = match entry.action.as_str() {
-                            "run.start" => {
-                                let parts = entry
-                                    .metadata
-                                    .get("partition_count")
-                                    .and_then(serde_json::Value::as_u64);
-                                let summary = match parts {
-                                    Some(n) => format!("Run {short_id} started ({n} partitions)"),
-                                    None => format!("Run {short_id} started"),
-                                };
-                                let mut m = serde_json::Map::new();
-                                if let Some(n) = parts {
-                                    m.insert("partition_count".to_owned(), json!(n));
-                                }
-                                (summary, serde_json::Value::Object(m))
-                            }
-                            "run.commit" => {
-                                let rows_out = entry
-                                    .metadata
-                                    .get("rows_out")
-                                    .and_then(serde_json::Value::as_u64)
-                                    .or_else(|| run_snap.map(|s| s.rows_out))
-                                    .unwrap_or(0);
-                                let tables_total = run_snap.map_or(0, |s| s.tables_total);
-                                let duration = run_snap.and_then(|s| s.duration_secs);
-                                let summary = if tables_total > 0 {
-                                    match duration {
-                                        Some(secs) => format!(
-                                            "Run {short_id} committed ({tables_total} tables, {rows_out} rows in {secs}s)"
-                                        ),
-                                        None => format!(
-                                            "Run {short_id} committed ({tables_total} tables, {rows_out} rows)"
-                                        ),
-                                    }
-                                } else {
-                                    format!("Run {short_id} committed ({rows_out} rows)")
-                                };
-                                let mut m = serde_json::Map::new();
-                                m.insert("rows_out".to_owned(), json!(rows_out));
-                                if tables_total > 0 {
-                                    m.insert("tables_total".to_owned(), json!(tables_total));
-                                }
-                                if let Some(secs) = duration {
-                                    m.insert("duration_secs".to_owned(), json!(secs));
-                                }
-                                (summary, serde_json::Value::Object(m))
-                            }
-                            "run.commit_rejected" => {
-                                let reason = entry
-                                    .metadata
-                                    .get("reason")
-                                    .and_then(serde_json::Value::as_str)
-                                    .unwrap_or("compliance gate rejected commit");
-                                let summary = format!("Run {short_id} commit rejected ({reason})");
-                                (summary, json!({ "reason": reason }))
-                            }
-                            "run.abort" => {
-                                let reason = entry
-                                    .metadata
-                                    .get("reason")
-                                    .and_then(serde_json::Value::as_str);
-                                let summary = match reason {
-                                    Some(r) if !r.trim().is_empty() => {
-                                        format!("Run {short_id} aborted ({r})")
-                                    }
-                                    _ => format!("Run {short_id} aborted"),
-                                };
-                                let mut m = serde_json::Map::new();
-                                if let Some(r) = reason {
-                                    m.insert("reason".to_owned(), json!(r));
-                                }
-                                (summary, serde_json::Value::Object(m))
-                            }
-                            "run.retry_failed" => {
-                                let requeued = entry
-                                    .metadata
-                                    .get("requeued_pending_count")
-                                    .and_then(serde_json::Value::as_u64)
-                                    .unwrap_or(0);
-                                let summary = format!(
-                                    "Run {short_id} retried failed partitions ({requeued} requeued)"
-                                );
-                                (summary, json!({ "requeued_pending_count": requeued }))
-                            }
-                            _ => continue,
-                        };
-
-                        items.push(PipelineTimelineItem {
-                            id: format!("audit:{}", entry.id),
+                        candidates.push(TimelineCandidate {
                             occurred_at: entry.occurred_at,
-                            category: PipelineTimelineCategory::Run,
-                            action: entry.action.clone(),
-                            summary,
-                            actor_display,
-                            actor_role,
-                            run_id: parsed_run_id,
-                            schema_change_id: None,
-                            metadata: meta,
+                            id: format!("audit:{}", entry.id),
+                            source: TimelineCandidateSource::AuditEntry { idx, parsed_run_id },
                         });
                     }
                     "pipeline.create"
@@ -16512,7 +16528,7 @@ impl MetadataStore for InMemoryStore {
                     | "pipeline.post_job_script.create"
                     | "pipeline.post_job_script.update"
                     | "pipeline.post_job_script.delete" => {
-                        if !want_category(PipelineTimelineCategory::ConfigSchedule) {
+                        if !want_config || !in_time_range(entry.occurred_at) {
                             continue;
                         }
                         let matches_pipeline = (entry.resource_kind == "pipeline"
@@ -16525,23 +16541,17 @@ impl MetadataStore for InMemoryStore {
                         if !matches_pipeline {
                             continue;
                         }
-                        let (summary, meta) =
-                            summarize_pipeline_config_audit(&entry.action, &entry.metadata);
-                        items.push(PipelineTimelineItem {
-                            id: format!("audit:{}", entry.id),
+                        candidates.push(TimelineCandidate {
                             occurred_at: entry.occurred_at,
-                            category: PipelineTimelineCategory::ConfigSchedule,
-                            action: entry.action.clone(),
-                            summary,
-                            actor_display,
-                            actor_role,
-                            run_id: None,
-                            schema_change_id: None,
-                            metadata: meta,
+                            id: format!("audit:{}", entry.id),
+                            source: TimelineCandidateSource::AuditEntry {
+                                idx,
+                                parsed_run_id: None,
+                            },
                         });
                     }
                     "pipeline.schedule.bulk_update" => {
-                        if !want_category(PipelineTimelineCategory::ConfigSchedule) {
+                        if !want_config || !in_time_range(entry.occurred_at) {
                             continue;
                         }
                         let included = entry
@@ -16556,101 +16566,34 @@ impl MetadataStore for InMemoryStore {
                         if !included {
                             continue;
                         }
-                        let enabled = entry
-                            .metadata
-                            .get("schedule_enabled")
-                            .and_then(serde_json::Value::as_bool);
-                        let summary = match enabled {
-                            Some(true) => "Schedule resumed via bulk schedule update".to_owned(),
-                            Some(false) => "Schedule paused via bulk schedule update".to_owned(),
-                            None => "Schedule updated via bulk schedule update".to_owned(),
-                        };
-                        let mut m = serde_json::Map::new();
-                        if let Some(en) = enabled {
-                            m.insert("schedule_enabled".to_owned(), json!(en));
-                        }
-                        items.push(PipelineTimelineItem {
-                            id: format!("audit:{}", entry.id),
+                        candidates.push(TimelineCandidate {
                             occurred_at: entry.occurred_at,
-                            category: PipelineTimelineCategory::ConfigSchedule,
-                            action: entry.action.clone(),
-                            summary,
-                            actor_display,
-                            actor_role,
-                            run_id: None,
-                            schema_change_id: None,
-                            metadata: serde_json::Value::Object(m),
+                            id: format!("audit:{}", entry.id),
+                            source: TimelineCandidateSource::AuditEntry {
+                                idx,
+                                parsed_run_id: None,
+                            },
                         });
                     }
                     "pipeline.schedule.auto_disabled" => {
-                        if !want_category(PipelineTimelineCategory::AutoPause) {
+                        if !want_auto_pause || !in_time_range(entry.occurred_at) {
                             continue;
                         }
                         if entry.resource_kind != "pipeline" || entry.resource_id != pipeline_id_str
                         {
                             continue;
                         }
-                        let reason = entry
-                            .metadata
-                            .get("reason")
-                            .and_then(serde_json::Value::as_str)
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| {
-                                let count = entry
-                                    .metadata
-                                    .get("consecutive_failures")
-                                    .and_then(serde_json::Value::as_u64)
-                                    .unwrap_or(0);
-                                if count > 0 {
-                                    format!(
-                                        "Schedule auto-paused after {count} consecutive failures"
-                                    )
-                                } else {
-                                    "Schedule auto-paused after consecutive failures".to_owned()
-                                }
-                            });
-                        let run_id = entry
-                            .metadata
-                            .get("run_id")
-                            .and_then(serde_json::Value::as_str)
-                            .and_then(|s| Uuid::parse_str(s).ok());
-                        let mut m = serde_json::Map::new();
-                        if let Some(count) = entry
-                            .metadata
-                            .get("consecutive_failures")
-                            .and_then(serde_json::Value::as_u64)
-                        {
-                            m.insert("consecutive_failures".to_owned(), json!(count));
-                        }
-                        if let Some(err_kind) = entry
-                            .metadata
-                            .get("error_kind")
-                            .and_then(serde_json::Value::as_str)
-                        {
-                            m.insert("error_kind".to_owned(), json!(err_kind));
-                        }
-                        if let Some(window) = entry
-                            .metadata
-                            .get("window_hours")
-                            .and_then(serde_json::Value::as_u64)
-                        {
-                            m.insert("window_hours".to_owned(), json!(window));
-                        }
-                        items.push(PipelineTimelineItem {
-                            id: format!("audit:{}", entry.id),
+                        candidates.push(TimelineCandidate {
                             occurred_at: entry.occurred_at,
-                            category: PipelineTimelineCategory::AutoPause,
-                            action: entry.action.clone(),
-                            summary: reason,
-                            actor_display,
-                            actor_role,
-                            run_id,
-                            schema_change_id: None,
-                            metadata: serde_json::Value::Object(m),
+                            id: format!("audit:{}", entry.id),
+                            source: TimelineCandidateSource::AuditEntry {
+                                idx,
+                                parsed_run_id: None,
+                            },
                         });
                     }
                     "schema_change.apply_to_draft" => {
-                        if !want_category(PipelineTimelineCategory::SchemaChange) {
+                        if !want_schema_change || !in_time_range(entry.occurred_at) {
                             continue;
                         }
                         let matches_policy = entry
@@ -16661,95 +16604,613 @@ impl MetadataStore for InMemoryStore {
                         if !matches_policy {
                             continue;
                         }
-                        let version = entry
-                            .metadata
-                            .get("version")
-                            .and_then(serde_json::Value::as_u64);
-                        let change_ids: Vec<String> = entry
-                            .metadata
-                            .get("schema_change_ids")
-                            .and_then(serde_json::Value::as_array)
-                            .map(|arr| {
-                                arr.iter()
-                                    .filter_map(serde_json::Value::as_str)
-                                    .map(str::to_owned)
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        let first_change_id =
-                            change_ids.first().and_then(|s| Uuid::parse_str(s).ok());
-                        let count = change_ids.len();
-                        let summary = match version {
-                            Some(v) => format!(
-                                "Applied {count} schema change{} to policy draft v{v}",
-                                if count == 1 { "" } else { "s" }
-                            ),
-                            None => format!(
-                                "Applied {count} schema change{} to policy draft",
-                                if count == 1 { "" } else { "s" }
-                            ),
-                        };
-                        let mut m = serde_json::Map::new();
-                        if let Some(v) = version {
-                            m.insert("version".to_owned(), json!(v));
-                        }
-                        m.insert("schema_change_count".to_owned(), json!(count));
-                        items.push(PipelineTimelineItem {
-                            id: format!("audit:{}", entry.id),
+                        candidates.push(TimelineCandidate {
                             occurred_at: entry.occurred_at,
-                            category: PipelineTimelineCategory::SchemaChange,
-                            action: entry.action.clone(),
-                            summary,
-                            actor_display,
-                            actor_role,
-                            run_id: None,
-                            schema_change_id: first_change_id,
-                            metadata: serde_json::Value::Object(m),
+                            id: format!("audit:{}", entry.id),
+                            source: TimelineCandidateSource::AuditEntry {
+                                idx,
+                                parsed_run_id: None,
+                            },
                         });
                     }
                     _ => {}
                 }
             }
+
+            // 3. Synthesize run-level terminal/failure candidates from runs_by_pipeline when not
+            // already represented by a terminal audit entry.
+            if want_run {
+                for snap in run_metas.values() {
+                    let occurred_at = snap.finished_at.unwrap_or(snap.started_at);
+                    if !in_time_range(occurred_at) {
+                        continue;
+                    }
+                    if snap.status == RunStatus::Failed {
+                        candidates.push(TimelineCandidate {
+                            occurred_at,
+                            id: format!("run-failed:{}", snap.run_id),
+                            source: TimelineCandidateSource::SynthesizedRunFailed(snap.run_id),
+                        });
+                    } else if !runs_with_any_audit.contains(&snap.run_id) {
+                        candidates.push(TimelineCandidate {
+                            occurred_at,
+                            id: format!("run:{}", snap.run_id),
+                            source: TimelineCandidateSource::SynthesizedRunFallback(snap.run_id),
+                        });
+                    }
+                }
+            }
+
+            // Sort newest-first with deterministic tie-breaker on id.
+            candidates.sort_by(|a, b| {
+                b.occurred_at
+                    .cmp(&a.occurred_at)
+                    .then_with(|| b.id.cmp(&a.id))
+            });
+
+            let total_usize = candidates.len();
+            let start = offset.min(total_usize);
+            let end = start.saturating_add(effective_limit).min(total_usize);
+            let has_more = end < total_usize;
+
+            let mut page_drafts = Vec::with_capacity(end.saturating_sub(start));
+            for candidate in candidates
+                .into_iter()
+                .skip(start)
+                .take(end.saturating_sub(start))
+            {
+                match candidate.source {
+                    TimelineCandidateSource::SchemaChangeDetected(idx) => {
+                        page_drafts.push(TimelinePageDraft::SchemaChangeDetected(idx));
+                    }
+                    TimelineCandidateSource::AuditEntry { idx, parsed_run_id } => {
+                        let Some(entry) = log.entries.get(idx) else {
+                            continue;
+                        };
+                        let actor_role = if entry.actor_role.trim().is_empty() {
+                            None
+                        } else {
+                            Some(entry.actor_role.clone())
+                        };
+                        let draft = match entry.action.as_str() {
+                            "run.start"
+                            | "run.commit"
+                            | "run.commit_rejected"
+                            | "run.abort"
+                            | "run.retry_failed" => TimelinePageDraft::AuditRun {
+                                id: candidate.id,
+                                occurred_at: candidate.occurred_at,
+                                action: entry.action.clone(),
+                                actor_id: entry.actor_id,
+                                actor_role,
+                                parsed_run_id,
+                                resource_id: entry.resource_id.clone(),
+                                metadata: entry.metadata.clone(),
+                            },
+                            "pipeline.schedule.bulk_update" => {
+                                TimelinePageDraft::AuditBulkSchedule {
+                                    id: candidate.id,
+                                    occurred_at: candidate.occurred_at,
+                                    action: entry.action.clone(),
+                                    actor_id: entry.actor_id,
+                                    actor_role,
+                                    metadata: entry.metadata.clone(),
+                                }
+                            }
+                            "pipeline.schedule.auto_disabled" => {
+                                TimelinePageDraft::AuditAutoPause {
+                                    id: candidate.id,
+                                    occurred_at: candidate.occurred_at,
+                                    action: entry.action.clone(),
+                                    actor_id: entry.actor_id,
+                                    actor_role,
+                                    metadata: entry.metadata.clone(),
+                                }
+                            }
+                            "schema_change.apply_to_draft" => TimelinePageDraft::AuditSchemaApply {
+                                id: candidate.id,
+                                occurred_at: candidate.occurred_at,
+                                action: entry.action.clone(),
+                                actor_id: entry.actor_id,
+                                actor_role,
+                                metadata: entry.metadata.clone(),
+                            },
+                            _ => TimelinePageDraft::AuditConfigSchedule {
+                                id: candidate.id,
+                                occurred_at: candidate.occurred_at,
+                                action: entry.action.clone(),
+                                actor_id: entry.actor_id,
+                                actor_role,
+                                metadata: entry.metadata.clone(),
+                            },
+                        };
+                        page_drafts.push(draft);
+                    }
+                    TimelineCandidateSource::SynthesizedRunFailed(run_id) => {
+                        page_drafts.push(TimelinePageDraft::SynthesizedRunFailed {
+                            id: candidate.id,
+                            occurred_at: candidate.occurred_at,
+                            run_id,
+                            actor: runs_with_start_actor.get(&run_id).cloned(),
+                        });
+                    }
+                    TimelineCandidateSource::SynthesizedRunFallback(run_id) => {
+                        page_drafts.push(TimelinePageDraft::SynthesizedRunFallback {
+                            id: candidate.id,
+                            occurred_at: candidate.occurred_at,
+                            run_id,
+                            actor: runs_with_start_actor.get(&run_id).cloned(),
+                        });
+                    }
+                }
+            }
+
+            (total_usize, has_more, page_drafts)
+        };
+
+        // 4. Hydrate partition counts and usernames only for distinct runs/actors in the page.
+        let mut page_run_ids: BTreeSet<Uuid> = BTreeSet::new();
+        let mut page_actor_ids: BTreeSet<Uuid> = BTreeSet::new();
+        for draft in &page_drafts {
+            match draft {
+                TimelinePageDraft::SchemaChangeDetected(_) => {}
+                TimelinePageDraft::AuditRun {
+                    action,
+                    actor_id,
+                    parsed_run_id,
+                    ..
+                } => {
+                    if let Some(uid) = actor_id {
+                        page_actor_ids.insert(*uid);
+                    }
+                    if action == "run.commit"
+                        && let Some(rid) = parsed_run_id
+                        && run_metas.contains_key(rid)
+                    {
+                        page_run_ids.insert(*rid);
+                    }
+                }
+                TimelinePageDraft::AuditConfigSchedule { actor_id, .. }
+                | TimelinePageDraft::AuditBulkSchedule { actor_id, .. }
+                | TimelinePageDraft::AuditAutoPause { actor_id, .. }
+                | TimelinePageDraft::AuditSchemaApply { actor_id, .. } => {
+                    if let Some(uid) = actor_id {
+                        page_actor_ids.insert(*uid);
+                    }
+                }
+                TimelinePageDraft::SynthesizedRunFailed { run_id, actor, .. }
+                | TimelinePageDraft::SynthesizedRunFallback { run_id, actor, .. } => {
+                    page_run_ids.insert(*run_id);
+                    if let Some((Some(uid), _)) = actor {
+                        page_actor_ids.insert(*uid);
+                    }
+                }
+            }
         }
 
-        // 3. Synthesize run-level terminal/failure entries from runs_by_pipeline when not already
-        // represented by a terminal audit entry (for example failed runs where fail_partition does
-        // not emit a run.fail audit entry, or runs without any audit entries).
-        if want_category(PipelineTimelineCategory::Run) {
-            for snap in run_snapshots.values() {
-                let short_id = format!("run-{}", &snap.run_id.to_string()[..6]);
-                let (actor_display, actor_role) = runs_with_start_actor
-                    .get(&snap.run_id)
-                    .cloned()
-                    .unwrap_or_else(|| ("System".to_owned(), Some("system".to_owned())));
+        let mut page_partition_stats: HashMap<Uuid, RunPartitionStats> = HashMap::new();
+        let mut page_user_names: HashMap<Uuid, String> = HashMap::new();
+        if !page_run_ids.is_empty() || !page_actor_ids.is_empty() {
+            let guard = self.read()?;
+            for run_id in page_run_ids {
+                let mut per_table: BTreeMap<(&str, &str), (u32, u32, u32)> = BTreeMap::new();
+                let mut first_error_kind: Option<String> = None;
+                for part in guard.run_partitions_iter(run_id) {
+                    let entry = per_table
+                        .entry((part.table_schema.as_str(), part.table_name.as_str()))
+                        .or_default();
+                    entry.0 = entry.0.saturating_add(1);
+                    match part.status {
+                        PartitionStatus::Completed => {
+                            entry.1 = entry.1.saturating_add(1);
+                        }
+                        PartitionStatus::Failed => {
+                            entry.2 = entry.2.saturating_add(1);
+                            if first_error_kind.is_none() {
+                                first_error_kind.clone_from(&part.error_kind);
+                            }
+                        }
+                        PartitionStatus::Pending | PartitionStatus::Leased => {}
+                    }
+                }
+                let mut tables_total: u32 = 0;
+                let mut tables_synced: u32 = 0;
+                let mut tables_failed: u32 = 0;
+                for (total_parts, completed_parts, failed_parts) in per_table.into_values() {
+                    tables_total = tables_total.saturating_add(1);
+                    if failed_parts > 0 {
+                        tables_failed = tables_failed.saturating_add(1);
+                    } else if total_parts > 0 && completed_parts == total_parts {
+                        tables_synced = tables_synced.saturating_add(1);
+                    }
+                }
+                page_partition_stats.insert(
+                    run_id,
+                    RunPartitionStats {
+                        tables_total,
+                        tables_synced,
+                        tables_failed,
+                        error_kind: first_error_kind,
+                    },
+                );
+            }
+            for uid in page_actor_ids {
+                if let Some(user) = guard.users.get(&uid) {
+                    page_user_names.insert(uid, user.username.clone());
+                }
+            }
+        }
 
-                if snap.status == RunStatus::Failed {
-                    let occurred_at = snap.finished_at.unwrap_or(snap.started_at);
-                    let err_suffix = snap
+        let resolve_actor_display = |actor_id: Option<Uuid>| -> String {
+            actor_id
+                .and_then(|uid| page_user_names.get(&uid).cloned())
+                .unwrap_or_else(|| "System".to_owned())
+        };
+
+        let mut page = Vec::with_capacity(page_drafts.len());
+        for draft in page_drafts {
+            match draft {
+                TimelinePageDraft::SchemaChangeDetected(idx) => {
+                    let Some(change) = schema_changes.get(idx) else {
+                        continue;
+                    };
+                    let target = match change.column_name.as_deref() {
+                        Some(col) => {
+                            format!("{}.{} ({})", change.schema_name, change.table_name, col)
+                        }
+                        None => format!("{}.{}", change.schema_name, change.table_name),
+                    };
+                    let severity_prefix = match change.severity {
+                        SchemaChangeSeverity::Breaking => "Breaking schema change detected on",
+                        SchemaChangeSeverity::NonBreaking => "Schema change detected on",
+                    };
+                    let summary = if change.details.trim().is_empty() {
+                        format!("{severity_prefix} {target}")
+                    } else {
+                        format!(
+                            "{severity_prefix} {}.{} ({})",
+                            change.schema_name, change.table_name, change.details
+                        )
+                    };
+                    page.push(PipelineTimelineItem {
+                        id: format!("schema_change:{}", change.id),
+                        occurred_at: change.detected_at,
+                        category: PipelineTimelineCategory::SchemaChange,
+                        action: "schema_change.detected".to_owned(),
+                        summary,
+                        actor_display: "System".to_owned(),
+                        actor_role: Some("system".to_owned()),
+                        run_id: None,
+                        schema_change_id: Some(change.id),
+                        metadata: json!({
+                            "schema_name": change.schema_name,
+                            "table_name": change.table_name,
+                            "column_name": change.column_name,
+                            "change_kind": change.change_kind,
+                            "severity": change.severity,
+                            "status": change.status,
+                        }),
+                    });
+                }
+                TimelinePageDraft::AuditRun {
+                    id,
+                    occurred_at,
+                    action,
+                    actor_id,
+                    actor_role,
+                    parsed_run_id,
+                    resource_id,
+                    metadata,
+                } => {
+                    let short_id = parsed_run_id.map_or_else(
+                        || resource_id.clone(),
+                        |rid| format!("run-{}", &rid.to_string()[..6]),
+                    );
+                    let run_meta = parsed_run_id.and_then(|rid| run_metas.get(&rid));
+                    let part_stats = parsed_run_id.and_then(|rid| page_partition_stats.get(&rid));
+                    let (summary, meta) = match action.as_str() {
+                        "run.start" => {
+                            let parts = metadata
+                                .get("partition_count")
+                                .and_then(serde_json::Value::as_u64);
+                            let summary = match parts {
+                                Some(n) => format!("Run {short_id} started ({n} partitions)"),
+                                None => format!("Run {short_id} started"),
+                            };
+                            let mut m = serde_json::Map::new();
+                            if let Some(n) = parts {
+                                m.insert("partition_count".to_owned(), json!(n));
+                            }
+                            (summary, serde_json::Value::Object(m))
+                        }
+                        "run.commit" => {
+                            let rows_out = metadata
+                                .get("rows_out")
+                                .and_then(serde_json::Value::as_u64)
+                                .or_else(|| run_meta.map(|s| s.rows_out))
+                                .unwrap_or(0);
+                            let tables_total = part_stats.map_or(0, |s| s.tables_total);
+                            let duration = run_meta.and_then(|s| s.duration_secs);
+                            let summary = if tables_total > 0 {
+                                match duration {
+                                    Some(secs) => format!(
+                                        "Run {short_id} committed ({tables_total} tables, {rows_out} rows in {secs}s)"
+                                    ),
+                                    None => format!(
+                                        "Run {short_id} committed ({tables_total} tables, {rows_out} rows)"
+                                    ),
+                                }
+                            } else {
+                                format!("Run {short_id} committed ({rows_out} rows)")
+                            };
+                            let mut m = serde_json::Map::new();
+                            m.insert("rows_out".to_owned(), json!(rows_out));
+                            if tables_total > 0 {
+                                m.insert("tables_total".to_owned(), json!(tables_total));
+                            }
+                            if let Some(secs) = duration {
+                                m.insert("duration_secs".to_owned(), json!(secs));
+                            }
+                            (summary, serde_json::Value::Object(m))
+                        }
+                        "run.commit_rejected" => {
+                            let reason = metadata
+                                .get("reason")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("compliance gate rejected commit");
+                            let summary = format!("Run {short_id} commit rejected ({reason})");
+                            (summary, json!({ "reason": reason }))
+                        }
+                        "run.abort" => {
+                            let reason = metadata.get("reason").and_then(serde_json::Value::as_str);
+                            let summary = match reason {
+                                Some(r) if !r.trim().is_empty() => {
+                                    format!("Run {short_id} aborted ({r})")
+                                }
+                                _ => format!("Run {short_id} aborted"),
+                            };
+                            let mut m = serde_json::Map::new();
+                            if let Some(r) = reason {
+                                m.insert("reason".to_owned(), json!(r));
+                            }
+                            (summary, serde_json::Value::Object(m))
+                        }
+                        "run.retry_failed" => {
+                            let requeued = metadata
+                                .get("requeued_pending_count")
+                                .and_then(serde_json::Value::as_u64)
+                                .unwrap_or(0);
+                            let summary = format!(
+                                "Run {short_id} retried failed partitions ({requeued} requeued)"
+                            );
+                            (summary, json!({ "requeued_pending_count": requeued }))
+                        }
+                        _ => continue,
+                    };
+
+                    page.push(PipelineTimelineItem {
+                        id,
+                        occurred_at,
+                        category: PipelineTimelineCategory::Run,
+                        action,
+                        summary,
+                        actor_display: resolve_actor_display(actor_id),
+                        actor_role,
+                        run_id: parsed_run_id,
+                        schema_change_id: None,
+                        metadata: meta,
+                    });
+                }
+                TimelinePageDraft::AuditConfigSchedule {
+                    id,
+                    occurred_at,
+                    action,
+                    actor_id,
+                    actor_role,
+                    metadata,
+                } => {
+                    let (summary, meta) = summarize_pipeline_config_audit(&action, &metadata);
+                    page.push(PipelineTimelineItem {
+                        id,
+                        occurred_at,
+                        category: PipelineTimelineCategory::ConfigSchedule,
+                        action,
+                        summary,
+                        actor_display: resolve_actor_display(actor_id),
+                        actor_role,
+                        run_id: None,
+                        schema_change_id: None,
+                        metadata: meta,
+                    });
+                }
+                TimelinePageDraft::AuditBulkSchedule {
+                    id,
+                    occurred_at,
+                    action,
+                    actor_id,
+                    actor_role,
+                    metadata,
+                } => {
+                    let enabled = metadata
+                        .get("schedule_enabled")
+                        .and_then(serde_json::Value::as_bool);
+                    let summary = match enabled {
+                        Some(true) => "Schedule resumed via bulk schedule update".to_owned(),
+                        Some(false) => "Schedule paused via bulk schedule update".to_owned(),
+                        None => "Schedule updated via bulk schedule update".to_owned(),
+                    };
+                    let mut m = serde_json::Map::new();
+                    if let Some(en) = enabled {
+                        m.insert("schedule_enabled".to_owned(), json!(en));
+                    }
+                    page.push(PipelineTimelineItem {
+                        id,
+                        occurred_at,
+                        category: PipelineTimelineCategory::ConfigSchedule,
+                        action,
+                        summary,
+                        actor_display: resolve_actor_display(actor_id),
+                        actor_role,
+                        run_id: None,
+                        schema_change_id: None,
+                        metadata: serde_json::Value::Object(m),
+                    });
+                }
+                TimelinePageDraft::AuditAutoPause {
+                    id,
+                    occurred_at,
+                    action,
+                    actor_id,
+                    actor_role,
+                    metadata,
+                } => {
+                    let reason = metadata
+                        .get("reason")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| {
+                            let count = metadata
+                                .get("consecutive_failures")
+                                .and_then(serde_json::Value::as_u64)
+                                .unwrap_or(0);
+                            if count > 0 {
+                                format!("Schedule auto-paused after {count} consecutive failures")
+                            } else {
+                                "Schedule auto-paused after consecutive failures".to_owned()
+                            }
+                        });
+                    let run_id = metadata
+                        .get("run_id")
+                        .and_then(serde_json::Value::as_str)
+                        .and_then(|s| Uuid::parse_str(s).ok());
+                    let mut m = serde_json::Map::new();
+                    if let Some(count) = metadata
+                        .get("consecutive_failures")
+                        .and_then(serde_json::Value::as_u64)
+                    {
+                        m.insert("consecutive_failures".to_owned(), json!(count));
+                    }
+                    if let Some(err_kind) = metadata
+                        .get("error_kind")
+                        .and_then(serde_json::Value::as_str)
+                    {
+                        m.insert("error_kind".to_owned(), json!(err_kind));
+                    }
+                    if let Some(window) = metadata
+                        .get("window_hours")
+                        .and_then(serde_json::Value::as_u64)
+                    {
+                        m.insert("window_hours".to_owned(), json!(window));
+                    }
+                    page.push(PipelineTimelineItem {
+                        id,
+                        occurred_at,
+                        category: PipelineTimelineCategory::AutoPause,
+                        action,
+                        summary: reason,
+                        actor_display: resolve_actor_display(actor_id),
+                        actor_role,
+                        run_id,
+                        schema_change_id: None,
+                        metadata: serde_json::Value::Object(m),
+                    });
+                }
+                TimelinePageDraft::AuditSchemaApply {
+                    id,
+                    occurred_at,
+                    action,
+                    actor_id,
+                    actor_role,
+                    metadata,
+                } => {
+                    let version = metadata.get("version").and_then(serde_json::Value::as_u64);
+                    let change_ids: Vec<String> = metadata
+                        .get("schema_change_ids")
+                        .and_then(serde_json::Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(serde_json::Value::as_str)
+                                .map(str::to_owned)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let first_change_id = change_ids.first().and_then(|s| Uuid::parse_str(s).ok());
+                    let count = change_ids.len();
+                    let summary = match version {
+                        Some(v) => format!(
+                            "Applied {count} schema change{} to policy draft v{v}",
+                            if count == 1 { "" } else { "s" }
+                        ),
+                        None => format!(
+                            "Applied {count} schema change{} to policy draft",
+                            if count == 1 { "" } else { "s" }
+                        ),
+                    };
+                    let mut m = serde_json::Map::new();
+                    if let Some(v) = version {
+                        m.insert("version".to_owned(), json!(v));
+                    }
+                    m.insert("schema_change_count".to_owned(), json!(count));
+                    page.push(PipelineTimelineItem {
+                        id,
+                        occurred_at,
+                        category: PipelineTimelineCategory::SchemaChange,
+                        action,
+                        summary,
+                        actor_display: resolve_actor_display(actor_id),
+                        actor_role,
+                        run_id: None,
+                        schema_change_id: first_change_id,
+                        metadata: serde_json::Value::Object(m),
+                    });
+                }
+                TimelinePageDraft::SynthesizedRunFailed {
+                    id,
+                    occurred_at,
+                    run_id,
+                    actor,
+                } => {
+                    let Some(snap) = run_metas.get(&run_id) else {
+                        continue;
+                    };
+                    let stats = page_partition_stats
+                        .get(&run_id)
+                        .unwrap_or(&RunPartitionStats {
+                            tables_total: 0,
+                            tables_synced: 0,
+                            tables_failed: 0,
+                            error_kind: None,
+                        });
+                    let short_id = format!("run-{}", &snap.run_id.to_string()[..6]);
+                    let (actor_display, actor_role) = match actor {
+                        Some((uid, role)) => (resolve_actor_display(uid), role),
+                        None => ("System".to_owned(), Some("system".to_owned())),
+                    };
+                    let err_suffix = stats
                         .error_kind
                         .as_deref()
                         .map(|k| format!(", {k}"))
                         .unwrap_or_default();
-                    let summary = if snap.tables_total > 0 {
+                    let summary = if stats.tables_total > 0 {
                         format!(
                             "Run {short_id} failed ({} of {} tables committed{err_suffix})",
-                            snap.tables_synced, snap.tables_total
+                            stats.tables_synced, stats.tables_total
                         )
-                    } else if let Some(err) = snap.error_kind.as_deref() {
+                    } else if let Some(err) = stats.error_kind.as_deref() {
                         format!("Run {short_id} failed ({err})")
                     } else {
                         format!("Run {short_id} failed")
                     };
                     let mut m = serde_json::Map::new();
                     m.insert("status".to_owned(), json!(snap.status));
-                    m.insert("tables_total".to_owned(), json!(snap.tables_total));
-                    m.insert("tables_synced".to_owned(), json!(snap.tables_synced));
-                    m.insert("tables_failed".to_owned(), json!(snap.tables_failed));
-                    if let Some(err) = &snap.error_kind {
+                    m.insert("tables_total".to_owned(), json!(stats.tables_total));
+                    m.insert("tables_synced".to_owned(), json!(stats.tables_synced));
+                    m.insert("tables_failed".to_owned(), json!(stats.tables_failed));
+                    if let Some(err) = &stats.error_kind {
                         m.insert("error_kind".to_owned(), json!(err));
                     }
-                    items.push(PipelineTimelineItem {
-                        id: format!("run-failed:{}", snap.run_id),
+                    page.push(PipelineTimelineItem {
+                        id,
                         occurred_at,
                         category: PipelineTimelineCategory::Run,
                         action: "run.failed".to_owned(),
@@ -16760,14 +17221,30 @@ impl MetadataStore for InMemoryStore {
                         schema_change_id: None,
                         metadata: serde_json::Value::Object(m),
                     });
-                } else if !runs_with_any_audit.contains(&snap.run_id) {
-                    let occurred_at = snap.finished_at.unwrap_or(snap.started_at);
+                }
+                TimelinePageDraft::SynthesizedRunFallback {
+                    id,
+                    occurred_at,
+                    run_id,
+                    actor,
+                } => {
+                    let Some(snap) = run_metas.get(&run_id) else {
+                        continue;
+                    };
+                    let tables_total = page_partition_stats
+                        .get(&run_id)
+                        .map_or(0, |s| s.tables_total);
+                    let short_id = format!("run-{}", &snap.run_id.to_string()[..6]);
+                    let (actor_display, actor_role) = match actor {
+                        Some((uid, role)) => (resolve_actor_display(uid), role),
+                        None => ("System".to_owned(), Some("system".to_owned())),
+                    };
                     let (action, summary) = match snap.status {
                         RunStatus::Committed => (
                             "run.commit",
                             format!(
-                                "Run {short_id} committed ({} tables, {} rows)",
-                                snap.tables_total, snap.rows_out
+                                "Run {short_id} committed ({tables_total} tables, {} rows)",
+                                snap.rows_out
                             ),
                         ),
                         RunStatus::Aborted => ("run.abort", format!("Run {short_id} aborted")),
@@ -16777,8 +17254,8 @@ impl MetadataStore for InMemoryStore {
                         | RunStatus::PostJob => ("run.start", format!("Run {short_id} started")),
                         RunStatus::Failed => unreachable!(),
                     };
-                    items.push(PipelineTimelineItem {
-                        id: format!("run:{}", snap.run_id),
+                    page.push(PipelineTimelineItem {
+                        id,
                         occurred_at,
                         category: PipelineTimelineCategory::Run,
                         action: action.to_owned(),
@@ -16789,34 +17266,13 @@ impl MetadataStore for InMemoryStore {
                         schema_change_id: None,
                         metadata: json!({
                             "status": snap.status,
-                            "tables_total": snap.tables_total,
+                            "tables_total": tables_total,
                             "rows_out": snap.rows_out,
                         }),
                     });
                 }
             }
         }
-
-        // Apply time-range filters.
-        if params.from.is_some() || params.to.is_some() {
-            items.retain(|item| {
-                params.from.is_none_or(|from| item.occurred_at >= from)
-                    && params.to.is_none_or(|to| item.occurred_at <= to)
-            });
-        }
-
-        // Sort newest-first with deterministic tie-breaker on id.
-        items.sort_by(|a, b| {
-            b.occurred_at
-                .cmp(&a.occurred_at)
-                .then_with(|| b.id.cmp(&a.id))
-        });
-
-        let total_usize = items.len();
-        let start = offset.min(total_usize);
-        let end = start.saturating_add(effective_limit).min(total_usize);
-        let page = items[start..end].to_vec();
-        let has_more = end < total_usize;
 
         Ok(PipelineTimelineResponse {
             pipeline_id,
@@ -47743,5 +48199,722 @@ mod tests {
                 && affected_elapsed.as_secs() < 5,
             "indexed RBAC operations exceeded 5s regression guard: roles={roles_elapsed:?}, users={users_elapsed:?}, affected={affected_elapsed:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn pipeline_timeline_categories_time_bounds_pagination_and_fallbacks() {
+        let store = InMemoryStore::new();
+        let (op, pipeline) = setup_lineage_test_pipeline(&store, simple_public_table_rules()).await;
+        let actor_b = mk_user(&store, "tl-actor-b", vec![Role::Operator]).await;
+        let removed_user = mk_user(&store, "tl-removed-user", vec![Role::Operator]).await;
+
+        let base_ts: Timestamp = "2026-06-01T12:00:00Z".parse().expect("base_ts");
+        let ts = |secs: i64| base_ts + jiff::SignedDuration::from_secs(secs);
+
+        let policy_version_id = {
+            let guard = store.read().expect("read");
+            guard
+                .policy_versions
+                .get(&(pipeline.policy_id, pipeline.policy_version))
+                .expect("pv")
+                .id
+        };
+
+        let make_run = |id: Uuid,
+                        status: RunStatus,
+                        started_at: Timestamp,
+                        finished_at: Option<Timestamp>,
+                        rows_out: u64| Run {
+            id,
+            pipeline_id: Some(pipeline.id),
+            pipeline_name: Some(pipeline.name.clone()),
+            snapshot_id: None,
+            policy_version_id,
+            status,
+            read_mode: PlannedReadMode::Selective,
+            stage_id: None,
+            commit_id: None,
+            key_versions: BTreeMap::new(),
+            rows_in: rows_out,
+            rows_out,
+            bytes_written: rows_out * 16,
+            triggered_by: op.id(),
+            started_at,
+            finished_at,
+            commit_started_at: None,
+            commit_finished_at: None,
+            post_job_started_at: None,
+            wave_order: Vec::new(),
+            partitions_total: 2,
+            partitions_completed: 2,
+            data_committed: status == RunStatus::Committed,
+            post_job_results: Vec::new(),
+            partitions: Vec::new(),
+            destination_namespace_mode: None,
+            destination_namespace_format: None,
+            destination_table_prefix: None,
+            destination_targets: Vec::new(),
+            selected_tables: None,
+            policy_tables_total: None,
+            clear_only: false,
+        };
+
+        let make_part = |run_id: Uuid,
+                         partition_id: &str,
+                         table_name: &str,
+                         status: PartitionStatus,
+                         error_kind: Option<&str>| RunPartition {
+            id: Uuid::new_v4(),
+            run_id,
+            partition_id: partition_id.to_owned(),
+            table_schema: "dbo".to_owned(),
+            table_name: table_name.to_owned(),
+            spec: json!({ "range": [0, 100] }),
+            status,
+            lease_owner: None,
+            lease_expires_at: None,
+            next_attempt_at: None,
+            attempts: 1,
+            max_attempts: DEFAULT_MAX_ATTEMPTS,
+            checkpoint: None,
+            write_manifest: None,
+            error_kind: error_kind.map(str::to_owned),
+            error_detail: error_kind.map(|k| format!("synthetic {k}")),
+            started_at: Some(base_ts),
+            finished_at: Some(ts(5)),
+            wave_index: None,
+            attempt_history: Vec::new(),
+        };
+
+        let run_committed_id = Uuid::new_v4();
+        let run_failed_id = Uuid::new_v4();
+        let run_unaudited_id = Uuid::new_v4();
+        let run_aborted_id = Uuid::new_v4();
+        let schema_change_id = Uuid::new_v4();
+        let other_pipeline_id = Uuid::new_v4();
+
+        {
+            let mut guard = store.write().expect("write");
+            // Committed run with 2 tables (both completed).
+            let mut committed_parts = BTreeSet::new();
+            for (pid, tbl) in [("p0", "orders"), ("p1", "customers")] {
+                let p = make_part(run_committed_id, pid, tbl, PartitionStatus::Completed, None);
+                committed_parts.insert((p.partition_id.clone(), p.id));
+                guard.partitions.insert(p.id, p);
+            }
+            guard
+                .partitions_by_run
+                .insert(run_committed_id, committed_parts);
+            guard.insert_run(make_run(
+                run_committed_id,
+                RunStatus::Committed,
+                ts(100),
+                Some(ts(145)),
+                250,
+            ));
+
+            // Failed run: started BEFORE `from` (at ts(10)), failed AFTER `from` (at ts(200)).
+            let mut failed_parts = BTreeSet::new();
+            let p_ok = make_part(
+                run_failed_id,
+                "p0",
+                "orders",
+                PartitionStatus::Completed,
+                None,
+            );
+            let p_err = make_part(
+                run_failed_id,
+                "p1",
+                "customers",
+                PartitionStatus::Failed,
+                Some("source_timeout"),
+            );
+            failed_parts.insert((p_ok.partition_id.clone(), p_ok.id));
+            failed_parts.insert((p_err.partition_id.clone(), p_err.id));
+            guard.partitions.insert(p_ok.id, p_ok);
+            guard.partitions.insert(p_err.id, p_err);
+            guard.partitions_by_run.insert(run_failed_id, failed_parts);
+            guard.insert_run(make_run(
+                run_failed_id,
+                RunStatus::Failed,
+                ts(10),
+                Some(ts(200)),
+                100,
+            ));
+
+            // Unaudited committed run: no audit entries -> synthesizes `run:<id>`.
+            let mut unaudited_parts = BTreeSet::new();
+            let p_u = make_part(
+                run_unaudited_id,
+                "p0",
+                "orders",
+                PartitionStatus::Completed,
+                None,
+            );
+            unaudited_parts.insert((p_u.partition_id.clone(), p_u.id));
+            guard.partitions.insert(p_u.id, p_u);
+            guard
+                .partitions_by_run
+                .insert(run_unaudited_id, unaudited_parts);
+            guard.insert_run(make_run(
+                run_unaudited_id,
+                RunStatus::Committed,
+                ts(220),
+                Some(ts(230)),
+                42,
+            ));
+
+            // Policy-scoped detected schema change at ts(160).
+            guard.insert_schema_change(SchemaChange {
+                id: schema_change_id,
+                connection_id: pipeline.connection_id,
+                previous_snapshot_id: Uuid::new_v4(),
+                snapshot_id: Uuid::new_v4(),
+                schema_name: "dbo".to_owned(),
+                table_name: "orders".to_owned(),
+                column_name: Some("total_cents".to_owned()),
+                change_kind: SchemaChangeKind::ColumnAdded,
+                severity: SchemaChangeSeverity::NonBreaking,
+                status: SchemaChangeStatus::Unresolved,
+                previous_native_type: None,
+                new_native_type: None,
+                previous_logical_type: None,
+                new_logical_type: None,
+                previous_nullable: None,
+                new_nullable: None,
+                previous_is_primary_key: None,
+                new_is_primary_key: None,
+                details: "added total_cents".to_owned(),
+                affected_policy_ids: vec![pipeline.policy_id],
+                affected_policies: Vec::new(),
+                detected_at: ts(160),
+                resolved_by: None,
+                resolved_at: None,
+                resolution_note: None,
+            });
+
+            // Remove `removed_user` so its audit entry must fall back to "System".
+            guard.users.remove(&removed_user.id());
+        }
+
+        {
+            let mut log = store.audit_write().expect("audit write");
+            let mut push_entry = |occurred_at: Timestamp,
+                                  actor_id: Option<Uuid>,
+                                  actor_role: &str,
+                                  action: &str,
+                                  resource_kind: &str,
+                                  resource_id: String,
+                                  metadata: serde_json::Value| {
+                let seq = u64::try_from(log.entries.len() + 1).expect("seq");
+                log.push(AuditEntry {
+                    seq,
+                    id: Uuid::new_v4(),
+                    occurred_at,
+                    actor_id,
+                    actor_role: actor_role.to_owned(),
+                    action: action.to_owned(),
+                    resource_kind: resource_kind.to_owned(),
+                    resource_id,
+                    metadata,
+                    prev_hash: GENESIS_PREV_HASH.to_owned(),
+                    entry_hash: format!("hash-{seq}"),
+                    pqc_key_id: None,
+                    pqc_algorithm: None,
+                    pqc_signature_b64: None,
+                });
+            };
+
+            // Failed run's start event BEFORE `from` (ts(10)), authored by `actor_b`.
+            push_entry(
+                ts(10),
+                Some(actor_b.id()),
+                "operator",
+                "run.start",
+                "run",
+                run_failed_id.to_string(),
+                json!({ "pipeline_id": pipeline.id.to_string(), "partition_count": 2 }),
+            );
+
+            // Committed run start + commit (matches BOTH by_resource_id and by_pipeline_id).
+            push_entry(
+                ts(100),
+                Some(op.id()),
+                "operator",
+                "run.start",
+                "run",
+                run_committed_id.to_string(),
+                json!({ "pipeline_id": pipeline.id.to_string(), "partition_count": 2 }),
+            );
+            push_entry(
+                ts(145),
+                Some(op.id()),
+                "operator",
+                "run.commit",
+                "run",
+                run_committed_id.to_string(),
+                json!({ "pipeline_id": pipeline.id.to_string(), "rows_out": 250 }),
+            );
+
+            // Run abort authored by removed user -> must fall back to "System".
+            push_entry(
+                ts(150),
+                Some(removed_user.id()),
+                "operator",
+                "run.abort",
+                "run",
+                run_aborted_id.to_string(),
+                json!({ "pipeline_id": pipeline.id.to_string(), "reason": "operator cancelled" }),
+            );
+
+            // ConfigSchedule: schedule update + bulk schedule update (via updated_ids).
+            push_entry(
+                ts(155),
+                Some(op.id()),
+                "operator",
+                "pipeline.schedule.update",
+                "pipeline",
+                pipeline.id.to_string(),
+                json!({ "schedule_cron": "0 * * * *", "schedule_timezone": "UTC", "schedule_enabled": true }),
+            );
+            push_entry(
+                ts(170),
+                Some(actor_b.id()),
+                "operator",
+                "pipeline.schedule.bulk_update",
+                "pipeline",
+                "bulk".to_owned(),
+                json!({
+                    "updated_ids": [other_pipeline_id.to_string(), pipeline.id.to_string()],
+                    "schedule_enabled": false
+                }),
+            );
+
+            // AutoPause.
+            push_entry(
+                ts(180),
+                None,
+                "system",
+                "pipeline.schedule.auto_disabled",
+                "pipeline",
+                pipeline.id.to_string(),
+                json!({ "consecutive_failures": 3, "run_id": run_failed_id.to_string() }),
+            );
+
+            // SchemaChange apply_to_draft.
+            push_entry(
+                ts(190),
+                Some(op.id()),
+                "data_steward",
+                "schema_change.apply_to_draft",
+                "policy",
+                pipeline.policy_id.to_string(),
+                json!({
+                    "policy_id": pipeline.policy_id.to_string(),
+                    "version": 2,
+                    "schema_change_ids": [schema_change_id.to_string()],
+                }),
+            );
+
+            // Unrelated pipeline audit entry that must never appear.
+            push_entry(
+                ts(195),
+                Some(op.id()),
+                "operator",
+                "pipeline.schedule.update",
+                "pipeline",
+                other_pipeline_id.to_string(),
+                json!({ "schedule_cron": "*/5 * * * *" }),
+            );
+        }
+
+        // Verify by_pipeline_id index is populated without duplicate indices.
+        {
+            let log = store.audit_read().expect("audit read");
+            let indexed = log
+                .by_pipeline_id
+                .get(&pipeline.id)
+                .expect("pipeline should be indexed");
+            assert!(indexed.windows(2).all(|w| w[0] < w[1]));
+            assert!(indexed.len() >= 7);
+        }
+
+        // 1. Time-bounded query from ts(100)..=ts(230):
+        // Excludes run_failed's `run.start` at ts(10) and setup's `pipeline.create` (which is at wall-clock now),
+        // while still supplying `actor_b` to `run.failed` at ts(200) and NOT synthesizing a duplicate `run:<id>`.
+        let bounded = store
+            .get_pipeline_timeline(
+                pipeline.id,
+                PipelineTimelineParams {
+                    event_types: None,
+                    from: Some(ts(100)),
+                    to: Some(ts(230)),
+                    limit: Some(50),
+                    offset: Some(0),
+                },
+            )
+            .await
+            .expect("bounded timeline");
+
+        assert_eq!(bounded.total, 10);
+        assert!(!bounded.has_more);
+        assert_eq!(bounded.items.len(), 10);
+
+        // Verify newest-first order with deterministic id tie-breaker.
+        for pair in bounded.items.windows(2) {
+            assert!(
+                (pair[0].occurred_at, &pair[0].id) >= (pair[1].occurred_at, &pair[1].id),
+                "timeline must be sorted newest-first"
+            );
+        }
+
+        // Verify `run.failed` inherited actor_b from pre-`from` `run.start`, hydrated partition stats,
+        // and no duplicate `run:<run_failed_id>` was synthesized.
+        let failed_item = bounded
+            .items
+            .iter()
+            .find(|i| i.action == "run.failed" && i.run_id == Some(run_failed_id))
+            .expect("run.failed item");
+        assert_eq!(failed_item.actor_display, "tl-actor-b");
+        assert_eq!(failed_item.actor_role.as_deref(), Some("operator"));
+        assert_eq!(failed_item.metadata["tables_total"], 2);
+        assert_eq!(failed_item.metadata["tables_synced"], 1);
+        assert_eq!(failed_item.metadata["tables_failed"], 1);
+        assert_eq!(failed_item.metadata["error_kind"], "source_timeout");
+        assert!(
+            !bounded
+                .items
+                .iter()
+                .any(|i| i.id == format!("run:{run_failed_id}")),
+            "must not synthesize duplicate run:<id> when run.start occurred before `from`"
+        );
+
+        // Verify `run.commit` was deduplicated (only once) and hydrated `tables_total = 2` and `duration_secs = 45`.
+        let commit_items: Vec<_> = bounded
+            .items
+            .iter()
+            .filter(|i| i.action == "run.commit" && i.run_id == Some(run_committed_id))
+            .collect();
+        assert_eq!(commit_items.len(), 1);
+        assert_eq!(commit_items[0].metadata["tables_total"], 2);
+        assert_eq!(commit_items[0].metadata["duration_secs"], 45);
+        assert_eq!(commit_items[0].actor_display, "lin-op");
+
+        // Verify removed user fell back to "System".
+        let abort_item = bounded
+            .items
+            .iter()
+            .find(|i| i.action == "run.abort" && i.run_id == Some(run_aborted_id))
+            .expect("run.abort item");
+        assert_eq!(abort_item.actor_display, "System");
+
+        // Verify unaudited run synthesized `run:<id>` with tables_total = 1.
+        let unaudited_item = bounded
+            .items
+            .iter()
+            .find(|i| i.id == format!("run:{run_unaudited_id}"))
+            .expect("synthesized run item");
+        assert_eq!(unaudited_item.action, "run.commit");
+        assert_eq!(unaudited_item.metadata["tables_total"], 1);
+        assert_eq!(unaudited_item.actor_display, "System");
+
+        // 2. Category filtering for all four categories.
+        for (cat, expected_count) in [
+            (PipelineTimelineCategory::Run, 5u64),
+            (PipelineTimelineCategory::ConfigSchedule, 2u64),
+            (PipelineTimelineCategory::AutoPause, 1u64),
+            (PipelineTimelineCategory::SchemaChange, 2u64),
+        ] {
+            let resp = store
+                .get_pipeline_timeline(
+                    pipeline.id,
+                    PipelineTimelineParams {
+                        event_types: Some(vec![cat]),
+                        from: Some(ts(100)),
+                        to: Some(ts(230)),
+                        limit: Some(50),
+                        offset: Some(0),
+                    },
+                )
+                .await
+                .expect("category timeline");
+            assert_eq!(resp.total, expected_count, "category {cat:?}");
+            assert!(resp.items.iter().all(|i| i.category == cat));
+        }
+
+        // 3. Pagination parity across pages of size 3.
+        let mut collected_ids = Vec::new();
+        for (page_idx, offset) in [0usize, 3, 6, 9].into_iter().enumerate() {
+            let page = store
+                .get_pipeline_timeline(
+                    pipeline.id,
+                    PipelineTimelineParams {
+                        event_types: None,
+                        from: Some(ts(100)),
+                        to: Some(ts(230)),
+                        limit: Some(3),
+                        offset: Some(offset),
+                    },
+                )
+                .await
+                .expect("paginated timeline");
+            assert_eq!(page.total, 10);
+            assert_eq!(page.has_more, page_idx < 3);
+            collected_ids.extend(page.items.into_iter().map(|i| i.id));
+        }
+        let expected_ids: Vec<String> = bounded.items.iter().map(|i| i.id.clone()).collect();
+        assert_eq!(collected_ids, expected_ids);
+
+        // Past-end offset returns empty slice with has_more = false.
+        let past_end = store
+            .get_pipeline_timeline(
+                pipeline.id,
+                PipelineTimelineParams {
+                    event_types: None,
+                    from: Some(ts(100)),
+                    to: Some(ts(230)),
+                    limit: Some(3),
+                    offset: Some(50),
+                },
+            )
+            .await
+            .expect("past end");
+        assert!(past_end.items.is_empty());
+        assert_eq!(past_end.total, 10);
+        assert!(!past_end.has_more);
+    }
+
+    #[tokio::test]
+    async fn pipeline_timeline_indexed_scaling_regression() {
+        const HISTORICAL_RUNS: usize = 200;
+        const PARTITIONS_PER_RUN: usize = 20;
+        const EXTRA_USERS: usize = 500;
+        const UNRELATED_AUDITS: usize = 5_000;
+
+        let store = InMemoryStore::new();
+        let (op, pipeline) = setup_lineage_test_pipeline(&store, simple_public_table_rules()).await;
+
+        let base_ts: Timestamp = "2026-06-01T00:00:00Z".parse().expect("base_ts");
+        let policy_version_id = {
+            let guard = store.read().expect("read");
+            guard
+                .policy_versions
+                .get(&(pipeline.policy_id, pipeline.policy_version))
+                .expect("pv")
+                .id
+        };
+
+        // Seed 500 workspace users and 200 historical runs * 20 partitions = 4,000 partitions.
+        let mut run_ids = Vec::with_capacity(HISTORICAL_RUNS);
+        {
+            let mut guard = store.write().expect("write");
+            for u in 0..EXTRA_USERS {
+                let uid = Uuid::new_v4();
+                let username = format!("scale-user-{u:04}");
+                guard.users.insert(
+                    uid,
+                    StoredUser {
+                        id: uid,
+                        display_name: username.clone(),
+                        username,
+                        email: None,
+                        password_hash: Sensitive::new(Zeroizing::new("unused".to_owned())),
+                        roles: vec!["operator".to_owned()],
+                        permission_overrides: Vec::new(),
+                        active: true,
+                        created_at: base_ts,
+                    },
+                );
+            }
+
+            for r in 0..HISTORICAL_RUNS {
+                let run_id = Uuid::new_v4();
+                run_ids.push(run_id);
+                let started_at =
+                    base_ts + jiff::SignedDuration::from_secs(i64::try_from(r * 60).expect("i64"));
+                let finished_at = started_at + jiff::SignedDuration::from_secs(30);
+                let mut by_run = BTreeSet::new();
+                for p in 0..PARTITIONS_PER_RUN {
+                    let part = RunPartition {
+                        id: Uuid::new_v4(),
+                        run_id,
+                        partition_id: format!("p{p:02}"),
+                        table_schema: "dbo".to_owned(),
+                        table_name: format!("tbl_{:02}", p % 4),
+                        spec: json!({ "p": p }),
+                        status: PartitionStatus::Completed,
+                        lease_owner: None,
+                        lease_expires_at: None,
+                        next_attempt_at: None,
+                        attempts: 1,
+                        max_attempts: DEFAULT_MAX_ATTEMPTS,
+                        checkpoint: None,
+                        write_manifest: None,
+                        error_kind: None,
+                        error_detail: None,
+                        started_at: Some(started_at),
+                        finished_at: Some(finished_at),
+                        wave_index: None,
+                        attempt_history: Vec::new(),
+                    };
+                    by_run.insert((part.partition_id.clone(), part.id));
+                    guard.partitions.insert(part.id, part);
+                }
+                guard.partitions_by_run.insert(run_id, by_run);
+                guard.insert_run(Run {
+                    id: run_id,
+                    pipeline_id: Some(pipeline.id),
+                    pipeline_name: Some(pipeline.name.clone()),
+                    snapshot_id: None,
+                    policy_version_id,
+                    status: RunStatus::Committed,
+                    read_mode: PlannedReadMode::Selective,
+                    stage_id: None,
+                    commit_id: None,
+                    key_versions: BTreeMap::new(),
+                    rows_in: 1_000,
+                    rows_out: 1_000,
+                    bytes_written: 16_000,
+                    triggered_by: op.id(),
+                    started_at,
+                    finished_at: Some(finished_at),
+                    commit_started_at: None,
+                    commit_finished_at: None,
+                    post_job_started_at: None,
+                    wave_order: Vec::new(),
+                    partitions_total: u32::try_from(PARTITIONS_PER_RUN).expect("u32"),
+                    partitions_completed: u32::try_from(PARTITIONS_PER_RUN).expect("u32"),
+                    data_committed: true,
+                    post_job_results: Vec::new(),
+                    partitions: Vec::new(),
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
+                    destination_targets: Vec::new(),
+                    selected_tables: None,
+                    policy_tables_total: None,
+                    clear_only: false,
+                });
+            }
+        }
+
+        // Seed 5,000 unrelated audit entries + run.start/run.commit for the 200 historical runs.
+        {
+            let mut log = store.audit_write().expect("audit write");
+            let unrelated_pid = Uuid::new_v4().to_string();
+            for i in 0..UNRELATED_AUDITS {
+                let seq = u64::try_from(log.entries.len() + 1).expect("seq");
+                log.push(AuditEntry {
+                    seq,
+                    id: Uuid::new_v4(),
+                    occurred_at: base_ts
+                        + jiff::SignedDuration::from_secs(i64::try_from(i).expect("i64")),
+                    actor_id: Some(op.id()),
+                    actor_role: "operator".to_owned(),
+                    action: "pipeline.update".to_owned(),
+                    resource_kind: "pipeline".to_owned(),
+                    resource_id: unrelated_pid.clone(),
+                    metadata: json!({ "name": "other-pipe" }),
+                    prev_hash: GENESIS_PREV_HASH.to_owned(),
+                    entry_hash: format!("unrelated-{seq}"),
+                    pqc_key_id: None,
+                    pqc_algorithm: None,
+                    pqc_signature_b64: None,
+                });
+            }
+            for (r, run_id) in run_ids.iter().enumerate() {
+                let started_at =
+                    base_ts + jiff::SignedDuration::from_secs(i64::try_from(r * 60).expect("i64"));
+                let finished_at = started_at + jiff::SignedDuration::from_secs(30);
+                for (occurred_at, action, metadata) in [
+                    (
+                        started_at,
+                        "run.start",
+                        json!({ "pipeline_id": pipeline.id.to_string(), "partition_count": PARTITIONS_PER_RUN }),
+                    ),
+                    (
+                        finished_at,
+                        "run.commit",
+                        json!({ "pipeline_id": pipeline.id.to_string(), "rows_out": 1_000 }),
+                    ),
+                ] {
+                    let seq = u64::try_from(log.entries.len() + 1).expect("seq");
+                    log.push(AuditEntry {
+                        seq,
+                        id: Uuid::new_v4(),
+                        occurred_at,
+                        actor_id: Some(op.id()),
+                        actor_role: "operator".to_owned(),
+                        action: action.to_owned(),
+                        resource_kind: "run".to_owned(),
+                        resource_id: run_id.to_string(),
+                        metadata,
+                        prev_hash: GENESIS_PREV_HASH.to_owned(),
+                        entry_hash: format!("run-{seq}"),
+                        pqc_key_id: None,
+                        pqc_algorithm: None,
+                        pqc_signature_b64: None,
+                    });
+                }
+            }
+        }
+
+        // Verify `by_pipeline_id` excludes the 5,000 unrelated audit entries.
+        {
+            let log = store.audit_read().expect("audit read");
+            let pipe_indices = log
+                .by_pipeline_id
+                .get(&pipeline.id)
+                .expect("pipeline indexed");
+            assert_eq!(pipe_indices.len(), 1 + HISTORICAL_RUNS * 2);
+        }
+
+        // Paginated Run query returns only the top 10 newest events with hydrated partition stats.
+        let run_page = store
+            .get_pipeline_timeline(
+                pipeline.id,
+                PipelineTimelineParams {
+                    event_types: Some(vec![PipelineTimelineCategory::Run]),
+                    from: None,
+                    to: None,
+                    limit: Some(10),
+                    offset: Some(0),
+                },
+            )
+            .await
+            .expect("run page");
+        assert_eq!(
+            run_page.total,
+            u64::try_from(HISTORICAL_RUNS * 2).expect("u64")
+        );
+        assert_eq!(run_page.items.len(), 10);
+        assert!(run_page.has_more);
+        assert_eq!(run_page.items[0].action, "run.commit");
+        assert_eq!(
+            run_page.items[0].run_id,
+            Some(*run_ids.last().expect("last"))
+        );
+        assert_eq!(run_page.items[0].metadata["tables_total"], 4);
+        assert_eq!(run_page.items[0].metadata["duration_secs"], 30);
+        assert_eq!(run_page.items[0].actor_display, "lin-op");
+
+        // ConfigSchedule query skips all 200 runs / 4,000 partitions and 5,000 unrelated audits.
+        let config_page = store
+            .get_pipeline_timeline(
+                pipeline.id,
+                PipelineTimelineParams {
+                    event_types: Some(vec![PipelineTimelineCategory::ConfigSchedule]),
+                    from: None,
+                    to: None,
+                    limit: Some(10),
+                    offset: Some(0),
+                },
+            )
+            .await
+            .expect("config page");
+        assert_eq!(config_page.total, 1);
+        assert_eq!(config_page.items.len(), 1);
+        assert!(!config_page.has_more);
+        assert_eq!(config_page.items[0].action, "pipeline.create");
     }
 }
