@@ -28,9 +28,11 @@ Arrow `RecordBatch`es with seven de-identification techniques:
    leaf transforms (`ColumnRule::JsonMask` / `ColumnRule::XmlMask`) with configurable
    `ParseErrorFallback` handling, a per-document traversal step cap of
    `MAX_PATH_TRAVERSAL_STEPS` (`100_000`, re-exported from `lib.rs`) that aborts with
-   `DeidError::TraversalBudgetExceeded` when exceeded, and XML `ColumnRule::Drop` semantics where
+   `DeidError::TraversalBudgetExceeded` when exceeded, XML `ColumnRule::Drop` semantics where
    dropping the root element emits Arrow `NULL` (`DocumentMaskOutcome::Dropped`) and `text()` drops
-   remove `Text` and `CData` children.
+   remove `Text` and `CData` children, and mutation tracking that skips re-serialization
+   (`DocumentMaskOutcome::Unmodified`) and emits original formatting verbatim when no rule mutates
+   the parsed document.
 6. **Character-Class Scrambling** (`character_scramble.rs`): `character_scramble_array` and
    `character_scramble_str` replace ASCII and Unicode letters with letters and digits with digits
    while preserving punctuation, whitespace, and symbols (with optional case preservation via
