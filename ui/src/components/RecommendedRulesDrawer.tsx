@@ -1,5 +1,16 @@
 import { memo, useCallback, useId, useMemo, useRef, useState } from 'react';
-import { ArrowRight, ChevronDown, ChevronUp, Eye, Loader2, Lock, Sparkles, X } from 'lucide-react';
+import {
+  AlertCircle,
+  ArrowRight,
+  ChevronDown,
+  ChevronUp,
+  Eye,
+  Loader2,
+  Lock,
+  Sparkles,
+  X,
+} from 'lucide-react';
+import { errorMessage } from '../api/client';
 import { previewPolicyColumns, useKeys } from '../api/hooks';
 import type {
   ClassificationLabel,
@@ -17,66 +28,28 @@ import type {
 } from '../api/types';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useSession } from '../context/SessionContext';
+import {
+  formatLowerEnvBlockedHint,
+  getLowerEnvForbiddenActions,
+  getLowerEnvRecommendedSafeAction,
+  getPresetLowerEnvBlockReason,
+  isLowerEnvActionForbidden,
+} from '../lib/lowerEnvGuardrails';
+import { POLICY_COLUMN_ACTIONS } from '../lib/policyJson';
 import { formatColumnAction } from '../lib/presentation';
 import { formatRbacRequirement } from '../lib/rbacGuidance';
 import { actionSupportsKeyName } from '../lib/transformParams';
 import { ActionButton, Checkbox, OutlinedButton, Select, TextInput } from './FormControls';
 import { LoadingStatus } from './LiveStatusRegion';
+import { QueryErrorBanner } from './QueryErrorBanner';
 import { SlideOverDrawer } from './SlideOverDrawer';
 import { ScrollableRegion } from './ScrollableRegion';
 import { ClassificationBadge } from './StatusBadge';
 import { VirtualizedList } from './VirtualizedList';
 
-const PROTECTIVE_ACTIONS: readonly ColumnAction[] = [
-  'tokenize',
-  'fake',
-  'date_shift',
-  'generalize',
-  'redact',
-  'null',
-  'drop',
-];
-
-/**
- * Mirrors `is_lower_env_action_forbidden` in `crates/unbak-server/src/store.rs`
- * and `enforce_lower_env_rule` in `crates/unbak-policy/src/compiler.rs`.
- */
-function isLowerEnvActionForbidden(
-  environment: PolicyEnvironment,
-  label: ClassificationLabel,
-  action: ColumnAction,
-): boolean {
-  if (environment !== 'lower-env') return false;
-  switch (label) {
-    case 'phi.direct':
-    case 'free_text_possible_phi':
-      return action === 'keep' || action === 'cast' || action === 'generalize';
-    case 'secret':
-      return (
-        action === 'keep' || action === 'cast' || action === 'redact' || action === 'generalize'
-      );
-    case 'phi.quasi':
-    case 'pii':
-    case 'confidential':
-    case 'public':
-      return false;
-    default: {
-      const _exhaustive: never = label;
-      return _exhaustive;
-    }
-  }
-}
-
-function resolveSafeRecommendedAction(
-  environment: PolicyEnvironment,
-  label: ClassificationLabel,
-  candidate: ColumnAction,
-): ColumnAction {
-  if (!isLowerEnvActionForbidden(environment, label, candidate)) {
-    return candidate;
-  }
-  return label === 'secret' ? 'drop' : 'tokenize';
-}
+const PROTECTIVE_ACTIONS: readonly ColumnAction[] = POLICY_COLUMN_ACTIONS.filter(
+  (action) => action !== 'keep',
+);
 
 const GROUP_HEADER_ESTIMATE_PX = 48;
 const SUBSEQUENT_GROUP_HEADER_ESTIMATE_PX = 64;
@@ -195,11 +168,13 @@ const RecommendationGroupHeaderRow = memo(function RecommendationGroupHeaderRow(
   onToggleExpanded,
 }: RecommendationGroupHeaderRowProps) {
   const showAttachedRows = isExpanded && hasItems;
-  const safeGroupAction = resolveSafeRecommendedAction(
+  const safeGroupAction = isLowerEnvActionForbidden(
     environment,
     group.label,
     group.recommended_action,
-  );
+  )
+    ? getLowerEnvRecommendedSafeAction(group.label)
+    : group.recommended_action;
 
   return (
     <div className={isFirstGroup ? '' : 'pt-4'}>
@@ -263,7 +238,10 @@ interface RecommendationItemRowProps {
   preview: PreviewEntry | undefined;
   disabled: boolean;
   canReadKeys: boolean;
+  keysLoading: boolean;
+  hasKeysError: boolean;
   canPreview: boolean;
+  presetBlockReason: string | null;
   tokenizationKeys: readonly SecretRef[];
   onToggleChecked: (key: string) => void;
   onActionChange: (key: string, nextAction: ColumnAction) => void;
@@ -286,13 +264,27 @@ const RecommendationItemRow = memo(function RecommendationItemRow({
   preview,
   disabled,
   canReadKeys,
+  keysLoading,
+  hasKeysError,
   canPreview,
+  presetBlockReason,
   tokenizationKeys,
   onToggleChecked,
   onActionChange,
   onKeyChange,
   onLoadPreview,
 }: RecommendationItemRowProps) {
+  const blockedHint = formatLowerEnvBlockedHint(
+    getLowerEnvForbiddenActions(environment, item.label),
+  );
+  const manualKeyHint = !canReadKeys
+    ? 'Manual entry while key list is unavailable'
+    : hasKeysError
+      ? 'Manual entry while key list is unavailable'
+      : keysLoading
+        ? 'Loading key list… You can enter a key name manually.'
+        : null;
+
   return (
     <div
       data-testid={`recommendation-row-${rowKey}`}
@@ -325,7 +317,9 @@ const RecommendationItemRow = memo(function RecommendationItemRow({
                   data-testid={`recommendation-preset-badge-${rowKey}`}
                   className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium ${
                     action === item.recommended_action
-                      ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                      ? presetBlockReason
+                        ? 'border-rose-200 bg-rose-50 text-rose-800'
+                        : 'border-emerald-200 bg-emerald-50 text-emerald-800'
                       : 'border-slate-200 bg-slate-100 text-slate-600 line-through'
                   }`}
                 >
@@ -341,7 +335,7 @@ const RecommendationItemRow = memo(function RecommendationItemRow({
           value={action}
           disabled={disabled}
           onChange={(e) => onActionChange(rowKey, e.target.value as ColumnAction)}
-          className="shrink-0 w-36 text-xs py-1 px-2"
+          className="shrink-0 w-40 text-xs py-1 px-2"
         >
           {PROTECTIVE_ACTIONS.map((opt) => {
             const blocked = isLowerEnvActionForbidden(environment, item.label, opt);
@@ -364,43 +358,68 @@ const RecommendationItemRow = memo(function RecommendationItemRow({
         </p>
       )}
 
+      {blockedHint && (
+        <p
+          data-testid={`recommendation-blocked-hint-${rowKey}`}
+          className="ml-6 text-[11px] leading-snug text-slate-500"
+        >
+          {blockedHint}
+        </p>
+      )}
+
+      {presetBlockReason && (
+        <div
+          role="alert"
+          data-testid={`recommendation-preset-block-${rowKey}`}
+          className="ml-6 flex items-start gap-2 rounded border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] text-rose-800"
+        >
+          <AlertCircle className="h-3.5 w-3.5 shrink-0 mt-0.5 text-rose-600" aria-hidden="true" />
+          <span>{presetBlockReason} Choose another action or uncheck this row to apply.</span>
+        </div>
+      )}
+
       {actionSupportsKeyName(action) && (
-        <div className="ml-6 flex items-center gap-2">
-          <label
-            htmlFor={`rec-key-${rowKey}`}
-            className="text-xs font-medium text-slate-600 shrink-0"
-          >
-            Key:
-          </label>
-          {canReadKeys && tokenizationKeys.length > 0 ? (
-            <Select
-              id={`rec-key-${rowKey}`}
-              aria-label={`Tokenization key for ${rowKey}`}
-              value={tokenKey}
-              disabled={disabled}
-              onChange={(e) => onKeyChange(rowKey, e.target.value)}
-              className="flex-1 font-mono text-xs py-1 px-2"
+        <div className="ml-6 space-y-1">
+          <div className="flex items-center gap-2">
+            <label
+              htmlFor={`rec-key-${rowKey}`}
+              className="text-xs font-medium text-slate-600 shrink-0"
             >
-              <option value="">Default key</option>
-              {tokenKey && !tokenizationKeys.some((k) => k.name === tokenKey) && (
-                <option value={tokenKey}>{tokenKey}</option>
-              )}
-              {tokenizationKeys.map((k) => (
-                <option key={k.id} value={k.name}>
-                  {k.name}
-                </option>
-              ))}
-            </Select>
-          ) : (
-            <TextInput
-              id={`rec-key-${rowKey}`}
-              aria-label={`Tokenization key for ${rowKey}`}
-              value={tokenKey}
-              disabled={disabled}
-              placeholder="Key name (e.g. patient-token-key)"
-              onChange={(e) => onKeyChange(rowKey, e.target.value)}
-              className="flex-1 rounded-md font-mono text-xs py-1 px-2"
-            />
+              Key:
+            </label>
+            {canReadKeys && tokenizationKeys.length > 0 ? (
+              <Select
+                id={`rec-key-${rowKey}`}
+                aria-label={`Tokenization key for ${rowKey}`}
+                value={tokenKey}
+                disabled={disabled}
+                onChange={(e) => onKeyChange(rowKey, e.target.value)}
+                className="flex-1 font-mono text-xs py-1 px-2"
+              >
+                <option value="">Default key</option>
+                {tokenKey && !tokenizationKeys.some((k) => k.name === tokenKey) && (
+                  <option value={tokenKey}>{tokenKey}</option>
+                )}
+                {tokenizationKeys.map((k) => (
+                  <option key={k.id} value={k.name}>
+                    {k.name}
+                  </option>
+                ))}
+              </Select>
+            ) : (
+              <TextInput
+                id={`rec-key-${rowKey}`}
+                aria-label={`Tokenization key for ${rowKey}`}
+                value={tokenKey}
+                disabled={disabled}
+                placeholder="Key name (e.g. patient-token-key)"
+                onChange={(e) => onKeyChange(rowKey, e.target.value)}
+                className="flex-1 rounded-md font-mono text-xs py-1 px-2"
+              />
+            )}
+          </div>
+          {!(canReadKeys && tokenizationKeys.length > 0) && manualKeyHint && (
+            <p className="text-[11px] text-slate-500">{manualKeyHint}</p>
           )}
         </div>
       )}
@@ -430,9 +449,13 @@ const RecommendationItemRow = memo(function RecommendationItemRow({
             ) : preview.error ? (
               <div
                 role="alert"
-                className="rounded border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] text-rose-800"
+                className="flex items-start gap-2 rounded border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] text-rose-800"
               >
-                {preview.error}
+                <AlertCircle
+                  className="h-3.5 w-3.5 shrink-0 mt-0.5 text-rose-600"
+                  aria-hidden="true"
+                />
+                <span className="wrap-break-word">{preview.error}</span>
               </div>
             ) : preview.dropped ? (
               <div
@@ -491,6 +514,13 @@ function RecommendedRulesDrawerContent({
   const { hasPermission } = useSession();
   const canReadKeys = hasPermission('keys:read');
   const keysQuery = useKeys(canReadKeys);
+  const keysLoading = canReadKeys && keysQuery.isLoading;
+  const keysError = canReadKeys ? keysQuery.error : null;
+  const keysFetching = canReadKeys && keysQuery.isFetching;
+  const hasKeysError = Boolean(keysError);
+  const handleRetryKeys = useCallback(() => {
+    void keysQuery.refetch();
+  }, [keysQuery]);
   const tokenizationKeys = useMemo(
     () => (keysQuery.data ?? []).filter((k) => k.purpose === 'tokenization'),
     [keysQuery.data],
@@ -753,17 +783,19 @@ function RecommendedRulesDrawerContent({
         } else {
           announce(`No sample rows available for preview for ${key}.`);
         }
-      } catch {
+      } catch (err) {
         if (previewRequestSeqRef.current[key] !== requestSeq) return;
+        const message = errorMessage(err, 'Preview unavailable for this column.');
         setPreviews((prev) => ({
           ...prev,
           [key]: {
             loading: false,
             pair: null,
             dropped: false,
-            error: 'Preview unavailable for this column.',
+            error: message,
           },
         }));
+        announce(`Masked preview failed for ${key}: ${message}`);
       } finally {
         if (previewRequestSeqRef.current[key] === requestSeq) {
           loadingPreviewKeysRef.current.delete(key);
@@ -777,21 +809,53 @@ function RecommendedRulesDrawerContent({
     () => allItems.filter((item) => checkedKeys.has(itemKey(item))),
     [allItems, checkedKeys],
   );
+  const resolveEffectiveAction = useCallback(
+    (item: RecommendedColumnRule, key: string): ColumnAction => {
+      const candidate = actionOverrides[key] ?? item.recommended_action;
+      return isLowerEnvActionForbidden(policy.environment, item.label, candidate)
+        ? getLowerEnvRecommendedSafeAction(item.label)
+        : candidate;
+    },
+    [actionOverrides, policy.environment],
+  );
+  const getActivePresetBlockReason = useCallback(
+    (item: RecommendedColumnRule, action: ColumnAction): string | null => {
+      if (!item.recommended_preset_id || action !== item.recommended_action) {
+        return null;
+      }
+      return getPresetLowerEnvBlockReason(policy.environment, item.label, {
+        action: item.recommended_action,
+        transform_params: item.recommended_transform_params ?? null,
+      });
+    },
+    [policy.environment],
+  );
+  const blockedSelectedPresetCount = useMemo(() => {
+    let count = 0;
+    for (const item of selectedItems) {
+      const key = itemKey(item);
+      const action = resolveEffectiveAction(item, key);
+      if (getActivePresetBlockReason(item, action)) {
+        count += 1;
+      }
+    }
+    return count;
+  }, [getActivePresetBlockReason, resolveEffectiveAction, selectedItems]);
   const selectedCount = selectedItems.length;
   const totalCount = allItems.length;
-  const canApply = canAuthor && editable && !isSyncing && selectedCount > 0;
+  const canApply =
+    canAuthor && editable && !isSyncing && selectedCount > 0 && blockedSelectedPresetCount === 0;
 
   const handleApply = () => {
     if (!canApply) return;
     const rules: AppliedRecommendedRule[] = [];
     for (const item of selectedItems) {
       const key = itemKey(item);
-      const action = resolveSafeRecommendedAction(
-        policy.environment,
-        item.label,
-        actionOverrides[key] ?? item.recommended_action,
-      );
+      const action = resolveEffectiveAction(item, key);
       if (isLowerEnvActionForbidden(policy.environment, item.label, action)) {
+        continue;
+      }
+      if (getActivePresetBlockReason(item, action)) {
         continue;
       }
       const presetStillActive =
@@ -860,11 +924,8 @@ function RecommendedRulesDrawerContent({
       }
 
       const { item, rowKey, isLastInGroup } = row;
-      const action = resolveSafeRecommendedAction(
-        policy.environment,
-        item.label,
-        actionOverrides[rowKey] ?? item.recommended_action,
-      );
+      const action = resolveEffectiveAction(item, rowKey);
+      const presetBlockReason = getActivePresetBlockReason(item, action);
       const defaultItemKey =
         item.recommended_preset_id &&
         action === item.recommended_action &&
@@ -887,7 +948,10 @@ function RecommendedRulesDrawerContent({
           preview={previews[rowKey]}
           disabled={controlsDisabled}
           canReadKeys={canReadKeys}
+          keysLoading={keysLoading}
+          hasKeysError={hasKeysError}
           canPreview={canPreview}
+          presetBlockReason={presetBlockReason}
           tokenizationKeys={tokenizationKeys}
           onToggleChecked={toggleItemChecked}
           onActionChange={handleActionChange}
@@ -897,19 +961,22 @@ function RecommendedRulesDrawerContent({
       );
     },
     [
-      actionOverrides,
       canPreview,
       canReadKeys,
       checkedKeys,
       controlsDisabled,
       defaultTokenKey,
+      getActivePresetBlockReason,
       groupSelectionByLabel,
       handleActionChange,
       handleKeyChange,
       handleLoadPreview,
+      hasKeysError,
       keyOverrides,
+      keysLoading,
       policy.environment,
       previews,
+      resolveEffectiveAction,
       toggleGroupChecked,
       toggleGroupExpanded,
       toggleItemChecked,
@@ -994,6 +1061,34 @@ function RecommendedRulesDrawerContent({
             <span>Updating coverage… Apply is disabled until coverage finishes updating.</span>
           </div>
         )}
+
+        {keysLoading && (
+          <LoadingStatus
+            testId="recommended-rules-keys-loading"
+            className="border-b border-slate-200 bg-slate-50 px-5 py-2.5 text-xs text-slate-700 flex items-center gap-2"
+          >
+            <Loader2
+              className="h-3.5 w-3.5 animate-spin shrink-0 text-slate-600"
+              aria-hidden="true"
+            />
+            <span>Loading tokenization keys…</span>
+          </LoadingStatus>
+        )}
+
+        {keysError && (
+          <QueryErrorBanner
+            tone="warning"
+            compact
+            error={keysError}
+            title="Could not load tokenization keys"
+            fallback="Enter a key name manually or retry."
+            onRetry={handleRetryKeys}
+            isRetrying={keysFetching}
+            returnFocusRef={closeBtnRef}
+            testId="recommended-rules-keys-error"
+            className="rounded-none border-x-0 border-t-0 px-5 py-2.5"
+          />
+        )}
       </div>
 
       {/* Body */}
@@ -1035,7 +1130,13 @@ function RecommendedRulesDrawerContent({
           </OutlinedButton>
           <ActionButton
             disabled={!canApply}
-            disabledReason={isSyncing ? 'Waiting for coverage to finish updating' : undefined}
+            disabledReason={
+              isSyncing
+                ? 'Waiting for coverage to finish updating'
+                : blockedSelectedPresetCount > 0
+                  ? 'Resolve or uncheck presets blocked by lower-env guardrails before applying'
+                  : undefined
+            }
             onClick={handleApply}
             data-testid="recommended-rules-apply-btn"
             className="rounded-lg px-4 py-2 text-xs font-semibold tabular-nums"

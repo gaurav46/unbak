@@ -311,6 +311,35 @@ fn resolve_column_recommendation(
         };
     }
 
+    if matches!(environment, PolicyEnvironment::LowerEnv)
+        && let Some(params) = preset.transform_params.as_ref()
+        && let Err(err) = crate::store::validate_transform_params(
+            preset.action,
+            params,
+            Some(environment),
+            Some(label),
+            &format!("preset `{}`", preset.name),
+        )
+    {
+        let reason = match err {
+            crate::error::ServerError::Validation(msg) => msg,
+            other => other.to_string(),
+        };
+        return ResolvedRecommendation {
+            action: fallback_action,
+            key_name: None,
+            transform_params: None,
+            preset_id: None,
+            preset_name: None,
+            rationale: format!(
+                "custom rule `{rule_id}` bound preset `{}` (`{}`) violates lower-env guardrails for {} ({reason}); fell back to {fallback_rationale}",
+                preset.name,
+                preset.action.as_str(),
+                label.as_str()
+            ),
+        };
+    }
+
     let key_suffix = preset
         .key_name
         .as_deref()
@@ -3758,6 +3787,233 @@ mod tests {
         assert_eq!(
             prod_forbidden.recommended_preset_name.as_deref(),
             Some("Generalize Only")
+        );
+    }
+
+    #[test]
+    fn lower_env_bound_preset_parameterized_violations_fall_back_safely_with_rationale() {
+        use crate::models::{CatalogColumnDto, ParseErrorFallback, PathRuleParam, PolicyTableRule};
+        use jiff::Timestamp;
+        use unbak_classify::{ColumnRule, SensitivityLabel};
+
+        let policy_id = Uuid::new_v4();
+        let snapshot_id = Uuid::new_v4();
+        let col_redact_id = Uuid::new_v4();
+        let col_json_id = Uuid::new_v4();
+
+        let unsafe_redact_preset_id = Uuid::new_v4();
+        let unsafe_json_preset_id = Uuid::new_v4();
+
+        let transform_presets = vec![
+            TransformPresetRecord {
+                id: unsafe_redact_preset_id,
+                name: "Wide Redact".to_owned(),
+                description: "Keeps 6 trailing characters".to_owned(),
+                action: ColumnAction::Redact,
+                key_name: None,
+                transform_params: Some(TransformParams {
+                    keep_last: Some(6),
+                    ..TransformParams::default()
+                }),
+                built_in: false,
+                created_by: None,
+                updated_by: None,
+                created_at: Timestamp::UNIX_EPOCH,
+                updated_at: Timestamp::UNIX_EPOCH,
+            },
+            TransformPresetRecord {
+                id: unsafe_json_preset_id,
+                name: "Permissive JSON Mask".to_owned(),
+                description: "Keeps unparseable JSON payloads".to_owned(),
+                action: ColumnAction::JsonMask,
+                key_name: None,
+                transform_params: Some(TransformParams {
+                    path_rules: Some(vec![PathRuleParam {
+                        path: "$.patient.ssn".to_owned(),
+                        action: ColumnAction::Redact,
+                        key_name: None,
+                        transform_params: None,
+                    }]),
+                    on_parse_error: Some(ParseErrorFallback::Keep),
+                    ..TransformParams::default()
+                }),
+                built_in: false,
+                created_by: None,
+                updated_by: None,
+                created_at: Timestamp::UNIX_EPOCH,
+                updated_at: Timestamp::UNIX_EPOCH,
+            },
+        ];
+
+        let custom_rule_packs = vec![ClassificationRulePackRecord {
+            id: Uuid::new_v4(),
+            name: "param-guardrails".to_owned(),
+            version: "1.0.0".to_owned(),
+            description: "Custom rules with parameterized presets".to_owned(),
+            enabled: true,
+            built_in: false,
+            rules: vec![
+                ColumnRule {
+                    id: "custom.wide_redact".to_owned(),
+                    description: "Wide redact rule".to_owned(),
+                    label: SensitivityLabel::PhiDirect,
+                    name_pattern: "wide_redact_col".to_owned(),
+                    preferred_types: Vec::new(),
+                    required_types: Vec::new(),
+                    base_score: 0.9,
+                    type_match_bonus: 0.0,
+                    recommended_preset_id: Some(unsafe_redact_preset_id.to_string()),
+                },
+                ColumnRule {
+                    id: "custom.permissive_json".to_owned(),
+                    description: "Permissive JSON rule".to_owned(),
+                    label: SensitivityLabel::PhiDirect,
+                    name_pattern: "payload_json".to_owned(),
+                    preferred_types: Vec::new(),
+                    required_types: Vec::new(),
+                    base_score: 0.9,
+                    type_match_bonus: 0.0,
+                    recommended_preset_id: Some(unsafe_json_preset_id.to_string()),
+                },
+            ],
+            created_by: None,
+            updated_by: None,
+            created_at: Timestamp::UNIX_EPOCH,
+            updated_at: Timestamp::UNIX_EPOCH,
+        }];
+
+        let make_col = |id: Uuid, name: &str, ordinal: u32| CatalogColumnDto {
+            id,
+            name: name.to_owned(),
+            ordinal,
+            native_type: "nvarchar".to_owned(),
+            logical_type: "Utf8".to_owned(),
+            nullable: false,
+            is_primary_key: false,
+            classification_label: None,
+            description: None,
+            unsupported_reason: None,
+        };
+
+        let catalog_tables = vec![CatalogTableDto {
+            id: Uuid::new_v4(),
+            schema_name: "dbo".to_owned(),
+            table_name: "Patients".to_owned(),
+            primary_key: Vec::new(),
+            estimated_rows: Some(100),
+            estimated_bytes: None,
+            description: None,
+            columns: vec![
+                make_col(col_redact_id, "wide_redact_col", 0),
+                make_col(col_json_id, "payload_json", 1),
+            ],
+            foreign_keys: Vec::new(),
+        }];
+
+        let make_suggestion =
+            |col_id: Uuid, col_name: &str, detector: &str| ClassificationSuggestion {
+                id: Uuid::new_v4(),
+                snapshot_id,
+                column_id: col_id,
+                table_ref: "dbo.Patients".to_owned(),
+                column_name: col_name.to_owned(),
+                suggested_label: ClassificationLabel::PhiDirect,
+                recommended_action: "tokenize_or_fake".to_owned(),
+                detector: detector.to_owned(),
+                score: 0.95,
+                match_rate: Some(1.0),
+                evidence_hash: "hash".to_owned(),
+                masked_samples: Vec::new(),
+                status: SuggestionStatus::Pending,
+                approved_classification: None,
+            };
+
+        let suggestions = vec![
+            make_suggestion(col_redact_id, "wide_redact_col", "custom.wide_redact"),
+            make_suggestion(col_json_id, "payload_json", "custom.permissive_json"),
+        ];
+
+        let definition = PolicyDefinition {
+            tables: vec![PolicyTableRule {
+                schema_name: "dbo".to_owned(),
+                table_name: "Patients".to_owned(),
+                mode: crate::models::TableMode::DeIdentify,
+                entity_type: None,
+                entity_key_column: None,
+                columns: Vec::new(),
+                rows: Vec::new(),
+            }],
+            subsetting: None,
+        };
+
+        // In lower-env, both parameterized violations must fall back to safe `tokenize` with clear rationale.
+        let lower_summary = compute_policy_privacy_summary(&PolicyPrivacySummaryInput {
+            policy_id,
+            snapshot_id: Some(snapshot_id),
+            environment: PolicyEnvironment::LowerEnv,
+            definition: &definition,
+            catalog_tables: &catalog_tables,
+            approved_labels: &BTreeMap::new(),
+            suggestions: &suggestions,
+            custom_rule_packs: &custom_rule_packs,
+            transform_presets: &transform_presets,
+        });
+
+        let by_col: BTreeMap<&str, &RecommendedColumnRule> = lower_summary.recommendation_groups[0]
+            .items
+            .iter()
+            .map(|item| (item.column_name.as_str(), item))
+            .collect();
+
+        let redact_rec = by_col["wide_redact_col"];
+        assert_eq!(redact_rec.recommended_action, ColumnAction::Tokenize);
+        assert_eq!(redact_rec.recommended_preset_id, None);
+        assert_eq!(redact_rec.recommended_transform_params, None);
+        assert!(redact_rec.rationale.contains("Wide Redact"));
+        assert!(redact_rec.rationale.contains("keep_last > 4"));
+        assert!(redact_rec.rationale.contains("fell back to"));
+
+        let json_rec = by_col["payload_json"];
+        assert_eq!(json_rec.recommended_action, ColumnAction::Tokenize);
+        assert_eq!(json_rec.recommended_preset_id, None);
+        assert_eq!(json_rec.recommended_transform_params, None);
+        assert!(json_rec.rationale.contains("Permissive JSON Mask"));
+        assert!(json_rec.rationale.contains("lower-env"));
+        assert!(json_rec.rationale.contains("fell back to"));
+
+        // In prod-analytics, both bound presets remain permitted.
+        let prod_summary = compute_policy_privacy_summary(&PolicyPrivacySummaryInput {
+            policy_id,
+            snapshot_id: Some(snapshot_id),
+            environment: PolicyEnvironment::ProdAnalytics,
+            definition: &definition,
+            catalog_tables: &catalog_tables,
+            approved_labels: &BTreeMap::new(),
+            suggestions: &suggestions,
+            custom_rule_packs: &custom_rule_packs,
+            transform_presets: &transform_presets,
+        });
+        let prod_by_col: BTreeMap<&str, &RecommendedColumnRule> = prod_summary
+            .recommendation_groups[0]
+            .items
+            .iter()
+            .map(|item| (item.column_name.as_str(), item))
+            .collect();
+        assert_eq!(
+            prod_by_col["wide_redact_col"].recommended_action,
+            ColumnAction::Redact
+        );
+        assert_eq!(
+            prod_by_col["wide_redact_col"].recommended_preset_id,
+            Some(unsafe_redact_preset_id)
+        );
+        assert_eq!(
+            prod_by_col["payload_json"].recommended_action,
+            ColumnAction::JsonMask
+        );
+        assert_eq!(
+            prod_by_col["payload_json"].recommended_preset_id,
+            Some(unsafe_json_preset_id)
         );
     }
 }

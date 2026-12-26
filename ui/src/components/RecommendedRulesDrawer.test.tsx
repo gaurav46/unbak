@@ -993,4 +993,348 @@ describe('RecommendedRulesDrawer', () => {
       },
     ]);
   });
+
+  it('displays exact action labels for all non-keep bound preset actions without falling back to Tokenize', () => {
+    const presetCases = [
+      { col: 'col_scramble', action: 'character_scramble', label: 'Character Scramble' },
+      { col: 'col_constant', action: 'constant', label: 'Constant' },
+      { col: 'col_noise', action: 'noise', label: 'Noise' },
+      { col: 'col_custom_cat', action: 'custom_categorical', label: 'Custom Categorical' },
+      { col: 'col_json', action: 'json_mask', label: 'JSON Mask' },
+      { col: 'col_xml', action: 'xml_mask', label: 'XML Mask' },
+      { col: 'col_regex', action: 'regex_mask', label: 'Regex Mask' },
+    ] as const;
+
+    const customActionSummary: PolicyPrivacySummaryResponse = {
+      ...SAMPLE_SUMMARY,
+      environment: 'prod-analytics',
+      total_columns: presetCases.length,
+      at_risk_columns: presetCases.length,
+      total_recommendations: presetCases.length,
+      recommendation_groups: [
+        {
+          label: 'pii',
+          column_count: presetCases.length,
+          recommended_action: 'json_mask',
+          v1_action: 'tokenize_or_fake',
+          items: presetCases.map((entry, idx) => ({
+            schema_name: 'dbo',
+            table_name: 'Records',
+            table_ref: 'dbo.Records',
+            column_name: entry.col,
+            logical_type: 'utf8',
+            label: 'pii',
+            label_source: 'approved',
+            current_action: 'keep',
+            recommended_action: entry.action,
+            recommended_preset_id: `00000000-0000-0000-0000-00000000000${idx + 1}`,
+            recommended_preset_name: `Preset ${entry.label}`,
+            v1_action: 'tokenize_or_fake',
+            rationale: `Bound preset applies ${entry.action}`,
+            confidence_score: 0.95,
+            detector: `custom.${entry.action}`,
+          })),
+        },
+      ],
+    };
+
+    renderDrawer({
+      policy: { ...SAMPLE_POLICY, environment: 'prod-analytics' },
+      summary: customActionSummary,
+    });
+
+    for (const entry of presetCases) {
+      const select = screen.getByLabelText<HTMLSelectElement>(
+        `Recommended action for dbo.Records.${entry.col}`,
+      );
+      expect(select.value).toBe(entry.action);
+      expect(select.selectedOptions[0]?.textContent).toBe(entry.label);
+    }
+  });
+
+  it('disables noise and categorical in lower-env for phi.direct, free_text_possible_phi, and secret rows and shows blocked hint', () => {
+    const guardrailSummary: PolicyPrivacySummaryResponse = {
+      ...SAMPLE_SUMMARY,
+      total_columns: 3,
+      at_risk_columns: 3,
+      total_recommendations: 3,
+      recommendation_groups: [
+        {
+          label: 'phi.direct',
+          column_count: 1,
+          recommended_action: 'tokenize',
+          v1_action: 'tokenize',
+          items: [
+            {
+              schema_name: 'dbo',
+              table_name: 'Patients',
+              table_ref: 'dbo.Patients',
+              column_name: 'mrn',
+              logical_type: 'utf8',
+              label: 'phi.direct',
+              label_source: 'approved',
+              current_action: 'keep',
+              recommended_action: 'tokenize',
+              v1_action: 'tokenize',
+              rationale: 'Direct PHI',
+              confidence_score: 0.99,
+              detector: 'mrn_pattern',
+            },
+          ],
+        },
+        {
+          label: 'free_text_possible_phi',
+          column_count: 1,
+          recommended_action: 'drop',
+          v1_action: 'drop',
+          items: [
+            {
+              schema_name: 'dbo',
+              table_name: 'Notes',
+              table_ref: 'dbo.Notes',
+              column_name: 'clinical_summary',
+              logical_type: 'utf8',
+              label: 'free_text_possible_phi',
+              label_source: 'approved',
+              current_action: 'keep',
+              recommended_action: 'drop',
+              v1_action: 'drop',
+              rationale: 'Free text',
+              confidence_score: 0.92,
+              detector: 'free_text',
+            },
+          ],
+        },
+        {
+          label: 'secret',
+          column_count: 1,
+          recommended_action: 'drop',
+          v1_action: 'drop',
+          items: [
+            {
+              schema_name: 'dbo',
+              table_name: 'Secrets',
+              table_ref: 'dbo.Secrets',
+              column_name: 'api_key',
+              logical_type: 'utf8',
+              label: 'secret',
+              label_source: 'approved',
+              current_action: 'keep',
+              recommended_action: 'drop',
+              v1_action: 'drop',
+              rationale: 'Secret',
+              confidence_score: 0.98,
+              detector: 'secret_key',
+            },
+          ],
+        },
+      ],
+    };
+
+    renderDrawer({ summary: guardrailSummary });
+
+    for (const colRef of [
+      'dbo.Patients.mrn',
+      'dbo.Notes.clinical_summary',
+      'dbo.Secrets.api_key',
+    ]) {
+      const select = screen.getByLabelText(`Recommended action for ${colRef}`);
+      expect(
+        within(select).getByRole('option', { name: 'Noise (blocked in lower-env)' }),
+      ).toBeDisabled();
+      expect(
+        within(select).getByRole('option', { name: 'Categorical (blocked in lower-env)' }),
+      ).toBeDisabled();
+      expect(screen.getByTestId(`recommendation-blocked-hint-${colRef}`)).toHaveTextContent(
+        /Blocked in lower-env:.*noise.*categorical/,
+      );
+    }
+  });
+
+  it('blocks applying an active preset that violates lower-env parameterized guardrails until changed or unchecked', async () => {
+    const user = userEvent.setup();
+    const onApplyRules = vi.fn();
+
+    const blockedPresetSummary: PolicyPrivacySummaryResponse = {
+      ...SAMPLE_SUMMARY,
+      total_columns: 1,
+      at_risk_columns: 1,
+      total_recommendations: 1,
+      recommendation_groups: [
+        {
+          label: 'phi.direct',
+          column_count: 1,
+          recommended_action: 'redact',
+          v1_action: 'tokenize_or_fake',
+          items: [
+            {
+              schema_name: 'dbo',
+              table_name: 'Patients',
+              table_ref: 'dbo.Patients',
+              column_name: 'mrn',
+              logical_type: 'utf8',
+              label: 'phi.direct',
+              label_source: 'approved',
+              current_action: 'keep',
+              recommended_action: 'redact',
+              recommended_transform_params: { keep_last: 6 },
+              recommended_preset_id: '44444444-4444-4444-4444-444444444444',
+              recommended_preset_name: 'Wide Redact',
+              v1_action: 'tokenize_or_fake',
+              rationale: 'Bound preset uses redact with keep_last=6',
+              confidence_score: 0.99,
+              detector: 'custom.wide_redact',
+            },
+          ],
+        },
+      ],
+    };
+
+    renderDrawer({ summary: blockedPresetSummary, onApplyRules });
+
+    const blockAlert = screen.getByTestId('recommendation-preset-block-dbo.Patients.mrn');
+    expect(blockAlert).toHaveAttribute('role', 'alert');
+    expect(blockAlert).toHaveTextContent(/keep_last > 4/i);
+
+    const applyBtn = screen.getByTestId('recommended-rules-apply-btn');
+    expect(applyBtn).toBeDisabled();
+
+    // Switching away from the blocked preset clears the alert and enables Apply.
+    await user.selectOptions(
+      screen.getByLabelText('Recommended action for dbo.Patients.mrn'),
+      'tokenize',
+    );
+    expect(
+      screen.queryByTestId('recommendation-preset-block-dbo.Patients.mrn'),
+    ).not.toBeInTheDocument();
+    expect(applyBtn).toBeEnabled();
+
+    await user.click(applyBtn);
+    expect(onApplyRules).toHaveBeenCalledWith([
+      expect.objectContaining({
+        column_name: 'mrn',
+        action: 'tokenize',
+      }),
+    ]);
+  });
+
+  it('surfaces backend 422 and 403 error messages inside the preview alert with Retry support', async () => {
+    const user = userEvent.setup();
+    let attempt = 0;
+
+    server.use(
+      http.post(`${API_BASE}/policies/:id/preview`, () => {
+        attempt += 1;
+        if (attempt === 1) {
+          return HttpResponse.json(
+            {
+              error: {
+                code: 'validation_error',
+                message: 'json_mask path_rules[0] requires a valid JSONPath expression.',
+              },
+            },
+            { status: 422 },
+          );
+        }
+        return HttpResponse.json(
+          {
+            error: {
+              code: 'forbidden',
+              message: 'Missing policies:preview permission for this snapshot.',
+            },
+          },
+          { status: 403 },
+        );
+      }),
+    );
+
+    renderDrawer({ canPreview: true });
+
+    const row = screen.getByTestId('recommendation-row-dbo.Patients.mrn');
+    await user.click(within(row).getByRole('button', { name: /preview masked output/i }));
+
+    const firstAlert = await within(row).findByRole('alert');
+    expect(firstAlert).toHaveTextContent(
+      'json_mask path_rules[0] requires a valid JSONPath expression.',
+    );
+    expect(firstAlert).not.toHaveTextContent('Preview unavailable for this column.');
+
+    // Retry invokes the preview endpoint again and surfaces the 403 message.
+    await user.click(within(row).getByRole('button', { name: /retry masked preview/i }));
+    await waitFor(() => {
+      expect(within(row).getByRole('alert')).toHaveTextContent(
+        'Missing policies:preview permission for this snapshot.',
+      );
+    });
+  });
+
+  it('shows a loading status while keys fetch and a compact warning banner with Retry when key loading fails', async () => {
+    const user = userEvent.setup();
+    const keysDeferred: { resolve: (() => void) | null } = { resolve: null };
+    let attempt = 0;
+
+    server.use(
+      http.get(`${API_BASE}/keys`, async () => {
+        attempt += 1;
+        if (attempt === 1) {
+          await new Promise<void>((resolve) => {
+            keysDeferred.resolve = resolve;
+          });
+          return HttpResponse.json(
+            { error: { code: 'internal', message: 'Key catalog timed out.' } },
+            { status: 500 },
+          );
+        }
+        return HttpResponse.json([
+          {
+            id: 'key-1',
+            name: 'recovered-token-key',
+            purpose: 'tokenization',
+            kek_id: 'kek-1',
+            algorithm: 'AES-256-GCM',
+            version: 1,
+            created_by: 'admin-1',
+            created_at: '2026-04-01T00:00:00Z',
+            rotated_at: null,
+            used_by: [],
+          },
+        ]);
+      }),
+    );
+
+    renderDrawer();
+
+    // While the keys query is in-flight, a role="status" loading notice renders.
+    const loadingNotice = screen.getByTestId('recommended-rules-keys-loading');
+    expect(loadingNotice).toHaveAttribute('role', 'status');
+    expect(loadingNotice).toHaveTextContent(/loading tokenization keys/i);
+
+    // Fail the first request -> compact warning banner renders with server error and Retry button,
+    // while manual key entry remains available.
+    await waitFor(() => {
+      expect(keysDeferred.resolve).not.toBeNull();
+    });
+    keysDeferred.resolve?.();
+
+    const errorBanner = await screen.findByTestId('recommended-rules-keys-error');
+    expect(errorBanner).toHaveAttribute('role', 'alert');
+    expect(errorBanner).toHaveTextContent('Could not load tokenization keys');
+    expect(errorBanner).toHaveTextContent('Key catalog timed out.');
+
+    const row = screen.getByTestId('recommendation-row-dbo.Patients.mrn');
+    const manualInput = within(row).getByLabelText('Tokenization key for dbo.Patients.mrn');
+    expect(manualInput.tagName).toBe('INPUT');
+    expect(within(row).getByText('Manual entry while key list is unavailable')).toBeInTheDocument();
+
+    // Clicking Retry refetches keys and switches to the key selector on success.
+    await user.click(within(errorBanner).getByRole('button', { name: /retry/i }));
+    await waitFor(() => {
+      expect(screen.queryByTestId('recommended-rules-keys-error')).not.toBeInTheDocument();
+    });
+    const recoveredSelect = within(row).getByLabelText('Tokenization key for dbo.Patients.mrn');
+    expect(recoveredSelect.tagName).toBe('SELECT');
+    expect(
+      within(recoveredSelect).getByRole('option', { name: 'recovered-token-key' }),
+    ).toBeInTheDocument();
+  });
 });
