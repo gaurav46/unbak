@@ -1063,7 +1063,11 @@ describe('KeysSecretsScreen', () => {
       await user.click(pqcTab);
       expect(pqcTab).toHaveAttribute('aria-selected', 'true');
       expect(window.location.pathname + window.location.search).toBe('/keys?tab=pqc');
-      expect(pushStateSpy).toHaveBeenCalledWith(null, '', '/keys?tab=pqc');
+      expect(pushStateSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ __unbakHistoryIdx: 1 }),
+        '',
+        '/keys?tab=pqc',
+      );
       pushStateSpy.mockRestore();
       expect(
         await screen.findByRole('region', { name: /active post-quantum keys/i }),

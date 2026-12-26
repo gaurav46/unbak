@@ -22,7 +22,18 @@ import {
   type KeysTab,
 } from './lib/router';
 import { getScreenMeta, type ScreenId } from './lib/screenMeta';
-import type { WorkspaceDirtyGuard } from './lib/dirtyGuard';
+import type { RequestNavigation, WorkspaceDirtyGuard } from './lib/dirtyGuard';
+import {
+  ensureIndexedHistoryState,
+  pushIndexedHistoryState,
+  readHistoryIndex,
+  replaceIndexedHistoryState,
+} from './lib/historyState';
+
+function handleBeforeUnload(event: BeforeUnloadEvent): void {
+  event.preventDefault();
+  event.returnValue = '';
+}
 
 const AccountScreen = lazyWithRetry(
   () => import('./screens/AccountScreen').then((m) => ({ default: m.AccountScreen })),
@@ -110,6 +121,7 @@ const SCREEN_LOADERS: Record<ScreenId, ResettableLazyHandle> = {
 
 interface PendingNavigation {
   execute: () => void;
+  onCancel?: () => void;
   title: string;
   description: ReactNode;
   discardLabel: string;
@@ -124,6 +136,8 @@ export interface AuthenticatedWorkspaceProps {
   user: UserProfile;
   onActiveScreenChange: (screen: ScreenId) => void;
   onActiveRouteChange?: (route: AppRoute) => void;
+  onRegisterRequestNavigation?: (requestNavigation: RequestNavigation | null) => void;
+  onUnsavedChangesDialogOpenChange?: (open: boolean) => void;
 }
 
 export function AuthenticatedWorkspace({
@@ -132,6 +146,8 @@ export function AuthenticatedWorkspace({
   user,
   onActiveScreenChange,
   onActiveRouteChange,
+  onRegisterRequestNavigation,
+  onUnsavedChangesDialogOpenChange,
 }: AuthenticatedWorkspaceProps) {
   return (
     <RealtimeProvider>
@@ -141,6 +157,8 @@ export function AuthenticatedWorkspace({
         user={user}
         onActiveScreenChange={onActiveScreenChange}
         onActiveRouteChange={onActiveRouteChange}
+        onRegisterRequestNavigation={onRegisterRequestNavigation}
+        onUnsavedChangesDialogOpenChange={onUnsavedChangesDialogOpenChange}
       />
     </RealtimeProvider>
   );
@@ -152,6 +170,8 @@ function AuthenticatedWorkspaceContent({
   user,
   onActiveScreenChange,
   onActiveRouteChange,
+  onRegisterRequestNavigation,
+  onUnsavedChangesDialogOpenChange,
 }: AuthenticatedWorkspaceProps) {
   const { logout } = useSession();
   const [route, setRoute] = useState<AppRoute>(() =>
@@ -179,26 +199,47 @@ function AuthenticatedWorkspaceContent({
   }
 
   const dirtyGuardRef = useRef<WorkspaceDirtyGuard | null>(null);
+  const beforeUnloadBoundRef = useRef(false);
   const routeRef = useRef(route);
+  const historyIndexRef = useRef<number | null>(null);
+  const pendingReversalTargetIdxRef = useRef<number | null>(null);
   const activeUserIdRef = useRef<string | null>(user.id);
+
+  const syncBeforeUnload = useCallback((active: boolean) => {
+    if (active && !beforeUnloadBoundRef.current) {
+      window.addEventListener('beforeunload', handleBeforeUnload);
+      beforeUnloadBoundRef.current = true;
+    } else if (!active && beforeUnloadBoundRef.current) {
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+      beforeUnloadBoundRef.current = false;
+    }
+  }, []);
+
+  const registerDirtyGuard = useCallback(
+    (guard: WorkspaceDirtyGuard | null) => {
+      dirtyGuardRef.current = guard;
+      syncBeforeUnload(guard !== null);
+    },
+    [syncBeforeUnload],
+  );
 
   useEffect(() => {
     activeUserIdRef.current = user.id;
     return () => {
       activeUserIdRef.current = null;
-      dirtyGuardRef.current = null;
+      registerDirtyGuard(null);
     };
-  }, [user.id]);
+  }, [user.id, registerDirtyGuard]);
 
   // Keep routeRef aligned on direct user switches.
   const prevUserIdRef = useRef<string>(user.id);
   useEffect(() => {
     if (prevUserIdRef.current !== user.id) {
-      dirtyGuardRef.current = null;
+      registerDirtyGuard(null);
       routeRef.current = { screen: initialScreen, params: {} };
     }
     prevUserIdRef.current = user.id;
-  }, [user.id, initialScreen]);
+  }, [user.id, initialScreen, registerDirtyGuard]);
 
   const activeScreen = route.screen;
 
@@ -221,15 +262,27 @@ function AuthenticatedWorkspaceContent({
     if (pendingNav === null) {
       UnsavedChangesDialog.resetIfFailed();
     }
-  }, [pendingNav]);
+    onUnsavedChangesDialogOpenChange?.(pendingNav !== null);
+  }, [pendingNav, onUnsavedChangesDialogOpenChange]);
 
-  // Reflect resolved default or redirected route in the browser URL on mount.
   useEffect(() => {
-    if (parsePublicAuthRoute(window.location.pathname) !== null) return;
+    return () => {
+      onUnsavedChangesDialogOpenChange?.(false);
+    };
+  }, [onUnsavedChangesDialogOpenChange]);
+
+  // Reflect resolved default or redirected route in the browser URL on mount and ensure indexed history state.
+  useEffect(() => {
+    if (parsePublicAuthRoute(window.location.pathname) !== null) {
+      historyIndexRef.current = readHistoryIndex(window.history.state);
+      return;
+    }
     const nextUrl = serializeRoute(routeRef.current);
     const currentUrl = `${window.location.pathname}${window.location.search}`;
     if (resetToDefaultOnMount || nextUrl !== currentUrl) {
-      window.history.replaceState(null, '', nextUrl);
+      historyIndexRef.current = replaceIndexedHistoryState(nextUrl);
+    } else {
+      historyIndexRef.current = ensureIndexedHistoryState();
     }
   }, [resetToDefaultOnMount]);
 
@@ -257,14 +310,14 @@ function AuthenticatedWorkspaceContent({
     const currentUrl = `${window.location.pathname}${window.location.search}`;
     if (nextUrl !== currentUrl) {
       if (options?.replace) {
-        window.history.replaceState(null, '', nextUrl);
+        historyIndexRef.current = replaceIndexedHistoryState(nextUrl);
       } else {
-        window.history.pushState(null, '', nextUrl);
+        historyIndexRef.current = pushIndexedHistoryState(nextUrl);
       }
     }
   }, []);
 
-  const requestNavigation = useCallback((execute: () => void): boolean => {
+  const requestNavigation: RequestNavigation = useCallback((execute, options) => {
     const guard = dirtyGuardRef.current;
     if (!guard) {
       execute();
@@ -273,6 +326,7 @@ function AuthenticatedWorkspaceContent({
     setGuardError(null);
     setPendingNav({
       execute,
+      onCancel: options?.onCancel,
       title: guard.title,
       description: guard.description,
       discardLabel: guard.discardLabel ?? 'Discard changes',
@@ -282,6 +336,13 @@ function AuthenticatedWorkspaceContent({
     });
     return false;
   }, []);
+
+  useEffect(() => {
+    onRegisterRequestNavigation?.(requestNavigation);
+    return () => {
+      onRegisterRequestNavigation?.(null);
+    };
+  }, [onRegisterRequestNavigation, requestNavigation]);
 
   const navigate = useCallback(
     (nextRoute: AppRoute, options?: { replace?: boolean; onComplete?: () => void }): boolean => {
@@ -299,15 +360,55 @@ function AuthenticatedWorkspaceContent({
 
   // Sync browser Back/Forward (popstate) into React state, guarding unsaved drafts.
   useEffect(() => {
-    const handlePopState = () => {
-      if (parsePublicAuthRoute(window.location.pathname) !== null) return;
+    const handlePopState = (event: PopStateEvent) => {
+      const targetIdx = readHistoryIndex(event.state ?? window.history.state);
+
+      if (
+        pendingReversalTargetIdxRef.current !== null &&
+        targetIdx === pendingReversalTargetIdxRef.current
+      ) {
+        pendingReversalTargetIdxRef.current = null;
+        historyIndexRef.current = targetIdx;
+        return;
+      }
+      pendingReversalTargetIdxRef.current = null;
+
+      if (parsePublicAuthRoute(window.location.pathname) !== null) {
+        historyIndexRef.current = targetIdx;
+        return;
+      }
       const nextRoute = parseRoute(window.location.pathname, window.location.search, initialScreen);
-      if (routesEqual(nextRoute, routeRef.current)) return;
+      if (routesEqual(nextRoute, routeRef.current)) {
+        historyIndexRef.current = targetIdx;
+        return;
+      }
 
       const guard = dirtyGuardRef.current;
       if (guard) {
-        // Keep the current URL visible while the user decides whether to leave.
-        window.history.pushState(null, '', serializeRoute(routeRef.current));
+        const currentIdx = historyIndexRef.current;
+        if (currentIdx !== null && targetIdx !== null && currentIdx !== targetIdx) {
+          const reverseDelta = currentIdx - targetIdx;
+          const replayDelta = targetIdx - currentIdx;
+          // Reverse the browser traversal in-place without pushing a duplicate entry or truncating Forward history.
+          pendingReversalTargetIdxRef.current = currentIdx;
+          window.history.go(reverseDelta);
+          setGuardError(null);
+          setPendingNav({
+            execute: () => {
+              window.history.go(replayDelta);
+            },
+            title: guard.title,
+            description: guard.description,
+            discardLabel: guard.discardLabel ?? 'Discard changes',
+            saveLabel: guard.saveLabel ?? 'Save & continue',
+            canSave: guard.canSave ?? true,
+            saveDisabledReason: guard.saveDisabledReason,
+          });
+          return;
+        }
+
+        // Unindexed external history entry fallback: keep current URL visible in-place without triggering a popstate loop.
+        historyIndexRef.current = replaceIndexedHistoryState(serializeRoute(routeRef.current));
         setGuardError(null);
         setPendingNav({
           execute: () => commitRoute(nextRoute, { replace: true }),
@@ -321,6 +422,7 @@ function AuthenticatedWorkspaceContent({
         return;
       }
 
+      historyIndexRef.current = targetIdx;
       routeRef.current = nextRoute;
       setRoute(nextRoute);
       if (nextRoute.params.connectionId || nextRoute.params.snapshotId) {
@@ -334,10 +436,6 @@ function AuthenticatedWorkspaceContent({
     window.addEventListener('popstate', handlePopState);
     return () => window.removeEventListener('popstate', handlePopState);
   }, [commitRoute, initialScreen]);
-
-  const registerDirtyGuard = useCallback((guard: WorkspaceDirtyGuard | null) => {
-    dirtyGuardRef.current = guard;
-  }, []);
 
   const activeNav = getScreenMeta(activeScreen);
 
@@ -823,8 +921,10 @@ function AuthenticatedWorkspaceContent({
             UnsavedChangesDialog.reset();
           }}
           onDismiss={() => {
+            const onCancel = pendingNav.onCancel;
             setPendingNav(null);
             setGuardError(null);
+            onCancel?.();
           }}
         >
           <Suspense fallback={null}>
@@ -839,13 +939,15 @@ function AuthenticatedWorkspaceContent({
               saving={guardSaving}
               saveError={guardError}
               onStay={() => {
+                const onCancel = pendingNav.onCancel;
                 setPendingNav(null);
                 setGuardError(null);
+                onCancel?.();
               }}
               onDiscard={() => {
                 const pending = pendingNav;
                 dirtyGuardRef.current?.discard();
-                dirtyGuardRef.current = null;
+                registerDirtyGuard(null);
                 setPendingNav(null);
                 setGuardError(null);
                 pending.execute();
@@ -861,7 +963,7 @@ function AuthenticatedWorkspaceContent({
                   .save()
                   .then(() => {
                     if (activeUserIdRef.current !== sessionUserId) return;
-                    dirtyGuardRef.current = null;
+                    registerDirtyGuard(null);
                     setGuardSaving(false);
                     setPendingNav(null);
                     pending.execute();
