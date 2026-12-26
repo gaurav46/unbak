@@ -39,7 +39,7 @@ cargo install --locked cargo-deny
 ```
 
 ```bash
-rustup toolchain install nightly-2026-12-24 && cargo install cargo-fuzz   # optional, for fuzzing (keep in sync with ci.yml/nightly.yml)
+rustup toolchain install nightly-2026-12-24 && cargo install cargo-fuzz   # optional, for fuzzing (keep in sync with .github/actions/run-fuzz-target/action.yml)
 ```
 
 ## 2. Check out
@@ -462,12 +462,13 @@ cargo test --workspace --all-features --locked -- --ignored   # everything, like
 ### 6.4 Fuzzing (optional)
 
 `fuzz/` is its own workspace and runs on a shared dated nightly toolchain (`nightly-2026-12-24`)
-pinned in `.github/workflows/ci.yml` and `.github/workflows/nightly.yml` (enforced by
-`python3 .github/scripts/check_toolchain_sync.py`). Pass `+nightly-2026-12-24` explicitly because
-the root `rust-toolchain.toml` pins stable `1.100.1` (and we intentionally do not add a
-`fuzz/rust-toolchain.toml` so `fmt` and `clippy` on `fuzz/` continue to run on `1.100.1`). When
-bumping the fuzz nightly date in a PR, update both workflows together; `cache-prune.yml` bounds
-`v0-rust-fuzz-*` caches on `refs/heads/main` to the newest two entries after merge:
+pinned in `.github/actions/run-fuzz-target/action.yml` for both `.github/workflows/ci.yml` and
+`.github/workflows/nightly.yml` (enforced by `python3 .github/scripts/check_toolchain_sync.py`).
+Pass `+nightly-2026-12-24` explicitly because the root `rust-toolchain.toml` pins stable `1.100.1`
+(and we intentionally do not add a `fuzz/rust-toolchain.toml` so `fmt` and `clippy` on `fuzz/`
+continue to run on `1.100.1`). When bumping the fuzz nightly date in a PR, update
+`.github/actions/run-fuzz-target/action.yml`; `cache-prune.yml` bounds `v0-rust-fuzz-*` caches on
+`refs/heads/main` to the newest two entries after merge:
 
 ```bash
 cd fuzz && cargo +nightly-2026-12-24 fuzz list

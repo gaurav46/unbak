@@ -110,8 +110,9 @@ python3 deploy/helm/verify_render.py
 
 ### Workflows (`workflows` job, requires PyYAML)
 
-`check_toolchain_sync.py` rejects bare `nightly` and enforces one shared dated `nightly-YYYY-MM-DD`
-pin across `.github/workflows/ci.yml` and `.github/workflows/nightly.yml` (do not add
+`check_toolchain_sync.py` checks `.github/workflows/*.yml` and `.github/actions/*/action.yml`,
+rejects bare `nightly`, and enforces one shared dated `nightly-YYYY-MM-DD` pin (currently in
+`.github/actions/run-fuzz-target/action.yml`, shared by `ci.yml` and `nightly.yml`; do not add
 `fuzz/rust-toolchain.toml`, because `fuzz/` `fmt` and `clippy` run on stable `1.100.1`).
 
 ```bash
