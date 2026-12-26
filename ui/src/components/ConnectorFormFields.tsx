@@ -1128,6 +1128,16 @@ function SecretKeyField({
     </>
   );
 
+  const clearedNoticeBanner = clearedSecretNotice ? (
+    <div
+      role="status"
+      className="mt-1.5 flex items-start gap-2 rounded-md border border-amber-300 bg-amber-50 px-2.5 py-2 text-xs text-amber-900"
+    >
+      <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700" aria-hidden="true" />
+      <span>{clearedSecretNotice}</span>
+    </div>
+  ) : null;
+
   if (canReadKeys) {
     const hintId = `${id}-hint`;
     const errorId = `${id}-error`;
@@ -1200,15 +1210,7 @@ function SecretKeyField({
           )}
         </div>
         <FieldError id={errorId} error={error} />
-        {clearedSecretNotice && (
-          <div
-            role="status"
-            className="mt-1.5 flex items-start gap-2 rounded-md border border-amber-300 bg-amber-50 px-2.5 py-2 text-xs text-amber-900"
-          >
-            <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700" aria-hidden="true" />
-            <span>{clearedSecretNotice}</span>
-          </div>
-        )}
+        {clearedNoticeBanner}
         {hasDisallowedSelectedKey && selectedKey ? (
           <p
             id={hintId}
@@ -1255,6 +1257,7 @@ function SecretKeyField({
           />
         )}
       </FormField>
+      {clearedNoticeBanner}
     </div>
   );
 }
@@ -1877,6 +1880,34 @@ function UrlAliasConflictNotice({
   );
 }
 
+function resolveSecretOnKindChange(params: {
+  secretId: string;
+  targetKind: 'connection' | 'sink';
+  nextKind: string;
+  nextKindLabel: string;
+  keys: readonly SecretRef[];
+}): { secretId: string; clearedNotice: string | null } {
+  const trimmedSecretId = params.secretId.trim();
+  if (!trimmedSecretId) {
+    return { secretId: '', clearedNotice: null };
+  }
+  const selectedKey = params.keys.find((k) => k.id === trimmedSecretId);
+  if (!selectedKey) {
+    return {
+      secretId: '',
+      clearedNotice: `Previous secret was cleared because its compatibility with ${params.nextKindLabel} could not be verified.`,
+    };
+  }
+  const allowed = allowedConnectorSecretPurposes(params.targetKind, params.nextKind);
+  if (!allowed.includes(selectedKey.purpose)) {
+    return {
+      secretId: '',
+      clearedNotice: `Previous ${selectedKey.purpose} secret (${selectedKey.name}) was cleared because ${params.nextKindLabel} does not accept ${selectedKey.purpose}.`,
+    };
+  }
+  return { secretId: params.secretId, clearedNotice: null };
+}
+
 export function ConnectionStructuredFields({
   idPrefix,
   value,
@@ -1904,21 +1935,16 @@ export function ConnectionStructuredFields({
     if (nextKind === value.kind) return;
     const nextForm = emptyConnectionForm(nextKind);
     nextForm.name = value.name;
-    const selectedKey =
-      value.secretId.trim() !== ''
-        ? tailKeyProps.keys.find((k) => k.id === value.secretId)
-        : undefined;
-    const allowed = allowedConnectorSecretPurposes('connection', nextKind);
-    if (selectedKey && !allowed.includes(selectedKey.purpose)) {
-      nextForm.secretId = '';
-      const nextKindLabel = SOURCE_KINDS.find((k) => k.value === nextKind)?.label ?? nextKind;
-      setClearedSecretNotice(
-        `Previous ${selectedKey.purpose} secret (${selectedKey.name}) was cleared because ${nextKindLabel} does not accept ${selectedKey.purpose}.`,
-      );
-    } else {
-      nextForm.secretId = value.secretId;
-      setClearedSecretNotice(null);
-    }
+    const nextKindLabel = SOURCE_KINDS.find((k) => k.value === nextKind)?.label ?? nextKind;
+    const resolvedSecret = resolveSecretOnKindChange({
+      secretId: value.secretId,
+      targetKind: 'connection',
+      nextKind,
+      nextKindLabel,
+      keys: tailKeyProps.keys,
+    });
+    nextForm.secretId = resolvedSecret.secretId;
+    setClearedSecretNotice(resolvedSecret.clearedNotice);
     onChange(nextForm);
   };
 
@@ -2277,21 +2303,16 @@ export function SinkStructuredFields({
     if (nextKind === value.kind) return;
     const nextForm = emptySinkForm(nextKind);
     nextForm.name = value.name;
-    const selectedKey =
-      value.secretId.trim() !== ''
-        ? tailKeyProps.keys.find((k) => k.id === value.secretId)
-        : undefined;
-    const allowed = allowedConnectorSecretPurposes('sink', nextKind);
-    if (selectedKey && !allowed.includes(selectedKey.purpose)) {
-      nextForm.secretId = '';
-      const nextKindLabel = SINK_KINDS.find((k) => k.value === nextKind)?.label ?? nextKind;
-      setClearedSecretNotice(
-        `Previous ${selectedKey.purpose} secret (${selectedKey.name}) was cleared because ${nextKindLabel} does not accept ${selectedKey.purpose}.`,
-      );
-    } else {
-      nextForm.secretId = value.secretId;
-      setClearedSecretNotice(null);
-    }
+    const nextKindLabel = SINK_KINDS.find((k) => k.value === nextKind)?.label ?? nextKind;
+    const resolvedSecret = resolveSecretOnKindChange({
+      secretId: value.secretId,
+      targetKind: 'sink',
+      nextKind,
+      nextKindLabel,
+      keys: tailKeyProps.keys,
+    });
+    nextForm.secretId = resolvedSecret.secretId;
+    setClearedSecretNotice(resolvedSecret.clearedNotice);
     onChange(nextForm);
   };
 

@@ -2169,4 +2169,79 @@ describe('ConnectorFormFields Azure account contract and S3 Iceberg region', () 
     expect(screen.getByLabelText('Backup URI')).toHaveValue('');
     expect(screen.getByLabelText('Secret Key')).toHaveValue(connCredId);
   });
+
+  it('clears unknown secretIds on kind switch when keys are unavailable and shows an explicit notice', async () => {
+    const user = userEvent.setup();
+    const unknownSecretId = '00000000-0000-4000-8013-000000000499';
+
+    function FallbackConnHarness() {
+      const [form, setForm] = useState(() => ({
+        ...emptyConnectionForm('mssql-bak'),
+        name: 'no-keys-read-source',
+        secretId: unknownSecretId,
+      }));
+      return (
+        <ConnectionStructuredFields
+          idPrefix="unknown-conn"
+          value={form}
+          onChange={setForm}
+          canReadKeys={false}
+          canManageKeys={false}
+          keys={[]}
+        />
+      );
+    }
+
+    function UnloadedSinkHarness() {
+      const [form, setForm] = useState(() => ({
+        ...emptySinkForm('clickhouse'),
+        name: 'unloaded-keys-sink',
+        secretId: unknownSecretId,
+      }));
+      return (
+        <SinkStructuredFields
+          idPrefix="unknown-sink"
+          value={form}
+          onChange={setForm}
+          canReadKeys
+          canManageKeys={false}
+          keys={[]}
+          keysQueryStatus={{ error: new Error('keys query failed'), onRetry: vi.fn() }}
+        />
+      );
+    }
+
+    const { unmount } = render(
+      <LiveAnnouncerProvider>
+        <FallbackConnHarness />
+      </LiveAnnouncerProvider>,
+    );
+
+    expect(screen.getByLabelText(/secret id/i)).toHaveValue(unknownSecretId);
+    await user.selectOptions(screen.getByLabelText('Source Kind'), 'postgres');
+    expect(screen.getByLabelText('Connection Name')).toHaveValue('no-keys-read-source');
+    expect(screen.getByLabelText(/secret id/i)).toHaveValue('');
+    const connNotice = screen.getByText(/compatibility with postgresql could not be verified/i);
+    expect(connNotice.closest('[role="status"]')).not.toBeNull();
+
+    // Entering a new secret ID hides the cleared notice.
+    await user.click(screen.getByLabelText(/secret id/i));
+    await user.paste('00000000-0000-4000-8013-000000000500');
+    expect(
+      screen.queryByText(/compatibility with postgresql could not be verified/i),
+    ).not.toBeInTheDocument();
+
+    unmount();
+
+    render(
+      <LiveAnnouncerProvider>
+        <UnloadedSinkHarness />
+      </LiveAnnouncerProvider>,
+    );
+
+    await user.selectOptions(screen.getByLabelText('Sink Engine'), 'iceberg');
+    expect(screen.getByLabelText('Sink Name')).toHaveValue('unloaded-keys-sink');
+    const sinkNotice = screen.getByText(/compatibility with apache iceberg could not be verified/i);
+    expect(sinkNotice.closest('[role="status"]')).not.toBeNull();
+  });
 });
