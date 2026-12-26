@@ -2169,4 +2169,54 @@ describe('ConnectorFormFields Azure account contract and S3 Iceberg region', () 
     expect(screen.getByLabelText('Backup URI')).toHaveValue('');
     expect(screen.getByLabelText('Secret Key')).toHaveValue(connCredId);
   });
-});
+
+  it('shows Copy failed with an alert icon and live announcement when SSH keyscan clipboard write rejects', async () => {
+    const user = userEvent.setup();
+    const writeText = vi.fn().mockRejectedValue(new Error('Clipboard blocked'));
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+    });
+    const execCommandMock = vi.fn().mockReturnValue(false);
+    Object.defineProperty(document, 'execCommand', {
+      value: execCommandMock,
+      configurable: true,
+    });
+
+    function Harness() {
+      const [form, setForm] = useState<ReturnType<typeof emptyConnectionForm>>(() => ({
+        ...emptyConnectionForm('postgres'),
+        sshTunnelMethod: 'ssh_key',
+        sshTunnelHost: 'bastion.synthetic.example',
+        sshTunnelPort: '2222',
+      }));
+      return (
+        <ConnectionStructuredFields
+          idPrefix="test-pg-ssh-copy"
+          value={form}
+          onChange={setForm}
+          canReadKeys={false}
+          canManageKeys={false}
+          keys={[]}
+        />
+      );
+    }
+
+    render(
+      <LiveAnnouncerProvider>
+        <Harness />
+      </LiveAnnouncerProvider>,
+    );
+
+    const copyBtn = screen.getByRole('button', { name: /copy ssh-keyscan command/i });
+    await user.click(copyBtn);
+
+    await waitFor(() => {
+      expect(copyBtn).toHaveTextContent('Copy failed');
+    });
+    expect(copyBtn).toHaveAttribute('aria-label', 'Failed to copy ssh-keyscan command');
+    expect(copyBtn.querySelector('.lucide-circle-alert')).not.toBeNull();
+    expect(screen.getByTestId('live-announcer')).toHaveTextContent(
+      /failed to copy ssh-keyscan command/i,
+    );
+  });

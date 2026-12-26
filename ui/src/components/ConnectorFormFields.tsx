@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState, type ReactNode, type RefObject } from 'react';
 import {
+  AlertCircle,
   AlertTriangle,
   Check,
   CheckCircle2,
@@ -1195,7 +1196,14 @@ function SshTunnelSection({
   const scanHost = value.sshTunnelHost.trim() || '<host>';
   const scanPort = value.sshTunnelPort.trim() || '22';
   const sshKeyscanCommand = `ssh-keyscan -p ${scanPort} ${scanHost} | ssh-keygen -lf -`;
-  const { status: copyCommandStatus, copy: copyKeyscanCommand } = useCopyFeedback();
+  const announce = useLiveAnnounce();
+  const { status: copyCommandStatus, copy: copyKeyscanCommand } = useCopyFeedback({
+    allowExecCommandFallback: true,
+    resetStatusOnTimeout: true,
+    onSuccess: () => announce('Copied ssh-keyscan command'),
+    onError: () => announce('Failed to copy ssh-keyscan command'),
+  });
+  const isCopyFailed = copyCommandStatus === 'failed';
   const fingerprintHelperId = `${idPrefix}-ssh-tunnel-fingerprint-helper`;
 
   return (
@@ -1321,16 +1329,30 @@ function SshTunnelSection({
                 aria-label={
                   copyCommandStatus === 'copied'
                     ? 'Copied ssh-keyscan command'
-                    : 'Copy ssh-keyscan command'
+                    : isCopyFailed
+                      ? 'Failed to copy ssh-keyscan command'
+                      : 'Copy ssh-keyscan command'
                 }
-                className="inline-flex shrink-0 items-center gap-1 rounded-md border border-outline bg-white px-2 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
+                className={`inline-flex shrink-0 items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium focus-ring-visible transition-colors ${
+                  isCopyFailed
+                    ? 'border-rose-400 bg-rose-50 text-rose-700 hover:bg-rose-100'
+                    : 'border-outline bg-white text-slate-700 hover:bg-slate-50'
+                }`}
               >
                 {copyCommandStatus === 'copied' ? (
                   <Check className="h-3 w-3 text-emerald-700" aria-hidden="true" />
+                ) : isCopyFailed ? (
+                  <AlertCircle className="h-3 w-3 text-rose-700" aria-hidden="true" />
                 ) : (
                   <Copy className="h-3 w-3 text-slate-500" aria-hidden="true" />
                 )}
-                <span>{copyCommandStatus === 'copied' ? 'Copied' : 'Copy'}</span>
+                <span>
+                  {copyCommandStatus === 'copied'
+                    ? 'Copied'
+                    : isCopyFailed
+                      ? 'Copy failed'
+                      : 'Copy'}
+                </span>
               </button>
             </div>
           </div>

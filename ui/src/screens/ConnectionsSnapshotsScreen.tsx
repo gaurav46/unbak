@@ -1357,6 +1357,7 @@ export function ConnectionsSnapshotsScreen({
                 accountName: value.accountName,
                 secretId: value.secretId,
                 host: value.host,
+                port: value.port,
                 database: value.database,
                 sslMode: value.sslMode,
                 sshTunnelMethod: value.sshTunnelMethod,
