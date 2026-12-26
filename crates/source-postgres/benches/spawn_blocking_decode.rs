@@ -62,10 +62,6 @@ impl PostgresBackend for RawChunkBackend {
         Ok(None)
     }
 
-    async fn copy_to_stdout(&self, _ctx: &Ctx, _request: CopyRequest) -> PgResult<Vec<u8>> {
-        Ok(self.wire.to_vec())
-    }
-
     async fn copy_to_stdout_stream(
         &self,
         _ctx: &Ctx,
