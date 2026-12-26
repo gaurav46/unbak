@@ -6,7 +6,7 @@ Arrow-native deterministic de-identification engine for unbak
 ## Purpose
 
 Implements `unbak_core::Transform` via [`DeidTransform`](src/transform.rs) operating directly on
-Arrow `RecordBatch`es with seven de-identification techniques:
+Arrow `RecordBatch`es with ten de-identification techniques:
 
 1. **Deterministic Tokenization** (`tokenize.rs`): `HMAC-SHA256(key, entity_type | "|" | value)`
    encoded to the column's Arrow type, plus a bijective Feistel-based format-preserving mode
@@ -14,8 +14,12 @@ Arrow `RecordBatch`es with seven de-identification techniques:
 2. **Realistic Consistent Fakes** (`fake.rs`): seeded by
    `HMAC-SHA256(key, entity_type | "|" | entity_key | "|" | column_name)` by default, or by an
    optional `link_group` via `fake_array_with_link_group` and `DOMAIN_FAKE_LINKED` so correlated
-   columns share a synthetic persona, producing deterministic synthetic names, RFC 2606
-   `@synthetic.invalid` emails, NANP 555-01xx phones, addresses, and MRNs.
+   columns share a synthetic persona, covering all 16 `FakeKind` generators: `FirstName`,
+   `LastName`, `FullName`, `Email` (RFC 2606 `@synthetic.invalid`), `Phone` (NANP `555-01xx`),
+   `Address`, `Mrn` (`SYN-MRN-...`), `City`, `Company`, `Ssn` (non-issued SSA `900..=999` area
+   range), `CreditCard` (Luhn-valid 16-digit test BIN `400000...`), `IpAddress` (RFC 5737
+   documentation IPv4 `TEST-NET-1/2/3`), `Uuid` (RFC 4122 v4), `State` (2-letter US postal code),
+   `Zip` (5-digit US ZIP), and `Country` (ISO 3166-1 country name).
 3. **Per-Entity Date Shift** (`date_shift.rs`): `HMAC-SHA256(key, entity_type | "|" | entity_key)`
    mapped to a consistent non-zero offset in `[-max_days, +max_days]` preserving exact `b - a`
    intervals across all date/timestamp columns of the entity, with optional HIPAA Safe Harbor
@@ -23,14 +27,19 @@ Arrow `RecordBatch`es with seven de-identification techniques:
 4. **Null / Redact / Generalize / Cast** (`redact.rs`): all-null, partial masking (`***-**-1234`),
    HIPAA Safe Harbor ZIP3 (mapping all 17 low-population prefixes to `"000"`), year-only date
    generalization, numeric floor-bucketing, and Arrow type casting.
-5. **Semi-Structured Path Masking** (`semi_structured.rs`): `mask_semi_structured_array` and
-   `SemiStructuredFormat` (JSON backed by `serde_json` and XML) applying ordered path-targeted
-   leaf transforms (`ColumnRule::JsonMask` / `ColumnRule::XmlMask`) with configurable
-   `ParseErrorFallback` handling, a per-document traversal step cap of
+5. **Semi-Structured Path Masking** (`semi_structured.rs`, `path_automaton.rs`):
+   `mask_semi_structured_array` and `SemiStructuredFormat` (JSON backed by `serde_json` and XML)
+   applying ordered path-targeted leaf transforms (`ColumnRule::JsonMask` / `ColumnRule::XmlMask`)
+   with configurable `ParseErrorFallback` handling, a per-document traversal step cap of
    `MAX_PATH_TRAVERSAL_STEPS` (`100_000`, re-exported from `lib.rs`) that aborts with
-   `DeidError::TraversalBudgetExceeded` when exceeded, and XML `ColumnRule::Drop` semantics where
+   `DeidError::TraversalBudgetExceeded` when exceeded, XML `ColumnRule::Drop` semantics where
    dropping the root element emits Arrow `NULL` (`DocumentMaskOutcome::Dropped`) and `text()` drops
-   remove `Text` and `CData` children.
+   remove `Text` and `CData` children, and mutation tracking that skips re-serialization
+   (`DocumentMaskOutcome::Unmodified`) and emits original formatting verbatim when no rule mutates
+   the parsed document. Rule execution is accelerated by a compiled single-pass path trie automaton
+   (`path_automaton.rs`) that partitions ordered `JSONPath`/`XPath` rules into minimal contiguous
+   dependency epochs and evaluates each epoch in one DOM traversal using reusable, zeroized scratch
+   buffers.
 6. **Character-Class Scrambling** (`character_scramble.rs`): `character_scramble_array` and
    `character_scramble_str` replace ASCII and Unicode letters with letters and digits with digits
    while preserving punctuation, whitespace, and symbols (with optional case preservation via
@@ -43,6 +52,24 @@ Arrow `RecordBatch`es with seven de-identification techniques:
    when `replace_all == true` or the first match when `replace_all == false`), masks each
    participating top-level unnamed capture group with its assigned leaf rule, and applies
    `NoMatchFallback` when no pattern matches.
+8. **Numeric Noise Perturbation** (`noise.rs`): `noise_array` applies `Additive` (`v + u * scale`)
+   or `Multiplicative` (`v * (1.0 + u * scale)`) perturbation across `Int8`, `Int16`, `Int32`,
+   `Int64`, `UInt8`, `Float32`, `Float64`, and `Decimal128` columns with optional `[min, max]`
+   clamping and target Arrow type bounds. Uses unkeyed OS CSPRNG (`getrandom::fill`) in zeroized
+   scratch memory when `consistent == false` (default), or deterministic HMAC-SHA256
+   (`DOMAIN_NOISE`) when `consistent == true`, and preserves `NULL` cells when
+   `preserve_nulls == true`.
+9. **Typed Constant Replacement** (`constant.rs`): `constant_array` parses the configured literal
+   once per batch via `unbak_policy::parse_constant_literal` and materializes an Arrow array
+   matching the source column's `LogicalType` and `DataType`, preserving `NULL`s when
+   `preserve_nulls == true` or overwriting every row when `preserve_nulls == false`.
+10. **Categorical & Custom Categorical Sampling** (`categorical.rs`): `categorical_array` performs
+    two-pass frequency-preserving resampling via `CategoricalProfiler` / `CategoricalProfile`
+    (enforcing a `max_categories` cardinality cap with `DeidError::CategoricalCardinalityExceeded`
+    and preserving `NULL`s), while `custom_categorical_array` performs single-pass `O(log K)`
+    weighted sampling from a compiled `WeightedCategoryTable` of approved `CustomCategoryValue`
+    entries. Both support unkeyed OS CSPRNG (`consistent == false`) or domain-separated HMAC-SHA256
+    entity seeds (`DOMAIN_CATEGORICAL` / `DOMAIN_CUSTOM_CATEGORICAL` when `consistent == true`).
 
 Also enforces compiled `RowRule::ExcludeWhen` row filtering, `RowRule::ConditionalColumn` per-row
 overrides, and automatic dropping of hidden helper columns (`CompiledTablePlan::hidden_columns`).
