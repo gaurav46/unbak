@@ -454,6 +454,14 @@ function validatePayloadPropertiesDraft(
   if (mode === 'default') {
     return { rowErrors: {}, firstError: null, firstErrorRowId: null, serialized: [] };
   }
+  if (rows.length === 0) {
+    return {
+      rowErrors: {},
+      firstError: 'Add at least one custom JSON property, or switch back to Default payload.',
+      firstErrorRowId: null,
+      serialized: [],
+    };
+  }
   const rowErrors: Record<string, string> = {};
   let firstError: string | null = null;
   let firstErrorRowId: string | null = null;
@@ -567,6 +575,7 @@ interface ChannelFormSnapshot {
   url: string;
   recipients: readonly string[];
   secretId: string;
+  hasBoundHeaderSecrets: boolean;
   customHeadersSerialized: string;
   payloadPropertiesSerialized: string;
   enabled: boolean;
@@ -643,6 +652,7 @@ export function NotificationChannelsPanel({
   const [showMoreEvents, setShowMoreEvents] = useState(false);
 
   const nextDraftRowIdRef = useRef(1);
+  const pendingWebhookFocusIdRef = useRef<string | null>(null);
   const [webhookEditorTab, setWebhookEditorTab] = useState<GenericWebhookEditorTab>('settings');
   const [customHeaders, setCustomHeaders] = useState<CustomHeaderDraft[]>([]);
   const [payloadMode, setPayloadMode] = useState<'default' | 'custom'>('default');
@@ -661,6 +671,7 @@ export function NotificationChannelsPanel({
     url?: string;
     recipients?: string;
     events?: string;
+    payloadProperties?: string;
   }>({});
   const [formFeedback, setFormFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(
     null,
@@ -768,8 +779,27 @@ export function NotificationChannelsPanel({
     !canManageKeys &&
     editingId !== null &&
     editBaseline?.kind === 'generic_webhook' &&
-    Boolean(editBaseline?.secretId);
+    (Boolean(editBaseline?.secretId) || Boolean(editBaseline?.hasBoundHeaderSecrets));
   const isWebhookSecretLocked = !canManageKeys;
+
+  const focusWebhookTabField = useCallback(
+    (targetTab: GenericWebhookEditorTab, elementId: string) => {
+      if (kind === 'generic_webhook' && webhookEditorTab !== targetTab) {
+        pendingWebhookFocusIdRef.current = elementId;
+        setWebhookEditorTab(targetTab);
+      } else {
+        focusFieldById(elementId);
+      }
+    },
+    [kind, webhookEditorTab],
+  );
+
+  useEffect(() => {
+    const targetId = pendingWebhookFocusIdRef.current;
+    if (!targetId) return;
+    pendingWebhookFocusIdRef.current = null;
+    focusFieldById(targetId);
+  }, [webhookEditorTab]);
   const isSmtpQuerySuccess = smtpQuery.isSuccess;
 
   const openSmtpDialog = useCallback(() => {
@@ -1048,6 +1078,7 @@ export function NotificationChannelsPanel({
     setRecipients([]);
     setRecipientDraft('');
     setSecretId('');
+    pendingWebhookFocusIdRef.current = null;
     setWebhookEditorTab('settings');
     setCustomHeaders([]);
     setPayloadMode('default');
@@ -1077,6 +1108,9 @@ export function NotificationChannelsPanel({
       url: channel.url,
       recipients: [...(channel.recipients ?? [])],
       secretId: channel.secret_id ?? '',
+      hasBoundHeaderSecrets: loadedHeaders.some(
+        (header) => header.mode === 'secret' && header.secretId.trim().length > 0,
+      ),
       customHeadersSerialized: serializeCustomHeadersForCompare(loadedHeaders),
       payloadPropertiesSerialized: serializePayloadPropertiesForCompare(
         loadedPayloadMode,
@@ -1095,6 +1129,7 @@ export function NotificationChannelsPanel({
     setRecipients([...baseline.recipients]);
     setRecipientDraft('');
     setSecretId(baseline.secretId);
+    pendingWebhookFocusIdRef.current = null;
     setWebhookEditorTab('settings');
     setCustomHeaders(loadedHeaders);
     setPayloadMode(loadedPayloadMode);
@@ -1140,6 +1175,7 @@ export function NotificationChannelsPanel({
       url: '',
       recipients: [],
       secretId: '',
+      hasBoundHeaderSecrets: false,
       customHeadersSerialized: '[]',
       payloadPropertiesSerialized: 'default',
       enabled: true,
@@ -1223,6 +1259,7 @@ export function NotificationChannelsPanel({
       url?: string;
       recipients?: string;
       events?: string;
+      payloadProperties?: string;
     } = {};
     let effectiveRecipients = recipients;
     if (!trimmedName) {
@@ -1259,6 +1296,10 @@ export function NotificationChannelsPanel({
         ? validatePayloadPropertiesDraft(payloadMode, payloadProperties)
         : { rowErrors: {}, firstError: null, firstErrorRowId: null, serialized: [] };
 
+    if (propValidation.firstError && !propValidation.firstErrorRowId) {
+      nextFieldErrors.payloadProperties = propValidation.firstError;
+    }
+
     if (
       nextFieldErrors.name ||
       nextFieldErrors.url ||
@@ -1280,8 +1321,7 @@ export function NotificationChannelsPanel({
         };
       }
       if (nextFieldErrors.url) {
-        if (kind === 'generic_webhook') setWebhookEditorTab('settings');
-        focusFieldById('notif-channel-url');
+        focusWebhookTabField('settings', 'notif-channel-url');
         return {
           error: nextFieldErrors.url,
           effectiveRecipients,
@@ -1299,9 +1339,10 @@ export function NotificationChannelsPanel({
         };
       }
       if (headerValidation.firstError) {
-        setWebhookEditorTab('settings');
         if (headerValidation.firstErrorRowId) {
-          focusFieldById(`notif-header-name-${headerValidation.firstErrorRowId}`);
+          focusWebhookTabField('settings', `notif-header-name-${headerValidation.firstErrorRowId}`);
+        } else if (kind === 'generic_webhook') {
+          setWebhookEditorTab('settings');
         }
         return {
           error: headerValidation.firstError,
@@ -1311,8 +1352,7 @@ export function NotificationChannelsPanel({
         };
       }
       if (nextFieldErrors.events) {
-        if (kind === 'generic_webhook') setWebhookEditorTab('settings');
-        focusFieldById(`notif-event-${PRIMARY_EVENT_OPTIONS[0]!.kind}`);
+        focusWebhookTabField('settings', `notif-event-${PRIMARY_EVENT_OPTIONS[0]!.kind}`);
         return {
           error: nextFieldErrors.events,
           effectiveRecipients,
@@ -1320,10 +1360,12 @@ export function NotificationChannelsPanel({
           serializedProperties: [],
         };
       }
-      setWebhookEditorTab('body');
-      if (propValidation.firstErrorRowId) {
-        focusFieldById(`notif-prop-key-${propValidation.firstErrorRowId}`);
-      }
+      focusWebhookTabField(
+        'body',
+        propValidation.firstErrorRowId
+          ? `notif-prop-key-${propValidation.firstErrorRowId}`
+          : 'notif-add-payload-property',
+      );
       return {
         error: propValidation.firstError!,
         effectiveRecipients,
@@ -1351,6 +1393,7 @@ export function NotificationChannelsPanel({
     payloadMode,
     payloadProperties,
     selectedEvents.length,
+    focusWebhookTabField,
   ]);
 
   const saveChannelAsync = useCallback(async () => {
@@ -1536,28 +1579,42 @@ export function NotificationChannelsPanel({
       headerValidation.firstError ||
       propValidation.firstError
     ) {
-      setFieldErrors((prev) => ({ ...prev, ...nextFieldErrors }));
+      setFieldErrors((prev) => ({
+        ...prev,
+        ...nextFieldErrors,
+        payloadProperties:
+          propValidation.firstError && !propValidation.firstErrorRowId
+            ? propValidation.firstError
+            : undefined,
+      }));
       setHeaderRowErrors(headerValidation.rowErrors);
       setPropertyRowErrors(propValidation.rowErrors);
       if (nextFieldErrors.url) {
-        if (kind === 'generic_webhook') setWebhookEditorTab('settings');
-        focusFieldById('notif-channel-url');
+        focusWebhookTabField('settings', 'notif-channel-url');
       } else if (nextFieldErrors.recipients) {
         focusFieldById('notif-channel-recipients');
       } else if (headerValidation.firstError) {
-        setWebhookEditorTab('settings');
         if (headerValidation.firstErrorRowId) {
-          focusFieldById(`notif-header-name-${headerValidation.firstErrorRowId}`);
+          focusWebhookTabField('settings', `notif-header-name-${headerValidation.firstErrorRowId}`);
+        } else if (kind === 'generic_webhook') {
+          setWebhookEditorTab('settings');
         }
       } else if (propValidation.firstError) {
-        setWebhookEditorTab('body');
-        if (propValidation.firstErrorRowId) {
-          focusFieldById(`notif-prop-key-${propValidation.firstErrorRowId}`);
-        }
+        focusWebhookTabField(
+          'body',
+          propValidation.firstErrorRowId
+            ? `notif-prop-key-${propValidation.firstErrorRowId}`
+            : 'notif-add-payload-property',
+        );
       }
       return;
     }
-    setFieldErrors((prev) => ({ ...prev, url: undefined, recipients: undefined }));
+    setFieldErrors((prev) => ({
+      ...prev,
+      url: undefined,
+      recipients: undefined,
+      payloadProperties: undefined,
+    }));
     setHeaderRowErrors({});
     setPropertyRowErrors({});
     try {
@@ -1611,6 +1668,9 @@ export function NotificationChannelsPanel({
     if (payloadProperties.length >= MAX_PAYLOAD_PROPERTIES) return;
     const id = `prop-${nextDraftRowIdRef.current++}`;
     setPayloadProperties((prev) => [...prev, { id, key: initialKey, valueTemplate: initialValue }]);
+    setFieldErrors((prev) =>
+      prev.payloadProperties ? { ...prev, payloadProperties: undefined } : prev,
+    );
     return id;
   };
 
@@ -2173,7 +2233,7 @@ export function NotificationChannelsPanel({
                   aria-pressed={kind === 'slack_webhook'}
                   title={
                     isWebhookEndpointLocked
-                      ? 'Changing target type requires keys:manage (Admin role) while a signing secret is bound'
+                      ? 'Changing target type requires keys:manage (Admin role) while a signing or header secret is bound'
                       : undefined
                   }
                   onClick={() => {
@@ -2195,7 +2255,7 @@ export function NotificationChannelsPanel({
                   aria-pressed={kind === 'generic_webhook'}
                   title={
                     isWebhookEndpointLocked
-                      ? 'Changing target type requires keys:manage (Admin role) while a signing secret is bound'
+                      ? 'Changing target type requires keys:manage (Admin role) while a signing or header secret is bound'
                       : undefined
                   }
                   onClick={() => {
@@ -2217,7 +2277,7 @@ export function NotificationChannelsPanel({
                   aria-pressed={kind === 'email'}
                   title={
                     isWebhookEndpointLocked
-                      ? 'Changing target type requires keys:manage (Admin role) while a signing secret is bound'
+                      ? 'Changing target type requires keys:manage (Admin role) while a signing or header secret is bound'
                       : undefined
                   }
                   onClick={() => {
@@ -2237,7 +2297,7 @@ export function NotificationChannelsPanel({
               {isWebhookEndpointLocked && (
                 <p className="text-[11px] text-slate-500">
                   Target type requires <code className="font-mono">keys:manage</code> (Admin role)
-                  while a signing secret is bound.
+                  while a signing or header secret is bound.
                 </p>
               )}
             </fieldset>
@@ -2311,7 +2371,7 @@ export function NotificationChannelsPanel({
                             isWebhookEndpointLocked ? (
                               <>
                                 Endpoint URL requires <code className="font-mono">keys:manage</code>{' '}
-                                (Admin role) while a signing secret is bound.
+                                (Admin role) while a signing or header secret is bound.
                               </>
                             ) : (
                               <>
@@ -2511,19 +2571,27 @@ export function NotificationChannelsPanel({
                                 const rowSecretInList =
                                   trimmedRowSecret === '' ||
                                   webhookSigningSecrets.some((sec) => sec.id === trimmedRowSecret);
+                                const legacyRowSecret = !rowSecretInList
+                                  ? secrets.find((sec) => sec.id === trimmedRowSecret)
+                                  : undefined;
+                                const isHeaderRowSecretLocked =
+                                  isWebhookSecretLocked && headerRow.mode === 'secret';
                                 return (
                                   <div
                                     key={headerRow.id}
                                     className={`rounded-xl border p-2.5 space-y-2 ${
                                       rowErr
                                         ? 'border-rose-300 bg-rose-50/40'
-                                        : 'border-slate-200 bg-slate-50/60'
+                                        : isHeaderRowSecretLocked
+                                          ? 'border-slate-200 bg-slate-100/70'
+                                          : 'border-slate-200 bg-slate-50/60'
                                     }`}
                                   >
                                     <div className="flex items-center gap-2">
                                       <TextInput
                                         id={`notif-header-name-${headerRow.id}`}
                                         aria-label={`Custom header ${idx + 1} name`}
+                                        disabled={isHeaderRowSecretLocked}
                                         value={headerRow.name}
                                         onChange={(ev) =>
                                           updateCustomHeaderRow(headerRow.id, {
@@ -2531,26 +2599,44 @@ export function NotificationChannelsPanel({
                                           })
                                         }
                                         placeholder="Header name (e.g. Authorization)"
-                                        className="min-w-0 flex-1 rounded-lg px-2.5 py-1.5 text-xs font-mono"
+                                        className={`min-w-0 flex-1 rounded-lg px-2.5 py-1.5 text-xs font-mono ${
+                                          isHeaderRowSecretLocked ? 'cursor-not-allowed' : ''
+                                        }`}
                                       />
                                       <Select
                                         aria-label={`Custom header ${idx + 1} value source`}
+                                        disabled={isHeaderRowSecretLocked}
                                         value={headerRow.mode}
-                                        onChange={(ev) =>
+                                        onChange={(ev) => {
+                                          const nextMode =
+                                            ev.target.value === 'secret' ? 'secret' : 'plain';
+                                          if (isWebhookSecretLocked && nextMode === 'secret') {
+                                            return;
+                                          }
                                           updateCustomHeaderRow(headerRow.id, {
-                                            mode: ev.target.value as 'plain' | 'secret',
-                                          })
-                                        }
-                                        className="w-24 shrink-0 rounded-lg px-2 py-1.5 text-xs"
+                                            mode: nextMode,
+                                          });
+                                        }}
+                                        className={`w-24 shrink-0 rounded-lg px-2 py-1.5 text-xs ${
+                                          isHeaderRowSecretLocked ? 'cursor-not-allowed' : ''
+                                        }`}
                                       >
                                         <option value="plain">Plain</option>
-                                        <option value="secret">Secret</option>
+                                        <option value="secret" disabled={isWebhookSecretLocked}>
+                                          Secret
+                                        </option>
                                       </Select>
                                       <button
                                         type="button"
+                                        disabled={isHeaderRowSecretLocked}
                                         aria-label={`Remove header ${headerRow.name.trim() || idx + 1}`}
+                                        title={
+                                          isHeaderRowSecretLocked
+                                            ? 'Modifying secret-backed headers requires keys:manage (Admin role)'
+                                            : undefined
+                                        }
                                         onClick={() => removeCustomHeaderRow(headerRow.id)}
-                                        className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-outline bg-white text-slate-600 hover:bg-slate-100 hover:text-rose-700 focus-ring-visible"
+                                        className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-outline bg-white text-slate-600 hover:bg-slate-100 hover:text-rose-700 disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-white disabled:hover:text-slate-600 focus-ring-visible"
                                       >
                                         <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                                       </button>
@@ -2570,9 +2656,10 @@ export function NotificationChannelsPanel({
                                       />
                                     ) : (
                                       <div className="space-y-1.5">
-                                        <div className="flex flex-wrap items-center gap-2">
+                                        <div className="flex flex-wrap items-start gap-2">
                                           <TextInput
                                             aria-label={`Custom header ${idx + 1} value prefix`}
+                                            disabled={isHeaderRowSecretLocked}
                                             value={headerRow.valuePrefix}
                                             onChange={(ev) =>
                                               updateCustomHeaderRow(headerRow.id, {
@@ -2580,36 +2667,75 @@ export function NotificationChannelsPanel({
                                               })
                                             }
                                             placeholder="Prefix (e.g. Bearer )"
-                                            className="w-36 shrink-0 rounded-lg px-2.5 py-1.5 text-xs font-mono"
+                                            className={`w-36 shrink-0 rounded-lg px-2.5 py-1.5 text-xs font-mono ${
+                                              isHeaderRowSecretLocked ? 'cursor-not-allowed' : ''
+                                            }`}
                                           />
                                           {canReadKeys ? (
-                                            <Select
-                                              aria-label={`Custom header ${idx + 1} secret`}
-                                              value={headerRow.secretId}
-                                              onChange={(ev) =>
-                                                updateCustomHeaderRow(headerRow.id, {
-                                                  secretId: ev.target.value,
-                                                })
-                                              }
-                                              className="min-w-0 flex-1 rounded-lg px-2.5 py-1.5 text-xs"
-                                            >
-                                              <option value="">
-                                                Select webhook_signing secret…
-                                              </option>
-                                              {webhookSigningSecrets.map((sec) => (
-                                                <option key={sec.id} value={sec.id}>
-                                                  {sec.name} (v{sec.version})
+                                            <div className="min-w-0 flex-1">
+                                              <QueryBackedSelect
+                                                aria-label={`Custom header ${idx + 1} secret`}
+                                                isLoading={keysQuery.isLoading}
+                                                error={keysQuery.error}
+                                                isFetching={keysQuery.isFetching}
+                                                onRetry={() => void keysQuery.refetch()}
+                                                loadingLabel="Loading webhook secrets…"
+                                                errorTitle="Could not load webhook secrets"
+                                                disabled={isHeaderRowSecretLocked}
+                                                fallbackContent={
+                                                  trimmedRowSecret !== '' ? (
+                                                    <TextInput
+                                                      aria-label={`Custom header ${idx + 1} secret`}
+                                                      type="text"
+                                                      disabled={isHeaderRowSecretLocked}
+                                                      value={headerRow.secretId}
+                                                      onChange={(ev) =>
+                                                        updateCustomHeaderRow(headerRow.id, {
+                                                          secretId: ev.target.value,
+                                                        })
+                                                      }
+                                                      placeholder="webhook_signing secret UUID"
+                                                      className={`w-full rounded-lg px-2.5 py-1.5 text-xs font-mono ${
+                                                        isHeaderRowSecretLocked
+                                                          ? 'bg-slate-100 text-slate-500 cursor-not-allowed'
+                                                          : ''
+                                                      }`}
+                                                    />
+                                                  ) : undefined
+                                                }
+                                                value={headerRow.secretId}
+                                                onChange={(ev) =>
+                                                  updateCustomHeaderRow(headerRow.id, {
+                                                    secretId: ev.target.value,
+                                                  })
+                                                }
+                                                className={`w-full rounded-lg px-2.5 py-1.5 text-xs ${
+                                                  isHeaderRowSecretLocked
+                                                    ? 'bg-slate-100 text-slate-500 cursor-not-allowed'
+                                                    : ''
+                                                }`}
+                                              >
+                                                <option value="">
+                                                  Select webhook_signing secret…
                                                 </option>
-                                              ))}
-                                              {!rowSecretInList && (
-                                                <option value={trimmedRowSecret}>
-                                                  {trimmedRowSecret}
-                                                </option>
-                                              )}
-                                            </Select>
+                                                {webhookSigningSecrets.map((sec) => (
+                                                  <option key={sec.id} value={sec.id}>
+                                                    {sec.name} (v{sec.version})
+                                                  </option>
+                                                ))}
+                                                {!rowSecretInList && (
+                                                  <option value={trimmedRowSecret}>
+                                                    {legacyRowSecret
+                                                      ? `${legacyRowSecret.name} (${legacyRowSecret.purpose})`
+                                                      : trimmedRowSecret}
+                                                  </option>
+                                                )}
+                                              </QueryBackedSelect>
+                                            </div>
                                           ) : (
                                             <TextInput
                                               aria-label={`Custom header ${idx + 1} secret ID`}
+                                              disabled={isHeaderRowSecretLocked}
                                               value={headerRow.secretId}
                                               onChange={(ev) =>
                                                 updateCustomHeaderRow(headerRow.id, {
@@ -2617,10 +2743,21 @@ export function NotificationChannelsPanel({
                                                 })
                                               }
                                               placeholder="webhook_signing secret UUID"
-                                              className="min-w-0 flex-1 rounded-lg px-2.5 py-1.5 text-xs font-mono"
+                                              className={`min-w-0 flex-1 rounded-lg px-2.5 py-1.5 text-xs font-mono ${
+                                                isHeaderRowSecretLocked
+                                                  ? 'bg-slate-100 text-slate-500 cursor-not-allowed'
+                                                  : ''
+                                              }`}
                                             />
                                           )}
                                         </div>
+                                        {isHeaderRowSecretLocked && (
+                                          <p className="text-[11px] text-slate-500">
+                                            Modifying secret-backed headers requires{' '}
+                                            <code className="font-mono">keys:manage</code> (Admin
+                                            role).
+                                          </p>
+                                        )}
                                         {canManageKeys && (
                                           <div className="flex justify-end">
                                             <button
@@ -2686,7 +2823,14 @@ export function NotificationChannelsPanel({
                             <button
                               type="button"
                               aria-pressed={payloadMode === 'default'}
-                              onClick={() => setPayloadMode('default')}
+                              onClick={() => {
+                                setPayloadMode('default');
+                                setFieldErrors((prev) =>
+                                  prev.payloadProperties
+                                    ? { ...prev, payloadProperties: undefined }
+                                    : prev,
+                                );
+                              }}
                               className={`rounded-md px-3 py-1 text-xs font-semibold transition-colors focus-ring-visible ${
                                 payloadMode === 'default'
                                   ? 'bg-white text-slate-900 shadow-xs ring-1 ring-slate-200/80'
@@ -2801,6 +2945,7 @@ export function NotificationChannelsPanel({
                             </div>
 
                             <OutlinedButton
+                              id="notif-add-payload-property"
                               onClick={() => addPayloadPropertyRow()}
                               disabled={payloadProperties.length >= MAX_PAYLOAD_PROPERTIES}
                               className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold disabled:cursor-not-allowed"
@@ -2808,6 +2953,11 @@ export function NotificationChannelsPanel({
                               <Plus className="h-3.5 w-3.5" aria-hidden="true" />
                               Add property
                             </OutlinedButton>
+                            {fieldErrors.payloadProperties && (
+                              <p role="alert" className="text-[11px] font-medium text-rose-700">
+                                {fieldErrors.payloadProperties}
+                              </p>
+                            )}
 
                             {/* Available event variables */}
                             <div className="space-y-2 pt-1">
@@ -2998,7 +3148,7 @@ export function NotificationChannelsPanel({
                   isWebhookEndpointLocked ? (
                     <>
                       Endpoint URL requires <code className="font-mono">keys:manage</code> (Admin
-                      role) while a signing secret is bound.
+                      role) while a signing or header secret is bound.
                     </>
                   ) : (
                     <>
@@ -3992,7 +4142,7 @@ export function NotificationChannelsPanel({
         allowedPurposes={
           createSecretTarget === 'smtp'
             ? ['smtp_credential']
-            : createSecretTarget === 'webhook'
+            : createSecretTarget !== null
               ? ['webhook_signing']
               : undefined
         }
