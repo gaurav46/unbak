@@ -3499,6 +3499,34 @@ impl StoreInner {
         self.pipelines.insert(pipeline_id, updated);
     }
 
+    fn remove_pipeline_and_detach_runs(&mut self, pipeline_id: Uuid) -> Option<Pipeline> {
+        let existing = self.pipelines.remove(&pipeline_id)?;
+        self.pipeline_tag_assignments.remove(&pipeline_id);
+        self.unindex_pipeline(&existing);
+        // Mirror SQL `ON DELETE SET NULL`: clear `pipeline_id` on historical runs and
+        // drop the pipeline's secondary-index buckets while preserving the snapshotted
+        // `pipeline_name`, compliance reports, and lineage.
+        self.active_runs_by_pipeline.remove(&pipeline_id);
+        if let Some(run_keys) = self.runs_by_pipeline.remove(&pipeline_id) {
+            for (_, run_id) in run_keys {
+                let status = if let Some(run) = self.runs.get_mut(&run_id) {
+                    if run.pipeline_name.is_none() {
+                        run.pipeline_name = Some(existing.name.clone());
+                    }
+                    run.pipeline_id = None;
+                    Some(run.status)
+                } else {
+                    None
+                };
+                if let Some(status) = status {
+                    self.runs_by_pipeline_and_status
+                        .remove(&(pipeline_id, status));
+                }
+            }
+        }
+        Some(existing)
+    }
+
     fn actor_effective_state(
         &self,
         actor: &AuthUser,
@@ -11646,28 +11674,7 @@ impl MetadataStore for InMemoryStore {
 
                 // Delete in foreign-key order: pipelines -> approvals -> policy_versions -> policies.
                 for &pipeline_id in &dependent_pipeline_ids {
-                    if let Some(existing) = guard.pipelines.remove(&pipeline_id) {
-                        guard.unindex_pipeline(&existing);
-                        guard.active_runs_by_pipeline.remove(&pipeline_id);
-                        if let Some(run_keys) = guard.runs_by_pipeline.remove(&pipeline_id) {
-                            for (_, run_id) in run_keys {
-                                let status = if let Some(run) = guard.runs.get_mut(&run_id) {
-                                    if run.pipeline_name.is_none() {
-                                        run.pipeline_name = Some(existing.name.clone());
-                                    }
-                                    run.pipeline_id = None;
-                                    Some(run.status)
-                                } else {
-                                    None
-                                };
-                                if let Some(status) = status {
-                                    guard
-                                        .runs_by_pipeline_and_status
-                                        .remove(&(pipeline_id, status));
-                                }
-                            }
-                        }
-                    }
+                    guard.remove_pipeline_and_detach_runs(pipeline_id);
                 }
 
                 for &policy_id in &dependent_policy_ids {
@@ -18199,31 +18206,7 @@ impl MetadataStore for InMemoryStore {
                 )));
             }
 
-            guard.pipelines.remove(&pipeline_id);
-            guard.pipeline_tag_assignments.remove(&pipeline_id);
-            guard.unindex_pipeline(&existing);
-            // Mirror SQL `ON DELETE SET NULL`: clear `pipeline_id` on historical runs and
-            // drop the pipeline's secondary-index bucket while preserving the snapshotted
-            // `pipeline_name`, compliance reports, and lineage.
-            guard.active_runs_by_pipeline.remove(&pipeline_id);
-            if let Some(run_keys) = guard.runs_by_pipeline.remove(&pipeline_id) {
-                for (_, run_id) in run_keys {
-                    let status = if let Some(run) = guard.runs.get_mut(&run_id) {
-                        if run.pipeline_name.is_none() {
-                            run.pipeline_name = Some(existing.name.clone());
-                        }
-                        run.pipeline_id = None;
-                        Some(run.status)
-                    } else {
-                        None
-                    };
-                    if let Some(status) = status {
-                        guard
-                            .runs_by_pipeline_and_status
-                            .remove(&(pipeline_id, status));
-                    }
-                }
-            }
+            guard.remove_pipeline_and_detach_runs(pipeline_id);
 
             let pruned_channels = Self::prune_deleted_pipelines_from_notification_channels(
                 &mut guard.notification_channels,
@@ -57131,6 +57114,188 @@ mod tests {
         assert_eq!(
             entry.metadata["auto_paused_notification_channel_ids"],
             json!([channel.id])
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_sample_dataset_cascade_clears_pipeline_tag_assignments_and_detaches_runs() {
+        let store = InMemoryStore::new();
+        let admin = mk_fast_user(&store, "sample-tag-cleanup-admin", vec![Role::Admin]).await;
+        let seeded = store
+            .seed_sample_dataset(Some(&admin))
+            .await
+            .expect("seed sample dataset");
+
+        let policy = store
+            .create_policy(
+                &admin,
+                CreatePolicyRequest {
+                    name: "sample-tag-policy".to_owned(),
+                    description: "sample tag policy".to_owned(),
+                    connection_id: seeded.connection.id,
+                    sink_id: seeded.sink.id,
+                    environment: PolicyEnvironment::LowerEnv,
+                    target_mode: TargetMode::Lake,
+                },
+            )
+            .await
+            .expect("create sample policy");
+        let pv = store
+            .create_policy_version(
+                &admin,
+                policy.id,
+                CreatePolicyVersionRequest {
+                    definition: PolicyDefinition {
+                        tables: simple_public_table_rules(),
+                        subsetting: None,
+                    },
+                },
+            )
+            .await
+            .expect("create policy version");
+        store
+            .submit_policy_version(&admin, policy.id, pv.version)
+            .await
+            .expect("submit policy version");
+        let approver = mk_fast_user(&store, "sample-tag-approver", vec![Role::Admin]).await;
+        store
+            .approve_policy_version(
+                &approver,
+                policy.id,
+                pv.version,
+                ApprovalDecisionRequest {
+                    comment: "approved".to_owned(),
+                },
+            )
+            .await
+            .expect("approve policy version");
+
+        let tag = store
+            .create_pipeline_tag(
+                &admin,
+                CreatePipelineTagRequest {
+                    name: "sample-cascade-tag".to_owned(),
+                    color: crate::models::PipelineTagColor::Blue,
+                },
+            )
+            .await
+            .expect("create pipeline tag");
+
+        let pipeline = store
+            .create_pipeline(
+                &admin,
+                CreatePipelineRequest {
+                    name: "sample-tagged-pipeline".to_owned(),
+                    connection_id: seeded.connection.id,
+                    sink_id: seeded.sink.id,
+                    policy_id: policy.id,
+                    policy_version: pv.version,
+                    target_mode: TargetMode::Lake,
+                    drift_policy: None,
+                    pre_run_freshness_check_enabled: None,
+                    pre_run_freshness_limit_secs: None,
+                    schedule_cron: None,
+                    schedule_timezone: None,
+                    schedules: None,
+                    post_job_scripts: Vec::new(),
+                    retry_max_attempts: None,
+                    retry_initial_delay_secs: None,
+                    retry_max_delay_secs: None,
+                    retry_backoff_multiplier: None,
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
+                    tag_ids: vec![tag.id],
+                },
+            )
+            .await
+            .expect("create tagged sample pipeline");
+
+        let run = store
+            .start_run(
+                &admin,
+                pipeline.id,
+                StartRunRequest {
+                    snapshot_id: None,
+                    partition_count: Some(1),
+                    selected_tables: None,
+                },
+            )
+            .await
+            .expect("start historical run");
+        let t0 = Timestamp::now();
+        let leased = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "worker-sample-tag-0".to_owned(),
+                    run_id: Some(run.id),
+                    lease_ttl_secs: Some(60),
+                },
+                t0,
+            )
+            .await
+            .expect("lease partition")
+            .expect("leased partition");
+        store
+            .fail_partition_at(
+                leased.id,
+                FailPartitionRequest {
+                    worker_id: "worker-sample-tag-0".to_owned(),
+                    error_kind: "synthetic_error".to_owned(),
+                    error_detail: "synthetic failure".to_owned(),
+                    retryable: false,
+                    log_entries: Vec::new(),
+                },
+                t0 + SignedDuration::from_secs(1),
+            )
+            .await
+            .expect("fail partition to make run historical");
+
+        // Verify tag assignments and secondary run indexes are populated before cascade delete,
+        // and clear `pipeline_name` on the historical run to exercise the snapshot fallback.
+        {
+            let mut guard = store.write().expect("write");
+            assert!(
+                guard
+                    .pipeline_tag_assignments
+                    .get(&pipeline.id)
+                    .is_some_and(|tags| tags.contains(&tag.id))
+            );
+            assert!(guard.runs_by_pipeline.contains_key(&pipeline.id));
+            assert!(
+                guard
+                    .runs_by_pipeline_and_status
+                    .contains_key(&(pipeline.id, RunStatus::Failed))
+            );
+            guard
+                .runs
+                .get_mut(&run.id)
+                .expect("historical run")
+                .pipeline_name = None;
+        }
+
+        let deleted = store
+            .delete_sample_dataset(&admin, true)
+            .await
+            .expect("cascade delete sample dataset");
+        assert!(deleted.deleted);
+        assert_eq!(deleted.pipelines_deleted, 1);
+
+        let guard = store.read().expect("read");
+        assert!(!guard.pipelines.contains_key(&pipeline.id));
+        assert!(!guard.pipeline_tag_assignments.contains_key(&pipeline.id));
+        assert!(!guard.active_runs_by_pipeline.contains_key(&pipeline.id));
+        assert!(!guard.runs_by_pipeline.contains_key(&pipeline.id));
+        assert!(
+            !guard
+                .runs_by_pipeline_and_status
+                .contains_key(&(pipeline.id, RunStatus::Failed))
+        );
+        let detached = guard.runs.get(&run.id).expect("historical run preserved");
+        assert_eq!(detached.pipeline_id, None);
+        assert_eq!(
+            detached.pipeline_name.as_deref(),
+            Some("sample-tagged-pipeline")
         );
     }
 
