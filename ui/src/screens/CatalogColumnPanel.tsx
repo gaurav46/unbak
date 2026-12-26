@@ -14,7 +14,7 @@ import { useVirtualizer } from '@tanstack/react-virtual';
 import { AlertCircle, ListFilter, RefreshCw, Search, X } from 'lucide-react';
 import type { CatalogTable } from '../api/types';
 import { CountBadge } from '../components/CountBadge';
-import { Checkbox, OutlinedButton, TextInput } from '../components/FormControls';
+import { Checkbox, OutlinedButton, TextInput, Heading } from '../components/FormControls';
 import type { CatalogEmptyContext } from '../components/SchemaChangesPanel';
 import { ScrollableRegion } from '../components/ScrollableRegion';
 import { SkeletonTableRows } from '../components/Skeleton';
@@ -194,7 +194,7 @@ function CatalogVirtualizedGrid({
                         if (isRetrying) return;
                         onRetry();
                       }}
-                      className="inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium shrink-0 transition-colors"
+                      className="shrink-0"
                     >
                       <RefreshCw
                         className={`h-3.5 w-3.5 ${isRetrying ? 'animate-spin' : ''}`}
@@ -265,11 +265,7 @@ function CatalogVirtualizedGrid({
                 <div className="sticky left-5 inline-flex flex-wrap items-center gap-3">
                   <span>No columns match the current filter.</span>
                   {hasActiveFilter && (
-                    <OutlinedButton
-                      tone="neutral"
-                      onClick={onClearFilter}
-                      className="rounded-md px-3 py-1.5 text-xs font-medium"
-                    >
+                    <OutlinedButton tone="neutral" onClick={onClearFilter}>
                       Clear filter
                     </OutlinedButton>
                   )}
@@ -730,7 +726,7 @@ export function CatalogColumnPanel({
       <div className="border-b border-slate-200 px-5 py-4 space-y-3">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
-            <h2 id="column-grid-heading" className="text-base font-semibold text-slate-900">
+            <Heading level="section" id="column-grid-heading">
               {isUnavailable
                 ? 'Catalog unavailable'
                 : allTablesMode
@@ -738,7 +734,7 @@ export function CatalogColumnPanel({
                   : activeTable
                     ? `${activeTable.schema_name}.${activeTable.table_name}`
                     : 'Select a table'}
-            </h2>
+            </Heading>
             {!isUnavailable && allTablesMode && tables.length > 0 ? (
               <p className="text-xs text-slate-600 mt-0.5">
                 Searching columns across {formatNumber(tables.length)}{' '}
@@ -813,7 +809,8 @@ export function CatalogColumnPanel({
                 setIsFiltersOpen(true);
               }
             }}
-            className="inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-sm font-medium shrink-0 transition-colors cursor-pointer"
+            size="lg"
+            className="shrink-0 cursor-pointer"
           >
             <ListFilter className="h-4 w-4 shrink-0" aria-hidden="true" />
             <span>Filters</span>

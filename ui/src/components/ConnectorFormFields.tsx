@@ -1170,7 +1170,7 @@ function SecretKeyField({
                   ? 'Create a new envelope-encrypted secret'
                   : 'Ask an Admin to create a new secret'
               }
-              className="shrink-0 rounded-md px-3 py-1.5 text-xs font-semibold whitespace-nowrap disabled:cursor-not-allowed"
+              className="shrink-0 whitespace-nowrap"
             >
               + New Secret
             </OutlinedButton>
@@ -1728,7 +1728,7 @@ function PostgresTlsPanel({
                           ? 'Create a new envelope-encrypted mTLS client certificate secret'
                           : 'Ask an Admin to create a new mTLS secret'
                       }
-                      className="shrink-0 rounded-md px-3 py-1.5 text-xs font-semibold whitespace-nowrap disabled:cursor-not-allowed"
+                      className="shrink-0 whitespace-nowrap"
                     >
                       + New mTLS Secret
                     </OutlinedButton>
@@ -3292,27 +3292,31 @@ export function TestResultBox({
         </span>
         <div className="flex flex-wrap items-center gap-2">
           {isPartial && onSaveWithoutLiveVerification && (
-            <OutlinedButton
+            <ActionButton
+              tone="outlined"
               onClick={onSaveWithoutLiveVerification}
-              disabled={retrying || savingWithoutLiveVerification}
-              className="rounded-md px-2.5 py-1 text-xs font-medium"
+              disabled={retrying}
+              pending={savingWithoutLiveVerification}
+              pendingLabel="Saving…"
+              size="sm"
             >
-              {savingWithoutLiveVerification ? 'Saving…' : 'Save without live verification'}
-            </OutlinedButton>
+              Save without live verification
+            </ActionButton>
           )}
           {pollIssue ? (
             <>
               {pollJobId && (
-                <OutlinedButton
+                <ActionButton
+                  tone="outlined"
                   onClick={() => void probeJobQuery.refetch()}
-                  disabled={retrying || isCheckingAgain}
-                  className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium text-slate-800"
+                  disabled={retrying}
+                  pending={isCheckingAgain}
+                  pendingLabel="Checking…"
+                  size="sm"
+                  className="text-slate-800"
                 >
-                  {isCheckingAgain && (
-                    <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
-                  )}
-                  {isCheckingAgain ? 'Checking…' : 'Retry check'}
-                </OutlinedButton>
+                  Retry check
+                </ActionButton>
               )}
               {onRetry && (
                 <ActionButton
@@ -3321,7 +3325,7 @@ export function TestResultBox({
                   disabled={isCheckingAgain}
                   pending={retrying}
                   pendingLabel="Re-running…"
-                  className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-semibold"
+                  size="sm"
                 >
                   Re-run connection test
                 </ActionButton>
@@ -3329,14 +3333,15 @@ export function TestResultBox({
             </>
           ) : (
             onRetry && (
-              <OutlinedButton
+              <ActionButton
+                tone="outlined"
                 onClick={onRetry}
-                disabled={retrying}
-                className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-semibold text-slate-800"
+                pending={retrying}
+                size="sm"
+                className="text-slate-800"
               >
-                {retrying && <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />}
                 Retry on Worker
-              </OutlinedButton>
+              </ActionButton>
             )
           )}
         </div>

@@ -20,7 +20,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use arrow_array::{
-    Date32Array, Decimal128Array, FixedSizeBinaryArray, Int64Array, RecordBatch, StringArray,
+    Date32Array, Decimal128Array, FixedSizeBinaryArray, Float64Array, Int64Array, RecordBatch,
+    StringArray,
 };
 use arrow_schema::{DataType, Field, Schema};
 use unbak_core::{ColumnMeta, TableId, TableMeta, Transform};
@@ -28,8 +29,9 @@ use unbak_deid::{CategoricalProfiler, DeidTransform};
 use unbak_keys::{EnvelopeKeyProvider, FileKekProvider};
 use unbak_policy::{
     ClassificationLabel, ColumnPolicy, ColumnRule, CustomCategoryValue, EntityBinding, EntityType,
-    EnvironmentTag, FakeKind, GeneralizeMode, NoMatchFallback, ParseErrorFallback, PathMaskRule,
-    PolicyCompiler, PolicySpec, PolicyState, RegexMaskRule, RowPredicate, RowRule, TablePolicy,
+    EnvironmentTag, FakeKind, FiniteF64, GeneralizeMode, NoMatchFallback, NoiseMode,
+    ParseErrorFallback, PathMaskRule, PolicyCompiler, PolicySpec, PolicyState, RegexMaskRule,
+    RowPredicate, RowRule, TablePolicy,
 };
 use unbak_types::{LogicalType, NativeType};
 
@@ -1972,13 +1974,24 @@ async fn run_multi_rule_semi_structured_benches(keys: &EnvelopeKeyProvider) {
 }
 
 fn bench_scenario(label: &str, transform: &DeidTransform, batch: &RecordBatch) {
+    bench_scenario_iters(label, transform, batch, BENCH_ITERS);
+}
+
+fn bench_scenario_iters(label: &str, transform: &DeidTransform, batch: &RecordBatch, iters: usize) {
+    if let Some(filter) = std::env::args().nth(1)
+        && !filter.starts_with('-')
+        && !label.contains(&filter)
+    {
+        return;
+    }
+
     for _ in 0..WARMUP_ITERS {
         let out = transform.apply(batch.clone()).expect("warmup apply");
         black_box(out);
     }
 
-    let mut iter_secs = Vec::with_capacity(BENCH_ITERS);
-    for _ in 0..BENCH_ITERS {
+    let mut iter_secs = Vec::with_capacity(iters);
+    for _ in 0..iters {
         let start = Instant::now();
         let out = transform.apply(batch.clone()).expect("bench apply");
         black_box(out);
@@ -1988,13 +2001,13 @@ fn bench_scenario(label: &str, transform: &DeidTransform, batch: &RecordBatch) {
     iter_secs.sort_by(f64::total_cmp);
     let median_secs = iter_secs[iter_secs.len() / 2];
     let rows = batch.num_rows() as f64;
-    let total_rows = (batch.num_rows() * BENCH_ITERS) as f64;
+    let total_rows = (batch.num_rows() * iters) as f64;
     let median_batch_ms = median_secs * 1000.0;
-    let avg_batch_ms = (total_secs * 1000.0) / BENCH_ITERS as f64;
+    let avg_batch_ms = (total_secs * 1000.0) / iters as f64;
     let rows_per_sec = rows / median_secs;
     let us_per_row = (total_secs * 1_000_000.0) / total_rows;
     println!(
-        "{label:<44} median_batch_ms={median_batch_ms:>7.3}  avg_batch_ms={avg_batch_ms:>7.3}  us_per_row={us_per_row:>6.2}  throughput_rows_per_sec={rows_per_sec:>10.1}"
+        "{label:<48} median_batch_ms={median_batch_ms:>7.3}  avg_batch_ms={avg_batch_ms:>7.3}  us_per_row={us_per_row:>6.2}  throughput_rows_per_sec={rows_per_sec:>10.1}"
     );
 }
 
@@ -2433,6 +2446,328 @@ async fn run_constant_benches(keys: &EnvelopeKeyProvider) {
     );
 }
 
+fn build_wide_small_batch_keyed_hmac(rows: usize, groups: usize) -> (TableMeta, RecordBatch) {
+    let table_id = TableId::new("dbo", "wide_small_batch_keyed_hmac");
+    let mut columns = vec![
+        col_meta(0, "patient_id", LogicalType::Utf8, false),
+        col_meta(1, "ref_key", LogicalType::Utf8, false),
+    ];
+    let mut fields = vec![
+        Field::new("patient_id", DataType::Utf8, false),
+        Field::new("ref_key", DataType::Utf8, false),
+    ];
+    let mut arrays: Vec<arrow_array::ArrayRef> = vec![
+        Arc::new(StringArray::from(
+            (0..rows).map(|i| format!("PAT-{i:06}")).collect::<Vec<_>>(),
+        )),
+        Arc::new(StringArray::from(
+            (0..rows).map(|i| format!("REF-{i:06}")).collect::<Vec<_>>(),
+        )),
+    ];
+
+    let mut ordinal = 2_u32;
+    for g in 0..groups {
+        let specs = [
+            (format!("fake_{g:02}"), LogicalType::Utf8, DataType::Utf8),
+            (
+                format!("date_{g:02}"),
+                LogicalType::Date32,
+                DataType::Date32,
+            ),
+            (
+                format!("noise_{g:02}"),
+                LogicalType::Float64,
+                DataType::Float64,
+            ),
+            (format!("cat_{g:02}"), LogicalType::Utf8, DataType::Utf8),
+            (format!("ccat_{g:02}"), LogicalType::Utf8, DataType::Utf8),
+            (format!("scr_{g:02}"), LogicalType::Utf8, DataType::Utf8),
+        ];
+        for (name, lt, dt) in specs {
+            columns.push(col_meta(ordinal, &name, lt, false));
+            fields.push(Field::new(name, dt, false));
+            ordinal += 1;
+        }
+        arrays.push(Arc::new(StringArray::from(
+            (0..rows)
+                .map(|i| format!("Name_{g}_{i}"))
+                .collect::<Vec<_>>(),
+        )));
+        arrays.push(Arc::new(Date32Array::from(
+            (0..rows)
+                .map(|i| 19_000 + i32::try_from(i + g).expect("i32"))
+                .collect::<Vec<_>>(),
+        )));
+        arrays.push(Arc::new(Float64Array::from(
+            (0..rows)
+                .map(|i| 100.0 + (i + g) as f64)
+                .collect::<Vec<_>>(),
+        )));
+        arrays.push(Arc::new(StringArray::from(
+            (0..rows)
+                .map(|i| match (i + g) % 3 {
+                    0 => "Gold",
+                    1 => "Silver",
+                    _ => "Bronze",
+                })
+                .collect::<Vec<_>>(),
+        )));
+        arrays.push(Arc::new(StringArray::from(
+            (0..rows)
+                .map(|i| format!("Plan{}", (i + g) % 4))
+                .collect::<Vec<_>>(),
+        )));
+        arrays.push(Arc::new(StringArray::from(
+            (0..rows)
+                .map(|i| format!("MRN-{g:02}-{i:04}"))
+                .collect::<Vec<_>>(),
+        )));
+    }
+
+    let meta = TableMeta {
+        id: table_id,
+        columns,
+        primary_key: vec!["patient_id".to_owned()],
+        foreign_keys: vec![],
+        estimated_rows: Some(rows as u64),
+        estimated_bytes: None,
+    };
+    let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays)
+        .expect("wide small keyed batch");
+    (meta, batch)
+}
+
+async fn build_wide_small_batch_keyed_hmac_transform(
+    meta: &TableMeta,
+    keys: &EnvelopeKeyProvider,
+    batch: &RecordBatch,
+    groups: usize,
+) -> DeidTransform {
+    let custom_vals = vec![
+        CustomCategoryValue {
+            value: "Alpha".into(),
+            weight: Some(3),
+        },
+        CustomCategoryValue {
+            value: "Beta".into(),
+            weight: Some(7),
+        },
+    ];
+    let noise_scale = FiniteF64::new(5.0).expect("scale");
+    let mut columns = vec![
+        ColumnPolicy::new("patient_id", ColumnRule::Keep),
+        ColumnPolicy::new("ref_key", ColumnRule::Keep),
+    ];
+    let mut classifications = BTreeMap::from([
+        ("patient_id".to_owned(), ClassificationLabel::Public),
+        ("ref_key".to_owned(), ClassificationLabel::Public),
+    ]);
+
+    for g in 0..groups {
+        let cw = if g % 2 == 0 {
+            None
+        } else {
+            Some("ref_key".to_owned())
+        };
+        columns.push(ColumnPolicy::new(
+            format!("fake_{g:02}"),
+            ColumnRule::Fake {
+                key_ref: KEY_FAKE.to_owned(),
+                kind: FakeKind::FirstName,
+                link_group: None,
+                consistent_with: None,
+            },
+        ));
+        columns.push(ColumnPolicy::new(
+            format!("date_{g:02}"),
+            ColumnRule::DateShift {
+                entity_type: None,
+                key_ref: KEY_SHIFT.to_owned(),
+                max_days: 90,
+                generalize_over_89: false,
+                consistent_with: None,
+            },
+        ));
+        columns.push(ColumnPolicy::new(
+            format!("noise_{g:02}"),
+            ColumnRule::Noise {
+                mode: NoiseMode::Additive,
+                scale: noise_scale,
+                min: None,
+                max: None,
+                consistent: true,
+                key_ref: Some(KEY_SHIFT.to_owned()),
+                preserve_nulls: true,
+                consistent_with: cw.clone(),
+            },
+        ));
+        columns.push(ColumnPolicy::new(
+            format!("cat_{g:02}"),
+            ColumnRule::Categorical {
+                consistent: true,
+                key_ref: Some(KEY_FAKE.to_owned()),
+                max_categories: Some(16),
+                consistent_with: None,
+            },
+        ));
+        columns.push(ColumnPolicy::new(
+            format!("ccat_{g:02}"),
+            ColumnRule::CustomCategorical {
+                values: custom_vals.clone(),
+                consistent: true,
+                key_ref: Some(KEY_FAKE.to_owned()),
+                consistent_with: cw.clone(),
+            },
+        ));
+        columns.push(ColumnPolicy::new(
+            format!("scr_{g:02}"),
+            ColumnRule::CharacterScramble {
+                preserve_case: true,
+                consistent: true,
+                key_ref: Some(KEY_SHIFT.to_owned()),
+                consistent_with: cw,
+            },
+        ));
+        for prefix in ["fake", "date", "noise", "cat", "ccat", "scr"] {
+            classifications.insert(format!("{prefix}_{g:02}"), ClassificationLabel::Public);
+        }
+    }
+
+    let policy = PolicySpec {
+        subsetting: None,
+        id: "pol-bench-wide-small-keyed-hmac".to_owned(),
+        version: 1,
+        state: PolicyState::Approved,
+        environment: EnvironmentTag::LowerEnv,
+        tables: vec![TablePolicy {
+            mode: unbak_policy::TableMode::DeIdentify,
+            table: meta.id.clone(),
+            columns,
+            row_rules: vec![],
+            entity_binding: Some(EntityBinding {
+                table: meta.id.clone(),
+                primary_entity: EntityType::Patient,
+                key_column: "patient_id".to_owned(),
+                link_entity: None,
+            }),
+            extra_entity_keys: BTreeMap::new(),
+        }],
+    };
+    let plan =
+        PolicyCompiler::compile(&policy, meta, &classifications).expect("compile wide small keyed");
+    let mut transform = DeidTransform::from_plan(plan, keys)
+        .await
+        .expect("build wide small keyed transform");
+    transform.profile_batch(batch).expect("profile batch");
+    transform.finalize_categorical_profiles();
+    transform
+}
+
+fn build_wide_small_batch_unkeyed_scramble(rows: usize, cols: usize) -> (TableMeta, RecordBatch) {
+    let table_id = TableId::new("dbo", "wide_small_batch_unkeyed_scramble");
+    let mut columns = vec![col_meta(0, "id", LogicalType::Int64, false)];
+    let mut fields = vec![Field::new("id", DataType::Int64, false)];
+    let mut arrays: Vec<arrow_array::ArrayRef> = vec![Arc::new(Int64Array::from(
+        (0..rows)
+            .map(|i| i64::try_from(i).expect("i64"))
+            .collect::<Vec<_>>(),
+    ))];
+
+    for c in 0..cols {
+        let name = format!("scr_{c:02}");
+        columns.push(col_meta(
+            u32::try_from(c + 1).expect("u32"),
+            &name,
+            LogicalType::Utf8,
+            false,
+        ));
+        fields.push(Field::new(name, DataType::Utf8, false));
+        arrays.push(Arc::new(StringArray::from(
+            (0..rows)
+                .map(|i| format!("CODE-{c:02}-{i:04}"))
+                .collect::<Vec<_>>(),
+        )));
+    }
+
+    let meta = TableMeta {
+        id: table_id,
+        columns,
+        primary_key: vec!["id".to_owned()],
+        foreign_keys: vec![],
+        estimated_rows: Some(rows as u64),
+        estimated_bytes: None,
+    };
+    let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays)
+        .expect("wide small unkeyed scramble batch");
+    (meta, batch)
+}
+
+async fn build_wide_small_batch_unkeyed_scramble_transform(
+    meta: &TableMeta,
+    keys: &EnvelopeKeyProvider,
+    cols: usize,
+) -> DeidTransform {
+    let mut columns = vec![ColumnPolicy::new("id", ColumnRule::Keep)];
+    let mut classifications = BTreeMap::from([("id".to_owned(), ClassificationLabel::Public)]);
+    for c in 0..cols {
+        let name = format!("scr_{c:02}");
+        columns.push(ColumnPolicy::new(
+            name.clone(),
+            ColumnRule::CharacterScramble {
+                preserve_case: true,
+                consistent: false,
+                key_ref: None,
+                consistent_with: None,
+            },
+        ));
+        classifications.insert(name, ClassificationLabel::Public);
+    }
+    let policy = PolicySpec {
+        subsetting: None,
+        id: "pol-bench-wide-small-unkeyed-scramble".to_owned(),
+        version: 1,
+        state: PolicyState::Approved,
+        environment: EnvironmentTag::LowerEnv,
+        tables: vec![TablePolicy {
+            mode: unbak_policy::TableMode::DeIdentify,
+            table: meta.id.clone(),
+            columns,
+            row_rules: vec![],
+            entity_binding: None,
+            extra_entity_keys: BTreeMap::new(),
+        }],
+    };
+    let plan = PolicyCompiler::compile(&policy, meta, &classifications)
+        .expect("compile wide small unkeyed scramble");
+    DeidTransform::from_plan(plan, keys)
+        .await
+        .expect("build wide small unkeyed scramble transform")
+}
+
+async fn run_wide_small_batch_columnar_hmac_benches(keys: &EnvelopeKeyProvider) {
+    let small_rows = 16;
+    let small_iters = 200;
+
+    let (meta_keyed, batch_keyed) = build_wide_small_batch_keyed_hmac(small_rows, 20);
+    let t_keyed =
+        build_wide_small_batch_keyed_hmac_transform(&meta_keyed, keys, &batch_keyed, 20).await;
+    bench_scenario_iters(
+        "wide_small_batch_16rows_120cols_6keyed_rules",
+        &t_keyed,
+        &batch_keyed,
+        small_iters,
+    );
+
+    let (meta_scr, batch_scr) = build_wide_small_batch_unkeyed_scramble(small_rows, 64);
+    let t_scr = build_wide_small_batch_unkeyed_scramble_transform(&meta_scr, keys, 64).await;
+    bench_scenario_iters(
+        "wide_small_batch_16rows_64cols_unkeyed_scramble",
+        &t_scr,
+        &batch_scr,
+        small_iters,
+    );
+}
+
 fn main() {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -2650,5 +2985,8 @@ fn main() {
 
         // 11. Typed Constant replacement across primitive, decimal, string, and UUID columns.
         run_constant_benches(&keys).await;
+
+        // 12. Small-batch wide-table keyed columnar HMAC prefixes and shared unkeyed scramble CSPRNG.
+        run_wide_small_batch_columnar_hmac_benches(&keys).await;
     });
 }

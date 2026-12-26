@@ -106,6 +106,7 @@ import {
   Switch,
   TextInput,
   focusFieldById,
+  Heading,
 } from '../components/FormControls';
 import { InlineDisclosure } from '../components/InlineDisclosure';
 import {
@@ -172,6 +173,7 @@ import {
   clearPolicyDraft,
   loadPolicyDraft,
   savePolicyDraft,
+  transferPolicyDraft,
   type PolicyDraftState,
 } from '../lib/policyDraftStorage';
 import {
@@ -468,20 +470,22 @@ export function PolicyEditorScreen({
             {({ open, triggerProps, panelProps, toggle }) => (
               <>
                 <div className="border-b border-slate-200 px-4 py-3 flex items-center justify-between gap-2">
-                  <h2
+                  <Heading
+                    level="card"
                     ref={policiesHeadingRef}
                     tabIndex={-1}
-                    className="text-sm font-semibold text-slate-900 focus-ring-visible"
+                    className="focus-ring-visible"
                   >
                     Policies
-                  </h2>
+                  </Heading>
                   <ActionButton
                     {...triggerProps}
                     disabled={!canAuthor}
                     disabledReason="Creating policies requires the Data Steward or Admin role."
                     onClick={toggle}
                     icon={<Plus className="h-3.5 w-3.5" aria-hidden="true" />}
-                    className="rounded-full px-2.5 py-1 text-xs font-semibold whitespace-nowrap shrink-0"
+                    size="sm"
+                    className="whitespace-nowrap shrink-0"
                   >
                     New Policy
                   </ActionButton>
@@ -638,7 +642,6 @@ export function PolicyEditorScreen({
                     <ActionButton
                       onClick={() => setShowCreate(true)}
                       icon={<Plus className="h-3.5 w-3.5" aria-hidden="true" />}
-                      className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
                     >
                       New Policy
                     </ActionButton>
@@ -883,7 +886,7 @@ function CreatePolicyForm({
         }
         pending={createPolicy.isPending}
         pendingLabel="Creating…"
-        className="rounded-full px-2.5 py-1 text-xs font-semibold"
+        size="sm"
       >
         Create Policy
       </ActionButton>
@@ -970,14 +973,14 @@ function BulkTableActionBar({
         <OutlinedButton
           disabled={!editable || selectedCount === 0}
           onClick={onBulkInclude}
-          className="rounded-md px-2.5 py-1 text-xs font-medium"
+          size="sm"
         >
           Include
         </OutlinedButton>
         <OutlinedButton
           disabled={!editable || selectedCount === 0}
           onClick={onBulkExclude}
-          className="rounded-md px-2.5 py-1 text-xs font-medium"
+          size="sm"
         >
           Exclude
         </OutlinedButton>
@@ -1010,18 +1013,20 @@ function BulkTableActionBar({
           Apply
         </button>
       </div>
-      {selectedExcludedCount > 0 && !autoIncludeExcluded && (
-        <p
-          role="status"
-          aria-live="polite"
-          className="text-[11px] text-amber-800"
-          data-testid="bulk-table-excluded-guardrail-note"
-        >
-          {formatNumber(selectedExcludedCount)} selected{' '}
-          {selectedExcludedCount === 1 ? 'table is' : 'tables are'} excluded and will be skipped
-          unless &ldquo;Auto-include excluded tables&rdquo; is enabled.
-        </p>
-      )}
+      <LiveStatusRegion
+        message={
+          selectedExcludedCount > 0 && !autoIncludeExcluded
+            ? `${formatNumber(selectedExcludedCount)} selected ${selectedExcludedCount === 1 ? 'table is' : 'tables are'} excluded and will be skipped unless \u201cAuto-include excluded tables\u201d is enabled.`
+            : null
+        }
+        tone="warning"
+        variant="inline"
+        testId={
+          selectedExcludedCount > 0 && !autoIncludeExcluded
+            ? 'bulk-table-excluded-guardrail-note'
+            : undefined
+        }
+      />
     </div>
   );
 }
@@ -1626,10 +1631,17 @@ function PolicyVersionEditor({
   const [cloneEnvironment, setCloneEnvironment] = useState<PolicyEnvironment>(policy.environment);
   const [cloneSinkId, setCloneSinkId] = useState(policy.sink_id);
   const [cloneCopyRules, setCloneCopyRules] = useState(policy.latest_version > 0);
+  const [cloneDraftMode, setCloneDraftMode] = useState<'carry' | 'save_first' | 'clone_saved'>(
+    'carry',
+  );
+  const [cloneSubmitting, setCloneSubmitting] = useState(false);
   const [cloneNameError, setCloneNameError] = useState<string | null>(null);
   const [cloneError, setCloneError] = useState<string | null>(null);
 
   const [archiveError, setArchiveError] = useState<string | null>(null);
+  const [archiveModePending, setArchiveModePending] = useState<'clean' | 'discard' | 'save' | null>(
+    null,
+  );
 
   // Columns come from the newest snapshot of the policy's source connection.
   const snapshotsQuery = useSnapshots(policy.connection_id);
@@ -1662,8 +1674,15 @@ function PolicyVersionEditor({
   }, [unresolvedDriftByTable]);
 
   const [editState, setEditState] = useState<PolicyDraftState | null>(() =>
-    loadPolicyDraft(user.id, policy.id),
+    policy.archived_at ? null : loadPolicyDraft(user.id, policy.id),
   );
+  const [prevArchived, setPrevArchived] = useState(isArchived);
+  if (prevArchived !== isArchived) {
+    setPrevArchived(isArchived);
+    if (isArchived) {
+      setEditState(null);
+    }
+  }
   const lastPersistedDraftRef = useRef<PolicyDraftState | null>(editState);
   const pendingDraftSaveRef = useRef<{ userId: string; state: PolicyDraftState } | null>(null);
   const draftSaveTimerRef = useRef<number | null>(null);
@@ -1747,7 +1766,19 @@ function PolicyVersionEditor({
   );
   const transformPresets = useMemo(() => presetsQuery.data ?? [], [presetsQuery.data]);
 
-  const dirty = editState !== null && editState.policyId === policy.id;
+  const dirty = !isArchived && editState !== null && editState.policyId === policy.id;
+  const submitButtonRef = useRef<HTMLButtonElement | null>(null);
+  const undoButtonRef = useRef<HTMLButtonElement | null>(null);
+  const recommendationsTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const armDiscardFocusRestore = useDismissFocusRestore({
+    isVisible: dirty,
+    returnFocusRef: undoButtonRef,
+    fallbackRef: submitButtonRef,
+  });
+  const armSaveFocusRestore = useDismissFocusRestore({
+    isVisible: dirty || latest?.state !== 'draft',
+    returnFocusRef: submitButtonRef,
+  });
   const draft: PolicyDefinition = useMemo(
     () => (dirty ? editState.draft : (latest?.definition ?? { tables: [] })),
     [dirty, editState, latest],
@@ -1793,10 +1824,19 @@ function PolicyVersionEditor({
 
   const baselineDiffPanelId = `policy-baseline-diff-${policy.id}`;
 
+  // Purge any stale or in-flight local draft in sessionStorage whenever a policy is archived
+  // (including reopening an archived policy via "Show archived" or concurrent archival).
+  useEffect(() => {
+    if (!isArchived) return;
+    cancelPendingDraftSave();
+    lastPersistedDraftRef.current = null;
+    clearPolicyDraft(user.id, policy.id);
+  }, [isArchived, user.id, policy.id, cancelPendingDraftSave]);
+
   // Persist active unsaved draft in sessionStorage scoped to (user.id, policy.id),
   // debounced so rapid edits batch instead of serializing synchronously on every keystroke.
   useEffect(() => {
-    if (!dirty || !editState) {
+    if (!dirty || !editState || isArchived) {
       cancelPendingDraftSave();
       return;
     }
@@ -1817,7 +1857,7 @@ function PolicyVersionEditor({
         savePolicyDraft(pending.userId, pending.state);
       }
     }, POLICY_DRAFT_SAVE_DEBOUNCE_MS);
-  }, [dirty, editState, user.id, cancelPendingDraftSave]);
+  }, [dirty, editState, isArchived, user.id, cancelPendingDraftSave]);
 
   // Flush any pending debounced draft write synchronously before tab unload, pagehide, or unmount.
   useEffect(() => {
@@ -1843,22 +1883,24 @@ function PolicyVersionEditor({
         ? WHOLE_POLICY_UNDO_WINDOW_MS
         : UNDO_WINDOW_MS;
     const timer = window.setTimeout(() => {
+      armUndoFocusRestore();
       setPendingUndo(null);
     }, windowMs);
     return () => window.clearTimeout(timer);
-  }, [pendingUndo]);
+  }, [pendingUndo, armUndoFocusRestore]);
 
-  // Warn before closing or reloading the browser tab while edits are unsaved.
+  const editable = canAuthor && !isViewingHistory && !isArchived;
+
+  // Warn before closing or reloading the browser tab while edits are unsaved on an editable policy.
   useEffect(() => {
-    if (!dirty) return;
+    if (!editable || !dirty) return;
     const handleBeforeUnload = (event: BeforeUnloadEvent) => {
       event.preventDefault();
     };
     window.addEventListener('beforeunload', handleBeforeUnload);
     return () => window.removeEventListener('beforeunload', handleBeforeUnload);
-  }, [dirty]);
+  }, [editable, dirty]);
 
-  const editable = canAuthor && !isViewingHistory && !isArchived;
   const [atRiskOnly, setAtRiskOnly] = useState(false);
   const [recommendationsOpen, setRecommendationsOpen] = useState(false);
   const [recommendationsOpenKey, setRecommendationsOpenKey] = useState(0);
@@ -2643,31 +2685,51 @@ function PolicyVersionEditor({
     cancelPendingDraftSave,
   ]);
 
-  const saveVersionAsync = useCallback(async (): Promise<void> => {
-    const normalizedDraft = draft.subsetting
-      ? {
-          ...draft,
-          subsetting: {
-            ...draft.subsetting,
-            targets: draft.subsetting.targets.map((target) => ({
-              ...target,
-              root_predicate: target.root_predicate?.trim() || null,
-            })),
-          },
-        }
-      : draft;
-    const created = await createVersion.mutateAsync(normalizedDraft);
-    cancelPendingDraftSave();
-    lastPersistedDraftRef.current = null;
-    clearPolicyDraft(user.id, policy.id);
-    setEditState(null);
-    setPendingUndo(null);
-    setShowConflictDiff(false);
-    setMessage({ tone: 'ok', text: `Saved as draft v${created.version}.` });
-  }, [createVersion, draft, user.id, policy.id, setMessage, cancelPendingDraftSave]);
+  const saveVersionAsync = useCallback(
+    async (options?: {
+      restoreFocusOnSuccess?: boolean;
+      silent?: boolean;
+    }): Promise<PolicyVersion> => {
+      const normalizedDraft = draft.subsetting
+        ? {
+            ...draft,
+            subsetting: {
+              ...draft.subsetting,
+              targets: draft.subsetting.targets.map((target) => ({
+                ...target,
+                root_predicate: target.root_predicate?.trim() || null,
+              })),
+            },
+          }
+        : draft;
+      const created = await createVersion.mutateAsync(normalizedDraft);
+      if (options?.restoreFocusOnSuccess) {
+        armSaveFocusRestore();
+      }
+      cancelPendingDraftSave();
+      lastPersistedDraftRef.current = null;
+      clearPolicyDraft(user.id, policy.id);
+      setEditState(null);
+      setPendingUndo(null);
+      setShowConflictDiff(false);
+      if (!options?.silent) {
+        setMessage({ tone: 'ok', text: `Saved as draft v${created.version}.` });
+      }
+      return created;
+    },
+    [
+      createVersion,
+      draft,
+      armSaveFocusRestore,
+      user.id,
+      policy.id,
+      setMessage,
+      cancelPendingDraftSave,
+    ],
+  );
 
   const saveVersion = () => {
-    void saveVersionAsync().catch((err: unknown) => {
+    void saveVersionAsync({ restoreFocusOnSuccess: true }).catch((err: unknown) => {
       setMessage({ tone: 'error', text: errorMessage(err) });
     });
   };
@@ -2681,7 +2743,7 @@ function PolicyVersionEditor({
 
   useEffect(() => {
     if (!onRegisterDirtyGuard) return;
-    if (!dirty) {
+    if (!editable || !dirty) {
       onRegisterDirtyGuard(null);
       return;
     }
@@ -2697,10 +2759,12 @@ function PolicyVersionEditor({
       saveLabel: `Save as v${nextVersion} & continue`,
       canSave: true,
       discard: () => discardDraftRef.current(),
-      save: () => saveVersionRef.current(),
+      save: async () => {
+        await saveVersionRef.current();
+      },
     });
     return () => onRegisterDirtyGuard(null);
-  }, [dirty, onRegisterDirtyGuard, policy.name, policy.latest_version]);
+  }, [editable, dirty, onRegisterDirtyGuard, policy.name, policy.latest_version]);
 
   const openPreSubmitDialog = () => {
     if (!latest) return;
@@ -2988,6 +3052,7 @@ function PolicyVersionEditor({
     setCloneEnvironment(policy.environment);
     setCloneSinkId(policy.sink_id);
     setCloneCopyRules(policy.latest_version > 0);
+    setCloneDraftMode('carry');
     setCloneNameError(null);
     setCloneError(null);
     setActivePanel((prev) => (prev === 'clone' ? 'none' : 'clone'));
@@ -3042,12 +3107,90 @@ function PolicyVersionEditor({
     }
     setCloneNameError(null);
     setCloneError(null);
+    setCloneSubmitting(true);
     try {
+      const trimmedName = cloneName.trim();
+      const trimmedDescription = cloneDescription.trim();
+      if (dirty && cloneDraftMode === 'carry') {
+        const cloned = await clonePolicy.mutateAsync({
+          sourcePolicyId: policy.id,
+          body: {
+            name: trimmedName,
+            description: trimmedDescription,
+            environment: cloneEnvironment,
+            sink_id: cloneSinkId || undefined,
+            copy_rules: false,
+          },
+        });
+        cancelPendingDraftSave();
+        lastPersistedDraftRef.current = null;
+        transferPolicyDraft(user.id, policy.id, cloned.id, cloned.name, draft);
+        setEditState(null);
+        setPendingUndo(null);
+        setShowConflictDiff(false);
+        onRegisterDirtyGuard?.(null);
+        setActivePanel('none');
+        onScreenMessage?.({
+          tone: 'ok',
+          text: `Cloned policy "${cloned.name}" with your unsaved edits ready as a local draft.`,
+        });
+        onSelectPolicy?.(cloned.id);
+        return;
+      }
+
+      if (dirty && cloneDraftMode === 'save_first') {
+        const saved = await saveVersionAsync({ silent: true });
+        onRegisterDirtyGuard?.(null);
+        const cloned = await clonePolicy.mutateAsync({
+          sourcePolicyId: policy.id,
+          body: {
+            name: trimmedName,
+            description: trimmedDescription,
+            environment: cloneEnvironment,
+            sink_id: cloneSinkId || undefined,
+            copy_rules: true,
+            source_version: saved.version,
+          },
+        });
+        setActivePanel('none');
+        onScreenMessage?.({
+          tone: 'ok',
+          text: `Saved v${saved.version} and cloned policy "${cloned.name}" with draft v1 rules.`,
+        });
+        onSelectPolicy?.(cloned.id);
+        return;
+      }
+
+      if (dirty && cloneDraftMode === 'clone_saved') {
+        const cloned = await clonePolicy.mutateAsync({
+          sourcePolicyId: policy.id,
+          body: {
+            name: trimmedName,
+            description: trimmedDescription,
+            environment: cloneEnvironment,
+            sink_id: cloneSinkId || undefined,
+            copy_rules: policy.latest_version > 0,
+          },
+        });
+        setActivePanel('none');
+        onScreenMessage?.({
+          tone: 'ok',
+          text: `Cloned policy "${cloned.name}"${cloned.latest_version > 0 ? ' with draft v1 rules' : ''}. Your unsaved edits remain on "${policy.name}".`,
+          action: onSelectPolicy
+            ? {
+                label: `Open ${cloned.name}`,
+                onClick: () => onSelectPolicy(cloned.id),
+              }
+            : undefined,
+        });
+        return;
+      }
+
       const cloned = await clonePolicy.mutateAsync({
         sourcePolicyId: policy.id,
         body: {
-          name: cloneName.trim(),
-          description: cloneDescription.trim(),
+          name: trimmedName,
+          description: trimmedDescription,
           environment: cloneEnvironment,
           sink_id: cloneSinkId || undefined,
           copy_rules: policy.latest_version > 0 ? cloneCopyRules : false,
@@ -3061,17 +3204,48 @@ function PolicyVersionEditor({
       onSelectPolicy?.(cloned.id);
     } catch (err) {
       setCloneError(errorMessage(err));
+    } finally {
+      setCloneSubmitting(false);
     }
   };
 
-  const handleConfirmArchive = async () => {
+  const handleConfirmArchive = async (mode: 'clean' | 'discard' | 'save' = 'clean') => {
     setArchiveError(null);
+    setArchiveModePending(mode);
+    const draftSnapshot = mode !== 'save' && dirty && editState ? structuredClone(editState) : null;
     try {
+      let savedVersionNumber: number | null = null;
+      if (mode === 'save' && dirty) {
+        const saved = await saveVersionAsync({ silent: true });
+        savedVersionNumber = saved.version;
+        onRegisterDirtyGuard?.(null);
+      } else {
+        cancelPendingDraftSave();
+        lastPersistedDraftRef.current = null;
+        clearPolicyDraft(user.id, policy.id);
+        setEditState(null);
+        setPendingUndo(null);
+        setShowConflictDiff(false);
+        onRegisterDirtyGuard?.(null);
+      }
       const archived = await archivePolicy.mutateAsync(policy.id);
       setActivePanel('none');
-      onScreenMessage?.({ tone: 'ok', text: `Archived policy "${archived.name}".` });
+      onScreenMessage?.({
+        tone: 'ok',
+        text:
+          savedVersionNumber !== null
+            ? `Saved v${savedVersionNumber} and archived policy "${archived.name}".`
+            : `Archived policy "${archived.name}".`,
+      });
     } catch (err) {
+      if (draftSnapshot) {
+        lastPersistedDraftRef.current = draftSnapshot;
+        savePolicyDraft(user.id, draftSnapshot);
+        setEditState(draftSnapshot);
+      }
       setArchiveError(errorMessage(err));
+    } finally {
+      setArchiveModePending(null);
     }
   };
 
@@ -3091,7 +3265,7 @@ function PolicyVersionEditor({
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
             <div className="flex flex-wrap items-center gap-2">
-              <h2 className="text-base font-semibold text-slate-900">{policy.name}</h2>
+              <Heading level="section">{policy.name}</Heading>
               {isArchived && (
                 <span className="rounded-full border border-slate-300 bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-700">
                   Archived
@@ -3104,7 +3278,7 @@ function PolicyVersionEditor({
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2 text-xs">
-            {dirty && (
+            {editable && dirty && (
               <span
                 data-testid="unsaved-changes-badge"
                 className="inline-flex items-center gap-1 rounded-full border border-amber-600 bg-amber-50 px-2.5 py-0.5 text-xs font-semibold text-amber-900"
@@ -3152,7 +3326,7 @@ function PolicyVersionEditor({
             <OutlinedButton
               disabled={policy.latest_version === 0}
               onClick={() => setHistoryOpen(true)}
-              className="inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-semibold"
+              size="sm"
             >
               <History className="h-3.5 w-3.5" aria-hidden="true" />
               Version History
@@ -3221,7 +3395,7 @@ function PolicyVersionEditor({
                   pendingLabel="Restoring…"
                   onClick={() => void handleRestorePolicy()}
                   icon={<ArchiveRestore className="h-3 w-3" aria-hidden="true" />}
-                  className="rounded-full px-2.5 py-1 text-xs font-semibold"
+                  size="sm"
                 >
                   Restore
                 </ActionButton>
@@ -3263,7 +3437,6 @@ function PolicyVersionEditor({
                   tone="outlined-primary"
                   onClick={() => setSelectedVersionNumber(null)}
                   icon={<RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />}
-                  className="rounded-full px-3 py-1.5 text-xs font-semibold"
                 >
                   Return to latest (v{policy.latest_version})
                 </ActionButton>
@@ -3276,15 +3449,17 @@ function PolicyVersionEditor({
                     pendingLabel="Saving…"
                     onClick={saveVersion}
                     icon={<Save className="h-3.5 w-3.5" aria-hidden="true" />}
-                    className="rounded-full px-3 py-1.5 text-xs font-semibold"
                   >
                     Save as v{policy.latest_version + 1} (draft)
                   </ActionButton>
                   {dirty && (
                     <OutlinedButton
-                      disabled={!editable || createVersion.isPending}
-                      onClick={discardDraft}
-                      className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold"
+                      disabled={!canAuthor || createVersion.isPending}
+                      onClick={() => {
+                        armDiscardFocusRestore();
+                        discardDraft();
+                      }}
+                      size="sm"
                     >
                       <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
                       Discard draft
@@ -3292,6 +3467,7 @@ function PolicyVersionEditor({
                   )}
                   {latest && (
                     <ActionButton
+                      ref={submitButtonRef}
                       tone="outlined"
                       disabled={!editable || dirty || latest?.state !== 'draft'}
                       disabledReason={submitDisabledReason}
@@ -3299,7 +3475,6 @@ function PolicyVersionEditor({
                       pendingLabel="Submitting…"
                       onClick={openPreSubmitDialog}
                       icon={<Send className="h-3.5 w-3.5" aria-hidden="true" />}
-                      className="rounded-full px-3 py-1.5 text-xs font-semibold"
                     >
                       Submit v{policy.latest_version} for Approval
                     </ActionButton>
@@ -3319,7 +3494,6 @@ function PolicyVersionEditor({
                   aria-expanded={showBaselineDiff}
                   aria-controls={showBaselineDiff ? baselineDiffPanelId : undefined}
                   onClick={() => setShowBaselineDiff((v) => !v)}
-                  className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold"
                 >
                   <GitCompare className="h-3.5 w-3.5" aria-hidden="true" />
                   {latestApprovedVersion
@@ -3332,11 +3506,7 @@ function PolicyVersionEditor({
                   )}
                 </OutlinedButton>
               )}
-              <OutlinedButton
-                disabled={!versionQuery.data}
-                onClick={exportPolicyJson}
-                className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold"
-              >
+              <OutlinedButton disabled={!versionQuery.data} onClick={exportPolicyJson}>
                 <Download className="h-3.5 w-3.5" aria-hidden="true" />
                 Export JSON
               </OutlinedButton>
@@ -3352,7 +3522,6 @@ function PolicyVersionEditor({
                           : undefined
                     }
                     onClick={() => importInputRef.current?.click()}
-                    className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold"
                   >
                     <Upload className="h-3.5 w-3.5" aria-hidden="true" />
                     Import JSON
@@ -3375,39 +3544,16 @@ function PolicyVersionEditor({
             </div>
           </div>
 
-          {pendingUndo && (
-            <div
-              role="status"
-              aria-live="polite"
-              data-testid="policy-undo-banner"
-              className="mt-3 w-full rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-sm font-medium text-amber-950"
-            >
-              <div className="flex items-center gap-2.5 min-w-0">
-                <RotateCcw className="h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
-                <span className="wrap-break-word">{pendingUndo.message}</span>
-              </div>
-              <div className="flex items-center gap-2 shrink-0">
-                <button
-                  type="button"
-                  onClick={handleUndo}
-                  className="inline-flex min-h-8 items-center gap-1.5 rounded-full bg-amber-700 px-3 py-1 text-xs font-semibold text-white hover:bg-amber-800 transition-colors"
-                >
-                  <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
-                  Undo
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    armUndoFocusRestore();
-                    setPendingUndo(null);
-                  }}
-                  className="min-h-8 rounded-full border border-amber-600 bg-white px-2.5 py-1 text-xs font-semibold text-amber-900 hover:bg-amber-100 transition-colors"
-                >
-                  Dismiss
-                </button>
-              </div>
-            </div>
-          )}
+          <LiveStatusRegion
+            message={pendingUndo?.message ?? null}
+            tone="warning"
+            icon={<RotateCcw className="h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />}
+            action={pendingUndo ? { label: 'Undo', onClick: handleUndo } : undefined}
+            actionRef={undoButtonRef}
+            onDismiss={() => setPendingUndo(null)}
+            bannerTestId="policy-undo-banner"
+            className="mt-3"
+          />
 
           {activePanel === 'edit' && canAuthor && !isArchived && (
             <form
@@ -3490,18 +3636,8 @@ function PolicyVersionEditor({
               </div>
               <FormErrorSummary error={editError} />
               <div className="flex items-center justify-end gap-2 border-t border-slate-200/80 pt-3">
-                <OutlinedButton
-                  onClick={() => setActivePanel('none')}
-                  className="rounded-full px-3.5 py-1.5 text-xs font-medium"
-                >
-                  Cancel
-                </OutlinedButton>
-                <ActionButton
-                  type="submit"
-                  pending={updatePolicy.isPending}
-                  pendingLabel="Saving…"
-                  className="rounded-full px-4 py-1.5 text-xs font-medium"
-                >
+                <OutlinedButton onClick={() => setActivePanel('none')}>Cancel</OutlinedButton>
+                <ActionButton type="submit" pending={updatePolicy.isPending} pendingLabel="Saving…">
                   Save details
                 </ActionButton>
               </div>
@@ -3518,6 +3654,92 @@ function PolicyVersionEditor({
               <h3 className="mb-3 text-xs font-semibold text-slate-800">
                 Clone policy from {policy.name}
               </h3>
+              {dirty && (
+                <fieldset
+                  data-testid="clone-draft-disposition"
+                  className="mb-3.5 rounded-lg border border-amber-300 bg-amber-50/80 p-3.5"
+                >
+                  <legend className="sr-only">How to handle unsaved draft edits</legend>
+                  <div className="mb-2.5 flex items-start gap-2 text-xs font-semibold text-amber-950">
+                    <AlertTriangle
+                      className="mt-0.5 h-4 w-4 shrink-0 text-amber-700"
+                      aria-hidden="true"
+                    />
+                    <span>You have unsaved draft edits</span>
+                  </div>
+                  <div className="space-y-2 pl-6">
+                    <div className="flex items-start gap-2.5">
+                      <input
+                        id={`clone-draft-mode-carry-${policy.id}`}
+                        type="radio"
+                        name="clone-draft-mode"
+                        value="carry"
+                        checked={cloneDraftMode === 'carry'}
+                        onChange={() => setCloneDraftMode('carry')}
+                        className="mt-0.5 h-3.5 w-3.5 border-amber-400 text-indigo-600 focus:ring-indigo-500"
+                      />
+                      <label
+                        htmlFor={`clone-draft-mode-carry-${policy.id}`}
+                        className="cursor-pointer text-xs"
+                      >
+                        <span className="block font-medium text-slate-900">
+                          Carry unsaved edits to clone as draft
+                        </span>
+                        <span className="block text-[11px] text-amber-900/90">
+                          Creates the new policy with your local edits ready to review and save.
+                        </span>
+                      </label>
+                    </div>
+                    <div className="flex items-start gap-2.5">
+                      <input
+                        id={`clone-draft-mode-save-${policy.id}`}
+                        type="radio"
+                        name="clone-draft-mode"
+                        value="save_first"
+                        checked={cloneDraftMode === 'save_first'}
+                        onChange={() => setCloneDraftMode('save_first')}
+                        className="mt-0.5 h-3.5 w-3.5 border-amber-400 text-indigo-600 focus:ring-indigo-500"
+                      />
+                      <label
+                        htmlFor={`clone-draft-mode-save-${policy.id}`}
+                        className="cursor-pointer text-xs"
+                      >
+                        <span className="block font-medium text-slate-900">
+                          Save as v{policy.latest_version + 1} first, then clone v
+                          {policy.latest_version + 1}
+                        </span>
+                        <span className="block text-[11px] text-amber-900/90">
+                          Saves draft v{policy.latest_version + 1} on this policy, then clones v
+                          {policy.latest_version + 1} into the new policy.
+                        </span>
+                      </label>
+                    </div>
+                    <div className="flex items-start gap-2.5">
+                      <input
+                        id={`clone-draft-mode-saved-${policy.id}`}
+                        type="radio"
+                        name="clone-draft-mode"
+                        value="clone_saved"
+                        checked={cloneDraftMode === 'clone_saved'}
+                        onChange={() => setCloneDraftMode('clone_saved')}
+                        className="mt-0.5 h-3.5 w-3.5 border-amber-400 text-indigo-600 focus:ring-indigo-500"
+                      />
+                      <label
+                        htmlFor={`clone-draft-mode-saved-${policy.id}`}
+                        className="cursor-pointer text-xs"
+                      >
+                        <span className="block font-medium text-slate-900">
+                          Clone saved v{policy.latest_version} and keep edits here
+                        </span>
+                        <span className="block text-[11px] text-amber-900/90">
+                          Clones the last saved version and leaves your local edits untouched on
+                          this policy.
+                        </span>
+                      </label>
+                    </div>
+                  </div>
+                </fieldset>
+              )}
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
                 <div className="space-y-3">
                   <FormField
@@ -3577,34 +3799,40 @@ function PolicyVersionEditor({
                 </div>
               </div>
               <FormErrorSummary error={cloneError} className="mt-3" />
-              <div className="mt-3.5 flex flex-wrap items-center justify-between gap-3 border-t border-slate-200/80 pt-3">
-                {policy.latest_version > 0 ? (
-                  <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-slate-700">
-                    <Checkbox
-                      checked={cloneCopyRules}
-                      onChange={(e) => setCloneCopyRules(e.target.checked)}
-                    />
-                    <span>
-                      Copy v{policy.latest_version} allow-list and column rules as draft v1
+              <div
+                className={`mt-3.5 flex flex-wrap items-center gap-3 border-t border-slate-200/80 pt-3 ${
+                  dirty ? 'justify-end' : 'justify-between'
+                }`}
+              >
+                {!dirty &&
+                  (policy.latest_version > 0 ? (
+                    <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-slate-700">
+                      <Checkbox
+                        checked={cloneCopyRules}
+                        onChange={(e) => setCloneCopyRules(e.target.checked)}
+                      />
+                      <span>
+                        Copy v{policy.latest_version} allow-list and column rules as draft v1
+                      </span>
+                    </label>
+                  ) : (
+                    <span className="text-xs text-slate-500">
+                      Source policy has no versions yet; clone will start at v0.
                     </span>
-                  </label>
-                ) : (
-                  <span className="text-xs text-slate-500">
-                    Source policy has no versions yet; clone will start at v0.
-                  </span>
-                )}
+                  ))}
                 <div className="flex items-center gap-2">
                   <OutlinedButton
+                    disabled={cloneSubmitting || clonePolicy.isPending}
                     onClick={() => setActivePanel('none')}
-                    className="rounded-full px-3.5 py-1.5 text-xs font-medium"
+                    size="sm"
                   >
                     Cancel
                   </OutlinedButton>
                   <ActionButton
                     type="submit"
-                    pending={clonePolicy.isPending}
-                    pendingLabel="Cloning…"
-                    className="rounded-full px-4 py-1.5 text-xs font-medium"
+                    pending={cloneSubmitting || clonePolicy.isPending}
+                    pendingLabel={createVersion.isPending ? 'Saving & cloning…' : 'Cloning…'}
+                    size="sm"
                   >
                     Create Clone
                   </ActionButton>
@@ -3630,26 +3858,69 @@ function PolicyVersionEditor({
                   </p>
                 </div>
               </div>
+              {dirty && (
+                <div
+                  data-testid="archive-dirty-warning"
+                  className="flex items-start gap-2 rounded-lg border border-amber-400/80 bg-amber-100/70 px-3 py-2 text-xs text-amber-950"
+                >
+                  <AlertTriangle
+                    className="mt-0.5 h-4 w-4 shrink-0 text-amber-800"
+                    aria-hidden="true"
+                  />
+                  <div>
+                    <p className="font-semibold">You have unsaved draft edits</p>
+                    <p className="mt-0.5 text-amber-900">
+                      Save your local edits as draft v{policy.latest_version + 1} before archiving,
+                      or discard them to archive with the last saved rules.
+                    </p>
+                  </div>
+                </div>
+              )}
               {archiveError && (
                 <p role="alert" className="text-xs font-medium text-rose-700">
                   {archiveError}
                 </p>
               )}
-              <div className="flex items-center justify-end gap-2">
+              <div className="flex flex-wrap items-center justify-end gap-2">
                 <OutlinedButton
+                  disabled={archiveModePending !== null}
                   onClick={() => setActivePanel('none')}
-                  className="rounded-full px-3.5 py-1.5 text-xs font-medium"
+                  size="sm"
                 >
                   Cancel
                 </OutlinedButton>
-                <ActionButton
-                  pending={archivePolicy.isPending}
-                  pendingLabel="Archiving…"
-                  onClick={() => void handleConfirmArchive()}
-                  className="rounded-full px-4 py-1.5 text-xs font-medium"
-                >
-                  Confirm Archive
-                </ActionButton>
+                {dirty ? (
+                  <>
+                    <ActionButton
+                      tone="outlined"
+                      disabled={archiveModePending !== null && archiveModePending !== 'discard'}
+                      pending={archiveModePending === 'discard'}
+                      pendingLabel="Archiving…"
+                      onClick={() => void handleConfirmArchive('discard')}
+                      size="sm"
+                    >
+                      Discard draft &amp; archive
+                    </ActionButton>
+                    <ActionButton
+                      disabled={archiveModePending !== null && archiveModePending !== 'save'}
+                      pending={archiveModePending === 'save'}
+                      pendingLabel={createVersion.isPending ? 'Saving & archiving…' : 'Archiving…'}
+                      onClick={() => void handleConfirmArchive('save')}
+                      size="sm"
+                    >
+                      Save as v{policy.latest_version + 1} &amp; archive
+                    </ActionButton>
+                  </>
+                ) : (
+                  <ActionButton
+                    pending={archiveModePending === 'clean' || archivePolicy.isPending}
+                    pendingLabel="Archiving…"
+                    onClick={() => void handleConfirmArchive('clean')}
+                    size="sm"
+                  >
+                    Confirm Archive
+                  </ActionButton>
+                )}
               </div>
             </div>
           )}
@@ -3684,11 +3955,7 @@ function PolicyVersionEditor({
               )}
             </span>
           </div>
-          <OutlinedButton
-            tone="primary"
-            onClick={() => setSelectedVersionNumber(null)}
-            className="inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-semibold"
-          >
+          <OutlinedButton tone="primary" onClick={() => setSelectedVersionNumber(null)} size="sm">
             <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
             Return to latest (v{policy.latest_version})
           </OutlinedButton>
@@ -3867,7 +4134,6 @@ function PolicyVersionEditor({
             <OutlinedButton
               aria-expanded={showConflictDiff}
               onClick={() => setShowConflictDiff((v) => !v)}
-              className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold"
             >
               <GitCompare className="h-3.5 w-3.5" aria-hidden="true" />
               {showConflictDiff ? 'Hide comparison' : 'Compare changes'}
@@ -3878,15 +4144,10 @@ function PolicyVersionEditor({
               pendingLabel="Saving…"
               onClick={saveVersion}
               icon={<Save className="h-3.5 w-3.5" aria-hidden="true" />}
-              className="rounded-full px-3 py-1.5 text-xs font-semibold"
             >
               Save my edits as v{policy.latest_version + 1}
             </ActionButton>
-            <OutlinedButton
-              disabled={createVersion.isPending}
-              onClick={reloadLatestVersion}
-              className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold"
-            >
+            <OutlinedButton disabled={createVersion.isPending} onClick={reloadLatestVersion}>
               <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
               Reload v{latest.version}
             </OutlinedButton>
@@ -3957,6 +4218,7 @@ function PolicyVersionEditor({
         atRiskOnly={atRiskOnly}
         onToggleAtRiskOnly={() => setAtRiskOnly((v) => !v)}
         onOpenRecommendations={openRecommendationsDrawer}
+        recommendationsButtonRef={recommendationsTriggerRef}
         onExportCsv={() => {
           if (!resolvedPrivacySummary) return;
           const { summary, versionLabel, isDraft } = resolvedPrivacySummary;
@@ -4178,6 +4440,7 @@ function PolicyVersionEditor({
               previewTarget={previewTarget}
               paramTarget={paramTarget}
               transformPresets={transformPresets}
+              presetsQueryStatus={presetsQueryStatus}
               atRiskOnly={atRiskOnly}
               tablePrivacyByRef={tablePrivacyByRef}
               similarityByColumnKey={similarityByColumnKey}
@@ -4383,6 +4646,7 @@ function PolicyVersionEditor({
           isSyncing={isSyncingCoverage}
           onClose={closeRecommendationsDrawer}
           onApplyRules={handleApplyRecommendedRules}
+          returnFocusRef={recommendationsTriggerRef}
         />
       )}
 
@@ -4444,6 +4708,154 @@ interface CrossTableColumnRow extends ColumnRowView {
   drift: SchemaChange | undefined;
 }
 
+interface BulkPresetGuardrailsInput {
+  selectedCount: number;
+  environment: PolicyEnvironment;
+  editable: boolean;
+  bulkClassification: BulkClassificationValue;
+  bulkAction: BulkActionValue;
+  bulkPresetId: string;
+  bulkTargetClassifications: readonly (ClassificationLabel | null | undefined)[];
+  transformPresets: readonly TransformPresetRecord[];
+}
+
+function useBulkPresetGuardrails({
+  selectedCount,
+  environment,
+  editable,
+  bulkClassification,
+  bulkAction,
+  bulkPresetId,
+  bulkTargetClassifications,
+  transformPresets,
+}: BulkPresetGuardrailsInput) {
+  const bulkForbiddenActions = useMemo(
+    () => getUnionLowerEnvForbiddenActions(environment, bulkTargetClassifications),
+    [environment, bulkTargetClassifications],
+  );
+
+  const bulkBlockedPresetReasons = useMemo(() => {
+    const map = new Map<string, string>();
+    if (selectedCount === 0 || environment !== 'lower-env') return map;
+    for (const preset of transformPresets) {
+      const reason = getPresetLowerEnvBlockReason(environment, bulkTargetClassifications, preset);
+      if (reason) {
+        map.set(preset.id, reason);
+      }
+    }
+    return map;
+  }, [selectedCount, environment, transformPresets, bulkTargetClassifications]);
+
+  const bulkPresetBlockReason =
+    bulkPresetId !== UNCHANGED ? (bulkBlockedPresetReasons.get(bulkPresetId) ?? null) : null;
+
+  const isBulkActionForbidden =
+    (bulkAction !== UNCHANGED && bulkForbiddenActions.includes(bulkAction)) ||
+    Boolean(bulkPresetBlockReason);
+
+  const canApplyBulkAttributes =
+    editable &&
+    selectedCount > 0 &&
+    !isBulkActionForbidden &&
+    (bulkClassification !== UNCHANGED || bulkAction !== UNCHANGED || bulkPresetId !== UNCHANGED);
+
+  return {
+    bulkForbiddenActions,
+    bulkBlockedPresetReasons,
+    bulkPresetBlockReason,
+    canApplyBulkAttributes,
+  };
+}
+
+interface BulkPresetSelectProps {
+  presetsQueryStatus?: PickerQueryStatus;
+  disabled: boolean;
+  value: string;
+  onChange: (nextPresetId: string) => void;
+  bulkPresetBlockReason: string | null;
+  transformPresets: readonly TransformPresetRecord[];
+  bulkBlockedPresetReasons: ReadonlyMap<string, string>;
+}
+
+function BulkPresetSelect({
+  presetsQueryStatus,
+  disabled,
+  value,
+  onChange,
+  bulkPresetBlockReason,
+  transformPresets,
+  bulkBlockedPresetReasons,
+}: BulkPresetSelectProps) {
+  return (
+    <QueryBackedSelect
+      aria-label="Apply preset to selected columns"
+      aria-invalid={Boolean(bulkPresetBlockReason) || undefined}
+      isLoading={presetsQueryStatus?.isLoading}
+      error={presetsQueryStatus?.error}
+      isFetching={presetsQueryStatus?.isFetching}
+      onRetry={presetsQueryStatus?.onRetry}
+      loadingLabel="Loading presets…"
+      errorTitle="Could not load presets"
+      stateClassName="min-w-0"
+      disabled={disabled}
+      value={value}
+      onChange={(e) => onChange(e.target.value)}
+      className={`rounded-md px-2 py-1 text-xs ${
+        bulkPresetBlockReason
+          ? 'border-rose-500 text-rose-900 focus:border-rose-600 focus:ring-rose-500'
+          : ''
+      }`}
+    >
+      <option value={UNCHANGED}>Apply preset…</option>
+      <TransformPresetOptions
+        presets={transformPresets}
+        disabledPresetReasons={bulkBlockedPresetReasons}
+      />
+    </QueryBackedSelect>
+  );
+}
+
+function applyPresetToExistingColumn(
+  col: PolicyColumnRule,
+  preset: TransformPresetRecord,
+  nextClassification: ClassificationLabel | null | undefined,
+): PolicyColumnRule {
+  const nextAction = preset.action;
+  const nextTransformParams = applyPresetTransformParams(
+    nextAction,
+    preset.transform_params,
+    col.transform_params,
+  );
+  const nextKeyName = preset.key_name
+    ? preset.key_name
+    : actionSupportsKeyName(nextAction, nextTransformParams)
+      ? (col.key_name ?? null)
+      : null;
+  return {
+    ...col,
+    action: nextAction,
+    classification: nextClassification,
+    key_name: nextKeyName,
+    transform_params: nextTransformParams,
+    preset_id: preset.id,
+  };
+}
+
+function buildPresetColumnRule(
+  columnName: string,
+  preset: TransformPresetRecord,
+  nextClassification: ClassificationLabel | null,
+): PolicyColumnRule {
+  return {
+    column: columnName,
+    action: preset.action,
+    classification: nextClassification,
+    key_name: preset.key_name ?? null,
+    transform_params: applyPresetTransformParams(preset.action, preset.transform_params, null),
+    preset_id: preset.id,
+  };
+}
+
 interface BulkColumnActionBarProps {
   editable: boolean;
   selectedCount: number;
@@ -4498,18 +4910,10 @@ export function BulkColumnActionBar({
       <span className="text-xs font-semibold text-indigo-900">
         {formatNumber(selectedCount)} selected
       </span>
-      <OutlinedButton
-        disabled={!editable || selectedCount === 0}
-        onClick={onBulkAllow}
-        className="rounded-md px-2.5 py-1 text-xs font-medium"
-      >
+      <OutlinedButton disabled={!editable || selectedCount === 0} onClick={onBulkAllow} size="sm">
         Allow
       </OutlinedButton>
-      <OutlinedButton
-        disabled={!editable || selectedCount === 0}
-        onClick={onBulkDeny}
-        className="rounded-md px-2.5 py-1 text-xs font-medium"
-      >
+      <OutlinedButton disabled={!editable || selectedCount === 0} onClick={onBulkDeny} size="sm">
         Deny
       </OutlinedButton>
       <div className="hidden sm:block h-4 w-px bg-indigo-200" aria-hidden="true" />
@@ -4891,35 +5295,21 @@ function TableRuleEditor({
     );
   }, [selectedCount, bulkClassification, rule.columns, visibleSelectedNames, catalogLabelByName]);
 
-  const bulkForbiddenActions = useMemo(
-    () => getUnionLowerEnvForbiddenActions(environment, bulkTargetClassifications),
-    [environment, bulkTargetClassifications],
-  );
-
-  const bulkBlockedPresetReasons = useMemo(() => {
-    const map = new Map<string, string>();
-    if (selectedCount === 0 || environment !== 'lower-env') return map;
-    for (const preset of transformPresets) {
-      const reason = getPresetLowerEnvBlockReason(environment, bulkTargetClassifications, preset);
-      if (reason) {
-        map.set(preset.id, reason);
-      }
-    }
-    return map;
-  }, [selectedCount, environment, transformPresets, bulkTargetClassifications]);
-
-  const bulkPresetBlockReason =
-    bulkPresetId !== UNCHANGED ? (bulkBlockedPresetReasons.get(bulkPresetId) ?? null) : null;
-
-  const isBulkActionForbidden =
-    (bulkAction !== UNCHANGED && bulkForbiddenActions.includes(bulkAction)) ||
-    Boolean(bulkPresetBlockReason);
-
-  const canApplyBulkAttributes =
-    editable &&
-    selectedCount > 0 &&
-    !isBulkActionForbidden &&
-    (bulkClassification !== UNCHANGED || bulkAction !== UNCHANGED || bulkPresetId !== UNCHANGED);
+  const {
+    bulkForbiddenActions,
+    bulkBlockedPresetReasons,
+    bulkPresetBlockReason,
+    canApplyBulkAttributes,
+  } = useBulkPresetGuardrails({
+    selectedCount,
+    environment,
+    editable,
+    bulkClassification,
+    bulkAction,
+    bulkPresetId,
+    bulkTargetClassifications,
+    transformPresets,
+  });
 
   const applyBulkAttributes = () => {
     if (!canApplyBulkAttributes) return;
@@ -4940,25 +5330,7 @@ function TableRuleEditor({
       const nextClassification =
         bulkClassification !== UNCHANGED ? asLabel(bulkClassification) : col.classification;
       if (chosenPreset) {
-        const nextAction = chosenPreset.action;
-        const nextTransformParams = applyPresetTransformParams(
-          nextAction,
-          chosenPreset.transform_params,
-          col.transform_params,
-        );
-        const nextKeyName = chosenPreset.key_name
-          ? chosenPreset.key_name
-          : actionSupportsKeyName(nextAction, nextTransformParams)
-            ? (col.key_name ?? null)
-            : null;
-        return {
-          ...col,
-          action: nextAction,
-          classification: nextClassification,
-          key_name: nextKeyName,
-          transform_params: nextTransformParams,
-          preset_id: chosenPreset.id,
-        };
+        return applyPresetToExistingColumn(col, chosenPreset, nextClassification);
       }
       if (bulkAction !== UNCHANGED) {
         return {
@@ -4985,18 +5357,7 @@ function TableRuleEditor({
           ? asLabel(bulkClassification)
           : asLabel(catalogLabelByName.get(name));
       if (chosenPreset) {
-        additions.push({
-          column: name,
-          action: chosenPreset.action,
-          classification: nextClassification,
-          key_name: chosenPreset.key_name ?? null,
-          transform_params: applyPresetTransformParams(
-            chosenPreset.action,
-            chosenPreset.transform_params,
-            null,
-          ),
-          preset_id: chosenPreset.id,
-        });
+        additions.push(buildPresetColumnRule(name, chosenPreset, nextClassification));
         continue;
       }
       const nextAction: ColumnAction =
@@ -5409,35 +5770,18 @@ function TableRuleEditor({
                   onBulkDeny={applyBulkDeny}
                   onBulkApply={applyBulkAttributes}
                   beforeApplyControls={
-                    <QueryBackedSelect
-                      aria-label="Apply preset to selected columns"
-                      aria-invalid={Boolean(bulkPresetBlockReason) || undefined}
-                      isLoading={presetsQueryStatus?.isLoading}
-                      error={presetsQueryStatus?.error}
-                      isFetching={presetsQueryStatus?.isFetching}
-                      onRetry={presetsQueryStatus?.onRetry}
-                      loadingLabel="Loading presets…"
-                      errorTitle="Could not load presets"
-                      stateClassName="min-w-0"
+                    <BulkPresetSelect
+                      presetsQueryStatus={presetsQueryStatus}
                       disabled={!rulesEditable || selectedCount === 0}
                       value={bulkPresetId}
-                      onChange={(e) => {
-                        const next = e.target.value;
+                      onChange={(next) => {
                         setBulkPresetId(next);
                         if (next !== UNCHANGED) setBulkAction(UNCHANGED);
                       }}
-                      className={`rounded-md px-2 py-1 text-xs ${
-                        bulkPresetBlockReason
-                          ? 'border-rose-500 text-rose-900 focus:border-rose-600 focus:ring-rose-500'
-                          : ''
-                      }`}
-                    >
-                      <option value={UNCHANGED}>Apply preset…</option>
-                      <TransformPresetOptions
-                        presets={transformPresets}
-                        disabledPresetReasons={bulkBlockedPresetReasons}
-                      />
-                    </QueryBackedSelect>
+                      bulkPresetBlockReason={bulkPresetBlockReason}
+                      transformPresets={transformPresets}
+                      bulkBlockedPresetReasons={bulkBlockedPresetReasons}
+                    />
                   }
                 />
               </div>
@@ -5764,6 +6108,7 @@ interface AllColumnsRuleEditorProps {
   previewTarget: { tableKey: string; column: string } | null;
   paramTarget: { tableKey: string; column: string } | null;
   transformPresets: readonly TransformPresetRecord[];
+  presetsQueryStatus?: PickerQueryStatus;
   atRiskOnly?: boolean;
   tablePrivacyByRef?: ReadonlyMap<string, { atRisk: number; atRiskColumns: ReadonlySet<string> }>;
   similarityByColumnKey?: ReadonlyMap<string, RowSimilarityInfo>;
@@ -5855,6 +6200,7 @@ function AllColumnsRuleEditor({
   previewTarget,
   paramTarget,
   transformPresets,
+  presetsQueryStatus,
   atRiskOnly = false,
   tablePrivacyByRef,
   similarityByColumnKey,
@@ -5882,7 +6228,9 @@ function AllColumnsRuleEditor({
   );
   const { hasPermission } = useSession();
   const canReadKeys = hasPermission('keys:read');
-  const { keysQuery, tokenizationKeys } = useTokenizationKeyPicker({ enabled: canReadKeys });
+  const { keysQuery, tokenizationKeys, keysQueryStatus } = useTokenizationKeyPicker({
+    enabled: canReadKeys,
+  });
 
   const [filter, setFilter] = useState('');
   const [tableFilter, setTableFilter] = useState('');
@@ -5927,6 +6275,7 @@ function AllColumnsRuleEditor({
   }, [similarityPivotVersion, activeSimilarityFilter]);
   const [bulkClassification, setBulkClassification] = useState<BulkClassificationValue>(UNCHANGED);
   const [bulkAction, setBulkAction] = useState<BulkActionValue>(UNCHANGED);
+  const [bulkPresetId, setBulkPresetId] = useState<string>(UNCHANGED);
   const [bulkKeyName, setBulkKeyName] = useState('');
   const [autoIncludeExcludedTables, setAutoIncludeExcludedTables] = useState(false);
 
@@ -6334,36 +6683,68 @@ function AllColumnsRuleEditor({
     );
   };
 
-  const bulkForbiddenActions = useMemo(() => {
+  const eligibleSelectedRows = useMemo(
+    () =>
+      visibleSelectedRows.filter(
+        (row) => !row.tablePreserved && (row.tableIncluded || autoIncludeExcludedTables),
+      ),
+    [visibleSelectedRows, autoIncludeExcludedTables],
+  );
+
+  const bulkTargetClassifications = useMemo<
+    readonly (ClassificationLabel | null | undefined)[]
+  >(() => {
     if (selectedCount === 0) return [];
     if (bulkClassification !== UNCHANGED) {
-      return getLowerEnvForbiddenActions(environment, asLabel(bulkClassification));
+      return [asLabel(bulkClassification)];
     }
-    return getUnionLowerEnvForbiddenActions(
-      environment,
-      visibleSelectedRows.map((row) => row.rule?.classification ?? asLabel(row.catalogLabel)),
-    );
-  }, [selectedCount, bulkClassification, environment, visibleSelectedRows]);
+    const guardrailRows =
+      eligibleSelectedRows.length > 0 ? eligibleSelectedRows : visibleSelectedRows;
+    return guardrailRows.map((row) => row.rule?.classification ?? asLabel(row.catalogLabel));
+  }, [selectedCount, bulkClassification, eligibleSelectedRows, visibleSelectedRows]);
 
-  const isBulkActionForbidden =
-    bulkAction !== UNCHANGED && bulkForbiddenActions.includes(bulkAction);
-
-  const canApplyBulkAttributes =
-    editable &&
-    selectedCount > 0 &&
-    !isBulkActionForbidden &&
-    (bulkClassification !== UNCHANGED || bulkAction !== UNCHANGED);
+  const {
+    bulkForbiddenActions,
+    bulkBlockedPresetReasons,
+    bulkPresetBlockReason,
+    canApplyBulkAttributes,
+  } = useBulkPresetGuardrails({
+    selectedCount,
+    environment,
+    editable,
+    bulkClassification,
+    bulkAction,
+    bulkPresetId,
+    bulkTargetClassifications,
+    transformPresets,
+  });
 
   const applyBulkAttributes = () => {
     if (!canApplyBulkAttributes) return;
+    const chosenPreset =
+      bulkPresetId !== UNCHANGED ? (presetsById.get(bulkPresetId) ?? null) : null;
     const bulkTargets = collectBulkTargets();
     if (!bulkTargets) return;
     const { eligible, skippedExcluded, skippedPreserved, targetsByTable } = bulkTargets;
+
+    const eligibleClassifications =
+      bulkClassification !== UNCHANGED
+        ? [asLabel(bulkClassification)]
+        : eligible.map((row) => row.rule?.classification ?? asLabel(row.catalogLabel));
+    if (
+      chosenPreset &&
+      getPresetLowerEnvBlockReason(environment, eligibleClassifications, chosenPreset)
+    ) {
+      return;
+    }
 
     const trimmedKey = bulkKeyName.trim();
     const buildAddedColumnRule = (row: CrossTableColumnRow): PolicyColumnRule => {
       const nextClassification =
         bulkClassification !== UNCHANGED ? asLabel(bulkClassification) : asLabel(row.catalogLabel);
+      if (chosenPreset) {
+        return buildPresetColumnRule(row.name, chosenPreset, nextClassification);
+      }
       const nextAction: ColumnAction =
         bulkAction !== UNCHANGED
           ? bulkAction
@@ -6397,6 +6778,9 @@ function AllColumnsRuleEditor({
           if (!targetNames.has(col.column)) return col;
           const nextClassification =
             bulkClassification !== UNCHANGED ? asLabel(bulkClassification) : col.classification;
+          if (chosenPreset) {
+            return applyPresetToExistingColumn(col, chosenPreset, nextClassification);
+          }
           if (bulkAction !== UNCHANGED) {
             return {
               ...col,
@@ -6435,16 +6819,26 @@ function AllColumnsRuleEditor({
     const affectedTableCount = targetsByTable.size;
     const undoMessage =
       affectedTableCount > 1
-        ? `Updated ${formatNumber(eligible.length)} ${eligible.length === 1 ? 'column' : 'columns'} across ${formatNumber(affectedTableCount)} tables.`
+        ? chosenPreset
+          ? `Applied preset "${chosenPreset.name}" to ${formatNumber(eligible.length)} ${eligible.length === 1 ? 'column' : 'columns'} across ${formatNumber(affectedTableCount)} tables.`
+          : `Updated ${formatNumber(eligible.length)} ${eligible.length === 1 ? 'column' : 'columns'} across ${formatNumber(affectedTableCount)} tables.`
         : null;
     onUpdateTables(mutateTables, undoMessage);
 
     const skippedSummary = formatBulkSkippedSummary(skippedPreserved, skippedExcluded);
-    announce(
-      skippedSummary
-        ? `Updated ${eligible.length} ${eligible.length === 1 ? 'column' : 'columns'} (${skippedSummary}).`
-        : `Updated ${eligible.length} ${eligible.length === 1 ? 'column' : 'columns'} across ${affectedTableCount} ${affectedTableCount === 1 ? 'table' : 'tables'}.`,
-    );
+    if (chosenPreset) {
+      announce(
+        skippedSummary
+          ? `Applied preset "${chosenPreset.name}" to ${eligible.length} ${eligible.length === 1 ? 'column' : 'columns'} (${skippedSummary}).`
+          : `Applied preset "${chosenPreset.name}" to ${eligible.length} ${eligible.length === 1 ? 'column' : 'columns'} across ${affectedTableCount} ${affectedTableCount === 1 ? 'table' : 'tables'}.`,
+      );
+    } else {
+      announce(
+        skippedSummary
+          ? `Updated ${eligible.length} ${eligible.length === 1 ? 'column' : 'columns'} (${skippedSummary}).`
+          : `Updated ${eligible.length} ${eligible.length === 1 ? 'column' : 'columns'} across ${affectedTableCount} ${affectedTableCount === 1 ? 'table' : 'tables'}.`,
+      );
+    }
   };
 
   const isRowSelected = (rowKey: string) =>
@@ -6697,14 +7091,32 @@ function AllColumnsRuleEditor({
           bulkClassification={bulkClassification}
           onChangeBulkClassification={setBulkClassification}
           bulkAction={bulkAction}
-          onChangeBulkAction={setBulkAction}
+          onChangeBulkAction={(next) => {
+            setBulkAction(next);
+            if (next !== UNCHANGED) setBulkPresetId(UNCHANGED);
+          }}
           bulkKeyName={bulkKeyName}
           onChangeBulkKeyName={setBulkKeyName}
           canApplyBulkAttributes={canApplyBulkAttributes}
           forbiddenActions={bulkForbiddenActions}
+          bulkAlertMessage={bulkPresetBlockReason}
           onBulkAllow={applyBulkAllow}
           onBulkDeny={applyBulkDeny}
           onBulkApply={applyBulkAttributes}
+          beforeApplyControls={
+            <BulkPresetSelect
+              presetsQueryStatus={presetsQueryStatus}
+              disabled={!editable || selectedCount === 0}
+              value={bulkPresetId}
+              onChange={(next) => {
+                setBulkPresetId(next);
+                if (next !== UNCHANGED) setBulkAction(UNCHANGED);
+              }}
+              bulkPresetBlockReason={bulkPresetBlockReason}
+              transformPresets={transformPresets}
+              bulkBlockedPresetReasons={bulkBlockedPresetReasons}
+            />
+          }
           extraControls={
             <label className="inline-flex items-center gap-1.5 text-xs font-medium text-indigo-950 cursor-pointer whitespace-nowrap ml-auto">
               <Checkbox
@@ -6716,33 +7128,32 @@ function AllColumnsRuleEditor({
             </label>
           }
         />
-        {selectedExcludedCount > 0 && !autoIncludeExcludedTables && (
-          <p
-            role="status"
-            aria-live="polite"
-            className="text-[11px] text-amber-800"
-            data-testid="excluded-tables-guardrail-note"
-          >
-            {formatNumber(selectedExcludedCount)} selected{' '}
-            {selectedExcludedCount === 1 ? 'column belongs' : 'columns belong'} to excluded tables
-            and will be skipped unless &ldquo;Auto-include excluded tables&rdquo; is enabled.
-          </p>
-        )}
-        {selectedPreservedCount > 0 && (
-          <p
-            role="status"
-            aria-live="polite"
-            className="flex items-center gap-1.5 rounded-md border border-amber-200 bg-amber-50/70 px-2.5 py-1.5 text-[11px] font-medium text-amber-900"
-            data-testid="preserved-tables-guardrail-note"
-          >
-            <Lock className="h-3.5 w-3.5 shrink-0 text-amber-700" aria-hidden="true" />
-            <span>
-              {formatNumber(selectedPreservedCount)} selected{' '}
-              {selectedPreservedCount === 1 ? 'column belongs' : 'columns belong'} to preserved
-              tables and will be skipped.
-            </span>
-          </p>
-        )}
+        <LiveStatusRegion
+          message={
+            selectedExcludedCount > 0 && !autoIncludeExcludedTables
+              ? `${formatNumber(selectedExcludedCount)} selected ${selectedExcludedCount === 1 ? 'column belongs' : 'columns belong'} to excluded tables and will be skipped unless \u201cAuto-include excluded tables\u201d is enabled.`
+              : null
+          }
+          tone="warning"
+          variant="inline"
+          testId={
+            selectedExcludedCount > 0 && !autoIncludeExcludedTables
+              ? 'excluded-tables-guardrail-note'
+              : undefined
+          }
+        />
+        <LiveStatusRegion
+          message={
+            selectedPreservedCount > 0
+              ? `${formatNumber(selectedPreservedCount)} selected ${selectedPreservedCount === 1 ? 'column belongs' : 'columns belong'} to preserved tables and will be skipped.`
+              : null
+          }
+          tone="warning"
+          variant="compact"
+          icon={<Lock className="h-3.5 w-3.5 shrink-0 text-amber-700" aria-hidden="true" />}
+          className="flex rounded-md px-2.5 py-1.5 text-[11px] font-medium"
+          testId={selectedPreservedCount > 0 ? 'preserved-tables-guardrail-note' : undefined}
+        />
       </div>
 
       {/* Virtualized cross-table column grid */}
@@ -6798,7 +7209,7 @@ function AllColumnsRuleEditor({
         canPreview={canPreview}
         presetsById={presetsById}
         tableColumn={{ onSelectTable }}
-        keyNameColumn={{ canReadKeys, tokenizationKeys }}
+        keyNameColumn={{ canReadKeys, tokenizationKeys, keysQueryStatus }}
         onToggleSelectRow={toggleSelectRow}
         onSetColumn={setColumnForTable}
         onPatchColumn={patchColumnForTable}

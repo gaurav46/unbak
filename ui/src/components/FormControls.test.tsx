@@ -11,6 +11,7 @@ import {
   FieldError,
   FormErrorSummary,
   FormField,
+  Heading,
   OutlinedButton,
   Select,
   Switch,
@@ -108,9 +109,7 @@ describe('FormControls', () => {
   });
 
   it('renders OutlinedButton with type="button" default and semantic high-contrast tones', () => {
-    const { rerender } = render(
-      <OutlinedButton className="rounded-full px-3 py-1.5 text-xs">Cancel</OutlinedButton>,
-    );
+    const { rerender } = render(<OutlinedButton>Cancel</OutlinedButton>);
     const btn = screen.getByRole('button', { name: 'Cancel' });
     expect(btn).toHaveAttribute('type', 'button');
     expect(btn).toHaveClass(
@@ -121,7 +120,7 @@ describe('FormControls', () => {
     );
 
     rerender(
-      <OutlinedButton tone="primary" type="submit" className="rounded-lg px-3 py-1.5 text-xs">
+      <OutlinedButton tone="primary" type="submit">
         Apply
       </OutlinedButton>,
     );
@@ -129,12 +128,108 @@ describe('FormControls', () => {
     expect(primaryBtn).toHaveAttribute('type', 'submit');
     expect(primaryBtn).toHaveClass('border', 'border-primary');
 
-    rerender(
-      <OutlinedButton tone="danger" className="rounded-full px-3 py-1.5 text-xs">
-        Delete
+    rerender(<OutlinedButton tone="danger">Delete</OutlinedButton>);
+    expect(screen.getByRole('button', { name: 'Delete' })).toHaveClass('border', 'border-rose-600');
+  });
+
+  it('keeps OutlinedButton focusable with aria-disabled="true" and aria-busy="true" by default while pending and supports preserveFocusWhenPending={false} opt-out', async () => {
+    const user = userEvent.setup();
+    const onClick = vi.fn();
+    const { rerender } = render(
+      <OutlinedButton onClick={onClick} size="sm">
+        Server verify
       </OutlinedButton>,
     );
-    expect(screen.getByRole('button', { name: 'Delete' })).toHaveClass('border', 'border-rose-600');
+
+    const btn = screen.getByRole('button', { name: 'Server verify' });
+    btn.focus();
+    expect(btn).toHaveFocus();
+    expect(btn).toBeEnabled();
+    expect(btn).not.toHaveAttribute('aria-disabled');
+    expect(btn).not.toHaveAttribute('aria-busy');
+
+    rerender(
+      <OutlinedButton
+        pending
+        disabledReason="Non-pending precondition."
+        onClick={onClick}
+        size="sm"
+      >
+        Verifying…
+      </OutlinedButton>,
+    );
+
+    const pendingBtn = screen.getByRole('button', { name: 'Verifying…' });
+    expect(pendingBtn).toHaveFocus();
+    expect(pendingBtn).not.toBeDisabled();
+    expect(pendingBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(pendingBtn).toHaveAttribute('aria-busy', 'true');
+    expect(pendingBtn).not.toHaveAttribute('title');
+    expect(pendingBtn).not.toHaveAttribute('aria-describedby');
+
+    await user.click(pendingBtn);
+    await user.keyboard('{Enter}');
+    await user.keyboard(' ');
+    expect(onClick).not.toHaveBeenCalled();
+    expect(pendingBtn).toHaveFocus();
+
+    // Passing preserveFocusWhenPending={false} opts back into native disabled while pending.
+    rerender(
+      <OutlinedButton pending preserveFocusWhenPending={false} onClick={onClick} size="sm">
+        Verifying…
+      </OutlinedButton>,
+    );
+
+    const nativeDisabledPendingBtn = screen.getByRole('button', { name: 'Verifying…' });
+    expect(nativeDisabledPendingBtn).toBeDisabled();
+    expect(nativeDisabledPendingBtn).not.toHaveAttribute('aria-disabled');
+    expect(nativeDisabledPendingBtn).toHaveAttribute('aria-busy', 'true');
+
+    // Explicit disabled applies native disabled and preserves disabledReason even when pending.
+    rerender(
+      <OutlinedButton
+        disabled
+        pending
+        disabledReason="Requires valid date range."
+        onClick={onClick}
+        size="sm"
+      >
+        Export CSV
+      </OutlinedButton>,
+    );
+
+    const disabledBtn = screen.getByRole('button', { name: 'Export CSV' });
+    expect(disabledBtn).toBeDisabled();
+    expect(disabledBtn).not.toHaveAttribute('aria-disabled');
+    expect(disabledBtn).toHaveAttribute('aria-busy', 'true');
+    expect(disabledBtn).toHaveAttribute('title', 'Requires valid date range.');
+    expect(disabledBtn).toHaveAccessibleDescription('Requires valid date range.');
+  });
+
+  it('blocks duplicate form submissions on pending type="submit" OutlinedButton while keeping focus', async () => {
+    const user = userEvent.setup();
+    const onSubmit = vi.fn((e: React.SubmitEvent<HTMLFormElement>) => e.preventDefault());
+
+    render(
+      <form onSubmit={onSubmit}>
+        <OutlinedButton type="submit" pending>
+          Submitting…
+        </OutlinedButton>
+      </form>,
+    );
+
+    const submitBtn = screen.getByRole('button', { name: 'Submitting…' });
+    submitBtn.focus();
+    expect(submitBtn).toHaveFocus();
+    expect(submitBtn).not.toBeDisabled();
+    expect(submitBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(submitBtn).toHaveAttribute('aria-busy', 'true');
+
+    await user.click(submitBtn);
+    await user.keyboard('{Enter}');
+    await user.keyboard(' ');
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(submitBtn).toHaveFocus();
   });
 
   it('forwards refs directly to native elements in React 19', () => {
@@ -173,7 +268,6 @@ describe('FormControls', () => {
         tone="primary"
         icon={<Play className="h-3.5 w-3.5" data-testid="play-icon" />}
         onClick={onClick}
-        className="rounded-lg px-3 py-1.5 text-xs"
       >
         Start Run
       </ActionButton>,
@@ -196,7 +290,6 @@ describe('FormControls', () => {
         pendingLabel="Starting…"
         icon={<Play className="h-3.5 w-3.5" data-testid="play-icon" />}
         onClick={onClick}
-        className="rounded-lg px-3 py-1.5 text-xs"
       >
         Start Run
       </ActionButton>,
@@ -210,7 +303,7 @@ describe('FormControls', () => {
     expect(pendingBtn.querySelector('.animate-spin')).toBeInTheDocument();
 
     rerender(
-      <ActionButton tone="danger" type="submit" className="rounded-lg px-3 py-1.5 text-xs">
+      <ActionButton tone="danger" type="submit">
         Abort Run
       </ActionButton>,
     );
@@ -218,12 +311,19 @@ describe('FormControls', () => {
     expect(dangerBtn).toHaveAttribute('type', 'submit');
     expect(dangerBtn).toHaveClass('bg-rose-600', 'text-white');
 
+    rerender(<ActionButton tone="outlined">Dry Run</ActionButton>);
+    expect(screen.getByRole('button', { name: 'Dry Run' })).toHaveClass('border', 'border-outline');
+
     rerender(
-      <ActionButton tone="outlined" className="rounded-lg px-3 py-1.5 text-xs">
-        Dry Run
+      <ActionButton tone="outlined-warning" size="sm">
+        Retry Check
       </ActionButton>,
     );
-    expect(screen.getByRole('button', { name: 'Dry Run' })).toHaveClass('border', 'border-outline');
+    expect(screen.getByRole('button', { name: 'Retry Check' })).toHaveClass(
+      'border',
+      'border-amber-600',
+      'text-amber-900',
+    );
   });
 
   it('wires title, sr-only span, and aria-describedby when ActionButton or OutlinedButton is disabled with disabledReason', () => {
@@ -350,6 +450,23 @@ describe('FormControls', () => {
     const disabledBtn = screen.getByRole('button', { name: 'Refreshing…' });
     expect(disabledBtn).toBeDisabled();
     expect(disabledBtn).not.toHaveAttribute('aria-disabled');
+
+    // Caller-supplied aria-busy is preserved when pending is false/omitted.
+    rerender(
+      <ActionButton
+        tone="outlined-primary"
+        disabled
+        aria-busy={true}
+        pendingLabel="Refreshing…"
+        onClick={onClick}
+      >
+        Refresh
+      </ActionButton>,
+    );
+
+    const callerBusyBtn = screen.getByRole('button', { name: 'Refresh' });
+    expect(callerBusyBtn).toBeDisabled();
+    expect(callerBusyBtn).toHaveAttribute('aria-busy', 'true');
   });
 
   it('blocks duplicate form submissions on pending type="submit" ActionButton while keeping focus', async () => {
@@ -457,6 +574,89 @@ describe('FormControls', () => {
     expect(reenabledToggle).toBeEnabled();
     expect(reenabledToggle).not.toHaveAttribute('title');
     expect(reenabledToggle).not.toHaveAttribute('aria-describedby');
+  });
+
+  it('keeps Switch focusable with aria-disabled="true" and aria-busy="true" while pending, suppresses activation, and supports preserveFocusWhenPending={false} opt-out', async () => {
+    const user = userEvent.setup();
+    const onClick = vi.fn();
+    const { rerender } = render(
+      <Switch checked={false} aria-label="Enable Slack channel" onClick={onClick} />,
+    );
+
+    const toggle = screen.getByRole('switch', { name: 'Enable Slack channel' });
+    toggle.focus();
+    expect(toggle).toHaveFocus();
+    expect(toggle).toBeEnabled();
+    expect(toggle).not.toHaveAttribute('aria-disabled');
+    expect(toggle).not.toHaveAttribute('aria-busy');
+
+    rerender(
+      <Switch checked={false} pending aria-label="Enable Slack channel" onClick={onClick} />,
+    );
+
+    const pendingToggle = screen.getByRole('switch', { name: 'Enable Slack channel' });
+    expect(pendingToggle).toHaveFocus();
+    expect(pendingToggle).not.toBeDisabled();
+    expect(pendingToggle).toHaveAttribute('aria-disabled', 'true');
+    expect(pendingToggle).toHaveAttribute('aria-busy', 'true');
+    expect(pendingToggle).toHaveClass(
+      'aria-disabled:cursor-not-allowed',
+      'aria-disabled:opacity-50',
+    );
+    await user.click(pendingToggle);
+    await user.keyboard('{Enter}');
+    await user.keyboard(' ');
+    expect(onClick).not.toHaveBeenCalled();
+    expect(pendingToggle).toHaveFocus();
+
+    // Passing preserveFocusWhenPending={false} opts back into native disabled while pending.
+    rerender(
+      <Switch
+        checked={false}
+        pending
+        preserveFocusWhenPending={false}
+        aria-label="Enable Slack channel"
+        onClick={onClick}
+      />,
+    );
+
+    const nativeDisabledPendingToggle = screen.getByRole('switch', {
+      name: 'Enable Slack channel',
+    });
+    expect(nativeDisabledPendingToggle).toBeDisabled();
+    expect(nativeDisabledPendingToggle).not.toHaveAttribute('aria-disabled');
+    expect(nativeDisabledPendingToggle).toHaveAttribute('aria-busy', 'true');
+
+    // Explicit disabled still applies native disabled even when preserveFocusWhenPending is true.
+    rerender(
+      <Switch
+        checked={false}
+        disabled
+        pending
+        aria-label="Enable Slack channel"
+        onClick={onClick}
+      />,
+    );
+
+    const disabledToggle = screen.getByRole('switch', { name: 'Enable Slack channel' });
+    expect(disabledToggle).toBeDisabled();
+    expect(disabledToggle).not.toHaveAttribute('aria-disabled');
+    expect(disabledToggle).toHaveAttribute('aria-busy', 'true');
+
+    // Caller-supplied aria-busy is preserved when pending is false/omitted.
+    rerender(
+      <Switch
+        checked={false}
+        disabled
+        aria-busy={true}
+        aria-label="Enable Slack channel"
+        onClick={onClick}
+      />,
+    );
+
+    const callerBusyToggle = screen.getByRole('switch', { name: 'Enable Slack channel' });
+    expect(callerBusyToggle).toBeDisabled();
+    expect(callerBusyToggle).toHaveAttribute('aria-busy', 'true');
   });
 
   it('sets aria-invalid and rose error border classes on TextInput, Select, and TextArea when invalid', () => {
@@ -956,5 +1156,89 @@ describe('FormControls', () => {
 
     expect(focusFirstCheckbox(null)).toBe(false);
     expect(focusFirstCheckbox('does-not-exist')).toBe(false);
+  });
+
+  it('applies canonical pill corners, font-medium, and typed size presets to OutlinedButton and ActionButton without caller classes', () => {
+    render(
+      <div>
+        <OutlinedButton>Default outlined</OutlinedButton>
+        <OutlinedButton size="sm">Small outlined</OutlinedButton>
+        <OutlinedButton size="lg">Large outlined</OutlinedButton>
+        <OutlinedButton iconOnly aria-label="Icon outlined">
+          X
+        </OutlinedButton>
+        <ActionButton>Default action</ActionButton>
+        <ActionButton size="sm">Small action</ActionButton>
+        <ActionButton size="lg">Large action</ActionButton>
+      </div>,
+    );
+
+    const defaultOutlined = screen.getByRole('button', { name: 'Default outlined' });
+    expect(defaultOutlined).toHaveClass('rounded-full', 'font-medium', 'min-h-9', 'px-4', 'py-2');
+
+    const smallOutlined = screen.getByRole('button', { name: 'Small outlined' });
+    expect(smallOutlined).toHaveClass('rounded-full', 'font-medium', 'min-h-7', 'px-3', 'py-1');
+
+    const largeOutlined = screen.getByRole('button', { name: 'Large outlined' });
+    expect(largeOutlined).toHaveClass(
+      'rounded-full',
+      'font-medium',
+      'min-h-10',
+      'px-5',
+      'py-2.5',
+      'text-sm',
+    );
+
+    const iconOutlined = screen.getByRole('button', { name: 'Icon outlined' });
+    expect(iconOutlined).toHaveClass('rounded-full', 'h-8', 'w-8', 'p-0');
+
+    const defaultAction = screen.getByRole('button', { name: 'Default action' });
+    expect(defaultAction).toHaveClass('rounded-full', 'font-medium', 'min-h-9', 'px-4', 'py-2');
+
+    const smallAction = screen.getByRole('button', { name: 'Small action' });
+    expect(smallAction).toHaveClass('rounded-full', 'font-medium', 'min-h-7', 'px-3', 'py-1');
+
+    const largeAction = screen.getByRole('button', { name: 'Large action' });
+    expect(largeAction).toHaveClass(
+      'rounded-full',
+      'font-medium',
+      'min-h-10',
+      'px-5',
+      'py-2.5',
+      'text-sm',
+    );
+  });
+
+  it('renders Heading with semantic Material 3 level tokens, default tags, custom tag override, and ref forwarding', () => {
+    const headingRef = createRef<HTMLHeadingElement>();
+    render(
+      <div>
+        <Heading level="page" ref={headingRef} tabIndex={-1}>
+          Transform Presets
+        </Heading>
+        <Heading level="section">Masking Presets</Heading>
+        <Heading level="dialog">Confirm Action</Heading>
+        <Heading level="drawer">Apply Drift to Draft</Heading>
+        <Heading level="card" as="h3">
+          Preset Card
+        </Heading>
+      </div>,
+    );
+
+    const page = screen.getByRole('heading', { level: 1, name: 'Transform Presets' });
+    expect(headingRef.current).toBe(page);
+    expect(page).toHaveClass('sm:text-heading-page', 'font-medium', 'text-on-surface');
+
+    const section = screen.getByRole('heading', { level: 2, name: 'Masking Presets' });
+    expect(section).toHaveClass('text-heading-section', 'font-semibold', 'text-on-surface');
+
+    const dialog = screen.getByRole('heading', { level: 2, name: 'Confirm Action' });
+    expect(dialog).toHaveClass('text-heading-dialog', 'font-semibold', 'text-on-surface');
+
+    const drawer = screen.getByRole('heading', { level: 2, name: 'Apply Drift to Draft' });
+    expect(drawer).toHaveClass('text-heading-drawer', 'font-semibold', 'text-on-surface');
+
+    const card = screen.getByRole('heading', { level: 3, name: 'Preset Card' });
+    expect(card).toHaveClass('text-heading-card', 'font-semibold', 'text-on-surface');
   });
 });

@@ -1,7 +1,6 @@
 import {
   AlertTriangle,
   Bell,
-  CheckCircle2,
   CheckSquare,
   ChevronDown,
   Database,
@@ -21,9 +20,10 @@ import {
   X,
 } from 'lucide-react';
 import { Suspense, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
-import { useSchemaChanges, useSystemStatus } from '../api/hooks';
+import { useSchemaChangesSummary, useSystemStatus } from '../api/hooks';
 import { CountBadge } from './CountBadge';
 import { DialogErrorBoundary } from './DialogErrorBoundary';
+import { LiveStatusRegion } from './LiveStatusRegion';
 import { ModalDialog } from './ModalDialog';
 import { RealtimeHeaderControls, RealtimeToastStack } from './RealtimeNotifications';
 import { ThemeSwitcher } from './ThemeSwitcher';
@@ -43,6 +43,7 @@ import {
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 import { useDismissiblePopover } from '../lib/useDismissiblePopover';
 import { useMenuButton } from '../lib/useMenuButton';
+import { Heading } from './FormControls';
 
 const ChangePasswordDialog = lazyWithRetry(
   () => import('./ChangePasswordDialog').then((m) => ({ default: m.ChangePasswordDialog })),
@@ -136,11 +137,10 @@ export function AppShell({
   const { logout, hasPermission } = useSession();
   const handleSignOut = onSignOut ?? logout;
   const canReadCatalog = hasPermission('catalog:read');
-  const unresolvedDriftQuery = useSchemaChanges({
-    status: 'unresolved',
+  const unresolvedDriftQuery = useSchemaChangesSummary({
     enabled: canReadCatalog,
   });
-  const unresolvedDriftCount = unresolvedDriftQuery.data?.length ?? 0;
+  const unresolvedDriftCount = unresolvedDriftQuery.data?.unresolved_count ?? 0;
   const systemStatusQuery = useSystemStatus();
   const isEphemeralStorage = systemStatusQuery.data?.ephemeral === true;
   const activeWorkersCount = systemStatusQuery.data?.active_workers_count ?? 0;
@@ -202,9 +202,12 @@ export function AppShell({
 
   useEffect(() => {
     if (!passwordNotice) return;
-    const timer = setTimeout(() => setPasswordNotice(null), 6000);
+    const timer = setTimeout(() => {
+      armPasswordNoticeFocusRestore();
+      setPasswordNotice(null);
+    }, 6000);
     return () => clearTimeout(timer);
-  }, [passwordNotice]);
+  }, [passwordNotice, armPasswordNoticeFocusRestore]);
 
   useEffect(() => {
     if (!navDrawerOpen || typeof window.matchMedia !== 'function') return;
@@ -526,9 +529,9 @@ export function AppShell({
                 <Menu className="h-5 w-5" aria-hidden="true" />
               </button>
               <div className="min-w-0 flex-1 sm:flex-initial">
-                <h1 className="text-base sm:text-[22px] leading-snug sm:leading-7 font-semibold sm:font-medium text-on-surface whitespace-normal wrap-break-word">
+                <Heading as="h1" level="page" className="whitespace-normal wrap-break-word">
                   {activeNav.label}
-                </h1>
+                </Heading>
                 <p className="hidden sm:block text-sm text-on-surface-variant">
                   {activeNav.description}
                 </p>
@@ -787,28 +790,14 @@ export function AppShell({
               </button>
             </section>
           )}
-          {passwordNotice && (
-            <div
-              role="status"
-              className="mb-4 flex items-center justify-between gap-3 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs font-medium text-emerald-900"
-            >
-              <div className="flex items-center gap-2 min-w-0">
-                <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-700" aria-hidden="true" />
-                <span>{passwordNotice}</span>
-              </div>
-              <button
-                type="button"
-                aria-label="Dismiss notification"
-                onClick={() => {
-                  armPasswordNoticeFocusRestore();
-                  setPasswordNotice(null);
-                }}
-                className="p-1 rounded-md text-emerald-700 hover:bg-emerald-100"
-              >
-                <X className="h-3.5 w-3.5" aria-hidden="true" />
-              </button>
-            </div>
-          )}
+          <LiveStatusRegion
+            message={passwordNotice}
+            tone="success"
+            onDismiss={() => setPasswordNotice(null)}
+            dismissLabel="Dismiss"
+            returnFocusRef={mainRef}
+            className="mb-4 text-xs"
+          />
           {children}
         </main>
       </div>

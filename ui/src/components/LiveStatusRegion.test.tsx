@@ -245,6 +245,185 @@ describe('LiveStatusRegion', () => {
     expect(screen.getByRole('button', { name: /queue controls/i })).toHaveFocus();
     third.unmount();
   });
+
+  it('renders a persistent inline role="status" without banner chrome or icons when variant="inline"', () => {
+    const statusRef = createRef<HTMLDivElement>();
+    const { container, rerender } = render(
+      <LiveStatusRegion
+        variant="inline"
+        tone="info"
+        message={null}
+        className="ml-auto text-[11px] font-medium text-slate-600"
+        testId="inline-live-status"
+        statusRef={statusRef}
+      />,
+    );
+
+    const status = screen.getByTestId('inline-live-status');
+    expect(statusRef.current).toBe(status);
+    expect(status).toHaveAttribute('role', 'status');
+    expect(status).toHaveAttribute('aria-live', 'polite');
+    expect(status).toHaveAttribute('aria-atomic', 'true');
+    expect(status).toHaveAttribute('tabindex', '-1');
+    expect(status).toBeEmptyDOMElement();
+    expect(status).toHaveClass('sr-only');
+    expect(status).not.toHaveClass('ml-auto');
+    expect(container.querySelector('svg')).toBeNull();
+
+    rerender(
+      <LiveStatusRegion
+        variant="inline"
+        tone="info"
+        message="Updating (previous estimate)…"
+        className="ml-auto text-[11px] font-medium text-slate-600"
+        testId="inline-live-status"
+        statusRef={statusRef}
+      />,
+    );
+
+    expect(screen.getByTestId('inline-live-status')).toBe(status);
+    expect(status).toHaveTextContent('Updating (previous estimate)…');
+    expect(status).toHaveClass('ml-auto', 'text-[11px]', 'font-medium', 'text-slate-600');
+    expect(status).not.toHaveClass('sr-only');
+    expect(status).not.toHaveClass('rounded-xl');
+    expect(container.querySelector('svg')).toBeNull();
+
+    rerender(
+      <LiveStatusRegion
+        variant="inline"
+        tone="info"
+        message={null}
+        className="ml-auto text-[11px] font-medium text-slate-600"
+        testId="inline-live-status"
+        statusRef={statusRef}
+      />,
+    );
+
+    expect(screen.getByTestId('inline-live-status')).toBe(status);
+    expect(status).toBeEmptyDOMElement();
+    expect(status).toHaveClass('sr-only');
+    expect(status).not.toHaveClass('ml-auto');
+  });
+
+  it('supports warning tone with amber styling, bannerTestId, and buttons outside role="status"', async () => {
+    const user = userEvent.setup();
+    const onAction = vi.fn();
+    const onDismiss = vi.fn();
+
+    const { rerender } = render(
+      <LiveStatusRegion
+        message={null}
+        tone="warning"
+        testId="warning-status"
+        bannerTestId="warning-banner"
+      />,
+    );
+
+    const status = screen.getByTestId('warning-status');
+    expect(status).toHaveAttribute('role', 'status');
+    expect(status).toHaveAttribute('aria-live', 'polite');
+    expect(status).toHaveAttribute('aria-atomic', 'true');
+    expect(status).toBeEmptyDOMElement();
+    expect(screen.queryByTestId('warning-banner')).not.toBeInTheDocument();
+
+    rerender(
+      <LiveStatusRegion
+        message="This pack was updated since you opened it."
+        tone="warning"
+        testId="warning-status"
+        bannerTestId="warning-banner"
+        action={{ label: 'Reload latest', onClick: onAction }}
+        onDismiss={onDismiss}
+      />,
+    );
+
+    const banner = screen.getByTestId('warning-banner');
+    expect(banner.className).toContain('border-amber-200');
+    expect(banner.className).toContain('bg-amber-50');
+    expect(screen.getByTestId('warning-status')).toBe(status);
+    expect(status).toHaveTextContent('This pack was updated since you opened it.');
+    expect(within(status).queryByRole('button', { name: /reload latest/i })).toBeNull();
+    expect(within(status).queryByRole('button', { name: /^dismiss$/i })).toBeNull();
+
+    await user.click(within(banner).getByRole('button', { name: /reload latest/i }));
+    expect(onAction).toHaveBeenCalledTimes(1);
+    await user.click(within(banner).getByRole('button', { name: /^dismiss$/i }));
+    expect(onDismiss).toHaveBeenCalledTimes(1);
+  });
+
+  it('supports compact and inline variants with custom icons while keeping role="status" mounted', () => {
+    const { rerender } = render(
+      <LiveStatusRegion
+        message={null}
+        tone="warning"
+        variant="inline"
+        testId="compact-inline-status"
+      />,
+    );
+
+    const status = screen.getByTestId('compact-inline-status');
+    expect(status).toHaveAttribute('role', 'status');
+    expect(status).toBeEmptyDOMElement();
+
+    rerender(
+      <LiveStatusRegion
+        message="2 selected columns belong to excluded tables."
+        tone="warning"
+        variant="inline"
+        testId="compact-inline-status"
+      />,
+    );
+
+    expect(screen.getByTestId('compact-inline-status')).toBe(status);
+    expect(status).toHaveTextContent('2 selected columns belong to excluded tables.');
+    expect(status.parentElement?.querySelector('svg')).toBeNull();
+
+    rerender(
+      <LiveStatusRegion
+        message="Four-eyes blocked"
+        tone="warning"
+        variant="compact"
+        icon={<span data-testid="custom-status-icon" aria-hidden="true" />}
+        testId="compact-inline-status"
+      />,
+    );
+
+    expect(screen.getByTestId('compact-inline-status')).toBe(status);
+    expect(status).toHaveTextContent('Four-eyes blocked');
+    expect(screen.getByTestId('custom-status-icon')).toBeInTheDocument();
+  });
+
+  it('supports fallbackRef and fallbackToMainContent={false} for modal/drawer focus containment', async () => {
+    const user = userEvent.setup();
+
+    function DrawerHarness() {
+      const [message, setMessage] = useState<string | null>('Stale rule pack.');
+      const disabledPrimaryRef = useRef<HTMLButtonElement | null>(null);
+      const drawerCloseRef = useRef<HTMLButtonElement | null>(null);
+      return (
+        <main id="main-content" tabIndex={-1}>
+          <button ref={disabledPrimaryRef} type="button" disabled>
+            Disabled field
+          </button>
+          <button ref={drawerCloseRef} type="button">
+            Close drawer
+          </button>
+          <LiveStatusRegion
+            message={message}
+            tone="warning"
+            onDismiss={() => setMessage(null)}
+            returnFocusRef={disabledPrimaryRef}
+            fallbackRef={drawerCloseRef}
+            fallbackToMainContent={false}
+          />
+        </main>
+      );
+    }
+
+    render(<DrawerHarness />);
+    await user.click(screen.getByRole('button', { name: /^dismiss$/i }));
+    expect(screen.getByRole('button', { name: /close drawer/i })).toHaveFocus();
+  });
 });
 
 describe('LoadingStatus', () => {

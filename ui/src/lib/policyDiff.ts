@@ -7,7 +7,13 @@ import type {
   PolicyTableRule,
   TransformParams,
 } from '../api/types';
-import { formatClassificationLabel, formatColumnAction, formatTableMode } from './presentation';
+import {
+  formatClassificationLabel,
+  formatColumnAction,
+  formatLookupTableMode,
+  formatOutOfSubsetTableMode,
+  formatTableMode,
+} from './presentation';
 import {
   formatPathRuleActionForDiff,
   formatRowOverrideSummary,
@@ -125,12 +131,15 @@ function describeSubsetting(s: PolicySubsettingConfig | null | undefined): strin
   });
   const parts = [
     targetDescriptions.join(', '),
-    `seed=${s.seed_ref}`,
-    `lookup=${s.lookup_mode ?? 'full'}`,
-    `out_of_subset=${s.out_of_subset_mode ?? 'full'}`,
+    `Seed: ${s.seed_ref}`,
+    `Upstream lookup: ${formatLookupTableMode(s.lookup_mode)}`,
+    `Out-of-subset: ${formatOutOfSubsetTableMode(s.out_of_subset_mode)}`,
   ];
-  if ((s.cycle_break_edges ?? []).length > 0) {
-    parts.push(`breaks=${(s.cycle_break_edges ?? []).length}`);
+  const cycleBreakEdges = (s.cycle_break_edges ?? [])
+    .map((edge) => `${edge.from_schema}.${edge.from_table}:${edge.constraint_name}`)
+    .sort();
+  if (cycleBreakEdges.length > 0) {
+    parts.push(`Cycle-break edges: ${cycleBreakEdges.join(', ')}`);
   }
   const vfks = s.virtual_foreign_keys ?? [];
   if (vfks.length > 0) {

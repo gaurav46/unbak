@@ -139,6 +139,7 @@ import {
   Switch,
   TextInput,
   focusFieldById,
+  Heading,
 } from '../components/FormControls';
 import { InlineConfirmAction } from '../components/InlineConfirmAction';
 import { InlineDisclosure } from '../components/InlineDisclosure';
@@ -967,12 +968,13 @@ export function PipelinesRunsScreen({
     );
   };
   const handleToggleSchedule = (pipeline: Pipeline) => {
+    const scheduleSummary = summarizePipelineSchedules(pipeline);
     setActionError(null);
     setPendingScheduleIds((prev) => new Set(prev).add(pipeline.id));
     updateSchedule.mutate(
       {
         pipelineId: pipeline.id,
-        body: { schedule_enabled: !pipeline.schedule_enabled },
+        body: { schedule_enabled: !scheduleSummary.hasEnabledSchedule },
       },
       {
         onError: (err) => setActionError(errorMessage(err)),
@@ -1031,6 +1033,10 @@ export function PipelinesRunsScreen({
   const isBulkScheduleBarVisible = canCreate && visibleSelectedPipelineIds.size > 0;
   const armBulkFocusRestore = useDismissFocusRestore({
     isVisible: isBulkScheduleBarVisible,
+    returnFocusRef: pipelineSearchRef,
+  });
+  const armBulkSummaryFocusRestore = useDismissFocusRestore({
+    isVisible: Boolean(bulkScheduleResult),
     returnFocusRef: pipelineSearchRef,
   });
   const armFilterClearFocus = useDismissFocusRestore({
@@ -1163,9 +1169,9 @@ export function PipelinesRunsScreen({
             <>
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
-                  <h2 id="pipelines-heading" className="text-base font-semibold text-slate-900">
+                  <Heading level="section" id="pipelines-heading">
                     Pipelines
-                  </h2>
+                  </Heading>
                   <span
                     data-testid="workspace-health-total"
                     className="font-mono text-xs text-slate-600 tabular-nums"
@@ -1261,7 +1267,7 @@ export function PipelinesRunsScreen({
                         setActionError(null);
                         setImportModalOpen(true);
                       }}
-                      className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
+                      className="whitespace-nowrap shrink-0"
                     >
                       <Upload className="h-3.5 w-3.5" aria-hidden="true" />
                       Import JSON
@@ -1272,7 +1278,7 @@ export function PipelinesRunsScreen({
                       disabledReason="Creating pipelines requires the Operator or Admin role."
                       onClick={toggle}
                       icon={<Plus className="h-3.5 w-3.5" aria-hidden="true" />}
-                      className="rounded-full px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
+                      className="whitespace-nowrap shrink-0"
                     >
                       New Pipeline
                     </ActionButton>
@@ -1297,7 +1303,7 @@ export function PipelinesRunsScreen({
                     <OutlinedButton
                       onClick={handleSelectAllVisible}
                       disabled={filteredPipelines.length === 0 || bulkSchedule.isPending}
-                      className="rounded-full px-3 py-1 text-xs font-semibold"
+                      size="sm"
                     >
                       Select All Visible
                     </OutlinedButton>
@@ -1305,27 +1311,27 @@ export function PipelinesRunsScreen({
                       tone="outlined"
                       pending={bulkSchedule.isPending && pendingBulkAction === 'pause'}
                       pendingLabel="Pausing…"
-                      disabled={bulkSchedule.isPending}
+                      disabled={bulkSchedule.isPending && pendingBulkAction !== 'pause'}
                       onClick={() => handleBulkSchedule(false)}
                       icon={<Pause className="h-3.5 w-3.5" aria-hidden="true" />}
-                      className="rounded-full px-3 py-1 text-xs font-semibold"
+                      size="sm"
                     >
                       Pause Selected
                     </ActionButton>
                     <ActionButton
                       pending={bulkSchedule.isPending && pendingBulkAction === 'resume'}
                       pendingLabel="Resuming…"
-                      disabled={bulkSchedule.isPending}
+                      disabled={bulkSchedule.isPending && pendingBulkAction !== 'resume'}
                       onClick={() => handleBulkSchedule(true)}
                       icon={<Play className="h-3.5 w-3.5" aria-hidden="true" />}
-                      className="rounded-full px-3 py-1 text-xs font-semibold"
+                      size="sm"
                     >
                       Resume Selected
                     </ActionButton>
                     <OutlinedButton
                       onClick={handleClearSelection}
                       disabled={bulkSchedule.isPending}
-                      className="rounded-full px-3 py-1 text-xs font-semibold"
+                      size="sm"
                     >
                       Clear Selection
                     </OutlinedButton>
@@ -1417,7 +1423,10 @@ export function PipelinesRunsScreen({
                 <button
                   type="button"
                   aria-label="Dismiss bulk schedule summary"
-                  onClick={() => setBulkScheduleResult(null)}
+                  onClick={() => {
+                    armBulkSummaryFocusRestore();
+                    setBulkScheduleResult(null);
+                  }}
                   className={`rounded p-1 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 ${
                     hasErrors
                       ? 'text-rose-700 hover:bg-rose-100 focus-visible:outline-rose-600'
@@ -1531,6 +1540,7 @@ export function PipelinesRunsScreen({
               const isStatusExpanded = expandedStatusPipelineIds.has(pipe.id);
               const statusPanelId = `pipeline-status-panel-${pipe.id}`;
               const isAutoPaused = Boolean(pipe.auto_disabled_at);
+              const scheduleSummary = summarizePipelineSchedules(pipe);
               const showWarningStreak =
                 !isAutoPaused &&
                 pipe.consecutive_failures > 0 &&
@@ -1650,13 +1660,13 @@ export function PipelinesRunsScreen({
                                   >
                                     Drift gate: {formatDriftPolicy(pipe.drift_policy)}
                                   </span>
-                                  {pipe.schedule_cron ? (
+                                  {scheduleSummary.hasSchedules ? (
                                     <>
                                       <span
                                         className={
                                           isAutoPaused
                                             ? 'inline-flex items-center gap-1 rounded-full border border-rose-200 bg-rose-50 px-2 py-0.5 text-[11px] font-semibold text-rose-800'
-                                            : pipe.schedule_enabled
+                                            : scheduleSummary.hasEnabledSchedule
                                               ? 'inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-800'
                                               : 'inline-flex items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-800'
                                         }
@@ -1665,7 +1675,7 @@ export function PipelinesRunsScreen({
                                           className={
                                             isAutoPaused
                                               ? 'h-1.5 w-1.5 rounded-full bg-rose-600'
-                                              : pipe.schedule_enabled
+                                              : scheduleSummary.hasEnabledSchedule
                                                 ? 'h-1.5 w-1.5 rounded-full bg-emerald-600'
                                                 : 'h-1.5 w-1.5 rounded-full bg-amber-600'
                                           }
@@ -1673,8 +1683,10 @@ export function PipelinesRunsScreen({
                                         />
                                         {isAutoPaused
                                           ? 'Auto-paused'
-                                          : pipe.schedule_enabled
-                                            ? 'Active'
+                                          : scheduleSummary.hasEnabledSchedule
+                                            ? scheduleSummary.pausedCount > 0
+                                              ? `Active (${scheduleSummary.activeCount}/${scheduleSummary.totalCount})`
+                                              : 'Active'
                                             : 'Paused'}
                                       </span>
                                       <span className="inline-flex items-center gap-1 font-mono text-slate-700">
@@ -1682,12 +1694,13 @@ export function PipelinesRunsScreen({
                                           className="h-3 w-3 text-slate-500"
                                           aria-hidden="true"
                                         />
-                                        {pipe.schedule_cron} ({pipe.schedule_timezone ?? 'UTC'})
+                                        {scheduleSummary.primaryCron} (
+                                        {scheduleSummary.primaryTimezone ?? 'UTC'})
                                       </span>
-                                      {(pipe.schedules?.length ?? 0) > 1 && (
+                                      {scheduleSummary.totalCount > 1 && (
                                         <DetailPopover
                                           heading="All schedules"
-                                          content={(pipe.schedules ?? [])
+                                          content={scheduleSummary.entries
                                             .map(
                                               (entry, idx) =>
                                                 `${entry.label || `Schedule ${idx + 1}`}: ${entry.cron} (${entry.timezone ?? 'UTC'})${entry.enabled ? '' : ' [paused]'}`,
@@ -1697,19 +1710,24 @@ export function PipelinesRunsScreen({
                                           triggerTestId={`pipeline-extra-schedules-${pipe.id}`}
                                           triggerClassName="inline-flex items-center rounded-full border border-indigo-200 bg-indigo-50 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-700 hover:bg-indigo-100 cursor-pointer focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
                                         >
-                                          +{(pipe.schedules?.length ?? 1) - 1} more
+                                          +{scheduleSummary.totalCount - 1} more
                                         </DetailPopover>
                                       )}
-                                      {pipe.schedule_enabled && pipe.next_run_at ? (
+                                      {scheduleSummary.hasEnabledSchedule &&
+                                      scheduleSummary.nextRunAt ? (
                                         <span className="text-slate-500">
                                           · Next run:{' '}
                                           {formatScheduleTime(
-                                            pipe.next_run_at,
-                                            pipe.schedule_timezone,
+                                            scheduleSummary.nextRunAt,
+                                            scheduleSummary.nextRunTimezone,
                                           )}
                                         </span>
                                       ) : !isAutoPaused ? (
-                                        <span className="text-slate-500">· Schedule paused</span>
+                                        <span className="text-slate-500">
+                                          {scheduleSummary.totalCount > 1
+                                            ? `· All ${scheduleSummary.totalCount} schedules paused`
+                                            : '· Schedule paused'}
+                                        </span>
                                       ) : null}
                                       <span
                                         data-testid={`pipeline-freshness-meta-${pipe.id}`}
@@ -1737,25 +1755,9 @@ export function PipelinesRunsScreen({
                                       )}
                                     </>
                                   ) : (
-                                    <>
-                                      <span className="text-slate-500">Manual only</span>
-                                      {canCreate && (
-                                        <>
-                                          <span className="text-slate-500" aria-hidden="true">
-                                            ·
-                                          </span>
-                                          <button
-                                            {...scheduleTriggerProps}
-                                            type="button"
-                                            aria-label={`Add schedule for ${pipe.name}`}
-                                            onClick={toggleSchedule}
-                                            className="font-medium text-indigo-700 hover:underline focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 rounded"
-                                          >
-                                            Add Schedule
-                                          </button>
-                                        </>
-                                      )}
-                                    </>
+                                    <span className="inline-flex items-center rounded-full border border-slate-200 bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-600">
+                                      Manual only
+                                    </span>
                                   )}
                                 </div>
                                 <div
@@ -1832,7 +1834,7 @@ export function PipelinesRunsScreen({
                                   });
                                 }}
                                 aria-label={`Export JSON for ${pipe.name}`}
-                                className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-medium"
+                                size="sm"
                               >
                                 <Download className="h-3 w-3" aria-hidden="true" />
                                 {exportingPipelineId === pipe.id ? 'Exporting…' : 'Export JSON'}
@@ -1845,7 +1847,7 @@ export function PipelinesRunsScreen({
                                   setCloneSource(pipe);
                                 }}
                                 aria-label={`Clone ${pipe.name}`}
-                                className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-medium"
+                                size="sm"
                               >
                                 <Copy className="h-3 w-3" aria-hidden="true" />
                                 Clone
@@ -1856,9 +1858,8 @@ export function PipelinesRunsScreen({
                                 disabledReason="Editing pipelines requires the Operator or Admin role."
                                 onClick={toggleEdit}
                                 aria-label={`Edit ${pipe.name}`}
-                                className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-medium ${
-                                  isEditOpen ? 'border-indigo-600 bg-indigo-50 text-indigo-700' : ''
-                                }`}
+                                size="sm"
+                                className={`${isEditOpen ? 'border-indigo-600 bg-indigo-50 text-indigo-700' : ''}`}
                               >
                                 <Pencil className="h-3 w-3" aria-hidden="true" />
                                 Edit
@@ -1872,7 +1873,7 @@ export function PipelinesRunsScreen({
                                   setDeleteTarget({ id: pipe.id, name: pipe.name });
                                 }}
                                 aria-label={`Delete ${pipe.name}`}
-                                className="inline-flex items-center justify-center rounded-full p-1.5"
+                                iconOnly
                               >
                                 <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                               </OutlinedButton>
@@ -1892,7 +1893,6 @@ export function PipelinesRunsScreen({
                                   : `Dry run (plan) ${pipe.name}`
                               }
                               icon={<ScanSearch className="h-3.5 w-3.5" aria-hidden="true" />}
-                              className="rounded-full px-3 py-1.5 text-xs font-semibold"
                             >
                               Dry Run (Plan)
                             </ActionButton>
@@ -1906,7 +1906,6 @@ export function PipelinesRunsScreen({
                                 isStarting ? `Starting run ${pipe.name}` : `Start run ${pipe.name}`
                               }
                               icon={<Play className="h-3.5 w-3.5" aria-hidden="true" />}
-                              className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
                             >
                               Start Run
                             </ActionButton>
@@ -1922,7 +1921,6 @@ export function PipelinesRunsScreen({
                                 setRunOptionsTarget({ pipeline: pipe });
                               }}
                               aria-label={`Run with options ${pipe.name}`}
-                              className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold"
                             >
                               <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
                               Run with Options
@@ -1933,7 +1931,7 @@ export function PipelinesRunsScreen({
                               aria-label={`Status & History for ${pipe.name}`}
                               data-testid={`pipeline-status-toggle-${pipe.id}`}
                               onClick={() => togglePipelineStatusPanel(pipe.id)}
-                              className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold ${
+                              className={`${
                                 isStatusExpanded
                                   ? 'border-indigo-600 bg-indigo-50 text-indigo-700'
                                   : ''
@@ -1942,39 +1940,47 @@ export function PipelinesRunsScreen({
                               <BarChart3 className="h-3.5 w-3.5" aria-hidden="true" />
                               Status &amp; History
                             </OutlinedButton>
-                            {canCreate && pipe.schedule_cron && (
+                            {canCreate && (
                               <>
-                                {!isAutoPaused && (
+                                {scheduleSummary.hasSchedules && !isAutoPaused && (
                                   <ActionButton
                                     tone="outlined"
                                     pending={isTogglingSchedule}
-                                    pendingLabel={pipe.schedule_enabled ? 'Pausing…' : 'Resuming…'}
+                                    pendingLabel={
+                                      scheduleSummary.hasEnabledSchedule ? 'Pausing…' : 'Resuming…'
+                                    }
                                     onClick={() => handleToggleSchedule(pipe)}
                                     aria-label={
-                                      pipe.schedule_enabled
+                                      scheduleSummary.hasEnabledSchedule
                                         ? `Pause schedule for ${pipe.name}`
                                         : `Resume schedule for ${pipe.name}`
                                     }
                                     icon={
-                                      pipe.schedule_enabled ? (
+                                      scheduleSummary.hasEnabledSchedule ? (
                                         <Pause className="h-3.5 w-3.5" aria-hidden="true" />
                                       ) : (
                                         <Play className="h-3.5 w-3.5" aria-hidden="true" />
                                       )
                                     }
-                                    className="rounded-full px-3 py-1.5 text-xs font-semibold"
                                   >
-                                    {pipe.schedule_enabled ? 'Pause' : 'Resume'}
+                                    {scheduleSummary.hasEnabledSchedule ? 'Pause' : 'Resume'}
                                   </ActionButton>
                                 )}
                                 <OutlinedButton
                                   {...scheduleTriggerProps}
-                                  aria-label={`Edit schedule for ${pipe.name}`}
+                                  aria-label={
+                                    scheduleSummary.hasSchedules
+                                      ? `Edit schedule for ${pipe.name}`
+                                      : `Add schedule for ${pipe.name}`
+                                  }
                                   onClick={toggleSchedule}
-                                  className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold"
                                 >
-                                  <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
-                                  Edit Schedule
+                                  {scheduleSummary.hasSchedules ? (
+                                    <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                                  ) : (
+                                    <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                                  )}
+                                  {scheduleSummary.hasSchedules ? 'Edit Schedule' : 'Add Schedule'}
                                 </OutlinedButton>
                               </>
                             )}
@@ -1992,7 +1998,6 @@ export function PipelinesRunsScreen({
                               }}
                               aria-label={`Clear destination ${pipe.name}`}
                               data-testid={`clear-destination-btn-${pipe.id}`}
-                              className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold"
                             >
                               <Eraser className="h-3.5 w-3.5" aria-hidden="true" />
                               Clear Destination
@@ -2021,7 +2026,7 @@ export function PipelinesRunsScreen({
                                   pendingLabel="Resuming…"
                                   onClick={() => handleResetAndResume(pipe)}
                                   aria-label={`Reset and resume schedule for ${pipe.name}`}
-                                  className="shrink-0 rounded-full border-rose-600 bg-white px-3.5 py-1.5 text-xs font-semibold text-rose-800 hover:bg-rose-50"
+                                  className="shrink-0 border-rose-600 bg-white text-rose-800 hover:bg-rose-50"
                                 >
                                   Reset and Resume
                                 </ActionButton>
@@ -2129,9 +2134,9 @@ export function PipelinesRunsScreen({
 
       <section aria-labelledby="runs-heading" className="space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3 print:hidden">
-          <h2 id="runs-heading" className="text-base font-semibold text-slate-900">
+          <Heading level="section" id="runs-heading">
             Runs
-          </h2>
+          </Heading>
           <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
             <label htmlFor="runs-filter-start-date" className="sr-only">
               Start date
@@ -2232,10 +2237,7 @@ export function PipelinesRunsScreen({
                 containerClassName="flex-1 min-w-0 sm:w-52 sm:flex-none"
                 className="h-8 rounded-lg pr-2.5 font-mono text-xs"
               />
-              <OutlinedButton
-                type="submit"
-                className="h-8 rounded-full px-3 text-xs font-semibold shrink-0"
-              >
+              <OutlinedButton type="submit" size="sm" className="shrink-0">
                 Open
               </OutlinedButton>
             </form>
@@ -2396,7 +2398,9 @@ export function PipelinesRunsScreen({
                                 onClick={() => copyRunId(run.id)}
                                 aria-label={`Copy run ID ${run.id}`}
                                 title={isCopied ? 'Copied run ID' : `Copy ${run.id}`}
-                                className="inline-flex items-center justify-center rounded-md p-1 text-slate-600"
+                                size="sm"
+                                iconOnly
+                                className="text-slate-600"
                               >
                                 {isCopied ? (
                                   <Check className="h-3 w-3 text-emerald-700" aria-hidden="true" />
@@ -2475,14 +2479,12 @@ export function PipelinesRunsScreen({
                     onClick={() =>
                       setRunsOffset(Math.max(0, effectiveRunsOffset - effectiveRunsLimit))
                     }
-                    className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
                   >
                     Previous
                   </OutlinedButton>
                   <OutlinedButton
                     disabled={!hasMoreRuns}
                     onClick={() => setRunsOffset(effectiveRunsOffset + effectiveRunsLimit)}
-                    className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
                   >
                     Next
                   </OutlinedButton>
@@ -2505,6 +2507,12 @@ export function PipelinesRunsScreen({
                   pipeline,
                   initialSelectedTables: options.initialSelectedTables,
                   initialSnapshotId: options.initialSnapshotId,
+                });
+              }}
+              onOpenClearDestination={(pipeline, options) => {
+                setClearTarget({
+                  pipeline,
+                  initialSelectedTables: options?.initialSelectedTables,
                 });
               }}
               copiedId={copiedId}
@@ -2725,6 +2733,12 @@ function ClearDestinationModal({
   );
   const [confirmed, setConfirmed] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
+  const [retryingPolicyError, setRetryingPolicyError] = useState<unknown>(null);
+
+  const initialRequestedTables = useMemo(
+    () => (initialSelectedTables ? Array.from(new Set(initialSelectedTables)) : []),
+    [initialSelectedTables],
+  );
 
   const policyVersionTables = policyVersionQuery.data?.version.definition.tables;
   const policyTableNames = useMemo(
@@ -2736,7 +2750,7 @@ function ClearDestinationModal({
   const rowsByTable = useMemo(() => {
     const map = new Map<string, number>();
     for (const row of syncSummaryQuery.data?.tables ?? []) {
-      map.set(`${row.table_schema}.${row.table_name}`, row.rows_out);
+      map.set(formatQualifiedTableName(row.table_schema, row.table_name), row.rows_out);
     }
     return map;
   }, [syncSummaryQuery.data?.tables]);
@@ -2758,21 +2772,74 @@ function ClearDestinationModal({
     return next;
   }, [selectedTablesOverride, policyTableNames]);
 
+  const unmatchedPreselectedTables = useMemo(() => {
+    if (
+      policyVersionQuery.isLoading ||
+      policyVersionQuery.isError ||
+      policyTableNames.length === 0 ||
+      initialRequestedTables.length === 0
+    ) {
+      return [];
+    }
+    const allowed = new Set(policyTableNames);
+    return initialRequestedTables.filter((table) => !allowed.has(table));
+  }, [
+    policyVersionQuery.isLoading,
+    policyVersionQuery.isError,
+    policyTableNames,
+    initialRequestedTables,
+  ]);
+
+  const policyBannerError =
+    policyVersionQuery.error ?? (policyVersionQuery.isFetching ? retryingPolicyError : null);
+
   if (!pipeline) return null;
 
   const totalTableCount = policyTableNames.length;
   const selectedCount = effectiveSelectedTables.size;
+  const hasPolicyErrorWithoutTables = Boolean(policyBannerError) && policyTableNames.length === 0;
   const displayTables =
     policyTableNames.length > 0
       ? policyTableNames
       : initialSelectedTables
         ? [...initialSelectedTables]
         : [];
-  const noTablesSelected = scope === 'selected' && selectedCount === 0;
+  const noTablesSelected =
+    scope === 'selected' &&
+    !hasPolicyErrorWithoutTables &&
+    !policyVersionQuery.isLoading &&
+    selectedCount === 0;
   const submitDisabled =
     !confirmed ||
     noTablesSelected ||
-    (scope === 'selected' && policyVersionQuery.isLoading && !initialSelectedTables?.length);
+    (scope === 'selected' &&
+      ((policyVersionQuery.isError && policyTableNames.length === 0) ||
+        (policyVersionQuery.isLoading && !initialSelectedTables?.length)));
+
+  const impactTargetTables =
+    scope === 'selected'
+      ? hasPolicyErrorWithoutTables
+        ? []
+        : Array.from(effectiveSelectedTables)
+      : policyTableNames;
+  let estimatedImpactRows = 0;
+  let estimatedImpactTablesWithStats = 0;
+  for (const tableName of impactTargetTables) {
+    const count = rowsByTable.get(tableName);
+    if (count !== undefined) {
+      estimatedImpactRows += count;
+      estimatedImpactTablesWithStats += 1;
+    }
+  }
+  const hasEstimatedImpact = estimatedImpactTablesWithStats > 0;
+  const estimatedImpactScopeLabel =
+    scope === 'selected'
+      ? estimatedImpactTablesWithStats === impactTargetTables.length
+        ? `${impactTargetTables.length} selected ${impactTargetTables.length === 1 ? 'table' : 'tables'}`
+        : `${estimatedImpactTablesWithStats} of ${impactTargetTables.length} selected tables`
+      : estimatedImpactTablesWithStats === impactTargetTables.length
+        ? `${impactTargetTables.length} policy ${impactTargetTables.length === 1 ? 'table' : 'tables'}`
+        : `${estimatedImpactTablesWithStats} of ${impactTargetTables.length} policy tables`;
 
   const toggleTable = (tableName: string) => {
     const next = new Set(effectiveSelectedTables);
@@ -2813,9 +2880,9 @@ function ClearDestinationModal({
       <form noValidate onSubmit={handleSubmit} className="text-xs">
         <div className="px-5 pt-5 pb-3.5 border-b border-slate-100 flex items-start justify-between gap-3">
           <div>
-            <h2 id="clear-destination-title" className="text-base font-bold text-slate-900">
+            <Heading level="dialog" id="clear-destination-title">
               Clear Destination
-            </h2>
+            </Heading>
             <p className="text-xs text-slate-500 mt-0.5">
               Remove synced destination rows for{' '}
               <span className="font-medium text-slate-700">{pipeline.name}</span>
@@ -2844,6 +2911,16 @@ function ClearDestinationModal({
                 {sinkName} ({pipeline.target_mode})
               </span>{' '}
               without reading source data or changing the approved policy.
+              {hasEstimatedImpact && (
+                <>
+                  {' '}
+                  Estimated impact:{' '}
+                  <span className="font-semibold tabular-nums">
+                    {formatNumber(estimatedImpactRows)} {estimatedImpactRows === 1 ? 'row' : 'rows'}
+                  </span>{' '}
+                  across {estimatedImpactScopeLabel}.
+                </>
+              )}
             </p>
           </div>
 
@@ -2887,46 +2964,84 @@ function ClearDestinationModal({
               </label>
             </div>
 
-            {scope === 'selected' && (
+            {scope === 'selected' &&
+              (hasPolicyErrorWithoutTables ? (
+                <div className="ml-6">
+                  <QueryErrorBanner
+                    tone="warning"
+                    compact
+                    testId="clear-destination-policy-error"
+                    error={policyBannerError}
+                    title="Unable to load policy tables. Verify policy tables before clearing selected tables, or switch to all policy tables."
+                    onRetry={() => {
+                      if (isSubmitting) return;
+                      setRetryingPolicyError(policyBannerError);
+                      void policyVersionQuery.refetch();
+                    }}
+                    isRetrying={policyVersionQuery.isFetching}
+                  />
+                </div>
+              ) : (
+                <div
+                  data-testid="clear-destination-table-list"
+                  className="ml-6 rounded-xl border border-slate-200 bg-slate-50/70 divide-y divide-slate-200/70 max-h-48 overflow-y-auto"
+                >
+                  {policyVersionQuery.isLoading && displayTables.length === 0 ? (
+                    <p className="px-3 py-2.5 text-xs text-slate-500">Loading policy tables…</p>
+                  ) : displayTables.length === 0 ? (
+                    <p className="px-3 py-2.5 text-xs text-slate-500">
+                      No policy tables available for this pipeline.
+                    </p>
+                  ) : (
+                    displayTables.map((tableName) => {
+                      const checked = effectiveSelectedTables.has(tableName);
+                      const lastRows = rowsByTable.get(tableName);
+                      return (
+                        <label
+                          key={tableName}
+                          className="flex items-center justify-between px-3 py-2 text-xs cursor-pointer hover:bg-slate-100/60"
+                        >
+                          <span className="flex items-center gap-2.5 min-w-0">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => toggleTable(tableName)}
+                              className="rounded border-slate-300 text-rose-600 focus:ring-rose-500"
+                            />
+                            <span className="font-mono text-[11px] font-medium text-slate-800 truncate">
+                              {tableName}
+                            </span>
+                          </span>
+                          {lastRows !== undefined && (
+                            <span className="text-[11px] text-slate-400 tabular-nums shrink-0 ml-2">
+                              {formatNumber(lastRows)} {lastRows === 1 ? 'row' : 'rows'}
+                            </span>
+                          )}
+                        </label>
+                      );
+                    })
+                  )}
+                </div>
+              ))}
+
+            {scope === 'selected' && unmatchedPreselectedTables.length > 0 && (
               <div
-                data-testid="clear-destination-table-list"
-                className="ml-6 rounded-xl border border-slate-200 bg-slate-50/70 divide-y divide-slate-200/70 max-h-48 overflow-y-auto"
+                role="status"
+                data-testid="clear-destination-missing-tables-warning"
+                className="ml-6 flex items-start gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-[11px] text-amber-950"
               >
-                {policyVersionQuery.isLoading && displayTables.length === 0 ? (
-                  <p className="px-3 py-2.5 text-xs text-slate-500">Loading policy tables…</p>
-                ) : displayTables.length === 0 ? (
-                  <p className="px-3 py-2.5 text-xs text-slate-500">
-                    No policy tables available for this pipeline.
-                  </p>
-                ) : (
-                  displayTables.map((tableName) => {
-                    const checked = effectiveSelectedTables.has(tableName);
-                    const lastRows = rowsByTable.get(tableName);
-                    return (
-                      <label
-                        key={tableName}
-                        className="flex items-center justify-between px-3 py-2 text-xs cursor-pointer hover:bg-slate-100/60"
-                      >
-                        <span className="flex items-center gap-2.5 min-w-0">
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            onChange={() => toggleTable(tableName)}
-                            className="rounded border-slate-300 text-rose-600 focus:ring-rose-500"
-                          />
-                          <span className="font-mono text-[11px] font-medium text-slate-800 truncate">
-                            {tableName}
-                          </span>
-                        </span>
-                        {lastRows !== undefined && (
-                          <span className="text-[11px] text-slate-400 tabular-nums shrink-0 ml-2">
-                            {lastRows.toLocaleString()} rows
-                          </span>
-                        )}
-                      </label>
-                    );
-                  })
-                )}
+                <AlertTriangle
+                  className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700"
+                  aria-hidden="true"
+                />
+                <span>
+                  Preselected {unmatchedPreselectedTables.length === 1 ? 'table' : 'tables'}{' '}
+                  <span className="font-mono font-semibold">
+                    {unmatchedPreselectedTables.join(', ')}
+                  </span>{' '}
+                  {unmatchedPreselectedTables.length === 1 ? 'is' : 'are'} no longer in the active
+                  policy version.
+                </span>
               </div>
             )}
 
@@ -2965,12 +3080,7 @@ function ClearDestinationModal({
         </div>
 
         <div className="px-5 py-3.5 bg-slate-50/80 border-t border-slate-100 flex items-center justify-end gap-2.5">
-          <OutlinedButton
-            type="button"
-            disabled={isSubmitting}
-            onClick={onClose}
-            className="rounded-full px-4 py-1.5 text-xs font-medium"
-          >
+          <OutlinedButton type="button" disabled={isSubmitting} onClick={onClose}>
             Cancel
           </OutlinedButton>
           <ActionButton
@@ -2981,7 +3091,6 @@ function ClearDestinationModal({
             preserveFocusWhenPending
             pendingLabel="Clearing…"
             data-testid="clear-destination-submit"
-            className="rounded-full px-4 py-1.5 text-xs font-semibold"
           >
             Clear Destination
           </ActionButton>
@@ -3186,9 +3295,9 @@ function RunOptionsModal({
       <form noValidate onSubmit={handleSubmit} className="p-5 space-y-4 text-xs">
         <div className="flex items-start justify-between gap-3">
           <div>
-            <h2 id="run-options-title" className="text-base font-semibold text-slate-900">
+            <Heading level="dialog" id="run-options-title">
               Run with Options
-            </h2>
+            </Heading>
             <p className="mt-0.5 text-xs text-slate-600">
               Configure optional run overrides for{' '}
               <span className="font-mono font-semibold">{pipeline.name}</span>.
@@ -3517,7 +3626,6 @@ function RunOptionsModal({
               type="button"
               disabled={isSubmitting}
               onClick={onClose}
-              className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
             >
               Cancel
             </OutlinedButton>
@@ -3529,7 +3637,6 @@ function RunOptionsModal({
               preserveFocusWhenPending
               pendingLabel="Starting…"
               icon={<Play className="h-3.5 w-3.5" aria-hidden="true" />}
-              className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
             >
               {showSelectiveSubmitLabel ? 'Start Selective Run' : 'Start Run'}
             </ActionButton>
@@ -4107,9 +4214,9 @@ function ClonePipelineModal({
       header={
         <div className="flex items-start justify-between gap-3 border-b border-slate-200 px-5 py-4">
           <div className="min-w-0">
-            <h2 id="clone-pipeline-title" className="text-base font-semibold text-slate-900">
+            <Heading level="dialog" id="clone-pipeline-title">
               Clone Pipeline
-            </h2>
+            </Heading>
             <p className="mt-0.5 text-xs text-slate-600">
               Duplicate <span className="font-mono font-semibold">{source.name}</span> with optional
               overrides.
@@ -4133,12 +4240,7 @@ function ClonePipelineModal({
       bodyClassName="px-5 py-4 space-y-4 text-xs"
       footer={
         <div className="flex items-center justify-end gap-2 border-t border-slate-200 px-5 py-3.5">
-          <OutlinedButton
-            type="button"
-            disabled={clonePipeline.isPending}
-            onClick={onClose}
-            className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
-          >
+          <OutlinedButton type="button" disabled={clonePipeline.isPending} onClick={onClose}>
             Cancel
           </OutlinedButton>
           <ActionButton
@@ -4156,7 +4258,6 @@ function ClonePipelineModal({
             pending={clonePipeline.isPending}
             preserveFocusWhenPending
             pendingLabel="Cloning…"
-            className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
           >
             Clone Pipeline
           </ActionButton>
@@ -4648,26 +4749,13 @@ function EditPipelineForm({
             disabled={update.isPending}
           />
           {requiresClearConfirmation && (
-            <div
-              role="alert"
-              data-testid="edit-pipeline-clear-schedules-warning"
-              className="rounded-md border border-amber-300 bg-amber-50 px-3 py-2.5 text-amber-950 space-y-2"
-            >
-              <p className="font-medium">
-                Switching to Manual only will delete all {initialScheduleCount} existing schedules
-                when you save.
-              </p>
-              <label className="inline-flex items-center gap-2 cursor-pointer text-[11px] font-medium text-amber-900">
-                <input
-                  type="checkbox"
-                  checked={confirmClearSchedules}
-                  disabled={update.isPending}
-                  onChange={(e) => setConfirmClearSchedules(e.target.checked)}
-                  className="h-3.5 w-3.5 rounded border border-amber-400 accent-amber-700 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-700"
-                />
-                Confirm deleting all {initialScheduleCount} schedules
-              </label>
-            </div>
+            <ClearSchedulesConfirmation
+              scheduleCount={initialScheduleCount}
+              checked={confirmClearSchedules}
+              disabled={update.isPending}
+              testId="edit-pipeline-clear-schedules-warning"
+              onCheckedChange={setConfirmClearSchedules}
+            />
           )}
         </div>
         <div className="sm:col-span-2">
@@ -4756,11 +4844,7 @@ function EditPipelineForm({
       <FormErrorSummary error={error} />
 
       <div className="flex items-center justify-end gap-2">
-        <OutlinedButton
-          disabled={update.isPending}
-          onClick={onDone}
-          className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
-        >
+        <OutlinedButton disabled={update.isPending} onClick={onDone}>
           Cancel
         </OutlinedButton>
         <ActionButton
@@ -4776,7 +4860,6 @@ function EditPipelineForm({
           pending={update.isPending}
           preserveFocusWhenPending
           pendingLabel="Saving…"
-          className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
         >
           Save Changes
         </ActionButton>
@@ -4864,6 +4947,130 @@ const ADDITIONAL_SCHEDULE_DEFAULT_CRONS = [
   '0 18 * * *',
   '0 2 * * *',
 ];
+
+interface PipelineScheduleSummaryEntry {
+  label: string | null;
+  cron: string;
+  timezone: string | null;
+  enabled: boolean;
+  next_run_at: string | null;
+}
+
+interface PipelineScheduleSummary {
+  entries: PipelineScheduleSummaryEntry[];
+  hasSchedules: boolean;
+  totalCount: number;
+  activeCount: number;
+  pausedCount: number;
+  hasEnabledSchedule: boolean;
+  primaryCron: string | null;
+  primaryTimezone: string | null;
+  nextRunAt: string | null;
+  nextRunTimezone: string | null;
+}
+
+function summarizePipelineSchedules(pipe: Pipeline): PipelineScheduleSummary {
+  const entries: PipelineScheduleSummaryEntry[] =
+    pipe.schedules && pipe.schedules.length > 0
+      ? pipe.schedules.map((entry) => ({
+          label: entry.label ?? null,
+          cron: entry.cron,
+          timezone: entry.timezone ?? null,
+          enabled: entry.enabled,
+          next_run_at: entry.next_run_at ?? null,
+        }))
+      : pipe.schedule_cron
+        ? [
+            {
+              label: null,
+              cron: pipe.schedule_cron,
+              timezone: pipe.schedule_timezone ?? null,
+              enabled: pipe.schedule_enabled,
+              next_run_at: pipe.next_run_at ?? null,
+            },
+          ]
+        : [];
+
+  const totalCount = entries.length;
+  const enabledEntries = entries.filter((entry) => entry.enabled);
+  const activeCount = enabledEntries.length;
+  const pausedCount = totalCount - activeCount;
+  const hasEnabledSchedule = activeCount > 0;
+
+  let earliestFiring: PipelineScheduleSummaryEntry | null = null;
+  let earliestMs = Number.POSITIVE_INFINITY;
+  for (const entry of enabledEntries) {
+    if (!entry.next_run_at) continue;
+    const parsedMs = Date.parse(entry.next_run_at);
+    if (Number.isFinite(parsedMs)) {
+      if (parsedMs < earliestMs) {
+        earliestMs = parsedMs;
+        earliestFiring = entry;
+      }
+    } else if (!earliestFiring || entry.next_run_at < (earliestFiring.next_run_at ?? '')) {
+      earliestFiring = entry;
+    }
+  }
+
+  const primaryEntry = earliestFiring ?? enabledEntries[0] ?? entries[0] ?? null;
+  const nextRunAt =
+    earliestFiring?.next_run_at ?? (hasEnabledSchedule ? (pipe.next_run_at ?? null) : null);
+  const nextRunTimezone = earliestFiring?.timezone ?? primaryEntry?.timezone ?? null;
+
+  return {
+    entries,
+    hasSchedules: totalCount > 0,
+    totalCount,
+    activeCount,
+    pausedCount,
+    hasEnabledSchedule,
+    primaryCron: primaryEntry?.cron ?? null,
+    primaryTimezone: primaryEntry?.timezone ?? null,
+    nextRunAt,
+    nextRunTimezone,
+  };
+}
+
+function ClearSchedulesConfirmation({
+  scheduleCount,
+  checked,
+  disabled,
+  testId,
+  onCheckedChange,
+}: {
+  scheduleCount: number;
+  checked: boolean;
+  disabled: boolean;
+  testId: string;
+  onCheckedChange: (checked: boolean) => void;
+}) {
+  const isPlural = scheduleCount !== 1;
+  return (
+    <div
+      role="alert"
+      data-testid={testId}
+      className="rounded-md border border-amber-300 bg-amber-50 px-3 py-2.5 text-amber-950 space-y-2"
+    >
+      <p className="font-medium">
+        Switching to Manual only will delete{' '}
+        {isPlural ? `all ${scheduleCount} existing schedules` : '1 existing schedule'} when you
+        save.
+      </p>
+      <label className="inline-flex items-center gap-2 cursor-pointer text-[11px] font-medium text-amber-900">
+        <input
+          type="checkbox"
+          checked={checked}
+          disabled={disabled}
+          onChange={(e) => onCheckedChange(e.target.checked)}
+          className="h-3.5 w-3.5 rounded border border-amber-400 accent-amber-700 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-700"
+        />
+        {isPlural
+          ? `Confirm deleting all ${scheduleCount} schedules`
+          : 'Confirm deleting 1 schedule'}
+      </label>
+    </div>
+  );
+}
 
 interface ScheduleRowDraft {
   key: string;
@@ -5115,7 +5322,7 @@ function MultiScheduleListEditor({
               ? `Maximum of ${MAX_PIPELINE_SCHEDULES} schedule configurations reached`
               : 'Add another schedule configuration'
           }
-          className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-semibold"
+          size="sm"
         >
           <Plus className="h-3 w-3" aria-hidden="true" />
           Add Configuration
@@ -5462,8 +5669,14 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
   const updateSchedule = useUpdatePipelineSchedule();
   const announce = useLiveAnnounce();
   const [error, setError] = useState<string | null>(null);
+  const [confirmClearSchedules, setConfirmClearSchedules] = useState(false);
+  const initialScheduleCount = useMemo(
+    () => summarizePipelineSchedules(pipeline).totalCount,
+    [pipeline],
+  );
   const {
     scheduleRows: rows,
+    setScheduleRows,
     expandedScheduleKey: expandedKey,
     setExpandedScheduleKey: setExpandedKey,
     currentSerializedSchedules: serializedSchedules,
@@ -5471,13 +5684,20 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
     firstInvalidRow,
     scheduleListError,
     hasInvalidCron,
-    handleUpdateScheduleRow,
+    activeConfigurationCount,
     handleAddScheduleRow,
     handleRemoveScheduleRow,
   } = useScheduleRowDrafts({
     pipeline,
+    onAdd: () => setConfirmClearSchedules(false),
+    onRemove: (nextRows) => {
+      if (evaluateScheduleRows(nextRows).activeConfigurationCount > 0) {
+        setConfirmClearSchedules(false);
+      }
+    },
     onMutate: () => setError(null),
   });
+  const requiresClearConfirmation = initialScheduleCount > 0 && activeConfigurationCount === 0;
   const [warnCountInput, setWarnCountInput] = useState(
     String(pipeline.failure_warning_count ?? 20),
   );
@@ -5615,7 +5835,19 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
   );
 
   const validationError = scheduleListError ?? guardrailError ?? retryPolicyError;
-  const canSave = !hasInvalidCron && validationError === null;
+  const canSave =
+    !hasInvalidCron &&
+    validationError === null &&
+    (!requiresClearConfirmation || confirmClearSchedules);
+
+  const handleUpdateRow = (key: string, updater: (row: ScheduleRowDraft) => ScheduleRowDraft) => {
+    const next = rows.map((row) => (row.key === key ? updater(row) : row));
+    setScheduleRows(next);
+    if (evaluateScheduleRows(next).activeConfigurationCount > 0) {
+      setConfirmClearSchedules(false);
+    }
+    setError(null);
+  };
 
   const handleSubmit = (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -5689,11 +5921,21 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
         rowEvaluations={rowEvaluations}
         expandedKey={expandedKey}
         onExpandedKeyChange={setExpandedKey}
-        onUpdateRow={handleUpdateScheduleRow}
+        onUpdateRow={handleUpdateRow}
         onAddRow={handleAddScheduleRow}
         onRemoveRow={handleRemoveScheduleRow}
         disabled={updateSchedule.isPending}
       />
+
+      {requiresClearConfirmation && (
+        <ClearSchedulesConfirmation
+          scheduleCount={initialScheduleCount}
+          checked={confirmClearSchedules}
+          disabled={updateSchedule.isPending}
+          testId="inline-schedule-clear-schedules-warning"
+          onCheckedChange={setConfirmClearSchedules}
+        />
+      )}
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 pt-2 border-t border-slate-200">
         <div className="rounded-md border border-slate-200 bg-white p-3 space-y-2.5">
@@ -5876,11 +6118,7 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
       <FormErrorSummary id={formErrorSummaryId} error={validationError ?? error} />
 
       <div className="flex flex-wrap items-center justify-end gap-2 pt-1 border-t border-slate-200">
-        <OutlinedButton
-          type="button"
-          onClick={onClose}
-          className="rounded-full px-3 py-1.5 text-xs font-semibold"
-        >
+        <OutlinedButton type="button" onClick={onClose}>
           Cancel
         </OutlinedButton>
         <ActionButton
@@ -5889,7 +6127,6 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
           pending={updateSchedule.isPending}
           preserveFocusWhenPending
           pendingLabel="Saving…"
-          className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
         >
           Save Schedule
         </ActionButton>
@@ -5940,9 +6177,19 @@ function CreatePipelineForm({
       setSelectedVersion(null);
     }
   }
-  const [scheduleMode, setScheduleMode] = useState<ScheduleMode>('manual');
-  const [cron, setCron] = useState('');
-  const [scheduleTimezone, setScheduleTimezone] = useState('UTC');
+  const nextScheduleRowKeyRef = useRef(1);
+  const [scheduleRows, setScheduleRows] = useState<ScheduleRowDraft[]>(() => [
+    {
+      key: 'schedule-init-0',
+      id: null,
+      label: '',
+      mode: 'manual',
+      cron: '',
+      timezone: 'UTC',
+      enabled: true,
+    },
+  ]);
+  const [expandedScheduleKey, setExpandedScheduleKey] = useState<string | null>('schedule-init-0');
   const [driftPolicy, setDriftPolicy] = useState<DriftPolicy | ''>('');
   const [preRunFreshnessEnabledOverride, setPreRunFreshnessEnabledOverride] = useState<
     boolean | null
@@ -6018,17 +6265,73 @@ function CreatePipelineForm({
     !approvedVersionsQuery.error &&
     approvedVersions.length === 0;
 
-  const { trimmedCron, isCronInvalid } = validateScheduleCron(scheduleMode, cron, scheduleTimezone);
+  const { rowEvaluations, firstInvalidRow, scheduleListError, hasInvalidCron } = useMemo(
+    () => evaluateScheduleRows(scheduleRows),
+    [scheduleRows],
+  );
+  const currentSerializedSchedules = useMemo(
+    () => serializeScheduleRows(rowEvaluations),
+    [rowEvaluations],
+  );
+  const isScheduleInvalid = hasInvalidCron || scheduleListError !== null;
+  const hasAnyScheduledRow = scheduleRows.some((row) => row.mode !== 'manual');
+
+  const handleUpdateScheduleRow = (
+    key: string,
+    updater: (row: ScheduleRowDraft) => ScheduleRowDraft,
+  ) => {
+    setScheduleRows((prev) => prev.map((row) => (row.key === key ? updater(row) : row)));
+    setError(null);
+  };
+
+  const handleAddScheduleRow = (): string | null => {
+    if (scheduleRows.length >= MAX_PIPELINE_SCHEDULES) return null;
+    const newKey = `schedule-new-${nextScheduleRowKeyRef.current++}`;
+    const defaultCron = pickNextScheduleDefaultCron(scheduleRows);
+    setScheduleRows((prev) => [
+      ...prev,
+      {
+        key: newKey,
+        id: null,
+        label: '',
+        mode: 'scheduled',
+        cron: defaultCron,
+        timezone: 'UTC',
+        enabled: true,
+      },
+    ]);
+    setExpandedScheduleKey(newKey);
+    setError(null);
+    return newKey;
+  };
+
+  const handleRemoveScheduleRow = (key: string) => {
+    const next = scheduleRows.filter((row) => row.key !== key);
+    setScheduleRows(next);
+    if (expandedScheduleKey === key) {
+      setExpandedScheduleKey(next.at(-1)?.key ?? null);
+    }
+    setError(null);
+  };
 
   const submit = (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (isScheduleInvalid && firstInvalidRow && expandedScheduleKey !== firstInvalidRow.row.key) {
+      flushSync(() => {
+        setExpandedScheduleKey(firstInvalidRow.row.key);
+      });
+    }
     if (
       !validatePipelineFormSubmission({
         name,
         setNameError,
         nameFieldId: 'create-pipeline-name',
-        isCronInvalid,
-        cronFieldId: 'create-pipeline-schedule-cron',
+        isCronInvalid: isScheduleInvalid,
+        cronFieldId: firstInvalidRow
+          ? firstInvalidRow.row.mode === 'scheduled'
+            ? `create-pipeline-schedule-preset-${firstInvalidRow.row.key}`
+            : `create-pipeline-schedule-cron-${firstInvalidRow.row.key}`
+          : 'create-pipeline-schedule-cron',
         namingValidation,
         namingFormatFieldId: 'create-pipeline-namespace-format',
         namingPrefixFieldId: 'create-pipeline-table-prefix',
@@ -6053,6 +6356,8 @@ function CreatePipelineForm({
       return;
     }
     setError(null);
+    const primaryProjected =
+      currentSerializedSchedules.find((s) => s.enabled) ?? currentSerializedSchedules[0] ?? null;
     create.mutate(
       {
         name: name.trim(),
@@ -6062,11 +6367,13 @@ function CreatePipelineForm({
         sink_id: policy.sink_id,
         target_mode: policy.target_mode,
         ...(driftPolicy ? { drift_policy: driftPolicy } : {}),
-        pre_run_freshness_check_enabled:
-          scheduleMode === 'manual' ? false : effectivePreRunFreshnessEnabled,
+        pre_run_freshness_check_enabled: hasAnyScheduledRow
+          ? effectivePreRunFreshnessEnabled
+          : false,
         pre_run_freshness_limit_secs: preRunFreshnessLimitSecs,
-        schedule_cron: trimmedCron || null,
-        schedule_timezone: serializeScheduleTimezone(scheduleMode, scheduleTimezone),
+        schedules: currentSerializedSchedules,
+        schedule_cron: primaryProjected ? primaryProjected.cron : null,
+        schedule_timezone: primaryProjected ? (primaryProjected.timezone ?? null) : null,
         ...(effectiveNamingMode ? { destination_namespace_mode: effectiveNamingMode } : {}),
         destination_namespace_format:
           effectiveNamingMode === 'custom' ? namingDraft.format.trim() || null : null,
@@ -6221,29 +6528,22 @@ function CreatePipelineForm({
         </p>
       </div>
       <div className="sm:col-span-2">
-        <ScheduleEditorFields
-          cronFieldId="create-pipeline-schedule-cron"
-          mode={scheduleMode}
-          cron={cron}
-          timezone={scheduleTimezone}
-          onModeChange={(nextMode) => {
-            setScheduleMode(nextMode);
-            setError(null);
-          }}
-          onCronChange={(nextCron) => {
-            setCron(nextCron);
-            setError(null);
-          }}
-          onTimezoneChange={(nextTimezone) => {
-            setScheduleTimezone(nextTimezone);
-            setError(null);
-          }}
+        <MultiScheduleListEditor
+          idPrefix="create-pipeline-schedule"
+          rows={scheduleRows}
+          rowEvaluations={rowEvaluations}
+          expandedKey={expandedScheduleKey}
+          onExpandedKeyChange={setExpandedScheduleKey}
+          onUpdateRow={handleUpdateScheduleRow}
+          onAddRow={handleAddScheduleRow}
+          onRemoveRow={handleRemoveScheduleRow}
+          disabled={create.isPending}
         />
       </div>
       <div className="sm:col-span-2">
         <PreRunFreshnessFields
           idPrefix="create-pipeline"
-          isScheduled={scheduleMode !== 'manual'}
+          isScheduled={hasAnyScheduledRow}
           enabled={effectivePreRunFreshnessEnabled}
           limitSecs={preRunFreshnessLimitSecs}
           onEnabledChange={setPreRunFreshnessEnabledOverride}
@@ -6273,7 +6573,7 @@ function CreatePipelineForm({
                     onClick={() =>
                       onNavigate({ screen: 'policies', params: { policyId: policy.id } })
                     }
-                    className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-semibold"
+                    size="sm"
                   >
                     Open Policy Editor
                   </OutlinedButton>
@@ -6282,7 +6582,7 @@ function CreatePipelineForm({
                     onClick={() =>
                       onNavigate({ screen: 'approvals', params: { policyId: policy.id } })
                     }
-                    className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-semibold"
+                    size="sm"
                   >
                     Open Approvals
                   </OutlinedButton>
@@ -6298,7 +6598,7 @@ function CreatePipelineForm({
                       onSelectScreen?.('users');
                     }
                   }}
-                  className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-semibold"
+                  size="sm"
                 >
                   Open Users &amp; Access
                 </OutlinedButton>
@@ -6393,12 +6693,11 @@ function CreatePipelineForm({
             approvedVersionsQuery.isLoading ||
             Boolean(approvedVersionsQuery.error) ||
             effectiveVersion === null ||
-            isCronInvalid ||
+            isScheduleInvalid ||
             !namingValidation.isValid
           }
           pending={create.isPending}
           pendingLabel="Creating…"
-          className="rounded-full px-3 py-1.5 text-xs font-semibold"
         >
           Create Pipeline
         </ActionButton>
@@ -6587,7 +6886,7 @@ const RunPartitionRow = memo(function RunPartitionRow({
             pendingLabel="Retrying…"
             onClick={() => onRetryPartition(p.partition_id)}
             aria-label={display.retryAriaLabel}
-            className="rounded-full px-2.5 py-1 text-xs font-semibold"
+            size="sm"
           >
             {display.retryButtonLabel}
           </ActionButton>
@@ -7132,6 +7431,12 @@ interface RunDetailProps {
       initialSnapshotId?: string | null;
     },
   ) => void;
+  onOpenClearDestination: (
+    pipeline: Pipeline,
+    options?: {
+      initialSelectedTables?: readonly string[];
+    },
+  ) => void;
   copiedId: string | null;
   onCopyValue: (value: string) => void;
   onCopyId: (runId: string) => void;
@@ -7143,6 +7448,7 @@ function RunDetail({
   canExecute,
   onRunStarted,
   onOpenRunOptions,
+  onOpenClearDestination,
   copiedId,
   onCopyValue,
   onCopyId,
@@ -7342,9 +7648,12 @@ function RunDetail({
   const isLinkCopied = copiedId === runLinkUrl;
 
   const rerunSelectedTables = getStrictSubsetSelectedTables(run);
+  const parentPipeline = run.pipeline_id
+    ? pipelines.find((p) => p.id === run.pipeline_id)
+    : undefined;
 
   const handleRerun = () => {
-    if (!canExecute || !run.pipeline_id || rerun.isPending) return;
+    if (run.clear_only || !canExecute || !run.pipeline_id || rerun.isPending) return;
     setRerunError(null);
     const body: StartRunRequest = {};
     if (run.snapshot_id) {
@@ -7364,7 +7673,6 @@ function RunDetail({
         },
         onError: (err) => {
           if (rerunSelectedTables && isUnknownSelectedTableError(err)) {
-            const parentPipeline = pipelines.find((p) => p.id === run.pipeline_id);
             if (parentPipeline) {
               onOpenRunOptions(parentPipeline, {
                 initialSelectedTables: rerunSelectedTables,
@@ -7377,6 +7685,13 @@ function RunDetail({
         },
       },
     );
+  };
+
+  const handleRetryClear = () => {
+    if (!canExecute || !parentPipeline) return;
+    onOpenClearDestination(parentPipeline, {
+      initialSelectedTables: rerunSelectedTables ?? undefined,
+    });
   };
 
   const handleRetryAllFailed = () => {
@@ -7482,10 +7797,7 @@ function RunDetail({
                 </span>
               );
             })()}
-            <OutlinedButton
-              onClick={() => onCopyId(run.id)}
-              className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-semibold"
-            >
+            <OutlinedButton onClick={() => onCopyId(run.id)} size="sm">
               {isCopied ? (
                 <>
                   <Check className="h-3 w-3 text-emerald-700" aria-hidden="true" />
@@ -7504,9 +7816,8 @@ function RunDetail({
                 onCopyValue(runLinkUrl);
                 announce(`Copied link to run ${run.id}`);
               }}
-              className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-semibold ${
-                isLinkCopied ? 'bg-indigo-50 text-indigo-800' : ''
-              }`}
+              size="sm"
+              className={`${isLinkCopied ? 'bg-indigo-50 text-indigo-800' : ''}`}
             >
               {isLinkCopied ? (
                 <>
@@ -7527,7 +7838,7 @@ function RunDetail({
               preserveFocusWhenPending
               onClick={handleDownloadLogs}
               icon={<Download className="h-3 w-3 shrink-0" aria-hidden="true" />}
-              className="rounded-full px-2.5 py-1 text-xs font-semibold"
+              size="sm"
             >
               Download Logs
             </ActionButton>
@@ -7558,29 +7869,50 @@ function RunDetail({
                 </>
               )}
             </span>
-            {canRerunStatus && (
-              <ActionButton
-                tone={canRetryFailed ? 'outlined' : 'primary'}
-                disabled={!canExecute || !run.pipeline_id}
-                disabledReason={
-                  !run.pipeline_id
-                    ? 'Cannot re-run because the parent pipeline was deleted.'
-                    : !canExecute
-                      ? 'Re-running a pipeline requires the Operator or Admin role.'
-                      : undefined
-                }
-                pending={rerun.isPending}
-                preserveFocusWhenPending
-                pendingLabel="Starting…"
-                onClick={handleRerun}
-                icon={<RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />}
-                className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
-              >
-                {rerunSelectedTables
-                  ? `Re-run Selected Tables (${rerunSelectedTables.length})`
-                  : 'Re-run Pipeline'}
-              </ActionButton>
-            )}
+            {canRerunStatus &&
+              (run.clear_only ? (
+                <ActionButton
+                  tone="danger"
+                  disabled={!canExecute || !run.pipeline_id || !parentPipeline}
+                  disabledReason={
+                    !run.pipeline_id || !parentPipeline
+                      ? 'Cannot retry clearing because the parent pipeline was deleted.'
+                      : !canExecute
+                        ? 'Clearing destination tables requires the Operator or Admin role.'
+                        : undefined
+                  }
+                  onClick={handleRetryClear}
+                  icon={<Eraser className="h-3.5 w-3.5" aria-hidden="true" />}
+                  data-testid="run-detail-retry-clear-btn"
+                  size="sm"
+                >
+                  {rerunSelectedTables
+                    ? `Retry Clear Selected Tables (${rerunSelectedTables.length})`
+                    : 'Retry Clear Destination'}
+                </ActionButton>
+              ) : (
+                <ActionButton
+                  tone={canRetryFailed ? 'outlined' : 'primary'}
+                  disabled={!canExecute || !run.pipeline_id}
+                  disabledReason={
+                    !run.pipeline_id
+                      ? 'Cannot re-run because the parent pipeline was deleted.'
+                      : !canExecute
+                        ? 'Re-running a pipeline requires the Operator or Admin role.'
+                        : undefined
+                  }
+                  pending={rerun.isPending}
+                  preserveFocusWhenPending
+                  pendingLabel="Starting…"
+                  onClick={handleRerun}
+                  icon={<RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />}
+                  size="sm"
+                >
+                  {rerunSelectedTables
+                    ? `Re-run Selected Tables (${rerunSelectedTables.length})`
+                    : 'Re-run Pipeline'}
+                </ActionButton>
+              ))}
             {canRetryFailed && (
               <ActionButton
                 tone="primary"
@@ -7598,7 +7930,6 @@ function RunDetail({
                 pendingLabel="Retrying…"
                 onClick={handleRetryAllFailed}
                 icon={<RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />}
-                className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
               >
                 Retry Failed Partitions ({failedPartitionsCount})
               </ActionButton>
@@ -7940,7 +8271,7 @@ function RunDetail({
                                           handleRetryTable(table.tableKey, tableFailedIds)
                                         }
                                         aria-label={`Retry table ${table.tableKey}`}
-                                        className="rounded-full px-2.5 py-1 text-xs font-semibold"
+                                        size="sm"
                                       >
                                         Retry table
                                       </ActionButton>
@@ -7967,7 +8298,7 @@ function RunDetail({
                                               }
                                             }}
                                             aria-label={`Refresh table ${table.tableKey}`}
-                                            className="rounded-full px-2.5 py-1 text-xs font-semibold"
+                                            size="sm"
                                           >
                                             Refresh table
                                           </ActionButton>
@@ -8115,7 +8446,7 @@ function RunDetail({
                                                             )
                                                           }
                                                           aria-label={display.retryAriaLabel}
-                                                          className="rounded-full px-2.5 py-1 text-xs font-semibold"
+                                                          size="sm"
                                                         >
                                                           {display.retryButtonLabel}
                                                         </ActionButton>
@@ -8282,7 +8613,7 @@ function RunDetail({
                       'text/csv; charset=utf-8',
                     )
                   }
-                  className="inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-semibold"
+                  size="sm"
                 >
                   <Download className="h-3.5 w-3.5" aria-hidden="true" />
                   Export CSV
@@ -8295,15 +8626,12 @@ function RunDetail({
                       'application/json; charset=utf-8',
                     )
                   }
-                  className="inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-semibold"
+                  size="sm"
                 >
                   <Download className="h-3.5 w-3.5" aria-hidden="true" />
                   Export JSON
                 </OutlinedButton>
-                <OutlinedButton
-                  onClick={handlePrintPdf}
-                  className="inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-semibold"
-                >
+                <OutlinedButton onClick={handlePrintPdf} size="sm">
                   <Printer className="h-3.5 w-3.5" aria-hidden="true" />
                   Print PDF
                 </OutlinedButton>
@@ -8413,7 +8741,7 @@ function RunDetail({
                       'text/csv; charset=utf-8',
                     )
                   }
-                  className="inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-semibold"
+                  size="sm"
                 >
                   <Download className="h-3.5 w-3.5" aria-hidden="true" />
                   Export CSV
@@ -8426,7 +8754,7 @@ function RunDetail({
                       'application/json; charset=utf-8',
                     )
                   }
-                  className="inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-semibold"
+                  size="sm"
                 >
                   <Download className="h-3.5 w-3.5" aria-hidden="true" />
                   Export JSON
@@ -8896,11 +9224,7 @@ const JobLogPanel = memo(function JobLogPanel({ run }: JobLogPanelProps) {
 
           {showPaginationFooter && (
             <div className="flex flex-col items-center justify-center gap-1.5 pt-1">
-              <OutlinedButton
-                disabled={loadingMore}
-                onClick={() => void handleLoadMore()}
-                className="rounded-full px-4 py-1.5 text-xs font-semibold"
-              >
+              <OutlinedButton disabled={loadingMore} onClick={() => void handleLoadMore()}>
                 {loadingMore
                   ? hasKnownMoreLogs
                     ? 'Loading more…'

@@ -661,6 +661,8 @@ pub enum WsServerFrame {
         user_id: Uuid,
         /// Unique server-side WebSocket connection UUID.
         connection_id: Uuid,
+        /// Freshly resolved user profile at authentication time.
+        user: UserProfile,
     },
     /// Real-time domain mutation event filtered for the subscriber's permissions.
     Event {
@@ -1655,6 +1657,7 @@ async fn handle_ws_connection(
         &WsServerFrame::Authenticated {
             user_id: current_user.id(),
             connection_id,
+            user: current_user.profile.clone(),
         },
     )
     .await
@@ -1792,6 +1795,7 @@ async fn handle_ws_connection(
                                             &WsServerFrame::Authenticated {
                                                 user_id: current_user.id(),
                                                 connection_id,
+                                                user: current_user.profile.clone(),
                                             },
                                         )
                                         .await
@@ -2458,5 +2462,39 @@ mod tests {
         let alert = filtered_rx.try_recv().expect("RunFailed must be enqueued");
         assert_eq!(alert.kind, RealtimeEventKind::RunFailed);
         assert!(filtered_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn authenticated_frame_serializes_fresh_user_profile() {
+        let auth_user = user_with_permissions(vec![
+            Permission::CatalogRead,
+            Permission::AuditRead,
+            Permission::PipelinesManage,
+        ]);
+        let connection_id = Uuid::new_v4();
+        let frame = WsServerFrame::Authenticated {
+            user_id: auth_user.id(),
+            connection_id,
+            user: auth_user.profile.clone(),
+        };
+
+        let json = serde_json::to_string(&frame).expect("serialize Authenticated frame");
+        let parsed: WsServerFrame =
+            serde_json::from_str(&json).expect("deserialize Authenticated frame");
+        match parsed {
+            WsServerFrame::Authenticated {
+                user_id,
+                connection_id: parsed_conn_id,
+                user,
+            } => {
+                assert_eq!(user_id, auth_user.id());
+                assert_eq!(parsed_conn_id, connection_id);
+                assert_eq!(user.id, auth_user.profile.id);
+                assert_eq!(user.username, auth_user.profile.username);
+                assert_eq!(user.roles, auth_user.profile.roles);
+                assert_eq!(user.permissions, auth_user.profile.permissions);
+            }
+            other => panic!("expected Authenticated frame, got {other:?}"),
+        }
     }
 }

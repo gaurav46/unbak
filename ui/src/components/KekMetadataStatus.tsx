@@ -1,0 +1,172 @@
+import { AlertCircle, RefreshCw } from 'lucide-react';
+import { errorMessage } from '../api/client';
+import { OutlinedButton } from './FormControls';
+
+interface KekMetadataStatusBaseProps {
+  activeKekId: string;
+  isLoading: boolean;
+  isError: boolean;
+  isFetching: boolean;
+  error: unknown;
+  onRetry: () => void;
+}
+
+interface RotateKekMetadataStatusProps extends KekMetadataStatusBaseProps {
+  variant: 'rotate';
+  currentKekId: string;
+  showUseActiveKek: boolean;
+  onUseActiveKek: () => void;
+}
+
+interface CreateKekMetadataStatusProps extends KekMetadataStatusBaseProps {
+  variant: 'create';
+}
+
+type KekMetadataStatusProps = RotateKekMetadataStatusProps | CreateKekMetadataStatusProps;
+
+function KekErrorAlert({
+  error,
+  isFetching,
+  onRetry,
+  guidance,
+}: {
+  error: unknown;
+  isFetching: boolean;
+  onRetry: () => void;
+  guidance: string;
+}) {
+  const detail = error ? errorMessage(error) : null;
+  return (
+    <div
+      role="alert"
+      className="flex flex-wrap items-center justify-between gap-2.5 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800"
+    >
+      <div className="flex min-w-0 flex-1 items-start gap-2">
+        <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-700" aria-hidden="true" />
+        <p className="min-w-0 leading-relaxed">
+          Could not load server active KEK metadata
+          {detail ? ` (${detail})` : ''}. {guidance}
+        </p>
+      </div>
+      <OutlinedButton
+        type="button"
+        disabled={isFetching}
+        onClick={onRetry}
+        size="sm"
+        className="shrink-0 bg-white text-slate-800 hover:bg-slate-50"
+      >
+        <RefreshCw className={`h-3 w-3 ${isFetching ? 'animate-spin' : ''}`} aria-hidden="true" />
+        <span>{isFetching ? 'Retrying…' : 'Retry'}</span>
+      </OutlinedButton>
+    </div>
+  );
+}
+
+/**
+ * Shared inline status display for `useKeyMetadata` in Rotate Key and Create Secret dialogs.
+ * Renders explicit loading, ready, and error states with a Retry action while never blocking
+ * manual KEK ID entry.
+ */
+export function KekMetadataStatus(props: KekMetadataStatusProps) {
+  const { activeKekId, isLoading, isError, isFetching, error, onRetry } = props;
+
+  if (props.variant === 'create') {
+    if (isError) {
+      return (
+        <div className="mt-2">
+          <KekErrorAlert
+            error={error}
+            isFetching={isFetching}
+            onRetry={onRetry}
+            guidance="Retry, enter a KEK ID manually, or leave blank to use the server active KEK."
+          />
+        </div>
+      );
+    }
+
+    if (isLoading) {
+      return (
+        <p role="status" className="mt-1 text-[11px] text-slate-500">
+          Loading server active KEK… Leave blank to use the server active KEK.
+        </p>
+      );
+    }
+
+    return (
+      <p className="mt-1 text-[11px] text-slate-500">
+        {activeKekId ? (
+          <>
+            Server active KEK: <span className="font-mono">{activeKekId}</span>. Leave blank to use
+            the active KEK.
+          </>
+        ) : (
+          'Leave blank to use the server active KEK.'
+        )}
+      </p>
+    );
+  }
+
+  const { currentKekId, showUseActiveKek, onUseActiveKek } = props;
+
+  return (
+    <div className="space-y-2.5 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <dl className="flex flex-wrap items-center gap-x-4 gap-y-1">
+          <div>
+            <dt className="text-[11px] text-slate-500">Current KEK</dt>
+            <dd className="break-all font-mono font-medium text-slate-900">{currentKekId}</dd>
+          </div>
+          <div>
+            <dt className="text-[11px] text-slate-500">Server active KEK</dt>
+            {isError ? (
+              <dd className="font-medium text-rose-700">Load failed</dd>
+            ) : isLoading ? (
+              <dd role="status" className="font-mono font-medium text-slate-600">
+                Loading…
+              </dd>
+            ) : (
+              <dd className="break-all font-mono font-medium text-slate-900">
+                {activeKekId || 'Unavailable'}
+              </dd>
+            )}
+          </div>
+        </dl>
+
+        {!isError && !isLoading && (
+          <div className="flex flex-wrap items-center gap-1.5">
+            {activeKekId && (
+              <span
+                className={`inline-flex rounded-full border px-2 py-0.5 text-[11px] font-medium whitespace-nowrap ${
+                  currentKekId === activeKekId
+                    ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                    : 'border-indigo-200 bg-indigo-50 text-indigo-800'
+                }`}
+              >
+                {currentKekId === activeKekId ? 'Already on active KEK' : 'Active KEK available'}
+              </span>
+            )}
+            {showUseActiveKek && (
+              <OutlinedButton
+                tone="primary"
+                onClick={onUseActiveKek}
+                size="sm"
+                className="whitespace-nowrap"
+              >
+                Use active KEK
+              </OutlinedButton>
+            )}
+          </div>
+        )}
+      </div>
+
+      {isError && (
+        <KekErrorAlert
+          error={error}
+          isFetching={isFetching}
+          onRetry={onRetry}
+          guidance="Retry or enter a target KEK ID manually."
+        />
+      )}
+    </div>
+  );
+}

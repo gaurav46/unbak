@@ -11,6 +11,7 @@ import {
   OutlinedButton,
   TextInput,
   focusFieldById,
+  Heading,
 } from './FormControls';
 import { ModalDialog } from './ModalDialog';
 import { PqcKeyStatusBanner, isServerDisconnectError, usePqcKeyStatus } from './PqcKeyStatusBanner';
@@ -162,9 +163,9 @@ function ChangePasswordDialogContent({
               <KeyRound className="h-4 w-4" aria-hidden="true" />
             </div>
             <div className="min-w-0">
-              <h2 id={titleId} className="text-base font-semibold text-slate-900 leading-snug">
+              <Heading level="dialog" id={titleId}>
                 Change password
-              </h2>
+              </Heading>
               <p className="text-xs text-slate-500 mt-0.5 truncate">
                 Update your local password for{' '}
                 <span className="font-medium text-slate-700">{user?.username}</span>
@@ -190,11 +191,7 @@ function ChangePasswordDialogContent({
       bodyClassName="px-6 py-5 space-y-4"
       footer={
         <div className="px-6 py-3.5 border-t border-slate-200 flex items-center justify-end gap-2.5">
-          <OutlinedButton
-            disabled={pending}
-            onClick={onClose}
-            className="px-4 py-2 rounded-full text-xs font-medium"
-          >
+          <OutlinedButton disabled={pending} onClick={onClose}>
             Cancel
           </OutlinedButton>
           <ActionButton
@@ -203,7 +200,7 @@ function ChangePasswordDialogContent({
             pending={pending}
             pendingLabel="Updating…"
             disabled={!canSubmit || (submitted && hasValidationErrors)}
-            className="px-4 py-2 rounded-full text-xs font-medium shadow-sm"
+            className="shadow-sm"
           >
             Update password
           </ActionButton>

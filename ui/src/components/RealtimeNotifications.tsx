@@ -9,6 +9,7 @@ import {
   CheckCircle2,
   Info,
   Radio,
+  RefreshCw,
   Settings2,
   Trash2,
   WifiOff,
@@ -18,6 +19,7 @@ import type { EventSeverity, RealtimeEvent } from '../api/types';
 import {
   useRealtimeConnection,
   useRealtimeFeed,
+  useRealtimeRefresh,
   useRealtimeRetry,
   useRealtimeToasts,
 } from '../context/RealtimeContext';
@@ -84,6 +86,10 @@ function connectionStatusLabel(state: RealtimeConnectionState): string {
   switch (state) {
     case 'connected':
       return 'Connected';
+    case 'syncing':
+      return 'Syncing…';
+    case 'sync_failed':
+      return 'Sync incomplete';
     case 'connecting':
       return 'Connecting…';
     case 'reconnecting':
@@ -108,6 +114,21 @@ function emptyStateContent(state: RealtimeConnectionState): {
         description: 'Connected and listening for live updates across all screens.',
         iconWrapperClass: 'border-emerald-200 bg-emerald-50 text-emerald-600',
         Icon: Radio,
+      };
+    case 'syncing':
+      return {
+        title: 'Syncing after reconnect…',
+        description: 'Refreshing active views and permissions in the background.',
+        iconWrapperClass: 'border-indigo-200 bg-indigo-50 text-indigo-600',
+        Icon: RefreshCw,
+      };
+    case 'sync_failed':
+      return {
+        title: 'Sync incomplete',
+        description:
+          'Live updates are connected, but some views or permissions failed to refresh. Refresh now without signing out.',
+        iconWrapperClass: 'border-amber-200 bg-amber-50 text-amber-600',
+        Icon: AlertTriangle,
       };
     case 'connecting':
     case 'reconnecting':
@@ -184,6 +205,7 @@ export function RealtimeHeaderControls({
   const { feed, unreadCount, persistToasts, markRead, markAllRead, clearFeed, setPersistToasts } =
     useRealtimeFeed();
   const retryConnection = useRealtimeRetry();
+  const refreshWorkspace = useRealtimeRefresh();
   const [open, setOpen] = useState(false);
   const [alignLeft, setAlignLeft] = useState(false);
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -225,10 +247,13 @@ export function RealtimeHeaderControls({
   }, [open]);
 
   const isLive = connectionState === 'connected';
+  const isSyncing = connectionState === 'syncing';
+  const isSyncFailed = connectionState === 'sync_failed';
   const isBlocked = connectionState === 'blocked';
   const isDisconnected = connectionState === 'disconnected';
   const isReconnecting = connectionState === 'reconnecting' || connectionState === 'connecting';
   const statusLabel = connectionStatusLabel(connectionState);
+  const popoverStatusLabel = isSyncing ? 'Syncing after reconnect' : statusLabel;
   const headerBadgeLabel = isLive ? 'Live Sync' : isBlocked ? 'Sync blocked' : statusLabel;
   const emptyState = emptyStateContent(connectionState);
   const EmptyStateIcon = emptyState.Icon;
@@ -244,6 +269,13 @@ export function RealtimeHeaderControls({
 
   const armRetryFocusRestore = useDismissFocusRestore({
     isVisible: open && (isBlocked || isDisconnected),
+    returnFocusRef: closeButtonRef,
+    fallbackRef: dialogRef,
+    fallbackToMainContent: false,
+  });
+
+  const armRefreshFocusRestore = useDismissFocusRestore({
+    isVisible: open && (isSyncing || isSyncFailed),
     returnFocusRef: closeButtonRef,
     fallbackRef: dialogRef,
     fallbackToMainContent: false,
@@ -306,6 +338,11 @@ export function RealtimeHeaderControls({
     retryConnection();
   };
 
+  const handleRefreshWorkspace = () => {
+    armRefreshFocusRestore();
+    void refreshWorkspace();
+  };
+
   const handleClearFeed = () => {
     clearFeed();
     closeButtonRef.current?.focus();
@@ -320,15 +357,21 @@ export function RealtimeHeaderControls({
         className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-semibold whitespace-nowrap ${
           isLive
             ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
-            : isBlocked
-              ? 'border-rose-200 bg-rose-50 text-rose-700'
-              : isReconnecting
-                ? 'border-amber-200 bg-amber-50 text-amber-800'
-                : 'border-slate-200 bg-slate-100 text-slate-600'
+            : isSyncing
+              ? 'border-indigo-200 bg-indigo-50 text-indigo-800'
+              : isBlocked
+                ? 'border-rose-200 bg-rose-50 text-rose-700'
+                : isReconnecting || isSyncFailed
+                  ? 'border-amber-200 bg-amber-50 text-amber-800'
+                  : 'border-slate-200 bg-slate-100 text-slate-600'
         }`}
       >
         {isLive ? (
           <Radio className="h-3.5 w-3.5 text-emerald-600" aria-hidden="true" />
+        ) : isSyncing ? (
+          <RefreshCw className="h-3.5 w-3.5 animate-spin text-indigo-600" aria-hidden="true" />
+        ) : isSyncFailed ? (
+          <AlertTriangle className="h-3.5 w-3.5 text-amber-600" aria-hidden="true" />
         ) : (
           <WifiOff
             className={`h-3.5 w-3.5 ${isBlocked ? 'text-rose-600' : ''}`}
@@ -337,7 +380,17 @@ export function RealtimeHeaderControls({
         )}
         <span className="hidden md:inline">{headerBadgeLabel}</span>
         <span className="md:hidden">
-          {isLive ? 'Live' : isBlocked ? 'Blocked' : isReconnecting ? 'Sync…' : 'Off'}
+          {isLive
+            ? 'Live'
+            : isSyncing
+              ? 'Syncing…'
+              : isSyncFailed
+                ? 'Stale'
+                : isBlocked
+                  ? 'Blocked'
+                  : isReconnecting
+                    ? 'Sync…'
+                    : 'Off'}
         </span>
       </span>
 
@@ -390,7 +443,7 @@ export function RealtimeHeaderControls({
                   </span>
                 )}
               </div>
-              <div className="text-[11px] text-slate-500">Live Sync · {statusLabel}</div>
+              <div className="text-[11px] text-slate-500">Live Sync · {popoverStatusLabel}</div>
             </div>
             <div className="flex items-center gap-1.5">
               <button
@@ -445,6 +498,25 @@ export function RealtimeHeaderControls({
             </div>
           </div>
 
+          {isSyncing && (
+            <div className="flex items-center justify-between gap-2 border-b border-indigo-100 bg-indigo-50/70 px-4 py-2.5 text-xs">
+              <div className="flex items-center gap-2 font-medium text-indigo-800">
+                <RefreshCw
+                  className="h-3.5 w-3.5 shrink-0 animate-spin text-indigo-600"
+                  aria-hidden="true"
+                />
+                <span>Refreshing active views and permissions…</span>
+              </div>
+              <button
+                type="button"
+                onClick={handleRefreshWorkspace}
+                className="shrink-0 rounded-md border border-indigo-300 bg-white px-2.5 py-1 text-[11px] font-medium text-indigo-800 hover:bg-indigo-50 transition-colors"
+              >
+                Refresh now
+              </button>
+            </div>
+          )}
+
           <ScrollableRegion
             axis="y"
             ariaLabel="Live activity feed"
@@ -455,7 +527,10 @@ export function RealtimeHeaderControls({
                 <div
                   className={`mb-3.5 flex h-11 w-11 items-center justify-center rounded-full border ${emptyState.iconWrapperClass}`}
                 >
-                  <EmptyStateIcon className="h-5 w-5" aria-hidden="true" />
+                  <EmptyStateIcon
+                    className={`h-5 w-5 ${isSyncing ? 'animate-spin' : ''}`}
+                    aria-hidden="true"
+                  />
                 </div>
                 <p className="text-sm font-semibold text-slate-900">{emptyState.title}</p>
                 <p className="mt-1.5 max-w-[300px] text-xs leading-relaxed text-slate-500">
@@ -466,6 +541,16 @@ export function RealtimeHeaderControls({
                     <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" aria-hidden="true" />
                     <span>REST API reachable</span>
                   </p>
+                )}
+                {isSyncFailed && (
+                  <button
+                    type="button"
+                    onClick={handleRefreshWorkspace}
+                    className="mt-4 inline-flex items-center justify-center gap-1.5 rounded-lg bg-primary px-4 py-2 text-xs font-semibold text-on-primary hover:bg-indigo-700 transition-colors"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                    Refresh now
+                  </button>
                 )}
                 {(isBlocked || isDisconnected) && (
                   <button
@@ -479,6 +564,31 @@ export function RealtimeHeaderControls({
               </div>
             ) : (
               <>
+                {isSyncFailed && (
+                  <div className="flex items-start justify-between gap-3 bg-amber-50/80 px-4 py-3 text-xs">
+                    <div className="flex items-start gap-2 min-w-0">
+                      <AlertTriangle
+                        className="mt-0.5 h-4 w-4 shrink-0 text-amber-600"
+                        aria-hidden="true"
+                      />
+                      <div className="min-w-0 space-y-0.5">
+                        <p className="font-semibold text-slate-900">Sync incomplete</p>
+                        <p className="text-slate-600 leading-relaxed">
+                          Live updates are connected, but some views or permissions failed to
+                          refresh. Refresh now without signing out.
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleRefreshWorkspace}
+                      className="shrink-0 inline-flex items-center gap-1 rounded-lg bg-primary px-3 py-1.5 text-xs font-semibold text-on-primary hover:bg-indigo-700 transition-colors"
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                      Refresh now
+                    </button>
+                  </div>
+                )}
                 {isBlocked && (
                   <div className="flex items-start justify-between gap-3 bg-rose-50/70 px-4 py-3 text-xs">
                     <div className="flex items-start gap-2 min-w-0">

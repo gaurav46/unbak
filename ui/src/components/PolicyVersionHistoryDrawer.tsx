@@ -6,7 +6,7 @@ import { useCurrentUser } from '../context/SessionContext';
 import { formatShortHash, formatTimestamp } from '../lib/format';
 import { diffPolicyDefinitions } from '../lib/policyDiff';
 import { formatActorName } from '../lib/presentation';
-import { ActionButton, OutlinedButton, Select } from './FormControls';
+import { ActionButton, OutlinedButton, Select, Heading } from './FormControls';
 import { LoadingStatus } from './LiveStatusRegion';
 import { SlideOverDrawer } from './SlideOverDrawer';
 import { PolicyDiffTable } from './PolicyDiffTable';
@@ -337,13 +337,10 @@ function PolicyVersionHistoryDrawerContent({
           {/* Header */}
           <div className="flex items-start justify-between gap-3 border-b border-slate-200 px-5 py-4">
             <div className="min-w-0">
-              <h2
-                id={titleId}
-                className="flex items-center gap-2 text-base font-semibold text-slate-900"
-              >
+              <Heading level="drawer" id={titleId} className="flex items-center gap-2">
                 <History className="h-4 w-4 text-primary shrink-0" aria-hidden="true" />
                 Version History
-              </h2>
+              </Heading>
               <p className="mt-0.5 text-xs text-slate-600 truncate">
                 {policy.name} · {versionCountLabel}
               </p>
@@ -424,7 +421,7 @@ function PolicyVersionHistoryDrawerContent({
                   }
                 }}
                 icon={<RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />}
-                className="flex-1 justify-center rounded-full px-4 py-2 text-xs font-semibold"
+                className="flex-1"
               >
                 {selectedVersion && isRestorableSelected
                   ? `Restore v${selectedVersion.version} as draft`
@@ -437,17 +434,14 @@ function PolicyVersionHistoryDrawerContent({
                   onClose();
                   onOpenPreSubmitDiff();
                 }}
-                className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-full px-4 py-2 text-xs font-semibold"
+                className="flex-1"
               >
                 <Send className="h-3.5 w-3.5" aria-hidden="true" />
                 Review pre-submit diff
               </OutlinedButton>
             )}
             {!canAuthor && !canReviewPreSubmit && (
-              <OutlinedButton
-                onClick={onClose}
-                className="w-full rounded-full px-4 py-2 text-xs font-semibold"
-              >
+              <OutlinedButton onClick={onClose} className="w-full">
                 Close
               </OutlinedButton>
             )}

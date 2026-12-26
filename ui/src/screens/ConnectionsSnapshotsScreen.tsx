@@ -73,7 +73,7 @@ import {
 import { RemoveSampleDatasetDialog } from '../components/RemoveSampleDatasetDialog';
 import { EmptyState } from '../components/EmptyState';
 import { PermissionNotice } from '../components/PermissionNotice';
-import { ActionButton, OutlinedButton } from '../components/FormControls';
+import { ActionButton, OutlinedButton, Heading } from '../components/FormControls';
 import { PermissionGateNotice } from '../components/PermissionGateNotice';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import type { SnapshotSelection } from '../components/SnapshotPicker';
@@ -988,7 +988,6 @@ export function ConnectionsSnapshotsScreen({
                 <ActionButton
                   tone="primary"
                   onClick={() => handleNextSetupAction(nextStep.action!)}
-                  className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
                 >
                   {nextStep.action.label}
                 </ActionButton>
@@ -1003,7 +1002,6 @@ export function ConnectionsSnapshotsScreen({
                     pendingLabel="Removing…"
                     onClick={() => handleRemoveSampleDataset('load-sample-button')}
                     icon={<Trash2 className="h-3.5 w-3.5" aria-hidden="true" />}
-                    className="rounded-full px-3 py-1.5 text-xs font-semibold"
                   >
                     Remove Sample Data
                   </ActionButton>
@@ -1016,7 +1014,6 @@ export function ConnectionsSnapshotsScreen({
                   pendingLabel="Loading…"
                   onClick={handleLoadSampleDataset}
                   icon={<Sparkles className="h-3.5 w-3.5" aria-hidden="true" />}
-                  className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
                 >
                   {hasSampleData ? 'Reload Sample Dataset' : 'Load Sample Dataset'}
                 </ActionButton>
@@ -1066,7 +1063,6 @@ export function ConnectionsSnapshotsScreen({
                   pending={seedSampleDataset.isPending}
                   pendingLabel="Loading…"
                   onClick={handleLoadSampleDataset}
-                  className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
                 >
                   Reload Sample Dataset
                 </ActionButton>
@@ -1077,7 +1073,6 @@ export function ConnectionsSnapshotsScreen({
                   pendingLabel="Removing…"
                   onClick={() => handleRemoveSampleDataset('sources-heading')}
                   icon={<Trash2 className="h-3.5 w-3.5" aria-hidden="true" />}
-                  className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
                 >
                   Remove Sample Data
                 </ActionButton>
@@ -1142,7 +1137,6 @@ export function ConnectionsSnapshotsScreen({
                 pendingLabel="Loading…"
                 onClick={handleLoadSampleDatasetFromEmptyState}
                 icon={<Sparkles className="h-3.5 w-3.5" aria-hidden="true" />}
-                className="rounded-full px-4 py-2 text-xs font-semibold"
               >
                 Load Sample Dataset
               </ActionButton>
@@ -1348,13 +1342,9 @@ export function ConnectionsSnapshotsScreen({
         <div className="border-b border-slate-200 px-4 sm:px-5 py-4 flex items-center gap-2.5">
           <GitBranch className="h-5 w-5 text-indigo-600 shrink-0" aria-hidden="true" />
           <div>
-            <h2
-              id="snapshots-heading"
-              tabIndex={-1}
-              className="text-base font-semibold text-slate-900"
-            >
+            <Heading level="section" id="snapshots-heading" tabIndex={-1}>
               Discovered Snapshots
-            </h2>
+            </Heading>
             <p className="text-xs text-slate-500">Backup sets and database snapshots per source</p>
           </div>
         </div>
@@ -1644,7 +1634,7 @@ function ConnectionSnapshots({
             disabled
             disabledReason="Scan is queued waiting for an active unbak-worker. Cancel the scan to start a new one."
             aria-label={`Scan queued (no worker) on ${connection.name}`}
-            className="rounded-full px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
+            className="whitespace-nowrap shrink-0"
           >
             Queued (no worker)
           </ActionButton>
@@ -1671,7 +1661,7 @@ function ConnectionSnapshots({
             }}
             onClick={() => triggerDiscovery.mutate()}
             aria-label={`Scan for snapshots on ${connection.name}`}
-            className="rounded-full px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
+            className="whitespace-nowrap shrink-0"
           >
             Scan for Snapshots
           </ActionButton>
@@ -1782,7 +1772,7 @@ function ConnectionSnapshots({
                 <OutlinedButton
                   onClick={() => onInspect({ connectionId: connection.id, snapshotId: snap.id })}
                   aria-label={`Inspect catalog of ${snap.snapshot_key}`}
-                  className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold whitespace-nowrap max-w-full"
+                  className="whitespace-nowrap max-w-full"
                 >
                   Inspect Catalog
                   <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
@@ -1794,7 +1784,7 @@ function ConnectionSnapshots({
                       onReviewClassifications({ connectionId: connection.id, snapshotId: snap.id })
                     }
                     aria-label={`Review classifications of ${snap.snapshot_key}`}
-                    className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold whitespace-nowrap max-w-full"
+                    className="whitespace-nowrap max-w-full"
                   >
                     Review Classifications
                     <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
@@ -1815,7 +1805,8 @@ function ConnectionSnapshots({
               pendingLabel="Loading all snapshots…"
               onClick={() => void handleShowAllSnapshots()}
               aria-label={`Show all snapshots for ${connection.name}`}
-              className="rounded-full px-3 py-1 text-xs font-semibold whitespace-nowrap shrink-0"
+              size="sm"
+              className="whitespace-nowrap shrink-0"
             >
               Show all snapshots
             </ActionButton>

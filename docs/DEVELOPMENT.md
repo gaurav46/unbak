@@ -512,6 +512,7 @@ cargo bench -p unbak-server --bench openapi_latency
 cargo bench -p unbak-server --bench retry_failed_partitions_latency
 cargo bench -p unbak-server --bench run_logs_contention
 cargo bench -p unbak-server --bench run_planning_secret_lookup
+cargo bench -p unbak-server --bench scheduled_pipeline_batch_latency
 cargo bench -p unbak-server --bench complete_discovery_contention
 cargo bench -p unbak-server --bench complete_partition_contention
 cargo bench -p unbak-server --bench transform_preset_usage_latency

@@ -149,6 +149,41 @@ const NO_LEGACY_LAST_ELEMENT_INDEXING_RULE = {
   message: 'Use .at(-1) instead of arr[arr.length - 1] for read-only last-element indexing.',
 };
 
+const BUTTON_PRIMITIVE_CLASSNAME_SELECTOR =
+  'JSXOpeningElement[name.name=/^(OutlinedButton|ActionButton)$/] > JSXAttribute[name.name="className"]';
+
+const BUTTON_PRIMITIVE_FORBIDDEN_CLASSES = [
+  {
+    pattern: '(?:^|[\\s:])rounded(?:-[a-z0-9[\\]_./-]+)?(?=$|\\s)',
+    message:
+      'Do not pass ad-hoc corner radius classes (`rounded-*`) to OutlinedButton or ActionButton; both primitives enforce the canonical Material 3 pill (`rounded-full`) shape.',
+  },
+  {
+    pattern: '(?:^|[\\s:])p[xytrblse]?-(?:\\d+(?:\\.\\d+)?|\\[[^\\]]+\\]|px)(?=$|\\s)',
+    message:
+      'Do not pass ad-hoc padding classes (`p-*`, `px-*`, `py-*`, etc.) to OutlinedButton or ActionButton; use the typed `size` ("sm" | "md" | "lg") or `iconOnly` prop instead.',
+  },
+  {
+    pattern:
+      '(?:^|[\\s:])font-(?:thin|extralight|light|normal|medium|semibold|bold|extrabold|black|\\[[^\\]]+\\])(?=$|\\s)',
+    message:
+      'Do not pass ad-hoc font-weight classes (`font-*`) to OutlinedButton or ActionButton; both primitives standardize on `font-medium`.',
+  },
+];
+
+const NO_BUTTON_PRIMITIVE_STYLE_OVERRIDE_RULES = BUTTON_PRIMITIVE_FORBIDDEN_CLASSES.flatMap(
+  ({ pattern, message }) => [
+    {
+      selector: `${BUTTON_PRIMITIVE_CLASSNAME_SELECTOR} Literal[value=/${pattern}/]`,
+      message,
+    },
+    {
+      selector: `${BUTTON_PRIMITIVE_CLASSNAME_SELECTOR} TemplateElement[value.raw=/${pattern}/]`,
+      message,
+    },
+  ],
+);
+
 export default defineConfig(
   globalIgnores([
     'dist',
@@ -205,6 +240,7 @@ export default defineConfig(
         ...NO_UNMAPPED_TAILWIND_PALETTE_RULES,
         ...NO_DARK_REMAPPED_PALETTE_RULES,
         ...NO_LEGACY_TAILWIND_V3_UTILITY_RULES,
+        ...NO_BUTTON_PRIMITIVE_STYLE_OVERRIDE_RULES,
         NO_LABEL_ARIA_LABEL_RULE,
         NO_UNCONDITIONAL_ARIA_CONTROLS_RULE,
         NO_BARE_FOCUS_OUTLINE_NONE_ON_PROGRAMMATIC_TARGET_RULE,
@@ -220,6 +256,7 @@ export default defineConfig(
         ...NO_UNMAPPED_TAILWIND_PALETTE_RULES,
         ...NO_DARK_REMAPPED_PALETTE_RULES,
         ...NO_LEGACY_TAILWIND_V3_UTILITY_RULES,
+        ...NO_BUTTON_PRIMITIVE_STYLE_OVERRIDE_RULES,
         NO_LABEL_ARIA_LABEL_RULE,
         NO_UNCONDITIONAL_ARIA_CONTROLS_RULE,
         NO_BARE_FOCUS_OUTLINE_NONE_ON_PROGRAMMATIC_TARGET_RULE,
@@ -236,6 +273,7 @@ export default defineConfig(
         ...NO_UNMAPPED_TAILWIND_PALETTE_RULES,
         ...NO_DARK_REMAPPED_PALETTE_RULES,
         ...NO_LEGACY_TAILWIND_V3_UTILITY_RULES,
+        ...NO_BUTTON_PRIMITIVE_STYLE_OVERRIDE_RULES,
         NO_LABEL_ARIA_LABEL_RULE,
         NO_BARE_FOCUS_OUTLINE_NONE_ON_PROGRAMMATIC_TARGET_RULE,
         NO_LEGACY_LAST_ELEMENT_INDEXING_RULE,

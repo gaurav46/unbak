@@ -1,8 +1,10 @@
-import { act, fireEvent, screen, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { App } from '../App';
 import { API_BASE } from '../api/client';
+import { issueMockSession } from '../mocks/handlers';
 import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
 
@@ -424,6 +426,115 @@ describe('AppShell', () => {
     expect(catalogLink).not.toHaveAttribute('aria-label');
     expect(catalogLink).toHaveAccessibleName('Catalog Explorer 3 unresolved schema changes');
   });
+
+  it('fetches GET /api/schema-changes/summary instead of GET /api/schema-changes on mount', async () => {
+    let summaryCalls = 0;
+    let listCalls = 0;
+
+    server.use(
+      http.get(`${API_BASE}/schema-changes/summary`, () => {
+        summaryCalls += 1;
+        return HttpResponse.json({
+          unresolved_count: 4,
+          unresolved_breaking_count: 1,
+        });
+      }),
+      http.get(`${API_BASE}/schema-changes`, () => {
+        listCalls += 1;
+        return HttpResponse.json([]);
+      }),
+    );
+
+    renderAppAs('alex.steward', 'connections');
+    const badge = await screen.findByTestId('catalog-drift-badge');
+    expect(badge).toHaveTextContent('4');
+    expect(summaryCalls).toBeGreaterThanOrEqual(1);
+    expect(listCalls).toBe(0);
+  });
+
+  it('formats singular count, caps counts above 99 at 99+, and hides badge at zero', async () => {
+    server.use(
+      http.get(`${API_BASE}/schema-changes/summary`, () =>
+        HttpResponse.json({
+          unresolved_count: 1,
+          unresolved_breaking_count: 0,
+        }),
+      ),
+    );
+
+    const first = renderAppAs('alex.steward', 'connections');
+    const singularBadge = await screen.findByTestId('catalog-drift-badge');
+    expect(singularBadge).toHaveTextContent('1');
+    expect(screen.getByRole('link', { name: /catalog explorer/i })).toHaveAccessibleName(
+      'Catalog Explorer 1 unresolved schema change',
+    );
+    first.unmount();
+
+    server.use(
+      http.get(`${API_BASE}/schema-changes/summary`, () =>
+        HttpResponse.json({
+          unresolved_count: 125,
+          unresolved_breaking_count: 12,
+        }),
+      ),
+    );
+
+    const second = renderAppAs('alex.steward', 'connections');
+    const cappedBadge = await screen.findByTestId('catalog-drift-badge');
+    expect(cappedBadge).toHaveTextContent('99+');
+    expect(screen.getByRole('link', { name: /catalog explorer/i })).toHaveAccessibleName(
+      'Catalog Explorer 99+ unresolved schema changes',
+    );
+    second.unmount();
+
+    server.use(
+      http.get(`${API_BASE}/schema-changes/summary`, () =>
+        HttpResponse.json({
+          unresolved_count: 0,
+          unresolved_breaking_count: 0,
+        }),
+      ),
+    );
+
+    renderAppAs('alex.steward', 'connections');
+    await screen.findByRole('heading', { name: /connections/i, level: 2 });
+    expect(screen.queryByTestId('catalog-drift-badge')).not.toBeInTheDocument();
+  });
+
+  it('skips schema-changes summary request and hides drift badge when user lacks catalog:read', async () => {
+    let summaryCalls = 0;
+    let listCalls = 0;
+
+    const baseSession = issueMockSession('pat.viewer');
+    const sessionWithoutCatalogRead = {
+      ...baseSession,
+      user: {
+        ...baseSession.user,
+        permissions: ['audit:read' as const],
+      },
+    };
+
+    server.use(
+      http.get(`${API_BASE}/auth/me`, () => HttpResponse.json(sessionWithoutCatalogRead.user)),
+      http.get(`${API_BASE}/schema-changes/summary`, () => {
+        summaryCalls += 1;
+        return HttpResponse.json({
+          unresolved_count: 7,
+          unresolved_breaking_count: 2,
+        });
+      }),
+      http.get(`${API_BASE}/schema-changes`, () => {
+        listCalls += 1;
+        return HttpResponse.json([]);
+      }),
+    );
+
+    render(<App initialScreen="security" initialSession={sessionWithoutCatalogRead} />);
+    await screen.findByRole('heading', { name: 'Audit Log', level: 1 });
+    expect(screen.queryByTestId('catalog-drift-badge')).not.toBeInTheDocument();
+    expect(summaryCalls).toBe(0);
+    expect(listCalls).toBe(0);
+  });
 });
 
 describe('AppShell sticky header offset', () => {
@@ -553,6 +664,48 @@ describe('AppShell sticky header offset', () => {
     const systemLink = within(nav).getByRole('link', { name: /system status/i });
     expect(systemLink).not.toHaveAttribute('data-restricted');
     expect(screen.queryByTestId('nav-restricted-lock-system')).not.toBeInTheDocument();
+  });
+
+  it('shows Keys & Secrets unlocked in the sidebar for an auditor with audit:read and lands on Audit Log by default', async () => {
+    window.history.replaceState(null, '', '/');
+    const baseSession = issueMockSession('pat.viewer');
+    const auditorSession = {
+      ...baseSession,
+      user: {
+        ...baseSession.user,
+        id: '00000000-0000-4000-8001-000000000099',
+        username: 'ava.auditor',
+        display_name: 'Ava Auditor',
+        roles: ['auditor'],
+        permissions: ['audit:read' as const],
+      },
+    };
+
+    render(<App initialSession={auditorSession} />);
+
+    // Default landing screen remains Audit Log (security).
+    expect(await screen.findByRole('heading', { name: 'Audit Log', level: 1 })).toBeVisible();
+    expect(window.location.pathname).toBe('/security');
+
+    const nav = screen.getByRole('navigation', { name: /primary navigation/i });
+    const keysLink = within(nav).getByRole('link', { name: /keys & secrets/i });
+    expect(keysLink).not.toHaveAttribute('data-restricted');
+    expect(keysLink).not.toHaveAttribute('aria-label', 'Keys & Secrets (restricted)');
+    expect(within(keysLink).queryByTestId('nav-restricted-lock-keys')).not.toBeInTheDocument();
+
+    const auditLink = within(nav).getByRole('link', { name: /audit log/i });
+    expect(auditLink).not.toHaveAttribute('data-restricted');
+    expect(within(auditLink).queryByTestId('nav-restricted-lock-security')).not.toBeInTheDocument();
+
+    const connectionsLink = within(nav).getByRole('link', {
+      name: 'Connections & Snapshots (restricted)',
+    });
+    expect(connectionsLink).toHaveAttribute('data-restricted', 'true');
+    expect(
+      within(connectionsLink).getByTestId('nav-restricted-lock-connections'),
+    ).toBeInTheDocument();
+
+    window.history.replaceState(null, '', '/');
   });
 
   it('renders header h1 without truncate so long page titles can wrap on narrow viewports', async () => {
@@ -800,5 +953,75 @@ describe('AppShell sticky header offset', () => {
     expect(await screen.findByRole('heading', { name: 'System Status', level: 1 })).toBeVisible();
     expect(window.location.pathname).toBe('/system');
     expect(window.location.search).toBe('');
+  });
+
+  it('mounts a persistent role="status" for passwordNotice and restores focus to #main-content when the 6000ms auto-dismiss timer expires while Dismiss is focused', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'connections');
+    await screen.findByRole('heading', { name: /connections/i, level: 2 });
+
+    const main = screen.getByRole('main');
+    const initialStatusNodes = within(main).getAllByRole('status');
+    const persistentPasswordStatus = initialStatusNodes.find(
+      (node) => node.textContent === '' && node.getAttribute('aria-live') === 'polite',
+    );
+    expect(persistentPasswordStatus).toBeDefined();
+
+    // Open Change password dialog from desktop account menu.
+    const signedInRegion = screen.getByRole('region', { name: 'Signed-in user' });
+    await user.click(
+      within(signedInRegion).getByRole('button', { name: /^casey\.admin account menu$/i }),
+    );
+    const menu = screen.getByRole('menu', { name: /^account menu$/i });
+    await user.click(within(menu).getByRole('menuitem', { name: /change password/i }));
+
+    const modal = await screen.findByRole('dialog', { name: /^change password$/i });
+    await within(modal).findByText(/ml-kem-768 post-quantum encryption active/i);
+
+    const currentInput = within(modal).getByLabelText(/^current password$/i);
+    const newInput = within(modal).getByLabelText(/^new password$/i);
+    const confirmInput = within(modal).getByLabelText(/^confirm new password$/i);
+
+    await user.click(currentInput);
+    await user.paste('demo-password');
+    await user.click(newInput);
+    await user.paste('rotated-admin-pass-1');
+    await user.click(confirmInput);
+    await user.paste('rotated-admin-pass-1');
+
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      await user.click(within(modal).getByRole('button', { name: /update password/i }));
+
+      const statusNode = await within(main).findByText(/password updated\./i);
+      expect(statusNode).toBe(persistentPasswordStatus);
+      expect(statusNode).toHaveAttribute('role', 'status');
+      expect(statusNode).toHaveAttribute('aria-live', 'polite');
+      expect(statusNode).toHaveAttribute('aria-atomic', 'true');
+
+      // Let ChangePasswordDialog finish its close focus restoration before the user tabs to Dismiss.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(50);
+      });
+
+      // Focus the Dismiss button inside the passwordNotice banner (outside role="status").
+      const dismissButton = within(main).getByRole('button', { name: /^dismiss$/i });
+      expect(within(statusNode).queryByRole('button', { name: /^dismiss$/i })).toBeNull();
+      act(() => {
+        dismissButton.focus();
+      });
+      expect(dismissButton).toHaveFocus();
+
+      // Advance the remaining 6000ms auto-dismiss timer while Dismiss holds focus.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(6_000);
+      });
+
+      expect(statusNode).toBeEmptyDOMElement();
+      expect(within(main).queryByRole('button', { name: /^dismiss$/i })).toBeNull();
+      expect(document.getElementById('main-content')).toHaveFocus();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

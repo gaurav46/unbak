@@ -2,7 +2,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { render, renderHook, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
-import type { ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
 import { describe, expect, it, vi } from 'vitest';
 import type { PipelineTag } from '../api/types';
 import { server } from '../mocks/server';
@@ -117,7 +117,7 @@ describe('PipelineTagSelector', () => {
     expect(onChange).toHaveBeenCalledWith(tags.slice(1, 9).map((t) => t.id));
   });
 
-  it('displays a dismissible inline notice when deleted tags are removed', async () => {
+  it('keeps a persistent polite status region and displays a dismissible inline notice when deleted tags are removed', async () => {
     const user = userEvent.setup();
     const tag1 = makeTag(1);
     const tag2 = makeTag(2);
@@ -130,17 +130,35 @@ describe('PipelineTagSelector', () => {
         tags={tags}
         selectedTagIds={[tag1.id]}
         onChange={vi.fn()}
+        removedDeletedTagCount={0}
+        onDismissRemovedDeletedTagNotice={onDismiss}
+      />,
+    );
+
+    const selector = screen.getByTestId('edit-test-tag-selector');
+    const notice = screen.getByTestId('edit-test-deleted-tags-notice');
+    expect(notice).toHaveAttribute('role', 'status');
+    expect(notice).toHaveAttribute('aria-live', 'polite');
+    expect(notice).toHaveAttribute('aria-atomic', 'true');
+    expect(notice).toHaveTextContent('');
+    expect(within(selector).queryByRole('button', { name: /dismiss/i })).not.toBeInTheDocument();
+
+    rerender(
+      <PipelineTagSelector
+        idPrefix="edit-test"
+        tags={tags}
+        selectedTagIds={[tag1.id]}
+        onChange={vi.fn()}
         removedDeletedTagCount={1}
         onDismissRemovedDeletedTagNotice={onDismiss}
       />,
     );
 
-    const notice = screen.getByTestId('edit-test-deleted-tags-notice');
     expect(notice).toHaveTextContent(
       '1 deleted tag was automatically removed from this selection.',
     );
 
-    await user.click(within(notice).getByRole('button', { name: /dismiss/i }));
+    await user.click(within(selector).getByRole('button', { name: /dismiss/i }));
     expect(onDismiss).toHaveBeenCalledTimes(1);
 
     rerender(
@@ -156,6 +174,44 @@ describe('PipelineTagSelector', () => {
     expect(screen.getByTestId('edit-test-deleted-tags-notice')).toHaveTextContent(
       '3 deleted tags were automatically removed from this selection.',
     );
+  });
+
+  it('restores focus to the first tag toggle or Manage tags button when dismissing the deleted tags notice', async () => {
+    const user = userEvent.setup();
+    const tag1 = makeTag(1);
+    const tag2 = makeTag(2);
+
+    function Harness({ tags }: { tags: PipelineTag[] }) {
+      const [removedCount, setRemovedCount] = useState(1);
+      return (
+        <PipelineTagSelector
+          idPrefix="focus-test"
+          tags={tags}
+          selectedTagIds={tags[0] ? [tags[0].id] : []}
+          onChange={vi.fn()}
+          onOpenManage={vi.fn()}
+          removedDeletedTagCount={removedCount}
+          onDismissRemovedDeletedTagNotice={() => setRemovedCount(0)}
+        />
+      );
+    }
+
+    const { unmount } = render(<Harness tags={[tag1, tag2]} />);
+    const selectorWithTags = screen.getByTestId('focus-test-tag-selector');
+    await user.click(within(selectorWithTags).getByRole('button', { name: /dismiss/i }));
+
+    expect(screen.getByTestId('focus-test-deleted-tags-notice')).toHaveTextContent('');
+    expect(document.activeElement).not.toBe(document.body);
+    expect(within(selectorWithTags).getByRole('button', { name: 'tag-1' })).toHaveFocus();
+    unmount();
+
+    render(<Harness tags={[]} />);
+    const emptySelector = screen.getByTestId('focus-test-tag-selector');
+    await user.click(within(emptySelector).getByRole('button', { name: /dismiss/i }));
+
+    expect(screen.getByTestId('focus-test-deleted-tags-notice')).toHaveTextContent('');
+    expect(document.activeElement).not.toBe(document.body);
+    expect(within(emptySelector).getByRole('button', { name: /manage tags/i })).toHaveFocus();
   });
 });
 

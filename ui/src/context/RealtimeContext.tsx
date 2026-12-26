@@ -9,8 +9,8 @@ import {
   type ReactNode,
 } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
-import { getBearerToken } from '../api/client';
-import type { RealtimeEvent } from '../api/types';
+import { apiCall, getBearerToken } from '../api/client';
+import type { RealtimeEvent, UserProfile } from '../api/types';
 import { RealtimeClient, type RealtimeClientOptions } from '../lib/realtime/client';
 import {
   clearClassificationReviewEchoRegistry,
@@ -21,10 +21,11 @@ import {
   resolveRealtimeInvalidations,
   serializeInvalidationKey,
 } from '../lib/realtime/invalidationCoalescer';
-import type {
-  RealtimeConnectionState,
-  RealtimeTransportKind,
-  WorkerToTabMessage,
+import {
+  hasUserProfileChanged,
+  type RealtimeConnectionState,
+  type RealtimeTransportKind,
+  type WorkerToTabMessage,
 } from '../lib/realtime/types';
 import { useSession } from './SessionContext';
 
@@ -85,6 +86,7 @@ export interface RealtimeActionsContextValue {
   setPersistToasts: (persist: boolean) => void;
   clearFeed: () => void;
   retryConnection: () => void;
+  refreshWorkspace: () => Promise<void>;
 }
 
 export type RealtimeFeedHookValue = RealtimeFeedContextValue &
@@ -123,6 +125,8 @@ export function RealtimeProvider({ children, clientOptions }: RealtimeProviderPr
   const clientRef = useRef<RealtimeClient | null>(null);
   const coalescerRef = useRef<InvalidationCoalescer | null>(null);
   const userRef = useRef(user);
+  const transportStateRef = useRef<RealtimeConnectionState>('disconnected');
+  const syncGenerationRef = useRef(0);
 
   const [connectionState, setConnectionState] = useState<RealtimeConnectionState>('disconnected');
   const [transportKind, setTransportKind] = useState<RealtimeTransportKind>(() =>
@@ -275,6 +279,72 @@ export function RealtimeProvider({ children, clientOptions }: RealtimeProviderPr
     [scheduleToastExpiry],
   );
 
+  const applyIncomingProfileUpdate = useCallback(
+    (updated: UserProfile) => {
+      const current = userRef.current;
+      if (!current || current.id !== updated.id) return;
+      if (!hasUserProfileChanged(current, updated)) return;
+
+      userRef.current = updated;
+      applyLiveProfileUpdate(updated);
+      clientRef.current?.updateUser(updated);
+      coalescerRef.current?.flushImmediate([
+        {
+          lane: 'operational',
+          dedupeKey: serializeInvalidationKey(['users'], false),
+          filter: { queryKey: ['users'] },
+          immediate: true,
+        },
+        {
+          lane: 'operational',
+          dedupeKey: serializeInvalidationKey(['roles'], false),
+          filter: { queryKey: ['roles'] },
+          immediate: true,
+        },
+      ]);
+      const profileNotice: RealtimeEvent = {
+        id: `profile-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+        seq: 0,
+        occurred_at: new Date().toISOString(),
+        kind: 'user_updated',
+        screen: 'users',
+        actor_id: null,
+        actor_username: 'system',
+        actor_role: 'admin',
+        resource_kind: 'user',
+        resource_id: updated.id,
+        parent_id: null,
+        summary: `Your roles & permissions were updated live (${updated.permissions.length} active permissions).`,
+        affected_user_ids: [updated.id],
+        severity: 'info',
+      };
+      pushToast(updated.id, profileNotice);
+      setSessionFeed((prev) => {
+        const baseFeed = prev.ownerId === updated.id ? prev.items : [];
+        return {
+          ownerId: updated.id,
+          items: [{ event: profileNotice, read: false }, ...baseFeed].slice(0, MAX_FEED_ITEMS),
+        };
+      });
+    },
+    [applyLiveProfileUpdate, pushToast],
+  );
+
+  const runResync = useCallback(async (coalescer: InvalidationCoalescer) => {
+    const gen = ++syncGenerationRef.current;
+    setConnectionState('syncing');
+    try {
+      await coalescer.flushResync();
+      if (syncGenerationRef.current === gen && transportStateRef.current === 'connected') {
+        setConnectionState('connected');
+      }
+    } catch {
+      if (syncGenerationRef.current === gen && transportStateRef.current === 'connected') {
+        setConnectionState('sync_failed');
+      }
+    }
+  }, []);
+
   // Initialize a single RealtimeClient and InvalidationCoalescer per provider mount and clean up timers on unmount.
   useEffect(() => {
     const client = new RealtimeClient(clientOptions);
@@ -285,8 +355,14 @@ export function RealtimeProvider({ children, clientOptions }: RealtimeProviderPr
     const unsubscribe = client.subscribe((msg: WorkerToTabMessage) => {
       switch (msg.type) {
         case 'status':
-          setConnectionState(msg.state);
+          transportStateRef.current = msg.state;
           setTransportKind(msg.transport);
+          if (msg.state !== 'connected') {
+            syncGenerationRef.current += 1;
+            setConnectionState(msg.state);
+          } else {
+            setConnectionState((prev) => (prev === 'syncing' ? prev : 'connected'));
+          }
           break;
         case 'event': {
           const activeUser = userRef.current;
@@ -331,60 +407,22 @@ export function RealtimeProvider({ children, clientOptions }: RealtimeProviderPr
           });
           break;
         }
-        case 'profile_updated': {
-          applyLiveProfileUpdate(msg.user);
-          client.updateUser(msg.user);
-          coalescer.flushImmediate([
-            {
-              lane: 'operational',
-              dedupeKey: serializeInvalidationKey(['users'], false),
-              filter: { queryKey: ['users'] },
-              immediate: true,
-            },
-            {
-              lane: 'operational',
-              dedupeKey: serializeInvalidationKey(['roles'], false),
-              filter: { queryKey: ['roles'] },
-              immediate: true,
-            },
-          ]);
-          const profileNotice: RealtimeEvent = {
-            id: `profile-${Date.now()}-${Math.random().toString(36).slice(2)}`,
-            seq: 0,
-            occurred_at: new Date().toISOString(),
-            kind: 'user_updated',
-            screen: 'users',
-            actor_id: null,
-            actor_username: 'system',
-            actor_role: 'admin',
-            resource_kind: 'user',
-            resource_id: msg.user.id,
-            parent_id: null,
-            summary: `Your roles & permissions were updated live (${msg.user.permissions.length} active permissions).`,
-            affected_user_ids: [msg.user.id],
-            severity: 'info',
-          };
-          pushToast(msg.user.id, profileNotice);
-          setSessionFeed((prev) => {
-            const baseFeed = prev.ownerId === msg.user.id ? prev.items : [];
-            return {
-              ownerId: msg.user.id,
-              items: [{ event: profileNotice, read: false }, ...baseFeed].slice(0, MAX_FEED_ITEMS),
-            };
-          });
+        case 'profile_updated':
+          applyIncomingProfileUpdate(msg.user);
           break;
-        }
         case 'session_revoked':
+          syncGenerationRef.current += 1;
           coalescer.clear();
           revokeSession(msg.reason);
           break;
         case 'resync':
-          coalescer.flushResync();
+          void runResync(coalescer);
           break;
       }
     });
 
     return () => {
+      syncGenerationRef.current += 1;
       unsubscribe();
       client.dispose();
       clientRef.current = null;
@@ -394,12 +432,13 @@ export function RealtimeProvider({ children, clientOptions }: RealtimeProviderPr
       clearAllToastTimers();
     };
   }, [
-    applyLiveProfileUpdate,
+    applyIncomingProfileUpdate,
     clearAllToastTimers,
     clientOptions,
     pushToast,
     queryClient,
     revokeSession,
+    runResync,
   ]);
 
   // Keep userRef and the client's cached user profile aligned across live profile updates.
@@ -412,6 +451,7 @@ export function RealtimeProvider({ children, clientOptions }: RealtimeProviderPr
 
   // Connect or disconnect the SharedWorker WebSocket as the authenticated session changes.
   useEffect(() => {
+    syncGenerationRef.current += 1;
     clearAllToastTimers();
     coalescerRef.current?.clear();
     const client = clientRef.current;
@@ -464,6 +504,29 @@ export function RealtimeProvider({ children, clientOptions }: RealtimeProviderPr
     clientRef.current?.retry();
   }, []);
 
+  const refreshWorkspace = useCallback(async () => {
+    const coalescer = coalescerRef.current;
+    if (!userRef.current || !coalescer) return;
+
+    const gen = ++syncGenerationRef.current;
+    setConnectionState('syncing');
+    try {
+      const freshProfile = await apiCall('get', '/auth/me');
+      if (syncGenerationRef.current !== gen || !userRef.current) return;
+      applyIncomingProfileUpdate(freshProfile);
+      await coalescer.flushResync();
+      if (syncGenerationRef.current === gen && userRef.current) {
+        setConnectionState(
+          transportStateRef.current === 'connected' ? 'connected' : transportStateRef.current,
+        );
+      }
+    } catch {
+      if (syncGenerationRef.current === gen && userRef.current) {
+        setConnectionState('sync_failed');
+      }
+    }
+  }, [applyIncomingProfileUpdate]);
+
   const unreadCount = useMemo(
     () => feed.reduce((acc, item) => acc + (item.read ? 0 : 1), 0),
     [feed],
@@ -507,6 +570,7 @@ export function RealtimeProvider({ children, clientOptions }: RealtimeProviderPr
       setPersistToasts,
       clearFeed,
       retryConnection,
+      refreshWorkspace,
     }),
     [
       markRead,
@@ -517,6 +581,7 @@ export function RealtimeProvider({ children, clientOptions }: RealtimeProviderPr
       setPersistToasts,
       clearFeed,
       retryConnection,
+      refreshWorkspace,
     ],
   );
 
@@ -588,4 +653,13 @@ export function useRealtimeRetry(): () => void {
     throw new Error('useRealtimeRetry must be used inside RealtimeProvider');
   }
   return actions.retryConnection;
+}
+
+/** Refresh the signed-in user profile (`auth/me` via `apiCall`) and active screen queries in place. */
+export function useRealtimeRefresh(): () => Promise<void> {
+  const actions = useContext(RealtimeActionsContext);
+  if (!actions) {
+    throw new Error('useRealtimeRefresh must be used inside RealtimeProvider');
+  }
+  return actions.refreshWorkspace;
 }

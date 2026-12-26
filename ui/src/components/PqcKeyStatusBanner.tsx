@@ -277,7 +277,8 @@ export function PqcKeyStatusBanner({
             tone="danger"
             disabled={isRetrying}
             onClick={handleRetryClick}
-            className="inline-flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition-colors"
+            size="sm"
+            className="shrink-0"
           >
             <RefreshCw
               className={`h-3 w-3 ${isRetrying ? 'animate-spin' : ''}`}
