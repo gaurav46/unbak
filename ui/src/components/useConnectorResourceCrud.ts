@@ -70,6 +70,8 @@ export interface ConnectorResourceCrudState<
   showForm: boolean;
   setShowForm: (open: boolean) => void;
   addForm: TForm;
+  isAddDirty: boolean;
+  addValidationError: string | null;
   addError: string | null;
   addFieldErrors: ConnectorFieldErrors;
   addProbe: ConnectionTestResponse | null;
@@ -91,6 +93,8 @@ export interface ConnectorResourceCrudState<
   handleEditFormChange: (next: TForm) => void;
   handleCreate: (event: SubmitEvent<HTMLFormElement>) => void;
   handleCreateWithoutLiveVerification: () => Promise<void>;
+  discardAdd: () => void;
+  saveAddAsync: () => Promise<void>;
   handleTestAdd: () => void;
   handleOpenEdit: (item: TItem) => void;
   handleCancelEdit: () => void;
@@ -144,10 +148,25 @@ export function useConnectorResourceCrud<
 >): ConnectorResourceCrudState<TItem, TForm> {
   // Add form state
   const [showForm, setShowForm] = useState(false);
+  const [addInitialForm, setAddInitialForm] = useState<TForm>(() => emptyForm());
   const [addForm, setAddForm] = useState<TForm>(() => emptyForm());
   const [addError, setAddError] = useState<string | null>(null);
   const [addFieldErrors, setAddFieldErrors] = useState<ConnectorFieldErrors>({});
   const [addProbe, setAddProbe] = useState<ConnectionTestResponse | null>(null);
+
+  const isAddDirty = useMemo(() => {
+    if (!showForm) return false;
+    return JSON.stringify(addForm) !== JSON.stringify(addInitialForm);
+  }, [showForm, addForm, addInitialForm]);
+
+  const addValidationError = useMemo(() => {
+    if (!showForm) return null;
+    const built = validatePayload(addForm, {
+      requireName: true,
+      validateUuid: !canReadKeys,
+    });
+    return built.error ?? null;
+  }, [showForm, addForm, validatePayload, canReadKeys]);
 
   // Inline edit state
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -191,12 +210,41 @@ export function useConnectorResourceCrud<
     });
   };
 
+  const discardAdd = useCallback(() => {
+    const fresh = emptyForm();
+    setShowForm(false);
+    setAddInitialForm(fresh);
+    setAddForm(fresh);
+    setAddError(null);
+    setAddFieldErrors({});
+    setAddProbe(null);
+  }, [emptyForm]);
+
+  const guardAction = (action: () => void) => {
+    if (onRequestNavigation) {
+      onRequestNavigation(action);
+    } else {
+      action();
+    }
+  };
+
   const handleAddDisclosureChange = (next: boolean) => {
-    setShowForm(next);
-    if (!next) {
-      setAddError(null);
-      setAddFieldErrors({});
-      setAddProbe(null);
+    if (next) {
+      if (!showForm) {
+        const fresh = emptyForm();
+        setAddInitialForm(fresh);
+        setAddForm(fresh);
+        setAddError(null);
+        setAddFieldErrors({});
+        setAddProbe(null);
+      }
+      setShowForm(true);
+      return;
+    }
+    if (isAddDirty) {
+      guardAction(discardAdd);
+    } else {
+      discardAdd();
     }
   };
 
@@ -261,7 +309,9 @@ export function useConnectorResourceCrud<
     setAddFieldErrors({});
     createMutation.mutate(built.create, {
       onSuccess: () => {
-        setAddForm(emptyForm());
+        const fresh = emptyForm();
+        setAddInitialForm(fresh);
+        setAddForm(fresh);
         setAddProbe(null);
         setAddFieldErrors({});
         setShowForm(false);
@@ -283,7 +333,9 @@ export function useConnectorResourceCrud<
     setAddFieldErrors({});
     try {
       await createMutation.mutateAsync(built.create);
-      setAddForm(emptyForm());
+      const fresh = emptyForm();
+      setAddInitialForm(fresh);
+      setAddForm(fresh);
       setAddProbe(null);
       setAddFieldErrors({});
       setShowForm(false);
@@ -291,6 +343,34 @@ export function useConnectorResourceCrud<
       setAddError(errorMessage(err));
     }
   };
+
+  const saveAddAsync = useCallback(async () => {
+    if (!showForm) return;
+    const built = validatePayload(addForm, {
+      requireName: true,
+      validateUuid: !canReadKeys,
+    });
+    if (built.create === undefined) {
+      const fieldErrors = built.fieldErrors ?? {};
+      const hasFieldErrors = Object.keys(fieldErrors).length > 0;
+      setAddFieldErrors(fieldErrors);
+      setAddError(hasFieldErrors ? null : (built.error ?? null));
+      setAddProbe(null);
+      if (built.firstInvalidFieldIdSuffix) {
+        focusInvalidControl(`add-${idPrefix}-${built.firstInvalidFieldIdSuffix}`);
+      }
+      throw new Error(built.error ?? 'Invalid configuration.');
+    }
+    setAddError(null);
+    setAddFieldErrors({});
+    await createMutation.mutateAsync(built.create);
+    const fresh = emptyForm();
+    setAddInitialForm(fresh);
+    setAddForm(fresh);
+    setAddProbe(null);
+    setAddFieldErrors({});
+    setShowForm(false);
+  }, [showForm, addForm, validatePayload, canReadKeys, idPrefix, createMutation, emptyForm]);
 
   const handleTestAdd = () => {
     const built = validatePayload(addForm, {
@@ -319,14 +399,6 @@ export function useConnectorResourceCrud<
     setEditFieldErrors({});
     setEditProbe(null);
   }, []);
-
-  const guardAction = (action: () => void) => {
-    if (onRequestNavigation) {
-      onRequestNavigation(action);
-    } else {
-      action();
-    }
-  };
 
   const handleOpenEdit = (item: TItem) => {
     if (editingId === item.id) {
@@ -535,6 +607,8 @@ export function useConnectorResourceCrud<
     showForm,
     setShowForm,
     addForm,
+    isAddDirty,
+    addValidationError,
     addError,
     addFieldErrors,
     addProbe,
@@ -556,6 +630,8 @@ export function useConnectorResourceCrud<
     handleEditFormChange,
     handleCreate,
     handleCreateWithoutLiveVerification,
+    discardAdd,
+    saveAddAsync,
     handleTestAdd,
     handleOpenEdit,
     handleCancelEdit,

@@ -72,9 +72,9 @@ export function UnsavedChangesDialog({
           <h2 id={titleId} className="text-base font-semibold text-slate-900">
             {title}
           </h2>
-          <p id={descriptionId} className="text-sm text-slate-600">
+          <div id={descriptionId} className="text-sm text-slate-600">
             {description}
-          </p>
+          </div>
         </div>
       </div>
 
