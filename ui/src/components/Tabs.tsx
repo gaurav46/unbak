@@ -5,9 +5,10 @@ export interface TabItem<T extends string> {
   label: string;
   icon?: ReactNode;
   badge?: ReactNode;
+  testId?: string;
 }
 
-type TabsVariant = 'pills' | 'segmented';
+type TabsVariant = 'pills' | 'segmented' | 'underline';
 
 export interface TabsProps<T extends string> {
   tabs: readonly TabItem<T>[];
@@ -25,11 +26,13 @@ export interface TabsProps<T extends string> {
 const DEFAULT_CONTAINER_CLASSES: Record<TabsVariant, string> = {
   pills: 'space-y-5',
   segmented: 'space-y-2.5',
+  underline: 'space-y-4',
 };
 
 const DEFAULT_TABLIST_CLASSES: Record<TabsVariant, string> = {
   pills: 'flex flex-wrap items-center gap-2 border-b border-slate-200 pb-2',
   segmented: 'inline-flex rounded-lg border border-slate-200 bg-slate-100/90 p-0.5',
+  underline: 'flex items-center gap-5 -mb-3',
 };
 
 const ACTIVE_PANEL_FOCUS_CLASS =
@@ -102,11 +105,17 @@ export function Tabs<T extends string>({
                   ? 'bg-white text-indigo-700 shadow-xs ring-1 ring-slate-200/80'
                   : 'text-slate-600 hover:text-slate-900'
               }`
-            : `inline-flex items-center gap-1.5 min-h-11 sm:min-h-9 rounded-full px-4 py-1.5 text-sm font-semibold transition-colors ${
-                selected
-                  ? 'bg-indigo-600 text-white'
-                  : 'bg-white border border-outline text-slate-700 hover:bg-slate-50'
-              }`;
+            : variant === 'underline'
+              ? `inline-flex items-center gap-1.5 pb-3 text-xs transition-colors border-b-2 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 ${
+                  selected
+                    ? 'border-indigo-700 font-semibold text-indigo-800'
+                    : 'border-transparent font-medium text-slate-600 hover:text-slate-900'
+                }`
+              : `inline-flex items-center gap-1.5 min-h-11 sm:min-h-9 rounded-full px-4 py-1.5 text-sm font-semibold transition-colors ${
+                  selected
+                    ? 'bg-indigo-600 text-white'
+                    : 'bg-white border border-outline text-slate-700 hover:bg-slate-50'
+                }`;
         return (
           <button
             key={tab.id}
@@ -123,6 +132,7 @@ export function Tabs<T extends string>({
             aria-selected={selected}
             aria-controls={panelId}
             tabIndex={selected ? 0 : -1}
+            data-testid={tab.testId}
             onClick={() => onTabChange(tab.id)}
             onKeyDown={(event) => handleKeyDown(event, index)}
             className={tabButtonClassName}

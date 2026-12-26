@@ -41,7 +41,7 @@ pub struct ForeignKeyFilter {
 }
 
 /// Subsetting role assigned to a table within a [`CompiledPolicyPlan`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum SubsetTableRole {
     /// Retain all rows (subject to the table's own `ExcludeWhen` rules).
     Full,
@@ -56,8 +56,8 @@ pub enum SubsetTableRole {
     /// retains rows matching the union (logical OR) of this target's own root rule and its
     /// `parent_filters`.
     Root {
-        /// Deterministic sample percentage (`1..=100`).
-        sample_percent: u8,
+        /// Deterministic sample percentage (`0.01..=100.0`).
+        sample_percent: f64,
         /// Deterministic seed reference.
         seed_ref: String,
         /// Ordered key columns hashed to compute deterministic row membership.
@@ -80,7 +80,7 @@ pub enum SubsetTableRole {
 }
 
 /// One table scheduled inside an [`ExecutionWave`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TableExecutionStep {
     /// Target table identifier.
     pub table: TableId,
@@ -93,7 +93,7 @@ pub struct TableExecutionStep {
 }
 
 /// A set of independent tables that can execute concurrently before the next wave begins.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ExecutionWave {
     /// Zero-based topological wave index.
     pub index: usize,
@@ -102,7 +102,7 @@ pub struct ExecutionWave {
 }
 
 /// Compiled multi-table execution plan produced by [`PolicyCompiler::compile_policy`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CompiledPolicyPlan {
     /// Source policy identifier.
     pub policy_id: String,
@@ -512,10 +512,10 @@ fn validate_subsetting_config(
     }
     let mut seen_targets: BTreeSet<&TableId> = BTreeSet::new();
     for target in &subsetting.targets {
-        if !(1..=100).contains(&target.sample_percent) {
+        if !target.sample_percent.is_finite() || !(0.01..=100.0).contains(&target.sample_percent) {
             return Err(PolicyError::InvalidSubsetting {
                 reason: format!(
-                    "sample_percent for target table `{}` must be between 1 and 100, got {}",
+                    "sample_percent for target table `{}` must be a finite number between 0.01 and 100, got {}",
                     target.target_table, target.sample_percent
                 ),
             });

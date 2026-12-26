@@ -42,12 +42,12 @@ pub struct TableRunStats {
 }
 
 /// Calibration snapshot extracted from the latest completed run for the same policy and connection.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RunCalibrationData {
     /// Completed run identifier used for calibration.
     pub run_id: Uuid,
     /// Target sample percentage configured on the run's policy version, if subsetting was enabled.
-    pub sample_percent: Option<u8>,
+    pub sample_percent: Option<f64>,
     /// Root predicate configured on the run's policy version, if any.
     pub root_predicate: Option<String>,
     /// Observed per-table aggregate counters keyed by `(schema_name, table_name)`.
@@ -406,7 +406,7 @@ fn calibrated_ratio_for_table(
     calibration: &RunCalibrationData,
     schema_name: &str,
     table_name: &str,
-    current_sample_percent: u8,
+    current_sample_percent: f64,
 ) -> Option<f64> {
     let stats = calibration
         .per_table
@@ -416,8 +416,12 @@ fn calibrated_ratio_for_table(
     }
     let observed = (stats.rows_out as f64 / stats.rows_in as f64).clamp(0.0, 1.0);
     let scaled = match calibration.sample_percent {
-        Some(prev_pct) if prev_pct > 0 && prev_pct != current_sample_percent => {
-            let factor = f64::from(current_sample_percent) / f64::from(prev_pct);
+        Some(prev_pct)
+            if prev_pct.is_finite()
+                && prev_pct > 0.0
+                && (prev_pct - current_sample_percent).abs() > f64::EPSILON =>
+        {
+            let factor = current_sample_percent / prev_pct;
             (observed * factor).clamp(0.0, 1.0)
         }
         _ => observed,
@@ -445,8 +449,8 @@ pub fn compute_policy_subset_estimate(
     let subsetting_cfg = input.definition.subsetting.as_ref();
     let default_sample_percent = subsetting_cfg
         .and_then(|c| c.targets.first())
-        .map_or(100_u8, |t| t.sample_percent);
-    let default_proportional_ratio = f64::from(default_sample_percent) / 100.0;
+        .map_or(100.0_f64, |t| t.sample_percent);
+    let default_proportional_ratio = (default_sample_percent / 100.0).clamp(0.0, 1.0);
     let has_root_predicate = subsetting_cfg.is_some_and(|c| {
         c.targets.iter().any(|t| {
             t.root_predicate
@@ -496,7 +500,7 @@ pub fn compute_policy_subset_estimate(
                     parent_filters,
                     ..
                 } => {
-                    let root_ratio = f64::from(*root_pct) / 100.0;
+                    let root_ratio = (*root_pct / 100.0).clamp(0.0, 1.0);
                     let combined_ratio = if parent_filters.is_empty() {
                         root_ratio
                     } else {
@@ -901,7 +905,7 @@ mod tests {
                 targets: vec![crate::models::PolicySubsetTarget {
                     target_schema: "dbo".to_owned(),
                     target_table: "Patients".to_owned(),
-                    sample_percent: 10,
+                    sample_percent: 10.0,
                     root_predicate: None,
                 }],
                 seed_ref: "lower-env-seed-v1".to_owned(),
@@ -973,7 +977,7 @@ mod tests {
                 targets: vec![crate::models::PolicySubsetTarget {
                     target_schema: "dbo".to_owned(),
                     target_table: "Patients".to_owned(),
-                    sample_percent: 10,
+                    sample_percent: 10.0,
                     root_predicate: None,
                 }],
                 seed_ref: "lower-env-seed-v1".to_owned(),
@@ -1019,7 +1023,7 @@ mod tests {
                 targets: vec![crate::models::PolicySubsetTarget {
                     target_schema: "dbo".to_owned(),
                     target_table: "Patients".to_owned(),
-                    sample_percent: 10,
+                    sample_percent: 10.0,
                     root_predicate: Some("region_code = 'US'".to_owned()),
                 }],
                 seed_ref: "lower-env-seed-v1".to_owned(),
@@ -1049,7 +1053,7 @@ mod tests {
         );
         let calibration = RunCalibrationData {
             run_id,
-            sample_percent: Some(10),
+            sample_percent: Some(10.0),
             root_predicate: Some("region_code = 'US'".to_owned()),
             per_table,
         };
@@ -1131,6 +1135,98 @@ mod tests {
                 .any(|c| c.contains("Partial catalog coverage") && c.contains("dbo.Encounters")),
             "expected partial coverage caveat, got {:?}",
             est.caveats
+        );
+    }
+
+    #[test]
+    fn estimates_sub_one_percent_and_scales_run_calibration_fractionally() {
+        let catalog = sample_catalog();
+        let def = PolicyDefinition {
+            tables: vec![
+                rule("Patients", "patient_id", ServerTableMode::DeIdentify),
+                rule("Encounters", "encounter_id", ServerTableMode::DeIdentify),
+                rule("Regions", "region_code", ServerTableMode::DeIdentify),
+            ],
+            subsetting: Some(PolicySubsettingConfig {
+                targets: vec![crate::models::PolicySubsetTarget {
+                    target_schema: "dbo".to_owned(),
+                    target_table: "Patients".to_owned(),
+                    sample_percent: 0.25,
+                    root_predicate: None,
+                }],
+                seed_ref: "lower-env-seed-v1".to_owned(),
+                lookup_mode: ServerLookupTableMode::ReferencedOnly,
+                cycle_break_edges: Vec::new(),
+                virtual_foreign_keys: Vec::new(),
+            }),
+        };
+
+        // Heuristic estimate for 0.25% of 500_000 Patients = 1_250 rows,
+        // and 0.25% of 1_850_000 Encounters = 4_625 rows.
+        let est = compute_policy_subset_estimate(&PolicySubsetEstimateInput {
+            policy_id: Uuid::new_v4(),
+            policy_version: 1,
+            snapshot_id: Some(Uuid::new_v4()),
+            environment: PolicyEnvironment::LowerEnv,
+            definition: &def,
+            catalog_tables: &catalog,
+            run_calibration: None,
+        })
+        .expect("0.25% heuristic estimate succeeds");
+
+        let by_ref: BTreeMap<&str, &TableSubsetEstimate> = est
+            .tables
+            .iter()
+            .map(|t| (t.table_ref.as_str(), t))
+            .collect();
+        assert_eq!(by_ref["dbo.Patients"].estimated_output_rows, Some(1_250));
+        assert_eq!(by_ref["dbo.Encounters"].estimated_output_rows, Some(4_625));
+
+        // Run-calibrated scaling from a prior 10.0% run (observed 20% retention on Encounters)
+        // down to 0.5% target => scaled ratio = 0.20 * (0.5 / 10.0) = 0.01 => 18_500 rows.
+        let mut def_half = def;
+        def_half.subsetting.as_mut().unwrap().targets[0].sample_percent = 0.5;
+        let run_id = Uuid::new_v4();
+        let mut per_table = BTreeMap::new();
+        per_table.insert(
+            ("dbo".to_owned(), "Encounters".to_owned()),
+            TableRunStats {
+                rows_in: 1_000_000,
+                rows_out: 200_000,
+                bytes_written: 100_000_000,
+            },
+        );
+        let calibration = RunCalibrationData {
+            run_id,
+            sample_percent: Some(10.0),
+            root_predicate: None,
+            per_table,
+        };
+
+        let cal_est = compute_policy_subset_estimate(&PolicySubsetEstimateInput {
+            policy_id: Uuid::new_v4(),
+            policy_version: 2,
+            snapshot_id: Some(Uuid::new_v4()),
+            environment: PolicyEnvironment::LowerEnv,
+            definition: &def_half,
+            catalog_tables: &catalog,
+            run_calibration: Some(&calibration),
+        })
+        .expect("0.5% calibrated estimate succeeds");
+
+        let cal_by_ref: BTreeMap<&str, &TableSubsetEstimate> = cal_est
+            .tables
+            .iter()
+            .map(|t| (t.table_ref.as_str(), t))
+            .collect();
+        assert_eq!(
+            cal_by_ref["dbo.Patients"].estimated_output_rows,
+            Some(2_500)
+        );
+        assert!(cal_by_ref["dbo.Encounters"].calibrated);
+        assert_eq!(
+            cal_by_ref["dbo.Encounters"].estimated_output_rows,
+            Some(18_500)
         );
     }
 }

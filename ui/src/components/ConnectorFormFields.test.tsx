@@ -1910,4 +1910,314 @@ describe('ConnectorFormFields Azure account contract and S3 Iceberg region', () 
     expect(screen.getByLabelText('Storage Account Name')).toBeInTheDocument();
     expect(screen.queryByLabelText('Region (optional)')).not.toBeInTheDocument();
   });
+
+  it('rejects disallowed secretId and sshTunnelSecretId purposes for both connections and sinks', () => {
+    const backupCertId = '00000000-0000-4000-8013-000000000301';
+    const connCredId = '00000000-0000-4000-8013-000000000302';
+    const sshCredId = '00000000-0000-4000-8013-000000000303';
+    const tokenKeyId = '00000000-0000-4000-8013-000000000304';
+    const keys = [
+      {
+        id: backupCertId,
+        name: 'tde-backup-cert',
+        purpose: 'backup_cert',
+        kek_id: 'kek-primary-2026',
+        algorithm: 'AES-256-GCM',
+        version: 1,
+        created_by: '00000000-0000-4000-8001-000000000005',
+        created_at: '2026-11-02T09:46:00Z',
+        rotated_at: null,
+        used_by: [],
+      },
+      {
+        id: connCredId,
+        name: 'pg-readonly-cred',
+        purpose: 'connection_credential',
+        kek_id: 'kek-primary-2026',
+        algorithm: 'AES-256-GCM',
+        version: 1,
+        created_by: '00000000-0000-4000-8001-000000000005',
+        created_at: '2026-11-02T09:46:00Z',
+        rotated_at: null,
+        used_by: [],
+      },
+      {
+        id: sshCredId,
+        name: 'bastion-ssh-key',
+        purpose: 'ssh_tunnel_credential',
+        kek_id: 'kek-primary-2026',
+        algorithm: 'AES-256-GCM',
+        version: 1,
+        created_by: '00000000-0000-4000-8001-000000000005',
+        created_at: '2026-11-02T09:46:00Z',
+        rotated_at: null,
+        used_by: [],
+      },
+      {
+        id: tokenKeyId,
+        name: 'patient-token-key',
+        purpose: 'tokenization',
+        kek_id: 'kek-primary-2026',
+        algorithm: 'AES-256-GCM',
+        version: 1,
+        created_by: '00000000-0000-4000-8001-000000000005',
+        created_at: '2026-11-02T09:46:00Z',
+        rotated_at: null,
+        used_by: [],
+      },
+    ];
+
+    // 1. postgres rejects backup_cert as secretId.
+    const pgBadSecret = validateAndBuildConnectionPayload(
+      {
+        ...emptyConnectionForm('postgres'),
+        name: 'clinical-pg',
+        host: 'pg.synthetic.example',
+        database: 'claims',
+        secretId: backupCertId,
+      },
+      { requireName: true, validateUuid: false, keys },
+    );
+    expect(pgBadSecret.error).toMatch(/tde-backup-cert has purpose backup_cert/i);
+    expect(pgBadSecret.fieldErrors?.secretId).toMatch(/tde-backup-cert has purpose backup_cert/i);
+    expect(pgBadSecret.firstInvalidField).toBe('secretId');
+
+    // 2. mssql-bak allows backup_cert but rejects tokenization.
+    const mssqlValidBackupCert = validateAndBuildConnectionPayload(
+      {
+        ...emptyConnectionForm('mssql-bak'),
+        name: 'clinical-bak',
+        uri: 'sample.bak',
+        secretId: backupCertId,
+      },
+      { requireName: true, validateUuid: false, keys },
+    );
+    expect(mssqlValidBackupCert.error).toBeUndefined();
+
+    const mssqlBadToken = validateAndBuildConnectionPayload(
+      {
+        ...emptyConnectionForm('mssql-bak'),
+        name: 'clinical-bak',
+        uri: 'sample.bak',
+        secretId: tokenKeyId,
+      },
+      { requireName: true, validateUuid: false, keys },
+    );
+    expect(mssqlBadToken.fieldErrors?.secretId).toMatch(
+      /patient-token-key has purpose tokenization/i,
+    );
+    expect(mssqlBadToken.firstInvalidField).toBe('secretId');
+
+    // 3. postgres rejects non-ssh_tunnel_credential for sshTunnelSecretId.
+    const pgBadSsh = validateAndBuildConnectionPayload(
+      {
+        ...emptyConnectionForm('postgres'),
+        name: 'clinical-pg',
+        host: 'pg.synthetic.example',
+        database: 'claims',
+        secretId: connCredId,
+        sshTunnelMethod: 'ssh_key',
+        sshTunnelHost: 'bastion.synthetic.example',
+        sshTunnelPort: '22',
+        sshTunnelUser: 'unbak-tunnel',
+        sshTunnelHostKeyFingerprint: 'SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU',
+        sshTunnelSecretId: connCredId,
+      },
+      { requireName: true, validateUuid: false, keys },
+    );
+    expect(pgBadSsh.fieldErrors?.sshTunnelSecretId).toMatch(
+      /pg-readonly-cred has purpose connection_credential/i,
+    );
+    expect(pgBadSsh.firstInvalidField).toBe('sshTunnelSecretId');
+
+    // 4. clickhouse sink rejects backup_cert as secretId and rejects non-ssh_tunnel_credential for sshTunnelSecretId.
+    const chBadSecret = validateAndBuildSinkPayload(
+      {
+        ...emptySinkForm('clickhouse'),
+        name: 'analytics-ch',
+        endpoint: 'https://ch.synthetic.example:8443',
+        database: 'clinical',
+        secretId: backupCertId,
+      },
+      { requireName: true, validateUuid: false, keys },
+    );
+    expect(chBadSecret.fieldErrors?.secretId).toMatch(/tde-backup-cert has purpose backup_cert/i);
+    expect(chBadSecret.firstInvalidField).toBe('secretId');
+
+    const chBadSsh = validateAndBuildSinkPayload(
+      {
+        ...emptySinkForm('clickhouse'),
+        name: 'analytics-ch',
+        endpoint: 'https://ch.synthetic.example:8443',
+        database: 'clinical',
+        secretId: connCredId,
+        sshTunnelMethod: 'ssh_key',
+        sshTunnelHost: 'bastion.synthetic.example',
+        sshTunnelPort: '22',
+        sshTunnelUser: 'unbak-tunnel',
+        sshTunnelHostKeyFingerprint: 'SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU',
+        sshTunnelSecretId: backupCertId,
+      },
+      { requireName: true, validateUuid: false, keys },
+    );
+    expect(chBadSsh.fieldErrors?.sshTunnelSecretId).toMatch(
+      /tde-backup-cert has purpose backup_cert/i,
+    );
+    expect(chBadSsh.firstInvalidField).toBe('sshTunnelSecretId');
+
+    // 5. clickhouse sink with valid connection_credential + ssh_tunnel_credential succeeds.
+    const chValid = validateAndBuildSinkPayload(
+      {
+        ...emptySinkForm('clickhouse'),
+        name: 'analytics-ch',
+        endpoint: 'https://ch.synthetic.example:8443',
+        database: 'clinical',
+        secretId: connCredId,
+        sshTunnelMethod: 'ssh_key',
+        sshTunnelHost: 'bastion.synthetic.example',
+        sshTunnelPort: '22',
+        sshTunnelUser: 'unbak-tunnel',
+        sshTunnelHostKeyFingerprint: 'SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU',
+        sshTunnelSecretId: sshCredId,
+      },
+      { requireName: true, validateUuid: false, keys },
+    );
+    expect(chValid.error).toBeUndefined();
+    expect(chValid.secret_id).toBe(connCredId);
+    expect(chValid.ssh_tunnel_secret_id).toBe(sshCredId);
+  });
+
+  it('sanitizes kind switches by preserving name, resetting kind-specific fields, clearing incompatible secrets, and showing an inline notice', async () => {
+    const user = userEvent.setup();
+    const backupCertId = '00000000-0000-4000-8013-000000000401';
+    const connCredId = '00000000-0000-4000-8013-000000000402';
+    const keys = [
+      {
+        id: backupCertId,
+        name: 'prod-backup-cert',
+        purpose: 'backup_cert',
+        kek_id: 'kek-primary-2026',
+        algorithm: 'AES-256-GCM',
+        version: 1,
+        created_by: '00000000-0000-4000-8001-000000000005',
+        created_at: '2026-11-02T09:46:00Z',
+        rotated_at: null,
+        used_by: [],
+      },
+      {
+        id: connCredId,
+        name: 'prod-pg-cred',
+        purpose: 'connection_credential',
+        kek_id: 'kek-primary-2026',
+        algorithm: 'AES-256-GCM',
+        version: 1,
+        created_by: '00000000-0000-4000-8001-000000000005',
+        created_at: '2026-11-02T09:46:00Z',
+        rotated_at: null,
+        used_by: [],
+      },
+    ];
+
+    function ConnHarness() {
+      const [form, setForm] = useState(() => emptyConnectionForm('mssql-bak'));
+      return (
+        <ConnectionStructuredFields
+          idPrefix="switch-conn"
+          value={form}
+          onChange={setForm}
+          canReadKeys
+          canManageKeys={false}
+          keys={keys}
+        />
+      );
+    }
+
+    render(
+      <LiveAnnouncerProvider>
+        <ConnHarness />
+      </LiveAnnouncerProvider>,
+    );
+
+    const nameInput = screen.getByLabelText('Connection Name');
+    await user.click(nameInput);
+    await user.paste('clinical-source-01');
+    const uriInput = screen.getByLabelText('Backup URI');
+    await user.click(uriInput);
+    await user.paste('s3://bucket/clinical.bak');
+    const secretSelect = screen.getByLabelText('Secret Key');
+    await user.selectOptions(secretSelect, backupCertId);
+    expect(secretSelect).toHaveValue(backupCertId);
+
+    // Switch Source Kind to postgres -> keeps name, clears backup_cert secretId, shows inline notice.
+    await user.selectOptions(screen.getByLabelText('Source Kind'), 'postgres');
+    expect(screen.getByLabelText('Connection Name')).toHaveValue('clinical-source-01');
+    expect(screen.getByLabelText('Secret Key')).toHaveValue('');
+    const notice = screen.getByText(/previous backup_cert secret/i);
+    expect(notice.closest('[role="status"]')).not.toBeNull();
+    expect(notice).toHaveTextContent(/prod-backup-cert/i);
+    expect(notice).toHaveTextContent(/postgresql/i);
+
+    // Selecting a compatible secret clears the notice, and switching back to mssql-bak resets postgres fields and keeps compatible secret.
+    await user.selectOptions(screen.getByLabelText('Secret Key'), connCredId);
+    expect(screen.queryByText(/previous backup_cert secret/i)).not.toBeInTheDocument();
+    const hostInput = screen.getByLabelText('Host');
+    await user.click(hostInput);
+    await user.paste('pg.synthetic.example');
+
+    await user.selectOptions(screen.getByLabelText('Source Kind'), 'mssql-bak');
+    expect(screen.getByLabelText('Connection Name')).toHaveValue('clinical-source-01');
+    expect(screen.getByLabelText('Backup URI')).toHaveValue('');
+    expect(screen.getByLabelText('Secret Key')).toHaveValue(connCredId);
+  });
+
+  it('shows Copy failed with an alert icon and live announcement when SSH keyscan clipboard write rejects', async () => {
+    const user = userEvent.setup();
+    const writeText = vi.fn().mockRejectedValue(new Error('Clipboard blocked'));
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+    });
+    const execCommandMock = vi.fn().mockReturnValue(false);
+    Object.defineProperty(document, 'execCommand', {
+      value: execCommandMock,
+      configurable: true,
+    });
+
+    function Harness() {
+      const [form, setForm] = useState<ReturnType<typeof emptyConnectionForm>>(() => ({
+        ...emptyConnectionForm('postgres'),
+        sshTunnelMethod: 'ssh_key',
+        sshTunnelHost: 'bastion.synthetic.example',
+        sshTunnelPort: '2222',
+      }));
+      return (
+        <ConnectionStructuredFields
+          idPrefix="test-pg-ssh-copy"
+          value={form}
+          onChange={setForm}
+          canReadKeys={false}
+          canManageKeys={false}
+          keys={[]}
+        />
+      );
+    }
+
+    render(
+      <LiveAnnouncerProvider>
+        <Harness />
+      </LiveAnnouncerProvider>,
+    );
+
+    const copyBtn = screen.getByRole('button', { name: /copy ssh-keyscan command/i });
+    await user.click(copyBtn);
+
+    await waitFor(() => {
+      expect(copyBtn).toHaveTextContent('Copy failed');
+    });
+    expect(copyBtn).toHaveAttribute('aria-label', 'Failed to copy ssh-keyscan command');
+    expect(copyBtn.querySelector('.lucide-circle-alert')).not.toBeNull();
+    expect(screen.getByTestId('live-announcer')).toHaveTextContent(
+      /failed to copy ssh-keyscan command/i,
+    );
+  });
 });

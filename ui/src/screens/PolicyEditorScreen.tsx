@@ -2,6 +2,7 @@ import {
   memo,
   useCallback,
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
@@ -10,7 +11,6 @@ import {
   type SubmitEvent,
 } from 'react';
 import {
-  AlertCircle,
   AlertTriangle,
   Archive,
   ArchiveRestore,
@@ -40,7 +40,11 @@ import {
 } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import type { RegisterDirtyGuard, RequestNavigation } from '../lib/dirtyGuard';
-import { useDismissFocusRestore, useListRemovalFocus } from '../lib/useDismissFocusRestore';
+import {
+  restoreFocusOrFallback,
+  useDismissFocusRestore,
+  useListRemovalFocus,
+} from '../lib/useDismissFocusRestore';
 import {
   latestSnapshot,
   useArchivePolicy,
@@ -92,6 +96,7 @@ import { EmptyState } from '../components/EmptyState';
 import {
   ActionButton,
   Checkbox,
+  FieldError,
   FormErrorSummary,
   FormField,
   OutlinedButton,
@@ -188,9 +193,8 @@ import {
   actionSupportsKeyName,
   applyRuleActionChange,
   compactRowOverride,
-  defaultPathRulesForAction,
-  defaultRegexRules,
   normalizeRowOverride,
+  seedTransformParamsForAction,
   summarizeColumnParams,
 } from '../lib/transformParams';
 import {
@@ -1165,6 +1169,18 @@ const PolicyTableSidebarRow = memo(function PolicyTableSidebarRow({
           Excluded
         </span>
       )}
+      {included &&
+        (tableMode === 'truncate' || tableMode === 'preserve_destination') &&
+        atRiskCount === 0 && (
+          <span
+            data-testid={`table-zero-row-protected-badge-${key}`}
+            title="No source rows are emitted"
+            className="inline-flex items-center gap-1 shrink-0 whitespace-nowrap rounded-full border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800"
+          >
+            <CheckCircle2 className="h-3 w-3 shrink-0" aria-hidden="true" />
+            <span>Protected · 0 rows</span>
+          </span>
+        )}
       {atRiskCount > 0 && (
         <span
           data-testid={`table-at-risk-badge-${key}`}
@@ -1878,6 +1894,15 @@ function PolicyVersionEditor({
     [livePrivacySummaryRequest],
   );
   const privacySummaryImmediateScope = `${policy.id}|${isViewingHistory ? 'history' : 'live'}|${viewedVersionNumber ?? ''}|${snapshot?.id ?? ''}`;
+  const [lastSimilarityFilterScope, setLastSimilarityFilterScope] = useState(
+    privacySummaryImmediateScope,
+  );
+  if (lastSimilarityFilterScope !== privacySummaryImmediateScope) {
+    setLastSimilarityFilterScope(privacySummaryImmediateScope);
+    if (activeSimilarityFilter !== null) {
+      setActiveSimilarityFilter(null);
+    }
+  }
 
   const [debouncedPrivacySummary, setDebouncedPrivacySummary] = useState(() => ({
     scope: privacySummaryImmediateScope,
@@ -2189,6 +2214,7 @@ function PolicyVersionEditor({
 
   const handleSelectTable = useCallback(
     (key: string) => {
+      setActiveSimilarityFilter(null);
       setEditorViewMode('table');
       if (onSelectTable) {
         onSelectTable(policy.id, key);
@@ -2413,57 +2439,90 @@ function PolicyVersionEditor({
   const handleApplyRecommendedRules = (rules: readonly AppliedRecommendedRule[]) => {
     if (!editable || rules.length === 0) return;
     const byTable = new Map<string, AppliedRecommendedRule[]>();
+    let appliedCount = 0;
+    let skippedPreservedCount = 0;
+    const skippedPreservedTables = new Set<string>();
+
     for (const rule of rules) {
       const key = `${rule.schema_name}.${rule.table_name}`;
+      const tableMode = includedTableModeByKey.get(key);
+      if (tableMode === 'preserve_destination') {
+        skippedPreservedCount += 1;
+        skippedPreservedTables.add(key);
+        continue;
+      }
+      if (tableMode === undefined) continue;
+      appliedCount += 1;
       const list = byTable.get(key) ?? [];
       list.push(rule);
       byTable.set(key, list);
     }
 
-    update((tables) =>
-      tables.map((tbl) => {
-        const key = tableKey(tbl);
-        const tableUpdates = byTable.get(key);
-        if (!tableUpdates) return tbl;
-        const updateByCol = new Map(tableUpdates.map((u) => [u.column_name, u]));
-        const seen = new Set<string>();
-        const nextColumns: PolicyColumnRule[] = tbl.columns.map((col) => {
-          const applied = updateByCol.get(col.column);
-          if (!applied) return col;
-          seen.add(col.column);
-          return {
-            ...col,
-            classification: applied.label,
-            ...applyRuleActionChange(col, applied.action, {
-              keyName: applied.key_name,
-              environment: policy.environment,
+    if (appliedCount > 0) {
+      update((tables) =>
+        tables.map((tbl) => {
+          if (tbl.mode === 'preserve_destination') return tbl;
+          const key = tableKey(tbl);
+          const tableUpdates = byTable.get(key);
+          if (!tableUpdates) return tbl;
+          const updateByCol = new Map(tableUpdates.map((u) => [u.column_name, u]));
+          const seen = new Set<string>();
+          const nextColumns: PolicyColumnRule[] = tbl.columns.map((col) => {
+            const applied = updateByCol.get(col.column);
+            if (!applied) return col;
+            seen.add(col.column);
+            return {
+              ...col,
               classification: applied.label,
-            }),
-          };
-        });
-        for (const applied of tableUpdates) {
-          if (seen.has(applied.column_name)) continue;
-          nextColumns.push({
-            column: applied.column_name,
-            classification: applied.label,
-            entity_type: tbl.entity_type ?? null,
-            ...applyRuleActionChange(
-              { key_name: null, transform_params: null, classification: applied.label },
-              applied.action,
-              {
+              ...applyRuleActionChange(col, applied.action, {
                 keyName: applied.key_name,
                 environment: policy.environment,
                 classification: applied.label,
-              },
-            ),
+              }),
+            };
           });
-        }
-        return { ...tbl, columns: nextColumns };
-      }),
-    );
+          for (const applied of tableUpdates) {
+            if (seen.has(applied.column_name)) continue;
+            nextColumns.push({
+              column: applied.column_name,
+              classification: applied.label,
+              entity_type: tbl.entity_type ?? null,
+              ...applyRuleActionChange(
+                { key_name: null, transform_params: null, classification: applied.label },
+                applied.action,
+                {
+                  keyName: applied.key_name,
+                  environment: policy.environment,
+                  classification: applied.label,
+                },
+              ),
+            });
+          }
+          return { ...tbl, columns: nextColumns };
+        }),
+      );
+    }
 
     closeRecommendationsDrawer();
-    const summaryText = `Applied ${rules.length} recommended ${rules.length === 1 ? 'rule' : 'rules'} to draft. Save to persist a new policy version.`;
+    const skippedTableCount = skippedPreservedTables.size;
+    const skippedSummary =
+      skippedPreservedCount > 0
+        ? `Skipped ${skippedPreservedCount} ${skippedPreservedCount === 1 ? 'rule' : 'rules'} across ${skippedTableCount} preserved ${skippedTableCount === 1 ? 'table' : 'tables'} (read-only).`
+        : '';
+
+    if (appliedCount === 0 && skippedPreservedCount > 0) {
+      const summaryText = `No rules applied. ${skippedSummary}`;
+      setMessage({ tone: 'ok', text: summaryText });
+      announce(summaryText);
+      return;
+    }
+
+    if (appliedCount === 0) return;
+
+    const summaryText =
+      skippedSummary.length > 0
+        ? `Applied ${appliedCount} recommended ${appliedCount === 1 ? 'rule' : 'rules'} to draft. ${skippedSummary} Save to persist a new policy version.`
+        : `Applied ${appliedCount} recommended ${appliedCount === 1 ? 'rule' : 'rules'} to draft. Save to persist a new policy version.`;
     setMessage({ tone: 'ok', text: summaryText });
     announce(summaryText);
   };
@@ -3030,6 +3089,7 @@ function PolicyVersionEditor({
                   value={String(isViewingHistory ? selectedVersionNumber : policy.latest_version)}
                   onChange={(e) => {
                     const next = Number(e.target.value);
+                    setActiveSimilarityFilter(null);
                     setSelectedVersionNumber(next === policy.latest_version ? null : next);
                   }}
                   className="rounded-md px-2 py-1 text-xs font-medium"
@@ -3933,9 +3993,10 @@ function PolicyVersionEditor({
                 <button
                   type="button"
                   aria-pressed={editorViewMode === 'all-columns'}
-                  onClick={() =>
-                    setEditorViewMode((m) => (m === 'all-columns' ? 'table' : 'all-columns'))
-                  }
+                  onClick={() => {
+                    setActiveSimilarityFilter(null);
+                    setEditorViewMode((m) => (m === 'all-columns' ? 'table' : 'all-columns'));
+                  }}
                   className={`shrink-0 rounded-md px-2.5 py-1 text-xs font-semibold transition-colors cursor-pointer ${
                     editorViewMode === 'all-columns'
                       ? 'bg-indigo-600 text-white hover:bg-indigo-700'
@@ -4541,8 +4602,15 @@ function TableRuleEditor({
   const [ruleExpr, setRuleExpr] = useState('');
   const [ruleColumn, setRuleColumn] = useState('');
   const [ruleAction, setRuleAction] = useState<ColumnAction>('null');
-  const [ruleError, setRuleError] = useState<string | null>(null);
+  const [ruleError, setRuleError] = useState<{
+    field: 'expr' | 'column' | 'action';
+    message: string;
+  } | null>(null);
+  const ruleErrorId = useId();
   const rowRuleKindSelectRef = useRef<HTMLSelectElement | null>(null);
+  const rowRuleExprInputRef = useRef<HTMLInputElement | null>(null);
+  const rowRuleColumnSelectRef = useRef<HTMLSelectElement | null>(null);
+  const rowRuleActionSelectRef = useRef<HTMLSelectElement | null>(null);
   const { armRemovalFocus: armRowRuleRemovalFocus, getItemRef: getRowRuleDeleteBtnRef } =
     useListRemovalFocus({
       itemCount: (rule.rows ?? []).length,
@@ -4904,17 +4972,21 @@ function TableRuleEditor({
   const addRowRule = () => {
     const expr = ruleExpr.trim();
     if (!expr) {
-      setRuleError('Enter a row rule expression.');
+      setRuleError({ field: 'expr', message: 'Enter a row rule expression.' });
+      rowRuleExprInputRef.current?.focus();
       return;
     }
     if (ruleKind === 'when' && !effectiveRuleColumn) {
-      setRuleError('Select an allowed column to override.');
+      setRuleError({ field: 'column', message: 'Select an allowed column to override.' });
+      rowRuleColumnSelectRef.current?.focus();
       return;
     }
     if (ruleKind === 'when' && rowOverrideForbiddenSet.has(ruleAction)) {
-      setRuleError(
-        `\`${ruleAction}\` is blocked in lower-env for ${rowOverrideClassification ?? 'this'} column.`,
-      );
+      setRuleError({
+        field: 'action',
+        message: `\`${ruleAction}\` is blocked in lower-env for ${rowOverrideClassification ?? 'this'} column.`,
+      });
+      rowRuleActionSelectRef.current?.focus();
       return;
     }
     setRuleError(null);
@@ -4922,25 +4994,13 @@ function TableRuleEditor({
       environment,
       classification: rule.columns.find((c) => c.column === effectiveRuleColumn)?.classification,
     };
-    const initialOverride: RowColumnOverride =
-      ruleAction === 'json_mask' || ruleAction === 'xml_mask'
-        ? {
-            action: ruleAction,
-            transform_params: {
-              path_rules: defaultPathRulesForAction(ruleAction, rowColumnContext),
-              on_parse_error: 'null',
-            },
-          }
-        : ruleAction === 'regex_mask'
-          ? {
-              action: ruleAction,
-              transform_params: {
-                regex_rules: defaultRegexRules(rowColumnContext),
-                replace_all: true,
-                on_no_match: 'null',
-              },
-            }
-          : ruleAction;
+    const seededParams = seedTransformParamsForAction(ruleAction, null, rowColumnContext);
+    const initialOverride: RowColumnOverride = seededParams
+      ? {
+          action: ruleAction,
+          transform_params: seededParams,
+        }
+      : ruleAction;
     const next: PolicyRowRule =
       ruleKind === 'exclude_when'
         ? { exclude_when: expr, column_overrides: {} }
@@ -5015,9 +5075,24 @@ function TableRuleEditor({
               className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs space-y-2.5"
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <h3 id="table-mode-heading" className="text-sm font-semibold text-slate-900">
-                  Table mode · {tableKey(rule)}
-                </h3>
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 id="table-mode-heading" className="text-sm font-semibold text-slate-900">
+                    Table mode · {tableKey(rule)}
+                  </h3>
+                  {(rule.mode === 'truncate' || isPreserved) && (
+                    <span
+                      data-testid="table-mode-protected-badge"
+                      className="inline-flex items-center gap-1.5 rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-800"
+                    >
+                      <ShieldCheck className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                      <span>
+                        {isPreserved
+                          ? 'Protected via Preserve destination (no source rows emitted)'
+                          : 'Protected via Truncate (no source rows emitted)'}
+                      </span>
+                    </span>
+                  )}
+                </div>
                 <Select
                   aria-label={`Table mode for ${tableKey(rule)}`}
                   disabled={!editable}
@@ -5509,7 +5584,10 @@ function TableRuleEditor({
                       <option value="when">override a column when</option>
                     </Select>
                     <TextInput
+                      ref={rowRuleExprInputRef}
                       aria-label="Row rule expression"
+                      invalid={ruleError?.field === 'expr'}
+                      aria-describedby={ruleError?.field === 'expr' ? ruleErrorId : undefined}
                       value={ruleExpr}
                       onChange={(e) => {
                         setRuleExpr(e.target.value);
@@ -5521,7 +5599,10 @@ function TableRuleEditor({
                     {ruleKind === 'when' && (
                       <>
                         <Select
+                          ref={rowRuleColumnSelectRef}
                           aria-label="Override column"
+                          invalid={ruleError?.field === 'column'}
+                          aria-describedby={ruleError?.field === 'column' ? ruleErrorId : undefined}
                           value={effectiveRuleColumn}
                           onChange={(e) => {
                             setRuleColumn(e.target.value);
@@ -5537,8 +5618,12 @@ function TableRuleEditor({
                           ))}
                         </Select>
                         <Select
+                          ref={rowRuleActionSelectRef}
                           aria-label="Override action"
-                          aria-invalid={rowOverrideForbiddenSet.has(ruleAction) || undefined}
+                          invalid={
+                            ruleError?.field === 'action' || rowOverrideForbiddenSet.has(ruleAction)
+                          }
+                          aria-describedby={ruleError?.field === 'action' ? ruleErrorId : undefined}
                           value={ruleAction}
                           onChange={(e) => {
                             setRuleAction(e.target.value as ColumnAction);
@@ -5572,18 +5657,7 @@ function TableRuleEditor({
                   {ruleKind === 'when' && rowOverrideBlockedHint && (
                     <p className="text-[11px] text-slate-600">{rowOverrideBlockedHint}</p>
                   )}
-                  {ruleError && (
-                    <div
-                      role="alert"
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-rose-600 bg-rose-50 px-3 py-1.5 text-xs font-medium text-rose-900"
-                    >
-                      <AlertCircle
-                        className="h-3.5 w-3.5 shrink-0 text-rose-700"
-                        aria-hidden="true"
-                      />
-                      <span>{ruleError}</span>
-                    </div>
-                  )}
+                  <FieldError id={ruleErrorId} error={ruleError?.message} />
                 </div>
               )}
             </section>
@@ -5711,6 +5785,8 @@ function AllColumnsRuleEditor({
 }: AllColumnsRuleEditorProps) {
   const announce = useLiveAnnounce();
   const filterInputRef = useRef<HTMLInputElement | null>(null);
+  const similarityFilterClearRef = useRef<HTMLButtonElement | null>(null);
+  const lastFocusedPivotVersionRef = useRef(0);
   const presetsById = useMemo(
     () => new Map(transformPresets.map((p) => [p.id, p])),
     [transformPresets],
@@ -5747,6 +5823,23 @@ function AllColumnsRuleEditor({
     setHasCommentOnly(false);
     setSelectedRowKeys(new Set());
   }
+
+  useEffect(() => {
+    if (
+      similarityPivotVersion === 0 ||
+      activeSimilarityFilter === null ||
+      lastFocusedPivotVersionRef.current === similarityPivotVersion
+    ) {
+      return;
+    }
+    lastFocusedPivotVersionRef.current = similarityPivotVersion;
+    const clearBtn = similarityFilterClearRef.current;
+    if (clearBtn && clearBtn.isConnected && !clearBtn.disabled) {
+      clearBtn.focus();
+      if (document.activeElement === clearBtn) return;
+    }
+    restoreFocusOrFallback(filterInputRef);
+  }, [similarityPivotVersion, activeSimilarityFilter]);
   const [bulkClassification, setBulkClassification] = useState<BulkClassificationValue>(UNCHANGED);
   const [bulkAction, setBulkAction] = useState<BulkActionValue>(UNCHANGED);
   const [bulkKeyName, setBulkKeyName] = useState('');
@@ -6436,9 +6529,13 @@ function AllColumnsRuleEditor({
                     ({activeSimilarityFilter.matchCount})
                   </span>
                   <button
+                    ref={similarityFilterClearRef}
                     type="button"
                     aria-label="Clear similar columns filter"
-                    onClick={() => onClearSimilarityFilter?.()}
+                    onClick={() => {
+                      onClearSimilarityFilter?.();
+                      restoreFocusOrFallback(filterInputRef);
+                    }}
                     className="inline-flex h-4 w-4 items-center justify-center rounded-full text-sky-700 hover:bg-sky-200/70 hover:text-sky-950 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-sky-600 cursor-pointer"
                   >
                     <X className="h-3 w-3" aria-hidden="true" />

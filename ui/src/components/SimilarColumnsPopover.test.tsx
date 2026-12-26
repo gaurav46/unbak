@@ -1,4 +1,4 @@
-import { render, screen, within } from '@testing-library/react';
+import { fireEvent, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import type { RowSimilarityInfo } from '../lib/columnSimilarity';
@@ -89,6 +89,145 @@ describe('SimilarColumnsPopover', () => {
 
     expect(onFilter).toHaveBeenCalledTimes(1);
     expect(onFilter).toHaveBeenCalledWith(SAMPLE_SIMILARITY);
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+  });
+
+  it('moves focus inside the dialog on open, exposes a keyboard-scrollable list region, and cycles Tab / Shift+Tab without dismissing', async () => {
+    const user = userEvent.setup();
+    const onFilter = vi.fn();
+
+    render(
+      <div>
+        <SimilarColumnsPopover
+          similarity={SAMPLE_SIMILARITY}
+          ariaLabelName="public.patients.email"
+          onFilterSimilarColumns={onFilter}
+        />
+        <button type="button">Outside control</button>
+      </div>,
+    );
+
+    const badge = screen.getByRole('button', {
+      name: /2 similar columns for public\.patients\.email/i,
+    });
+    badge.focus();
+    await user.keyboard('{Enter}');
+
+    const dialog = screen.getByRole('dialog');
+    const scrollRegion = within(dialog).getByRole('region', {
+      name: /2 similar columns across 2 tables/i,
+    });
+    const filterBtn = within(dialog).getByRole('button', { name: 'Filter similar columns' });
+    const closeBtn = within(dialog).getByRole('button', { name: 'Close' });
+
+    expect(scrollRegion).toHaveAttribute('tabindex', '0');
+    expect(scrollRegion).toHaveFocus();
+
+    await user.tab();
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    expect(filterBtn).toHaveFocus();
+
+    await user.tab();
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    expect(closeBtn).toHaveFocus();
+
+    await user.tab();
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    expect(scrollRegion).toHaveFocus();
+
+    await user.tab({ shift: true });
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    expect(closeBtn).toHaveFocus();
+
+    await user.tab({ shift: true });
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    expect(filterBtn).toHaveFocus();
+
+    await user.tab({ shift: true });
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    expect(scrollRegion).toHaveFocus();
+
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(badge).toHaveFocus();
+  });
+
+  it('cycles Tab between the scrollable list and Close button when onFilterSimilarColumns is omitted', async () => {
+    const user = userEvent.setup();
+
+    render(
+      <div>
+        <SimilarColumnsPopover
+          similarity={SAMPLE_SIMILARITY}
+          ariaLabelName="public.patients.email"
+        />
+        <button type="button">Outside control</button>
+      </div>,
+    );
+
+    const badge = screen.getByRole('button', {
+      name: /2 similar columns for public\.patients\.email/i,
+    });
+    await user.click(badge);
+
+    const dialog = screen.getByRole('dialog');
+    const scrollRegion = within(dialog).getByRole('region', {
+      name: /2 similar columns across 2 tables/i,
+    });
+    const closeBtn = within(dialog).getByRole('button', { name: 'Close' });
+
+    expect(scrollRegion).toHaveFocus();
+
+    await user.tab();
+    expect(closeBtn).toHaveFocus();
+
+    await user.tab();
+    expect(scrollRegion).toHaveFocus();
+
+    await user.tab({ shift: true });
+    expect(closeBtn).toHaveFocus();
+
+    await user.click(closeBtn);
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(badge).toHaveFocus();
+  });
+
+  it('preserves popover on inner list scroll and dismisses on outer container or window scroll', async () => {
+    const user = userEvent.setup();
+
+    render(
+      <div data-testid="outer-scroll-container">
+        <SimilarColumnsPopover
+          similarity={SAMPLE_SIMILARITY}
+          ariaLabelName="public.patients.email"
+          onFilterSimilarColumns={vi.fn()}
+        />
+      </div>,
+    );
+
+    const badge = screen.getByRole('button', {
+      name: /2 similar columns for public\.patients\.email/i,
+    });
+    await user.click(badge);
+
+    const dialog = screen.getByRole('dialog');
+    const memberList = within(dialog).getByRole('region', {
+      name: /2 similar columns across 2 tables/i,
+    });
+    expect(memberList).toHaveAttribute('tabindex', '0');
+
+    // Scrolling inside the popover list does not dismiss the popover.
+    fireEvent.scroll(memberList);
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+
+    // Scrolling an outer container dismisses the popover.
+    fireEvent.scroll(screen.getByTestId('outer-scroll-container'));
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+
+    // Reopen and verify window scroll also dismisses the popover.
+    await user.click(badge);
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    fireEvent.scroll(window);
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
   });
 

@@ -82,7 +82,9 @@ fn main() {
     let keys: Vec<Vec<u8>> = (0..PARENT_KEY_COUNT)
         .map(|i| format!("PK-{i:08}").into_bytes())
         .collect();
-    store.insert_batch(&key_set, keys).expect("insert_batch");
+    store
+        .insert_batch(&key_set, keys.clone())
+        .expect("insert_batch");
     let spills = store.spill_count();
 
     let batches = Arc::new(build_lookup_batches());
@@ -110,6 +112,54 @@ fn main() {
         "sealed and unsealed match counts must be identical"
     );
 
+    // Evicted-sealed scenario: fit the entire parent key set in memory, seal it, then force
+    // eviction via `complete_sealed_spill` by inserting a second key set under budget pressure.
+    let evicted_budget_bytes = PARENT_KEY_COUNT * 32;
+    let evicted_store =
+        Arc::new(KeptKeyStore::in_temp_dir(evicted_budget_bytes).expect("evicted store"));
+    let evicted_ks = KeySetId {
+        source_table: TableId::new("dbo", "bench_evicted_parents"),
+        columns: vec!["id".to_owned()],
+    };
+    let pressure_ks = KeySetId {
+        source_table: TableId::new("dbo", "bench_pressure_parents"),
+        columns: vec!["id".to_owned()],
+    };
+    evicted_store
+        .insert_batch(&evicted_ks, keys)
+        .expect("insert evicted_ks");
+    assert_eq!(
+        evicted_store.spill_count(),
+        0,
+        "evicted_ks must fit in memory before sealing"
+    );
+    evicted_store
+        .seal_key_set(&evicted_ks)
+        .expect("seal evicted_ks");
+    let pressure_keys: Vec<Vec<u8>> = (0..64)
+        .map(|i| format!("PRESSURE-{i:08}").into_bytes())
+        .collect();
+    evicted_store
+        .insert_batch(&pressure_ks, pressure_keys)
+        .expect("insert pressure_ks");
+    assert!(
+        evicted_store.spill_count() > 0,
+        "pressure insert must evict sealed in-memory bucket to disk"
+    );
+
+    let (evicted_1w, evicted_hits_1w) =
+        run_concurrent_lookups(&evicted_store, &evicted_ks, &batches, 1);
+    let (evicted_4w, evicted_hits_4w) =
+        run_concurrent_lookups(&evicted_store, &evicted_ks, &batches, 4);
+    assert_eq!(
+        evicted_hits_1w, evicted_hits_4w,
+        "evicted-sealed 1w and 4w match counts must be identical"
+    );
+    assert_eq!(
+        evicted_hits_1w, hits_1w,
+        "evicted-sealed and normal sealed match counts must be identical"
+    );
+
     println!(
         "unsealed_spilled_reads (spills={spills}, lookups={total_lookups}, hits={unsealed_hits_1w}): \
          1w={unsealed_1w:.2}ms ({:.0} lookups/s), 4w={unsealed_4w:.2}ms ({:.0} lookups/s), speedup={:.2}x",
@@ -123,5 +173,13 @@ fn main() {
         total_lookups as f64 / (ms_1w / 1_000.0),
         total_lookups as f64 / (ms_4w / 1_000.0),
         ms_1w / ms_4w,
+    );
+    println!(
+        "evicted_sealed_reads   (spills={}, lookups={total_lookups}, hits={evicted_hits_1w}): \
+         1w={evicted_1w:.2}ms ({:.0} lookups/s), 4w={evicted_4w:.2}ms ({:.0} lookups/s), speedup={:.2}x",
+        evicted_store.spill_count(),
+        total_lookups as f64 / (evicted_1w / 1_000.0),
+        total_lookups as f64 / (evicted_4w / 1_000.0),
+        evicted_1w / evicted_4w,
     );
 }

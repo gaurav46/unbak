@@ -5,7 +5,7 @@ import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { describe, expect, it, vi } from 'vitest';
 import { API_BASE } from '../api/client';
-import type { RoleRecord, UserProfile } from '../api/types';
+import type { RoleRecord, UserInvitation, UserProfile } from '../api/types';
 import { App } from '../App';
 import { LiveAnnouncerProvider } from '../context/LiveAnnouncerContext';
 import { createInitialMockState, PERMISSION_CATALOG, toProfile } from '../mocks/data';
@@ -2209,5 +2209,348 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     });
     expect(roleFilter).toHaveValue('all');
     expect(screen.getByRole('article', { name: /user pat\.viewer/i })).toBeInTheDocument();
+  });
+
+  it('shows expired invitations sorted after pending rows, hides redeemed/revoked, keeps card visible when only expired exist, and allows resending expired invitations', async () => {
+    const user = userEvent.setup();
+    const now = Date.now();
+    const makeInvitation = (overrides: Partial<UserInvitation>): UserInvitation => ({
+      id: 'inv-default',
+      email: 'user@acme.io',
+      display_name: 'Default User',
+      username: 'default.user',
+      roles: ['viewer'],
+      permission_overrides: [],
+      status: 'pending',
+      delivery_status: 'email_sent',
+      delivery_error: null,
+      invited_by_user_id: 'u-admin',
+      invited_by_username: 'casey.admin',
+      created_at: new Date(now - 75 * 3600 * 1000).toISOString(),
+      expires_at: new Date(now + 24 * 3600 * 1000).toISOString(),
+      redeemed_at: null,
+      revoked_at: null,
+      last_sent_at: null,
+      ...overrides,
+    });
+
+    let currentInvitations: UserInvitation[] = [
+      makeInvitation({
+        id: 'inv-expired-1',
+        email: 'priya@acme.io',
+        display_name: 'Priya Nair',
+        username: 'priya.nair',
+        status: 'expired',
+        expires_at: new Date(now - 2 * 3600 * 1000).toISOString(),
+      }),
+      makeInvitation({
+        id: 'inv-redeemed-1',
+        email: 'redeemed@acme.io',
+        display_name: 'Redeemed User',
+        username: 'redeemed.user',
+        status: 'redeemed',
+      }),
+      makeInvitation({
+        id: 'inv-revoked-1',
+        email: 'revoked@acme.io',
+        display_name: 'Revoked User',
+        username: 'revoked.user',
+        status: 'revoked',
+      }),
+      makeInvitation({
+        id: 'inv-pending-1',
+        email: 'elena@acme.io',
+        display_name: 'Elena Rostova',
+        username: 'elena.rostova',
+        status: 'pending',
+        expires_at: new Date(now + 71 * 3600 * 1000).toISOString(),
+      }),
+    ];
+
+    server.use(
+      http.get(`${API_BASE}/users/invitations`, () =>
+        HttpResponse.json({
+          invitations: currentInvitations,
+          smtp_configured: true,
+        }),
+      ),
+      http.post(`${API_BASE}/users/invitations/:id/resend`, ({ params }) => {
+        const target = currentInvitations.find((inv) => inv.id === params.id);
+        if (!target) return HttpResponse.json({ error: 'Not found' }, { status: 404 });
+        const refreshed: UserInvitation = {
+          ...target,
+          status: 'pending',
+          expires_at: new Date(Date.now() + 72 * 3600 * 1000).toISOString(),
+          delivery_status: 'email_sent',
+        };
+        currentInvitations = currentInvitations.map((inv) =>
+          inv.id === refreshed.id ? refreshed : inv,
+        );
+        return HttpResponse.json({
+          invitation: refreshed,
+          invite_path: `/invite/unbak_inv_refreshed_${refreshed.id}`,
+          smtp_configured: true,
+        });
+      }),
+    );
+
+    const firstRender = renderAppAs('casey.admin', 'users');
+
+    const section = await screen.findByRole('region', { name: /^invitations$/i });
+    expect(within(section).getByText('1 pending · 1 expired')).toBeInTheDocument();
+
+    // Redeemed and revoked stay hidden; pending sorts before expired.
+    expect(within(section).queryByText('Redeemed User')).not.toBeInTheDocument();
+    expect(within(section).queryByText('Revoked User')).not.toBeInTheDocument();
+    const rows = within(section).getAllByRole('listitem');
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toHaveAccessibleName(/pending invitation for elena@acme\.io/i);
+    expect(rows[1]).toHaveAccessibleName(/expired invitation for priya@acme\.io/i);
+
+    // Expired row shows Expired badge, hides Copy link, and keeps Resend active.
+    expect(within(rows[1]!).getAllByText('Expired').length).toBeGreaterThanOrEqual(1);
+    expect(within(rows[1]!).queryByRole('button', { name: /copy link/i })).not.toBeInTheDocument();
+    const resendBtn = within(rows[1]!).getByRole('button', { name: /resend/i });
+    expect(resendBtn).toBeEnabled();
+
+    // Resending the expired invitation rotates it back to pending.
+    await user.click(resendBtn);
+    expect(
+      await screen.findByText(/resent invitation email to priya@acme\.io/i),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByDisplayValue(/\/invite\/unbak_inv_refreshed_inv-expired-1/i),
+    ).toBeInTheDocument();
+    await waitFor(() => {
+      expect(within(section).getByText('2 pending')).toBeInTheDocument();
+    });
+
+    // When only expired invitations exist, the card remains visible.
+    firstRender.unmount();
+    currentInvitations = [
+      makeInvitation({
+        id: 'inv-expired-only',
+        email: 'only.expired@acme.io',
+        display_name: 'Only Expired',
+        username: 'only.expired',
+        status: 'expired',
+        expires_at: new Date(now - 3600 * 1000).toISOString(),
+      }),
+    ];
+    renderAppAs('casey.admin', 'users');
+    const expiredOnlySection = await screen.findByRole('region', { name: /^invitations$/i });
+    expect(within(expiredOnlySection).getByText('1 expired')).toBeInTheDocument();
+    expect(within(expiredOnlySection).getByText('Only Expired')).toBeInTheDocument();
+  });
+
+  it('shows role load error with retry and validates usernames against server rules in InviteUserForm', async () => {
+    const user = userEvent.setup();
+    const initialState = createInitialMockState();
+    let failRoles = true;
+
+    server.use(
+      http.get(`${API_BASE}/roles`, () => {
+        if (failRoles) {
+          return HttpResponse.json({ error: 'Roles service unavailable' }, { status: 500 });
+        }
+        return HttpResponse.json(initialState.roles);
+      }),
+    );
+
+    renderAppAs('casey.admin', 'users');
+    await screen.findByText('Casey Morales');
+
+    await user.click(screen.getByRole('button', { name: /^invite user$/i }));
+    const inviteForm = screen.getByRole('form', { name: /invite user/i });
+
+    // Role load error renders QueryErrorBanner and blocks submission.
+    const rolesErrorBanner = await within(inviteForm).findByTestId(
+      'invite-user-roles-error-banner',
+    );
+    expect(rolesErrorBanner).toHaveTextContent(/roles could not be loaded/i);
+    const submitBtn = within(inviteForm).getByRole('button', { name: /send invitation/i });
+    expect(submitBtn).toBeDisabled();
+
+    // Retry recovers the role checkboxes and enables submission.
+    failRoles = false;
+    await user.click(within(rolesErrorBanner).getByRole('button', { name: /retry/i }));
+    await waitFor(() => {
+      expect(submitBtn).toBeEnabled();
+    });
+    expect(
+      within(inviteForm).queryByTestId('invite-user-roles-error-banner'),
+    ).not.toBeInTheDocument();
+
+    // Fill valid email & display name, then test username validation rules.
+    await user.type(within(inviteForm).getByLabelText(/email/i), 'alex@acme.io');
+    await user.type(within(inviteForm).getByLabelText(/display name/i), 'Alex Tester');
+    const usernameInput = within(inviteForm).getByLabelText(/username/i);
+
+    // Too short (1 character).
+    await user.clear(usernameInput);
+    await user.type(usernameInput, 'a');
+    await user.click(submitBtn);
+    expect(
+      await within(inviteForm).findByText(/username must be between 2 and 64 characters/i),
+    ).toBeInTheDocument();
+
+    // Invalid characters (space / !).
+    await user.clear(usernameInput);
+    await user.type(usernameInput, 'bad user!');
+    await user.click(submitBtn);
+    expect(
+      await within(inviteForm).findByText(/username may only contain ascii letters/i),
+    ).toBeInTheDocument();
+
+    // Too long (> 64 characters).
+    await user.clear(usernameInput);
+    await user.type(usernameInput, 'a'.repeat(65));
+    await user.click(submitBtn);
+    expect(
+      await within(inviteForm).findByText(/username must be between 2 and 64 characters/i),
+    ).toBeInTheDocument();
+  });
+
+  it('exposes full selectable activation URL and shows inline clipboard fallback notice when clipboard rejects or is undefined', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'users');
+
+    const section = await screen.findByRole('region', { name: /^invitations$/i });
+    const elenaRow = within(section).getByText('Elena Rostova').closest('li')!;
+
+    // Trigger resend to surface the one-time activation link banner.
+    await user.click(within(elenaRow).getByRole('button', { name: /resend/i }));
+    const banner = await screen.findByTestId('fresh-invite-link-banner');
+    const linkInput = within(banner).getByRole<HTMLInputElement>('textbox', {
+      name: /one-time activation link/i,
+    });
+    expect(linkInput).toHaveAttribute('readonly');
+    expect(linkInput.value).toMatch(/^http.*\/invite\/unbak_inv_/);
+
+    // Case 1: navigator.clipboard.writeText rejects.
+    const originalClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        writeText: vi.fn().mockRejectedValue(new Error('Clipboard permission denied')),
+      },
+    });
+    try {
+      await user.click(within(banner).getByRole('button', { name: /copy link/i }));
+      const alert = await within(banner).findByRole('alert');
+      expect(alert).toHaveTextContent(/clipboard blocked\. select and copy the link above\./i);
+
+      // Case 2: navigator.clipboard is undefined (non-HTTPS context).
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: undefined,
+      });
+      await user.click(within(banner).getByRole('button', { name: /copy link/i }));
+      expect(within(banner).getByRole('alert')).toHaveTextContent(
+        /clipboard blocked\. select and copy the link above\./i,
+      );
+    } finally {
+      if (originalClipboard) {
+        Object.defineProperty(navigator, 'clipboard', originalClipboard);
+      } else {
+        Object.defineProperty(navigator, 'clipboard', {
+          configurable: true,
+          value: undefined,
+        });
+      }
+    }
+  });
+
+  it('requires inline revoke confirmation and isolates per-row busy locks during concurrent invitation actions', async () => {
+    const user = userEvent.setup();
+
+    let resolveResendElena!: () => void;
+    let resolveRevokeMarcus!: () => void;
+
+    const initialState = createInitialMockState();
+    const initialInvitations = initialState.invitations.map((inv) => ({
+      id: inv.id,
+      email: inv.email,
+      display_name: inv.display_name,
+      username: inv.username,
+      roles: [...inv.roles],
+      permission_overrides: [],
+      status: inv.status,
+      delivery_status: inv.delivery_status,
+      delivery_error: inv.delivery_error,
+      invited_by_user_id: inv.invited_by,
+      invited_by_username: inv.invited_by_username,
+      created_at: inv.created_at,
+      expires_at: inv.expires_at,
+      redeemed_at: inv.redeemed_at,
+      revoked_at: inv.revoked_at,
+      last_sent_at: inv.last_sent_at,
+    }));
+    const elenaId = initialInvitations[0]!.id;
+    const marcusId = initialInvitations[1]!.id;
+    let currentInvitations = [...initialInvitations];
+
+    server.use(
+      http.get(`${API_BASE}/users/invitations`, () =>
+        HttpResponse.json({
+          invitations: currentInvitations,
+          smtp_configured: true,
+        }),
+      ),
+      http.post(`${API_BASE}/users/invitations/${elenaId}/resend`, async () => {
+        await new Promise<void>((resolve) => {
+          resolveResendElena = resolve;
+        });
+        return HttpResponse.json({
+          invitation: currentInvitations[0],
+          invite_path: '/invite/unbak_inv_elena_rotated',
+          smtp_configured: true,
+        });
+      }),
+      http.post(`${API_BASE}/users/invitations/${marcusId}/revoke`, async () => {
+        await new Promise<void>((resolve) => {
+          resolveRevokeMarcus = resolve;
+        });
+        const revoked = { ...currentInvitations[1]!, status: 'revoked' as const };
+        currentInvitations = currentInvitations.map((inv) => (inv.id === marcusId ? revoked : inv));
+        return HttpResponse.json({ invitation: revoked });
+      }),
+    );
+
+    renderAppAs('casey.admin', 'users');
+
+    const section = await screen.findByRole('region', { name: /^invitations$/i });
+    const elenaRow = within(section).getByText('Elena Rostova').closest('li')!;
+    const marcusRow = within(section).getByText('Marcus Chen').closest('li')!;
+
+    // Inline revoke confirmation: Cancel keeps the invitation without calling revoke.
+    await user.click(within(marcusRow).getByRole('button', { name: /^revoke$/i }));
+    expect(within(marcusRow).getByText(/revoke invitation\?/i)).toBeInTheDocument();
+    await user.click(within(marcusRow).getByRole('button', { name: /^cancel$/i }));
+    expect(within(marcusRow).queryByText(/revoke invitation\?/i)).not.toBeInTheDocument();
+    expect(within(section).getByText('Marcus Chen')).toBeInTheDocument();
+
+    // Start resending Elena (stays in flight) while confirming revoke on Marcus concurrently.
+    await user.click(within(elenaRow).getByRole('button', { name: /resend/i }));
+    expect(within(elenaRow).getByRole('button', { name: /resending/i })).toBeDisabled();
+    expect(within(elenaRow).getByRole('button', { name: /^revoke$/i })).toBeDisabled();
+
+    // Marcus row remains independently interactive while Elena is resending.
+    await user.click(within(marcusRow).getByRole('button', { name: /^revoke$/i }));
+    await user.click(within(marcusRow).getByRole('button', { name: /confirm revoke/i }));
+    expect(within(marcusRow).getByRole('button', { name: /revoking/i })).toBeDisabled();
+
+    // Complete Marcus's revoke first; Elena's resend lock must remain active.
+    resolveRevokeMarcus();
+    await waitFor(() => {
+      expect(within(section).queryByText('Marcus Chen')).not.toBeInTheDocument();
+    });
+    expect(within(elenaRow).getByRole('button', { name: /resending/i })).toBeDisabled();
+
+    // Complete Elena's resend; Elena's controls re-enable.
+    resolveResendElena();
+    await waitFor(() => {
+      expect(within(elenaRow).getByRole('button', { name: /^resend$/i })).toBeEnabled();
+    });
   });
 });

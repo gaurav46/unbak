@@ -355,4 +355,81 @@ describe('Tabs', () => {
     expect(alphaTab).toHaveFocus();
     expect(alphaTab).toHaveAttribute('aria-selected', 'true');
   });
+
+  it('supports variant="underline" with optional testId, underline styling, renderHeader, and keyboard focus sync', async () => {
+    const user = userEvent.setup();
+    const underlineTabs: readonly TabItem<DemoTab>[] = [
+      { id: 'alpha', label: 'Alpha', testId: 'underline-tab-alpha' },
+      { id: 'beta', label: 'Beta', testId: 'underline-tab-beta' },
+      { id: 'gamma', label: 'Gamma', testId: 'underline-tab-gamma' },
+    ];
+
+    function UnderlineTabsDemo() {
+      const [active, setActive] = useState<DemoTab>('alpha');
+      return (
+        <Tabs
+          variant="underline"
+          tabs={underlineTabs}
+          activeTab={active}
+          onTabChange={setActive}
+          ariaLabel="Underline views"
+          renderHeader={(tabList) => (
+            <div data-testid="underline-header">
+              {tabList}
+              <span>Status strip</span>
+            </div>
+          )}
+          renderPanel={(tabId) => <p>{`Underline panel ${tabId}`}</p>}
+        />
+      );
+    }
+
+    render(<UnderlineTabsDemo />);
+
+    const tablist = screen.getByRole('tablist', { name: 'Underline views' });
+    expect(tablist).toHaveClass('flex', 'items-center', 'gap-5', '-mb-3');
+    expect(screen.getByTestId('underline-header')).toContainElement(tablist);
+
+    const alphaTab = screen.getByTestId('underline-tab-alpha');
+    const betaTab = screen.getByTestId('underline-tab-beta');
+    const gammaTab = screen.getByTestId('underline-tab-gamma');
+
+    expect(alphaTab).toHaveAttribute('role', 'tab');
+    expect(alphaTab).toHaveAttribute('aria-selected', 'true');
+    expect(alphaTab).toHaveAttribute('tabindex', '0');
+    expect(alphaTab).toHaveClass(
+      'border-b-2',
+      'border-indigo-700',
+      'font-semibold',
+      'text-indigo-800',
+    );
+    expect(betaTab).toHaveAttribute('aria-selected', 'false');
+    expect(betaTab).toHaveAttribute('tabindex', '-1');
+    expect(betaTab).toHaveClass(
+      'border-b-2',
+      'border-transparent',
+      'font-medium',
+      'text-slate-600',
+    );
+
+    alphaTab.focus();
+    expect(alphaTab).toHaveFocus();
+
+    await user.keyboard('{ArrowRight}');
+    expect(betaTab).toHaveFocus();
+    expect(betaTab).toHaveAttribute('aria-selected', 'true');
+    expect(betaTab).toHaveAttribute('tabindex', '0');
+    expect(alphaTab).toHaveAttribute('tabindex', '-1');
+    expect(screen.getByRole('tabpanel', { name: 'Beta' })).toHaveTextContent(
+      'Underline panel beta',
+    );
+
+    await user.keyboard('{End}');
+    expect(gammaTab).toHaveFocus();
+    expect(gammaTab).toHaveAttribute('aria-selected', 'true');
+
+    await user.keyboard('{Home}');
+    expect(alphaTab).toHaveFocus();
+    expect(alphaTab).toHaveAttribute('aria-selected', 'true');
+  });
 });

@@ -3,9 +3,9 @@ import {
   AlertCircle,
   BookOpen,
   Check,
-  CheckCircle2,
   Circle,
   CircleDot,
+  ClipboardList,
   Copy,
   Database,
   KeyRound,
@@ -96,7 +96,7 @@ function SectionIcon({
   const cls = `h-4 w-4 shrink-0 ${highlighted ? 'text-indigo-700' : 'text-slate-500'}`;
   switch (sectionId) {
     case 'prerequisites':
-      return <CheckCircle2 className={cls} aria-hidden="true" />;
+      return <ClipboardList className={cls} aria-hidden="true" />;
     case 'permissions':
       return <KeyRound className={cls} aria-hidden="true" />;
     case 'tls':
@@ -118,10 +118,12 @@ function GuideSnippetBlock({ snippet }: { snippet: GuideSnippet }) {
   const announce = useLiveAnnounce();
   const { status, copy } = useCopyFeedback({
     allowExecCommandFallback: true,
+    resetStatusOnTimeout: true,
     onSuccess: () => announce(`Copied ${snippet.label}`),
     onError: () => announce(`Failed to copy ${snippet.label}`),
   });
   const isCopied = status === 'copied';
+  const isFailed = status === 'failed';
 
   return (
     <div className="space-y-1.5">
@@ -130,15 +132,27 @@ function GuideSnippetBlock({ snippet }: { snippet: GuideSnippet }) {
         <button
           type="button"
           onClick={() => void copy(snippet.code, snippet.id)}
-          aria-label={isCopied ? `Copied ${snippet.label}` : snippet.copyAriaLabel}
-          className="inline-flex items-center gap-1 rounded-md border border-outline bg-slate-50 px-2 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-100 focus-ring-visible transition-colors"
+          aria-label={
+            isCopied
+              ? `Copied ${snippet.label}`
+              : isFailed
+                ? `Failed to copy ${snippet.label}`
+                : snippet.copyAriaLabel
+          }
+          className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium focus-ring-visible transition-colors ${
+            isFailed
+              ? 'border-rose-400 bg-rose-50 text-rose-700 hover:bg-rose-100'
+              : 'border-outline bg-slate-50 text-slate-700 hover:bg-slate-100'
+          }`}
         >
           {isCopied ? (
             <Check className="h-3 w-3 text-emerald-700" aria-hidden="true" />
+          ) : isFailed ? (
+            <AlertCircle className="h-3 w-3 text-rose-700" aria-hidden="true" />
           ) : (
             <Copy className="h-3 w-3 text-slate-500" aria-hidden="true" />
           )}
-          <span>{isCopied ? 'Copied' : 'Copy'}</span>
+          <span>{isCopied ? 'Copied' : isFailed ? 'Copy failed' : 'Copy'}</span>
         </button>
       </div>
       <ScrollableRegion
@@ -150,6 +164,9 @@ function GuideSnippetBlock({ snippet }: { snippet: GuideSnippet }) {
           <code>{snippet.code}</code>
         </pre>
       </ScrollableRegion>
+      {isFailed && (
+        <p className="text-[11px] text-rose-700">Clipboard unavailable. Select snippet to copy.</p>
+      )}
     </div>
   );
 }
@@ -158,10 +175,12 @@ function GuideSectionCard({
   section,
   isHighlighted,
   sectionRef,
+  headingRef,
 }: {
   section: GuideSection;
   isHighlighted: boolean;
   sectionRef: (node: HTMLElement | null) => void;
+  headingRef: (node: HTMLHeadingElement | null) => void;
 }) {
   return (
     <section
@@ -177,7 +196,9 @@ function GuideSectionCard({
         <div className="flex items-center gap-1.5 min-w-0">
           <SectionIcon sectionId={section.id} highlighted={isHighlighted} />
           <h4
-            className={`text-xs font-semibold ${
+            ref={headingRef}
+            tabIndex={-1}
+            className={`rounded-sm text-xs font-semibold focus-ring-visible ${
               isHighlighted ? 'text-indigo-900' : 'text-slate-900'
             }`}
           >
@@ -227,9 +248,9 @@ function GuideSectionCard({
                     Provided
                   </span>
                 ) : item.status === 'optional' ? (
-                  <span className="text-[10px] text-slate-500">Optional</span>
+                  <span className="text-[10px] text-slate-600">Optional</span>
                 ) : (
-                  <span className="text-[10px] text-slate-500">Unverified</span>
+                  <span className="text-[10px] text-slate-600">Unverified</span>
                 )}
               </div>
             </li>
@@ -291,6 +312,7 @@ export function ConnectorSetupGuidePanel({
 }: ConnectorSetupGuidePanelProps) {
   const guide = getConnectorSetupGuide(context);
   const sectionRefs = useRef<Partial<Record<GuideSectionId, HTMLElement | null>>>({});
+  const headingRefs = useRef<Partial<Record<GuideSectionId, HTMLHeadingElement | null>>>({});
 
   const effectiveActiveSection: GuideSectionId =
     activeSection !== null && guide.sections.some((section) => section.id === activeSection)
@@ -302,6 +324,10 @@ export function ConnectorSetupGuidePanel({
     const node = sectionRefs.current[sectionId];
     if (node && typeof node.scrollIntoView === 'function') {
       node.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+    const headingNode = headingRefs.current[sectionId];
+    if (headingNode && typeof headingNode.focus === 'function') {
+      headingNode.focus({ preventScroll: true });
     }
   };
 
@@ -326,7 +352,7 @@ export function ConnectorSetupGuidePanel({
               <button
                 key={section.id}
                 type="button"
-                aria-pressed={isSelected}
+                aria-current={isSelected ? 'location' : undefined}
                 onClick={() => handleJump(section.id)}
                 className={`rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors focus-ring-visible ${
                   isSelected
@@ -354,6 +380,9 @@ export function ConnectorSetupGuidePanel({
             isHighlighted={section.id === effectiveActiveSection}
             sectionRef={(node) => {
               sectionRefs.current[section.id] = node;
+            }}
+            headingRef={(node) => {
+              headingRefs.current[section.id] = node;
             }}
           />
         ))}
