@@ -1158,7 +1158,9 @@ describe('PipelinesRunsScreen', () => {
       expect(retryButton).toHaveTextContent('Retrying…');
       expect(retryButton).toHaveAccessibleName('Retrying…');
       expect(retryButton).toHaveAttribute('aria-busy', 'true');
-      expect(retryButton).toBeDisabled();
+      expect(retryButton).toHaveAttribute('aria-disabled', 'true');
+      expect(retryButton).not.toBeDisabled();
+      expect(document.activeElement).toBe(retryButton);
     });
 
     resolveRetry?.();
@@ -11114,5 +11116,476 @@ describe('PipelinesRunsScreen', () => {
         expect.objectContaining({ label: 'Staging Catchup', enabled: true }),
       ]),
     );
+  });
+
+  it('retains and restores focus in RunOptionsModal on Retry, Clear, and pending Start Run submission', async () => {
+    const user = userEvent.setup();
+    let failSnapshots = true;
+    let resolveSnapshotsRetry: () => void = () => {};
+    let failPolicy = true;
+    let resolvePolicyRetry: () => void = () => {};
+    let startRunCalls = 0;
+    let resolveStartRun: () => void = () => {};
+
+    server.use(
+      http.get(`${API_BASE}/connections/:id/snapshots`, async () => {
+        if (failSnapshots) {
+          return HttpResponse.json(
+            { error: { code: 'bad_request', message: 'snapshot store unavailable' } },
+            { status: 400 },
+          );
+        }
+        await new Promise<void>((resolve) => {
+          resolveSnapshotsRetry = resolve;
+        });
+        return HttpResponse.json([
+          {
+            id: '00000000-0000-4000-8004-000000000199',
+            connection_id: '00000000-0000-4000-8002-000000000001',
+            snapshot_key: 'ClinicalDW_recovered.bak',
+            database_name: 'ClinicalDW',
+            backup_lsn: null,
+            content_hash: null,
+            discovered_at: '2026-12-06T01:00:00Z',
+          },
+        ]);
+      }),
+      http.get(`${API_BASE}/policies/:id/export`, async ({ params, request }) => {
+        if (failPolicy) {
+          return HttpResponse.json(
+            { error: { code: 'bad_request', message: 'policy tables offline' } },
+            { status: 400 },
+          );
+        }
+        await new Promise<void>((resolve) => {
+          resolvePolicyRetry = resolve;
+        });
+        const version = Number(new URL(request.url).searchParams.get('version') ?? '1');
+        return HttpResponse.json({
+          policy_id: String(params.id),
+          version: {
+            id: '00000000-0000-4000-8003-000000000002',
+            policy_id: String(params.id),
+            version,
+            state: 'approved',
+            author_id: '00000000-0000-4000-8000-000000000001',
+            approver_id: '00000000-0000-4000-8000-000000000002',
+            approval_comment: 'ok',
+            created_at: '2026-04-01T00:00:00Z',
+            approved_at: '2026-04-01T00:00:00Z',
+            definition: {
+              tables: [
+                { schema_name: 'dbo', table_name: 'Patients', columns: [], rows: [] },
+                { schema_name: 'dbo', table_name: 'Encounters', columns: [], rows: [] },
+              ],
+            },
+          },
+        });
+      }),
+      http.post(`${API_BASE}/pipelines/:id/runs`, async () => {
+        startRunCalls += 1;
+        await new Promise<void>((resolve) => {
+          resolveStartRun = resolve;
+        });
+        return HttpResponse.json(
+          { error: { code: 'conflict', message: 'active run already in progress' } },
+          { status: 409 },
+        );
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+    await user.click(
+      screen.getByRole('button', { name: /run with options clinical-lowerenv-to-clickhouse/i }),
+    );
+    const dialog = await screen.findByRole('dialog', { name: /run with options/i });
+
+    // 1. Snapshot QueryErrorBanner Retry keeps focus while refetching and restores focus to snapshot select on recovery.
+    const snapshotAlert = await within(dialog).findByText(/snapshot store unavailable/i);
+    const snapshotBanner = snapshotAlert.closest('[role="alert"]');
+    expect(snapshotBanner).not.toBeNull();
+    const snapshotRetryBtn = within(snapshotBanner as HTMLElement).getByRole('button', {
+      name: /^retry$/i,
+    });
+    failSnapshots = false;
+    await user.click(snapshotRetryBtn);
+
+    await waitFor(() => {
+      expect(snapshotRetryBtn).toHaveAttribute('aria-disabled', 'true');
+      expect(snapshotRetryBtn).toHaveAttribute('aria-busy', 'true');
+      expect(document.activeElement).toBe(snapshotRetryBtn);
+    });
+    resolveSnapshotsRetry();
+
+    const snapshotSelect = within(dialog).getByLabelText(/source snapshot/i);
+    await waitFor(() => {
+      expect(snapshotSelect).toBeEnabled();
+      expect(document.activeElement).toBe(snapshotSelect);
+    });
+
+    // 2. Policy tables QueryErrorBanner Retry keeps focus while refetching and restores focus to Select all on recovery.
+    const policyAlert = await within(dialog).findByText(/policy tables offline/i);
+    const policyBanner = policyAlert.closest('[role="alert"]');
+    expect(policyBanner).not.toBeNull();
+    const policyRetryBtn = within(policyBanner as HTMLElement).getByRole('button', {
+      name: /^retry$/i,
+    });
+    failPolicy = false;
+    await user.click(policyRetryBtn);
+
+    await waitFor(() => {
+      expect(policyRetryBtn).toHaveAttribute('aria-disabled', 'true');
+      expect(policyRetryBtn).toHaveAttribute('aria-busy', 'true');
+      expect(document.activeElement).toBe(policyRetryBtn);
+    });
+    resolvePolicyRetry();
+
+    const selectAllBtn = await within(dialog).findByRole('button', { name: /^select all$/i });
+    await waitFor(() => {
+      expect(document.activeElement).toBe(selectAllBtn);
+    });
+
+    // 3. Clear moves focus to Select all instead of dropping to document.body.
+    const clearBtn = within(dialog).getByRole('button', { name: /^clear$/i });
+    await user.click(clearBtn);
+    expect(clearBtn).toBeDisabled();
+    expect(document.activeElement).toBe(selectAllBtn);
+
+    // Re-select all tables and submit Start Run: focus stays on submit button while pending and on error.
+    await user.click(selectAllBtn);
+    const submitBtn = within(dialog).getByRole('button', { name: /^start run$/i });
+    await user.click(submitBtn);
+
+    await waitFor(() => {
+      expect(submitBtn).toHaveAttribute('aria-disabled', 'true');
+      expect(submitBtn).toHaveAttribute('aria-busy', 'true');
+      expect(submitBtn).not.toBeDisabled();
+      expect(document.activeElement).toBe(submitBtn);
+    });
+
+    await user.click(submitBtn);
+    expect(startRunCalls).toBe(1);
+
+    resolveStartRun();
+    await waitFor(() => {
+      expect(within(dialog).getByText(/active run already in progress/i)).toBeInTheDocument();
+      expect(submitBtn).not.toHaveAttribute('aria-busy');
+      expect(document.activeElement).toBe(submitBtn);
+    });
+  });
+
+  it('preserves submit button focus while pending and on error in ClearDestinationModal, ClonePipelineModal, EditPipelineForm, and InlineScheduleEditor', async () => {
+    const user = userEvent.setup();
+    let clearCalls = 0;
+    let resolveClear: () => void = () => {};
+    let cloneCalls = 0;
+    let resolveClone: () => void = () => {};
+    let editCalls = 0;
+    let resolveEdit: () => void = () => {};
+    let scheduleCalls = 0;
+    let resolveSchedule: () => void = () => {};
+
+    server.use(
+      http.post(`${API_BASE}/pipelines/:id/clear`, async () => {
+        clearCalls += 1;
+        await new Promise<void>((resolve) => {
+          resolveClear = resolve;
+        });
+        return HttpResponse.json(
+          { error: { code: 'conflict', message: 'clear blocked by active run' } },
+          { status: 409 },
+        );
+      }),
+      http.post(`${API_BASE}/pipelines/:id/clone`, async () => {
+        cloneCalls += 1;
+        await new Promise<void>((resolve) => {
+          resolveClone = resolve;
+        });
+        return HttpResponse.json(
+          { error: { code: 'conflict', message: 'clone name already exists' } },
+          { status: 409 },
+        );
+      }),
+      http.patch(`${API_BASE}/pipelines/:id`, async () => {
+        editCalls += 1;
+        await new Promise<void>((resolve) => {
+          resolveEdit = resolve;
+        });
+        return HttpResponse.json(
+          { error: { code: 'conflict', message: 'edit blocked by active run' } },
+          { status: 409 },
+        );
+      }),
+      http.patch(`${API_BASE}/pipelines/:id/schedule`, async () => {
+        scheduleCalls += 1;
+        await new Promise<void>((resolve) => {
+          resolveSchedule = resolve;
+        });
+        return HttpResponse.json(
+          { error: { code: 'conflict', message: 'schedule update conflict' } },
+          { status: 409 },
+        );
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+
+    // 1. ClearDestinationModal
+    await user.click(
+      screen.getByRole('button', { name: /clear destination clinical-lowerenv-to-clickhouse/i }),
+    );
+    const clearDialog = await screen.findByRole('dialog', { name: /clear destination/i });
+    await user.click(within(clearDialog).getByTestId('clear-destination-confirm-checkbox'));
+    const clearSubmit = within(clearDialog).getByTestId('clear-destination-submit');
+    await user.click(clearSubmit);
+
+    await waitFor(() => {
+      expect(clearSubmit).toHaveAttribute('aria-disabled', 'true');
+      expect(clearSubmit).toHaveAttribute('aria-busy', 'true');
+      expect(clearSubmit).not.toBeDisabled();
+      expect(document.activeElement).toBe(clearSubmit);
+    });
+    await user.click(clearSubmit);
+    expect(clearCalls).toBe(1);
+
+    resolveClear();
+    await waitFor(() => {
+      expect(within(clearDialog).getByText(/clear blocked by active run/i)).toBeInTheDocument();
+      expect(clearSubmit).not.toHaveAttribute('aria-busy');
+      expect(document.activeElement).toBe(clearSubmit);
+    });
+    await user.click(within(clearDialog).getByRole('button', { name: /^cancel$/i }));
+
+    // 2. ClonePipelineModal
+    await user.click(
+      screen.getByRole('button', { name: /^clone clinical-lowerenv-to-clickhouse$/i }),
+    );
+    const cloneDialog = await screen.findByRole('dialog', { name: /clone pipeline/i });
+    const cloneSubmit = within(cloneDialog).getByRole('button', { name: /^clone pipeline$/i });
+    await waitFor(() => expect(cloneSubmit).toBeEnabled());
+    await user.click(cloneSubmit);
+
+    await waitFor(() => {
+      expect(cloneSubmit).toHaveAttribute('aria-disabled', 'true');
+      expect(cloneSubmit).toHaveAttribute('aria-busy', 'true');
+      expect(cloneSubmit).not.toBeDisabled();
+      expect(document.activeElement).toBe(cloneSubmit);
+    });
+    await user.click(cloneSubmit);
+    expect(cloneCalls).toBe(1);
+
+    resolveClone();
+    await waitFor(() => {
+      expect(within(cloneDialog).getByText(/clone name already exists/i)).toBeInTheDocument();
+      expect(cloneSubmit).not.toHaveAttribute('aria-busy');
+      expect(document.activeElement).toBe(cloneSubmit);
+    });
+    await user.click(within(cloneDialog).getByRole('button', { name: /^cancel$/i }));
+
+    // 3. EditPipelineForm
+    await user.click(
+      screen.getByRole('button', { name: /^edit clinical-lowerenv-to-clickhouse$/i }),
+    );
+    const editForm = await screen.findByRole('form', {
+      name: /edit pipeline clinical-lowerenv-to-clickhouse/i,
+    });
+    const editSubmit = within(editForm).getByRole('button', { name: /^save changes$/i });
+    await waitFor(() => expect(editSubmit).toBeEnabled());
+    await user.click(editSubmit);
+
+    await waitFor(() => {
+      expect(editSubmit).toHaveAttribute('aria-disabled', 'true');
+      expect(editSubmit).toHaveAttribute('aria-busy', 'true');
+      expect(editSubmit).not.toBeDisabled();
+      expect(document.activeElement).toBe(editSubmit);
+    });
+    await user.click(editSubmit);
+    expect(editCalls).toBe(1);
+
+    resolveEdit();
+    await waitFor(() => {
+      expect(within(editForm).getByText(/edit blocked by active run/i)).toBeInTheDocument();
+      expect(editSubmit).not.toHaveAttribute('aria-busy');
+      expect(document.activeElement).toBe(editSubmit);
+    });
+    await user.click(within(editForm).getByRole('button', { name: /^cancel$/i }));
+
+    // 4. InlineScheduleEditor
+    await user.click(
+      screen.getByRole('button', {
+        name: /edit schedule for claims-to-iceberg-lake/i,
+      }),
+    );
+    const scheduleForm = await screen.findByRole('form', {
+      name: /edit schedule for claims-to-iceberg-lake/i,
+    });
+    const scheduleSubmit = within(scheduleForm).getByRole('button', { name: /^save schedule$/i });
+    await user.click(scheduleSubmit);
+
+    await waitFor(() => {
+      expect(scheduleSubmit).toHaveAttribute('aria-disabled', 'true');
+      expect(scheduleSubmit).toHaveAttribute('aria-busy', 'true');
+      expect(scheduleSubmit).not.toBeDisabled();
+      expect(document.activeElement).toBe(scheduleSubmit);
+    });
+    await user.click(scheduleSubmit);
+    expect(scheduleCalls).toBe(1);
+
+    resolveSchedule();
+    await waitFor(() => {
+      expect(within(scheduleForm).getByText(/schedule update conflict/i)).toBeInTheDocument();
+      expect(scheduleSubmit).not.toHaveAttribute('aria-busy');
+      expect(document.activeElement).toBe(scheduleSubmit);
+    });
+  });
+
+  it('preserves focus on RunDetail Download Logs, Re-run Pipeline, and Retry Failed Partitions while pending without duplicate requests', async () => {
+    const user = userEvent.setup();
+    const failedRunId = '00000000-0000-4000-800c-000000009911';
+    let downloadCalls = 0;
+    let resolveDownload: () => void = () => {};
+    let rerunCalls = 0;
+    let resolveRerun: () => void = () => {};
+    let retryCalls = 0;
+    let resolveRetry: () => void = () => {};
+
+    const failedRun = {
+      id: failedRunId,
+      pipeline_id: PIPELINE_CLINICAL,
+      pipeline_name: 'clinical-lowerenv-to-clickhouse',
+      policy_version_id: '00000000-0000-4000-8009-000000000002',
+      snapshot_id: null,
+      status: 'failed' as const,
+      read_mode: 'selective' as const,
+      stage_id: 'stage-9911',
+      commit_id: null,
+      key_versions: {},
+      rows_in: 500,
+      rows_out: 0,
+      bytes_written: 0,
+      triggered_by: '00000000-0000-4000-8001-000000000005',
+      started_at: '2026-12-15T01:00:00Z',
+      finished_at: '2026-12-15T01:01:00Z',
+      partitions_total: 1,
+      partitions_completed: 0,
+      data_committed: false,
+      post_job_results: [],
+      destination_targets: [],
+      partitions: [
+        {
+          id: '00000000-0000-4000-800d-000000009912',
+          run_id: failedRunId,
+          partition_id: 'dbo.Patients#0',
+          table_schema: 'dbo',
+          table_name: 'Patients',
+          spec: {},
+          status: 'failed' as const,
+          attempts: 1,
+          max_attempts: 3,
+          lease_owner: null,
+          lease_expires_at: null,
+          next_attempt_at: null,
+          checkpoint: null,
+          error_kind: 'sink',
+          error_detail: 'timeout',
+          write_manifest: null,
+          started_at: '2026-12-15T01:00:05Z',
+          finished_at: '2026-12-15T01:01:00Z',
+        },
+      ],
+    };
+
+    server.use(
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json(runListPage([failedRun]))),
+      http.get(`${API_BASE}/runs/${failedRunId}`, () => HttpResponse.json(failedRun)),
+      http.get(`${API_BASE}/runs/${failedRunId}/logs/download`, async () => {
+        downloadCalls += 1;
+        await new Promise<void>((resolve) => {
+          resolveDownload = resolve;
+        });
+        return HttpResponse.json(
+          { error: { code: 'internal', message: 'log archive temporarily unavailable' } },
+          { status: 500 },
+        );
+      }),
+      http.post(`${API_BASE}/pipelines/:id/runs`, async () => {
+        rerunCalls += 1;
+        await new Promise<void>((resolve) => {
+          resolveRerun = resolve;
+        });
+        return HttpResponse.json(
+          { error: { code: 'conflict', message: 'rerun blocked' } },
+          { status: 409 },
+        );
+      }),
+      http.post(`${API_BASE}/runs/${failedRunId}/retry-failed`, async () => {
+        retryCalls += 1;
+        await new Promise<void>((resolve) => {
+          resolveRetry = resolve;
+        });
+        return HttpResponse.json(
+          { error: { code: 'conflict', message: 'retry blocked' } },
+          { status: 409 },
+        );
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+    const detail = await screen.findByRole('article', { name: `Run ${failedRunId}` });
+
+    // 1. Download Logs
+    const downloadBtn = within(detail).getByRole('button', { name: /^download logs$/i });
+    await user.click(downloadBtn);
+    await waitFor(() => {
+      expect(downloadBtn).toHaveAttribute('aria-disabled', 'true');
+      expect(downloadBtn).toHaveAttribute('aria-busy', 'true');
+      expect(downloadBtn).not.toBeDisabled();
+      expect(document.activeElement).toBe(downloadBtn);
+    });
+    await user.click(downloadBtn);
+    expect(downloadCalls).toBe(1);
+    resolveDownload();
+    await waitFor(() => {
+      expect(downloadBtn).not.toHaveAttribute('aria-busy');
+      expect(document.activeElement).toBe(downloadBtn);
+    });
+
+    // 2. Re-run Pipeline
+    const rerunBtn = within(detail).getByRole('button', { name: /^re-run pipeline$/i });
+    await user.click(rerunBtn);
+    await waitFor(() => {
+      expect(rerunBtn).toHaveAttribute('aria-disabled', 'true');
+      expect(rerunBtn).toHaveAttribute('aria-busy', 'true');
+      expect(rerunBtn).not.toBeDisabled();
+      expect(document.activeElement).toBe(rerunBtn);
+    });
+    await user.click(rerunBtn);
+    expect(rerunCalls).toBe(1);
+    resolveRerun();
+    await waitFor(() => {
+      expect(rerunBtn).not.toHaveAttribute('aria-busy');
+      expect(document.activeElement).toBe(rerunBtn);
+    });
+
+    // 3. Retry Failed Partitions
+    const retryBtn = within(detail).getByRole('button', {
+      name: /^retry failed partitions \(1\)$/i,
+    });
+    await user.click(retryBtn);
+    await waitFor(() => {
+      expect(retryBtn).toHaveAttribute('aria-disabled', 'true');
+      expect(retryBtn).toHaveAttribute('aria-busy', 'true');
+      expect(retryBtn).not.toBeDisabled();
+      expect(document.activeElement).toBe(retryBtn);
+    });
+    await user.click(retryBtn);
+    expect(retryCalls).toBe(1);
+    resolveRetry();
+    await waitFor(() => {
+      expect(retryBtn).not.toHaveAttribute('aria-busy');
+      expect(document.activeElement).toBe(retryBtn);
+    });
   });
 });

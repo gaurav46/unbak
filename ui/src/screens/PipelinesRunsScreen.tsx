@@ -2768,7 +2768,6 @@ function ClearDestinationModal({
   const submitDisabled =
     !confirmed ||
     noTablesSelected ||
-    isSubmitting ||
     (scope === 'selected' && policyVersionQuery.isLoading && !initialSelectedTables?.length);
 
   const toggleTable = (tableName: string) => {
@@ -2784,7 +2783,7 @@ function ClearDestinationModal({
 
   const handleSubmit = (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (submitDisabled) return;
+    if (submitDisabled || isSubmitting) return;
     setSubmitError(null);
 
     const body: ClearPipelineRequest = {};
@@ -2975,6 +2974,7 @@ function ClearDestinationModal({
             tone="danger"
             disabled={submitDisabled}
             pending={isSubmitting}
+            preserveFocusWhenPending
             pendingLabel="Clearing…"
             data-testid="clear-destination-submit"
             className="rounded-full px-4 py-1.5 text-xs font-semibold"
@@ -3021,6 +3021,11 @@ function RunOptionsModal({
         : null,
   );
   const [submitError, setSubmitError] = useState<string | null>(null);
+  const [retryingSnapshotsError, setRetryingSnapshotsError] = useState<unknown>(null);
+  const [retryingPolicyError, setRetryingPolicyError] = useState<unknown>(null);
+  const snapshotSelectRef = useRef<HTMLSelectElement | null>(null);
+  const selectAllButtonRef = useRef<HTMLButtonElement | null>(null);
+  const tableFilterInputRef = useRef<HTMLInputElement | null>(null);
   const submitButtonRef = useRef<HTMLButtonElement | null>(null);
   const cancelButtonRef = useRef<HTMLButtonElement | null>(null);
 
@@ -3079,9 +3084,14 @@ function RunOptionsModal({
     return policyTableNames.filter((name) => name.toLowerCase().includes(normalizedSearch));
   }, [policyTableNames, normalizedSearch]);
 
+  const snapshotsBannerError =
+    snapshotsQuery.error ?? (snapshotsQuery.isFetching ? retryingSnapshotsError : null);
+  const policyBannerError =
+    policyVersionQuery.error ?? (policyVersionQuery.isFetching ? retryingPolicyError : null);
+
   const partitionValidation = validatePartitionCountInput(partitionCount);
   const armUnlockFocusRestore = useDismissFocusRestore({
-    isVisible: Boolean(pipeline) && policyVersionQuery.isError && isLockedToRequestedTables,
+    isVisible: Boolean(pipeline) && Boolean(policyBannerError) && isLockedToRequestedTables,
     returnFocusRef: partitionValidation.valid ? submitButtonRef : cancelButtonRef,
   });
 
@@ -3130,6 +3140,11 @@ function RunOptionsModal({
   };
 
   const handleClearSelection = () => {
+    if (selectAllButtonRef.current && !selectAllButtonRef.current.disabled) {
+      selectAllButtonRef.current.focus();
+    } else if (tableFilterInputRef.current && !tableFilterInputRef.current.disabled) {
+      tableFilterInputRef.current.focus();
+    }
     setSelectedTablesOverride(new Set());
     setSubmitError(null);
   };
@@ -3192,6 +3207,7 @@ function RunOptionsModal({
               Source snapshot
             </label>
             <Select
+              ref={snapshotSelectRef}
               id="run-options-snapshot"
               value={hasSelectableSnapshot ? snapshotId : ''}
               disabled={snapshotSelectDisabled || isSubmitting}
@@ -3211,32 +3227,28 @@ function RunOptionsModal({
                 </option>
               ))}
             </Select>
-            {snapshotsQuery.isLoading && (
+            {snapshotsQuery.isLoading && !snapshotsBannerError && (
               <p className="text-[11px] text-slate-500">Loading snapshots…</p>
             )}
-            {!snapshotsQuery.isLoading && !snapshotsQuery.isError && !hasSnapshots && (
+            {!snapshotsQuery.isLoading && !snapshotsBannerError && !hasSnapshots && (
               <p className="text-[11px] text-slate-500">
                 No discovered snapshots yet. The run will use the latest available snapshot.
               </p>
             )}
-            {snapshotsQuery.isError && (
-              <div
-                role="alert"
-                className="flex items-center justify-between gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-[11px] text-amber-900"
-              >
-                <span>
-                  Unable to load snapshots: {errorMessage(snapshotsQuery.error)}. You can still
-                  start a run using the default latest snapshot.
-                </span>
-                <OutlinedButton
-                  type="button"
-                  disabled={snapshotsQuery.isFetching || isSubmitting}
-                  onClick={() => void snapshotsQuery.refetch()}
-                  className="shrink-0 rounded-full px-2.5 py-1 text-[11px] font-semibold"
-                >
-                  Retry
-                </OutlinedButton>
-              </div>
+            {Boolean(snapshotsBannerError) && (
+              <QueryErrorBanner
+                tone="warning"
+                compact
+                error={snapshotsBannerError}
+                title="Unable to load snapshots. You can still start a run using the default latest snapshot."
+                onRetry={() => {
+                  if (isSubmitting) return;
+                  setRetryingSnapshotsError(snapshotsBannerError);
+                  void snapshotsQuery.refetch();
+                }}
+                isRetrying={snapshotsQuery.isFetching}
+                returnFocusRef={snapshotSelectRef}
+              />
             )}
           </div>
 
@@ -3297,6 +3309,7 @@ function RunOptionsModal({
                     ·
                   </span>
                   <button
+                    ref={selectAllButtonRef}
                     type="button"
                     disabled={isSubmitting || filteredTables.length === 0}
                     onClick={handleSelectAll}
@@ -3325,30 +3338,26 @@ function RunOptionsModal({
               </p>
             )}
 
-            {policyVersionQuery.isLoading && (
+            {policyVersionQuery.isLoading && !policyBannerError && (
               <p className="text-[11px] text-slate-500">Loading policy tables…</p>
             )}
 
-            {policyVersionQuery.isError &&
+            {Boolean(policyBannerError) &&
               (isLockedToRequestedTables ? (
                 <div className="space-y-2">
-                  <div
-                    role="alert"
-                    className="flex items-start justify-between gap-2.5 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-[11px] text-amber-950"
-                  >
-                    <span>
-                      Unable to load policy tables: {errorMessage(policyVersionQuery.error)}.
-                      Selective run is paused to prevent an accidental full-pipeline run.
-                    </span>
-                    <OutlinedButton
-                      type="button"
-                      disabled={policyVersionQuery.isFetching || isSubmitting}
-                      onClick={() => void policyVersionQuery.refetch()}
-                      className="shrink-0 rounded-full px-2.5 py-1 text-[11px] font-semibold"
-                    >
-                      Retry
-                    </OutlinedButton>
-                  </div>
+                  <QueryErrorBanner
+                    tone="warning"
+                    compact
+                    error={policyBannerError}
+                    title="Unable to load policy tables. Selective run is paused to prevent an accidental full-pipeline run."
+                    onRetry={() => {
+                      if (isSubmitting) return;
+                      setRetryingPolicyError(policyBannerError);
+                      void policyVersionQuery.refetch();
+                    }}
+                    isRetrying={policyVersionQuery.isFetching}
+                    returnFocusRef={selectAllButtonRef}
+                  />
                   <div>
                     <button
                       type="button"
@@ -3366,23 +3375,19 @@ function RunOptionsModal({
                   </div>
                 </div>
               ) : (
-                <div
-                  role="alert"
-                  className="flex items-center justify-between gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-[11px] text-amber-900"
-                >
-                  <span>
-                    Unable to load policy tables: {errorMessage(policyVersionQuery.error)}. You can
-                    still start a full-pipeline run.
-                  </span>
-                  <OutlinedButton
-                    type="button"
-                    disabled={policyVersionQuery.isFetching || isSubmitting}
-                    onClick={() => void policyVersionQuery.refetch()}
-                    className="shrink-0 rounded-full px-2.5 py-1 text-[11px] font-semibold"
-                  >
-                    Retry
-                  </OutlinedButton>
-                </div>
+                <QueryErrorBanner
+                  tone="warning"
+                  compact
+                  error={policyBannerError}
+                  title="Unable to load policy tables. You can still start a full-pipeline run."
+                  onRetry={() => {
+                    if (isSubmitting) return;
+                    setRetryingPolicyError(policyBannerError);
+                    void policyVersionQuery.refetch();
+                  }}
+                  isRetrying={policyVersionQuery.isFetching}
+                  returnFocusRef={selectAllButtonRef}
+                />
               ))}
 
             <div role="status" aria-live="polite" aria-atomic="true" className="empty:m-0">
@@ -3415,6 +3420,7 @@ function RunOptionsModal({
                     aria-hidden="true"
                   />
                   <TextInput
+                    ref={tableFilterInputRef}
                     id="run-options-table-filter"
                     type="text"
                     aria-label="Filter tables by schema or name"
@@ -3516,6 +3522,7 @@ function RunOptionsModal({
               type="submit"
               disabled={submitDisabled}
               pending={isSubmitting}
+              preserveFocusWhenPending
               pendingLabel="Starting…"
               icon={<Play className="h-3.5 w-3.5" aria-hidden="true" />}
               className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
@@ -4062,6 +4069,7 @@ function ClonePipelineModal({
 
   const handleSubmit = (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (clonePipeline.isPending) return;
     if (isScheduleInvalid && firstInvalidRow && expandedScheduleKey !== firstInvalidRow.row.key) {
       flushSync(() => {
         setExpandedScheduleKey(firstInvalidRow.row.key);
@@ -4182,6 +4190,7 @@ function ClonePipelineModal({
               !namingValidation.isValid
             }
             pending={clonePipeline.isPending}
+            preserveFocusWhenPending
             pendingLabel="Cloning…"
             className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
           >
@@ -4577,6 +4586,7 @@ function EditPipelineForm({
 
   const submit = (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (update.isPending) return;
     const idPrefix = `edit-pipeline-${pipeline.id}`;
     if (isScheduleInvalid && firstInvalidRow && expandedScheduleKey !== firstInvalidRow.row.key) {
       flushSync(() => {
@@ -4842,6 +4852,7 @@ function EditPipelineForm({
             !namingValidation.isValid
           }
           pending={update.isPending}
+          preserveFocusWhenPending
           pendingLabel="Saving…"
           className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
         >
@@ -5609,6 +5620,7 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
 
   const handleSubmit = (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (updateSchedule.isPending) return;
     if (!canSave) {
       if (firstInvalidRow) {
         const targetFieldId =
@@ -5878,6 +5890,7 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
           type="submit"
           disabled={!canSave}
           pending={updateSchedule.isPending}
+          preserveFocusWhenPending
           pendingLabel="Saving…"
           className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
         >
@@ -7334,7 +7347,7 @@ function RunDetail({
   const rerunSelectedTables = getStrictSubsetSelectedTables(run);
 
   const handleRerun = () => {
-    if (!run.pipeline_id) return;
+    if (!canExecute || !run.pipeline_id || rerun.isPending) return;
     setRerunError(null);
     const body: StartRunRequest = {};
     if (run.snapshot_id) {
@@ -7370,6 +7383,7 @@ function RunDetail({
   };
 
   const handleRetryAllFailed = () => {
+    if (!canExecute || !hasActiveStage || isRetryFailedPending) return;
     setRetryError(null);
     setRetryingPartitionId(null);
     setRetryingTableKey(null);
@@ -7395,6 +7409,7 @@ function RunDetail({
   };
 
   const handleDownloadLogs = () => {
+    if (downloadLogs.isPending) return;
     setDownloadError(null);
     downloadLogs.mutate(
       { runId: run.id, format: 'text' },
@@ -7508,14 +7523,17 @@ function RunDetail({
                 </>
               )}
             </OutlinedButton>
-            <OutlinedButton
-              disabled={downloadLogs.isPending}
+            <ActionButton
+              tone="outlined"
+              pending={downloadLogs.isPending}
+              pendingLabel="Downloading…"
+              preserveFocusWhenPending
               onClick={handleDownloadLogs}
-              className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-semibold"
+              icon={<Download className="h-3 w-3 shrink-0" aria-hidden="true" />}
+              className="rounded-full px-2.5 py-1 text-xs font-semibold"
             >
-              <Download className="h-3 w-3 shrink-0" aria-hidden="true" />
-              {downloadLogs.isPending ? 'Downloading…' : 'Download Logs'}
-            </OutlinedButton>
+              Download Logs
+            </ActionButton>
           </div>
           <div className="flex flex-wrap items-center gap-3">
             <span className="text-xs text-slate-600 tabular-nums">
@@ -7555,6 +7573,7 @@ function RunDetail({
                       : undefined
                 }
                 pending={rerun.isPending}
+                preserveFocusWhenPending
                 pendingLabel="Starting…"
                 onClick={handleRerun}
                 icon={<RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />}
@@ -7568,11 +7587,17 @@ function RunDetail({
             {canRetryFailed && (
               <ActionButton
                 tone="primary"
-                disabled={!canExecute || !hasActiveStage || isRetryFailedPending}
+                disabled={
+                  !canExecute ||
+                  !hasActiveStage ||
+                  (isRetryFailedPending &&
+                    (retryingPartitionId !== null || retryingTableKey !== null))
+                }
                 disabledReason={retryDisabledReason}
                 pending={
                   isRetryFailedPending && retryingPartitionId === null && retryingTableKey === null
                 }
+                preserveFocusWhenPending
                 pendingLabel="Retrying…"
                 onClick={handleRetryAllFailed}
                 icon={<RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />}
