@@ -5,6 +5,7 @@
 #![expect(clippy::expect_used)]
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use axum::Router;
 use axum::body::Body;
@@ -15,13 +16,14 @@ use unbak_server::events::RealtimeEventKind;
 use unbak_server::models::{
     ApplySchemaChangesToDraftResponse, AuditListResponse, AuditVerifyResponse, CatalogColumnDto,
     CatalogTableDto, ClassificationLabel, ColumnAction, CompleteDiscoveryJobRequest,
-    CompleteDiscoveryJobResponse, DiscoveryJob, DriftPolicy, DryRunResponse,
-    LeaseDiscoveryJobResponse, LoginResponse, Pipeline, Policy, PolicyEnvironment, PolicyVersion,
-    PolicyVersionState, PreviewSchemaChangesForDraftResponse, Role, Run, ScheduledTickOutcome,
-    SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus,
+    CompleteDiscoveryJobResponse, CreatePolicyVersionRequest, DiscoveryJob, DriftPolicy,
+    DryRunResponse, LeaseDiscoveryJobResponse, LoginResponse, Pipeline, Policy, PolicyColumnRule,
+    PolicyDefinition, PolicyEnvironment, PolicyTableRule, PolicyVersion, PolicyVersionState,
+    PreviewSchemaChangesForDraftResponse, Role, Run, ScheduledTickOutcome, SchemaChange,
+    SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus, TableMode,
 };
 use unbak_server::{
-    AppState, InMemoryStore, MetadataStore, NewUser, build_router, hash_password_async,
+    AppState, AuthUser, InMemoryStore, MetadataStore, NewUser, build_router, hash_password_async,
     run_scheduler_tick, secret_string,
 };
 use uuid::Uuid;
@@ -2736,4 +2738,584 @@ async fn apply_schema_changes_preserves_order_hash_row_overrides_and_remove_read
         .collect();
     assert_eq!(merged_gamma_cols, vec!["gamma_id", "gamma_extra"]);
     assert_eq!(merged_gamma.columns[0].action, ColumnAction::Redact);
+}
+
+#[tokio::test]
+async fn preview_schema_changes_for_draft_large_schema_indexed_lookups() {
+    const POLICY_TABLES: usize = 500;
+    const BASELINE_TABLES: usize = 490;
+    const COLS_PER_TABLE: usize = 50;
+    const NEW_UNPOLICY_TABLES: usize = 40;
+    const EXPECTED_TABLE_ADDED: usize = (POLICY_TABLES - BASELINE_TABLES) + NEW_UNPOLICY_TABLES;
+
+    let store = Arc::new(InMemoryStore::new());
+    let app = build_router(AppState::new(store.clone()));
+
+    let create_user_and_login = |username: &'static str, roles: Vec<Role>| {
+        let app = app.clone();
+        let store = store.clone();
+        async move {
+            let password = format!("pw-{}", Uuid::new_v4());
+            let hash = hash_password_async(secret_string(&password))
+                .await
+                .expect("hash password");
+            let profile = store
+                .create_user(NewUser {
+                    username: username.to_owned(),
+                    display_name: format!("Synthetic {username}"),
+                    password_hash: hash,
+                    roles,
+                })
+                .await
+                .expect("create user");
+            let (status, body) = send_json(
+                &app,
+                Method::POST,
+                "/api/auth/login",
+                None,
+                Some(json!({ "username": username, "password": password })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let login: LoginResponse = serde_json::from_value(body).expect("login");
+            (AuthUser::interactive(profile), login.access_token)
+        }
+    };
+
+    let (_admin_actor, admin_tok) = create_user_and_login("admin.large", vec![Role::Admin]).await;
+    let (steward_actor, steward_tok) =
+        create_user_and_login("steward.large", vec![Role::DataSteward]).await;
+    let (_approver_actor, approver_tok) =
+        create_user_and_login("approver.large", vec![Role::Approver]).await;
+    let (operator_actor, operator_tok) =
+        create_user_and_login("operator.large", vec![Role::Operator]).await;
+
+    let (status, conn_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/connections",
+        Some(&admin_tok),
+        Some(json!({
+            "name": "large-drift-preview-src",
+            "kind": "postgres",
+            "config": { "host": "db.large.local", "port": 5432, "database": "synthetic_large" }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let conn_id: Uuid = serde_json::from_value(conn_val["id"].clone()).expect("conn_id");
+
+    let (status, sink_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/sinks",
+        Some(&admin_tok),
+        Some(json!({
+            "name": "large-drift-preview-sink",
+            "kind": "clickhouse",
+            "config": { "endpoint": "http://127.0.0.1:8123", "database": "synthetic_large_deid" }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let sink_id: Uuid = serde_json::from_value(sink_val["id"].clone()).expect("sink_id");
+
+    let make_catalog_table = |table_name: String| -> CatalogTableDto {
+        let columns: Vec<CatalogColumnDto> = (0..COLS_PER_TABLE)
+            .map(|c| {
+                let col_name = format!("col_{c:02}");
+                let (logical_type, native_type, cls) = if c == 0 {
+                    ("int64", "bigint", Some("public"))
+                } else if c % 10 == 1 {
+                    ("utf8", "varchar(64)", Some("phi.direct"))
+                } else {
+                    ("utf8", "varchar(64)", Some("public"))
+                };
+                CatalogColumnDto {
+                    id: Uuid::new_v4(),
+                    ordinal: u32::try_from(c).expect("ordinal"),
+                    name: col_name,
+                    native_type: native_type.to_owned(),
+                    logical_type: logical_type.to_owned(),
+                    nullable: c != 0,
+                    is_primary_key: c == 0,
+                    unsupported_reason: None,
+                    classification_label: cls.map(str::to_owned),
+                    description: None,
+                }
+            })
+            .collect();
+        CatalogTableDto {
+            id: Uuid::new_v4(),
+            schema_name: "dbo".to_owned(),
+            table_name,
+            primary_key: vec!["col_00".to_owned()],
+            estimated_rows: Some(100),
+            estimated_bytes: Some(16_384),
+            description: None,
+            columns,
+            foreign_keys: Vec::new(),
+        }
+    };
+
+    let complete_discovery_direct = |label: &'static str, tables: Vec<CatalogTableDto>| {
+        let app = app.clone();
+        let store = store.clone();
+        let admin_tok = admin_tok.clone();
+        let operator_tok = operator_tok.clone();
+        let operator_actor = operator_actor.clone();
+        async move {
+            let (status, job_val) = send_json(
+                &app,
+                Method::POST,
+                &format!("/api/connections/{conn_id}/discover"),
+                Some(&admin_tok),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "discover: {job_val}");
+            let job: DiscoveryJob = serde_json::from_value(job_val).expect("job");
+
+            let (status, lease_val) = send_json(
+                &app,
+                Method::POST,
+                "/api/worker/discovery/lease",
+                Some(&operator_tok),
+                Some(json!({ "worker_id": "worker-large-1", "lease_ttl_secs": 120 })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "lease: {lease_val}");
+            let leased: LeaseDiscoveryJobResponse =
+                serde_json::from_value(lease_val).expect("leased");
+            assert_eq!(leased.lease.expect("leased job").job.id, job.id);
+
+            store
+                .complete_discovery_job(
+                    &operator_actor,
+                    job.id,
+                    CompleteDiscoveryJobRequest {
+                        worker_id: "worker-large-1".to_owned(),
+                        snapshot_key: label.to_owned(),
+                        database_name: Some("SyntheticLarge".to_owned()),
+                        backup_lsn: Some("lsn-1".to_owned()),
+                        tables,
+                        suggestions: Vec::new(),
+                        table_samples: Vec::new(),
+                    },
+                )
+                .await
+                .expect("complete discovery")
+        }
+    };
+
+    // Snapshot 1: 490 baseline tables.
+    let snap1_tables: Vec<CatalogTableDto> = (0..BASELINE_TABLES)
+        .map(|t| make_catalog_table(format!("table_{t:03}")))
+        .collect();
+    complete_discovery_direct("large-snap-1", snap1_tables).await;
+
+    // Create policy with 500 tables x 50 columns (tables 490..500 are pre-authored rules at the end
+    // of the definition so TableAdded hits and misses both stress the full 25,000-column rule set).
+    let (status, pol_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/policies",
+        Some(&steward_tok),
+        Some(json!({
+            "name": "large-schema-policy",
+            "connection_id": conn_id,
+            "sink_id": sink_id,
+            "environment": "lower-env",
+            "target_mode": "raw",
+            "description": "Synthetic 500-table policy for drift preview indexing test"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "policy create: {pol_val}");
+    let policy: Policy = serde_json::from_value(pol_val).expect("policy");
+
+    let policy_tables: Vec<PolicyTableRule> = (0..POLICY_TABLES)
+        .map(|t| PolicyTableRule {
+            schema_name: "dbo".to_owned(),
+            table_name: format!("table_{t:03}"),
+            mode: TableMode::DeIdentify,
+            entity_type: None,
+            entity_key_column: None,
+            columns: (0..COLS_PER_TABLE)
+                .map(|c| {
+                    let is_phi = c % 10 == 1;
+                    PolicyColumnRule {
+                        column: format!("col_{c:02}"),
+                        classification: Some(if is_phi {
+                            ClassificationLabel::PhiDirect
+                        } else {
+                            ClassificationLabel::Public
+                        }),
+                        action: if is_phi {
+                            ColumnAction::Redact
+                        } else {
+                            ColumnAction::Keep
+                        },
+                        entity_type: None,
+                        key_name: None,
+                        transform_params: None,
+                        preset_id: None,
+                        comment: None,
+                    }
+                })
+                .collect(),
+            rows: Vec::new(),
+        })
+        .collect();
+
+    let pv1 = store
+        .create_policy_version(
+            &steward_actor,
+            policy.id,
+            CreatePolicyVersionRequest {
+                definition: PolicyDefinition {
+                    tables: policy_tables,
+                    subsetting: None,
+                },
+            },
+        )
+        .await
+        .expect("create policy v1");
+    assert_eq!(pv1.version, 1);
+
+    let (status, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/policies/{}/versions/1/submit", policy.id),
+        Some(&steward_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/policies/{}/versions/1/approve", policy.id),
+        Some(&approver_tok),
+        Some(json!({ "comment": "Approve 500-table v1" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Snapshot 2: 490 baseline tables + 10 policy-matched tables (table_490..table_499) + 40 new tables.
+    let mut snap2_tables: Vec<CatalogTableDto> = (0..POLICY_TABLES)
+        .map(|t| make_catalog_table(format!("table_{t:03}")))
+        .collect();
+    for i in 0..NEW_UNPOLICY_TABLES {
+        snap2_tables.push(make_catalog_table(format!("added_table_{i:02}")));
+    }
+    let snap2 = complete_discovery_direct("large-snap-2", snap2_tables).await;
+
+    let (status, changes_val) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/schema-changes?snapshot_id={}", snap2.snapshot.id),
+        Some(&steward_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let changes: Vec<SchemaChange> = serde_json::from_value(changes_val).expect("changes");
+    let table_added_changes: Vec<SchemaChange> = changes
+        .into_iter()
+        .filter(|c| c.change_kind == SchemaChangeKind::TableAdded)
+        .collect();
+    assert_eq!(table_added_changes.len(), EXPECTED_TABLE_ADDED);
+    let change_ids: Vec<Uuid> = table_added_changes.iter().map(|c| c.id).collect();
+
+    let started = Instant::now();
+    let (status, preview_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/schema-changes/preview-draft",
+        Some(&steward_tok),
+        Some(json!({
+            "policy_id": policy.id,
+            "schema_change_ids": change_ids,
+        })),
+    )
+    .await;
+    let http_elapsed = started.elapsed();
+
+    let store_started = Instant::now();
+    let direct_preview = store
+        .preview_schema_changes_for_draft(
+            unbak_server::models::PreviewSchemaChangesForDraftRequest {
+                policy_id: policy.id,
+                schema_change_ids: change_ids.clone(),
+            },
+        )
+        .await
+        .expect("direct preview");
+    let store_elapsed = store_started.elapsed();
+    eprintln!(
+        "preview-draft large-schema latency ({POLICY_TABLES}x{COLS_PER_TABLE} rules, {EXPECTED_TABLE_ADDED} TableAdded): http={http_elapsed:?}, store={store_elapsed:?}"
+    );
+    assert_eq!(status, StatusCode::OK, "preview failed: {preview_val}");
+
+    let preview: PreviewSchemaChangesForDraftResponse =
+        serde_json::from_value(preview_val).expect("preview");
+    assert_eq!(direct_preview.rows.len(), preview.rows.len());
+    assert_eq!(preview.policy_id, policy.id);
+    assert_eq!(preview.base_version, Some(1));
+    assert_eq!(preview.rows.len(), EXPECTED_TABLE_ADDED * COLS_PER_TABLE);
+
+    // Verify exact ordering and rule resolution across both existing-rule hits and new tables.
+    for (table_idx, change) in table_added_changes.iter().enumerate() {
+        let is_preauthored = change.table_name.starts_with("table_");
+        for col_idx in 0..COLS_PER_TABLE {
+            let row = &preview.rows[table_idx * COLS_PER_TABLE + col_idx];
+            assert_eq!(row.schema_change_id, change.id);
+            assert_eq!(row.schema_name, "dbo");
+            assert_eq!(row.table_name, change.table_name);
+            assert_eq!(
+                row.column_name.as_deref(),
+                Some(format!("col_{col_idx:02}").as_str())
+            );
+            assert_eq!(row.change_kind, SchemaChangeKind::TableAdded);
+            assert!(row.editable);
+
+            let is_phi = col_idx % 10 == 1;
+            if is_preauthored {
+                let existing = row
+                    .existing_rule
+                    .as_ref()
+                    .expect("pre-authored table column must carry existing_rule");
+                let expected_action = if is_phi {
+                    ColumnAction::Redact
+                } else {
+                    ColumnAction::Keep
+                };
+                assert_eq!(existing.action, expected_action);
+                assert_eq!(row.default_action, Some(expected_action));
+            } else {
+                assert!(row.existing_rule.is_none());
+                let expected_action = if is_phi {
+                    ColumnAction::Tokenize
+                } else {
+                    ColumnAction::Keep
+                };
+                assert_eq!(row.default_action, Some(expected_action));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn preview_schema_changes_for_draft_duplicate_first_match_and_no_base_version() {
+    let store = Arc::new(InMemoryStore::new());
+    let app = build_router(AppState::new(store.clone()));
+
+    let admin_tok = create_and_login(
+        &app,
+        &store,
+        "admin.edge",
+        &format!("pw-{}", Uuid::new_v4()),
+        vec![Role::Admin],
+    )
+    .await;
+    let steward_tok = create_and_login(
+        &app,
+        &store,
+        "steward.edge",
+        &format!("pw-{}", Uuid::new_v4()),
+        vec![Role::DataSteward],
+    )
+    .await;
+    let operator_tok = create_and_login(
+        &app,
+        &store,
+        "operator.edge",
+        &format!("pw-{}", Uuid::new_v4()),
+        vec![Role::Operator],
+    )
+    .await;
+
+    let (status, conn_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/connections",
+        Some(&admin_tok),
+        Some(json!({
+            "name": "edge-preview-src",
+            "kind": "postgres",
+            "config": { "host": "db.edge.local", "port": 5432, "database": "edge" }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let conn_id: Uuid = serde_json::from_value(conn_val["id"].clone()).expect("conn_id");
+
+    let (status, sink_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/sinks",
+        Some(&admin_tok),
+        Some(json!({
+            "name": "edge-preview-sink",
+            "kind": "clickhouse",
+            "config": { "endpoint": "http://127.0.0.1:8123", "database": "edge_deid" }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let sink_id: Uuid = serde_json::from_value(sink_val["id"].clone()).expect("sink_id");
+
+    // Policy with NO versions yet (base_definition == None).
+    let (status, pol_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/policies",
+        Some(&steward_tok),
+        Some(json!({
+            "name": "empty-policy",
+            "connection_id": conn_id,
+            "sink_id": sink_id,
+            "environment": "lower-env",
+            "target_mode": "raw"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let policy: Policy = serde_json::from_value(pol_val).expect("policy");
+
+    // Snapshot 1: single baseline table.
+    let snap1_tables = vec![CatalogTableDto {
+        id: Uuid::new_v4(),
+        schema_name: "dbo".to_owned(),
+        table_name: "base_tbl".to_owned(),
+        primary_key: vec!["id".to_owned()],
+        estimated_rows: Some(10),
+        estimated_bytes: Some(1024),
+        description: None,
+        columns: vec![col(0, "id", "bigint", "int64", false, true)],
+        foreign_keys: Vec::new(),
+    }];
+    run_discovery(
+        &app,
+        &admin_tok,
+        &operator_tok,
+        conn_id,
+        "worker-edge-1",
+        "edge-snap-1",
+        snap1_tables,
+    )
+    .await;
+
+    // Snapshot 2: adds a column to base_tbl AND adds duplicate catalog entries for dbo.dup_tbl.
+    let snap2_tables = vec![
+        CatalogTableDto {
+            id: Uuid::new_v4(),
+            schema_name: "dbo".to_owned(),
+            table_name: "base_tbl".to_owned(),
+            primary_key: vec!["id".to_owned()],
+            estimated_rows: Some(10),
+            estimated_bytes: Some(1024),
+            description: None,
+            columns: vec![
+                col(0, "id", "bigint", "int64", false, true),
+                col(1, "extra_col", "text", "utf8", true, false),
+            ],
+            foreign_keys: Vec::new(),
+        },
+        CatalogTableDto {
+            id: Uuid::new_v4(),
+            schema_name: "dbo".to_owned(),
+            table_name: "dup_tbl".to_owned(),
+            primary_key: vec!["first_col".to_owned()],
+            estimated_rows: Some(10),
+            estimated_bytes: Some(1024),
+            description: None,
+            columns: vec![col(0, "first_col", "bigint", "int64", false, true)],
+            foreign_keys: Vec::new(),
+        },
+        CatalogTableDto {
+            id: Uuid::new_v4(),
+            schema_name: "dbo".to_owned(),
+            table_name: "dup_tbl".to_owned(),
+            primary_key: vec!["second_col".to_owned()],
+            estimated_rows: Some(10),
+            estimated_bytes: Some(1024),
+            description: None,
+            columns: vec![col(0, "second_col", "text", "utf8", true, false)],
+            foreign_keys: Vec::new(),
+        },
+    ];
+    let (_, _, snap2) = run_discovery(
+        &app,
+        &admin_tok,
+        &operator_tok,
+        conn_id,
+        "worker-edge-1",
+        "edge-snap-2",
+        snap2_tables,
+    )
+    .await;
+
+    let (status, changes_val) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/schema-changes?snapshot_id={}", snap2.snapshot.id),
+        Some(&steward_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let changes: Vec<SchemaChange> = serde_json::from_value(changes_val).expect("changes");
+
+    let col_added = changes
+        .iter()
+        .find(|c| c.change_kind == SchemaChangeKind::ColumnAdded)
+        .expect("ColumnAdded change");
+    let table_added = changes
+        .iter()
+        .find(|c| c.change_kind == SchemaChangeKind::TableAdded && c.table_name == "dup_tbl")
+        .expect("TableAdded change for dup_tbl");
+
+    // 1. Preview with NO TableAdded changes and NO base_definition.
+    let (status, col_only_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/schema-changes/preview-draft",
+        Some(&steward_tok),
+        Some(json!({
+            "policy_id": policy.id,
+            "schema_change_ids": [col_added.id],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let col_only: PreviewSchemaChangesForDraftResponse =
+        serde_json::from_value(col_only_val).expect("col_only");
+    assert_eq!(col_only.base_version, None);
+    assert_eq!(col_only.rows.len(), 1);
+    assert_eq!(col_only.rows[0].column_name.as_deref(), Some("extra_col"));
+    assert!(col_only.rows[0].existing_rule.is_none());
+
+    // 2. Preview duplicate catalog table: must preserve first-match semantics (`first_col`).
+    let (status, dup_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/schema-changes/preview-draft",
+        Some(&steward_tok),
+        Some(json!({
+            "policy_id": policy.id,
+            "schema_change_ids": [table_added.id],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let dup_preview: PreviewSchemaChangesForDraftResponse =
+        serde_json::from_value(dup_val).expect("dup_preview");
+    assert_eq!(dup_preview.rows.len(), 1);
+    assert_eq!(
+        dup_preview.rows[0].column_name.as_deref(),
+        Some("first_col")
+    );
 }

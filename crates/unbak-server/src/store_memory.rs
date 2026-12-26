@@ -11223,15 +11223,43 @@ impl MetadataStore for InMemoryStore {
             changes.push(change);
         }
 
+        let existing_rules: HashMap<(&str, &str, &str), &PolicyColumnRule> = if let Some(def) =
+            base_definition
+        {
+            let referenced_tables: HashSet<(&str, &str)> = changes
+                .iter()
+                .filter(|c| c.change_kind != SchemaChangeKind::TableRemoved)
+                .map(|c| (c.schema_name.as_str(), c.table_name.as_str()))
+                .collect();
+            let mut map = HashMap::new();
+            if !referenced_tables.is_empty() {
+                let mut seen_tables = HashSet::with_capacity(referenced_tables.len());
+                for t in &def.tables {
+                    let table_key = (t.schema_name.as_str(), t.table_name.as_str());
+                    if !referenced_tables.contains(&table_key) || !seen_tables.insert(table_key) {
+                        continue;
+                    }
+                    map.reserve(t.columns.len());
+                    for c in &t.columns {
+                        map.entry((
+                            t.schema_name.as_str(),
+                            t.table_name.as_str(),
+                            c.column.as_str(),
+                        ))
+                        .or_insert(c);
+                    }
+                }
+            }
+            map
+        } else {
+            HashMap::new()
+        };
+
         let existing_rule_for =
             |schema_name: &str, table_name: &str, col_name: &str| -> Option<PolicyColumnRule> {
-                base_definition?
-                    .tables
-                    .iter()
-                    .find(|t| t.schema_name == schema_name && t.table_name == table_name)?
-                    .columns
-                    .iter()
-                    .find(|c| c.column == col_name)
+                existing_rules
+                    .get(&(schema_name, table_name, col_name))
+                    .copied()
                     .cloned()
             };
 
@@ -11276,6 +11304,27 @@ impl MetadataStore for InMemoryStore {
                 None => ColumnAction::Drop,
             }
         };
+
+        let mut catalog_tables_by_key: HashMap<(Uuid, &str, &str), &CatalogTableDto> =
+            HashMap::new();
+        let mut indexed_snapshots: HashSet<Uuid> = HashSet::new();
+        for change in &changes {
+            if change.change_kind == SchemaChangeKind::TableAdded
+                && indexed_snapshots.insert(change.snapshot_id)
+                && let Some(tables) = guard.catalog_tables.get(&change.snapshot_id)
+            {
+                catalog_tables_by_key.reserve(tables.len());
+                for table in tables.iter() {
+                    catalog_tables_by_key
+                        .entry((
+                            change.snapshot_id,
+                            table.schema_name.as_str(),
+                            table.table_name.as_str(),
+                        ))
+                        .or_insert(table);
+                }
+            }
+        }
 
         let mut rows = Vec::new();
         for change in &changes {
@@ -11323,16 +11372,13 @@ impl MetadataStore for InMemoryStore {
                     });
                 }
                 SchemaChangeKind::TableAdded => {
-                    let catalog_table =
-                        guard
-                            .catalog_tables
-                            .get(&change.snapshot_id)
-                            .and_then(|tables| {
-                                tables.iter().find(|t| {
-                                    t.schema_name == change.schema_name
-                                        && t.table_name == change.table_name
-                                })
-                            });
+                    let catalog_table = catalog_tables_by_key
+                        .get(&(
+                            change.snapshot_id,
+                            change.schema_name.as_str(),
+                            change.table_name.as_str(),
+                        ))
+                        .copied();
                     if let Some(cat_tbl) = catalog_table
                         && !cat_tbl.columns.is_empty()
                     {
