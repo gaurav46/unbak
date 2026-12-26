@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type SubmitEvent } from 'react';
-import { AlertTriangle, RefreshCw, ShieldCheck } from 'lucide-react';
+import { AlertTriangle, RefreshCw } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import { usePqcKeys, useRotatePqcKeys } from '../api/hooks';
 import type { PqcKeySummary } from '../api/types';
@@ -13,9 +13,9 @@ import {
   focusFieldById,
   Heading,
 } from './FormControls';
-import { LiveStatusRegion, LoadingStatus } from './LiveStatusRegion';
+import { LiveStatusRegion } from './LiveStatusRegion';
 import { ModalDialog } from './ModalDialog';
-import { QueryErrorBanner } from './QueryErrorBanner';
+import { PqcPostureBanner } from './PqcPostureBanner';
 import { useSession } from '../context/SessionContext';
 import type { RegisterDirtyGuard } from '../lib/dirtyGuard';
 import { formatTimestamp } from '../lib/format';
@@ -127,47 +127,14 @@ export function PqcKeyManagementPanel({ onRegisterDirtyGuard }: PqcKeyManagement
 
   return (
     <div className="space-y-4">
-      {canViewPqcKeys && pqcKeys && !pqcKeysQuery.isLoading && !pqcKeysQuery.error && (
-        <section
-          aria-label="Post-quantum security posture"
-          className="rounded-xl border border-emerald-200 bg-emerald-50/70 px-4 py-2.5 flex flex-wrap items-center justify-between gap-3"
-        >
-          <div className="flex items-center gap-2.5 min-w-0">
-            <div className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-emerald-100 border border-emerald-200 text-emerald-800">
-              <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
-            </div>
-            <span className="text-xs font-semibold text-emerald-900">
-              End-to-End NIST Post-Quantum Cryptography Active
-            </span>
-          </div>
-          <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono text-emerald-900">
-            <span className="rounded-full bg-white border border-emerald-200 px-2.5 py-0.5 font-medium">
-              KEM: {pqcKeys.credential_kem.key_id}
-            </span>
-            <span className="rounded-full bg-white border border-emerald-200 px-2.5 py-0.5 font-medium">
-              DSA: {pqcKeys.audit_signing.key_id}
-            </span>
-          </div>
-        </section>
-      )}
-
-      {canViewPqcKeys &&
-        (pqcKeysQuery.isLoading ? (
-          <LoadingStatus as="p" className="text-sm text-slate-600">
-            Loading post-quantum keys…
-          </LoadingStatus>
-        ) : (
-          pqcKeysQuery.error && (
-            <QueryErrorBanner
-              error={pqcKeysQuery.error}
-              title="Unable to load post-quantum keys."
-              fallback="The server did not respond. Active post-quantum key details are unavailable."
-              onRetry={() => void pqcKeysQuery.refetch()}
-              isRetrying={pqcKeysQuery.isFetching}
-              testId="pqc-keys-error-banner"
-            />
-          )
-        ))}
+      <PqcPostureBanner
+        keys={pqcKeys}
+        isLoading={pqcKeysQuery.isLoading}
+        error={pqcKeysQuery.error}
+        isFetching={pqcKeysQuery.isFetching}
+        onRetry={() => void pqcKeysQuery.refetch()}
+        enabled={canViewPqcKeys}
+      />
 
       {pqcKeys && (
         <section
