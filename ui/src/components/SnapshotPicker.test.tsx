@@ -177,6 +177,310 @@ describe('SnapshotPicker', () => {
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
   });
 
+  it('keeps focus on Retry with aria-disabled and aria-busy during a delayed refetch and restores focus to Connection select on recovery', async () => {
+    const user = userEvent.setup();
+    const client = new QueryClient({
+      defaultOptions: {
+        queries: { retry: false },
+      },
+    });
+    let mode: 'initial' | 'fail' | 'recover' = 'initial';
+    let releaseRetry: (() => void) | undefined;
+    const retryGate = new Promise<void>((resolve) => {
+      releaseRetry = resolve;
+    });
+
+    server.use(
+      http.get(`${API_BASE}/connections`, () =>
+        HttpResponse.json([
+          {
+            id: 'conn-1',
+            name: 'clinical-s3',
+            kind: 'mssql-bak',
+            config: { bucket: 's3://clinical' },
+            secret_id: null,
+            created_at: '2026-12-01T00:00:00Z',
+            latest_snapshot_id: 'snap-1',
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/connections/conn-1/snapshots`, async () => {
+        if (mode === 'fail') {
+          return HttpResponse.json(
+            { error: { code: 'unavailable', message: 'Snapshot index offline' } },
+            { status: 500 },
+          );
+        }
+        if (mode === 'recover') {
+          await retryGate;
+        }
+        return HttpResponse.json([
+          {
+            id: 'snap-1',
+            connection_id: 'conn-1',
+            snapshot_key: 'nightly-2026-12-01.bak',
+            database_name: 'ClinicalDB',
+            discovered_at: '2026-12-01T00:00:00Z',
+          },
+        ]);
+      }),
+    );
+
+    function Harness() {
+      const [selection, setSelection] = useState<SnapshotSelection>({
+        connectionId: null,
+        snapshotId: null,
+      });
+      return <SnapshotPicker idPrefix="test" value={selection} onChange={setSelection} />;
+    }
+
+    render(
+      <QueryClientProvider client={client}>
+        <Harness />
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByLabelText('Snapshot')).toHaveValue('snap-1');
+    });
+
+    // Trigger a failed refetch while stale snapshot data is cached so query.error remains set during retry.
+    mode = 'fail';
+    await client.refetchQueries({ queryKey: ['connections', 'conn-1', 'snapshots'] });
+
+    await screen.findByRole('alert');
+    const retryButton = screen.getByRole('button', { name: 'Retry' });
+
+    mode = 'recover';
+    await user.click(retryButton);
+
+    await waitFor(() => {
+      expect(retryButton).toHaveAttribute('aria-disabled', 'true');
+      expect(retryButton).toHaveAttribute('aria-busy', 'true');
+    });
+    expect(retryButton).not.toBeDisabled();
+    expect(retryButton).toHaveTextContent('Retrying…');
+    expect(retryButton).toHaveFocus();
+
+    releaseRetry?.();
+
+    await waitFor(() => {
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    });
+    expect(screen.getByLabelText('Connection')).toHaveFocus();
+  });
+
+  it('keeps focus on Retry when a refetch fails again', async () => {
+    const user = userEvent.setup();
+    const client = new QueryClient({
+      defaultOptions: {
+        queries: { retry: false },
+      },
+    });
+    let mode: 'initial' | 'fail' | 'fail-delayed' = 'initial';
+    let releaseRetry: (() => void) | undefined;
+    const retryGate = new Promise<void>((resolve) => {
+      releaseRetry = resolve;
+    });
+
+    server.use(
+      http.get(`${API_BASE}/connections`, () =>
+        HttpResponse.json([
+          {
+            id: 'conn-1',
+            name: 'clinical-s3',
+            kind: 'mssql-bak',
+            config: { bucket: 's3://clinical' },
+            secret_id: null,
+            created_at: '2026-12-01T00:00:00Z',
+            latest_snapshot_id: 'snap-1',
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/connections/conn-1/snapshots`, async () => {
+        if (mode === 'fail') {
+          return HttpResponse.json(
+            { error: { code: 'unavailable', message: 'Still unreachable' } },
+            { status: 500 },
+          );
+        }
+        if (mode === 'fail-delayed') {
+          await retryGate;
+          return HttpResponse.json(
+            { error: { code: 'unavailable', message: 'Still unreachable' } },
+            { status: 500 },
+          );
+        }
+        return HttpResponse.json([
+          {
+            id: 'snap-1',
+            connection_id: 'conn-1',
+            snapshot_key: 'nightly-2026-12-01.bak',
+            database_name: 'ClinicalDB',
+            discovered_at: '2026-12-01T00:00:00Z',
+          },
+        ]);
+      }),
+    );
+
+    function Harness() {
+      const [selection, setSelection] = useState<SnapshotSelection>({
+        connectionId: null,
+        snapshotId: null,
+      });
+      return <SnapshotPicker idPrefix="test" value={selection} onChange={setSelection} />;
+    }
+
+    render(
+      <QueryClientProvider client={client}>
+        <Harness />
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByLabelText('Snapshot')).toHaveValue('snap-1');
+    });
+
+    mode = 'fail';
+    await client.refetchQueries({ queryKey: ['connections', 'conn-1', 'snapshots'] });
+
+    await screen.findByRole('alert');
+    const retryButton = screen.getByRole('button', { name: 'Retry' });
+
+    mode = 'fail-delayed';
+    await user.click(retryButton);
+    await waitFor(() => {
+      expect(retryButton).toHaveAttribute('aria-busy', 'true');
+      expect(retryButton).toHaveAttribute('aria-disabled', 'true');
+    });
+    expect(retryButton).toHaveFocus();
+
+    releaseRetry?.();
+
+    await waitFor(() => {
+      expect(retryButton).not.toHaveAttribute('aria-busy');
+    });
+    expect(retryButton).not.toHaveAttribute('aria-disabled');
+    expect(retryButton).toHaveTextContent('Retry');
+    expect(retryButton).toHaveFocus();
+  });
+
+  it('moves focus to Connection select after activating Switch Connection', async () => {
+    const user = userEvent.setup();
+
+    server.use(
+      http.get(`${API_BASE}/connections`, () =>
+        HttpResponse.json([
+          {
+            id: 'conn-1',
+            name: 'clinical-s3',
+            kind: 'mssql-bak',
+            config: { bucket: 's3://clinical' },
+            secret_id: null,
+            created_at: '2026-12-01T00:00:00Z',
+            latest_snapshot_id: 'snap-1',
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/snapshots/snap-missing/catalog`, () =>
+        HttpResponse.json(
+          { error: { code: 'not_found', message: 'Snapshot not found' } },
+          { status: 404 },
+        ),
+      ),
+      http.get(`${API_BASE}/connections/conn-1/snapshots`, () =>
+        HttpResponse.json([
+          {
+            id: 'snap-1',
+            connection_id: 'conn-1',
+            snapshot_key: 'clinical-2026-12-01.bak',
+            database_name: 'ClinicalDB',
+            discovered_at: '2026-12-01T00:00:00Z',
+          },
+        ]),
+      ),
+    );
+
+    renderPicker({ connectionId: null, snapshotId: 'snap-missing' });
+
+    await screen.findByRole('alert');
+    await user.click(screen.getByRole('button', { name: 'Switch Connection' }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    });
+    expect(screen.getByLabelText('Connection')).toHaveValue('conn-1');
+    expect(screen.getByLabelText('Connection')).toHaveFocus();
+  });
+
+  it('moves focus to Connection select after Switch Connection when the target connection has a cached snapshots error', async () => {
+    const user = userEvent.setup();
+    const client = new QueryClient({
+      defaultOptions: {
+        queries: { retry: false },
+      },
+    });
+
+    server.use(
+      http.get(`${API_BASE}/connections`, () =>
+        HttpResponse.json([
+          {
+            id: 'conn-1',
+            name: 'clinical-s3',
+            kind: 'mssql-bak',
+            config: { bucket: 's3://clinical' },
+            secret_id: null,
+            created_at: '2026-12-01T00:00:00Z',
+            latest_snapshot_id: 'snap-1',
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/snapshots/snap-missing/catalog`, () =>
+        HttpResponse.json(
+          { error: { code: 'not_found', message: 'Snapshot not found' } },
+          { status: 404 },
+        ),
+      ),
+      http.get(`${API_BASE}/connections/conn-1/snapshots`, () =>
+        HttpResponse.json(
+          { error: { code: 'unavailable', message: 'Snapshot index offline' } },
+          { status: 500 },
+        ),
+      ),
+    );
+
+    // Pre-populate a cached snapshots error for conn-1 so switching keeps pickerError mounted.
+    await client
+      .fetchQuery({
+        queryKey: ['connections', 'conn-1', 'snapshots'],
+        queryFn: () => Promise.reject(new Error('Snapshot index offline')),
+      })
+      .catch(() => undefined);
+
+    function Harness() {
+      const [selection, setSelection] = useState<SnapshotSelection>({
+        connectionId: null,
+        snapshotId: 'snap-missing',
+      });
+      return <SnapshotPicker idPrefix="test" value={selection} onChange={setSelection} />;
+    }
+
+    render(
+      <QueryClientProvider client={client}>
+        <Harness />
+      </QueryClientProvider>,
+    );
+
+    await screen.findByRole('alert');
+    await user.click(screen.getByRole('button', { name: 'Switch Connection' }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('button', { name: 'Switch Connection' })).not.toBeInTheDocument();
+    });
+    expect(screen.getByRole('alert')).toHaveTextContent(/unable to load snapshots/i);
+    expect(screen.getByLabelText('Connection')).toHaveFocus();
+  });
+
   it('resolves owning connection via catalog endpoint for snapshot-only deep links without clearing snapshotId', async () => {
     const onChangeSpy = vi.fn();
     server.use(
