@@ -1534,7 +1534,7 @@ describe('ConnectionsSnapshotsScreen', () => {
     );
   });
 
-  it('renders Getting Started checklist and EmptyState panels on a fresh server and allows dismissing', async () => {
+  it('renders Next step strip, single 6-stage progress bar, and EmptyState panels on a fresh server and allows dismissing', async () => {
     const user = userEvent.setup();
     server.use(
       http.get(`${API_BASE}/governance/readiness`, () =>
@@ -1547,30 +1547,18 @@ describe('ConnectionsSnapshotsScreen', () => {
       http.get(`${API_BASE}/connections/overview`, () => HttpResponse.json([])),
       http.get(`${API_BASE}/sinks`, () => HttpResponse.json([])),
       http.get(`${API_BASE}/policies`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])),
     );
 
     renderAppAs('riley.operator', 'connections');
 
-    const onboarding = await screen.findByRole('region', { name: /getting started/i });
-    expect(within(onboarding).getByText('0 of 5 complete')).toBeInTheDocument();
-    expect(within(onboarding).getByText('1. Register a source')).toBeInTheDocument();
-    expect(within(onboarding).getByText('2. Register a target sink')).toBeInTheDocument();
-    expect(within(onboarding).getByText('3. Discover snapshots')).toBeInTheDocument();
-    expect(within(onboarding).getByText('4. Add an Approver')).toBeInTheDocument();
-    expect(within(onboarding).getByText('5. Create policy & pipeline')).toBeInTheDocument();
-
-    const onboardingSteps = within(onboarding).getAllByRole('listitem');
-    expect(onboardingSteps).toHaveLength(5);
-    const [firstStep, ...pendingSteps] = onboardingSteps;
-    expect(firstStep).toBeDefined();
-    if (firstStep) {
-      expect(firstStep).toHaveAttribute('aria-current', 'step');
-      expect(within(firstStep).getByText('Current step')).toHaveClass('sr-only');
-    }
-    for (const pendingStep of pendingSteps) {
-      expect(pendingStep).not.toHaveAttribute('aria-current');
-      expect(within(pendingStep).getByText('Not started')).toHaveClass('sr-only');
-    }
+    const nextStep = await screen.findByRole('region', { name: /next step/i });
+    expect(screen.getByText('0 of 6 complete')).toBeInTheDocument();
+    expect(screen.queryByText(/of 5 complete/i)).not.toBeInTheDocument();
+    expect(within(nextStep).getByRole('button', { name: /add source/i })).toBeInTheDocument();
+    expect(
+      within(nextStep).getByRole('button', { name: /load sample dataset/i }),
+    ).toBeInTheDocument();
 
     const sourcesSection = screen.getByRole('region', { name: /source connections/i });
     expect(within(sourcesSection).getByText('No source connections yet')).toBeInTheDocument();
@@ -1594,12 +1582,12 @@ describe('ConnectionsSnapshotsScreen', () => {
     const snapshotsSection = screen.getByRole('region', { name: /discovered snapshots/i });
     expect(within(snapshotsSection).getByText('No snapshots discovered yet')).toBeInTheDocument();
 
-    // Dismissing Getting Started hides the checklist.
-    await user.click(within(onboarding).getByRole('button', { name: /dismiss getting started/i }));
-    expect(screen.queryByRole('region', { name: /getting started/i })).not.toBeInTheDocument();
+    // Dismissing Next step hides the strip.
+    await user.click(within(nextStep).getByRole('button', { name: /dismiss next step/i }));
+    expect(screen.queryByRole('region', { name: /next step/i })).not.toBeInTheDocument();
   });
 
-  it('exposes Complete, Current step, Not started, and aria-current="step" on Getting Started items as onboarding progresses', async () => {
+  it('advances the Next step strip to Add Sink once a source connection exists', async () => {
     server.use(
       http.get(`${API_BASE}/governance/readiness`, () =>
         HttpResponse.json({
@@ -1627,35 +1615,16 @@ describe('ConnectionsSnapshotsScreen', () => {
       ),
       http.get(`${API_BASE}/sinks`, () => HttpResponse.json([])),
       http.get(`${API_BASE}/policies`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])),
     );
 
     renderAppAs('riley.operator', 'connections');
 
-    const onboarding = await screen.findByRole('region', { name: /getting started/i });
-    const [step1, step2, step3, step4, step5] = within(onboarding).getAllByRole('listitem');
-    expect(step1).toBeDefined();
-    expect(step2).toBeDefined();
-    expect(step3).toBeDefined();
-    expect(step4).toBeDefined();
-    expect(step5).toBeDefined();
-    if (!step1 || !step2 || !step3 || !step4 || !step5) return;
-
-    expect(step1).not.toHaveAttribute('aria-current');
-    expect(within(step1).getByText('Complete')).toHaveClass('sr-only');
-    expect(step1.querySelector('svg[aria-hidden="true"]')).toBeInTheDocument();
-
-    expect(step2).toHaveAttribute('aria-current', 'step');
-    expect(within(step2).getByText('Current step')).toHaveClass('sr-only');
-    expect(step2.querySelector('[aria-hidden="true"]')).toBeInTheDocument();
-
-    expect(step3).not.toHaveAttribute('aria-current');
-    expect(within(step3).getByText('Not started')).toHaveClass('sr-only');
-
-    expect(step4).not.toHaveAttribute('aria-current');
-    expect(within(step4).getByText('Not started')).toHaveClass('sr-only');
-
-    expect(step5).not.toHaveAttribute('aria-current');
-    expect(within(step5).getByText('Not started')).toHaveClass('sr-only');
+    const nextStep = await screen.findByRole('region', { name: /next step/i });
+    expect(screen.getByText('1 of 6 complete')).toBeInTheDocument();
+    expect(screen.queryByText(/of 5 complete/i)).not.toBeInTheDocument();
+    expect(within(nextStep).getByRole('button', { name: /add sink/i })).toBeInTheDocument();
+    expect(nextStep).toHaveTextContent(/register a clickhouse or apache iceberg target sink/i);
   });
 
   it('hides onboarding and empty-state registration actions for viewers without connections:manage', async () => {
@@ -1667,10 +1636,13 @@ describe('ConnectionsSnapshotsScreen', () => {
 
     renderAppAs('pat.viewer', 'connections');
 
-    const onboarding = await screen.findByRole('region', { name: /getting started/i });
+    const onboarding = await screen.findByRole('region', { name: /next step/i });
     expect(
       within(onboarding).queryByRole('button', { name: /add source/i }),
     ).not.toBeInTheDocument();
+    expect(within(onboarding).getByRole('note')).toHaveTextContent(
+      /requires operator or admin role/i,
+    );
 
     const sourcesSection = screen.getByRole('region', { name: /source connections/i });
     expect(within(sourcesSection).getByText('No source connections yet')).toBeInTheDocument();
@@ -1728,7 +1700,7 @@ describe('ConnectionsSnapshotsScreen', () => {
       await screen.findByRole('heading', { level: 2, name: /catalog read permission required/i }),
     ).toBeInTheDocument();
     expect(screen.queryByRole('region', { name: /source connections/i })).not.toBeInTheDocument();
-    expect(screen.queryByRole('region', { name: /getting started/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('region', { name: /next step/i })).not.toBeInTheDocument();
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
     expect(overviewRequests).toBe(0);
     expect(sinksRequests).toBe(0);
@@ -2235,13 +2207,14 @@ describe('ConnectionsSnapshotsScreen', () => {
       http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])),
     );
 
-    // Admin sees 3 of 5 complete (source, sink, and seeded approver) and Jump to Snapshot Discovery.
+    // Admin sees single 6-stage progress bar and Discover Snapshots in the Next step strip.
     const { unmount } = renderAppAs('casey.admin', 'connections');
-    const onboarding = await screen.findByRole('region', { name: /getting started/i });
-    expect(within(onboarding).getByText('3 of 5 complete')).toBeInTheDocument();
+    const onboarding = await screen.findByRole('region', { name: /next step/i });
+    expect(screen.getByText('1 of 6 complete')).toBeInTheDocument();
+    expect(screen.queryByText(/of 5 complete/i)).not.toBeInTheDocument();
 
     const jumpBtn = within(onboarding).getByRole('button', {
-      name: /jump to snapshot discovery/i,
+      name: /discover snapshots/i,
     });
     await user.click(jumpBtn);
     expect(scrollIntoViewMock).toHaveBeenCalled();
@@ -2251,11 +2224,11 @@ describe('ConnectionsSnapshotsScreen', () => {
     expect(scanBtn).toHaveFocus();
     unmount();
 
-    // Data Steward lacks connections:manage -> sees role note on Step 3, disabled button descriptions, and role-aware empty state.
+    // Data Steward lacks connections:manage -> sees role note on Next step, disabled button descriptions, and role-aware empty state.
     renderAppAs('alex.steward', 'connections');
-    const stewardOnboarding = await screen.findByRole('region', { name: /getting started/i });
+    const stewardOnboarding = await screen.findByRole('region', { name: /next step/i });
     expect(
-      within(stewardOnboarding).queryByRole('button', { name: /jump to snapshot discovery/i }),
+      within(stewardOnboarding).queryByRole('button', { name: /discover snapshots/i }),
     ).not.toBeInTheDocument();
     expect(within(stewardOnboarding).getByRole('note')).toHaveTextContent(
       /requires operator or admin role to run discovery scans/i,
@@ -2290,7 +2263,7 @@ describe('ConnectionsSnapshotsScreen', () => {
     ).toBeInTheDocument();
   });
 
-  it('shows Step 4 Add an Approver with Open Users & Access for admins and a role note for non-admins when has_approver is false', async () => {
+  it('offers Open Catalog in the Next step strip once snapshots are discovered and makes zero GET /api/users requests for non-admins', async () => {
     const user = userEvent.setup();
     let usersCalls = 0;
     server.use(
@@ -2309,84 +2282,57 @@ describe('ConnectionsSnapshotsScreen', () => {
       }),
     );
 
-    // Non-admin Data Steward sees Step 4 active with Admin role note and zero GET /api/users requests.
+    // Non-admin Data Steward sees Open Catalog in the Next step strip and zero GET /api/users requests.
     const stewardView = renderAppAs('alex.steward', 'connections');
-    const stewardOnboarding = await screen.findByRole('region', { name: /getting started/i });
-    expect(within(stewardOnboarding).getByText('3 of 5 complete')).toBeInTheDocument();
+    const stewardOnboarding = await screen.findByRole('region', { name: /next step/i });
+    expect(screen.getByText('2 of 6 complete')).toBeInTheDocument();
     expect(
-      within(stewardOnboarding).queryByRole('button', { name: /open users & access/i }),
-    ).not.toBeInTheDocument();
-    expect(within(stewardOnboarding).getByRole('note')).toHaveTextContent(
-      /requires admin role to provision an approver account/i,
-    );
+      within(stewardOnboarding).getByRole('button', { name: /open catalog/i }),
+    ).toBeInTheDocument();
     expect(usersCalls).toBe(0);
     stewardView.unmount();
 
-    // Admin sees Open Users & Access button that navigates directly to Users & Access.
+    // Admin clicks Open Catalog and navigates directly to Catalog Explorer.
     renderAppAs('casey.admin', 'connections');
-    const adminOnboarding = await screen.findByRole('region', { name: /getting started/i });
-    expect(within(adminOnboarding).getByText('3 of 5 complete')).toBeInTheDocument();
-    await user.click(within(adminOnboarding).getByRole('button', { name: /open users & access/i }));
+    const adminOnboarding = await screen.findByRole('region', { name: /next step/i });
+    await user.click(within(adminOnboarding).getByRole('button', { name: /open catalog/i }));
     expect(
-      await screen.findByRole('heading', { level: 1, name: /users & access/i }),
+      await screen.findByRole('heading', { level: 1, name: /catalog explorer/i }),
     ).toBeInTheDocument();
   });
 
-  it('keeps Step 5 incomplete until both a policy and a pipeline exist and gates CTAs by role', async () => {
-    const user = userEvent.setup();
-
-    // Case 1: Sources, sinks, snapshots, and approver exist, but 0 policies and 0 pipelines.
+  it('keeps the Next step strip visible while downstream governance stages are incomplete and hides it once all 6 stages are complete', async () => {
+    // Case 1: Sources, sinks, and snapshots exist, but 0 policies and 0 pipelines.
     server.use(
       http.get(`${API_BASE}/policies`, () => HttpResponse.json([])),
       http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])),
     );
 
-    // Operator lacks policies:author -> sees role note on Step 5.
-    const opView = renderAppAs('riley.operator', 'connections');
-    const opOnboarding = await screen.findByRole('region', { name: /getting started/i });
-    expect(within(opOnboarding).getByText('4 of 5 complete')).toBeInTheDocument();
+    const incompleteView = renderAppAs('riley.operator', 'connections');
+    const incompleteStrip = await screen.findByRole('region', { name: /next step/i });
+    expect(screen.getByText('2 of 6 complete')).toBeInTheDocument();
     expect(
-      within(opOnboarding).queryByRole('button', { name: /open policy editor/i }),
-    ).not.toBeInTheDocument();
-    expect(within(opOnboarding).getByRole('note')).toHaveTextContent(
-      /requires data steward or admin role to author policies/i,
-    );
-    opView.unmount();
-
-    // Data Steward holds policies:author -> sees Open Policy Editor on Step 5.
-    const stewardView = renderAppAs('alex.steward', 'connections');
-    const stewardOnboarding = await screen.findByRole('region', { name: /getting started/i });
-    expect(
-      within(stewardOnboarding).getByRole('button', { name: /open policy editor/i }),
+      within(incompleteStrip).getByRole('button', { name: /open catalog/i }),
     ).toBeInTheDocument();
-    stewardView.unmount();
+    incompleteView.unmount();
 
-    // Case 2: Policies exist, but 0 pipelines -> Step 5 remains incomplete!
+    // Case 2: Policies exist, but 0 pipelines -> StageHandoffBar is still incomplete so Next step remains visible.
     server.resetHandlers();
     server.use(http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])));
 
-    // Data Steward lacks pipelines:manage -> sees role note on Step 5.
-    const stewardNoPipelines = renderAppAs('alex.steward', 'connections');
-    const stewardStep5 = await screen.findByRole('region', { name: /getting started/i });
-    expect(within(stewardStep5).getByText('4 of 5 complete')).toBeInTheDocument();
-    expect(
-      within(stewardStep5).queryByRole('button', { name: /open pipelines/i }),
-    ).not.toBeInTheDocument();
-    expect(within(stewardStep5).getByRole('note')).toHaveTextContent(
-      /requires operator or admin role to create pipelines/i,
-    );
-    stewardNoPipelines.unmount();
+    const noPipelinesView = renderAppAs('riley.operator', 'connections');
+    expect(await screen.findByRole('region', { name: /next step/i })).toBeInTheDocument();
+    expect(screen.getByText('5 of 6 complete')).toBeInTheDocument();
+    noPipelinesView.unmount();
 
-    // Operator holds pipelines:manage -> gets Open Pipelines CTA that navigates to Pipelines & Runs.
+    // Case 3: Default seeded workspace has all 6 stages complete -> Next step strip is hidden.
+    server.resetHandlers();
     renderAppAs('riley.operator', 'connections');
-    const opStep5 = await screen.findByRole('region', { name: /getting started/i });
-    await user.click(within(opStep5).getByRole('button', { name: /open pipelines/i }));
-    expect(
-      await screen.findByRole('heading', { level: 1, name: /pipelines & runs/i }),
-    ).toBeInTheDocument();
+    await screen.findByText('6 of 6 complete');
+    expect(screen.queryByRole('region', { name: /next step/i })).not.toBeInTheDocument();
   });
 
-  it('persists Getting Started dismissal per user in localStorage across reloads', async () => {
+  it('persists Next step dismissal per user in localStorage across reloads', async () => {
     const user = userEvent.setup();
     server.use(
       http.get(`${API_BASE}/connections/overview`, () => HttpResponse.json([])),
@@ -2397,15 +2343,15 @@ describe('ConnectionsSnapshotsScreen', () => {
 
     const operatorSession = issueMockSession('riley.operator');
     const firstMount = render(<App initialScreen="connections" initialSession={operatorSession} />);
-    const onboarding = await screen.findByRole('region', { name: /getting started/i });
-    await user.click(within(onboarding).getByRole('button', { name: /dismiss getting started/i }));
-    expect(screen.queryByRole('region', { name: /getting started/i })).not.toBeInTheDocument();
+    const onboarding = await screen.findByRole('region', { name: /next step/i });
+    await user.click(within(onboarding).getByRole('button', { name: /dismiss next step/i }));
+    expect(screen.queryByRole('region', { name: /next step/i })).not.toBeInTheDocument();
     expect(
       window.localStorage.getItem(`unbak.onboardingDismissed.v1:${operatorSession.user.id}`),
     ).toBe('true');
     firstMount.unmount();
 
-    // Remounting as the same user keeps Getting Started dismissed.
+    // Remounting as the same user keeps Next step dismissed.
     const secondMount = render(
       <App initialScreen="connections" initialSession={operatorSession} />,
     );
@@ -2413,12 +2359,12 @@ describe('ConnectionsSnapshotsScreen', () => {
     expect(
       await within(sourcesSection).findByText('No source connections yet'),
     ).toBeInTheDocument();
-    expect(screen.queryByRole('region', { name: /getting started/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('region', { name: /next step/i })).not.toBeInTheDocument();
     secondMount.unmount();
 
-    // Another user in the same browser still sees Getting Started.
+    // Another user in the same browser still sees Next step.
     renderAppAs('casey.admin', 'connections');
-    expect(await screen.findByRole('region', { name: /getting started/i })).toBeInTheDocument();
+    expect(await screen.findByRole('region', { name: /next step/i })).toBeInTheDocument();
   });
 
   it('accepts relative local .bak paths, rejects .. traversal client-side, and shows discovery readiness probe steps', async () => {
@@ -3057,11 +3003,11 @@ describe('ConnectionsSnapshotsScreen', () => {
     await user.click(dismissTestResultBtn);
     expect(testSourceBtn).toHaveFocus();
 
-    // Getting Started dismiss moves focus to Source Connections heading instead of BODY.
-    const dismissGettingStarted = await screen.findByRole('button', {
-      name: /dismiss getting started/i,
+    // Next step dismiss moves focus to Source Connections heading instead of BODY.
+    const dismissNextStep = await screen.findByRole('button', {
+      name: /dismiss next step/i,
     });
-    await user.click(dismissGettingStarted);
+    await user.click(dismissNextStep);
     expect(document.activeElement).not.toBe(document.body);
     expect(document.getElementById('connections-heading')).toHaveFocus();
   });
@@ -3588,7 +3534,7 @@ describe('ConnectionsSnapshotsScreen', () => {
     ).toBeInTheDocument();
   });
 
-  it('displays an inline ephemeral-storage notice inside Getting Started when ephemeral is true and hides it when false', async () => {
+  it('does not duplicate the ephemeral-storage notice inside Connections & Snapshots when ephemeral is true', async () => {
     server.use(
       http.get(`${API_BASE}/connections/overview`, () => HttpResponse.json([])),
       http.get(`${API_BASE}/connections`, () => HttpResponse.json([])),
@@ -3605,18 +3551,13 @@ describe('ConnectionsSnapshotsScreen', () => {
     );
 
     const { unmount } = renderAppAs('casey.admin', 'connections');
-    const gettingStarted = await screen.findByRole('heading', {
-      name: 'Getting Started',
-      level: 2,
-    });
-    const section = gettingStarted.closest('section');
-    expect(section).not.toBeNull();
-    const note = await within(section as HTMLElement).findByTestId(
-      'getting-started-ephemeral-note',
+    await screen.findByRole('region', { name: /next step/i });
+    expect(screen.queryByTestId('getting-started-ephemeral-note')).not.toBeInTheDocument();
+    const globalBanner = await screen.findByTestId('ephemeral-storage-banner');
+    expect(globalBanner).toHaveTextContent(
+      /Temporary storage mode: connections, policies, and keys clear when the server restarts\./i,
     );
-    expect(note).toHaveTextContent(/setup resets on server restart/i);
-    expect(note).toHaveTextContent(/ephemeral in-memory storage/i);
-    expect(note).toHaveTextContent(/DATABASE_URL is configured and ignored/i);
+    expect(globalBanner).not.toHaveTextContent(/DATABASE_URL|unbak-server/i);
     unmount();
 
     server.use(
@@ -3635,8 +3576,9 @@ describe('ConnectionsSnapshotsScreen', () => {
     );
 
     renderAppAs('casey.admin', 'connections');
-    await screen.findByRole('heading', { name: 'Getting Started', level: 2 });
+    await screen.findByRole('region', { name: /next step/i });
     expect(screen.queryByTestId('getting-started-ephemeral-note')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('ephemeral-storage-banner')).not.toBeInTheDocument();
   });
 
   describe('probe polling error recovery for Source Connections and Target Sinks', () => {
@@ -4383,10 +4325,10 @@ describe('ConnectionsSnapshotsScreen', () => {
       );
 
       renderAppAs('riley.operator', 'connections');
-      const onboarding = await screen.findByRole('region', { name: /getting started/i });
+      const onboarding = await screen.findByRole('region', { name: /next step/i });
       const sourcesSection = screen.getByRole('region', { name: /source connections/i });
 
-      // Both Getting Started header and empty Source Connections state expose Load Sample Dataset.
+      // Both Next step strip and empty Source Connections state expose Load Sample Dataset.
       expect(
         within(onboarding).getByRole('button', { name: /load sample dataset/i }),
       ).toBeInTheDocument();
@@ -4443,7 +4385,7 @@ describe('ConnectionsSnapshotsScreen', () => {
       );
 
       renderAppAs('pat.viewer', 'connections');
-      const onboarding = await screen.findByRole('region', { name: /getting started/i });
+      const onboarding = await screen.findByRole('region', { name: /next step/i });
 
       expect(
         within(onboarding).queryByRole('button', { name: /load sample dataset/i }),
@@ -4451,7 +4393,9 @@ describe('ConnectionsSnapshotsScreen', () => {
       expect(
         within(onboarding).queryByRole('button', { name: /remove sample data/i }),
       ).not.toBeInTheDocument();
-      expect(within(onboarding).getByText(/load or remove sample data/i)).toBeInTheDocument();
+      expect(within(onboarding).getByRole('note')).toHaveTextContent(
+        /requires operator or admin role/i,
+      );
     });
 
     it('shows the persistent Sample Dataset bar after dismissing Getting Started and lets an Operator reload or remove sample data', async () => {
@@ -4565,15 +4509,13 @@ describe('ConnectionsSnapshotsScreen', () => {
       );
 
       renderAppAs('riley.operator', 'connections');
-      const onboarding = await screen.findByRole('region', { name: /getting started/i });
+      const onboarding = await screen.findByRole('region', { name: /next step/i });
 
-      // While Getting Started is visible, the persistent bar must not duplicate controls.
+      // While Next step is visible, the persistent bar must not duplicate controls.
       expect(screen.queryByTestId('sample-dataset-bar')).not.toBeInTheDocument();
 
-      // Dismiss Getting Started -> persistent Sample Dataset Active bar appears.
-      await user.click(
-        within(onboarding).getByRole('button', { name: /dismiss getting started/i }),
-      );
+      // Dismiss Next step -> persistent Sample Dataset Active bar appears.
+      await user.click(within(onboarding).getByRole('button', { name: /dismiss next step/i }));
       const sampleBar = await screen.findByTestId('sample-dataset-bar');
       expect(sampleBar).toHaveTextContent(/sample dataset active/i);
       expect(sampleBar).toHaveTextContent(/1 source, 1 sink, 1 snapshot/i);
@@ -4677,6 +4619,8 @@ describe('ConnectionsSnapshotsScreen', () => {
               id: '00000000-0000-4000-8008-000000000001',
               name: 'clinical-policy',
               description: null,
+              latest_approved_version: 1,
+              latest_version_state: 'approved',
               created_at: '2026-12-01T00:00:00Z',
             },
           ]),
@@ -4700,7 +4644,7 @@ describe('ConnectionsSnapshotsScreen', () => {
       renderAppAs('pat.viewer', 'connections');
 
       const sampleBar = await screen.findByTestId('sample-dataset-bar');
-      expect(screen.queryByRole('region', { name: /getting started/i })).not.toBeInTheDocument();
+      expect(screen.queryByRole('region', { name: /next step/i })).not.toBeInTheDocument();
       expect(
         within(sampleBar).queryByRole('button', { name: /reload sample dataset/i }),
       ).not.toBeInTheDocument();
@@ -4734,10 +4678,8 @@ describe('ConnectionsSnapshotsScreen', () => {
       );
 
       renderAppAs('riley.operator', 'connections');
-      const onboarding = await screen.findByRole('region', { name: /getting started/i });
-      await user.click(
-        within(onboarding).getByRole('button', { name: /dismiss getting started/i }),
-      );
+      const onboarding = await screen.findByRole('region', { name: /next step/i });
+      await user.click(within(onboarding).getByRole('button', { name: /dismiss next step/i }));
 
       const sourcesSection = screen.getByRole('region', { name: /source connections/i });
       await user.click(
@@ -5530,7 +5472,7 @@ describe('ConnectionsSnapshotsScreen', () => {
       );
 
       renderAppAs('riley.operator', 'connections');
-      const onboarding = await screen.findByRole('region', { name: /getting started/i });
+      const onboarding = await screen.findByRole('region', { name: /next step/i });
       const sourcesSection = screen.getByRole('region', { name: /source connections/i });
       const sourcesHeading = screen.getByRole('heading', {
         level: 2,
@@ -5627,6 +5569,8 @@ describe('ConnectionsSnapshotsScreen', () => {
         sink_id: sampleSinkId,
         environment: 'lower-env',
         target_mode: 'lake',
+        latest_approved_version: 1,
+        latest_version_state: 'approved',
         created_by: 'u-admin',
         created_at: '2026-12-01T00:00:00Z',
         archived_at: null,
@@ -5804,6 +5748,8 @@ describe('ConnectionsSnapshotsScreen', () => {
               sink_id: sampleSinkId,
               environment: 'lower-env',
               target_mode: 'lake',
+              latest_approved_version: 1,
+              latest_version_state: 'approved',
               created_by: 'u-admin',
               created_at: '2026-12-01T00:00:00Z',
               archived_at: null,
@@ -5967,9 +5913,9 @@ describe('ConnectionsSnapshotsScreen', () => {
       );
 
       renderAppAs('casey.admin', 'connections');
-      // Onboarding remains visible because archived policies do not mark the policy step complete.
-      const onboarding = await screen.findByRole('region', { name: /getting started/i });
-      expect(onboarding).toHaveTextContent(/4 of 5 complete/i);
+      // Onboarding remains visible because archived policies do not complete downstream governance stages.
+      const onboarding = await screen.findByRole('region', { name: /next step/i });
+      expect(screen.queryByText(/of 5 complete/i)).not.toBeInTheDocument();
 
       await user.click(within(onboarding).getByRole('button', { name: /remove sample data/i }));
       const dialog = await screen.findByTestId('remove-sample-dataset-dialog');
@@ -6077,7 +6023,7 @@ describe('ConnectionsSnapshotsScreen', () => {
       );
 
       renderAppAs('casey.admin', 'connections');
-      const onboarding = await screen.findByRole('region', { name: /getting started/i });
+      const onboarding = await screen.findByRole('region', { name: /next step/i });
       await user.click(within(onboarding).getByRole('button', { name: /remove sample data/i }));
 
       const dialog = await screen.findByTestId('remove-sample-dataset-dialog');
@@ -6196,7 +6142,7 @@ describe('ConnectionsSnapshotsScreen', () => {
       );
 
       renderAppAs('casey.admin', 'connections');
-      const onboarding = await screen.findByRole('region', { name: /getting started/i });
+      const onboarding = await screen.findByRole('region', { name: /next step/i });
       await user.click(within(onboarding).getByRole('button', { name: /remove sample data/i }));
 
       const dialog = await screen.findByTestId('remove-sample-dataset-dialog');
@@ -6294,7 +6240,7 @@ describe('ConnectionsSnapshotsScreen', () => {
 
       // riley.operator has connections:manage and pipelines:manage, but lacks policies:author.
       renderAppAs('riley.operator', 'connections');
-      const onboarding = await screen.findByRole('region', { name: /getting started/i });
+      const onboarding = await screen.findByRole('region', { name: /next step/i });
       await user.click(within(onboarding).getByRole('button', { name: /remove sample data/i }));
 
       const dialog = await screen.findByTestId('remove-sample-dataset-dialog');
@@ -6423,7 +6369,7 @@ describe('ConnectionsSnapshotsScreen', () => {
         );
 
         renderAppAs('casey.admin', 'connections');
-        const onboarding = await screen.findByRole('region', { name: /getting started/i });
+        const onboarding = await screen.findByRole('region', { name: /next step/i });
         const sinksSection = screen.getByRole('region', { name: /target sinks/i });
 
         // Start editing the sample sink and dirty the form.
@@ -6468,7 +6414,7 @@ describe('ConnectionsSnapshotsScreen', () => {
         const userConnNameInput = within(userConnForm).getByLabelText(/connection name/i);
         await user.type(userConnNameInput, '-edited');
 
-        const onboarding2 = await screen.findByRole('region', { name: /getting started/i });
+        const onboarding2 = await screen.findByRole('region', { name: /next step/i });
         await user.click(within(onboarding2).getByRole('button', { name: /remove sample data/i }));
         const dialog2 = await screen.findByTestId('remove-sample-dataset-dialog');
         await user.click(within(dialog2).getByRole('button', { name: /^remove sample data$/i }));
@@ -6563,11 +6509,9 @@ describe('ConnectionsSnapshotsScreen', () => {
       );
 
       renderAppAs('casey.admin', 'connections');
-      // Dismiss Getting Started so the persistent sample-dataset-bar is rendered.
-      const onboarding = await screen.findByRole('region', { name: /getting started/i });
-      await user.click(
-        within(onboarding).getByRole('button', { name: /dismiss getting started/i }),
-      );
+      // Dismiss Next step so the persistent sample-dataset-bar is rendered.
+      const onboarding = await screen.findByRole('region', { name: /next step/i });
+      await user.click(within(onboarding).getByRole('button', { name: /dismiss next step/i }));
 
       const sampleBar = await screen.findByTestId('sample-dataset-bar');
       const removeButton = within(sampleBar).getByRole('button', { name: /remove sample data/i });
@@ -6713,7 +6657,7 @@ describe('ConnectionsSnapshotsScreen', () => {
     );
 
     renderAppAs('casey.admin', 'connections');
-    const onboarding = await screen.findByRole('region', { name: /getting started/i });
+    const onboarding = await screen.findByRole('region', { name: /next step/i });
     await user.click(within(onboarding).getByRole('button', { name: /remove sample data/i }));
 
     const dialog = await screen.findByTestId('remove-sample-dataset-dialog');
@@ -6840,7 +6784,7 @@ describe('ConnectionsSnapshotsScreen', () => {
     );
 
     renderAppAs('casey.admin', 'connections');
-    const onboarding = await screen.findByRole('region', { name: /getting started/i });
+    const onboarding = await screen.findByRole('region', { name: /next step/i });
     await user.click(within(onboarding).getByRole('button', { name: /remove sample data/i }));
 
     const dialog = await screen.findByTestId('remove-sample-dataset-dialog');
