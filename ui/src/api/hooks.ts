@@ -572,6 +572,32 @@ export function useSchemaChanges(params: SchemaChangesFilterParams = {}) {
   });
 }
 
+export interface SchemaChangesSummaryParams {
+  connection_id?: string | null;
+  enabled?: boolean;
+}
+
+export function useSchemaChangesSummary(params: SchemaChangesSummaryParams = {}) {
+  const { connection_id, enabled = true } = params;
+  return useQuery({
+    queryKey: [
+      'schema-changes',
+      'summary',
+      {
+        connection_id: connection_id ?? null,
+      },
+    ],
+    enabled,
+    queryFn: ({ signal }) =>
+      apiCall('get', '/schema-changes/summary', {
+        query: {
+          ...(connection_id ? { connection_id } : {}),
+        },
+        signal,
+      }),
+  });
+}
+
 export function useResolveSchemaChange() {
   const queryClient = useQueryClient();
   return useMutation({

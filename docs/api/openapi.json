@@ -8769,6 +8769,23 @@
         ],
         "type": "string"
       },
+      "SchemaChangesSummary": {
+        "properties": {
+          "unresolved_breaking_count": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "unresolved_count": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "unresolved_count",
+          "unresolved_breaking_count"
+        ],
+        "type": "object"
+      },
       "SecretRef": {
         "properties": {
           "algorithm": {
@@ -22965,6 +22982,96 @@
           }
         ],
         "summary": "Compute authoritative read-only drift preview rows (resolved classification, recommended default action, lower-env forbidden actions, and existing base policy rule) for a target policy without mutating state (policies:author)",
+        "tags": [
+          "catalog"
+        ]
+      }
+    },
+    "/api/schema-changes/summary": {
+      "get": {
+        "operationId": "getSchemaChangesSummary",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "connection_id",
+            "required": false,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SchemaChangesSummary"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Get lightweight counts of unresolved schema drift records, optionally scoped to a connection (catalog:read)",
         "tags": [
           "catalog"
         ]

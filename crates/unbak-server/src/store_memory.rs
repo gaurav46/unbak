@@ -110,17 +110,18 @@ use crate::models::{
     RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, RowColumnOverride, RulePack, Run,
     RunDestinationTarget, RunListResponse, RunLogEntry, RunLogsResponse, RunPartition, RunStatus,
     ScheduledTickOutcome, SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus,
-    SecretRef, SecretUsageRef, SeedSampleDatasetResponse, SinkPolicyTablesEntry, SinkRecord,
-    SourceSnapshot, StartPostJobRequest, StartRunRequest, SuggestionStatus, TableMode,
-    TableSyncStatus, TargetMode, TransformParams, TransformPresetExportBundle,
-    TransformPresetOccurrence, TransformPresetRecord, TransformPresetUsage, UnmaskSampleRequest,
-    UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
-    UpdateNotificationChannelRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
-    UpdatePipelineTagRequest, UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest,
-    UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
-    UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UserInvitation, UserProfile,
-    ValidateInvitationResponse, ValidatePasswordResetResponse, WorkerActivityKind,
-    WorkerFleetStatus, WorkerFleetSummary, WorkerFleetTransition, WorkerHealthStatus, WorkerStatus,
+    SchemaChangesSummary, SecretRef, SecretUsageRef, SeedSampleDatasetResponse,
+    SinkPolicyTablesEntry, SinkRecord, SourceSnapshot, StartPostJobRequest, StartRunRequest,
+    SuggestionStatus, TableMode, TableSyncStatus, TargetMode, TransformParams,
+    TransformPresetExportBundle, TransformPresetOccurrence, TransformPresetRecord,
+    TransformPresetUsage, UnmaskSampleRequest, UnmaskSampleResponse,
+    UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
+    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePipelineTagRequest,
+    UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest, UpdateSinkRequest,
+    UpdateTransformPresetRequest, UpdateUserRequest, UpdateWorkspaceSmtpSettingsRequest,
+    UpsertDocRequest, UserInvitation, UserProfile, ValidateInvitationResponse,
+    ValidatePasswordResetResponse, WorkerActivityKind, WorkerFleetStatus, WorkerFleetSummary,
+    WorkerFleetTransition, WorkerHealthStatus, WorkerStatus,
     WorkspacePipelineHealthSummaryResponse, WorkspaceSmtpSettings,
 };
 use crate::notifications::ResolvedEventScope;
@@ -147,24 +148,25 @@ use crate::store::{
     MAX_SCHEMA_CHANGES_PAGE_LIMIT, MAX_TRACKED_WORKERS, MAX_TRANSFORM_PRESET_NAME_LEN,
     MetadataStore, NewUser, NotificationRoutingSnapshot, NotificationRoutingSubscription,
     PasswordChangeRevocations, PipelineListParams, PipelineTimelineParams, RunListParams,
-    RunLogListParams, SESSION_LAST_SEEN_THROTTLE_SECS, SchemaChangeListParams, SecretTargetBinding,
-    SessionClientMetadata, TransformPresetUsageParams, WORKER_EVICTION_TTL_SECS,
-    WORKER_ONLINE_THRESHOLD_SECS, WORKER_STALE_THRESHOLD_SECS,
-    allowed_credential_secret_purposes_for_target, apply_preset_params_preserving_consistent_with,
-    builtin_classification_rule_packs, builtin_transform_presets, compute_schema_drift,
-    connector_supports_ssh_tunnel, extract_secret_target_binding, extract_tls_client_secret_id,
-    forbidden_actions_for_column, format_schema_drift_warning, has_full_admin_permissions,
-    hash_policy_definition, is_allowed_credential_secret_purpose_for_target,
-    is_allowed_smtp_secret_purpose, is_allowed_ssh_tunnel_secret_purpose,
-    is_allowed_tls_client_secret_purpose, is_allowed_webhook_secret_purpose,
-    is_builtin_rule_pack_id, is_builtin_transform_preset_id, is_builtin_transform_preset_name,
-    is_selectable_connector_secret_purpose, is_server_generated_secret_purpose,
-    parse_ssh_tunnel_config, policy_definition_references_change, reject_credential_keys_in_config,
-    render_duckdb_views_sql, sanitize_client_ip, sanitize_error_detail,
-    sanitize_text_bounded_bytes, strip_consistent_with_from_params, summarize_user_agent,
-    target_endpoint_changed, transform_preset_config_matches, validate_api_token_request,
-    validate_api_token_scopes, validate_connection_config, validate_custom_rule_pack,
-    validate_custom_transform_preset, validate_email_address, validate_notification_channel_name,
+    RunLogListParams, SESSION_LAST_SEEN_THROTTLE_SECS, SchemaChangeListParams,
+    SchemaChangesSummaryParams, SecretTargetBinding, SessionClientMetadata,
+    TransformPresetUsageParams, WORKER_EVICTION_TTL_SECS, WORKER_ONLINE_THRESHOLD_SECS,
+    WORKER_STALE_THRESHOLD_SECS, allowed_credential_secret_purposes_for_target,
+    apply_preset_params_preserving_consistent_with, builtin_classification_rule_packs,
+    builtin_transform_presets, compute_schema_drift, connector_supports_ssh_tunnel,
+    extract_secret_target_binding, extract_tls_client_secret_id, forbidden_actions_for_column,
+    format_schema_drift_warning, has_full_admin_permissions, hash_policy_definition,
+    is_allowed_credential_secret_purpose_for_target, is_allowed_smtp_secret_purpose,
+    is_allowed_ssh_tunnel_secret_purpose, is_allowed_tls_client_secret_purpose,
+    is_allowed_webhook_secret_purpose, is_builtin_rule_pack_id, is_builtin_transform_preset_id,
+    is_builtin_transform_preset_name, is_selectable_connector_secret_purpose,
+    is_server_generated_secret_purpose, parse_ssh_tunnel_config,
+    policy_definition_references_change, reject_credential_keys_in_config, render_duckdb_views_sql,
+    sanitize_client_ip, sanitize_error_detail, sanitize_text_bounded_bytes,
+    strip_consistent_with_from_params, summarize_user_agent, target_endpoint_changed,
+    transform_preset_config_matches, validate_api_token_request, validate_api_token_scopes,
+    validate_connection_config, validate_custom_rule_pack, validate_custom_transform_preset,
+    validate_email_address, validate_notification_channel_name,
     validate_notification_custom_headers, validate_notification_email_recipients,
     validate_notification_environments, validate_notification_events,
     validate_notification_payload_properties, validate_notification_pipeline_ids,
@@ -12739,6 +12741,41 @@ impl MetadataStore for InMemoryStore {
             .take(limit)
             .cloned()
             .collect())
+    }
+
+    async fn get_schema_changes_summary(
+        &self,
+        params: SchemaChangesSummaryParams,
+    ) -> Result<SchemaChangesSummary> {
+        let guard = self.read()?;
+        let (unresolved_count, unresolved_breaking_count) = match params.connection_id {
+            Some(connection_id) => (
+                guard
+                    .unresolved_schema_changes_by_connection
+                    .get(&connection_id)
+                    .map_or(0, BTreeSet::len),
+                guard
+                    .unresolved_breaking_schema_changes_by_connection
+                    .get(&connection_id)
+                    .map_or(0, BTreeSet::len),
+            ),
+            None => (
+                guard
+                    .unresolved_schema_changes_by_connection
+                    .values()
+                    .map(BTreeSet::len)
+                    .sum(),
+                guard
+                    .unresolved_breaking_schema_changes_by_connection
+                    .values()
+                    .map(BTreeSet::len)
+                    .sum(),
+            ),
+        };
+        Ok(SchemaChangesSummary {
+            unresolved_count,
+            unresolved_breaking_count,
+        })
     }
 
     async fn resolve_schema_change(
@@ -37696,6 +37733,369 @@ mod tests {
             approve_elapsed,
             disc_elapsed,
         );
+    }
+
+    #[tokio::test]
+    async fn get_schema_changes_summary_tracks_insert_resolve_snapshot_cleanup_and_delete() {
+        let store = InMemoryStore::new();
+        let steward = mk_fast_user(&store, "sum-steward", vec![Role::DataSteward]).await;
+        let op = mk_fast_user(&store, "sum-op", vec![Role::Operator]).await;
+
+        let conn_a = mk_discovery_connection(&store, &op, "summary-conn-a").await;
+        let conn_b = mk_discovery_connection(&store, &op, "summary-conn-b").await;
+
+        // Initially zero globally and per connection.
+        assert_eq!(
+            store
+                .get_schema_changes_summary(SchemaChangesSummaryParams::default())
+                .await
+                .expect("initial global summary"),
+            SchemaChangesSummary {
+                unresolved_count: 0,
+                unresolved_breaking_count: 0,
+            }
+        );
+        assert_eq!(
+            store
+                .get_schema_changes_summary(SchemaChangesSummaryParams {
+                    connection_id: Some(Uuid::new_v4()),
+                })
+                .await
+                .expect("unknown connection summary"),
+            SchemaChangesSummary {
+                unresolved_count: 0,
+                unresolved_breaking_count: 0,
+            }
+        );
+
+        let snap_a1 = store
+            .register_snapshot(conn_a.id, "a-snap-1.bak".to_owned(), None, None, vec![])
+            .await
+            .expect("snap_a1");
+        let snap_b1 = store
+            .register_snapshot(conn_b.id, "b-snap-1.bak".to_owned(), None, None, vec![])
+            .await
+            .expect("snap_b1");
+
+        let now = Timestamp::now();
+        let make_change = |conn_id: Uuid,
+                           snap_id: Uuid,
+                           col: &str,
+                           severity: SchemaChangeSeverity,
+                           status: SchemaChangeStatus| SchemaChange {
+            id: Uuid::new_v4(),
+            connection_id: conn_id,
+            previous_snapshot_id: snap_id,
+            snapshot_id: snap_id,
+            schema_name: "dbo".to_owned(),
+            table_name: "patients".to_owned(),
+            column_name: Some(col.to_owned()),
+            change_kind: if severity == SchemaChangeSeverity::Breaking {
+                SchemaChangeKind::ColumnRemoved
+            } else {
+                SchemaChangeKind::ColumnAdded
+            },
+            severity,
+            status,
+            previous_native_type: Some("varchar(64)".to_owned()),
+            new_native_type: None,
+            previous_logical_type: Some("string".to_owned()),
+            new_logical_type: None,
+            previous_nullable: Some(true),
+            new_nullable: None,
+            previous_is_primary_key: Some(false),
+            new_is_primary_key: None,
+            details: format!("Synthetic change for {col}"),
+            affected_policy_ids: Vec::new(),
+            affected_policies: Vec::new(),
+            detected_at: now,
+            resolved_by: None,
+            resolved_at: None,
+            resolution_note: None,
+        };
+
+        let a_breaking = make_change(
+            conn_a.id,
+            snap_a1.id,
+            "col_a_break",
+            SchemaChangeSeverity::Breaking,
+            SchemaChangeStatus::Unresolved,
+        );
+        let a_non_breaking = make_change(
+            conn_a.id,
+            snap_a1.id,
+            "col_a_nonbreak",
+            SchemaChangeSeverity::NonBreaking,
+            SchemaChangeStatus::Unresolved,
+        );
+        let a_already_resolved = make_change(
+            conn_a.id,
+            snap_a1.id,
+            "col_a_done",
+            SchemaChangeSeverity::Breaking,
+            SchemaChangeStatus::Resolved,
+        );
+        let b_breaking = make_change(
+            conn_b.id,
+            snap_b1.id,
+            "col_b_break",
+            SchemaChangeSeverity::Breaking,
+            SchemaChangeStatus::Unresolved,
+        );
+
+        {
+            let mut guard = store.write().expect("write");
+            guard.insert_schema_change(a_breaking.clone());
+            guard.insert_schema_change(a_non_breaking.clone());
+            guard.insert_schema_change(a_already_resolved.clone());
+            guard.insert_schema_change(b_breaking.clone());
+        }
+
+        // Verify global and per-connection counts after insert.
+        assert_eq!(
+            store
+                .get_schema_changes_summary(SchemaChangesSummaryParams::default())
+                .await
+                .expect("global summary after insert"),
+            SchemaChangesSummary {
+                unresolved_count: 3,
+                unresolved_breaking_count: 2,
+            }
+        );
+        assert_eq!(
+            store
+                .get_schema_changes_summary(SchemaChangesSummaryParams {
+                    connection_id: Some(conn_a.id),
+                })
+                .await
+                .expect("conn_a summary after insert"),
+            SchemaChangesSummary {
+                unresolved_count: 2,
+                unresolved_breaking_count: 1,
+            }
+        );
+        assert_eq!(
+            store
+                .get_schema_changes_summary(SchemaChangesSummaryParams {
+                    connection_id: Some(conn_b.id),
+                })
+                .await
+                .expect("conn_b summary after insert"),
+            SchemaChangesSummary {
+                unresolved_count: 1,
+                unresolved_breaking_count: 1,
+            }
+        );
+
+        // Resolving a breaking change on conn_a decrements both unresolved and breaking counts.
+        store
+            .resolve_schema_change(
+                &steward,
+                a_breaking.id,
+                ResolveSchemaChangeRequest {
+                    status: SchemaChangeStatus::Resolved,
+                    note: Some("Triaged".to_owned()),
+                },
+            )
+            .await
+            .expect("resolve a_breaking");
+        assert_eq!(
+            store
+                .get_schema_changes_summary(SchemaChangesSummaryParams {
+                    connection_id: Some(conn_a.id),
+                })
+                .await
+                .expect("conn_a summary after resolve"),
+            SchemaChangesSummary {
+                unresolved_count: 1,
+                unresolved_breaking_count: 0,
+            }
+        );
+        assert_eq!(
+            store
+                .get_schema_changes_summary(SchemaChangesSummaryParams::default())
+                .await
+                .expect("global summary after resolve"),
+            SchemaChangesSummary {
+                unresolved_count: 2,
+                unresolved_breaking_count: 1,
+            }
+        );
+
+        // Acknowledging the remaining unresolved change on conn_a brings conn_a to zero.
+        store
+            .resolve_schema_change(
+                &steward,
+                a_non_breaking.id,
+                ResolveSchemaChangeRequest {
+                    status: SchemaChangeStatus::Acknowledged,
+                    note: Some("Acknowledged".to_owned()),
+                },
+            )
+            .await
+            .expect("acknowledge a_non_breaking");
+        assert_eq!(
+            store
+                .get_schema_changes_summary(SchemaChangesSummaryParams {
+                    connection_id: Some(conn_a.id),
+                })
+                .await
+                .expect("conn_a summary after acknowledge"),
+            SchemaChangesSummary {
+                unresolved_count: 0,
+                unresolved_breaking_count: 0,
+            }
+        );
+        assert_eq!(
+            store
+                .get_schema_changes_summary(SchemaChangesSummaryParams::default())
+                .await
+                .expect("global summary after acknowledge"),
+            SchemaChangesSummary {
+                unresolved_count: 1,
+                unresolved_breaking_count: 1,
+            }
+        );
+
+        // Connection schema-change cleanup clears conn_b's unresolved changes from the summary.
+        {
+            let mut guard = store.write().expect("write cleanup");
+            guard.remove_schema_changes_for_connection(conn_b.id);
+        }
+        assert_eq!(
+            store
+                .get_schema_changes_summary(SchemaChangesSummaryParams::default())
+                .await
+                .expect("global summary after connection cleanup"),
+            SchemaChangesSummary {
+                unresolved_count: 0,
+                unresolved_breaking_count: 0,
+            }
+        );
+        assert_schema_change_indexes_consistent(&store);
+    }
+
+    #[tokio::test]
+    async fn get_schema_changes_summary_benchmark_vs_list_at_150_unresolved() {
+        let store = InMemoryStore::new();
+        let op = mk_fast_user(&store, "bench-op", vec![Role::Operator]).await;
+        let conn = mk_discovery_connection(&store, &op, "summary-bench-conn").await;
+        let snap = store
+            .register_snapshot(conn.id, "summary-bench.bak".to_owned(), None, None, vec![])
+            .await
+            .expect("snap");
+
+        let now = Timestamp::now();
+        {
+            let mut guard = store.write().expect("write");
+            // Seed 1,000 historical resolved changes + 150 unresolved changes (60 breaking).
+            for i in 0..1_150usize {
+                let is_unresolved = i < 150;
+                let is_breaking = i < 60;
+                guard.insert_schema_change(SchemaChange {
+                    id: Uuid::new_v4(),
+                    connection_id: conn.id,
+                    previous_snapshot_id: snap.id,
+                    snapshot_id: snap.id,
+                    schema_name: "dbo".to_owned(),
+                    table_name: format!("bench_table_{:02}", i % 25),
+                    column_name: Some(format!("bench_col_{i:04}")),
+                    change_kind: if is_breaking {
+                        SchemaChangeKind::ColumnRemoved
+                    } else {
+                        SchemaChangeKind::ColumnAdded
+                    },
+                    severity: if is_breaking {
+                        SchemaChangeSeverity::Breaking
+                    } else {
+                        SchemaChangeSeverity::NonBreaking
+                    },
+                    status: if is_unresolved {
+                        SchemaChangeStatus::Unresolved
+                    } else {
+                        SchemaChangeStatus::Resolved
+                    },
+                    previous_native_type: Some("nvarchar(255)".to_owned()),
+                    new_native_type: Some("nvarchar(512)".to_owned()),
+                    previous_logical_type: Some("string".to_owned()),
+                    new_logical_type: Some("string".to_owned()),
+                    previous_nullable: Some(true),
+                    new_nullable: Some(false),
+                    previous_is_primary_key: Some(false),
+                    new_is_primary_key: Some(false),
+                    details: format!(
+                        "Synthetic drift record #{i} describing structural metadata change"
+                    ),
+                    affected_policy_ids: Vec::new(),
+                    affected_policies: Vec::new(),
+                    detected_at: now,
+                    resolved_by: None,
+                    resolved_at: None,
+                    resolution_note: None,
+                });
+            }
+        }
+
+        // Before: full list fetch (default limit 100) + JSON serialization.
+        let mut list_samples = Vec::with_capacity(50);
+        let mut list_json_bytes = 0usize;
+        for _ in 0..50 {
+            let start = std::time::Instant::now();
+            let list = store
+                .list_schema_changes(SchemaChangeListParams {
+                    status: Some(SchemaChangeStatus::Unresolved),
+                    ..Default::default()
+                })
+                .await
+                .expect("list unresolved");
+            let bytes = serde_json::to_vec(&list).expect("serialize list");
+            list_samples.push(start.elapsed());
+            list_json_bytes = bytes.len();
+            assert_eq!(list.len(), DEFAULT_SCHEMA_CHANGES_PAGE_LIMIT);
+        }
+        list_samples.sort();
+        let list_p50 = list_samples[25];
+
+        // After: lightweight summary fetch + JSON serialization.
+        let mut summary_samples = Vec::with_capacity(50);
+        let mut summary_json_bytes = 0usize;
+        for _ in 0..50 {
+            let start = std::time::Instant::now();
+            let summary = store
+                .get_schema_changes_summary(SchemaChangesSummaryParams::default())
+                .await
+                .expect("summary unresolved");
+            let bytes = serde_json::to_vec(&summary).expect("serialize summary");
+            summary_samples.push(start.elapsed());
+            summary_json_bytes = bytes.len();
+            assert_eq!(
+                summary,
+                SchemaChangesSummary {
+                    unresolved_count: 150,
+                    unresolved_breaking_count: 60,
+                }
+            );
+        }
+        summary_samples.sort();
+        let summary_p50 = summary_samples[25];
+
+        eprintln!(
+            "[schema_changes_summary_benchmark] 150_unresolved + 1000_resolved: list_p50={list_p50:?} ({list_json_bytes} B) vs summary_p50={summary_p50:?} ({summary_json_bytes} B)"
+        );
+
+        assert!(
+            summary_json_bytes < 100,
+            "summary JSON should be tiny, got {summary_json_bytes} bytes"
+        );
+        assert!(
+            list_json_bytes > summary_json_bytes * 100,
+            "expected list JSON ({list_json_bytes} B) to be >100x larger than summary JSON ({summary_json_bytes} B)"
+        );
+        assert!(
+            summary_p50 < list_p50,
+            "expected summary_p50 ({summary_p50:?}) to be faster than list_p50 ({list_p50:?})"
+        );
+        assert_schema_change_indexes_consistent(&store);
     }
 
     #[test]
