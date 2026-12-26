@@ -465,6 +465,7 @@ jobs:
           context: .
           target: unbak-worker
           push: false
+          cache-from: type=gha,scope=ci-containers-builder
 
   dco:
     name: DCO sign-off
