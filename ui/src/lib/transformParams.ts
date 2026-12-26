@@ -57,6 +57,52 @@ export const LEAF_COLUMN_ACTIONS: readonly ColumnAction[] = [
   'custom_categorical',
 ];
 
+/**
+ * Format a `ColumnAction` identifier as a consistent human-readable label.
+ */
+export function formatColumnActionLabel(action: ColumnAction): string {
+  switch (action) {
+    case 'keep':
+      return 'Keep';
+    case 'drop':
+      return 'Drop';
+    case 'null':
+      return 'Null';
+    case 'redact':
+      return 'Redact';
+    case 'tokenize':
+      return 'Tokenize';
+    case 'fake':
+      return 'Fake';
+    case 'date_shift':
+      return 'Date shift';
+    case 'generalize':
+      return 'Generalize';
+    case 'cast':
+      return 'Cast';
+    case 'json_mask':
+      return 'JSON mask';
+    case 'xml_mask':
+      return 'XML mask';
+    case 'character_scramble':
+      return 'Character scramble';
+    case 'regex_mask':
+      return 'Regex mask';
+    case 'noise':
+      return 'Noise';
+    case 'constant':
+      return 'Constant';
+    case 'categorical':
+      return 'Categorical';
+    case 'custom_categorical':
+      return 'Custom categorical';
+    default: {
+      const _exhaustive: never = action;
+      return _exhaustive;
+    }
+  }
+}
+
 export const NOISE_MODES: readonly NoiseMode[] = ['additive', 'multiplicative'];
 
 export const PARSE_ERROR_FALLBACKS: readonly ParseErrorFallback[] = [

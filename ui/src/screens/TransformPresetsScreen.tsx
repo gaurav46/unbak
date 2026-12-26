@@ -53,6 +53,7 @@ import { EmptyState } from '../components/EmptyState';
 import {
   ActionButton,
   Checkbox,
+  ClearableTextInput,
   FormErrorSummary,
   FormField,
   OutlinedButton,
@@ -79,11 +80,14 @@ import { isModifiedClick, serializeRoute, type AppRoute } from '../lib/router';
 import { buildDefaultScreenAction } from '../lib/screenAccess';
 import {
   actionSupportsKeyName,
+  formatColumnActionLabel,
   getConsistentWithFromParams,
   LEAF_COLUMN_ACTIONS,
+  MAX_LINK_GROUP_LEN,
   sanitizeTransformParamsForAction,
   seedTransformParamsForAction,
   stripConsistentWithFromParams,
+  validateLinkGroupName,
 } from '../lib/transformParams';
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 
@@ -116,10 +120,6 @@ const COMPOSITE_ACTIONS: ReadonlySet<ColumnAction> = new Set([
 
 function isCompositeAction(action: ColumnAction): boolean {
   return COMPOSITE_ACTIONS.has(action);
-}
-
-function formatActionLabel(action: ColumnAction): string {
-  return action.replace(/_/g, ' ');
 }
 
 function formatParamsSummary(params: TransformParams | null | undefined): string {
@@ -333,6 +333,7 @@ export function TransformPresetsScreen({
   });
   const [editorNameError, setEditorNameError] = useState<string | null>(null);
   const [editorSubmitError, setEditorSubmitError] = useState<string | null>(null);
+  const [invalidLinkGroupDraft, setInvalidLinkGroupDraft] = useState<string | null>(null);
   const flushParamsRef = useRef<(() => TransformParams | null) | null>(null);
   const exportButtonRef = useRef<HTMLButtonElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
@@ -378,10 +379,22 @@ export function TransformPresetsScreen({
   const nameFieldId = useId();
   const descFieldId = useId();
   const actionFieldId = useId();
+  const linkGroupFieldId = useId();
+  const linkGroupDatalistId = useId();
   const importTextareaId = useId();
   const conflictModeId = useId();
 
   const presets = useMemo(() => presetsQuery.data ?? [], [presetsQuery.data]);
+  const existingLinkGroups = useMemo(() => {
+    const groups = new Set<string>();
+    for (const preset of presets) {
+      if (preset.action === 'fake') {
+        const trimmed = preset.transform_params?.link_group?.trim();
+        if (trimmed) groups.add(trimmed);
+      }
+    }
+    return Array.from(groups).sort();
+  }, [presets]);
   const usageByPresetId = useMemo(() => {
     const map = new Map<string, TransformPresetUsage>();
     for (const item of usageQuery.data ?? []) {
@@ -425,6 +438,7 @@ export function TransformPresetsScreen({
         preset.name.toLowerCase().includes(q) ||
         preset.description.toLowerCase().includes(q) ||
         preset.action.toLowerCase().includes(q) ||
+        formatColumnActionLabel(preset.action).toLowerCase().includes(q) ||
         (preset.key_name?.toLowerCase().includes(q) ?? false)
       );
     });
@@ -462,16 +476,14 @@ export function TransformPresetsScreen({
       (item) => item.preset_id === selectedPreset.id,
     );
     if (detail) return detail;
-    return (
-      usageByPresetId.get(selectedPreset.id) ?? {
-        preset_id: selectedPreset.id,
-        baseline_count: 0,
-        override_count: 0,
-        affected_policy_count: 0,
-        occurrences: [],
-      }
-    );
-  }, [selectedPreset, selectedUsageDetailQuery.data, usageByPresetId]);
+    return {
+      preset_id: selectedPreset.id,
+      baseline_count: 0,
+      override_count: 0,
+      affected_policy_count: 0,
+      occurrences: [],
+    };
+  }, [selectedPreset, selectedUsageDetailQuery.data]);
 
   const baselineOccurrences = useMemo(
     () => (selectedUsage?.occurrences ?? []).filter((occ) => !occ.is_override),
@@ -588,6 +600,7 @@ export function TransformPresetsScreen({
     setDraftParams({ format_preserving: false });
     setEditorNameError(null);
     setEditorSubmitError(null);
+    setInvalidLinkGroupDraft(null);
   };
 
   const openEditModal = (preset: TransformPresetRecord) => {
@@ -600,16 +613,26 @@ export function TransformPresetsScreen({
     setDraftParams(preset.transform_params ? { ...preset.transform_params } : null);
     setEditorNameError(null);
     setEditorSubmitError(null);
+    setInvalidLinkGroupDraft(null);
   };
 
   const handleActionChange = (nextAction: ColumnAction) => {
     const nextParams = seedTransformParamsForAction(nextAction, draftParams);
     setDraftAction(nextAction);
     setDraftParams(nextParams);
+    setInvalidLinkGroupDraft(null);
     if (!actionSupportsKeyName(nextAction, nextParams)) {
       setDraftKeyName(null);
     }
   };
+
+  const linkGroupInputValue = invalidLinkGroupDraft ?? draftParams?.link_group ?? '';
+  const linkGroupError =
+    draftAction === 'fake' && invalidLinkGroupDraft !== null
+      ? validateLinkGroupName(invalidLinkGroupDraft)
+      : draftAction === 'fake' && draftParams?.link_group
+        ? validateLinkGroupName(draftParams.link_group)
+        : null;
 
   const handleSubmitEditor = async (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -620,6 +643,10 @@ export function TransformPresetsScreen({
     if (!trimmedName) {
       setEditorNameError('Preset name is required.');
       focusFieldById(nameFieldId);
+      return;
+    }
+    if (draftAction === 'fake' && linkGroupError) {
+      focusFieldById(linkGroupFieldId);
       return;
     }
     const flushedParams =
@@ -847,9 +874,11 @@ export function TransformPresetsScreen({
     );
   }
 
-  const usageUnavailable = usageQuery.isLoading || usageQuery.isError;
+  const summaryUsageUnavailable = usageQuery.isLoading || usageQuery.isError;
+  const detailUsageUnavailable =
+    selectedUsageDetailQuery.isLoading || selectedUsageDetailQuery.isError;
   const deleteUsage =
-    !usageUnavailable && deleteTarget ? usageByPresetId.get(deleteTarget.id) : null;
+    !summaryUsageUnavailable && deleteTarget ? usageByPresetId.get(deleteTarget.id) : null;
   const deleteOccurrenceCount = deleteUsage
     ? deleteUsage.baseline_count + deleteUsage.override_count
     : 0;
@@ -1005,7 +1034,7 @@ export function TransformPresetsScreen({
                 <option value="all">All actions</option>
                 {POLICY_COLUMN_ACTIONS.map((action) => (
                   <option key={action} value={action}>
-                    {action}
+                    {formatColumnActionLabel(action)}
                   </option>
                 ))}
               </Select>
@@ -1017,7 +1046,7 @@ export function TransformPresetsScreen({
               <QueryErrorBanner
                 tone="warning"
                 compact
-                title="Policy usage audit unavailable"
+                title="Summary counts unavailable"
                 error={usageQuery.error}
                 isRetrying={usageQuery.isFetching}
                 onRetry={() => void usageQuery.refetch()}
@@ -1112,8 +1141,8 @@ export function TransformPresetsScreen({
                           </button>
                         </td>
                         <td className="px-3 py-3 whitespace-nowrap">
-                          <span className="inline-flex items-center rounded-md border border-slate-200 bg-slate-50 px-2 py-0.5 font-mono text-xs text-slate-700">
-                            {preset.action}
+                          <span className="inline-flex items-center rounded-md border border-slate-200 bg-slate-50 px-2 py-0.5 text-xs font-medium text-slate-700">
+                            {formatColumnActionLabel(preset.action)}
                           </span>
                         </td>
                         <td className="px-3 py-3 whitespace-nowrap">
@@ -1128,7 +1157,7 @@ export function TransformPresetsScreen({
                           )}
                         </td>
                         <td className="px-3 py-3 text-right tabular-nums text-slate-700">
-                          {usageUnavailable ? (
+                          {summaryUsageUnavailable ? (
                             <span
                               role="img"
                               className="text-slate-600"
@@ -1143,7 +1172,7 @@ export function TransformPresetsScreen({
                           )}
                         </td>
                         <td className="px-4 py-3 text-right tabular-nums">
-                          {usageUnavailable ? (
+                          {summaryUsageUnavailable ? (
                             <span
                               role="img"
                               className="text-slate-600"
@@ -1246,7 +1275,7 @@ export function TransformPresetsScreen({
                   testId="recent-edit-propagation-status"
                   message={
                     recentEditPresetId === selectedPreset.id &&
-                    !usageUnavailable &&
+                    !detailUsageUnavailable &&
                     affectedPolicies.length > 0
                       ? 'Preset updated. Use the propagation bar below to roll this change into policy drafts for four-eyes approval.'
                       : null
@@ -1282,8 +1311,8 @@ export function TransformPresetsScreen({
                 <dl className="grid grid-cols-1 gap-2.5 text-xs sm:grid-cols-2">
                   <div className="rounded-lg border border-slate-200 bg-white px-3 py-2">
                     <dt className="text-[11px] font-medium text-slate-500">Action</dt>
-                    <dd className="mt-0.5 font-mono font-medium text-slate-900">
-                      {selectedPreset.action}
+                    <dd className="mt-0.5 font-medium text-slate-900">
+                      {formatColumnActionLabel(selectedPreset.action)}
                     </dd>
                   </div>
                   <div className="rounded-lg border border-slate-200 bg-white px-3 py-2">
@@ -1303,19 +1332,16 @@ export function TransformPresetsScreen({
 
               {/* Policy Usage Audit */}
               <div className="p-5 space-y-5">
-                {usageQuery.isLoading || selectedUsageDetailQuery.isLoading ? (
+                {selectedUsageDetailQuery.isLoading ? (
                   <LoadingStatus>Loading policy usage audit…</LoadingStatus>
-                ) : usageQuery.isError || selectedUsageDetailQuery.isError ? (
+                ) : selectedUsageDetailQuery.isError ? (
                   <QueryErrorBanner
                     tone="warning"
                     compact
                     title="Usage audit unavailable"
-                    error={usageQuery.error ?? selectedUsageDetailQuery.error}
-                    isRetrying={usageQuery.isFetching || selectedUsageDetailQuery.isFetching}
-                    onRetry={() => {
-                      if (usageQuery.isError) void usageQuery.refetch();
-                      if (selectedUsageDetailQuery.isError) void selectedUsageDetailQuery.refetch();
-                    }}
+                    error={selectedUsageDetailQuery.error}
+                    isRetrying={selectedUsageDetailQuery.isFetching}
+                    onRetry={() => void selectedUsageDetailQuery.refetch()}
                   />
                 ) : (
                   <>
@@ -1414,10 +1440,14 @@ export function TransformPresetsScreen({
                                     {tableKey}.{occ.column}
                                     {occ.row_rule_when ? ` (when ${occ.row_rule_when})` : ''}
                                   </div>
-                                  <div className="font-mono text-[11px] text-amber-900/90 wrap-break-word">
-                                    {occ.action}
-                                    {occ.key_name ? ` · key=${occ.key_name}` : ''} ·{' '}
-                                    {formatParamsSummary(occ.transform_params)}
+                                  <div className="text-[11px] text-amber-900/90 wrap-break-word">
+                                    <span className="font-medium">
+                                      {formatColumnActionLabel(occ.action)}
+                                    </span>
+                                    <span className="font-mono">
+                                      {occ.key_name ? ` · key=${occ.key_name}` : ''} ·{' '}
+                                      {formatParamsSummary(occ.transform_params)}
+                                    </span>
                                   </div>
                                 </div>
                                 <a
@@ -1439,7 +1469,7 @@ export function TransformPresetsScreen({
               </div>
 
               {/* Sticky Bottom Propagation Bar */}
-              {canAuthor && !usageUnavailable && affectedPolicies.length > 0 && (
+              {canAuthor && !detailUsageUnavailable && affectedPolicies.length > 0 && (
                 <div className="border-t border-slate-200 bg-slate-50/90 p-4 space-y-3">
                   <div className="space-y-1.5">
                     <div className="text-xs font-semibold text-slate-800">
@@ -1673,7 +1703,7 @@ export function TransformPresetsScreen({
             >
               {modalActionOptions.map((action) => (
                 <option key={action} value={action}>
-                  {action} ({formatActionLabel(action)})
+                  {formatColumnActionLabel(action)}
                 </option>
               ))}
             </Select>
@@ -1722,9 +1752,9 @@ export function TransformPresetsScreen({
           )}
           {isEditingComposite ? (
             <p className="text-xs leading-relaxed text-slate-600">
-              Composite transform rules (<code className="font-mono">{draftAction}</code>) must be
-              edited in the Policy Editor drawer. Saving here updates preset metadata while
-              preserving its existing rules.
+              Composite transform rules ({formatColumnActionLabel(draftAction)}) must be edited in
+              the Policy Editor drawer. Saving here updates preset metadata while preserving its
+              existing rules.
             </p>
           ) : (
             <LeafTransformParamsEditor
@@ -1735,6 +1765,61 @@ export function TransformPresetsScreen({
               draftSourceKey={`${editorMode ?? 'closed'}:${editingPresetId ?? 'new'}:${draftAction}`}
               onChange={setDraftParams}
               flushRef={flushParamsRef}
+              extraFakeContent={
+                <div className="space-y-1.5">
+                  <FormField
+                    id={linkGroupFieldId}
+                    label="Link group"
+                    error={linkGroupError}
+                    className="space-y-1"
+                  >
+                    {(controlProps) => (
+                      <ClearableTextInput
+                        {...controlProps}
+                        list={linkGroupDatalistId}
+                        value={linkGroupInputValue}
+                        maxLength={MAX_LINK_GROUP_LEN}
+                        placeholder="e.g. patient_identity"
+                        clearLabel="Clear link group"
+                        clearButtonContent="Clear"
+                        containerClassName="mt-1"
+                        onChange={(e) => {
+                          const raw = e.target.value;
+                          const trimmed = raw.trim();
+                          if (!trimmed) {
+                            setInvalidLinkGroupDraft(null);
+                            setDraftParams((prev) => ({ ...(prev ?? {}), link_group: undefined }));
+                            return;
+                          }
+                          if (validateLinkGroupName(trimmed) === null) {
+                            setInvalidLinkGroupDraft(null);
+                            setDraftParams((prev) => ({ ...(prev ?? {}), link_group: trimmed }));
+                          } else {
+                            setInvalidLinkGroupDraft(raw);
+                          }
+                        }}
+                        onClear={() => {
+                          setInvalidLinkGroupDraft(null);
+                          setDraftParams((prev) => ({ ...(prev ?? {}), link_group: undefined }));
+                        }}
+                        className="rounded-md px-2.5 py-1.5 font-mono text-xs"
+                        clearButtonClassName="rounded-md"
+                      >
+                        <datalist id={linkGroupDatalistId}>
+                          {existingLinkGroups.map((group) => (
+                            <option key={group} value={group} />
+                          ))}
+                        </datalist>
+                      </ClearableTextInput>
+                    )}
+                  </FormField>
+                  {!linkGroupError && (
+                    <p className="text-[11px] text-slate-500">
+                      Shares deterministic synthetic seed across columns in the same link group.
+                    </p>
+                  )}
+                </div>
+              }
             />
           )}
         </div>
