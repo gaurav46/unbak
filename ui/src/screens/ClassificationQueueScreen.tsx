@@ -65,6 +65,7 @@ import {
   Select,
   Switch,
   TextInput,
+  Heading,
 } from '../components/FormControls';
 import { InlineDisclosure } from '../components/InlineDisclosure';
 import { LiveStatusRegion, type LiveStatusTone } from '../components/LiveStatusRegion';
@@ -1509,7 +1510,7 @@ export function ClassificationQueueScreen({
                       pendingLabel="Scanning…"
                       onClick={handleQueueRescan}
                       icon={<RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />}
-                      className="rounded-lg px-3.5 py-2 sm:py-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
+                      className="whitespace-nowrap shrink-0"
                     >
                       Re-scan Sensitivity
                     </ActionButton>
@@ -1547,7 +1548,8 @@ export function ClassificationQueueScreen({
                         pendingLabel="Retrying…"
                         onClick={() => void discoveryJobsQuery.refetch()}
                         icon={<RefreshCw className="h-3 w-3" aria-hidden="true" />}
-                        className="rounded-full px-2.5 py-1 text-xs font-semibold whitespace-nowrap shrink-0"
+                        size="sm"
+                        className="whitespace-nowrap shrink-0"
                       >
                         Retry
                       </ActionButton>
@@ -1604,10 +1606,7 @@ export function ClassificationQueueScreen({
 
                     {canReview && (
                       <div className="flex flex-wrap items-center gap-2">
-                        <OutlinedButton
-                          onClick={toggleSelectAllVisible}
-                          className="rounded-full px-3 py-1.5 text-xs font-medium"
-                        >
+                        <OutlinedButton onClick={toggleSelectAllVisible}>
                           Toggle Select All ({selectedIds.size})
                         </OutlinedButton>
                         <ActionButton
@@ -1625,7 +1624,6 @@ export function ClassificationQueueScreen({
                           pendingLabel="Accepting…"
                           onClick={() => runReviews([...selectedIds], 'accept', undefined, 'bulk')}
                           icon={<CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />}
-                          className="rounded-full px-3 py-1.5 text-xs font-semibold"
                         >
                           Accept Selected ({selectedIds.size})
                         </ActionButton>
@@ -1644,7 +1642,6 @@ export function ClassificationQueueScreen({
                           pendingLabel="Rejecting…"
                           onClick={() => runReviews([...selectedIds], 'reject', undefined, 'bulk')}
                           icon={<XCircle className="h-3.5 w-3.5" aria-hidden="true" />}
-                          className="rounded-full px-3 py-1.5 text-xs font-semibold"
                         >
                           Reject Selected ({selectedIds.size})
                         </ActionButton>
@@ -1684,7 +1681,6 @@ export function ClassificationQueueScreen({
                             onClick={() =>
                               runReviews([...selectedIds], 'override', bulkOverrideLabel, 'bulk')
                             }
-                            className="rounded-full px-3 py-1.5 text-xs font-semibold"
                           >
                             Override Selected ({selectedIds.size})
                           </ActionButton>
@@ -2243,13 +2239,14 @@ function CustomRulePacksPanel({
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2
+          <Heading
+            level="section"
             ref={rulePacksHeadingRef}
             tabIndex={-1}
-            className="text-lg font-bold text-slate-900 focus-ring-visible"
+            className="focus-ring-visible"
           >
             Custom Sensitivity Rule Packs
-          </h2>
+          </Heading>
           <p className="mt-0.5 text-sm text-slate-600">
             Extend built-in HIPAA-18 and secrets detectors with organization-specific column name
             rules.
@@ -2264,7 +2261,8 @@ function CustomRulePacksPanel({
             pendingLabel="Scanning…"
             onClick={handlePanelRescan}
             icon={<RefreshCw className="h-4 w-4 shrink-0" aria-hidden="true" />}
-            className="rounded-lg px-3.5 py-2 text-sm font-semibold shadow-xs"
+            size="lg"
+            className="shadow-xs"
           >
             <span className="flex flex-col items-start text-left leading-tight">
               <span>Re-scan Sensitivity</span>
@@ -2280,7 +2278,8 @@ function CustomRulePacksPanel({
               tone="primary"
               onClick={openCreateDrawer}
               icon={<Plus className="h-4 w-4" aria-hidden="true" />}
-              className="rounded-lg px-4 py-2 text-sm font-semibold shadow-xs"
+              size="lg"
+              className="shadow-xs"
             >
               Add Rule Pack
             </ActionButton>
@@ -2509,7 +2508,7 @@ function CustomRulePacksPanel({
                               <OutlinedButton
                                 type="button"
                                 onClick={() => openEditDrawer(pack)}
-                                className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold"
+
                                 aria-label={`Edit ${pack.name}`}
                               >
                                 <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
@@ -2521,7 +2520,7 @@ function CustomRulePacksPanel({
                                   setDeleteError(null);
                                   setDeleteTarget(pack);
                                 }}
-                                className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-50 hover:text-rose-800"
+                                className="text-rose-700 hover:bg-rose-50 hover:text-rose-800"
                                 aria-label={`Delete ${pack.name}`}
                               >
                                 <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
@@ -2981,16 +2980,17 @@ const SuggestionCard = memo(function SuggestionCard({
           )}
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
-              <h2
+              <Heading
+                level="card"
                 ref={(node) => {
                   cardHeadingRef.current = node;
                   headingRef?.(node);
                 }}
                 tabIndex={-1}
-                className="rounded-sm font-mono text-sm font-bold text-slate-900 break-all sm:break-normal"
+                className="rounded-sm font-mono break-all sm:break-normal"
               >
                 {qualifiedName}
-              </h2>
+              </Heading>
               <ClassificationBadge label={sug.suggested_label} />
               <SuggestionStatusBadge status={sug.status} />
             </div>
@@ -3036,7 +3036,7 @@ const SuggestionCard = memo(function SuggestionCard({
               pending={pendingDecision === 'accept'}
               pendingLabel="Accepting…"
               onClick={() => onReview(sug.id, 'accept')}
-              className="rounded-full px-2.5 py-1 text-xs font-semibold"
+              size="sm"
             >
               Accept
             </ActionButton>
@@ -3046,7 +3046,7 @@ const SuggestionCard = memo(function SuggestionCard({
               pending={pendingDecision === 'reject'}
               pendingLabel="Rejecting…"
               onClick={() => onReview(sug.id, 'reject')}
-              className="rounded-full px-2.5 py-1 text-xs font-semibold"
+              size="sm"
             >
               Reject
             </ActionButton>
@@ -3072,7 +3072,8 @@ const SuggestionCard = memo(function SuggestionCard({
               pending={pendingDecision === 'override'}
               pendingLabel="Overriding…"
               onClick={() => onReview(sug.id, 'override', overrideLabel)}
-              className="rounded-full px-3 py-1 text-xs font-semibold hover:bg-slate-100"
+              size="sm"
+              className="hover:bg-slate-100"
             >
               Override
             </ActionButton>
@@ -3148,7 +3149,8 @@ const SuggestionCard = memo(function SuggestionCard({
                         armRemaskFocusRestore();
                         onRemask(sug.id, qualifiedName);
                       }}
-                      className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-semibold hover:bg-slate-100"
+                      size="sm"
+                      className="hover:bg-slate-100"
                     >
                       <EyeOff className="h-3.5 w-3.5" aria-hidden="true" />
                       Re-mask Samples
@@ -3211,14 +3213,11 @@ const SuggestionCard = memo(function SuggestionCard({
                         disabled={reason.trim().length === 0}
                         pending={isUnmaskPending}
                         pendingLabel="Unmasking…"
-                        className="rounded-full bg-rose-700 px-3 py-1.5 text-xs font-semibold hover:bg-rose-800"
+                        className="bg-rose-700 hover:bg-rose-800"
                       >
                         Confirm Audited Unmask
                       </ActionButton>
-                      <OutlinedButton
-                        onClick={() => setPromptOpen(false)}
-                        className="rounded-md px-2.5 py-1.5 text-xs"
-                      >
+                      <OutlinedButton onClick={() => setPromptOpen(false)} size="sm">
                         Cancel
                       </OutlinedButton>
                     </div>

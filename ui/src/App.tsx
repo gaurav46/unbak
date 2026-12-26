@@ -1,5 +1,6 @@
 import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { DialogErrorBoundary } from './components/DialogErrorBoundary';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { ScreenLoadingFallback } from './components/ScreenLoadingFallback';
 import { LiveAnnouncerProvider, useLiveAnnounce } from './context/LiveAnnouncerContext';
@@ -359,10 +360,13 @@ function AuthenticatedApp({ initialScreen }: { initialScreen?: ScreenId }) {
         </Suspense>
       </ErrorBoundary>
       {publicRoute !== null && (
-        <ErrorBoundary
+        <DialogErrorBoundary
           key={`active-session-conflict:${publicRoute.kind}:${publicRoute.token}`}
-          title="Unable to load session confirmation dialog."
-          description="Your session is still active. Click Try again to reload the dialog."
+          title="Unable to load session confirmation dialog"
+          chunkDescription="This dialog could not be loaded after a brief network interruption. Your current session is still active."
+          description="Something went wrong while opening this dialog. Your current session is still active."
+          dismissLabel="Stay signed in"
+          onDismiss={handleStaySignedIn}
           onReset={() => {
             ActiveSessionConflictDialog.reset();
           }}
@@ -376,7 +380,7 @@ function AuthenticatedApp({ initialScreen }: { initialScreen?: ScreenId }) {
               onSignOutAndContinue={handleSignOutAndContinue}
             />
           </Suspense>
-        </ErrorBoundary>
+        </DialogErrorBoundary>
       )}
     </>
   );

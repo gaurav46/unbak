@@ -1278,6 +1278,11 @@ describe('Schema drift ledger UI', () => {
     await user.selectOptions(pronounsSelect, 'redact');
     expect(pronounsSelect).toHaveValue('redact');
 
+    // Persistent LiveStatusRegion is mounted with empty text before staging.
+    const banner = screen.getByTestId('staged-draft-banner');
+    expect(banner).toHaveAttribute('role', 'status');
+    expect(banner).toHaveTextContent('');
+
     // Stage Draft v4.
     await user.click(within(dialog).getByRole('button', { name: /^stage draft v4$/i }));
 
@@ -1289,14 +1294,13 @@ describe('Schema drift ledger UI', () => {
 
     // Bulk selection clears and confirmation banner links to Policy Editor.
     expect(screen.queryByTestId('bulk-triage-bar')).not.toBeInTheDocument();
-    const banner = await screen.findByTestId('staged-draft-banner');
-    expect(banner).toHaveTextContent(
-      /staged draft v4 on lower-env clinical de-id from 2 schema changes/i,
-    );
+    await waitFor(() => {
+      expect(screen.getByTestId('staged-draft-banner')).toHaveTextContent(
+        /staged draft v4 on lower-env clinical de-id from 2 schema changes/i,
+      );
+    });
 
-    await user.click(
-      within(banner).getByRole('button', { name: /open draft v4 in policy editor/i }),
-    );
+    await user.click(screen.getByRole('button', { name: /open draft v4 in policy editor/i }));
     expect(
       await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' }),
     ).toBeInTheDocument();
@@ -1321,9 +1325,11 @@ describe('Schema drift ledger UI', () => {
     expect(previewRow).toHaveTextContent(/removes stale/i);
 
     await user.click(within(dialog).getByRole('button', { name: /^stage draft v4$/i }));
-    expect(await screen.findByTestId('staged-draft-banner')).toHaveTextContent(
-      /staged draft v4 on lower-env clinical de-id from 1 schema change/i,
-    );
+    await waitFor(() => {
+      expect(screen.getByTestId('staged-draft-banner')).toHaveTextContent(
+        /staged draft v4 on lower-env clinical de-id from 1 schema change/i,
+      );
+    });
 
     unmount();
 
@@ -1342,14 +1348,23 @@ describe('Schema drift ledger UI', () => {
     const legacyRow = (await screen.findByText('legacy_mrn')).closest('tr');
     expect(legacyRow).not.toBeNull();
 
+    // Persistent role="status" container stays mounted with empty text before staging.
+    const banner = screen.getByTestId('staged-draft-banner');
+    expect(banner).toHaveAttribute('role', 'status');
+    expect(banner).toHaveTextContent('');
+
     await user.click(within(legacyRow!).getByRole('button', { name: /^apply to draft$/i }));
     const dialog = await screen.findByRole('dialog', { name: /apply drift to draft policy/i });
     await user.click(within(dialog).getByRole('button', { name: /^stage draft v4$/i }));
 
-    const banner = await screen.findByTestId('staged-draft-banner');
-    await user.click(within(banner).getByRole('button', { name: /dismiss staged draft notice/i }));
+    await waitFor(() => {
+      expect(screen.getByTestId('staged-draft-banner')).toHaveTextContent(
+        /staged draft v4 on lower-env clinical de-id from 1 schema change/i,
+      );
+    });
+    await user.click(screen.getByRole('button', { name: /^dismiss$/i }));
 
-    expect(screen.queryByTestId('staged-draft-banner')).not.toBeInTheDocument();
+    expect(screen.getByTestId('staged-draft-banner')).toHaveTextContent('');
     expect(screen.getByRole('searchbox', { name: /filter schema changes/i })).toHaveFocus();
   });
 
@@ -1650,5 +1665,208 @@ describe('Schema drift ledger UI', () => {
     });
     expect(zipSelect).toBeInTheDocument();
     expect(pronounsSelect).toBeInTheDocument();
+  });
+
+  it('keeps focus on pending bulk Acknowledge, bulk Mark Resolved, and row Confirm buttons with aria-disabled and aria-busy', async () => {
+    let releaseResolve: (() => void) | null = null;
+    server.use(
+      http.post(`${API_BASE}/schema-changes/:id/resolve`, () => {
+        return new Promise<Response | undefined>((resolve) => {
+          releaseResolve = () => resolve(undefined);
+        });
+      }),
+    );
+
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'catalog');
+
+    await user.click(await screen.findByRole('tab', { name: /schema changes/i }));
+    expect(await screen.findByText('preferred_pronouns')).toBeInTheDocument();
+
+    // 1. Bulk Acknowledge preserves focus while pending.
+    await user.click(screen.getByLabelText(/select dbo\.patients preferred_pronouns/i));
+    const bulkBar = screen.getByTestId('bulk-triage-bar');
+    const ackBtn = within(bulkBar).getByRole('button', { name: /^acknowledge \(1\)$/i });
+    const resolveBtn = within(bulkBar).getByRole('button', { name: /^mark resolved \(1\)$/i });
+
+    await user.click(ackBtn);
+    await waitFor(() => {
+      expect(ackBtn).toHaveTextContent('Acknowledging…');
+    });
+    expect(ackBtn).toHaveFocus();
+    expect(ackBtn).not.toBeDisabled();
+    expect(ackBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(ackBtn).toHaveAttribute('aria-busy', 'true');
+    expect(resolveBtn).toBeDisabled();
+
+    releaseResolve!();
+    releaseResolve = null;
+    await waitFor(() => {
+      expect(screen.queryByTestId('bulk-triage-bar')).not.toBeInTheDocument();
+    });
+
+    // 2. Bulk Mark Resolved preserves focus while pending.
+    await user.click(screen.getByLabelText(/select dbo\.patients preferred_pronouns/i));
+    const bulkBar2 = screen.getByTestId('bulk-triage-bar');
+    const resolveBtn2 = within(bulkBar2).getByRole('button', { name: /^mark resolved \(1\)$/i });
+
+    await user.click(resolveBtn2);
+    await waitFor(() => {
+      expect(resolveBtn2).toHaveTextContent('Resolving…');
+    });
+    expect(resolveBtn2).toHaveFocus();
+    expect(resolveBtn2).not.toBeDisabled();
+    expect(resolveBtn2).toHaveAttribute('aria-disabled', 'true');
+    expect(resolveBtn2).toHaveAttribute('aria-busy', 'true');
+
+    releaseResolve!();
+    releaseResolve = null;
+    await waitFor(() => {
+      expect(screen.queryByTestId('bulk-triage-bar')).not.toBeInTheDocument();
+    });
+
+    // 3. Inline row Confirm preserves focus while pending.
+    const zipRow = screen.getByText('zip_code').closest('tr');
+    expect(zipRow).not.toBeNull();
+    await user.click(within(zipRow!).getByRole('button', { name: /^acknowledge$/i }));
+    const confirmBtn = within(zipRow!).getByRole('button', { name: /^confirm$/i });
+
+    await user.click(confirmBtn);
+    await waitFor(() => {
+      expect(confirmBtn).toHaveTextContent('Saving…');
+    });
+    expect(confirmBtn).toHaveFocus();
+    expect(confirmBtn).not.toBeDisabled();
+    expect(confirmBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(confirmBtn).toHaveAttribute('aria-busy', 'true');
+
+    releaseResolve!();
+    await waitFor(() => {
+      expect(within(zipRow!).queryByRole('button', { name: /saving…/i })).not.toBeInTheDocument();
+    });
+  });
+
+  it('keeps focus on pending Retry pipeline check and restores focus to checkbox when breaking gate remains', async () => {
+    let failPipelines = true;
+    let releaseRetry!: () => void;
+    const retryDeferred = new Promise<void>((resolve) => {
+      releaseRetry = resolve;
+    });
+    let deferRetry = false;
+
+    server.use(
+      http.get(`${API_BASE}/pipelines`, async () => {
+        if (deferRetry) {
+          deferRetry = false;
+          await retryDeferred;
+        }
+        if (failPipelines) {
+          return HttpResponse.json({ message: 'pipelines unavailable' }, { status: 500 });
+        }
+        return HttpResponse.json([
+          {
+            id: '00000000-0000-4000-800c-000000000101',
+            name: 'clinical-lowerenv-to-clickhouse',
+            connection_id: CONN_CLINICAL,
+            policy_id: POLICY_CLINICAL,
+            policy_version: 2,
+            sink_id: SINK_CLICKHOUSE,
+            target_mode: 'raw',
+            drift_policy: 'block_breaking',
+            schedule_cron: null,
+            schedule_enabled: false,
+            next_run_at: null,
+            last_scheduled_at: null,
+            created_by: '00000000-0000-4000-8001-000000000001',
+            created_at: '2026-04-01T00:00:00Z',
+            updated_at: '2026-04-01T00:00:00Z',
+          },
+        ]);
+      }),
+    );
+
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'catalog');
+
+    await user.click(await screen.findByRole('tab', { name: /schema changes/i }));
+    expect(await screen.findByTestId('pipeline-gates-error-pill')).toBeInTheDocument();
+
+    // Retry stays focused while pending, then restores focus to Confirm breaking triage checkbox when guard stays mounted.
+    await user.click(screen.getByLabelText(/select dbo\.patients legacy_mrn/i));
+    const guard = screen.getByTestId('bulk-breaking-gate-guard');
+    const retryBtn = within(guard).getByRole('button', { name: /retry pipeline check/i });
+
+    failPipelines = false;
+    deferRetry = true;
+    await user.click(retryBtn);
+
+    await waitFor(() => {
+      expect(retryBtn).toHaveTextContent('Retrying…');
+    });
+    expect(retryBtn).toHaveFocus();
+    expect(retryBtn).not.toBeDisabled();
+    expect(retryBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(retryBtn).toHaveAttribute('aria-busy', 'true');
+
+    releaseRetry();
+
+    await waitFor(() => {
+      expect(
+        within(screen.getByTestId('bulk-breaking-gate-guard')).queryByRole('button', {
+          name: /retry pipeline check|retrying…/i,
+        }),
+      ).not.toBeInTheDocument();
+    });
+    expect(
+      within(screen.getByTestId('bulk-breaking-gate-guard')).getByLabelText(
+        /confirm breaking triage/i,
+      ),
+    ).toHaveFocus();
+  });
+
+  it('restores focus to select-all when Retry pipeline check unmounts the entire breaking-gate guard strip', async () => {
+    let failPipelines = true;
+    server.use(
+      http.get(`${API_BASE}/pipelines`, () => {
+        if (failPipelines) {
+          return HttpResponse.json({ message: 'pipelines unavailable' }, { status: 500 });
+        }
+        return HttpResponse.json([]);
+      }),
+    );
+
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'catalog');
+
+    await user.click(await screen.findByRole('tab', { name: /schema changes/i }));
+    expect(await screen.findByTestId('pipeline-gates-error-pill')).toBeInTheDocument();
+
+    await user.click(screen.getByLabelText(/select dbo\.patients legacy_mrn/i));
+    const guard = screen.getByTestId('bulk-breaking-gate-guard');
+
+    failPipelines = false;
+    await user.click(within(guard).getByRole('button', { name: /retry pipeline check/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('bulk-breaking-gate-guard')).not.toBeInTheDocument();
+    });
+    expect(screen.getByLabelText(/select all schema changes/i)).toHaveFocus();
+  });
+
+  it('restores focus to the filter search input after dismissing pruned-selection-notice', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'catalog');
+
+    await user.click(await screen.findByRole('tab', { name: /schema changes/i }));
+    expect(await screen.findByText('legacy_mrn')).toBeInTheDocument();
+
+    await user.click(screen.getByLabelText(/select all schema changes/i));
+    await user.selectOptions(screen.getByLabelText(/filter by severity/i), 'non_breaking');
+
+    const notice = screen.getByTestId('pruned-selection-notice');
+    await user.click(within(notice).getByRole('button', { name: /dismiss selection notice/i }));
+
+    expect(screen.queryByTestId('pruned-selection-notice')).not.toBeInTheDocument();
+    expect(screen.getByRole('searchbox', { name: /filter schema changes/i })).toHaveFocus();
   });
 });

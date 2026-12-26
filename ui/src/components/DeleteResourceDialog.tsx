@@ -1,6 +1,6 @@
 import { useId, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { Trash2 } from 'lucide-react';
-import { ActionButton, OutlinedButton, TextInput } from './FormControls';
+import { ActionButton, OutlinedButton, TextInput, Heading } from './FormControls';
 import { ModalDialog } from './ModalDialog';
 
 export interface DeleteResourceDialogProps {
@@ -90,9 +90,9 @@ function DeleteResourceDialogBody({
           <Trash2 className="h-4 w-4" aria-hidden="true" />
         </span>
         <div className="min-w-0 space-y-1">
-          <h2 id={titleId} className="text-base font-semibold text-slate-900">
+          <Heading level="dialog" id={titleId}>
             Delete {resourceLabel}
-          </h2>
+          </Heading>
           <p id={descriptionId} className="text-sm text-slate-600">
             {description ?? (
               <>
@@ -134,11 +134,7 @@ function DeleteResourceDialogBody({
       )}
 
       <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
-        <OutlinedButton
-          disabled={deleting}
-          onClick={onCancel}
-          className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
-        >
+        <OutlinedButton disabled={deleting} onClick={onCancel}>
           Cancel
         </OutlinedButton>
         <ActionButton
@@ -148,7 +144,6 @@ function DeleteResourceDialogBody({
           disabled={!matchesName}
           icon={<Trash2 className="h-3.5 w-3.5" aria-hidden="true" />}
           onClick={onConfirm}
-          className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
         >
           Delete {resourceLabel}
         </ActionButton>

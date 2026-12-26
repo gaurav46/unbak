@@ -212,6 +212,23 @@ describe('Pipeline tags and multi-tag filtering', () => {
     await user.click(searchInput);
     await user.paste('nonexistent-tag-xyz');
     expect(statusRegion).toHaveTextContent(/no tags match/i);
+
+    // Select controls expose their visible label text as their accessible name (WCAG 2.2 SC 2.5.3)
+    const sourceSelect = within(popover).getByRole('combobox', { name: 'Source connection' });
+    const sinkSelect = within(popover).getByRole('combobox', { name: 'Target sink' });
+    const scheduleSelect = within(popover).getByRole('combobox', { name: 'Schedule status' });
+    expect(sourceSelect).toHaveAttribute('data-testid', 'pipeline-connection-filter');
+    expect(sinkSelect).toHaveAttribute('data-testid', 'pipeline-sink-filter');
+    expect(scheduleSelect).toHaveAttribute('data-testid', 'pipeline-schedule-filter');
+
+    // Selecting a filter and clicking Reset filters restores focus to the source select (not document.body)
+    await user.selectOptions(scheduleSelect, 'active');
+    const resetBtn = within(popover).getByRole('button', { name: /^reset filters$/i });
+    await user.click(resetBtn);
+    expect(
+      within(popover).queryByRole('button', { name: /^reset filters$/i }),
+    ).not.toBeInTheDocument();
+    expect(document.activeElement).toBe(sourceSelect);
   });
 
   it('announces empty workspace state inside a persistent status region in PipelineFiltersPopover', async () => {
@@ -559,11 +576,13 @@ describe('Pipeline tags and multi-tag filtering', () => {
       '1 deleted tag was automatically removed from this selection.',
     );
 
-    // Dismissing the notice hides it cleanly
-    await user.click(within(notice).getByRole('button', { name: /dismiss/i }));
-    expect(
-      within(selector).queryByTestId(`edit-pipeline-${PIPELINE_CLINICAL}-deleted-tags-notice`),
-    ).not.toBeInTheDocument();
+    // Dismissing the notice clears the persistent status region and restores focus cleanly
+    await user.click(within(selector).getByRole('button', { name: /dismiss/i }));
+    expect(notice).toBeInTheDocument();
+    expect(notice).toHaveTextContent('');
+    expect(within(selector).queryByRole('button', { name: /dismiss/i })).not.toBeInTheDocument();
+    expect(document.activeElement).not.toBe(document.body);
+    expect(within(selector).getByRole('button', { name: 'claims' })).toHaveFocus();
 
     // Saving succeeds without a 404 error
     await user.click(within(editForm).getByRole('button', { name: /save changes/i }));
@@ -670,6 +689,19 @@ describe('Pipeline tags and multi-tag filtering', () => {
     expect(screen.getByTestId('pipeline-filters-popover')).toBeInTheDocument();
 
     fireEvent.mouseDown(heading);
+    expect(screen.queryByTestId('pipeline-filters-popover')).not.toBeInTheDocument();
+
+    // Re-open: clicking the transparent dismissal backdrop closes the popover
+    await user.click(trigger);
+    const backdrop = screen.getByTestId('pipeline-filters-backdrop');
+    expect(backdrop).toHaveAttribute('aria-hidden', 'true');
+    fireEvent.mouseDown(backdrop);
+    expect(screen.queryByTestId('pipeline-filters-popover')).not.toBeInTheDocument();
+
+    // Re-open: clicking the trigger while open toggles the popover closed cleanly
+    await user.click(trigger);
+    expect(screen.getByTestId('pipeline-filters-popover')).toBeInTheDocument();
+    await user.click(trigger);
     expect(screen.queryByTestId('pipeline-filters-popover')).not.toBeInTheDocument();
 
     // Re-open: inside focusin keeps popover open, outside focusin dismisses

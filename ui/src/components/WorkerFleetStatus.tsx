@@ -23,6 +23,7 @@ import type { AppRoute } from '../lib/router';
 import { LoadingStatus } from './LiveStatusRegion';
 import { QueryErrorBanner } from './QueryErrorBanner';
 import { ScrollableRegion } from './ScrollableRegion';
+import { Heading } from './FormControls';
 
 export function formatWorkerUptime(uptimeSecs: number): string {
   if (!Number.isFinite(uptimeSecs) || uptimeSecs <= 0) return '0s';
@@ -229,7 +230,7 @@ export function WorkerFleetHeaderControl({ onNavigate }: WorkerFleetHeaderContro
           }`}
         >
           <div className="flex items-center justify-between gap-3 border-b border-slate-200 pb-3">
-            <h2 className="text-sm font-semibold text-on-surface">System Status</h2>
+            <Heading level="card">System Status</Heading>
             {onNavigate && (
               <button
                 type="button"

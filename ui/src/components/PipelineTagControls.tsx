@@ -11,7 +11,6 @@ import {
 import {
   AlertTriangle,
   Check,
-  Info,
   Pencil,
   Plus,
   Search,
@@ -27,6 +26,7 @@ import { useDismissiblePopover } from '../lib/useDismissiblePopover';
 import { useListRemovalFocus } from '../lib/useDismissFocusRestore';
 import { useFocusHandoff } from '../lib/useFocusHandoff';
 import { ActionButton, FormErrorSummary, OutlinedButton, TextInput } from './FormControls';
+import { LiveStatusRegion } from './LiveStatusRegion';
 import { ModalDialog } from './ModalDialog';
 
 export const MAX_PIPELINE_TAG_NAME_LEN = 40;
@@ -468,7 +468,8 @@ export function InlinePipelineTagPicker({
                 disabled={isUpdating}
                 onClick={() => void handleQuickCreate()}
                 icon={<Plus className="h-3 w-3" aria-hidden="true" />}
-                className="w-full justify-center rounded-lg px-2.5 py-1 text-xs font-semibold"
+                size="sm"
+                className="w-full"
               >
                 Create &ldquo;{trimmedSearch}&rdquo;
               </ActionButton>
@@ -661,12 +662,7 @@ export function ManagePipelineTagsModal({
       }
       footer={
         <div className="flex items-center justify-end border-t border-slate-200 px-5 py-3">
-          <OutlinedButton
-            onClick={handleClose}
-            className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
-          >
-            Done
-          </OutlinedButton>
+          <OutlinedButton onClick={handleClose}>Done</OutlinedButton>
         </div>
       }
       bodyClassName="space-y-4 px-5 py-4"
@@ -696,7 +692,6 @@ export function ManagePipelineTagsModal({
             pendingLabel="Creating…"
             disabled={!newName.trim()}
             icon={<Plus className="h-3.5 w-3.5" aria-hidden="true" />}
-            className="rounded-full px-3 py-1.5 text-xs font-semibold"
           >
             Create Tag
           </ActionButton>
@@ -764,7 +759,7 @@ export function ManagePipelineTagsModal({
                             setEditingId(null);
                             focusHandoff.requestFocus([`edit-btn:${tag.id}`]);
                           }}
-                          className="rounded-full px-2.5 py-1 text-xs font-medium"
+                          size="sm"
                         >
                           Cancel
                         </OutlinedButton>
@@ -774,7 +769,7 @@ export function ManagePipelineTagsModal({
                           pendingLabel="Saving…"
                           disabled={!editName.trim()}
                           onClick={() => handleSaveEdit(tag.id)}
-                          className="rounded-full px-3 py-1 text-xs font-semibold"
+                          size="sm"
                         >
                           Save
                         </ActionButton>
@@ -806,7 +801,7 @@ export function ManagePipelineTagsModal({
                               setConfirmDeleteId(null);
                               focusHandoff.requestFocus([`delete-btn:${tag.id}`]);
                             }}
-                            className="rounded-full px-2 py-0.5 text-[11px] font-medium"
+                            size="sm"
                           >
                             Cancel
                           </OutlinedButton>
@@ -816,7 +811,7 @@ export function ManagePipelineTagsModal({
                             pending={deleteTag.isPending}
                             pendingLabel="Deleting…"
                             onClick={() => handleConfirmDelete(tag.id, index)}
-                            className="rounded-full px-2.5 py-0.5 text-[11px] font-semibold"
+                            size="sm"
                           >
                             Delete
                           </ActionButton>
@@ -830,7 +825,7 @@ export function ManagePipelineTagsModal({
                             }}
                             aria-label={`Edit tag ${tag.name}`}
                             onClick={() => handleStartEdit(tag)}
-                            className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium"
+                            size="sm"
                           >
                             <Pencil className="h-3 w-3" aria-hidden="true" />
                             Edit
@@ -844,7 +839,7 @@ export function ManagePipelineTagsModal({
                               setConfirmDeleteId(tag.id);
                               focusHandoff.requestFocus([`delete-cancel:${tag.id}`]);
                             }}
-                            className="inline-flex items-center justify-center rounded-full p-1.5"
+                            iconOnly
                           >
                             <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                           </OutlinedButton>
@@ -929,32 +924,19 @@ export function PipelineTagSelector({
         )}
       </div>
 
-      {removedDeletedTagCount > 0 && (
-        <div
-          role="status"
-          data-testid={`${idPrefix}-deleted-tags-notice`}
-          className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] text-slate-700"
-        >
-          <div className="flex items-center gap-2 min-w-0">
-            <Info className="h-3.5 w-3.5 shrink-0 text-slate-500" aria-hidden="true" />
-            <p>
-              {removedDeletedTagCount === 1
-                ? '1 deleted tag was automatically removed from this selection.'
-                : `${removedDeletedTagCount} deleted tags were automatically removed from this selection.`}
-            </p>
-          </div>
-          {onDismissRemovedDeletedTagNotice && (
-            <button
-              type="button"
-              onClick={onDismissRemovedDeletedTagNotice}
-              aria-label="Dismiss deleted tags notice"
-              className="shrink-0 rounded px-2 py-0.5 font-medium text-slate-600 transition-colors hover:bg-slate-200/70 hover:text-slate-900 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
-            >
-              Dismiss
-            </button>
-          )}
-        </div>
-      )}
+      <LiveStatusRegion
+        tone="info"
+        message={
+          removedDeletedTagCount > 0
+            ? removedDeletedTagCount === 1
+              ? '1 deleted tag was automatically removed from this selection.'
+              : `${removedDeletedTagCount} deleted tags were automatically removed from this selection.`
+            : null
+        }
+        onDismiss={onDismissRemovedDeletedTagNotice}
+        returnFocusRef={tags.length > 0 ? firstTagToggleRef : manageButtonRef}
+        testId={`${idPrefix}-deleted-tags-notice`}
+      />
 
       {selectedTags.length > 0 && (
         <div className="flex flex-wrap items-center gap-1.5">

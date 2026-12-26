@@ -2,7 +2,7 @@ import { useEffect, useId, useRef } from 'react';
 import { AlertTriangle, X } from 'lucide-react';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import type { PublicAuthRoute } from '../lib/router';
-import { ActionButton, OutlinedButton } from './FormControls';
+import { ActionButton, OutlinedButton, Heading } from './FormControls';
 import { ModalDialog } from './ModalDialog';
 
 interface ActiveSessionConflictDialogProps {
@@ -61,9 +61,9 @@ export function ActiveSessionConflictDialog({
           <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-amber-200 bg-amber-50 text-amber-600">
             <AlertTriangle className="h-5 w-5" aria-hidden="true" />
           </div>
-          <h2 id={titleId} className="text-base font-semibold text-slate-900">
+          <Heading level="dialog" id={titleId}>
             You are already signed in
-          </h2>
+          </Heading>
         </div>
         <button
           type="button"
@@ -89,18 +89,10 @@ export function ActiveSessionConflictDialog({
       </div>
 
       <div className="mt-6 flex flex-wrap items-center justify-end gap-2.5">
-        <OutlinedButton
-          ref={stayButtonRef}
-          onClick={handleStaySignedIn}
-          className="rounded-full px-4 py-2 text-xs font-semibold"
-        >
+        <OutlinedButton ref={stayButtonRef} onClick={handleStaySignedIn}>
           Stay signed in
         </OutlinedButton>
-        <ActionButton
-          tone="primary"
-          onClick={handleSignOutAndContinue}
-          className="rounded-full px-4 py-2 text-xs font-semibold shadow-sm"
-        >
+        <ActionButton tone="primary" onClick={handleSignOutAndContinue} className="shadow-sm">
           Sign out and continue
         </ActionButton>
       </div>

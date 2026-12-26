@@ -1,10 +1,12 @@
 import { type ReactNode, type Ref, type RefObject } from 'react';
-import { AlertCircle, CheckCircle2, Info } from 'lucide-react';
+import { AlertCircle, AlertTriangle, CheckCircle2, Info } from 'lucide-react';
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 
 export { restoreFocusOrFallback } from '../lib/useDismissFocusRestore';
 
-export type LiveStatusTone = 'success' | 'info' | 'error';
+export type LiveStatusTone = 'success' | 'info' | 'warning' | 'error';
+
+export type LiveStatusVariant = 'banner' | 'compact' | 'inline';
 
 export interface LiveStatusAction {
   label: string;
@@ -16,18 +18,30 @@ export interface LiveStatusRegionProps {
   message: string | null;
   /** Visual and semantic tone. `'error'` uses `role="alert"`; others use `role="status"`. */
   tone?: LiveStatusTone;
+  /** Visual layout variant. Defaults to `'banner'`. */
+  variant?: LiveStatusVariant;
+  /** Optional custom leading icon, or `null` to omit the icon. Defaults to tone icon for `'banner'`/`'compact'` and none for `'inline'`. */
+  icon?: ReactNode | null;
   /** Optional inline next-step action button rendered beside Dismiss. */
   action?: LiveStatusAction;
+  /** Optional ref forwarded to the action button (e.g. for focus handoff). */
+  actionRef?: Ref<HTMLButtonElement>;
   /** Optional callback to render a Dismiss button inside the inline banner. */
   onDismiss?: () => void;
   /** Accessible label for the Dismiss button. Defaults to `"Dismiss"`. */
   dismissLabel?: string;
-  /** Optional element to focus after the dismiss button unmounts; falls back to `#main-content`. */
+  /** Optional element to focus after the dismiss button unmounts; falls back to `fallbackRef` or `#main-content`. */
   returnFocusRef?: RefObject<HTMLElement | null>;
+  /** Optional secondary element to focus when `returnFocusRef` is unavailable or disabled. */
+  fallbackRef?: RefObject<HTMLElement | null>;
+  /** Whether to fall back to `#main-content` when focus targets are unavailable. Defaults to `true`. */
+  fallbackToMainContent?: boolean;
   /** Optional class applied only when a visible banner is rendered. */
   className?: string;
   /** Optional `data-testid` applied to the persistent `role="status"` container. */
   testId?: string;
+  /** Optional `data-testid` applied to the outer polite banner wrapper only when visible. */
+  bannerTestId?: string;
   /** Optional `data-testid` applied to the `role="alert"` error banner. */
   alertTestId?: string;
   /** Optional ref forwarded to the persistent `role="status"` element for focus handoff. */
@@ -36,25 +50,35 @@ export interface LiveStatusRegionProps {
 
 const BANNER_STYLES: Record<
   LiveStatusTone,
-  { container: string; icon: string; button: string; actionButton: string }
+  { container: string; icon: string; button: string; actionButton: string; inlineText: string }
 > = {
   success: {
     container: 'border-emerald-200 bg-emerald-50 text-emerald-900',
     icon: 'text-emerald-700',
     button: 'border-emerald-600 text-emerald-900 hover:bg-emerald-100',
     actionButton: 'border-emerald-600 bg-white text-emerald-900 hover:bg-emerald-100',
+    inlineText: 'text-emerald-800',
   },
   info: {
     container: 'border-indigo-200 bg-indigo-50 text-indigo-900',
     icon: 'text-indigo-700',
     button: 'border-primary text-indigo-900 hover:bg-indigo-100',
     actionButton: 'border-primary bg-white text-indigo-900 hover:bg-indigo-100',
+    inlineText: 'text-indigo-800',
+  },
+  warning: {
+    container: 'border-amber-200 bg-amber-50 text-amber-950',
+    icon: 'text-amber-700',
+    button: 'border-amber-600 text-amber-900 hover:bg-amber-100',
+    actionButton: 'border-amber-600 bg-white text-amber-900 hover:bg-amber-100',
+    inlineText: 'text-amber-800',
   },
   error: {
     container: 'border-rose-200 bg-rose-50 text-rose-800',
     icon: 'text-rose-700',
     button: 'border-rose-600 text-rose-900 hover:bg-rose-100',
     actionButton: 'border-rose-600 bg-white text-rose-900 hover:bg-rose-100',
+    inlineText: 'text-rose-800',
   },
 };
 
@@ -62,6 +86,9 @@ function ToneIcon({ tone }: { tone: LiveStatusTone }) {
   const iconClass = `h-4 w-4 shrink-0 ${BANNER_STYLES[tone].icon}`;
   if (tone === 'error') {
     return <AlertCircle className={iconClass} aria-hidden="true" />;
+  }
+  if (tone === 'warning') {
+    return <AlertTriangle className={iconClass} aria-hidden="true" />;
   }
   if (tone === 'info') {
     return <Info className={iconClass} aria-hidden="true" />;
@@ -82,12 +109,18 @@ function ToneIcon({ tone }: { tone: LiveStatusTone }) {
 export function LiveStatusRegion({
   message,
   tone = 'success',
+  variant = 'banner',
+  icon,
   action,
+  actionRef,
   onDismiss,
   dismissLabel = 'Dismiss',
   returnFocusRef,
+  fallbackRef,
+  fallbackToMainContent = true,
   className,
   testId,
+  bannerTestId,
   alertTestId,
   statusRef,
 }: LiveStatusRegionProps) {
@@ -98,21 +131,50 @@ export function LiveStatusRegion({
   const alertMessage = isError ? text : null;
   const styles = BANNER_STYLES[tone];
 
+  const resolvedIcon =
+    icon === null ? null : icon !== undefined ? (
+      icon
+    ) : variant === 'inline' ? null : (
+      <ToneIcon tone={tone} />
+    );
+
+  const politeContainerClass =
+    variant === 'compact'
+      ? `inline-flex items-start gap-1.5 min-w-0 max-w-full rounded-lg border px-3 py-1.5 text-xs font-semibold ${styles.container} ${className ?? ''}`
+      : variant === 'inline'
+        ? `text-[11px] font-medium ${styles.inlineText} ${className ?? ''}`
+        : `w-full rounded-xl border px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-sm font-medium ${styles.container} ${className ?? ''}`;
+
+  const politeContentClass =
+    variant === 'compact'
+      ? 'flex items-start gap-1.5 min-w-0'
+      : variant === 'inline'
+        ? resolvedIcon
+          ? 'flex items-center gap-1.5 min-w-0'
+          : undefined
+        : 'flex items-center gap-2.5 min-w-0';
+
   const armFocusRestore = useDismissFocusRestore({
     isVisible,
     returnFocusRef,
+    fallbackRef,
+    fallbackToMainContent,
     restoreOnUnmount: true,
   });
 
   const armPoliteActionFocusRestore = useDismissFocusRestore({
     isVisible: Boolean(politeMessage && action),
     returnFocusRef,
+    fallbackRef,
+    fallbackToMainContent,
     restoreOnUnmount: true,
   });
 
   const armAlertActionFocusRestore = useDismissFocusRestore({
     isVisible: Boolean(alertMessage && action),
     returnFocusRef,
+    fallbackRef,
+    fallbackToMainContent,
     restoreOnUnmount: true,
   });
 
@@ -131,17 +193,25 @@ export function LiveStatusRegion({
     action?.onClick();
   };
 
+  const statusClassName =
+    variant === 'inline'
+      ? politeMessage
+        ? className
+        : 'sr-only'
+      : politeMessage
+        ? 'min-w-0 wrap-break-word'
+        : undefined;
+
   return (
     <>
       <div
+        data-testid={politeMessage ? bannerTestId : undefined}
         className={
-          politeMessage
-            ? `w-full rounded-xl border px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-sm font-medium ${styles.container} ${className ?? ''}`
-            : undefined
+          variant === 'inline' ? undefined : politeMessage ? politeContainerClass : 'sr-only'
         }
       >
-        <div className={politeMessage ? 'flex items-center gap-2.5 min-w-0' : undefined}>
-          {politeMessage && <ToneIcon tone={tone} />}
+        <div className={politeMessage ? politeContentClass : undefined}>
+          {politeMessage && resolvedIcon}
           <div
             ref={statusRef}
             tabIndex={statusRef ? -1 : undefined}
@@ -149,7 +219,7 @@ export function LiveStatusRegion({
             aria-live="polite"
             aria-atomic="true"
             data-testid={testId}
-            className={politeMessage ? 'wrap-break-word' : undefined}
+            className={statusClassName}
           >
             {politeMessage}
           </div>
@@ -158,6 +228,7 @@ export function LiveStatusRegion({
           <div className="flex flex-wrap items-center gap-2 shrink-0">
             {action && (
               <button
+                ref={actionRef}
                 type="button"
                 onClick={handlePoliteAction}
                 className={`rounded-full border px-3 py-1 text-xs font-semibold transition-colors shrink-0 ${styles.actionButton}`}
@@ -185,13 +256,14 @@ export function LiveStatusRegion({
           className={`w-full rounded-xl border px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-sm font-medium ${styles.container} ${className ?? ''}`}
         >
           <div className="flex items-center gap-2.5 min-w-0">
-            <ToneIcon tone="error" />
+            {icon === null ? null : icon !== undefined ? icon : <ToneIcon tone="error" />}
             <span className="wrap-break-word">{alertMessage}</span>
           </div>
           {(action || onDismiss) && (
             <div className="flex flex-wrap items-center gap-2 shrink-0">
               {action && (
                 <button
+                  ref={actionRef}
                   type="button"
                   onClick={handleAlertAction}
                   className={`rounded-full border px-3 py-1 text-xs font-semibold transition-colors shrink-0 ${styles.actionButton}`}

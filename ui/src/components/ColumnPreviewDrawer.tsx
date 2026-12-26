@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef, useState, type SubmitEvent } from 'react';
 import { AlertTriangle, Eye, Info, Lock, X } from 'lucide-react';
 import type { PolicyColumnRule, PolicyTableRule } from '../api/types';
-import { FormField, OutlinedButton, TextInput, focusFieldById } from './FormControls';
+import { FormField, OutlinedButton, TextInput, focusFieldById, Heading } from './FormControls';
 import { InlineDisclosure } from './InlineDisclosure';
 import { LoadingStatus } from './LiveStatusRegion';
 import { SlideOverDrawer } from './SlideOverDrawer';
@@ -118,9 +118,9 @@ export function ColumnPreviewDrawer({
         <div className="flex items-start justify-between gap-3 border-b border-slate-200 px-5 py-4">
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
-              <h2 id={titleId} className="text-sm font-semibold text-slate-900">
+              <Heading level="drawer" id={titleId}>
                 Column Preview
-              </h2>
+              </Heading>
               <span
                 data-testid="column-preview-badge"
                 className="rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[11px] font-medium text-indigo-800"
@@ -403,10 +403,7 @@ export function ColumnPreviewDrawer({
                       >
                         Run audited preview
                       </button>
-                      <OutlinedButton
-                        onClick={close}
-                        className="rounded-full px-2.5 py-1 text-xs font-medium"
-                      >
+                      <OutlinedButton onClick={close} size="sm">
                         Cancel
                       </OutlinedButton>
                     </div>

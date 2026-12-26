@@ -1,4 +1,11 @@
-import type { ClassificationLabel, ColumnAction, SchemaChangeKind, TableMode } from '../api/types';
+import type {
+  ClassificationLabel,
+  ColumnAction,
+  LookupTableMode,
+  OutOfSubsetTableMode,
+  SchemaChangeKind,
+  TableMode,
+} from '../api/types';
 
 const CLASSIFICATION_LABELS: Record<ClassificationLabel, string> = {
   'phi.direct': 'Direct PHI',
@@ -36,6 +43,16 @@ const TABLE_MODE_LABELS: Record<TableMode, string> = {
   preserve_destination: 'Preserve destination',
 };
 
+const LOOKUP_TABLE_MODE_LABELS: Record<LookupTableMode, string> = {
+  full: 'Full copy',
+  referenced_only: 'Referenced rows only',
+};
+
+const OUT_OF_SUBSET_TABLE_MODE_LABELS: Record<OutOfSubsetTableMode, string> = {
+  full: 'Full copy',
+  truncate: 'Truncate (0 rows)',
+};
+
 const SCHEMA_CHANGE_KIND_LABELS: Record<SchemaChangeKind, string> = {
   table_added: 'Table Added',
   table_removed: 'Table Removed',
@@ -58,6 +75,14 @@ function isKnownTableMode(mode: string): mode is TableMode {
   return Object.hasOwn(TABLE_MODE_LABELS, mode);
 }
 
+function isKnownLookupTableMode(mode: string): mode is LookupTableMode {
+  return Object.hasOwn(LOOKUP_TABLE_MODE_LABELS, mode);
+}
+
+function isKnownOutOfSubsetTableMode(mode: string): mode is OutOfSubsetTableMode {
+  return Object.hasOwn(OUT_OF_SUBSET_TABLE_MODE_LABELS, mode);
+}
+
 /**
  * Maps canonical backend `ClassificationLabel` keys to plain-language display names.
  * Preserves unknown free-text labels and maps null/empty values to `Unclassified`.
@@ -78,6 +103,20 @@ export function formatTableMode(mode: string | null | undefined): string {
   const trimmed = mode?.trim();
   if (!trimmed) return TABLE_MODE_LABELS.de_identify;
   return isKnownTableMode(trimmed) ? TABLE_MODE_LABELS[trimmed] : trimmed;
+}
+
+/** Maps canonical `LookupTableMode` wire values to readable display labels, defaulting to `Full copy`. */
+export function formatLookupTableMode(mode: string | null | undefined): string {
+  const trimmed = mode?.trim();
+  if (!trimmed) return LOOKUP_TABLE_MODE_LABELS.full;
+  return isKnownLookupTableMode(trimmed) ? LOOKUP_TABLE_MODE_LABELS[trimmed] : trimmed;
+}
+
+/** Maps canonical `OutOfSubsetTableMode` wire values to readable display labels, defaulting to `Full copy`. */
+export function formatOutOfSubsetTableMode(mode: string | null | undefined): string {
+  const trimmed = mode?.trim();
+  if (!trimmed) return OUT_OF_SUBSET_TABLE_MODE_LABELS.full;
+  return isKnownOutOfSubsetTableMode(trimmed) ? OUT_OF_SUBSET_TABLE_MODE_LABELS[trimmed] : trimmed;
 }
 
 /** Maps canonical `SchemaChangeKind` wire values to readable display labels. */

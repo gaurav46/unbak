@@ -1,7 +1,7 @@
 import { Component, useId, useRef, type ErrorInfo, type ReactNode, type RefObject } from 'react';
 import { AlertCircle, RefreshCw } from 'lucide-react';
 import { isChunkLoadError } from './ErrorBoundary';
-import { OutlinedButton } from './FormControls';
+import { OutlinedButton, Heading } from './FormControls';
 import { ModalDialog } from './ModalDialog';
 
 export interface DialogErrorBoundaryProps {
@@ -67,9 +67,9 @@ function DialogErrorFallback({
           <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-rose-100 text-rose-600">
             <AlertCircle className="h-5 w-5" aria-hidden="true" />
           </span>
-          <h2 id={titleId} className="text-base font-semibold text-on-surface">
+          <Heading level="dialog" id={titleId}>
             {title}
-          </h2>
+          </Heading>
         </div>
 
         <p id={descriptionId} className="text-sm leading-relaxed text-on-surface-variant">
@@ -77,19 +77,10 @@ function DialogErrorFallback({
         </p>
 
         <div className="flex flex-wrap items-center justify-end gap-3 pt-2">
-          <OutlinedButton
-            ref={dismissButtonRef}
-            tone="neutral"
-            onClick={onDismiss}
-            className="rounded-full px-4 py-2 text-xs font-semibold transition-colors"
-          >
+          <OutlinedButton ref={dismissButtonRef} tone="neutral" onClick={onDismiss}>
             {dismissLabel}
           </OutlinedButton>
-          <OutlinedButton
-            tone="danger"
-            onClick={onReset}
-            className="inline-flex items-center gap-1.5 rounded-full px-4 py-2 text-xs font-semibold transition-colors"
-          >
+          <OutlinedButton tone="danger" onClick={onReset}>
             <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
             <span>{resetLabel}</span>
           </OutlinedButton>

@@ -25,7 +25,7 @@ import type { PolicyColumnRule, PolicyTableRule, TableMode } from '../api/types'
 import { AsyncSection } from '../components/AsyncSection';
 import { ColumnPreviewDrawer } from '../components/ColumnPreviewDrawer';
 import { EmptyState } from '../components/EmptyState';
-import { Checkbox, OutlinedButton, TextArea } from '../components/FormControls';
+import { Checkbox, OutlinedButton, TextArea, Heading } from '../components/FormControls';
 import { InlineConfirmAction } from '../components/InlineConfirmAction';
 import { LiveStatusRegion, LoadingStatus } from '../components/LiveStatusRegion';
 import { NoApproverCallout } from '../components/NoApproverCallout';
@@ -46,7 +46,13 @@ import {
   type PolicyDiffEntry,
 } from '../lib/policyDiff';
 import { pipelineHandoff } from '../lib/pipelineHandoff';
-import { formatActorName, formatColumnAction, formatTableMode } from '../lib/presentation';
+import {
+  formatActorName,
+  formatColumnAction,
+  formatLookupTableMode,
+  formatOutOfSubsetTableMode,
+  formatTableMode,
+} from '../lib/presentation';
 import {
   buildAbsoluteRouteUrl,
   isModifiedClick,
@@ -795,7 +801,7 @@ const ApprovalCard = memo(function ApprovalCard({
               e.currentTarget,
             )
           }
-          className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium"
+          size="sm"
         >
           <Search className="h-3 w-3 shrink-0" aria-hidden="true" />
           Preview
@@ -817,13 +823,9 @@ const ApprovalCard = memo(function ApprovalCard({
       <div className="border-b border-slate-200 px-4 sm:px-5 py-4 flex flex-wrap items-start justify-between gap-4">
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-2">
-            <h2
-              ref={headingRef}
-              tabIndex={-1}
-              className="rounded-sm text-base font-semibold text-slate-900"
-            >
+            <Heading level="section" ref={headingRef} tabIndex={-1} className="rounded-sm">
               {policy.name} <span className="font-mono text-indigo-700">v{version.version}</span>
-            </h2>
+            </Heading>
             <PolicyStateBadge state={version.state} />
             <span className="rounded-full border border-slate-200 bg-slate-50 px-2 py-0.5 text-xs font-medium text-slate-700">
               {policy.environment}
@@ -838,9 +840,8 @@ const ApprovalCard = memo(function ApprovalCard({
           <OutlinedButton
             tone={linkCopied ? 'primary' : 'neutral'}
             onClick={() => onCopyLink(shareUrl, `${policy.name} v${version.version}`)}
-            className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors ${
-              linkCopied ? 'bg-indigo-50 text-indigo-800' : ''
-            }`}
+            size="sm"
+            className={`${linkCopied ? 'bg-indigo-50 text-indigo-800' : ''}`}
           >
             {linkCopied ? (
               <>
@@ -867,26 +868,23 @@ const ApprovalCard = memo(function ApprovalCard({
             <span>Open in Policy Editor</span>
             <ExternalLink className="h-3.5 w-3.5 text-slate-500 shrink-0" aria-hidden="true" />
           </a>
-          {inReview &&
-            (blockReason ? (
-              <div
-                role="status"
-                data-testid={`four-eyes-guard-${version.id}`}
-                className="inline-flex items-start gap-2 min-w-0 max-w-full rounded-lg border border-amber-200 bg-amber-50 px-3 py-1.5 text-xs font-semibold text-amber-900"
-              >
-                <ShieldAlert className="h-4 w-4 shrink-0" aria-hidden="true" />
-                <span className="min-w-0 wrap-break-word">{blockReason}</span>
-              </div>
-            ) : (
-              <div
-                role="status"
-                data-testid={`four-eyes-ok-${version.id}`}
-                className="inline-flex items-start gap-1.5 min-w-0 max-w-full rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-semibold text-emerald-800"
-              >
-                <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
-                <span className="min-w-0 wrap-break-word">Four-eyes eligible</span>
-              </div>
-            ))}
+          <LiveStatusRegion
+            message={inReview ? (blockReason ?? 'Four-eyes eligible') : null}
+            tone={blockReason ? 'warning' : 'success'}
+            variant="compact"
+            icon={
+              blockReason ? (
+                <ShieldAlert className="h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
+              ) : undefined
+            }
+            testId={
+              inReview
+                ? blockReason
+                  ? `four-eyes-guard-${version.id}`
+                  : `four-eyes-ok-${version.id}`
+                : undefined
+            }
+          />
         </div>
       </div>
 
@@ -1014,11 +1012,7 @@ const ApprovalCard = memo(function ApprovalCard({
             {isWaitingForViewport ? (
               <div className="flex items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-600">
                 <span>Policy rules load automatically when this card enters view.</span>
-                <OutlinedButton
-                  type="button"
-                  onClick={() => setUserExpanded(true)}
-                  className="rounded-md px-2.5 py-1 text-xs font-medium"
-                >
+                <OutlinedButton type="button" onClick={() => setUserExpanded(true)} size="sm">
                   Load policy diff
                 </OutlinedButton>
               </div>
@@ -1069,11 +1063,7 @@ const ApprovalCard = memo(function ApprovalCard({
             {isWaitingForViewport ? (
               <div className="flex items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-600">
                 <span>Full policy definition loads automatically when this card enters view.</span>
-                <OutlinedButton
-                  type="button"
-                  onClick={() => setUserExpanded(true)}
-                  className="rounded-md px-2.5 py-1 text-xs font-medium"
-                >
+                <OutlinedButton type="button" onClick={() => setUserExpanded(true)} size="sm">
                   Load full policy
                 </OutlinedButton>
               </div>
@@ -1136,22 +1126,47 @@ const ApprovalCard = memo(function ApprovalCard({
                               ))}
                             </ul>
                           )}
-                          <div className="flex flex-wrap gap-x-4 gap-y-1 font-mono text-[11px]">
-                            <span>seed={subsetting.seed_ref}</span>
-                            <span>lookup={subsetting.lookup_mode ?? 'full'}</span>
-                            <span>out_of_subset={subsetting.out_of_subset_mode ?? 'full'}</span>
+                          <dl className="grid grid-cols-1 gap-x-6 gap-y-2 sm:grid-cols-3 text-xs">
+                            <div className="min-w-0">
+                              <dt className="text-[11px] font-medium text-slate-600">
+                                Deterministic seed
+                              </dt>
+                              <dd className="mt-0.5 font-mono text-[11px] text-slate-900 wrap-break-word">
+                                {subsetting.seed_ref}
+                              </dd>
+                            </div>
+                            <div className="min-w-0">
+                              <dt className="text-[11px] font-medium text-slate-600">
+                                Upstream lookup tables
+                              </dt>
+                              <dd className="mt-0.5 text-slate-900">
+                                {formatLookupTableMode(subsetting.lookup_mode)}
+                              </dd>
+                            </div>
+                            <div className="min-w-0">
+                              <dt className="text-[11px] font-medium text-slate-600">
+                                Out-of-subset tables
+                              </dt>
+                              <dd className="mt-0.5 text-slate-900">
+                                {formatOutOfSubsetTableMode(subsetting.out_of_subset_mode)}
+                              </dd>
+                            </div>
                             {cycleBreaks.length > 0 && (
-                              <span>
-                                cycle_breaks=
-                                {cycleBreaks
-                                  .map(
-                                    (edge) =>
-                                      `${edge.from_schema}.${edge.from_table}:${edge.constraint_name}`,
-                                  )
-                                  .join(', ')}
-                              </span>
+                              <div className="min-w-0 sm:col-span-3">
+                                <dt className="text-[11px] font-medium text-slate-600">
+                                  Cycle-break edges
+                                </dt>
+                                <dd className="mt-0.5 font-mono text-[11px] text-slate-900 wrap-break-word">
+                                  {cycleBreaks
+                                    .map(
+                                      (edge) =>
+                                        `${edge.from_schema}.${edge.from_table}:${edge.constraint_name}`,
+                                    )
+                                    .join(', ')}
+                                </dd>
+                              </div>
                             )}
-                          </div>
+                          </dl>
                           {virtualFks.length > 0 && (
                             <div>
                               <span className="font-semibold text-slate-700">
@@ -1468,7 +1483,7 @@ const FullPolicyColumnRow = memo(function FullPolicyColumnRow({
                 e.currentTarget,
               )
             }
-            className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium"
+            size="sm"
           >
             <Search className="h-3 w-3 shrink-0" aria-hidden="true" />
             Preview

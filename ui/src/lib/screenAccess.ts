@@ -8,6 +8,11 @@ export interface ScreenAccessRule {
    */
   readonly requiredAnyPermissions: readonly Permission[];
   /**
+   * Optional stricter subset of permissions required for this screen to be chosen as the
+   * automatic default landing screen. When omitted, `requiredAnyPermissions` is used.
+   */
+  readonly defaultLandingPermissions?: readonly Permission[];
+  /**
    * When true, this screen is accessible to all signed-in users but is not automatically selected
    * as the default landing screen (for example, zero-permission users still land on Account
    * Settings while remaining able to open System Status directly).
@@ -48,7 +53,10 @@ export const SCREEN_ACCESS_REGISTRY: Record<ScreenId, ScreenAccessRule> = {
   presets: { requiredAnyPermissions: ['catalog:read'] },
   approvals: { requiredAnyPermissions: ['catalog:read'] },
   pipelines: { requiredAnyPermissions: ['catalog:read'] },
-  keys: { requiredAnyPermissions: ['keys:read', 'keys:manage'] },
+  keys: {
+    requiredAnyPermissions: ['keys:read', 'keys:manage', 'audit:read'],
+    defaultLandingPermissions: ['keys:read', 'keys:manage'],
+  },
   users: { requiredAnyPermissions: ['users:manage', 'roles:manage'] },
   alerts: { requiredAnyPermissions: ['notifications:manage'] },
   security: { requiredAnyPermissions: ['audit:read'] },
@@ -85,9 +93,10 @@ export function resolveDefaultScreen(
   for (const screen of SCREEN_LANDING_PRIORITY) {
     const rule = SCREEN_ACCESS_REGISTRY[screen];
     if (rule.excludeFromDefaultLanding) continue;
+    const landingPermissions = rule.defaultLandingPermissions ?? rule.requiredAnyPermissions;
     const eligible =
-      rule.requiredAnyPermissions.length === 0 ||
-      rule.requiredAnyPermissions.some((perm) => hasPermissionIn(permissions, perm));
+      landingPermissions.length === 0 ||
+      landingPermissions.some((perm) => hasPermissionIn(permissions, perm));
     if (eligible) {
       return screen;
     }

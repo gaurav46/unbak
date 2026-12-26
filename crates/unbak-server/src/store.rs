@@ -68,17 +68,17 @@ use crate::models::{
     RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, RulePack,
     Run, RunListResponse, RunLogEntry, RunLogLevel, RunLogsResponse, RunPartition, RunStatus,
     ScheduledTickOutcome, SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus,
-    SecretRef, SeedSampleDatasetResponse, SinkPolicyTablesEntry, SinkRecord, SourceSnapshot,
-    StartPostJobRequest, StartRunRequest, TransformParams, TransformPresetExportBundle,
-    TransformPresetRecord, TransformPresetUsage, UnmaskSampleRequest, UnmaskSampleResponse,
-    UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
-    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePipelineTagRequest,
-    UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest, UpdateSinkRequest,
-    UpdateTransformPresetRequest, UpdateUserRequest, UpdateWorkspaceSmtpSettingsRequest,
-    UpsertDocRequest, UserInvitation, UserProfile, ValidateInvitationResponse,
-    ValidatePasswordResetResponse, WebhookCustomHeader, WebhookPayloadProperty, WorkerActivityKind,
-    WorkerFleetSummary, WorkerFleetTransition, WorkerStatus,
-    WorkspacePipelineHealthSummaryResponse, WorkspaceSmtpSettings,
+    SchemaChangesSummary, SecretRef, SeedSampleDatasetResponse, SinkPolicyTablesEntry, SinkRecord,
+    SourceSnapshot, StartPostJobRequest, StartRunRequest, TransformParams,
+    TransformPresetExportBundle, TransformPresetRecord, TransformPresetUsage, UnmaskSampleRequest,
+    UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
+    UpdateNotificationChannelRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
+    UpdatePipelineTagRequest, UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest,
+    UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
+    UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UserInvitation, UserProfile,
+    ValidateInvitationResponse, ValidatePasswordResetResponse, WebhookCustomHeader,
+    WebhookPayloadProperty, WorkerActivityKind, WorkerFleetSummary, WorkerFleetTransition,
+    WorkerStatus, WorkspacePipelineHealthSummaryResponse, WorkspaceSmtpSettings,
 };
 use crate::notifications::ResolvedEventScope;
 
@@ -2433,6 +2433,13 @@ pub struct SchemaChangeListParams {
     pub offset: Option<usize>,
 }
 
+/// Filter parameters for [`MetadataStore::get_schema_changes_summary`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SchemaChangesSummaryParams {
+    /// Optional source connection UUID filter (`None` aggregates across all connections).
+    pub connection_id: Option<Uuid>,
+}
+
 /// Parameters for creating a local user account in [`MetadataStore`].
 #[derive(Debug, Clone)]
 pub struct NewUser {
@@ -2768,6 +2775,12 @@ pub trait MetadataStore: Send + Sync {
         &self,
         params: SchemaChangeListParams,
     ) -> Result<Vec<SchemaChange>>;
+
+    /// Return lightweight unresolved schema drift counts matching the optional filters.
+    async fn get_schema_changes_summary(
+        &self,
+        params: SchemaChangesSummaryParams,
+    ) -> Result<SchemaChangesSummary>;
 
     /// Update the resolution status (`acknowledged` or `resolved`) of a persisted schema change
     /// and record an ML-DSA-65 signed audit entry.

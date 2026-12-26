@@ -28,7 +28,7 @@ import {
   formatColumnAction,
 } from '../lib/presentation';
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
-import { ActionButton, OutlinedButton, Select } from './FormControls';
+import { ActionButton, OutlinedButton, Select, Heading } from './FormControls';
 import { LoadingStatus } from './LiveStatusRegion';
 import { SlideOverDrawer } from './SlideOverDrawer';
 import { VirtualizedList } from './VirtualizedList';
@@ -480,9 +480,9 @@ function ApplyDriftToDraftDrawerContent({
       header={
         <div className="flex items-start justify-between gap-3 border-b border-slate-200 px-5 py-4">
           <div className="min-w-0">
-            <h2 id={titleId} className="text-base font-semibold text-slate-900">
+            <Heading level="drawer" id={titleId}>
               Apply Drift to Draft Policy
-            </h2>
+            </Heading>
             <p
               data-testid="apply-drift-target-summary"
               className="mt-1 font-mono text-xs text-slate-600 truncate"
@@ -504,12 +504,7 @@ function ApplyDriftToDraftDrawerContent({
       }
       footer={
         <div className="flex items-center justify-between gap-3 border-t border-slate-200 bg-slate-50 px-5 py-3">
-          <OutlinedButton
-            tone="neutral"
-            disabled={applyMutation.isPending}
-            onClick={onClose}
-            className="rounded-md px-3.5 py-1.5 text-xs font-semibold"
-          >
+          <OutlinedButton tone="neutral" disabled={applyMutation.isPending} onClick={onClose}>
             Cancel
           </OutlinedButton>
           <div className="flex flex-col items-end gap-1">
@@ -520,7 +515,6 @@ function ApplyDriftToDraftDrawerContent({
               disabled={!canSubmit}
               disabledReason={submitDisabledReason}
               onClick={handleStageDraft}
-              className="rounded-md px-4 py-1.5 text-xs font-semibold"
             >
               {`Stage Draft v${nextDraftVersion}`}
             </ActionButton>
@@ -626,7 +620,7 @@ function ApplyDriftToDraftDrawerContent({
                 aria-disabled={previewQuery.isFetching}
                 aria-busy={previewQuery.isFetching}
                 onClick={handleRetryPreview}
-                className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-semibold"
+                size="sm"
               >
                 <RefreshCw
                   className={`h-3 w-3 ${previewQuery.isFetching ? 'animate-spin' : ''}`}

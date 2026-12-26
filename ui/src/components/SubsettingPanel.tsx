@@ -45,7 +45,7 @@ import { filterDagNodes, layoutSubsetGraph } from '../lib/subsetGraphLayout';
 import { useDebouncedValue } from '../lib/useDebouncedValue';
 import { observeElementRectWithFallback } from '../lib/virtualizer';
 import { Checkbox, ClearableTextInput, FieldError, Select, TextInput } from './FormControls';
-import { LoadingStatus, restoreFocusOrFallback } from './LiveStatusRegion';
+import { LiveStatusRegion, LoadingStatus, restoreFocusOrFallback } from './LiveStatusRegion';
 import { QueryErrorBanner } from './QueryErrorBanner';
 import { ScrollableRegion } from './ScrollableRegion';
 import { SubsetCascadeGraph } from './SubsetCascadeGraph';
@@ -620,6 +620,9 @@ function CascadePreviewBody({
   const [zoom, setZoom] = useState(1);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const graphViewportRef = useRef<HTMLDivElement | null>(null);
+  const zoomOutBtnRef = useRef<HTMLButtonElement | null>(null);
+  const zoomInBtnRef = useRef<HTMLButtonElement | null>(null);
+  const pendingZoomFocusRef = useRef<'in' | 'out' | null>(null);
   const graphLayoutSizeRef = useRef<{ width: number; height: number }>({
     width: 640,
     height: 320,
@@ -675,14 +678,23 @@ function CascadePreviewBody({
     : undefined;
 
   const handleZoomIn = () => {
-    setZoom((z) => Math.min(ZOOM_MAX, Number((z + ZOOM_STEP).toFixed(2))));
+    const nextZoom = Math.min(ZOOM_MAX, Number((zoom + ZOOM_STEP).toFixed(2)));
+    if (nextZoom >= ZOOM_MAX && zoom < ZOOM_MAX) {
+      pendingZoomFocusRef.current = 'out';
+    }
+    setZoom(nextZoom);
   };
 
   const handleZoomOut = () => {
-    setZoom((z) => Math.max(ZOOM_MIN, Number((z - ZOOM_STEP).toFixed(2))));
+    const nextZoom = Math.max(ZOOM_MIN, Number((zoom - ZOOM_STEP).toFixed(2)));
+    if (nextZoom <= ZOOM_MIN && zoom > ZOOM_MIN) {
+      pendingZoomFocusRef.current = 'in';
+    }
+    setZoom(nextZoom);
   };
 
   const handleFitToView = () => {
+    pendingZoomFocusRef.current = null;
     const viewport = graphViewportRef.current;
     const { width, height } = graphLayoutSizeRef.current;
     if (viewport && viewport.clientWidth > 32 && viewport.clientHeight > 32) {
@@ -697,6 +709,17 @@ function CascadePreviewBody({
       setZoom(1);
     }
   };
+
+  useEffect(() => {
+    const target = pendingZoomFocusRef.current;
+    if (!target) return;
+    pendingZoomFocusRef.current = null;
+    if (target === 'out' && zoom > ZOOM_MIN) {
+      zoomOutBtnRef.current?.focus();
+    } else if (target === 'in' && zoom < ZOOM_MAX) {
+      zoomInBtnRef.current?.focus();
+    }
+  }, [zoom]);
 
   const handleLayoutSizeChange = useMemo(
     () => (size: { width: number; height: number }) => {
@@ -1054,6 +1077,7 @@ function CascadePreviewBody({
               <div className="flex justify-end">
                 <div className="inline-flex items-center rounded-lg border border-slate-200 bg-white divide-x divide-slate-200">
                   <button
+                    ref={zoomOutBtnRef}
                     type="button"
                     aria-label="Zoom out"
                     onClick={handleZoomOut}
@@ -1066,6 +1090,7 @@ function CascadePreviewBody({
                     {Math.round(zoom * 100)}%
                   </span>
                   <button
+                    ref={zoomInBtnRef}
                     type="button"
                     aria-label="Zoom in"
                     onClick={handleZoomIn}
@@ -1176,15 +1201,19 @@ function CascadePreviewBody({
                     : 'Unknown'}
                 </span>
               </div>
-              {isEstimating && (
-                <span
-                  role="status"
-                  aria-live="polite"
-                  className="ml-auto text-[11px] font-medium text-slate-600"
-                >
-                  {isShowingPreviousEstimate ? 'Updating (previous estimate)…' : 'Updating…'}
-                </span>
-              )}
+              <LiveStatusRegion
+                variant="inline"
+                tone="info"
+                message={
+                  isEstimating
+                    ? isShowingPreviousEstimate
+                      ? 'Updating (previous estimate)…'
+                      : 'Updating…'
+                    : null
+                }
+                className="ml-auto text-[11px] font-medium text-slate-600"
+                testId="subset-volume-status"
+              />
             </div>
           )}
 
@@ -1272,6 +1301,7 @@ function CascadePreviewBody({
                 {activeViewMode === 'graph' && (
                   <div className="inline-flex items-center rounded-lg border border-slate-300 bg-white divide-x divide-slate-200">
                     <button
+                      ref={zoomOutBtnRef}
                       type="button"
                       aria-label="Zoom out"
                       onClick={handleZoomOut}
@@ -1284,6 +1314,7 @@ function CascadePreviewBody({
                       {Math.round(zoom * 100)}%
                     </span>
                     <button
+                      ref={zoomInBtnRef}
                       type="button"
                       aria-label="Zoom in"
                       onClick={handleZoomIn}

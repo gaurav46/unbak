@@ -41,6 +41,7 @@ import {
   OutlinedButton,
   Select,
   TextInput,
+  Heading,
 } from '../components/FormControls';
 import { LiveStatusRegion, LoadingStatus } from '../components/LiveStatusRegion';
 import { PermissionGateNotice } from '../components/PermissionGateNotice';
@@ -726,13 +727,14 @@ export function SecurityAuditScreen({ onSelectScreen }: SecurityAuditScreenProps
       >
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h2
+            <Heading
+              level="section"
               ref={auditHeadingRef}
               tabIndex={-1}
-              className="text-base font-semibold text-slate-900 focus-ring-visible"
+              className="focus-ring-visible"
             >
               Tamper-Evident Audit Log (SHA-256 Chain + ML-DSA-65)
-            </h2>
+            </Heading>
             <p className="text-xs text-slate-500">
               {isPartialPage
                 ? `Showing ${rangeStart}–${rangeEnd} of ${totalEntries} ${hasActiveFilters ? 'matching ' : ''}entries`
@@ -757,29 +759,32 @@ export function SecurityAuditScreen({ onSelectScreen }: SecurityAuditScreenProps
                 }
                 onClick={() => void handleClientVerify()}
                 icon={<CheckCircle2 className="h-4 w-4" aria-hidden="true" />}
-                className="min-h-10 rounded-full bg-emerald-600! hover:bg-emerald-700! px-4 py-2 text-xs font-semibold"
+                size="lg"
+                className="bg-emerald-600! hover:bg-emerald-700!"
               >
                 Verify ML-DSA-65 Signatures (Client-Side)
               </ActionButton>
               <OutlinedButton
-                disabled={serverVerify.isPending}
+                pending={serverVerify.isPending}
                 onClick={() => serverVerify.mutate()}
-                className="min-h-10 rounded-full px-3.5 py-2 text-xs font-semibold"
+                size="lg"
               >
                 {serverVerify.isPending ? 'Verifying…' : 'Server verify'}
               </OutlinedButton>
               <OutlinedButton
-                disabled={exportingFormat !== null || dateRangeInvalid || actorIdInvalid}
+                pending={exportingFormat === 'csv'}
+                disabled={exportingFormat === 'json' || dateRangeInvalid || actorIdInvalid}
                 onClick={() => void handleExportAudit('csv')}
-                className="inline-flex min-h-10 items-center gap-1.5 rounded-full px-3.5 py-2 text-xs font-semibold"
+                size="lg"
               >
                 <Download className="h-3.5 w-3.5" aria-hidden="true" />
                 {exportingFormat === 'csv' ? 'Exporting…' : 'Export CSV'}
               </OutlinedButton>
               <OutlinedButton
-                disabled={exportingFormat !== null || dateRangeInvalid || actorIdInvalid}
+                pending={exportingFormat === 'json'}
+                disabled={exportingFormat === 'csv' || dateRangeInvalid || actorIdInvalid}
                 onClick={() => void handleExportAudit('json')}
-                className="inline-flex min-h-10 items-center gap-1.5 rounded-full px-3.5 py-2 text-xs font-semibold"
+                size="lg"
               >
                 <Download className="h-3.5 w-3.5" aria-hidden="true" />
                 {exportingFormat === 'json' ? 'Exporting…' : 'Export JSON'}
@@ -1025,7 +1030,8 @@ export function SecurityAuditScreen({ onSelectScreen }: SecurityAuditScreenProps
                   aria-disabled={isRetryingDirectoryFilters || undefined}
                   aria-busy={isRetryingDirectoryFilters || undefined}
                   onClick={handleRetryDirectoryFilters}
-                  className="rounded-md px-2.5 py-1 text-xs font-medium shrink-0 transition-colors"
+                  size="sm"
+                  className="shrink-0"
                 >
                   {isRetryingDirectoryFilters ? 'Retrying…' : 'Retry'}
                 </OutlinedButton>
@@ -1049,18 +1055,11 @@ export function SecurityAuditScreen({ onSelectScreen }: SecurityAuditScreenProps
             </div>
           )}
 
-          {exportTruncatedNotice && (
-            <div
-              role="status"
-              className="mt-4 rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs text-amber-950 flex items-start gap-2"
-            >
-              <AlertTriangle
-                className="h-4 w-4 shrink-0 mt-0.5 text-amber-700"
-                aria-hidden="true"
-              />
-              <span>{exportTruncatedNotice}</span>
-            </div>
-          )}
+          <LiveStatusRegion
+            message={exportTruncatedNotice}
+            tone="warning"
+            className="mt-4 text-xs"
+          />
 
           {isScopedClientVerify && !dateRangeInvalid && (
             <div
@@ -1234,28 +1233,28 @@ export function SecurityAuditScreen({ onSelectScreen }: SecurityAuditScreenProps
                         <OutlinedButton
                           disabled={effectiveOffset === 0}
                           onClick={() => goToAuditOffset(0)}
-                          className="min-h-9 rounded-full px-3 py-1 font-semibold"
+                          size="sm"
                         >
                           {sortOrder === 'desc' ? 'Newest' : 'Oldest'}
                         </OutlinedButton>
                         <OutlinedButton
                           disabled={effectiveOffset === 0}
                           onClick={() => goToAuditOffset(effectiveOffset - effectiveLimit)}
-                          className="min-h-9 rounded-full px-3 py-1 font-semibold"
+                          size="sm"
                         >
                           {sortOrder === 'desc' ? 'Newer' : 'Previous'}
                         </OutlinedButton>
                         <OutlinedButton
                           disabled={!hasMore}
                           onClick={() => goToAuditOffset(effectiveOffset + effectiveLimit)}
-                          className="min-h-9 rounded-full px-3 py-1 font-semibold"
+                          size="sm"
                         >
                           {sortOrder === 'desc' ? 'Older' : 'Next'}
                         </OutlinedButton>
                         <OutlinedButton
                           disabled={!hasMore}
                           onClick={() => goToAuditOffset(lastPageOffset)}
-                          className="min-h-9 rounded-full px-3 py-1 font-semibold"
+                          size="sm"
                         >
                           {sortOrder === 'desc' ? 'Oldest' : 'Newest'}
                         </OutlinedButton>
@@ -1648,10 +1647,7 @@ function AuditEventDetailDrawer({
           Audit Event Details
         </h3>
         <div className="flex items-center gap-2">
-          <OutlinedButton
-            onClick={() => void copyText('json', fullEntryJson)}
-            className="inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium"
-          >
+          <OutlinedButton onClick={() => void copyText('json', fullEntryJson)} size="sm">
             {copiedField === 'json' ? (
               <Check className="h-3.5 w-3.5 text-emerald-700" aria-hidden="true" />
             ) : (

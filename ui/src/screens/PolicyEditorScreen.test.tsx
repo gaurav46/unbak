@@ -264,8 +264,9 @@ describe('PolicyEditorScreen', () => {
       ),
     );
     await user.click(screen.getByRole('button', { name: /save as v4 \(draft\)/i }));
-    expect(await within(screen.getByRole('main')).findByRole('status')).toHaveTextContent(
-      /saved as draft v4/i,
+    expect(await within(screen.getByRole('main')).findByText(/saved as draft v4/i)).toHaveAttribute(
+      'role',
+      'status',
     );
 
     await user.click(await screen.findByRole('button', { name: /submit v4 for approval/i }));
@@ -1130,9 +1131,11 @@ describe('PolicyEditorScreen', () => {
           (t) => t.schema_name === 'dbo' && t.table_name === 'Patients',
         ),
       ).toBe(true);
-      expect(await within(screen.getByRole('main')).findByRole('status')).toHaveTextContent(
-        /exported lower-env-clinical-de-id-v3\.json\./i,
-      );
+      expect(
+        await within(screen.getByRole('main')).findByText(
+          /exported lower-env-clinical-de-id-v3\.json\./i,
+        ),
+      ).toHaveAttribute('role', 'status');
 
       // Make an unsaved edit and export again — dirty draft must be merged into version.definition.
       const entityType = screen.getByLabelText(/entity type/i);
@@ -1146,9 +1149,11 @@ describe('PolicyEditorScreen', () => {
         (t) => t.schema_name === 'dbo' && t.table_name === 'Patients',
       );
       expect(patientsTable?.entity_type).toBe('clinical_member');
-      expect(await within(screen.getByRole('main')).findByRole('status')).toHaveTextContent(
-        /exported lower-env-clinical-de-id-v3-draft\.json \(including unsaved draft changes\)\./i,
-      );
+      expect(
+        await within(screen.getByRole('main')).findByText(
+          /exported lower-env-clinical-de-id-v3-draft\.json \(including unsaved draft changes\)\./i,
+        ),
+      ).toHaveAttribute('role', 'status');
     } finally {
       createObjectUrlSpy.mockRestore();
       revokeObjectUrlSpy.mockRestore();
@@ -1190,9 +1195,11 @@ describe('PolicyEditorScreen', () => {
 
     expect(await screen.findByTestId('unsaved-changes-badge')).toBeInTheDocument();
     expect(screen.getByLabelText(/entity type/i)).toHaveValue('imported_patient');
-    expect(await within(screen.getByRole('main')).findByRole('status')).toHaveTextContent(
-      /imported 1 table from patients-def\.json as an unsaved draft/i,
-    );
+    expect(
+      await within(screen.getByRole('main')).findByText(
+        /imported 1 table from patients-def\.json as an unsaved draft/i,
+      ),
+    ).toHaveAttribute('role', 'status');
     // Input value is reset so re-importing the same file triggers onChange.
     expect(fileInput.value).toBe('');
 
@@ -1241,8 +1248,9 @@ describe('PolicyEditorScreen', () => {
 
     expect(screen.getByLabelText(/entity type/i)).toHaveValue('bundle_patient');
     await user.click(screen.getByRole('button', { name: /save as v4 \(draft\)/i }));
-    expect(await within(screen.getByRole('main')).findByRole('status')).toHaveTextContent(
-      /saved as draft v4/i,
+    expect(await within(screen.getByRole('main')).findByText(/saved as draft v4/i)).toHaveAttribute(
+      'role',
+      'status',
     );
   });
 
@@ -1369,8 +1377,9 @@ describe('PolicyEditorScreen', () => {
     expect(screen.getByLabelText(/entity type/i)).toHaveValue('patient');
 
     await user.click(screen.getByRole('button', { name: /save as v4 \(draft\)/i }));
-    expect(await within(screen.getByRole('main')).findByRole('status')).toHaveTextContent(
-      /saved as draft v4/i,
+    expect(await within(screen.getByRole('main')).findByText(/saved as draft v4/i)).toHaveAttribute(
+      'role',
+      'status',
     );
   });
 
@@ -1399,8 +1408,9 @@ describe('PolicyEditorScreen', () => {
     await user.clear(entityType);
     await user.type(entityType, 'clinical_patient');
     await user.click(screen.getByRole('button', { name: /save as v4 \(draft\)/i }));
-    expect(await within(screen.getByRole('main')).findByRole('status')).toHaveTextContent(
-      /saved as draft v4/i,
+    expect(await within(screen.getByRole('main')).findByText(/saved as draft v4/i)).toHaveAttribute(
+      'role',
+      'status',
     );
 
     // Click Submit v4 for Approval -> opens pre-submit diff dialog comparing against v2 (Last approved).
@@ -1420,9 +1430,9 @@ describe('PolicyEditorScreen', () => {
         screen.queryByRole('dialog', { name: /review changes before submitting v4/i }),
       ).not.toBeInTheDocument();
     });
-    expect(await within(screen.getByRole('main')).findByRole('status')).toHaveTextContent(
-      /v4 submitted for approval/i,
-    );
+    expect(
+      await within(screen.getByRole('main')).findByText(/v4 submitted for approval/i),
+    ).toHaveAttribute('role', 'status');
   });
 
   it('switches to a historical version in read-only mode while preserving unsaved local edits and returning to latest', async () => {
@@ -4561,8 +4571,9 @@ describe('PolicyEditorScreen', () => {
 
     // Save draft succeeds without validation errors (proves backend-valid lower-env secret regex_mask + json_mask + xml_mask).
     await user.click(screen.getByRole('button', { name: /save as v4 \(draft\)/i }));
-    expect(await within(screen.getByRole('main')).findByRole('status')).toHaveTextContent(
-      /saved as draft v4/i,
+    expect(await within(screen.getByRole('main')).findByText(/saved as draft v4/i)).toHaveAttribute(
+      'role',
+      'status',
     );
 
     // Table Preview tab renders without validation error alerts.
@@ -5485,6 +5496,681 @@ describe('PolicyEditorScreen', () => {
     const consistentSelect = within(drawer).getByLabelText(/^consistent with$/i);
     expect(consistentSelect).toHaveValue('');
     expect(within(drawer).queryByText(/foreign_col/i)).not.toBeInTheDocument();
+  });
+
+  it('restores focus to Undo on Discard draft, to Submit on Save draft success, and keeps focus on Save draft when save fails', async () => {
+    const user = userEvent.setup();
+    let failNextSave = true;
+
+    server.use(
+      http.post(`${API_BASE}/policies/${POLICY_CLINICAL}/versions`, () => {
+        if (failNextSave) {
+          failNextSave = false;
+          return HttpResponse.json(
+            { error: { code: 'internal', message: 'Temporary save failure.' } },
+            { status: 500 },
+          );
+        }
+        return undefined;
+      }),
+    );
+
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+
+    const actionSelect = await screen.findByLabelText('Action for mrn');
+    await user.selectOptions(actionSelect, 'redact');
+
+    // 1. Discard draft unmounts itself and hands focus to the Undo button in the undo banner.
+    const discardBtn = screen.getByRole('button', { name: /discard draft/i });
+    discardBtn.focus();
+    expect(discardBtn).toHaveFocus();
+    await user.click(discardBtn);
+
+    const undoBanner = await screen.findByTestId('policy-undo-banner');
+    const undoBtn = within(undoBanner).getByRole('button', { name: /^undo$/i });
+    expect(undoBtn).toHaveFocus();
+
+    // Restore the draft so dirty is true again.
+    await user.click(undoBtn);
+    const saveBtn = await screen.findByRole('button', { name: /save as v\d+ \(draft\)/i });
+    expect(saveBtn).toBeEnabled();
+
+    // 2. Failed save keeps dirty=true and keeps focus on the Save button (no stale focus restore).
+    saveBtn.focus();
+    expect(saveBtn).toHaveFocus();
+    await user.click(saveBtn);
+    await screen.findByText(/temporary save failure\./i);
+    expect(saveBtn).toBeEnabled();
+    expect(saveBtn).toHaveFocus();
+
+    // 3. Successful save disables the Save button and hands focus to Submit v{N} for Approval.
+    await user.click(saveBtn);
+    await waitFor(() => {
+      expect(saveBtn).toBeDisabled();
+    });
+    const submitBtn = screen.getByRole('button', { name: /submit v\d+ for approval/i });
+    await waitFor(() => {
+      expect(submitBtn).toHaveFocus();
+    });
+  });
+
+  it('restores focus to Review & Apply when auto-opened RecommendedRulesDrawer closes and falls back to #main-content when recommendations clear', async () => {
+    const user = userEvent.setup();
+    let remainingRecommendations = 1;
+
+    server.use(
+      http.post(`${API_BASE}/policies/${POLICY_CLINICAL}/privacy-summary`, () =>
+        HttpResponse.json({
+          policy_id: POLICY_CLINICAL,
+          snapshot_id: SNAP_CLINICAL_FULL,
+          environment: 'lower-env',
+          total_columns: 1,
+          at_risk_columns: remainingRecommendations,
+          protected_columns: remainingRecommendations === 0 ? 1 : 0,
+          not_sensitive_columns: 0,
+          at_risk_pct: remainingRecommendations === 0 ? 0 : 100,
+          protected_pct: remainingRecommendations === 0 ? 100 : 0,
+          not_sensitive_pct: 0,
+          total_recommendations: remainingRecommendations,
+          tables: [
+            {
+              schema_name: 'dbo',
+              table_name: 'Patients',
+              table_ref: 'dbo.Patients',
+              total_columns: 1,
+              at_risk_columns: remainingRecommendations,
+              protected_columns: remainingRecommendations === 0 ? 1 : 0,
+              at_risk_column_names: remainingRecommendations === 0 ? [] : ['mrn'],
+            },
+          ],
+          recommendation_groups:
+            remainingRecommendations === 0
+              ? []
+              : [
+                  {
+                    label: 'phi.direct',
+                    column_count: 1,
+                    recommended_action: 'redact',
+                    v1_action: 'redact',
+                    items: [
+                      {
+                        schema_name: 'dbo',
+                        table_name: 'Patients',
+                        table_ref: 'dbo.Patients',
+                        column_name: 'mrn',
+                        logical_type: 'utf8',
+                        label: 'phi.direct',
+                        label_source: 'approved',
+                        current_action: 'tokenize',
+                        recommended_action: 'redact',
+                        v1_action: 'redact',
+                        rationale: 'Direct PHI identifier.',
+                        confidence_score: 0.99,
+                        detector: 'mrn_pattern',
+                      },
+                    ],
+                  },
+                ],
+        }),
+      ),
+    );
+
+    window.history.replaceState(null, '', '/policies?panel=recommendations');
+    try {
+      renderAppAs('alex.steward', 'policies');
+      await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+
+      // Drawer auto-opens from initialPanel === 'recommendations' with no connected prior trigger.
+      await screen.findByTestId('recommended-rules-drawer');
+
+      // Pressing Escape restores focus to the PrivacyHubSummaryStrip Review & Apply button.
+      await user.keyboard('{Escape}');
+      await waitFor(() => {
+        expect(screen.queryByTestId('recommended-rules-drawer')).not.toBeInTheDocument();
+      });
+      const reviewApplyBtn = screen.getByTestId('privacy-hub-review-apply-btn');
+      expect(reviewApplyBtn).toHaveFocus();
+
+      // Re-open, apply all recommendations so the trigger button unmounts, and verify fallback to #main-content.
+      await user.click(reviewApplyBtn);
+      await screen.findByTestId('recommended-rules-drawer');
+      remainingRecommendations = 0;
+      await user.click(screen.getByTestId('recommended-rules-apply-btn'));
+      await waitFor(() => {
+        expect(screen.queryByTestId('recommended-rules-drawer')).not.toBeInTheDocument();
+      });
+      await waitFor(() => {
+        expect(document.getElementById('main-content')).toHaveFocus();
+      });
+    } finally {
+      window.history.replaceState(null, '', '/');
+    }
+  });
+
+  it('shows grid-level key loading and error banners with Retry recovery and manual key input fallback in All Columns view', async () => {
+    const user = userEvent.setup();
+    let failKeys = true;
+    let releaseFirstKeys!: () => void;
+    const firstKeysGate = new Promise<void>((resolve) => {
+      releaseFirstKeys = resolve;
+    });
+
+    server.use(
+      http.get(`${API_BASE}/keys`, async () => {
+        if (failKeys) {
+          await firstKeysGate;
+          return HttpResponse.json({ error: 'keys service unavailable' }, { status: 503 });
+        }
+        return HttpResponse.json([
+          {
+            id: 'k-patient-1',
+            name: 'patient-token-key',
+            purpose: 'tokenization',
+            version: 1,
+            algorithm: 'hmac-sha256',
+            created_at: '2026-01-01T00:00:00Z',
+          },
+        ]);
+      }),
+    );
+
+    renderAppAs('casey.admin', 'policies');
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+
+    await user.click(await screen.findByRole('button', { name: /^all columns$/i }));
+    await screen.findByTestId('policy-all-columns-grid');
+
+    // While /keys is loading: grid-level loading strip appears and no (unregistered) suffix renders.
+    expect(await screen.findByTestId('policy-column-grid-keys-loading')).toHaveTextContent(
+      'Loading tokenization keys…',
+    );
+    const mrnKeyWhileLoading = screen.getByLabelText('Key name for dbo.Patients.mrn');
+    expect(mrnKeyWhileLoading.tagName).toBe('SELECT');
+    expect(mrnKeyWhileLoading).toBeDisabled();
+    expect(mrnKeyWhileLoading).toHaveValue('patient-token-key');
+    expect(screen.queryByText(/\(unregistered\)/i)).not.toBeInTheDocument();
+
+    // Release first /keys request with 503 -> warning banner with Retry and manual TextInput fallback.
+    releaseFirstKeys();
+    const errorBanner = await screen.findByTestId('policy-column-grid-keys-error');
+    expect(errorBanner).toHaveTextContent('Could not load tokenization keys');
+    const mrnKeyOnError = screen.getByLabelText('Key name for dbo.Patients.mrn');
+    expect(mrnKeyOnError.tagName).toBe('INPUT');
+    expect(mrnKeyOnError).toBeEnabled();
+    expect(mrnKeyOnError).toHaveValue('patient-token-key');
+    expect(screen.queryByText(/\(unregistered\)/i)).not.toBeInTheDocument();
+
+    // Click Retry -> /keys succeeds, banner disappears, select renders registered key version.
+    failKeys = false;
+    await user.click(within(errorBanner).getByRole('button', { name: /retry/i }));
+    await waitFor(() => {
+      expect(screen.queryByTestId('policy-column-grid-keys-error')).not.toBeInTheDocument();
+    });
+    const mrnKeyRecovered = screen.getByLabelText('Key name for dbo.Patients.mrn');
+    expect(mrnKeyRecovered.tagName).toBe('SELECT');
+    expect(mrnKeyRecovered).toBeEnabled();
+    expect(
+      within(mrnKeyRecovered).getByRole('option', { name: 'patient-token-key (v1)' }),
+    ).toBeInTheDocument();
+  });
+
+  it('supports bulk preset selection, presets error retry, lower-env guardrails, mutual exclusion, and cross-table preset application in All Columns view', async () => {
+    const user = userEvent.setup();
+    let failPresets = true;
+    server.use(
+      http.get(`${API_BASE}/transform-presets`, () => {
+        if (failPresets) {
+          return HttpResponse.json({ error: 'presets temporarily unavailable' }, { status: 503 });
+        }
+        return HttpResponse.json([
+          {
+            id: 'preset-zip3',
+            name: 'ZIP3 Safe Harbor',
+            description: 'Generalize ZIP to 3 digits',
+            action: 'generalize',
+            key_name: null,
+            transform_params: { prefix_len: 3 },
+            built_in: true,
+            created_by: 'system',
+            created_at: '2026-01-01T00:00:00Z',
+            updated_at: '2026-01-01T00:00:00Z',
+          },
+          {
+            id: 'preset-dob-shift',
+            name: 'HIPAA Safe Harbor DOB Shift',
+            description: 'Consistent date shift',
+            action: 'date_shift',
+            key_name: 'patient-token-key',
+            transform_params: { max_days: 30 },
+            built_in: true,
+            created_by: 'system',
+            created_at: '2026-01-01T00:00:00Z',
+            updated_at: '2026-01-01T00:00:00Z',
+          },
+        ]);
+      }),
+    );
+
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+
+    await user.click(await screen.findByRole('button', { name: /^all columns$/i }));
+    const grid = await screen.findByTestId('policy-all-columns-grid');
+    const bulkBar = screen.getByRole('region', { name: /bulk column actions/i });
+
+    // Presets query error surfaces Retry inside AllColumnsRuleEditor's BulkColumnActionBar.
+    expect(await within(bulkBar).findByText('Could not load presets')).toBeInTheDocument();
+    failPresets = false;
+    await user.click(within(bulkBar).getByRole('button', { name: /retry/i }));
+    const bulkPresetSelect = await within(bulkBar).findByLabelText(
+      /apply preset to selected columns/i,
+    );
+
+    // Filter to patient_id across included tables (dbo.Patients and dbo.Encounters) and select both.
+    await user.type(screen.getByLabelText(/^filter columns$/i), 'patient_id');
+    await user.click(screen.getByLabelText(/included tables only/i));
+    await user.click(within(grid).getByRole('checkbox', { name: /select all visible columns/i }));
+    expect(within(bulkBar).getByText('2 selected')).toBeInTheDocument();
+
+    const bulkClassificationSelect = within(bulkBar).getByLabelText(/bulk classification/i);
+    const bulkActionSelect = within(bulkBar).getByLabelText(/bulk action/i);
+    const applyButton = within(bulkBar).getByRole('button', { name: /^apply$/i });
+
+    // Switch bulk classification to public -> ZIP3 Safe Harbor is enabled and selectable.
+    await user.selectOptions(bulkClassificationSelect, 'public');
+    const zip3Option = within(bulkPresetSelect).getByRole('option', { name: 'ZIP3 Safe Harbor' });
+    expect(zip3Option).toBeEnabled();
+    await user.selectOptions(bulkPresetSelect, (zip3Option as HTMLOptionElement).value);
+    expect(applyButton).toBeEnabled();
+
+    // Switch bulk classification to phi.direct -> active generalize preset becomes invalid:
+    // preset select is aria-invalid, alert renders, and Apply is disabled.
+    await user.selectOptions(bulkClassificationSelect, 'phi.direct');
+    expect(bulkPresetSelect).toHaveAttribute('aria-invalid', 'true');
+    expect(applyButton).toBeDisabled();
+    expect(within(bulkBar).getByRole('alert')).toHaveTextContent(
+      /blocked in lower-env: `generalize` is not allowed for phi\.direct/i,
+    );
+    expect(
+      within(bulkPresetSelect).getByRole('option', {
+        name: 'ZIP3 Safe Harbor (Blocked in lower-env)',
+      }),
+    ).toBeDisabled();
+
+    // Selecting an explicit bulk action clears bulkPresetId (and vice versa).
+    await user.selectOptions(bulkActionSelect, 'redact');
+    expect(bulkPresetSelect).toHaveValue('__unchanged__');
+    expect(bulkActionSelect).toHaveValue('redact');
+
+    // Reset classification to Keep classification and pick a valid lower-env preset.
+    await user.selectOptions(bulkClassificationSelect, '__unchanged__');
+    const dobShiftOption = within(bulkPresetSelect).getByRole('option', {
+      name: 'HIPAA Safe Harbor DOB Shift',
+    });
+    await user.selectOptions(bulkPresetSelect, (dobShiftOption as HTMLOptionElement).value);
+    expect(bulkActionSelect).toHaveValue('__unchanged__');
+    expect(applyButton).toBeEnabled();
+
+    // Apply across both tables and verify both columns updated + multi-table undo banner announces preset name.
+    await user.click(applyButton);
+    expect(within(grid).getByLabelText('Action for dbo.Patients.patient_id')).toHaveValue(
+      'date_shift',
+    );
+    expect(within(grid).getByLabelText('Action for dbo.Encounters.patient_id')).toHaveValue(
+      'date_shift',
+    );
+    expect(
+      within(grid).getByRole('button', {
+        name: /configure parameters for dbo\.Patients\.patient_id/i,
+      }),
+    ).toHaveTextContent(/patient-token-key.*±30d/i);
+    expect(
+      within(grid).getByRole('button', {
+        name: /configure parameters for dbo\.Encounters\.patient_id/i,
+      }),
+    ).toHaveTextContent(/patient-token-key.*±30d/i);
+    expect(screen.getByTestId('policy-undo-banner')).toHaveTextContent(
+      /applied preset "HIPAA Safe Harbor DOB Shift" to 2 columns across 2 tables/i,
+    );
+  });
+
+  it('archives a dirty policy via Discard draft & archive without trapping navigation even when Show archived is enabled, and restores edits on failure', async () => {
+    const user = userEvent.setup();
+    const stewardId = '00000000-0000-4000-8001-000000000002';
+    const clinicalId = '00000000-0000-4000-8008-000000000001';
+    const prodPolicyId = '00000000-0000-4000-8008-000000000003';
+
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+
+    // 1. Make an edit on bound policy Lower-Env Clinical De-ID and try Discard draft & archive -> 409 restores edits.
+    const entityInput = await screen.findByLabelText(/entity type/i);
+    await user.clear(entityInput);
+    await user.type(entityInput, 'patient_archive_fail');
+    expect(await screen.findByTestId('unsaved-changes-badge')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /^archive$/i }));
+    const boundArchiveRegion = screen.getByRole('region', {
+      name: /archive policy confirmation/i,
+    });
+    expect(within(boundArchiveRegion).getByTestId('archive-dirty-warning')).toBeInTheDocument();
+    expect(
+      within(boundArchiveRegion).queryByRole('button', { name: /confirm archive/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(boundArchiveRegion).getByRole('button', { name: /save as v4 & archive/i }),
+    ).toBeInTheDocument();
+    await user.click(
+      within(boundArchiveRegion).getByRole('button', { name: /discard draft & archive/i }),
+    );
+
+    expect(await within(boundArchiveRegion).findByRole('alert')).toHaveTextContent(
+      /clinical-lowerenv-to-clickhouse/i,
+    );
+    // Edits are restored so the author does not lose work on archive failure.
+    expect(screen.getByTestId('unsaved-changes-badge')).toBeInTheDocument();
+    expect(loadPolicyDraft(stewardId, clinicalId)).not.toBeNull();
+
+    // Discard edits cleanly so we can switch to the unbound policy.
+    await user.click(screen.getByRole('button', { name: /^discard draft$/i }));
+    expect(screen.queryByTestId('unsaved-changes-badge')).not.toBeInTheDocument();
+
+    // 2. Enable Show archived, switch to unbound Analytics Prod Export, make it dirty, and Discard draft & archive.
+    const sidebar = screen.getByRole('complementary', { name: /^policies$/i });
+    await user.click(within(sidebar).getByRole('switch', { name: /show archived/i }));
+    await user.click(within(sidebar).getByRole('button', { name: /analytics prod export/i }));
+    await screen.findByRole('heading', { name: 'Analytics Prod Export' });
+
+    const prodEntity = await screen.findByLabelText(/entity type/i);
+    await user.clear(prodEntity);
+    await user.type(prodEntity, 'encounter_dirty');
+    expect(await screen.findByTestId('unsaved-changes-badge')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /^archive$/i }));
+    const prodArchiveRegion = screen.getByRole('region', {
+      name: /archive policy confirmation/i,
+    });
+    await user.click(
+      within(prodArchiveRegion).getByRole('button', { name: /discard draft & archive/i }),
+    );
+
+    expect(await screen.findByTestId('policy-archived-banner')).toBeInTheDocument();
+    expect(screen.queryByTestId('unsaved-changes-badge')).not.toBeInTheDocument();
+    expect(loadPolicyDraft(stewardId, prodPolicyId)).toBeNull();
+
+    // Switching away must NOT open the dirty navigation guard modal.
+    await user.click(within(sidebar).getByRole('button', { name: /lower-env clinical de-id/i }));
+    expect(
+      await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole('dialog', { name: /unsaved policy changes/i }),
+    ).not.toBeInTheDocument();
+  });
+
+  it('archives a dirty policy via Save as vN & archive and aborts archive if save fails', async () => {
+    const user = userEvent.setup();
+    const stewardId = '00000000-0000-4000-8001-000000000002';
+    const prodPolicyId = '00000000-0000-4000-8008-000000000003';
+
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+
+    const sidebar = screen.getByRole('complementary', { name: /^policies$/i });
+    await user.click(within(sidebar).getByRole('button', { name: /analytics prod export/i }));
+    await screen.findByRole('heading', { name: 'Analytics Prod Export' });
+
+    const prodEntity = await screen.findByLabelText(/entity type/i);
+    await user.clear(prodEntity);
+    await user.type(prodEntity, 'encounter_saved_before_archive');
+    expect(await screen.findByTestId('unsaved-changes-badge')).toBeInTheDocument();
+
+    // 1. If saving the version fails, archive must be aborted and error shown inline.
+    let archiveCalled = false;
+    server.use(
+      http.post(
+        `${API_BASE}/policies/${prodPolicyId}/versions`,
+        () =>
+          HttpResponse.json(
+            { error: { code: 'VALIDATION_ERROR', message: 'simulated version save failure' } },
+            { status: 422 },
+          ),
+        { once: true },
+      ),
+      http.post(`${API_BASE}/policies/${prodPolicyId}/archive`, () => {
+        archiveCalled = true;
+        return HttpResponse.json({ error: 'should not be called' }, { status: 500 });
+      }),
+    );
+
+    await user.click(screen.getByRole('button', { name: /^archive$/i }));
+    const archiveRegion = screen.getByRole('region', { name: /archive policy confirmation/i });
+    await user.click(within(archiveRegion).getByRole('button', { name: /save as v2 & archive/i }));
+    expect(await within(archiveRegion).findByRole('alert')).toHaveTextContent(
+      /simulated version save failure/i,
+    );
+    expect(archiveCalled).toBe(false);
+    expect(screen.getByTestId('unsaved-changes-badge')).toBeInTheDocument();
+
+    // 2. Restore normal handlers and retry Save as v2 & archive -> persists v2 and archives cleanly.
+    server.resetHandlers();
+    await user.click(within(archiveRegion).getByRole('button', { name: /save as v2 & archive/i }));
+
+    await waitFor(() => {
+      expect(
+        within(sidebar).queryByRole('button', { name: /analytics prod export/i }),
+      ).not.toBeInTheDocument();
+    });
+    expect(screen.getByTestId('policy-status-region')).toHaveTextContent(
+      'Saved v2 and archived policy "Analytics Prod Export".',
+    );
+    expect(loadPolicyDraft(stewardId, prodPolicyId)).toBeNull();
+  });
+
+  it('ignores and purges stale sessionStorage drafts when reopening an archived policy', async () => {
+    const user = userEvent.setup();
+    const stewardId = '00000000-0000-4000-8001-000000000002';
+    const archivedPolicyId = '44444444-4444-4444-4444-444444444404';
+
+    savePolicyDraft(stewardId, {
+      policyId: archivedPolicyId,
+      policyName: 'Legacy Billing Masking',
+      baseVersionId: 'ver-stale',
+      baseVersionNumber: 1,
+      draft: {
+        tables: [
+          {
+            schema_name: 'dbo',
+            table_name: 'Patients',
+            columns: [{ column: 'mrn', action: 'tokenize', classification: 'phi.direct' }],
+            rows: [],
+          },
+        ],
+      },
+      updatedAt: '2026-12-20T10:00:00Z',
+    });
+    expect(loadPolicyDraft(stewardId, archivedPolicyId)).not.toBeNull();
+
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+
+    const sidebar = screen.getByRole('complementary', { name: /^policies$/i });
+    await user.click(within(sidebar).getByRole('switch', { name: /show archived/i }));
+    await user.click(
+      await within(sidebar).findByRole('button', { name: /legacy billing masking/i }),
+    );
+
+    expect(
+      await screen.findByRole('heading', { name: 'Legacy Billing Masking' }),
+    ).toBeInTheDocument();
+    expect(screen.getByTestId('policy-archived-banner')).toBeInTheDocument();
+    expect(screen.queryByTestId('unsaved-changes-badge')).not.toBeInTheDocument();
+    await waitFor(() => {
+      expect(loadPolicyDraft(stewardId, archivedPolicyId)).toBeNull();
+    });
+
+    // Switching back to another policy must not trigger a dirty guard modal.
+    await user.click(within(sidebar).getByRole('button', { name: /lower-env clinical de-id/i }));
+    expect(
+      await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole('dialog', { name: /unsaved policy changes/i }),
+    ).not.toBeInTheDocument();
+  });
+
+  it('clones a dirty policy with Carry unsaved edits to clone as draft using copy_rules: false and transfers the draft cleanly', async () => {
+    const user = userEvent.setup();
+    const stewardId = '00000000-0000-4000-8001-000000000002';
+    const clinicalId = '00000000-0000-4000-8008-000000000001';
+
+    let capturedCloneBody: Record<string, unknown> | null = null;
+    server.use(
+      http.post(`${API_BASE}/policies/${clinicalId}/clone`, async ({ request }) => {
+        capturedCloneBody = (await request.clone().json()) as Record<string, unknown>;
+        return undefined;
+      }),
+    );
+
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+
+    const entityInput = await screen.findByLabelText(/entity type/i);
+    await user.clear(entityInput);
+    await user.type(entityInput, 'patient_carried');
+    expect(await screen.findByTestId('unsaved-changes-badge')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /^clone$/i }));
+    const form = screen.getByRole('form', { name: /clone policy/i });
+    const disposition = within(form).getByTestId('clone-draft-disposition');
+    expect(within(disposition).getByText(/you have unsaved draft edits/i)).toBeInTheDocument();
+    expect(
+      within(disposition).getByRole('radio', { name: /carry unsaved edits to clone as draft/i }),
+    ).toBeChecked();
+
+    const nameInput = within(form).getByLabelText(/^new policy name$/i);
+    await user.clear(nameInput);
+    await user.type(nameInput, 'Clinical Carried Clone');
+    await user.click(within(form).getByRole('button', { name: /^create clone$/i }));
+
+    // Navigates directly to the new clone with NO dirty guard modal.
+    expect(
+      await screen.findByRole('heading', { name: 'Clinical Carried Clone' }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole('dialog', { name: /unsaved policy changes/i }),
+    ).not.toBeInTheDocument();
+    expect(capturedCloneBody).toMatchObject({
+      name: 'Clinical Carried Clone',
+      copy_rules: false,
+    });
+
+    // Source policy draft is cleared; cloned policy opens with transferred edits ready to save as v1.
+    expect(loadPolicyDraft(stewardId, clinicalId)).toBeNull();
+    expect(screen.getByTestId('unsaved-changes-badge')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /save as v1 \(draft\)/i })).toBeEnabled();
+    expect(await screen.findByLabelText(/entity type/i)).toHaveValue('patient_carried');
+  });
+
+  it('clones a dirty policy with Save as vN first, then clone vN and aborts clone if save fails', async () => {
+    const user = userEvent.setup();
+    const stewardId = '00000000-0000-4000-8001-000000000002';
+    const clinicalId = '00000000-0000-4000-8008-000000000001';
+
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+
+    const entityInput = await screen.findByLabelText(/entity type/i);
+    await user.clear(entityInput);
+    await user.type(entityInput, 'patient_save_first');
+    expect(await screen.findByTestId('unsaved-changes-badge')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /^clone$/i }));
+    const form = screen.getByRole('form', { name: /clone policy/i });
+    await user.click(within(form).getByRole('radio', { name: /save as v4 first, then clone v4/i }));
+    const nameInput = within(form).getByLabelText(/^new policy name$/i);
+    await user.clear(nameInput);
+    await user.type(nameInput, 'Clinical Saved V4 Clone');
+
+    // 1. Fail the version save -> clone must not fire and error renders inline.
+    let cloneCalled = false;
+    server.use(
+      http.post(
+        `${API_BASE}/policies/${clinicalId}/versions`,
+        () =>
+          HttpResponse.json(
+            { error: { code: 'VALIDATION_ERROR', message: 'simulated v4 validation error' } },
+            { status: 422 },
+          ),
+        { once: true },
+      ),
+      http.post(`${API_BASE}/policies/${clinicalId}/clone`, () => {
+        cloneCalled = true;
+        return HttpResponse.json({ error: 'should not be called' }, { status: 500 });
+      }),
+    );
+
+    await user.click(within(form).getByRole('button', { name: /^create clone$/i }));
+    expect(await within(form).findByRole('alert')).toHaveTextContent(
+      /simulated v4 validation error/i,
+    );
+    expect(cloneCalled).toBe(false);
+
+    // 2. Restore handlers and retry -> saves v4, clones v4, navigates cleanly.
+    server.resetHandlers();
+    await user.click(within(form).getByRole('button', { name: /^create clone$/i }));
+
+    expect(
+      await screen.findByRole('heading', { name: 'Clinical Saved V4 Clone' }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole('dialog', { name: /unsaved policy changes/i }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByTestId('policy-status-region')).toHaveTextContent(
+      'Saved v4 and cloned policy "Clinical Saved V4 Clone" with draft v1 rules.',
+    );
+    expect(loadPolicyDraft(stewardId, clinicalId)).toBeNull();
+    expect(await screen.findByLabelText(/entity type/i)).toHaveValue('patient_save_first');
+  });
+
+  it('clones a dirty policy with Clone saved vN and keep edits here without navigating or firing the dirty guard', async () => {
+    const user = userEvent.setup();
+
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+
+    const entityInput = await screen.findByLabelText(/entity type/i);
+    await user.clear(entityInput);
+    await user.type(entityInput, 'patient_keep_here');
+    expect(await screen.findByTestId('unsaved-changes-badge')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /^clone$/i }));
+    const form = screen.getByRole('form', { name: /clone policy/i });
+    await user.click(
+      within(form).getByRole('radio', { name: /clone saved v3 and keep edits here/i }),
+    );
+    const nameInput = within(form).getByLabelText(/^new policy name$/i);
+    await user.clear(nameInput);
+    await user.type(nameInput, 'Clinical Saved V3 Branch');
+    await user.click(within(form).getByRole('button', { name: /^create clone$/i }));
+
+    // Author remains on Lower-Env Clinical De-ID with edits intact and no dirty guard dialog.
+    const statusRegion = screen.getByTestId('policy-status-region');
+    await waitFor(() => {
+      expect(statusRegion).toHaveTextContent(/cloned policy "Clinical Saved V3 Branch"/i);
+    });
+    expect(
+      screen.queryByRole('dialog', { name: /unsaved policy changes/i }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'Lower-Env Clinical De-ID' })).toBeInTheDocument();
+    expect(screen.getByTestId('unsaved-changes-badge')).toBeInTheDocument();
+    expect(screen.getByLabelText(/entity type/i)).toHaveValue('patient_keep_here');
+
+    // Status banner provides an "Open <cloned.name>" action button.
+    expect(
+      screen.getByRole('button', { name: 'Open Clinical Saved V3 Branch' }),
+    ).toBeInTheDocument();
   });
 });
 

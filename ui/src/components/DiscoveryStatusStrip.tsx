@@ -155,7 +155,8 @@ export function DiscoveryStatusStrip({
               pendingLabel="Cancelling…"
               onClick={onCancel}
               icon={<X className="h-3 w-3" aria-hidden="true" />}
-              className="rounded-full px-2.5 py-1 text-xs font-semibold whitespace-nowrap shrink-0"
+              size="sm"
+              className="whitespace-nowrap shrink-0"
             >
               Cancel Scan
             </ActionButton>
@@ -181,7 +182,8 @@ export function DiscoveryStatusStrip({
               pendingLabel="Cancelling…"
               onClick={onCancel}
               icon={<X className="h-3 w-3" aria-hidden="true" />}
-              className="rounded-full px-2.5 py-1 text-xs font-semibold whitespace-nowrap shrink-0"
+              size="sm"
+              className="whitespace-nowrap shrink-0"
             >
               Cancel Scan
             </ActionButton>
@@ -213,7 +215,8 @@ export function DiscoveryStatusStrip({
             pendingLabel="Cancelling…"
             onClick={onCancel}
             icon={<X className="h-3 w-3" aria-hidden="true" />}
-            className="rounded-full px-2.5 py-1 text-xs font-semibold whitespace-nowrap shrink-0"
+            size="sm"
+            className="whitespace-nowrap shrink-0"
           >
             Cancel Scan
           </ActionButton>
@@ -236,7 +239,8 @@ export function DiscoveryStatusStrip({
             pendingLabel="Starting…"
             onClick={onRetry}
             icon={<RefreshCw className="h-3 w-3" aria-hidden="true" />}
-            className="rounded-full px-2.5 py-1 text-xs font-semibold whitespace-nowrap shrink-0"
+            size="sm"
+            className="whitespace-nowrap shrink-0"
           >
             Scan Again
           </ActionButton>
@@ -332,7 +336,8 @@ export function DiscoveryStatusStrip({
               pendingLabel="Retrying…"
               onClick={onRetry}
               icon={<RefreshCw className="h-3 w-3" aria-hidden="true" />}
-              className="rounded-full px-2.5 py-1 text-xs font-semibold whitespace-nowrap shrink-0"
+              size="sm"
+              className="whitespace-nowrap shrink-0"
             >
               Retry Scan
             </ActionButton>

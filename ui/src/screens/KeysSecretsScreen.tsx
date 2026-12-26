@@ -28,7 +28,9 @@ import {
   Select,
   TextInput,
   focusFieldById,
+  Heading,
 } from '../components/FormControls';
+import { KekMetadataStatus } from '../components/KekMetadataStatus';
 import { LiveStatusRegion } from '../components/LiveStatusRegion';
 import { ModalDialog } from '../components/ModalDialog';
 import { PermissionNotice } from '../components/PermissionNotice';
@@ -145,6 +147,11 @@ interface KeysFilterParams {
   unused?: KeysUnusedParam;
 }
 
+type ActiveSecretModal =
+  | { kind: 'edit'; secretId: string; fallbackName: string }
+  | { kind: 'rotate'; secretId: string; fallbackName: string }
+  | { kind: 'delete'; secretId: string; fallbackName: string };
+
 export interface KeysSecretsScreenProps {
   selectedTab?: KeysTab | null;
   onSelectTab?: (tab: KeysTab) => void;
@@ -198,24 +205,31 @@ export function KeysSecretsScreen({
   const canViewPqcKeys = canReadKeys || canManageKeys || hasPermission('audit:read');
 
   const availableTabs = useMemo<TabItem<KeysTab>[]>(() => {
-    const tabs: TabItem<KeysTab>[] = [{ id: 'secrets', label: 'Secrets & Tokenization' }];
+    const tabs: TabItem<KeysTab>[] = [];
+    if (canReadKeys) {
+      tabs.push({ id: 'secrets', label: 'Secrets & Tokenization' });
+    }
     if (canViewPqcKeys) {
       tabs.push({ id: 'pqc', label: 'Post-Quantum Keys' });
     }
     return tabs;
-  }, [canViewPqcKeys]);
+  }, [canReadKeys, canViewPqcKeys]);
 
   const defaultTab: KeysTab = !canReadKeys && canViewPqcKeys ? 'pqc' : 'secrets';
   const [localTab, setLocalTab] = useState<KeysTab | null>(routeTab);
-  const requestedTab = onSelectTab ? (routeTab ?? localTab) : localTab;
+  const inferredTab: KeysTab | null = selectedSecretId ? 'secrets' : null;
+  const requestedTab = onSelectTab ? (routeTab ?? inferredTab) : (localTab ?? inferredTab);
   const activeTab: KeysTab =
     requestedTab && availableTabs.some((t) => t.id === requestedTab) ? requestedTab : defaultTab;
 
   const handleSelectTab = (nextTab: KeysTab) => {
     if (nextTab === activeTab) return;
     const apply = () => {
-      setLocalTab(nextTab);
-      onSelectTab?.(nextTab);
+      if (onSelectTab) {
+        onSelectTab(nextTab);
+      } else {
+        setLocalTab(nextTab);
+      }
     };
     if (onRequestNavigation) {
       onRequestNavigation(apply);
@@ -285,15 +299,19 @@ export function KeysSecretsScreen({
     }
   }, [armFilterClearFocus, onUpdateFilterParams, selectedSecretId]);
 
+  const keysData = keysQuery.data;
+  const secrets = useMemo(
+    () => [...(keysData ?? [])].sort((a, b) => a.name.localeCompare(b.name)),
+    [keysData],
+  );
+
   const [createOpen, setCreateOpen] = useState(false);
   const [createDefaultPurpose, setCreateDefaultPurpose] =
     useState<SecretPurposeValue>('tokenization');
 
-  const [editingSecret, setEditingSecret] = useState<SecretRef | null>(null);
-  const [deletingSecret, setDeletingSecret] = useState<SecretRef | null>(null);
+  const [activeModal, setActiveModal] = useState<ActiveSecretModal | null>(null);
   const [deleteError, setDeleteError] = useState<string | null>(null);
 
-  const [rotatingSecret, setRotatingSecret] = useState<SecretRef | null>(null);
   const [rotateKekId, setRotateKekId] = useState('');
   const [rotateKekIdTouched, setRotateKekIdTouched] = useState(false);
   const [rotateReason, setRotateReason] = useState('');
@@ -302,7 +320,19 @@ export function KeysSecretsScreen({
     reason?: string;
   }>({});
   const [rotateError, setRotateError] = useState<string | null>(null);
-  const rotateKeyMetadata = useKeyMetadata(rotatingSecret !== null);
+
+  const activeModalSecret = useMemo(
+    () => (activeModal ? (secrets.find((s) => s.id === activeModal.secretId) ?? null) : null),
+    [activeModal, secrets],
+  );
+  const isEditModalOpen = activeModal?.kind === 'edit';
+  const isRotateModalOpen = activeModal?.kind === 'rotate';
+  const isDeleteModalOpen = activeModal?.kind === 'delete';
+  const editingSecret = isEditModalOpen ? activeModalSecret : null;
+  const rotatingSecret = isRotateModalOpen ? activeModalSecret : null;
+  const deletingSecret = isDeleteModalOpen ? activeModalSecret : null;
+
+  const rotateKeyMetadata = useKeyMetadata(isRotateModalOpen && rotatingSecret !== null);
   const activeKekId = rotateKeyMetadata.data?.active_kek_id ?? '';
   const displayedRotateKekId = rotateKekIdTouched
     ? rotateKekId
@@ -332,28 +362,33 @@ export function KeysSecretsScreen({
   );
 
   const closeEditModal = useCallback(() => {
-    setEditingSecret(null);
+    setActiveModal((prev) => (prev?.kind === 'edit' ? null : prev));
   }, []);
 
+  const openEditModal = (secret: SecretRef) => {
+    setActiveModal({ kind: 'edit', secretId: secret.id, fallbackName: secret.name });
+  };
+
   const closeDeleteModal = useCallback(() => {
-    setDeletingSecret(null);
+    setActiveModal((prev) => (prev?.kind === 'delete' ? null : prev));
     setDeleteError(null);
   }, []);
 
   const openDeleteModal = (secret: SecretRef) => {
-    setDeletingSecret(secret);
+    setActiveModal({ kind: 'delete', secretId: secret.id, fallbackName: secret.name });
     setDeleteError(null);
   };
 
   const handleDeleteConfirm = () => {
     if (!deletingSecret) return;
+    const targetSecret = deletingSecret;
     setDeleteError(null);
-    deleteKey.mutate(deletingSecret.id, {
+    deleteKey.mutate(targetSecret.id, {
       onSuccess: () => {
         deleteRestoreTriggerFocusRef.current = false;
         setCreatedSecretBanner(null);
-        setStatusMessage(`Deleted "${deletingSecret.name}".`);
-        setDeletingSecret(null);
+        setStatusMessage(`Deleted "${targetSecret.name}".`);
+        setActiveModal(null);
         keysHeadingRef.current?.focus();
       },
       onError: (err) => setDeleteError(errorMessage(err)),
@@ -361,11 +396,11 @@ export function KeysSecretsScreen({
   };
 
   const closeRotateModal = useCallback(() => {
-    setRotatingSecret(null);
+    setActiveModal((prev) => (prev?.kind === 'rotate' ? null : prev));
   }, []);
 
   const openRotateModal = (secret: SecretRef) => {
-    setRotatingSecret(secret);
+    setActiveModal({ kind: 'rotate', secretId: secret.id, fallbackName: secret.name });
     setRotateKekId('');
     setRotateKekIdTouched(false);
     setRotateReason('');
@@ -406,18 +441,12 @@ export function KeysSecretsScreen({
           setStatusMessage(
             `Rotated "${updated.name}" to v${updated.version} under KEK ${updated.kek_id}.`,
           );
-          setRotatingSecret(null);
+          setActiveModal(null);
         },
         onError: (err) => setRotateError(errorMessage(err)),
       },
     );
   };
-
-  const keysData = keysQuery.data;
-  const secrets = useMemo(
-    () => [...(keysData ?? [])].sort((a, b) => a.name.localeCompare(b.name)),
-    [keysData],
-  );
 
   const purposeOptions = useMemo(() => {
     const seen = new Set<string>(KNOWN_SECRET_PURPOSES);
@@ -495,6 +524,7 @@ export function KeysSecretsScreen({
       lastScrolledSecretIdRef.current = null;
       return;
     }
+    if (activeTab !== 'secrets') return;
     if (lastScrolledSecretIdRef.current === selectedSecretId) return;
     const rowEl = rowRefs.current.get(selectedSecretId);
     if (rowEl) {
@@ -503,7 +533,7 @@ export function KeysSecretsScreen({
         rowEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
       }
     }
-  }, [selectedSecretId, filteredSecrets]);
+  }, [activeTab, selectedSecretId, filteredSecrets]);
 
   const secretsPanel = (
     <div className="space-y-6">
@@ -515,9 +545,9 @@ export function KeysSecretsScreen({
           <div className="flex items-start gap-3">
             <ShieldAlert className="h-5 w-5 text-amber-700 shrink-0 mt-0.5" aria-hidden="true" />
             <div className="space-y-1">
-              <h2 id="keys-denied-heading" className="text-base font-semibold text-slate-900">
+              <Heading level="section" id="keys-denied-heading">
                 Key Metadata Access Restricted
-              </h2>
+              </Heading>
               <p role="note" className="text-sm text-slate-600">
                 Inspecting envelope-encrypted key metadata requires the{' '}
                 <code className="font-mono text-xs">keys:read</code> permission (Approver or Admin
@@ -562,14 +592,15 @@ export function KeysSecretsScreen({
               <div className="flex items-center gap-2.5 min-w-0">
                 <KeyRound className="h-5 w-5 text-indigo-600 shrink-0" aria-hidden="true" />
                 <div className="min-w-0">
-                  <h2
+                  <Heading
+                    level="section"
                     id="keys-heading"
                     ref={keysHeadingRef}
                     tabIndex={-1}
-                    className="text-base font-semibold text-slate-900 focus-ring-visible"
+                    className="focus-ring-visible"
                   >
                     Envelope-Encrypted Keys &amp; Secrets
-                  </h2>
+                  </Heading>
                   <p className="text-xs text-slate-500">
                     Metadata references only (ADR 0008). Secret plaintext is never returned or
                     logged.
@@ -586,7 +617,7 @@ export function KeysSecretsScreen({
                     setCreateDefaultPurpose('tokenization');
                     setCreateOpen(true);
                   }}
-                  className="rounded-full px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
+                  className="whitespace-nowrap shrink-0"
                 >
                   New Key / Secret
                 </ActionButton>
@@ -700,7 +731,8 @@ export function KeysSecretsScreen({
                   <OutlinedButton
                     tone="primary"
                     onClick={handleClearFilters}
-                    className="rounded-full px-3 py-1 text-xs font-semibold whitespace-nowrap"
+                    size="sm"
+                    className="whitespace-nowrap"
                   >
                     Show secret
                   </OutlinedButton>
@@ -851,9 +883,10 @@ export function KeysSecretsScreen({
                                 <OutlinedButton
                                   disabled={!canManageKeys}
                                   disabledReason="Editing keys and secrets requires the Admin role."
-                                  onClick={() => setEditingSecret(secret)}
+                                  onClick={() => openEditModal(secret)}
                                   aria-label={`Edit secret ${secret.name}`}
-                                  className="inline-flex items-center gap-1 rounded-full px-2 py-1 text-[11px] font-semibold whitespace-nowrap"
+                                  size="sm"
+                                  className="whitespace-nowrap"
                                 >
                                   <Pencil className="h-3 w-3" aria-hidden="true" />
                                   Edit
@@ -863,7 +896,8 @@ export function KeysSecretsScreen({
                                   disabledReason="Rotating keys requires the Admin role."
                                   onClick={() => openRotateModal(secret)}
                                   aria-label={`Rotate key ${secret.name}`}
-                                  className="inline-flex items-center gap-1 rounded-full px-2 py-1 text-[11px] font-semibold whitespace-nowrap"
+                                  size="sm"
+                                  className="whitespace-nowrap"
                                 >
                                   <RefreshCw className="h-3 w-3" aria-hidden="true" />
                                   Rotate
@@ -873,7 +907,8 @@ export function KeysSecretsScreen({
                                   disabledReason="Deleting keys and secrets requires the Admin role."
                                   onClick={() => openDeleteModal(secret)}
                                   aria-label={`Delete secret ${secret.name}`}
-                                  className="inline-flex items-center gap-1 rounded-full border-rose-200! px-2 py-1 text-[11px] font-semibold text-rose-700! hover:bg-rose-50! whitespace-nowrap"
+                                  size="sm"
+                                  className="border-rose-200! text-rose-700! hover:bg-rose-50! whitespace-nowrap"
                                 >
                                   <Trash2 className="h-3 w-3" aria-hidden="true" />
                                   Delete
@@ -905,10 +940,12 @@ export function KeysSecretsScreen({
           />
 
           <EditSecretDialog
+            open={isEditModalOpen}
             secret={editingSecret}
+            fallbackName={isEditModalOpen ? activeModal.fallbackName : undefined}
             onClose={closeEditModal}
             onUpdated={(updated, valueUpdated) => {
-              setEditingSecret(null);
+              setActiveModal(null);
               setCreatedSecretBanner(null);
               setStatusMessage(
                 valueUpdated
@@ -919,211 +956,242 @@ export function KeysSecretsScreen({
           />
 
           <ModalDialog
-            open={rotatingSecret !== null}
+            open={isRotateModalOpen}
             onClose={closeRotateModal}
             labelledBy="rotate-key-dialog-title"
-            initialFocusRef={rotateKekInputRef}
+            initialFocusRef={rotatingSecret ? rotateKekInputRef : undefined}
             preventClose={rotateKey.isPending}
           >
-            {rotatingSecret && (
+            {isRotateModalOpen && (
               <>
                 <div className="border-b border-slate-200 px-5 py-3.5">
                   <h3 id="rotate-key-dialog-title" className="text-sm font-semibold text-slate-900">
-                    Rotate Key: <span className="font-mono">{rotatingSecret.name}</span>
+                    Rotate Key:{' '}
+                    <span className="font-mono">
+                      {rotatingSecret?.name ?? activeModal.fallbackName}
+                    </span>
                   </h3>
                   <p className="mt-0.5 text-xs text-slate-500">
-                    Current version v{rotatingSecret.version} · Purpose: {rotatingSecret.purpose}
+                    {rotatingSecret
+                      ? `Current version v${rotatingSecret.version} · Purpose: ${rotatingSecret.purpose}`
+                      : 'Secret no longer available'}
                   </p>
                 </div>
 
-                <form
-                  noValidate
-                  onSubmit={handleRotateSubmit}
-                  aria-label="Confirm key rotation"
-                  className="space-y-3.5 px-5 py-4"
-                >
-                  <div className="flex items-start gap-2.5 rounded-lg border border-indigo-200 bg-indigo-50 p-3 text-xs text-indigo-900">
-                    <Info className="h-4 w-4 text-indigo-700 shrink-0 mt-0.5" aria-hidden="true" />
-                    <div>
-                      <p className="font-semibold">DEK Re-wrap Notice</p>
-                      <p className="mt-0.5">
-                        Rotating re-wraps the DEK under the target KEK and increments the key
-                        version. The underlying key material and tokenization join continuity remain
-                        unchanged, and this action records a signed{' '}
-                        <code className="font-mono">key.rotate</code> audit log entry.
-                      </p>
+                {!rotatingSecret ? (
+                  <div className="space-y-4 px-5 py-4">
+                    <div
+                      role="alert"
+                      className="flex items-start gap-2.5 rounded-lg border border-rose-300 bg-rose-50 p-3 text-xs text-rose-900"
+                    >
+                      <AlertTriangle
+                        className="mt-0.5 h-4 w-4 shrink-0 text-rose-700"
+                        aria-hidden="true"
+                      />
+                      <div className="space-y-1">
+                        <p className="font-semibold">This secret was removed</p>
+                        <p>
+                          <span className="font-mono">{activeModal.fallbackName}</span> is no longer
+                          present on the server. Rotation is disabled—close this dialog to return to
+                          the keys list.
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="flex justify-end gap-2 pt-1">
+                      <OutlinedButton
+                        onClick={closeRotateModal}
+                        size="sm"
+                        className="hover:bg-slate-100"
+                      >
+                        Close
+                      </OutlinedButton>
+                      <ActionButton type="button" tone="primary" disabled size="sm">
+                        Confirm Rotation
+                      </ActionButton>
                     </div>
                   </div>
-
-                  <div className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-700">
-                    {(rotatingSecret.used_by ?? []).length === 0 ? (
-                      <p className="text-slate-600">
-                        No connections or sinks currently reference this secret.
-                      </p>
-                    ) : (
-                      <div className="space-y-1.5">
-                        <p className="font-medium text-slate-800">
-                          Dependent resources ({(rotatingSecret.used_by ?? []).length})
+                ) : (
+                  <form
+                    noValidate
+                    onSubmit={handleRotateSubmit}
+                    aria-label="Confirm key rotation"
+                    className="space-y-3.5 px-5 py-4"
+                  >
+                    <div className="flex items-start gap-2.5 rounded-lg border border-indigo-200 bg-indigo-50 p-3 text-xs text-indigo-900">
+                      <Info
+                        className="mt-0.5 h-4 w-4 shrink-0 text-indigo-700"
+                        aria-hidden="true"
+                      />
+                      <div>
+                        <p className="font-semibold">DEK Re-wrap Notice</p>
+                        <p className="mt-0.5">
+                          Rotating re-wraps the DEK under the target KEK and increments the key
+                          version. The underlying key material and tokenization join continuity
+                          remain unchanged, and this action records a signed{' '}
+                          <code className="font-mono">key.rotate</code> audit log entry.
                         </p>
-                        <div className="flex flex-wrap gap-1.5">
-                          {(rotatingSecret.used_by ?? []).map((usage) => (
-                            <UsageChip
-                              key={`${usage.resource_kind}:${usage.resource_id}`}
-                              usage={usage}
-                              onNavigate={onNavigate}
-                              onBeforeNavigate={closeRotateModal}
-                            />
-                          ))}
-                        </div>
                       </div>
-                    )}
-                  </div>
+                    </div>
 
-                  <div className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <dl className="flex flex-wrap items-center gap-x-4 gap-y-1">
-                        <div>
-                          <dt className="text-[11px] text-slate-500">Current KEK</dt>
-                          <dd className="font-mono font-medium text-slate-900 break-all">
-                            {rotatingSecret.kek_id}
-                          </dd>
-                        </div>
-                        <div>
-                          <dt className="text-[11px] text-slate-500">Server active KEK</dt>
-                          <dd className="font-mono font-medium text-slate-900 break-all">
-                            {activeKekId ||
-                              (rotateKeyMetadata.isLoading ? 'Loading…' : 'Unavailable')}
-                          </dd>
-                        </div>
-                      </dl>
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        {activeKekId && (
-                          <span
-                            className={`inline-flex rounded-full border px-2 py-0.5 text-[11px] font-medium whitespace-nowrap ${
-                              rotatingSecret.kek_id === activeKekId
-                                ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
-                                : 'border-indigo-200 bg-indigo-50 text-indigo-800'
-                            }`}
-                          >
-                            {rotatingSecret.kek_id === activeKekId
-                              ? 'Already on active KEK'
-                              : 'Active KEK available'}
+                    <div className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-700">
+                      {(rotatingSecret.used_by ?? []).length === 0 ? (
+                        <div className="flex items-center justify-between gap-2">
+                          <p className="text-slate-600">
+                            No connections or sinks currently reference this secret.
+                          </p>
+                          <span className="inline-flex shrink-0 items-center gap-1 text-[11px] font-medium text-slate-500">
+                            <span
+                              className="h-1.5 w-1.5 rounded-full bg-indigo-600"
+                              aria-hidden="true"
+                            />
+                            Live synced
                           </span>
-                        )}
-                        {showUseActiveKek && (
-                          <OutlinedButton
-                            tone="primary"
-                            onClick={() => {
+                        </div>
+                      ) : (
+                        <div className="space-y-1.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <p className="font-medium text-slate-800">
+                              Dependent resources ({(rotatingSecret.used_by ?? []).length})
+                            </p>
+                            <span className="inline-flex shrink-0 items-center gap-1 text-[11px] font-medium text-slate-500">
+                              <span
+                                className="h-1.5 w-1.5 rounded-full bg-indigo-600"
+                                aria-hidden="true"
+                              />
+                              Live synced
+                            </span>
+                          </div>
+                          <div className="flex flex-wrap gap-1.5">
+                            {(rotatingSecret.used_by ?? []).map((usage) => (
+                              <UsageChip
+                                key={`${usage.resource_kind}:${usage.resource_id}`}
+                                usage={usage}
+                                onNavigate={onNavigate}
+                                onBeforeNavigate={closeRotateModal}
+                              />
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+
+                    <KekMetadataStatus
+                      variant="rotate"
+                      currentKekId={rotatingSecret.kek_id}
+                      activeKekId={activeKekId}
+                      isLoading={rotateKeyMetadata.isLoading}
+                      isError={rotateKeyMetadata.isError}
+                      isFetching={rotateKeyMetadata.isFetching}
+                      error={rotateKeyMetadata.error}
+                      showUseActiveKek={showUseActiveKek}
+                      onRetry={() => void rotateKeyMetadata.refetch()}
+                      onUseActiveKek={() => {
+                        setRotateKekIdTouched(true);
+                        setRotateKekId(activeKekId);
+                        if (rotateFieldErrors.kekId) {
+                          setRotateFieldErrors((prev) => ({ ...prev, kekId: undefined }));
+                        }
+                        rotateKekInputRef.current?.focus();
+                      }}
+                    />
+
+                    <div>
+                      <FormField
+                        id="rotate-kek-id"
+                        label="Target KEK ID"
+                        error={rotateFieldErrors.kekId}
+                        extraDescribedBy={isSameKekRotation ? 'rotate-kek-same-caution' : undefined}
+                      >
+                        {(controlProps) => (
+                          <TextInput
+                            ref={rotateKekInputRef}
+                            {...controlProps}
+                            type="text"
+                            required
+                            value={displayedRotateKekId}
+                            onChange={(e) => {
                               setRotateKekIdTouched(true);
-                              setRotateKekId(activeKekId);
+                              setRotateKekId(e.target.value);
                               if (rotateFieldErrors.kekId) {
                                 setRotateFieldErrors((prev) => ({ ...prev, kekId: undefined }));
                               }
-                              rotateKekInputRef.current?.focus();
                             }}
-                            className="rounded-full px-2.5 py-0.5 text-[11px] font-semibold whitespace-nowrap"
-                          >
-                            Use active KEK
-                          </OutlinedButton>
+                            placeholder={activeKekId || 'Server active KEK'}
+                            className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+                          />
                         )}
-                      </div>
+                      </FormField>
+                      {isSameKekRotation && (
+                        <p
+                          id="rotate-kek-same-caution"
+                          className="mt-1.5 flex items-start gap-1.5 rounded-md border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-xs text-amber-900"
+                        >
+                          <AlertTriangle
+                            className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700"
+                            aria-hidden="true"
+                          />
+                          <span>
+                            Target KEK matches the current KEK (
+                            <span className="font-mono">{rotatingSecret.kek_id}</span>). Submitting
+                            will increment the key version without changing the wrapping key.
+                          </span>
+                        </p>
+                      )}
                     </div>
-                  </div>
 
-                  <div>
                     <FormField
-                      id="rotate-kek-id"
-                      label="Target KEK ID"
-                      error={rotateFieldErrors.kekId}
-                      extraDescribedBy={isSameKekRotation ? 'rotate-kek-same-caution' : undefined}
+                      id="rotate-reason"
+                      label="Rotation Reason (audited)"
+                      error={rotateFieldErrors.reason}
                     >
                       {(controlProps) => (
                         <TextInput
-                          ref={rotateKekInputRef}
                           {...controlProps}
                           type="text"
                           required
-                          value={displayedRotateKekId}
+                          value={rotateReason}
                           onChange={(e) => {
-                            setRotateKekIdTouched(true);
-                            setRotateKekId(e.target.value);
-                            if (rotateFieldErrors.kekId) {
-                              setRotateFieldErrors((prev) => ({ ...prev, kekId: undefined }));
+                            setRotateReason(e.target.value);
+                            if (rotateFieldErrors.reason) {
+                              setRotateFieldErrors((prev) => ({ ...prev, reason: undefined }));
                             }
                           }}
-                          placeholder={activeKekId || 'Server active KEK'}
-                          className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+                          placeholder="e.g. Scheduled annual key rotation"
+                          className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm"
                         />
                       )}
                     </FormField>
-                    {isSameKekRotation && (
-                      <p
-                        id="rotate-kek-same-caution"
-                        className="mt-1.5 flex items-start gap-1.5 rounded-md border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-xs text-amber-900"
+
+                    <FormErrorSummary error={rotateError} />
+
+                    <div className="flex justify-end gap-2 pt-1">
+                      <OutlinedButton
+                        disabled={rotateKey.isPending}
+                        onClick={closeRotateModal}
+                        size="sm"
+                        className="hover:bg-slate-100"
                       >
-                        <AlertTriangle
-                          className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700"
-                          aria-hidden="true"
-                        />
-                        <span>
-                          Target KEK matches the current KEK (
-                          <span className="font-mono">{rotatingSecret.kek_id}</span>). Submitting
-                          will increment the key version without changing the wrapping key.
-                        </span>
-                      </p>
-                    )}
-                  </div>
-
-                  <FormField
-                    id="rotate-reason"
-                    label="Rotation Reason (audited)"
-                    error={rotateFieldErrors.reason}
-                  >
-                    {(controlProps) => (
-                      <TextInput
-                        {...controlProps}
-                        type="text"
-                        required
-                        value={rotateReason}
-                        onChange={(e) => {
-                          setRotateReason(e.target.value);
-                          if (rotateFieldErrors.reason) {
-                            setRotateFieldErrors((prev) => ({ ...prev, reason: undefined }));
-                          }
-                        }}
-                        placeholder="e.g. Scheduled annual key rotation"
-                        className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm"
-                      />
-                    )}
-                  </FormField>
-
-                  <FormErrorSummary error={rotateError} />
-
-                  <div className="flex justify-end gap-2 pt-1">
-                    <OutlinedButton
-                      disabled={rotateKey.isPending}
-                      onClick={closeRotateModal}
-                      className="rounded-full px-3.5 py-1.5 text-xs font-medium hover:bg-slate-100"
-                    >
-                      Cancel
-                    </OutlinedButton>
-                    <ActionButton
-                      type="submit"
-                      tone="primary"
-                      pending={rotateKey.isPending}
-                      pendingLabel="Rotating…"
-                      className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
-                    >
-                      Confirm Rotation
-                    </ActionButton>
-                  </div>
-                </form>
+                        Cancel
+                      </OutlinedButton>
+                      <ActionButton
+                        type="submit"
+                        tone="primary"
+                        pending={rotateKey.isPending}
+                        pendingLabel="Rotating…"
+                        size="sm"
+                      >
+                        Confirm Rotation
+                      </ActionButton>
+                    </div>
+                  </form>
+                )}
               </>
             )}
           </ModalDialog>
 
           <ModalDialog
-            open={deletingSecret !== null}
+            open={isDeleteModalOpen}
             onClose={closeDeleteModal}
             labelledBy="delete-secret-dialog-title"
             initialFocusRef={deleteCancelBtnRef}
@@ -1131,22 +1199,44 @@ export function KeysSecretsScreen({
             restoreFocusRef={deleteRestoreTriggerFocusRef}
             preventClose={deleteKey.isPending}
           >
-            {deletingSecret && (
+            {isDeleteModalOpen && (
               <>
                 <div className="border-b border-slate-200 px-5 py-3.5">
                   <h3
                     id="delete-secret-dialog-title"
                     className="text-sm font-semibold text-slate-900"
                   >
-                    Delete Secret: <span className="font-mono">{deletingSecret.name}</span>
+                    Delete Secret:{' '}
+                    <span className="font-mono">
+                      {deletingSecret?.name ?? activeModal.fallbackName}
+                    </span>
                   </h3>
                   <p className="mt-0.5 text-xs text-slate-500">
-                    Current version v{deletingSecret.version} · Purpose: {deletingSecret.purpose}
+                    {deletingSecret
+                      ? `Current version v${deletingSecret.version} · Purpose: ${deletingSecret.purpose}`
+                      : 'Secret no longer available'}
                   </p>
                 </div>
 
                 <div className="space-y-4 px-5 py-4">
-                  {(deletingSecret.used_by ?? []).length > 0 ? (
+                  {!deletingSecret ? (
+                    <div
+                      role="alert"
+                      className="flex items-start gap-2.5 rounded-lg border border-rose-300 bg-rose-50 p-3 text-xs text-rose-900"
+                    >
+                      <AlertTriangle
+                        className="mt-0.5 h-4 w-4 shrink-0 text-rose-700"
+                        aria-hidden="true"
+                      />
+                      <div className="space-y-1">
+                        <p className="font-semibold">This secret was removed</p>
+                        <p>
+                          <span className="font-mono">{activeModal.fallbackName}</span> is no longer
+                          present on the server. Close this dialog to return to the keys list.
+                        </p>
+                      </div>
+                    </div>
+                  ) : (deletingSecret.used_by ?? []).length > 0 ? (
                     <div className="flex items-start gap-2.5 rounded-lg border border-rose-300 bg-rose-50 p-3 text-xs text-rose-900">
                       <AlertTriangle
                         className="h-4 w-4 text-rose-700 shrink-0 mt-0.5"
@@ -1195,21 +1285,29 @@ export function KeysSecretsScreen({
                       ref={deleteCancelBtnRef}
                       disabled={deleteKey.isPending}
                       onClick={closeDeleteModal}
-                      className="rounded-full px-3.5 py-1.5 text-xs font-medium hover:bg-slate-100"
+                      className="hover:bg-slate-100"
                     >
-                      {(deletingSecret.used_by ?? []).length > 0 ? 'Close' : 'Cancel'}
+                      {!deletingSecret || (deletingSecret.used_by ?? []).length > 0
+                        ? 'Close'
+                        : 'Cancel'}
                     </OutlinedButton>
-                    {(deletingSecret.used_by ?? []).length === 0 && (
-                      <ActionButton
-                        type="button"
-                        tone="danger"
-                        pending={deleteKey.isPending}
-                        pendingLabel="Deleting…"
-                        onClick={handleDeleteConfirm}
-                        className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
-                      >
+                    {!deletingSecret ? (
+                      <ActionButton type="button" tone="danger" disabled size="sm">
                         Delete Secret
                       </ActionButton>
+                    ) : (
+                      (deletingSecret.used_by ?? []).length === 0 && (
+                        <ActionButton
+                          type="button"
+                          tone="danger"
+                          pending={deleteKey.isPending}
+                          pendingLabel="Deleting…"
+                          onClick={handleDeleteConfirm}
+                          size="sm"
+                        >
+                          Delete Secret
+                        </ActionButton>
+                      )
                     )}
                   </div>
                 </div>
@@ -1221,9 +1319,11 @@ export function KeysSecretsScreen({
     </div>
   );
 
-  if (availableTabs.length <= 1) {
+  if (availableTabs.length === 0) {
     return secretsPanel;
   }
+
+  const showPqcOnlyNotice = !canReadKeys && canViewPqcKeys;
 
   return (
     <Tabs
@@ -1232,6 +1332,29 @@ export function KeysSecretsScreen({
       onTabChange={handleSelectTab}
       ariaLabel="Keys and secrets sections"
       className="space-y-4"
+      tabListClassName={showPqcOnlyNotice ? 'flex flex-wrap items-center gap-2' : undefined}
+      renderHeader={
+        showPqcOnlyNotice
+          ? (tabList) => (
+              <div className="flex flex-wrap items-center gap-3 border-b border-slate-200 pb-2">
+                {tabList}
+                <div
+                  role="note"
+                  className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs text-slate-600"
+                >
+                  <Info className="h-3.5 w-3.5 shrink-0 text-slate-500" aria-hidden="true" />
+                  <span>
+                    Viewing Post-Quantum Keys only. Envelope-encrypted secrets require{' '}
+                    <code className="rounded bg-slate-200/70 px-1 py-0.5 font-mono text-[11px] text-slate-800">
+                      keys:read
+                    </code>{' '}
+                    permission.
+                  </span>
+                </div>
+              </div>
+            )
+          : undefined
+      }
       renderPanel={(tabId) => {
         if (tabId === 'pqc') {
           return <PqcKeyManagementPanel onRegisterDirtyGuard={onRegisterDirtyGuard} />;

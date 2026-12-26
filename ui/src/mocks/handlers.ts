@@ -8509,6 +8509,24 @@ export const handlers: HttpHandler[] = [
           (a.column_name ?? '').localeCompare(b.column_name ?? ''),
       );
   }),
+  route('get', '/schema-changes/summary', ({ url, caller }) => {
+    requirePermission(caller, 'catalog:read');
+    const connectionId = url.searchParams.get('connection_id');
+    let unresolvedCount = 0;
+    let unresolvedBreakingCount = 0;
+    for (const change of state.schemaChanges) {
+      if (connectionId && change.connection_id !== connectionId) continue;
+      if (change.status !== 'unresolved') continue;
+      unresolvedCount += 1;
+      if (change.severity === 'breaking') {
+        unresolvedBreakingCount += 1;
+      }
+    }
+    return {
+      unresolved_count: unresolvedCount,
+      unresolved_breaking_count: unresolvedBreakingCount,
+    };
+  }),
   route('post', '/schema-changes/{id}/resolve', async ({ request, params, caller }) => {
     requirePermission(caller, 'policies:author');
     const body = await jsonBody<ResolveSchemaChangeRequest>(request);
@@ -9993,24 +10011,45 @@ export const handlers: HttpHandler[] = [
           `pipeline must reference an approved policy version (v${pv.version} is ${pv.state})`,
         );
       }
-      const rawTz = body.schedule_timezone?.trim() ?? '';
-      if (rawTz && !isValidTimeZone(rawTz)) {
-        throw badRequest(`invalid IANA timezone \`${rawTz}\``);
-      }
-      const trimmedCron = body.schedule_cron?.trim() ?? '';
+      let resolvedSchedules: PipelineScheduleEntry[] = [];
       let normalizedCron: string | null = null;
       let normalizedTimezone: string | null = null;
       let scheduleEnabled = false;
       let nextRunAt: string | null = null;
-      if (trimmedCron) {
-        normalizedTimezone = rawTz || null;
-        const validated = validateCronExpression(trimmedCron, new Date(), normalizedTimezone);
-        if (!validated.valid) {
-          throw badRequest(validated.error);
+      if (Array.isArray(body.schedules)) {
+        resolvedSchedules = resolveMockScheduleEntries(body.schedules, []);
+        const projected = projectMockSchedules(resolvedSchedules);
+        normalizedCron = projected.schedule_cron;
+        normalizedTimezone = projected.schedule_timezone;
+        scheduleEnabled = projected.schedule_enabled;
+        nextRunAt = projected.next_run_at;
+      } else {
+        const rawTz = body.schedule_timezone?.trim() ?? '';
+        if (rawTz && !isValidTimeZone(rawTz)) {
+          throw badRequest(`invalid IANA timezone \`${rawTz}\``);
         }
-        normalizedCron = validated.normalized;
-        scheduleEnabled = true;
-        nextRunAt = validated.nextRunIso;
+        const trimmedCron = body.schedule_cron?.trim() ?? '';
+        if (trimmedCron) {
+          normalizedTimezone = rawTz || null;
+          const validated = validateCronExpression(trimmedCron, new Date(), normalizedTimezone);
+          if (!validated.valid) {
+            throw badRequest(validated.error);
+          }
+          normalizedCron = validated.normalized;
+          scheduleEnabled = true;
+          nextRunAt = validated.nextRunIso;
+          resolvedSchedules = [
+            {
+              id: nextMockId(MOCK_ID_KIND.pipeline),
+              label: null,
+              cron: normalizedCron,
+              timezone: normalizedTimezone,
+              enabled: scheduleEnabled,
+              next_run_at: nextRunAt,
+              last_scheduled_at: null,
+            },
+          ];
+        }
       }
       const retryMaxAttempts = body.retry_max_attempts ?? 5;
       const retryInitialDelaySecs = body.retry_initial_delay_secs ?? 10;
@@ -10092,19 +10131,7 @@ export const handlers: HttpHandler[] = [
         schedule_enabled: scheduleEnabled,
         next_run_at: nextRunAt,
         last_scheduled_at: null,
-        schedules: normalizedCron
-          ? [
-              {
-                id: nextMockId(MOCK_ID_KIND.pipeline),
-                label: null,
-                cron: normalizedCron,
-                timezone: normalizedTimezone,
-                enabled: scheduleEnabled,
-                next_run_at: nextRunAt,
-                last_scheduled_at: null,
-              },
-            ]
-          : [],
+        schedules: resolvedSchedules,
         consecutive_failures: 0,
         first_failure_at: null,
         failure_warning_sent_at: null,

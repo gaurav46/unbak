@@ -129,12 +129,11 @@ export function QueryErrorBanner({
       {onRetry && (
         <OutlinedButton
           tone={styles.buttonTone}
+          size={compact ? 'sm' : 'md'}
           aria-disabled={isRetrying || undefined}
           aria-busy={isRetrying || undefined}
           onClick={handleRetryClick}
-          className={`inline-flex items-center gap-1.5 rounded-lg text-xs font-medium shrink-0 transition-colors ${
-            compact ? 'px-2.5 py-1' : 'px-3 py-1.5'
-          }`}
+          className="shrink-0"
         >
           <RefreshCw
             className={`h-3.5 w-3.5 ${isRetrying ? 'animate-spin' : ''}`}
