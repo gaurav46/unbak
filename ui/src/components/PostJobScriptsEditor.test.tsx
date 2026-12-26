@@ -373,4 +373,93 @@ describe('PostJobScriptsEditor', () => {
     expect(screen.getByText(/no post-job scripts configured/i)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /add script/i })).toHaveFocus();
   });
+
+  it('shows inline syntax diagnostics, highlights the error line in the gutter, and jumps textarea cursor to the offset', async () => {
+    const user = userEvent.setup();
+    const brokenSql = 'SELECT 1;\nSELECT FROM broken_table;';
+    render(<StatefulEditor initialScripts={[makeDraft({ sql: brokenSql })]} />);
+
+    expect(screen.getByTestId('sql-validation-status')).toHaveTextContent(
+      /1 syntax warning \(save still allowed\)/i,
+    );
+
+    const gutter = screen.getByTestId('sql-line-gutter');
+    const line2Marker = gutter.children[1];
+    expect(line2Marker).toHaveAttribute('data-diagnostic-severity', 'warning');
+
+    const panel = screen.getByTestId('sql-diagnostics-panel');
+    expect(panel).toHaveTextContent(/Line 2, Col \d+:/);
+
+    const textarea = screen.getByLabelText<HTMLTextAreaElement>('SQL Statements');
+    await user.click(screen.getByRole('button', { name: /jump to line/i }));
+    expect(textarea).toHaveFocus();
+    expect(textarea.selectionStart).toBeGreaterThanOrEqual('SELECT 1;\n'.length);
+    expect(textarea.selectionEnd).toBe(textarea.selectionStart);
+
+    // Syntax warnings must never block save in validatePostJobScripts.
+    expect(validatePostJobScripts([makeDraft({ sql: brokenSql })]).isValid).toBe(true);
+  });
+
+  it('supports immediate Validate SQL and Beautify formatting with malformed-SQL fallback', async () => {
+    const user = userEvent.setup();
+    render(
+      <StatefulEditor
+        initialScripts={[
+          makeDraft({ sql: 'select id, name from analytics.orders where active = true;' }),
+        ]}
+      />,
+    );
+
+    const textarea = screen.getByLabelText<HTMLTextAreaElement>('SQL Statements');
+    expect(screen.getByTestId('sql-validation-status')).toHaveTextContent('Valid SQL');
+
+    await user.click(screen.getByRole('button', { name: /beautify/i }));
+    expect(textarea.value).toBe(
+      'SELECT\n  id,\n  name\nFROM\n  analytics.orders\nWHERE\n  active = TRUE;',
+    );
+    expect(screen.getByTestId('sql-validation-status')).toHaveTextContent('Formatted SQL');
+
+    // Update to malformed SQL with unclosed string and verify Beautify preserves original SQL.
+    const malformed = "SELECT 1;\nSELECT 'unclosed";
+    fireEvent.change(textarea, { target: { value: malformed } });
+    await user.click(screen.getByRole('button', { name: /beautify/i }));
+    expect(textarea.value).toBe(malformed);
+    expect(screen.getByTestId('sql-validation-status')).toHaveTextContent(
+      /unable to format malformed sql/i,
+    );
+    expect(screen.getByTestId('sql-diagnostics-panel')).toHaveTextContent(/Line 2, Col \d+:/);
+
+    // Clicking Validate SQL runs immediate validation without waiting for debounce.
+    const unsafeSql = "SELECT 1;\nCOPY users TO '/tmp/out.csv';";
+    fireEvent.change(textarea, { target: { value: unsafeSql } });
+    await user.click(screen.getByRole('button', { name: /validate sql/i }));
+    expect(screen.getByTestId('sql-validation-status')).toHaveTextContent(/1 safety error/i);
+    expect(screen.getByTestId('sql-line-gutter').children[1]).toHaveAttribute(
+      'data-diagnostic-severity',
+      'error',
+    );
+  });
+
+  it('disables Validate SQL and Beautify buttons when the editor is disabled or SQL is empty', () => {
+    const { rerender } = render(
+      <PostJobScriptsEditor
+        idPrefix="toolbar-disabled"
+        scripts={[makeDraft({ sql: '   ' })]}
+        onChange={vi.fn()}
+      />,
+    );
+    expect(screen.getByRole('button', { name: /validate sql/i })).toBeDisabled();
+    expect(screen.getByRole('button', { name: /beautify/i })).toBeDisabled();
+
+    rerender(
+      <PostJobScriptsEditor
+        idPrefix="toolbar-disabled"
+        scripts={[makeDraft({ sql: 'SELECT 1;' })]}
+        onChange={vi.fn()}
+        disabled
+      />,
+    );
+    expect(screen.getByRole('button', { name: /validate sql/i })).toBeDisabled();
+    expect(screen.getByRole('button', { name: /beautify/i })).toBeDisabled();
+  });
 });

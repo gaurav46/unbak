@@ -26,8 +26,10 @@
     "@tanstack/react-table": "^9.3.6",
     "@tanstack/react-virtual": "^3.15.4",
     "lucide-react": "^1.95.0",
+    "node-sql-parser": "^5.4.0",
     "react": "^19.1.0",
-    "react-dom": "^19.1.0"
+    "react-dom": "^19.1.0",
+    "sql-formatter": "^15.10.1"
   },
   "devDependencies": {
     "@axe-core/playwright": "^4.14.1",
