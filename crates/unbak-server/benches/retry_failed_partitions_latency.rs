@@ -163,6 +163,7 @@ async fn run_benchmark() {
                     RetryFailedPartitionsRequest {
                         partition_ids: Some(batch),
                         additional_attempts: Some(1),
+                        reset_checkpoint: false,
                     },
                 )
                 .await
@@ -182,6 +183,7 @@ async fn run_benchmark() {
                     RetryFailedPartitionsRequest {
                         partition_ids: Some(batch),
                         additional_attempts: Some(1),
+                        reset_checkpoint: false,
                     },
                 )
                 .await
@@ -217,6 +219,7 @@ async fn run_benchmark() {
                     RetryFailedPartitionsRequest {
                         partition_ids: Some(batch),
                         additional_attempts: Some(1),
+                        reset_checkpoint: false,
                     },
                 )
                 .await

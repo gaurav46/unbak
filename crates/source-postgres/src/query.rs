@@ -217,6 +217,38 @@ impl KeyRangeFilter {
     }
 }
 
+/// Deterministic PostgreSQL `ctid` lower-bound filter (`ctid > '(block,offset)'::tid`) used to
+/// resume [`unbak_core::PartitionSpec::Streaming`] partitions mid-table without re-reading prior
+/// heap tuples.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CtidFilter {
+    /// Zero-based PostgreSQL heap block number of the last committed tuple.
+    pub block: u32,
+    /// One-based tuple offset within `block` of the last committed tuple.
+    pub offset: u16,
+}
+
+impl CtidFilter {
+    /// Construct and validate a [`CtidFilter`].
+    ///
+    /// # Errors
+    /// Returns [`PgSourceError::InvalidPartition`] if `offset == 0`.
+    pub fn new(block: u32, offset: u16) -> PgResult<Self> {
+        if offset == 0 {
+            return Err(PgSourceError::InvalidPartition {
+                reason: "ctid tuple offset must be >= 1".to_owned(),
+            });
+        }
+        Ok(Self { block, offset })
+    }
+
+    /// Render this `ctid` filter as a safe PostgreSQL `WHERE` clause fragment.
+    #[must_use]
+    pub fn to_postgres_sql(&self) -> String {
+        format!("(ctid > '({},{})'::tid)", self.block, self.offset)
+    }
+}
+
 /// Safely parsed and schema-validated row predicate ready for PostgreSQL SQL pushdown and
 /// equivalent in-memory Arrow evaluation.
 #[derive(Debug, Clone)]
@@ -455,6 +487,23 @@ pub fn build_copy_query(
     order_by: Option<&str>,
     limit: Option<usize>,
 ) -> PgResult<(CopyQuery, Option<ParsedPredicate>)> {
+    build_copy_query_with_ctid(table, selection, key_range, None, order_by, limit)
+}
+
+/// Build an injection-safe PostgreSQL `COPY (SELECT ...) TO STDOUT (FORMAT binary)` query
+/// with an optional `ctid` checkpoint lower-bound filter for streaming resumption.
+///
+/// # Errors
+/// Returns [`PgSourceError`] if any identifier, projected column, key-range column, `order_by`
+/// column, or row predicate is invalid or unknown.
+pub fn build_copy_query_with_ctid(
+    table: &TableMeta,
+    selection: &Selection,
+    key_range: Option<&KeyRangeFilter>,
+    ctid_after: Option<&CtidFilter>,
+    order_by: Option<&str>,
+    limit: Option<usize>,
+) -> PgResult<(CopyQuery, Option<ParsedPredicate>)> {
     let schema_q = quote_ident(&table.id.schema)?;
     let table_q = quote_ident(&table.id.name)?;
 
@@ -479,6 +528,10 @@ pub fn build_copy_query(
             }));
         }
         where_clauses.push(kr.to_postgres_sql()?);
+    }
+
+    if let Some(ctid) = ctid_after {
+        where_clauses.push(ctid.to_postgres_sql());
     }
 
     let parsed_predicate = if let Some(ref raw_pred) = selection.row_predicate {
@@ -511,6 +564,8 @@ pub fn build_copy_query(
         inner.push_str(" ORDER BY ");
         inner.push_str(&order_q);
         inner.push_str(" ASC");
+    } else if ctid_after.is_some() {
+        inner.push_str(" ORDER BY ctid ASC");
     }
 
     if let Some(max_rows) = limit {

@@ -464,6 +464,22 @@ WHERE id = $1
 RETURNING *;
 "#;
 
+/// Clear the saved checkpoint JSON for a single non-leased, non-completed partition so its next
+/// execution starts cleanly from row 0.
+///
+/// Parameters:
+/// - `$1`: `run_id` (`UUID`)
+/// - `$2`: `partition_id` or `id::text` (`TEXT`)
+pub const RESET_PARTITION_CHECKPOINT_SQL: &str = r#"
+UPDATE run_partitions
+SET checkpoint = NULL,
+    updated_at = now()
+WHERE run_id = $1
+  AND (partition_id = $2 OR id::text = $2)
+  AND status IN ('pending', 'failed')
+RETURNING *;
+"#;
+
 /// Idempotently complete a leased partition and persist its write manifest before releasing the
 /// lease (ADR 0010).
 ///

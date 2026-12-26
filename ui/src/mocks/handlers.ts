@@ -11914,6 +11914,9 @@ export const handlers: HttpHandler[] = [
       part.error_kind = null;
       part.error_detail = null;
       part.finished_at = null;
+      if (body.reset_checkpoint) {
+        part.checkpoint = null;
+      }
       part.max_attempts += additionalAttempts;
       if (wasFailed) {
         part.max_attempts += additionalAttempts;
@@ -11928,6 +11931,36 @@ export const handlers: HttpHandler[] = [
       parentId: run.pipeline_id ?? null,
       summary: `${caller.username} retried failed partitions on run ${run.id.slice(-8)}`,
       severity: 'info',
+    });
+    return run;
+  }),
+  route('post', '/runs/{id}/partitions/{partition_id}/reset-checkpoint', ({ params, caller }) => {
+    requirePermission(caller, 'runs:execute');
+    const run = findRun(params.id ?? '');
+    if (run.status !== 'failed' && run.status !== 'running') {
+      throw conflict(`cannot reset partition checkpoint for run in status ${run.status}`);
+    }
+    const target = (params.partition_id ?? '').trim();
+    if (!target) {
+      throw validation('partition_id must not be empty');
+    }
+    const part = run.partitions.find((p) => p.id === target || p.partition_id === target);
+    if (!part) {
+      throw notFound('run_partition', target);
+    }
+    if (part.status !== 'pending' && part.status !== 'failed') {
+      throw conflict(
+        `cannot reset checkpoint for partition ${part.partition_id} in status ${part.status}`,
+      );
+    }
+    part.checkpoint = null;
+    emitMockEvent(caller, {
+      kind: 'run_updated',
+      resourceKind: 'run',
+      resourceId: run.id,
+      parentId: run.pipeline_id ?? null,
+      summary: `${caller.username} reset checkpoint for ${part.partition_id} on run ${run.id.slice(-8)}`,
+      severity: 'warning',
     });
     return run;
   }),

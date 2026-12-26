@@ -3287,6 +3287,15 @@ pub trait MetadataStore: Send + Sync {
         req: RetryFailedPartitionsRequest,
     ) -> Result<Run>;
 
+    /// Clear the persisted checkpoint cursor on a single non-leased, non-completed partition so
+    /// its next execution starts from row 0, and append an atomic audit entry.
+    async fn reset_partition_checkpoint(
+        &self,
+        actor: &AuthUser,
+        run_id: Uuid,
+        partition_id: &str,
+    ) -> Result<Run>;
+
     /// Fetch the immutable compliance report for a committed run.
     async fn get_compliance_report(&self, run_id: Uuid) -> Result<ComplianceReport>;
 

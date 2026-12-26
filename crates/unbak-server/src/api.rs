@@ -819,6 +819,10 @@ pub fn build_router(mut state: AppState) -> Router {
         .route("/api/runs/{id}/abort", post(abort_run))
         .route("/api/runs/{id}/retry-failed", post(retry_failed_partitions))
         .route(
+            "/api/runs/{id}/partitions/{partition_id}/reset-checkpoint",
+            post(reset_partition_checkpoint),
+        )
+        .route(
             "/api/runs/{id}/compliance-report",
             get(get_compliance_report),
         )
@@ -4859,6 +4863,34 @@ async fn retry_failed_partitions(
         ),
         None,
         EventSeverity::Info,
+    );
+    Ok(Json(run))
+}
+
+async fn reset_partition_checkpoint(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath((run_id, partition_id)): ApiPath<(Uuid, String)>,
+) -> Result<Json<Run>> {
+    user.require_permission(Permission::RunsExecute)?;
+    let run = state
+        .store
+        .reset_partition_checkpoint(&user, run_id, &partition_id)
+        .await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::RunUpdated,
+        "run",
+        run.id.to_string(),
+        run.pipeline_id.map(|id| id.to_string()),
+        format!(
+            "{} reset partition checkpoint on run {}",
+            user.profile.username,
+            &run.id.to_string()[..8]
+        ),
+        None,
+        EventSeverity::Warning,
     );
     Ok(Json(run))
 }

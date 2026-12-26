@@ -1814,6 +1814,30 @@ fn build_paths() -> Value {
         json!({ "post": op("retryFailedPartitions", "runs", "Retry failed partitions in place on a failed run (runs:execute)", true, json!([id_param.clone()]), Some(req_body("RetryFailedPartitionsRequest")), "200", ref_schema("Run")) }),
     );
     add(
+        "/api/runs/{id}/partitions/{partition_id}/reset-checkpoint",
+        json!({
+            "post": op(
+                "resetPartitionCheckpoint",
+                "runs",
+                "Clear the saved checkpoint cursor on a single non-leased, non-completed partition so its next attempt starts from row 0 (runs:execute)",
+                true,
+                json!([
+                    id_param.clone(),
+                    {
+                        "name": "partition_id",
+                        "in": "path",
+                        "required": true,
+                        "schema": { "type": "string" },
+                        "description": "Partition row UUID or logical partition_id within the run."
+                    }
+                ]),
+                None,
+                "200",
+                ref_schema("Run")
+            )
+        }),
+    );
+    add(
         "/api/runs/{id}/compliance-report",
         json!({ "get": op("getComplianceReport", "runs", "Get the immutable compliance report for a committed run", true, json!([id_param.clone()]), None, "200", ref_schema("ComplianceReport")) }),
     );
@@ -6365,6 +6389,10 @@ fn build_schemas() -> Value {
                     "type": ["integer", "null"],
                     "minimum": 1,
                     "maximum": 100
+                },
+                "reset_checkpoint": {
+                    "type": "boolean",
+                    "description": "When true, clears any persisted checkpoint cursor on the retried partitions so they restart from row 0 (default: false)."
                 }
             }
         }),

@@ -88,6 +88,7 @@ import {
   usePolicies,
   usePolicyVersion,
   usePolicyVersionSummaries,
+  useResetPartitionCheckpoint,
   useRetryFailedPartitions,
   useDownloadRunLogs,
   useRun,
@@ -6707,7 +6708,7 @@ function CreatePipelineForm({
 }
 
 const PARTITION_TABLE_GRID_COLS =
-  'grid-cols-[minmax(160px,1.2fr)_minmax(180px,1.2fr)_84px_92px_minmax(110px,0.9fr)_minmax(170px,1.5fr)_92px_108px]';
+  'grid-cols-[minmax(160px,1.15fr)_minmax(240px,1.4fr)_76px_88px_minmax(110px,0.85fr)_minmax(210px,1.4fr)_minmax(150px,1.1fr)_92px_minmax(220px,auto)]';
 const COMPLIANCE_TABLE_GRID_COLS =
   'grid-cols-[minmax(160px,1.2fr)_minmax(160px,1.2fr)_minmax(120px,0.9fr)_minmax(140px,1fr)]';
 const PARTITION_ROW_ESTIMATE_PX = 44;
@@ -6717,6 +6718,185 @@ const LINEAGE_INITIAL_RECT = { width: 760, height: 280 } as const;
 const getLineageItemKey = (edge: LineageEdge): string => edge.id;
 const renderLineageItem = (edge: LineageEdge): string =>
   `${edge.source_table}.${edge.source_column} → ${edge.dest_table}.${edge.dest_column} (${edge.rule})`;
+
+interface ParsedPartitionCheckpoint {
+  cursorLabel: string;
+  rowsProcessed: number;
+  bytesProcessed: number;
+}
+
+function parsePartitionCheckpoint(raw: unknown): ParsedPartitionCheckpoint | null {
+  let candidate: unknown = raw;
+  if (typeof candidate === 'string') {
+    try {
+      candidate = JSON.parse(candidate);
+    } catch {
+      return null;
+    }
+  }
+  if (!candidate || typeof candidate !== 'object') return null;
+  const obj = candidate as Record<string, unknown>;
+  const cursor = obj.cursor;
+  if (!cursor || typeof cursor !== 'object') return null;
+  const cursorObj = cursor as Record<string, unknown>;
+  let cursorLabel: string | null = null;
+  if (cursorObj.kind === 'key_range_offset' && typeof cursorObj.offset === 'number') {
+    cursorLabel = `key ${cursorObj.offset}`;
+  } else if (
+    cursorObj.kind === 'pg_ctid' &&
+    typeof cursorObj.block === 'number' &&
+    typeof cursorObj.offset === 'number'
+  ) {
+    cursorLabel = `ctid (${cursorObj.block},${cursorObj.offset})`;
+  }
+  if (!cursorLabel) return null;
+  const rowsProcessed =
+    typeof obj.rows_processed === 'number' && Number.isFinite(obj.rows_processed)
+      ? Math.max(0, obj.rows_processed)
+      : 0;
+  const bytesProcessed =
+    typeof obj.bytes_processed === 'number' && Number.isFinite(obj.bytes_processed)
+      ? Math.max(0, obj.bytes_processed)
+      : 0;
+  return { cursorLabel, rowsProcessed, bytesProcessed };
+}
+
+function formatCompactCheckpointRows(value: number): string {
+  if (value >= 1_000_000) {
+    return `${(value / 1_000_000).toFixed(2).replace(/\.?0+$/, '')}M`;
+  }
+  if (value >= 10_000) {
+    return `${(value / 1_000).toFixed(0)}K`;
+  }
+  return formatNumber(value);
+}
+
+function PartitionCheckpointCell({
+  partition,
+  display,
+}: {
+  partition: Pick<RunPartition, 'status' | 'checkpoint' | 'write_manifest'>;
+  display: Pick<PartitionDisplayState, 'isActiveRetrying'>;
+}) {
+  const parsed = parsePartitionCheckpoint(partition.checkpoint);
+  if (partition.status === 'completed') {
+    const completedRows = partition.write_manifest?.rows_out ?? parsed?.rowsProcessed ?? 0;
+    return (
+      <span className="font-mono text-[11px] text-slate-600 tabular-nums">
+        100% · {formatCompactCheckpointRows(completedRows)} rows
+      </span>
+    );
+  }
+  if (!parsed) {
+    return <span className="text-slate-400">No checkpoint</span>;
+  }
+  const totalHint = partition.write_manifest?.rows_in ?? 0;
+  const pct =
+    totalHint > 0
+      ? Math.min(100, Math.max(4, Math.round((parsed.rowsProcessed / totalHint) * 100)))
+      : parsed.rowsProcessed > 0
+        ? 60
+        : 8;
+  const barColor =
+    partition.status === 'failed'
+      ? 'bg-rose-600'
+      : display.isActiveRetrying
+        ? 'bg-amber-600'
+        : 'bg-emerald-600';
+
+  return (
+    <div className="flex flex-col gap-1 min-w-0">
+      <div
+        className="h-1.5 w-full rounded-full bg-slate-200 overflow-hidden"
+        role="progressbar"
+        aria-label="Partition checkpoint progress"
+        aria-valuenow={pct}
+        aria-valuemin={0}
+        aria-valuemax={100}
+      >
+        <div className={`h-full rounded-full ${barColor}`} style={{ width: `${pct}%` }} />
+      </div>
+      <div className="font-mono text-[11px] text-slate-700 tabular-nums truncate">
+        {totalHint > 0
+          ? `${formatCompactCheckpointRows(parsed.rowsProcessed)} / ${formatCompactCheckpointRows(totalHint)} · ${parsed.cursorLabel}`
+          : `${formatCompactCheckpointRows(parsed.rowsProcessed)} rows · ${parsed.cursorLabel}`}
+      </div>
+    </div>
+  );
+}
+
+function PartitionResetStateControl({
+  partition,
+  canRetryStatus,
+  canExecute,
+  isResetPending,
+  isResettingThisPartition,
+  isConfirmingReset,
+  resetDisabledReason,
+  onStartConfirm,
+  onCancelConfirm,
+  onConfirmReset,
+}: {
+  partition: Pick<RunPartition, 'id' | 'partition_id' | 'status' | 'checkpoint'>;
+  canRetryStatus: boolean;
+  canExecute: boolean;
+  isResetPending: boolean;
+  isResettingThisPartition: boolean;
+  isConfirmingReset: boolean;
+  resetDisabledReason: string | undefined;
+  onStartConfirm: (partitionRowId: string) => void;
+  onCancelConfirm: () => void;
+  onConfirmReset: (partitionRowId: string, partitionId: string) => void;
+}) {
+  const hasCheckpoint = parsePartitionCheckpoint(partition.checkpoint) !== null;
+  const canResetRow =
+    hasCheckpoint &&
+    canRetryStatus &&
+    (partition.status === 'failed' || partition.status === 'pending');
+  if (!canResetRow) return null;
+
+  if (isConfirmingReset) {
+    return (
+      <span className="inline-flex flex-wrap items-center justify-end gap-1.5">
+        <span className="text-[11px] font-medium text-slate-700">Reset checkpoint to row 0?</span>
+        <button
+          type="button"
+          onClick={onCancelConfirm}
+          disabled={isResetPending}
+          className="rounded border border-slate-300 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+        >
+          Cancel
+        </button>
+        <ActionButton
+          tone="danger"
+          size="sm"
+          disabled={!canExecute || isResetPending}
+          pending={isResetPending && isResettingThisPartition}
+          pendingLabel="Resetting…"
+          onClick={() => onConfirmReset(partition.id, partition.partition_id)}
+          aria-label={`Confirm reset checkpoint for partition ${partition.partition_id}`}
+        >
+          Reset
+        </ActionButton>
+      </span>
+    );
+  }
+
+  return (
+    <ActionButton
+      tone="outlined"
+      size="sm"
+      disabled={!canExecute || isResetPending}
+      disabledReason={resetDisabledReason}
+      pending={isResetPending && isResettingThisPartition}
+      pendingLabel="Resetting…"
+      onClick={() => onStartConfirm(partition.id)}
+      aria-label={`Reset state for partition ${partition.partition_id}`}
+    >
+      Reset state
+    </ActionButton>
+  );
+}
 
 interface RunPartitionRowProps {
   partition: RunPartition;
@@ -6731,6 +6911,13 @@ interface RunPartitionRowProps {
   isRetryingThisPartition: boolean;
   retryDisabledReason: string | undefined;
   onRetryPartition: (partitionId: string) => void;
+  isResetPending: boolean;
+  isResettingThisPartition: boolean;
+  isConfirmingReset: boolean;
+  resetDisabledReason: string | undefined;
+  onStartResetConfirm: (partitionRowId: string) => void;
+  onCancelResetConfirm: () => void;
+  onConfirmResetCheckpoint: (partitionRowId: string, partitionId: string) => void;
   measureRef: (node: HTMLDivElement | null) => void;
 }
 
@@ -6789,18 +6976,33 @@ function PartitionStatusBadge({
   runActive,
   display,
 }: {
-  partition: Pick<RunPartition, 'status' | 'next_attempt_at' | 'error_kind'>;
+  partition: Pick<
+    RunPartition,
+    'status' | 'next_attempt_at' | 'error_kind' | 'attempts' | 'checkpoint'
+  >;
   runActive: boolean;
   display: Pick<PartitionDisplayState, 'isActiveRetrying' | 'badgeClassName' | 'label'>;
 }) {
+  const showResumed =
+    partition.status !== 'completed' &&
+    partition.attempts > 1 &&
+    parsePartitionCheckpoint(partition.checkpoint) !== null;
+
   return (
-    <span className={display.badgeClassName}>
-      {display.isActiveRetrying && partition.next_attempt_at ? (
-        <RetryCountdownLabel nextAttemptAt={partition.next_attempt_at} active={runActive} />
-      ) : (
-        display.label
+    <span className="inline-flex flex-wrap items-center gap-1.5">
+      <span className={display.badgeClassName}>
+        {display.isActiveRetrying && partition.next_attempt_at ? (
+          <RetryCountdownLabel nextAttemptAt={partition.next_attempt_at} active={runActive} />
+        ) : (
+          display.label
+        )}
+        {partition.error_kind ? ` (${partition.error_kind})` : ''}
+      </span>
+      {showResumed && (
+        <span className="inline-flex items-center rounded-lg border border-emerald-300 bg-emerald-50/80 px-2 py-0.5 text-[11px] font-semibold text-emerald-800">
+          Resumed
+        </span>
       )}
-      {partition.error_kind ? ` (${partition.error_kind})` : ''}
     </span>
   );
 }
@@ -6818,9 +7020,21 @@ const RunPartitionRow = memo(function RunPartitionRow({
   isRetryingThisPartition,
   retryDisabledReason,
   onRetryPartition,
+  isResetPending,
+  isResettingThisPartition,
+  isConfirmingReset,
+  resetDisabledReason,
+  onStartResetConfirm,
+  onCancelResetConfirm,
+  onConfirmResetCheckpoint,
   measureRef,
 }: RunPartitionRowProps) {
   const display = getPartitionDisplayState(p, runActive, canRetryStatus);
+  const parsedCheckpoint = parsePartitionCheckpoint(p.checkpoint);
+  const canResetRow =
+    parsedCheckpoint !== null &&
+    canRetryStatus &&
+    (p.status === 'failed' || p.status === 'pending');
 
   return (
     <div
@@ -6842,7 +7056,7 @@ const RunPartitionRow = memo(function RunPartitionRow({
       <div role="cell" aria-colindex={1} className="px-3 py-2 font-mono truncate">
         {p.partition_id}
       </div>
-      <div role="cell" aria-colindex={2} className="px-3 py-2 whitespace-nowrap">
+      <div role="cell" aria-colindex={2} className="px-3 py-2 min-w-0">
         <PartitionStatusBadge partition={p} runActive={runActive} display={display} />
       </div>
       <div role="cell" aria-colindex={3} className="px-3 py-2 tabular-nums">
@@ -6862,9 +7076,12 @@ const RunPartitionRow = memo(function RunPartitionRow({
       <div role="cell" aria-colindex={5} className="px-3 py-2 font-mono truncate">
         {p.lease_owner ?? '—'}
       </div>
+      <div role="cell" aria-colindex={6} className="px-3 py-2 min-w-0">
+        <PartitionCheckpointCell partition={p} display={display} />
+      </div>
       <div
         role="cell"
-        aria-colindex={6}
+        aria-colindex={7}
         className={
           p.error_detail
             ? `px-3 py-2 font-mono ${display.errorDetailColorClass} wrap-break-word`
@@ -6873,23 +7090,43 @@ const RunPartitionRow = memo(function RunPartitionRow({
       >
         {p.error_detail ?? '—'}
       </div>
-      <div role="cell" aria-colindex={7} className="px-3 py-2 text-right tabular-nums">
-        {p.write_manifest ? formatNumber(p.write_manifest.rows_out) : '—'}
+      <div role="cell" aria-colindex={8} className="px-3 py-2 text-right tabular-nums">
+        {p.write_manifest
+          ? formatNumber(p.write_manifest.rows_out)
+          : parsedCheckpoint
+            ? formatNumber(parsedCheckpoint.rowsProcessed)
+            : '—'}
       </div>
-      <div role="cell" aria-colindex={8} className="px-3 py-2 text-right whitespace-nowrap">
-        {display.canRetryRow ? (
-          <ActionButton
-            tone="outlined-primary"
-            disabled={!canExecute || !hasActiveStage || isRetryPending}
-            disabledReason={retryDisabledReason}
-            pending={isRetryPending && isRetryingThisPartition}
-            pendingLabel="Retrying…"
-            onClick={() => onRetryPartition(p.partition_id)}
-            aria-label={display.retryAriaLabel}
-            size="sm"
-          >
-            {display.retryButtonLabel}
-          </ActionButton>
+      <div role="cell" aria-colindex={9} className="px-3 py-2 text-right min-w-0">
+        {display.canRetryRow || canResetRow ? (
+          <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+            {display.canRetryRow && !isConfirmingReset && (
+              <ActionButton
+                tone="outlined-primary"
+                disabled={!canExecute || !hasActiveStage || isRetryPending}
+                disabledReason={retryDisabledReason}
+                pending={isRetryPending && isRetryingThisPartition}
+                pendingLabel="Retrying…"
+                onClick={() => onRetryPartition(p.partition_id)}
+                aria-label={display.retryAriaLabel}
+                size="sm"
+              >
+                {display.retryButtonLabel}
+              </ActionButton>
+            )}
+            <PartitionResetStateControl
+              partition={p}
+              canRetryStatus={canRetryStatus}
+              canExecute={canExecute}
+              isResetPending={isResetPending}
+              isResettingThisPartition={isResettingThisPartition}
+              isConfirmingReset={isConfirmingReset}
+              resetDisabledReason={resetDisabledReason}
+              onStartConfirm={onStartResetConfirm}
+              onCancelConfirm={onCancelResetConfirm}
+              onConfirmReset={onConfirmResetCheckpoint}
+            />
+          </div>
         ) : (
           <span className="text-slate-400">—</span>
         )}
@@ -6909,6 +7146,13 @@ interface RunPartitionsTableProps {
   retryingPartitionId: string | null;
   retryDisabledReason: string | undefined;
   onRetryPartition: (partitionId: string) => void;
+  isResetPending: boolean;
+  resettingPartitionId: string | null;
+  confirmingResetPartitionId: string | null;
+  resetDisabledReason: string | undefined;
+  onStartResetConfirm: (partitionRowId: string) => void;
+  onCancelResetConfirm: () => void;
+  onConfirmResetCheckpoint: (partitionRowId: string, partitionId: string) => void;
 }
 
 const RunPartitionsTable = memo(function RunPartitionsTable({
@@ -6922,6 +7166,13 @@ const RunPartitionsTable = memo(function RunPartitionsTable({
   retryingPartitionId,
   retryDisabledReason,
   onRetryPartition,
+  isResetPending,
+  resettingPartitionId,
+  confirmingResetPartitionId,
+  resetDisabledReason,
+  onStartResetConfirm,
+  onCancelResetConfirm,
+  onConfirmResetCheckpoint,
 }: RunPartitionsTableProps) {
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const canRetryStatus = runStatus === 'failed' || runStatus === 'running';
@@ -6932,7 +7183,7 @@ const RunPartitionsTable = memo(function RunPartitionsTable({
     getScrollElement: () => scrollContainerRef.current,
     estimateSize: () => PARTITION_ROW_ESTIMATE_PX,
     overscan: 6,
-    initialRect: { width: 1000, height: 360 },
+    initialRect: { width: 1220, height: 360 },
     getItemKey: (index) => partitions[index]?.id ?? index,
     measureElement: (element) => {
       const height = element.getBoundingClientRect().height;
@@ -6956,8 +7207,8 @@ const RunPartitionsTable = memo(function RunPartitionsTable({
         role="table"
         aria-label="Run partitions"
         aria-rowcount={partitions.length + 1}
-        aria-colcount={8}
-        className="min-w-[1000px] text-left text-xs"
+        aria-colcount={9}
+        className="min-w-[1340px] text-left text-xs"
       >
         <div role="rowgroup" className="sticky top-0 z-10">
           <div
@@ -6981,12 +7232,15 @@ const RunPartitionsTable = memo(function RunPartitionsTable({
               Lease owner
             </div>
             <div role="columnheader" aria-colindex={6} className="px-3 py-2">
+              Checkpoint
+            </div>
+            <div role="columnheader" aria-colindex={7} className="px-3 py-2">
               Error detail
             </div>
-            <div role="columnheader" aria-colindex={7} className="px-3 py-2 text-right">
+            <div role="columnheader" aria-colindex={8} className="px-3 py-2 text-right">
               Rows out
             </div>
-            <div role="columnheader" aria-colindex={8} className="px-3 py-2 text-right">
+            <div role="columnheader" aria-colindex={9} className="px-3 py-2 text-right">
               Actions
             </div>
           </div>
@@ -7010,6 +7264,13 @@ const RunPartitionsTable = memo(function RunPartitionsTable({
                 isRetryingThisPartition={retryingPartitionId === partition.partition_id}
                 retryDisabledReason={retryDisabledReason}
                 onRetryPartition={onRetryPartition}
+                isResetPending={isResetPending}
+                isResettingThisPartition={resettingPartitionId === partition.id}
+                isConfirmingReset={confirmingResetPartitionId === partition.id}
+                resetDisabledReason={resetDisabledReason}
+                onStartResetConfirm={onStartResetConfirm}
+                onCancelResetConfirm={onCancelResetConfirm}
+                onConfirmResetCheckpoint={onConfirmResetCheckpoint}
                 measureRef={rowVirtualizer.measureElement}
               />
             );
@@ -7462,6 +7723,8 @@ function RunDetail({
   const lineageQuery = useRunLineage(runId, committed);
   const rerun = useStartRun();
   const { mutate: mutateRetryFailed, isPending: isRetryFailedPending } = useRetryFailedPartitions();
+  const { mutate: mutateResetCheckpoint, isPending: isResetCheckpointPending } =
+    useResetPartitionCheckpoint();
   const downloadLogs = useDownloadRunLogs();
   const [activeTab, setActiveTab] = useState<'partitions' | 'timeline' | 'logs' | 'post_job'>(
     'partitions',
@@ -7470,6 +7733,8 @@ function RunDetail({
   const [retryError, setRetryError] = useState<string | null>(null);
   const [downloadError, setDownloadError] = useState<string | null>(null);
   const [retryingPartitionId, setRetryingPartitionId] = useState<string | null>(null);
+  const [resettingPartitionId, setResettingPartitionId] = useState<string | null>(null);
+  const [confirmingResetPartitionId, setConfirmingResetPartitionId] = useState<string | null>(null);
   const [retryingTableKey, setRetryingTableKey] = useState<string | null>(null);
   const [toggledTables, setToggledTables] = useState<Record<string, boolean>>({});
   const [highlightedPartitionKey, setHighlightedPartitionKey] = useState<string | null>(null);
@@ -7595,6 +7860,39 @@ function RunDetail({
     [currentRunId, mutateRetryFailed, announce],
   );
 
+  const handleStartResetConfirm = useCallback((partitionRowId: string) => {
+    setRetryError(null);
+    setConfirmingResetPartitionId(partitionRowId);
+  }, []);
+
+  const handleCancelResetConfirm = useCallback(() => {
+    setConfirmingResetPartitionId(null);
+  }, []);
+
+  const handleConfirmResetCheckpoint = useCallback(
+    (partitionRowId: string, partitionId: string) => {
+      if (!currentRunId) return;
+      setRetryError(null);
+      setResettingPartitionId(partitionRowId);
+      mutateResetCheckpoint(
+        { runId: currentRunId, partitionId: partitionRowId },
+        {
+          onSuccess: () => {
+            setResettingPartitionId(null);
+            setConfirmingResetPartitionId(null);
+            announce(`Reset checkpoint for partition ${partitionId} to row 0`);
+          },
+          onError: (err) => {
+            setResettingPartitionId(null);
+            setConfirmingResetPartitionId(null);
+            setRetryError(errorMessage(err));
+          },
+        },
+      );
+    },
+    [currentRunId, mutateResetCheckpoint, announce],
+  );
+
   const handlePrintPdf = useCallback(() => {
     flushSync(() => setIsPrinting(true));
     window.print();
@@ -7634,6 +7932,9 @@ function RunDetail({
     : !canExecute
       ? 'Retrying failed partitions requires the Operator or Admin role.'
       : undefined;
+  const resetDisabledReason = !canExecute
+    ? 'Resetting partition checkpoints requires the Operator or Admin role.'
+    : undefined;
   const total = run.partitions.length;
   const pct = total > 0 ? Math.round((done / total) * 100) : 0;
   const partitionsViewMode: 'tables' | 'flat' =
@@ -8119,6 +8420,13 @@ function RunDetail({
                     retryingPartitionId={retryingPartitionId}
                     retryDisabledReason={retryDisabledReason}
                     onRetryPartition={handleRetryPartition}
+                    isResetPending={isResetCheckpointPending}
+                    resettingPartitionId={resettingPartitionId}
+                    confirmingResetPartitionId={confirmingResetPartitionId}
+                    resetDisabledReason={resetDisabledReason}
+                    onStartResetConfirm={handleStartResetConfirm}
+                    onCancelResetConfirm={handleCancelResetConfirm}
+                    onConfirmResetCheckpoint={handleConfirmResetCheckpoint}
                   />
                 ) : (
                   <ScrollableRegion
@@ -8336,6 +8644,9 @@ function RunDetail({
                                                   Lease owner
                                                 </th>
                                                 <th scope="col" className="px-3 py-2">
+                                                  Checkpoint
+                                                </th>
+                                                <th scope="col" className="px-3 py-2">
                                                   Error detail
                                                 </th>
                                                 <th scope="col" className="px-3 py-2 text-right">
@@ -8410,6 +8721,12 @@ function RunDetail({
                                                     <td className="px-3 py-2 font-mono">
                                                       {p.lease_owner ?? '—'}
                                                     </td>
+                                                    <td className="px-3 py-2 min-w-[200px]">
+                                                      <PartitionCheckpointCell
+                                                        partition={p}
+                                                        display={display}
+                                                      />
+                                                    </td>
                                                     <td
                                                       className={
                                                         p.error_detail
@@ -8422,37 +8739,95 @@ function RunDetail({
                                                     <td className="px-3 py-2 text-right tabular-nums">
                                                       {p.write_manifest
                                                         ? formatNumber(p.write_manifest.rows_out)
-                                                        : '—'}
+                                                        : (() => {
+                                                            const cp = parsePartitionCheckpoint(
+                                                              p.checkpoint,
+                                                            );
+                                                            return cp
+                                                              ? formatNumber(cp.rowsProcessed)
+                                                              : '—';
+                                                          })()}
                                                     </td>
                                                     <td className="px-3 py-2 text-right whitespace-nowrap">
-                                                      {display.canRetryRow ? (
-                                                        <ActionButton
-                                                          tone="outlined-primary"
-                                                          disabled={
-                                                            !canExecute ||
-                                                            !hasActiveStage ||
-                                                            isRetryFailedPending
-                                                          }
-                                                          disabledReason={retryDisabledReason}
-                                                          pending={
-                                                            isRetryFailedPending &&
-                                                            retryingPartitionId === p.partition_id
-                                                          }
-                                                          pendingLabel="Retrying…"
-                                                          onClick={() =>
-                                                            handleRetryPartition(
-                                                              p.partition_id,
-                                                              table.tableKey,
-                                                            )
-                                                          }
-                                                          aria-label={display.retryAriaLabel}
-                                                          size="sm"
-                                                        >
-                                                          {display.retryButtonLabel}
-                                                        </ActionButton>
-                                                      ) : (
-                                                        <span className="text-slate-400">—</span>
-                                                      )}
+                                                      {(() => {
+                                                        const hasCheckpoint =
+                                                          parsePartitionCheckpoint(p.checkpoint) !==
+                                                          null;
+                                                        const canResetRow =
+                                                          hasCheckpoint &&
+                                                          canRetryStatus &&
+                                                          (p.status === 'failed' ||
+                                                            p.status === 'pending');
+                                                        const isConfirming =
+                                                          confirmingResetPartitionId === p.id;
+                                                        if (!display.canRetryRow && !canResetRow) {
+                                                          return (
+                                                            <span className="text-slate-400">
+                                                              —
+                                                            </span>
+                                                          );
+                                                        }
+                                                        return (
+                                                          <div className="inline-flex items-center justify-end gap-1.5">
+                                                            {display.canRetryRow &&
+                                                              !isConfirming && (
+                                                                <ActionButton
+                                                                  tone="outlined-primary"
+                                                                  disabled={
+                                                                    !canExecute ||
+                                                                    !hasActiveStage ||
+                                                                    isRetryFailedPending
+                                                                  }
+                                                                  disabledReason={
+                                                                    retryDisabledReason
+                                                                  }
+                                                                  pending={
+                                                                    isRetryFailedPending &&
+                                                                    retryingPartitionId ===
+                                                                      p.partition_id
+                                                                  }
+                                                                  pendingLabel="Retrying…"
+                                                                  onClick={() =>
+                                                                    handleRetryPartition(
+                                                                      p.partition_id,
+                                                                      table.tableKey,
+                                                                    )
+                                                                  }
+                                                                  aria-label={
+                                                                    display.retryAriaLabel
+                                                                  }
+                                                                  size="sm"
+                                                                >
+                                                                  {display.retryButtonLabel}
+                                                                </ActionButton>
+                                                              )}
+                                                            <PartitionResetStateControl
+                                                              partition={p}
+                                                              canRetryStatus={canRetryStatus}
+                                                              canExecute={canExecute}
+                                                              isResetPending={
+                                                                isResetCheckpointPending
+                                                              }
+                                                              isResettingThisPartition={
+                                                                resettingPartitionId === p.id
+                                                              }
+                                                              isConfirmingReset={isConfirming}
+                                                              resetDisabledReason={
+                                                                resetDisabledReason
+                                                              }
+                                                              onStartConfirm={
+                                                                handleStartResetConfirm
+                                                              }
+                                                              onCancelConfirm={
+                                                                handleCancelResetConfirm
+                                                              }
+                                                              onConfirmReset={
+                                                                handleConfirmResetCheckpoint
+                                                              }
+                                                            />
+                                                          </div>
+                                                        );
+                                                      })()}
                                                     </td>
                                                   </tr>
                                                 );

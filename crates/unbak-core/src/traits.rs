@@ -11,6 +11,7 @@ use futures::Stream;
 use unbak_types::TypeMapper;
 
 use crate::catalog::{Catalog, SourceCaps};
+use crate::checkpoint::PartitionCheckpoint;
 use crate::ctx::Ctx;
 use crate::error::Result;
 use crate::plan::{Partition, ReadPlan, SampleRequest, Selection};
@@ -53,6 +54,20 @@ pub trait Source: Send + Sync {
     /// in the exact column order specified by `part.selection.projection`.
     async fn read(&self, ctx: &Ctx, part: &Partition) -> Result<SendableBatchStream>;
 
+    /// Stream Arrow [`RecordBatch`]es for one leased [`Partition`], optionally resuming from a
+    /// prior value-free [`PartitionCheckpoint`].
+    ///
+    /// Sources that do not support mid-partition resumption inherit the default implementation
+    /// which delegates directly to [`Self::read`].
+    async fn read_from_checkpoint(
+        &self,
+        ctx: &Ctx,
+        part: &Partition,
+        _checkpoint: Option<&PartitionCheckpoint>,
+    ) -> Result<SendableBatchStream> {
+        self.read(ctx, part).await
+    }
+
     /// Declare optional capabilities supported by this source.
     fn capabilities(&self) -> SourceCaps;
 }
@@ -86,6 +101,23 @@ pub trait Sink: Send + Sync {
         part: &Partition,
         batches: SendableBatchStream,
     ) -> Result<PartitionWrite>;
+
+    /// Write un-flushed batches for one leased [`Partition`] when resuming from an optional
+    /// prior [`PartitionCheckpoint`], combining prior staged artifacts into the returned
+    /// [`PartitionWrite`] and advancing `ctx.checkpoint_tracker()` at durable flush boundaries.
+    ///
+    /// Sinks that do not coordinate with checkpoints inherit the default implementation which
+    /// delegates directly to [`Self::write`].
+    async fn write_from_checkpoint(
+        &self,
+        ctx: &Ctx,
+        handle: &StageHandle,
+        part: &Partition,
+        batches: SendableBatchStream,
+        _checkpoint: Option<&PartitionCheckpoint>,
+    ) -> Result<PartitionWrite> {
+        self.write(ctx, handle, part, batches).await
+    }
 
     /// Atomically publish all staged partition writes once per run.
     ///

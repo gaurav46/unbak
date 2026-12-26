@@ -6142,6 +6142,10 @@ pub struct RetryFailedPartitionsRequest {
     /// Optional additional attempts to grant each retried partition (default: 3, range: 1..=100).
     #[serde(default)]
     pub additional_attempts: Option<u32>,
+    /// When `true`, clears any persisted checkpoint cursor on the retried partition(s) so they
+    /// restart from row 0 instead of resuming from their last flushed cursor. Defaults to `false`.
+    #[serde(default)]
+    pub reset_checkpoint: bool,
 }
 
 /// Request body for `POST /api/worker/lease`.
