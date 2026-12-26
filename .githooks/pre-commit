@@ -54,6 +54,8 @@ while IFS= read -r -d '' path; do
         | .github/scripts/check_doc_sync.py \
         | .github/workflows/ci.yml \
         | ui/package.json \
+        | ui/src/App.tsx \
+        | ui/src/AuthenticatedWorkspace.tsx \
         | ui/src/screens/* \
         | ui/vite.config.ts \
         | crates/unbak-core/src/classification.rs \
