@@ -7,7 +7,7 @@ function cx(...classes: readonly (string | false | null | undefined)[]): string 
   return classes.filter(Boolean).join(' ');
 }
 
-export interface LowerEnvGuardrailNoticeProps {
+interface LowerEnvGuardrailNoticeProps {
   /** Stable ID linked from the associated action `Select` via `aria-describedby`. */
   id?: string;
   /** Active error reason when the currently selected action is forbidden in `lower-env`. */
@@ -70,12 +70,12 @@ export function LowerEnvGuardrailNotice({
   return null;
 }
 
-export interface ActionGuardrailLeadingOption {
+interface ActionGuardrailLeadingOption {
   value: string;
   label: string;
 }
 
-export interface ActionGuardrailFieldProps {
+interface ActionGuardrailFieldProps {
   /** Optional HTML `id` for the action `Select`. Generated automatically when `label` is provided. */
   id?: string;
   /** Optional visible `<label>` text rendered above the action `Select`. */
