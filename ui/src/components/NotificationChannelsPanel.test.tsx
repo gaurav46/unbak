@@ -1970,4 +1970,84 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
       payload_properties: [{ key: 'title', value_template: '{event_kind}: {summary}' }],
     });
   });
+
+  it('preserves existing name and events validation errors across draft-test failure and success', async () => {
+    const user = userEvent.setup();
+    const draftBodies: Array<Record<string, unknown>> = [];
+
+    server.use(
+      http.post(`${API_BASE}/notifications/channels/test`, async ({ request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        draftBodies.push(body);
+        return HttpResponse.json({
+          status: 'delivered',
+          channel_kind: body.kind,
+          event_kind: 'run_failed',
+          http_status: 200,
+          latency_ms: 25,
+          error_detail: null,
+          request_payload_preview: null,
+          response_body_snippet: 'ok',
+          tested_at: '2026-12-25T16:00:00Z',
+        });
+      }),
+    );
+
+    renderAppAs('casey.admin', 'security');
+    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+    const formRegion = await screen.findByRole('region', { name: /new alert channel/i });
+
+    await user.click(within(formRegion).getByRole('button', { name: /generic https/i }));
+
+    // Uncheck default events so both name and events fail save validation
+    await user.click(within(formRegion).getByLabelText(/run failed/i));
+    await user.click(within(formRegion).getByLabelText(/schema drift detected/i));
+
+    // Trigger save validation with empty name, empty URL, and no events
+    await user.click(within(formRegion).getByRole('button', { name: /save channel/i }));
+    expect(await within(formRegion).findByText('Channel name is required.')).toBeInTheDocument();
+    expect(
+      within(formRegion).getByText(
+        'Endpoint URL must start with https:// (plain HTTP is blocked in production).',
+      ),
+    ).toBeInTheDocument();
+    expect(
+      within(formRegion).getByText('Select at least one subscribed event.'),
+    ).toBeInTheDocument();
+
+    // Trigger draft-test validation failure (invalid http:// URL) -> keeps name & events errors
+    const urlInput = within(formRegion).getByLabelText(/endpoint url/i);
+    await user.click(urlInput);
+    await user.paste('http://insecure.example.com/hook');
+    await user.click(within(formRegion).getByRole('button', { name: /send test/i }));
+
+    expect(
+      within(formRegion).getByText(
+        'Endpoint URL must start with https:// (plain HTTP is blocked in production).',
+      ),
+    ).toBeInTheDocument();
+    expect(within(formRegion).getByText('Channel name is required.')).toBeInTheDocument();
+    expect(
+      within(formRegion).getByText('Select at least one subscribed event.'),
+    ).toBeInTheDocument();
+    expect(draftBodies).toHaveLength(0);
+
+    // Fix URL and send draft test -> clears URL error, succeeds, and still keeps name & events errors
+    await user.clear(urlInput);
+    await user.click(urlInput);
+    await user.paste('https://hooks.example.com/unbak-alerts');
+    await user.click(within(formRegion).getByRole('button', { name: /send test/i }));
+
+    expect(await within(formRegion).findByText(/draft test delivered/i)).toBeInTheDocument();
+    expect(draftBodies).toHaveLength(1);
+    expect(
+      within(formRegion).queryByText(
+        'Endpoint URL must start with https:// (plain HTTP is blocked in production).',
+      ),
+    ).not.toBeInTheDocument();
+    expect(within(formRegion).getByText('Channel name is required.')).toBeInTheDocument();
+    expect(
+      within(formRegion).getByText('Select at least one subscribed event.'),
+    ).toBeInTheDocument();
+  });
 });
