@@ -1,8 +1,7 @@
 //! Sequential commit throughput and metadata write-amplification benchmark for `IcebergSink`.
 //!
 //! Runs 100 sequential commits of 16 partitions each into the same Iceberg v2 table and reports:
-//! - per-commit median latency
-//! - final-commit (commit 100) latency
+//! - per-prepare and per-commit first/median/p95/final latency
 //! - total bytes written under `<table_location>/metadata/`
 //! - final-commit bytes written under `<table_location>/metadata/`
 //!
@@ -114,12 +113,29 @@ fn dir_total_bytes(dir: &Path) -> u64 {
     total
 }
 
+struct BenchmarkStats {
+    prepare_latencies: Vec<Duration>,
+    commit_latencies: Vec<Duration>,
+    total_meta_bytes: u64,
+    final_commit_meta_bytes: u64,
+}
+
+fn summarize_ms(samples: &[Duration]) -> (f64, f64, f64, f64) {
+    let first_ms = samples[0].as_secs_f64() * 1_000.0;
+    let final_ms = samples[samples.len() - 1].as_secs_f64() * 1_000.0;
+    let mut sorted_ms: Vec<f64> = samples.iter().map(|d| d.as_secs_f64() * 1_000.0).collect();
+    sorted_ms.sort_by(f64::total_cmp);
+    let median_ms = sorted_ms[sorted_ms.len() / 2];
+    let p95_ms = sorted_ms[(sorted_ms.len() * 95) / 100];
+    (first_ms, median_ms, p95_ms, final_ms)
+}
+
 async fn run_sequential_commits(
     warehouse_dir: &Path,
     target: &TargetSchema,
     batch: &RecordBatch,
     partitions: &[Partition],
-) -> (Vec<Duration>, u64, u64) {
+) -> BenchmarkStats {
     let catalog = Arc::new(InMemorySqlCatalog::new("bench_lake").expect("catalog"));
     let sink = IcebergSink::new(
         IcebergConfig::new(warehouse_dir, "dbo"),
@@ -132,6 +148,7 @@ async fn run_sequential_commits(
         .expect("table_location")
         .join("metadata");
 
+    let mut prepare_latencies = Vec::with_capacity(NUM_COMMITS);
     let mut commit_latencies = Vec::with_capacity(NUM_COMMITS);
     let mut final_commit_meta_bytes = 0_u64;
 
@@ -142,10 +159,12 @@ async fn run_sequential_commits(
             Arc::clone(&budget),
             CancellationToken::new(),
         );
+        let prep_start = Instant::now();
         let handle = sink
             .prepare(&ctx, target, WriteMode::Raw)
             .await
             .expect("prepare");
+        prepare_latencies.push(prep_start.elapsed());
 
         let mut writes = Vec::with_capacity(partitions.len());
         for part in partitions {
@@ -174,7 +193,12 @@ async fn run_sequential_commits(
     }
 
     let total_meta_bytes = dir_total_bytes(&metadata_dir);
-    (commit_latencies, total_meta_bytes, final_commit_meta_bytes)
+    BenchmarkStats {
+        prepare_latencies,
+        commit_latencies,
+        total_meta_bytes,
+        final_commit_meta_bytes,
+    }
 }
 
 fn main() {
@@ -192,22 +216,21 @@ fn main() {
 
     let (target, batch, partitions) = build_fixture();
 
-    let (latencies, total_meta_bytes, final_commit_meta_bytes) = rt.block_on(
-        run_sequential_commits(&tmp_root, &target, &batch, &partitions),
-    );
+    let stats = rt.block_on(run_sequential_commits(
+        &tmp_root,
+        &target,
+        &batch,
+        &partitions,
+    ));
 
-    let first_ms = latencies[0].as_secs_f64() * 1_000.0;
-    let final_ms = latencies[latencies.len() - 1].as_secs_f64() * 1_000.0;
-    let mut sorted_ms: Vec<f64> = latencies
-        .iter()
-        .map(|d| d.as_secs_f64() * 1_000.0)
-        .collect();
-    sorted_ms.sort_by(f64::total_cmp);
-    let median_ms = sorted_ms[sorted_ms.len() / 2];
-    let p95_ms = sorted_ms[(sorted_ms.len() * 95) / 100];
+    let (prep_first_ms, prep_median_ms, prep_p95_ms, prep_final_ms) =
+        summarize_ms(&stats.prepare_latencies);
+    let (commit_first_ms, commit_median_ms, commit_p95_ms, commit_final_ms) =
+        summarize_ms(&stats.commit_latencies);
 
     println!(
-        "sequential_commit_throughput: commits={NUM_COMMITS} partitions_per_commit={PARTITIONS_PER_COMMIT} first={first_ms:.2}ms median={median_ms:.2}ms p95={p95_ms:.2}ms final={final_ms:.2}ms total_metadata_bytes={total_meta_bytes} final_commit_metadata_bytes={final_commit_meta_bytes}"
+        "sequential_commit_throughput: commits={NUM_COMMITS} partitions_per_commit={PARTITIONS_PER_COMMIT} prepare_first={prep_first_ms:.2}ms prepare_median={prep_median_ms:.2}ms prepare_p95={prep_p95_ms:.2}ms prepare_final={prep_final_ms:.2}ms commit_first={commit_first_ms:.2}ms commit_median={commit_median_ms:.2}ms commit_p95={commit_p95_ms:.2}ms commit_final={commit_final_ms:.2}ms total_metadata_bytes={} final_commit_metadata_bytes={}",
+        stats.total_meta_bytes, stats.final_commit_meta_bytes
     );
 
     let _ = fs::remove_dir_all(&tmp_root);
