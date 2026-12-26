@@ -2,11 +2,23 @@ import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { CheckCircle2 } from 'lucide-react';
 import { describe, expect, it, vi } from 'vitest';
+import type { PqcKeySummary } from '../api/types';
 import { ThemeProvider } from '../context/ThemeContext';
 import {
   TokenPasswordSetupScreen,
   type TokenPasswordSetupScreenProps,
 } from './TokenPasswordSetupScreen';
+
+const MOCK_KEM_KEY: PqcKeySummary = {
+  key_id: 'kem-key-1',
+  algorithm: 'ML-KEM-768',
+  public_key_b64: 'cHVi',
+  fingerprint_sha256: '0123456789abcdef0123456789abcdef',
+  active: true,
+  created_at: '2026-01-01T00:00:00Z',
+  purpose: 'credential_kem',
+  standard: 'FIPS-203',
+};
 
 function renderScreen(overrides: Partial<TokenPasswordSetupScreenProps> = {}) {
   const props: TokenPasswordSetupScreenProps = {
@@ -14,6 +26,13 @@ function renderScreen(overrides: Partial<TokenPasswordSetupScreenProps> = {}) {
     subtitle: 'Set your password to join the governance console',
     securityBannerAriaLabel: 'Activation security status',
     webCryptoAvailable: true,
+    pqcKeysIsError: false,
+    pqcKeysError: null,
+    pqcKeysIsRetrying: false,
+    onRetryPqcKeys: vi.fn(),
+    kemKey: MOCK_KEM_KEY,
+    pqcReadyLabel: 'Password encrypted with ML-KEM-768 before leaving your browser.',
+    pqcLoadingLabel: 'Preparing encrypted account activation…',
     isLoading: false,
     loadingAriaLabel: 'Validating invitation',
     loadingMessage: 'Verifying invitation link…',
@@ -23,8 +42,6 @@ function renderScreen(overrides: Partial<TokenPasswordSetupScreenProps> = {}) {
     invalidMessage: 'This invitation may have expired.',
     formAriaLabel: 'Activate account',
     summaryCard: <div>Summary for Elena Rostova</div>,
-    hasKemKey: true,
-    pqcNoticeText: 'Password encrypted with ML-KEM-768 before leaving your browser.',
     passwordFieldId: 'invite-password',
     confirmPasswordFieldId: 'invite-confirm-password',
     password: '',
@@ -54,7 +71,7 @@ function renderScreen(overrides: Partial<TokenPasswordSetupScreenProps> = {}) {
 }
 
 describe('TokenPasswordSetupScreen', () => {
-  it('renders the header, summary card, ML-KEM-768 notice, and password inputs with exact IDs', () => {
+  it('renders the header, PqcKeyStatusBanner ready state, summary card, and password inputs with exact IDs', () => {
     renderScreen();
 
     expect(
@@ -63,23 +80,23 @@ describe('TokenPasswordSetupScreen', () => {
     expect(
       screen.getByText('Set your password to join the governance console'),
     ).toBeInTheDocument();
-    expect(screen.getByRole('form', { name: 'Activate account' })).toBeInTheDocument();
-    expect(screen.getByText('Summary for Elena Rostova')).toBeInTheDocument();
+    expect(screen.getByRole('region', { name: 'Activation security status' })).toBeInTheDocument();
     expect(
       screen.getByText('Password encrypted with ML-KEM-768 before leaving your browser.'),
     ).toBeInTheDocument();
+    expect(screen.getByRole('form', { name: 'Activate account' })).toBeInTheDocument();
+    expect(screen.getByText('Summary for Elena Rostova')).toBeInTheDocument();
 
     const passwordInput = screen.getByLabelText('New password');
     const confirmInput = screen.getByLabelText('Confirm password');
     expect(passwordInput).toHaveAttribute('id', 'invite-password');
     expect(confirmInput).toHaveAttribute('id', 'invite-confirm-password');
-    expect(screen.queryByRole('region', { name: 'Activation security status' })).toBeNull();
   });
 
-  it('shows SecureContextBanner when WebCrypto is unavailable and hides ML-KEM-768 notice when key is missing', () => {
+  it('shows SecureContextBanner via PqcKeyStatusBanner when WebCrypto is unavailable', () => {
     renderScreen({
       webCryptoAvailable: false,
-      hasKemKey: false,
+      kemKey: undefined,
       canSubmit: false,
     });
 
@@ -88,6 +105,29 @@ describe('TokenPasswordSetupScreen', () => {
       screen.queryByText('Password encrypted with ML-KEM-768 before leaving your browser.'),
     ).toBeNull();
     expect(screen.getByRole('button', { name: 'Activate account & sign in' })).toBeDisabled();
+  });
+
+  it('shows PqcKeyStatusBanner error state and wires Retry button', async () => {
+    const user = userEvent.setup();
+    const { props } = renderScreen({
+      pqcKeysIsError: true,
+      pqcKeysError: new Error('Server offline'),
+      kemKey: undefined,
+      canSubmit: false,
+    });
+
+    expect(screen.getByRole('alert')).toHaveTextContent('Server unreachable');
+    await user.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(props.onRetryPqcKeys).toHaveBeenCalledTimes(1);
+  });
+
+  it('shows PqcKeyStatusBanner loading state while KEM key is pending', () => {
+    renderScreen({
+      kemKey: undefined,
+      canSubmit: false,
+    });
+
+    expect(screen.getByRole('status')).toHaveTextContent('Preparing encrypted account activation…');
   });
 
   it('renders the loading state card when isLoading is true', () => {
@@ -113,7 +153,7 @@ describe('TokenPasswordSetupScreen', () => {
     expect(props.onBackToSignIn).toHaveBeenCalledTimes(1);
   });
 
-  it('renders completionCard when provided instead of loading, error, or form states', () => {
+  it('renders completionCard when provided and hides PqcKeyStatusBanner, loading, error, and form states', () => {
     renderScreen({
       isLoading: true,
       isInvalid: true,
@@ -126,6 +166,7 @@ describe('TokenPasswordSetupScreen', () => {
 
     expect(screen.getByRole('region', { name: 'Password reset complete' })).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: 'Password updated' })).toBeInTheDocument();
+    expect(screen.queryByRole('region', { name: 'Activation security status' })).toBeNull();
     expect(screen.queryByRole('region', { name: 'Validating invitation' })).toBeNull();
     expect(screen.queryByRole('form', { name: 'Activate account' })).toBeNull();
   });

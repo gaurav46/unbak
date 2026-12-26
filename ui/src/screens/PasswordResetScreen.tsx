@@ -42,6 +42,13 @@ export function PasswordResetScreen({ token, onBackToSignIn }: PasswordResetScre
       subtitle="Governance console"
       securityBannerAriaLabel="Password reset security status"
       webCryptoAvailable={setup.webCryptoAvailable}
+      pqcKeysIsError={setup.pqcKeysIsError}
+      pqcKeysError={setup.pqcKeysError}
+      pqcKeysIsRetrying={setup.pqcKeysIsRetrying}
+      onRetryPqcKeys={setup.retryPqcKeys}
+      kemKey={setup.kemKey}
+      pqcReadyLabel="New password encrypted with ML-KEM-768 before transmission."
+      pqcLoadingLabel="Preparing encrypted password reset…"
       completionCard={
         completedUsername ? (
           <section
@@ -95,8 +102,6 @@ export function PasswordResetScreen({ token, onBackToSignIn }: PasswordResetScre
           </div>
         ) : null
       }
-      hasKemKey={setup.hasKemKey}
-      pqcNoticeText="New password encrypted with ML-KEM-768 before transmission."
       passwordFieldId="reset-password"
       confirmPasswordFieldId="reset-confirm-password"
       password={setup.password}

@@ -1,18 +1,20 @@
 import { act, renderHook } from '@testing-library/react';
 import type { SubmitEvent } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type { PqcKeySummary } from '../api/types';
 import type { PqcChallengedEnvelope } from '../lib/pqcCommon';
+
+const mockRefetchPqcKeys = vi.fn<() => Promise<unknown>>();
 
 const mockUsePqcKeys = vi.fn<
   (options?: { refetchOnWindowFocus?: boolean; retry?: boolean | number }) => {
     data?: {
-      credential_kem?: {
-        key_id: string;
-        algorithm: string;
-        public_key_b64: string;
-      };
+      credential_kem?: PqcKeySummary;
     };
-    isError?: boolean;
+    isError: boolean;
+    error: unknown;
+    isFetching: boolean;
+    refetch: () => Promise<unknown>;
   }
 >();
 const mockIsWebCryptoAvailable = vi.fn<() => boolean>();
@@ -39,6 +41,17 @@ vi.mock('./FormControls', () => ({
 }));
 
 import { useTokenPasswordSetup, type UseTokenPasswordSetupOptions } from './useTokenPasswordSetup';
+
+const MOCK_KEM_KEY: PqcKeySummary = {
+  key_id: 'kem-key-1',
+  algorithm: 'ML-KEM-768',
+  public_key_b64: 'cHVi',
+  fingerprint_sha256: '0123456789abcdef0123456789abcdef',
+  active: true,
+  created_at: '2026-01-01T00:00:00Z',
+  purpose: 'credential_kem',
+  standard: 'FIPS-203',
+};
 
 const MOCK_ENVELOPE: PqcChallengedEnvelope = {
   algorithm: 'ML-KEM-768+AES-256-GCM',
@@ -72,15 +85,15 @@ describe('useTokenPasswordSetup', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mockIsWebCryptoAvailable.mockReturnValue(true);
+    mockRefetchPqcKeys.mockResolvedValue({});
     mockUsePqcKeys.mockReturnValue({
       data: {
-        credential_kem: {
-          key_id: 'kem-key-1',
-          algorithm: 'ML-KEM-768',
-          public_key_b64: 'cHVi',
-        },
+        credential_kem: MOCK_KEM_KEY,
       },
       isError: false,
+      error: null,
+      isFetching: false,
+      refetch: mockRefetchPqcKeys,
     });
     mockSealChallengedPassword.mockResolvedValue(MOCK_ENVELOPE);
   });
@@ -90,8 +103,16 @@ describe('useTokenPasswordSetup', () => {
 
     expect(mockUsePqcKeys).toHaveBeenCalledWith({ refetchOnWindowFocus: true, retry: false });
     expect(result.current.webCryptoAvailable).toBe(true);
-    expect(result.current.hasKemKey).toBe(true);
+    expect(result.current.kemKey).toEqual(MOCK_KEM_KEY);
+    expect(result.current.pqcKeysIsError).toBe(false);
+    expect(result.current.pqcKeysError).toBeNull();
+    expect(result.current.pqcKeysIsRetrying).toBe(false);
     expect(result.current.canSubmit).toBe(true);
+
+    act(() => {
+      result.current.retryPqcKeys();
+    });
+    expect(mockRefetchPqcKeys).toHaveBeenCalledTimes(1);
   });
 
   it('rejects passwords shorter than 8 characters and focuses the password field', async () => {
@@ -208,11 +229,17 @@ describe('useTokenPasswordSetup', () => {
   });
 
   it('gates submission when ML-KEM-768 key is unavailable', async () => {
-    mockUsePqcKeys.mockReturnValue({ data: undefined, isError: false });
+    mockUsePqcKeys.mockReturnValue({
+      data: undefined,
+      isError: false,
+      error: null,
+      isFetching: false,
+      refetch: mockRefetchPqcKeys,
+    });
     const opts = defaultOptions();
     const { result } = renderHook(() => useTokenPasswordSetup(opts));
 
-    expect(result.current.hasKemKey).toBe(false);
+    expect(result.current.kemKey).toBeUndefined();
     expect(result.current.canSubmit).toBe(false);
 
     act(() => {
@@ -229,20 +256,23 @@ describe('useTokenPasswordSetup', () => {
   });
 
   it('gates submission when pqcKeysQuery is in an error state even if stale key data exists', async () => {
+    const fetchErr = new Error('network down');
     mockUsePqcKeys.mockReturnValue({
       data: {
-        credential_kem: {
-          key_id: 'kem-key-1',
-          algorithm: 'ML-KEM-768',
-          public_key_b64: 'cHVi',
-        },
+        credential_kem: MOCK_KEM_KEY,
       },
       isError: true,
+      error: fetchErr,
+      isFetching: true,
+      refetch: mockRefetchPqcKeys,
     });
     const opts = defaultOptions();
     const { result } = renderHook(() => useTokenPasswordSetup(opts));
 
-    expect(result.current.hasKemKey).toBe(true);
+    expect(result.current.kemKey).toEqual(MOCK_KEM_KEY);
+    expect(result.current.pqcKeysIsError).toBe(true);
+    expect(result.current.pqcKeysError).toBe(fetchErr);
+    expect(result.current.pqcKeysIsRetrying).toBe(true);
     expect(result.current.canSubmit).toBe(false);
 
     act(() => {

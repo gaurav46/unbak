@@ -116,7 +116,40 @@ def _create_valid_fixture(root: Path) -> None:
     _write(root, "ui/src/screens/SecurityAuditScreen.tsx", "export {};\n")
     _write(root, "ui/src/screens/UserManagementScreen.tsx", "export {};\n")
     _write(root, "ui/src/screens/LoginScreen.tsx", "export {};\n")
+    _write(root, "ui/src/screens/InviteActivationScreen.tsx", "export {};\n")
+    _write(root, "ui/src/screens/PasswordResetScreen.tsx", "export {};\n")
     _write(root, "ui/src/screens/SecurityAuditScreen.test.tsx", "export {};\n")
+    _write(
+        root,
+        "ui/src/AuthenticatedWorkspace.tsx",
+        "const ConnectionsSnapshotsScreen = lazyWithRetry(\n"
+        "  () => import('./screens/ConnectionsSnapshotsScreen').then((m) => ({ default: m.ConnectionsSnapshotsScreen })),\n"
+        "  { id: 'connections' },\n"
+        ");\n"
+        "const SecurityAuditScreen = lazyWithRetry(\n"
+        "  () => import('./screens/SecurityAuditScreen').then((m) => ({ default: m.SecurityAuditScreen })),\n"
+        "  { id: 'security' },\n"
+        ");\n"
+        "const UserManagementScreen = lazyWithRetry(\n"
+        "  () => import('./screens/UserManagementScreen').then((m) => ({ default: m.UserManagementScreen })),\n"
+        "  { id: 'users' },\n"
+        ");\n"
+        "const SCREEN_LOADERS: Record<ScreenId, ResettableLazyHandle> = {\n"
+        "  connections: ConnectionsSnapshotsScreen,\n"
+        "  security: SecurityAuditScreen,\n"
+        "  users: UserManagementScreen,\n"
+        "};\n",
+    )
+    _write(
+        root,
+        "ui/src/App.tsx",
+        "import { InviteActivationScreen } from './screens/InviteActivationScreen';\n"
+        "import { LoginScreen } from './screens/LoginScreen';\n"
+        "import { PasswordResetScreen } from './screens/PasswordResetScreen';\n"
+        "export function App() {\n"
+        "  return { InviteActivationScreen, LoginScreen, PasswordResetScreen };\n"
+        "}\n",
+    )
     _write(
         root,
         "ui/vite.config.ts",
@@ -412,14 +445,15 @@ def _create_valid_fixture(root: Path) -> None:
         "docs/plan/status.md",
         "# Status\n\n"
         "## Post-P4 Milestone (2026-12-08)\n\n"
-        "> **Historical snapshot (2026-12-08):** Originally had 2 permissions and 2 event kinds.\n\n"
+        "> **Historical snapshot (2026-12-08):** Originally had 2 screens, 2 permissions, and 2 event kinds.\n\n"
         "| Scope | Details |\n"
         "|---|---|\n"
-        "| Server | 2 original event kinds |\n\n"
+        "| Server | 2 original event kinds across all 2 screens |\n\n"
         "## Final Verified Workspace Snapshot (`main`, 2026-12-21)\n\n"
         "| Gate | Result | Details |\n"
         "|---|---|---|\n"
         "| Metadata DB migrations, RBAC & key security | **VERIFIED** | Embedded reversible migrations `0001`–`0002` (`0001_initial_schema`, `0002_rbac_permissions_pqc` in `crates/unbak-server/src/sql.rs`); **3** granular RBAC permissions, **4** `RealtimeEventKind` variants, **4** PQC-challenged endpoints |\n"
+        "| Governance UI (`ui/`) | **PASS** | Verified across all **3 authenticated screens** plus 3 public auth screens outside `AppShell`. |\n"
         "| Local dev stack image bump (2026-12-21, after #210) | **PASS** | All 1 `migrations/*.up.sql` init scripts apply cleanly on a fresh volume. |\n",
     )
     _write(root, "migrations/0001_initial_schema.up.sql", "-- 0001 up\n")
@@ -430,9 +464,11 @@ def _create_valid_fixture(root: Path) -> None:
         root,
         "README.md",
         "# unbak\n\n"
+        "Keeps all 3 authenticated screens updated live.\n\n"
         "## Repository Layout\n\n"
         "| Path | Purpose |\n"
         "|---|---|\n"
+        "| [ui/](ui/README.md) | Governance Console (3 authenticated screens + 3 public auth screens: `LoginScreen`, `InviteActivationScreen`, `PasswordResetScreen`) |\n"
         "| [migrations/](migrations/0001_initial_schema.up.sql) | Reversible Postgres schema (`0001_initial_schema`: core metadata; `0002_rbac_permissions_pqc`: granular RBAC) |\n",
     )
     _write(
@@ -932,6 +968,94 @@ struct SampleArgs {
                 any("docs/deck/source/slides/screens.html: lists 2 screen row(s)" in err for err in errors),
                 msg=f"expected deck row count mismatch error, got {errors}",
             )
+
+    def test_ui_screens_derived_from_workspace_router_and_public_auth_screens(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _create_valid_fixture(root)
+            # Adding a new public auth screen in App.tsx should keep authenticated count at 3.
+            _write(root, "ui/src/screens/MfaEnrollScreen.tsx", "export {};\n")
+            _write(
+                root,
+                "ui/src/App.tsx",
+                "import { InviteActivationScreen } from './screens/InviteActivationScreen';\n"
+                "import { LoginScreen } from './screens/LoginScreen';\n"
+                "import { MfaEnrollScreen } from './screens/MfaEnrollScreen';\n"
+                "import { PasswordResetScreen } from './screens/PasswordResetScreen';\n"
+                "export function App() {\n"
+                "  return { InviteActivationScreen, LoginScreen, MfaEnrollScreen, PasswordResetScreen };\n"
+                "}\n",
+            )
+            count, errors = check_doc_sync.check_ui_screens(root)
+            self.assertEqual(count, 3)
+            self.assertEqual(errors, [])
+
+    def test_unaccounted_and_overlapping_ui_screens_fail(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _create_valid_fixture(root)
+            _write(root, "ui/src/screens/OrphanScreen.tsx", "export {};\n")
+            _, errors = check_doc_sync.check_ui_screens(root)
+            self.assertTrue(
+                any("OrphanScreen.tsx" in err and "not wired" in err for err in errors),
+                msg=f"expected unaccounted screen error, got {errors}",
+            )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _create_valid_fixture(root)
+            _write(
+                root,
+                "ui/src/App.tsx",
+                "import { InviteActivationScreen } from './screens/InviteActivationScreen';\n"
+                "import { LoginScreen } from './screens/LoginScreen';\n"
+                "import { PasswordResetScreen } from './screens/PasswordResetScreen';\n"
+                "import { SecurityAuditScreen } from './screens/SecurityAuditScreen';\n"
+                "export function App() {\n"
+                "  return { InviteActivationScreen, LoginScreen, PasswordResetScreen, SecurityAuditScreen };\n"
+                "}\n",
+            )
+            _, errors = check_doc_sync.check_ui_screens(root)
+            self.assertTrue(
+                any("SecurityAuditScreen.tsx" in err and "both wire" in err for err in errors),
+                msg=f"expected overlapping screen error, got {errors}",
+            )
+
+    def test_root_readme_stale_screen_count_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _create_valid_fixture(root)
+            _write(
+                root,
+                "README.md",
+                "# unbak\n\n"
+                "Keeps all 5 authenticated screens updated live.\n",
+            )
+            _, errors = check_doc_sync.check_ui_screens(root)
+            self.assertTrue(
+                any("README.md:3" in err and "all 5 authenticated screens" in err for err in errors),
+                msg=f"expected README.md screen count mismatch error, got {errors}",
+            )
+
+    def test_status_snapshot_stale_screen_count_fails_while_historical_ignored(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _create_valid_fixture(root)
+            _write(
+                root,
+                "docs/plan/status.md",
+                "# Status\n\n"
+                "## Post-P4 Milestone (2026-12-08)\n\n"
+                "> **Historical snapshot (2026-12-08):** Originally had 12 screens.\n\n"
+                "## Final Verified Workspace Snapshot (`main`, 2026-12-25)\n\n"
+                "| Gate | Result | Details |\n"
+                "|---|---|---|\n"
+                "| Governance UI (`ui/`) | **PASS** | Verified across all **5 authenticated screens** |\n",
+            )
+            _, errors = check_doc_sync.check_ui_screens(root)
+            self.assertEqual(len(errors), 1, msg=f"expected only snapshot error, got {errors}")
+            self.assertIn("docs/plan/status.md:11", errors[0])
+            self.assertIn("5 authenticated screens", errors[0])
 
     def test_missing_classification_label_in_plan_labels_list_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -2154,6 +2278,8 @@ class PreCommitHookParityTest(unittest.TestCase):
             "crates/unbak-worker/Cargo.toml",
             "docs/deck/source/slides/screens.html",
             "docs/deck/source/slides/deid.html",
+            "ui/src/App.tsx",
+            "ui/src/AuthenticatedWorkspace.tsx",
             "ui/src/screens/SecurityAuditScreen.tsx",
             "ui/vite.config.ts",
             ".github/CODEOWNERS",
@@ -2174,7 +2300,7 @@ class PreCommitHookParityTest(unittest.TestCase):
         unwatched_paths = (
             "crates/unbak-core/src/lib.rs",
             "docs/deck/source/style.css",
-            "ui/src/App.tsx",
+            "ui/src/main.tsx",
         )
 
         with tempfile.TemporaryDirectory() as tmpdir:

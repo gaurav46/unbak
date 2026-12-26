@@ -1,6 +1,7 @@
 import { useState, type SubmitEvent } from 'react';
 import { errorMessage } from '../api/client';
 import { usePqcKeys } from '../api/pqcKeys';
+import type { PqcKeySummary } from '../api/types';
 import { focusFieldById } from './FormControls';
 import { sealChallengedPassword } from '../lib/pqcChallenge';
 import { isWebCryptoAvailable, type PqcChallengedEnvelope } from '../lib/pqcCommon';
@@ -27,7 +28,11 @@ export interface UseTokenPasswordSetupResult {
   submitError: string | null;
   pending: boolean;
   webCryptoAvailable: boolean;
-  hasKemKey: boolean;
+  kemKey?: PqcKeySummary;
+  pqcKeysIsError: boolean;
+  pqcKeysError: unknown;
+  pqcKeysIsRetrying: boolean;
+  retryPqcKeys: () => void;
   canSubmit: boolean;
   handlePasswordChange: (value: string) => void;
   handleConfirmPasswordChange: (value: string) => void;
@@ -52,9 +57,13 @@ export function useTokenPasswordSetup({
   const [pending, setPending] = useState(false);
 
   const webCryptoAvailable = isWebCryptoAvailable();
-  const hasKemKey = Boolean(pqcKeysQuery.data?.credential_kem);
+  const kemKey = pqcKeysQuery.data?.credential_kem;
   const canSubmit =
-    webCryptoAvailable && hasKemKey && !pqcKeysQuery.isError && isTokenReady && !pending;
+    webCryptoAvailable && Boolean(kemKey) && !pqcKeysQuery.isError && isTokenReady && !pending;
+
+  const retryPqcKeys = () => {
+    void pqcKeysQuery.refetch();
+  };
 
   const handlePasswordChange = (value: string) => {
     setPassword(value);
@@ -119,7 +128,11 @@ export function useTokenPasswordSetup({
     submitError,
     pending,
     webCryptoAvailable,
-    hasKemKey,
+    kemKey,
+    pqcKeysIsError: pqcKeysQuery.isError,
+    pqcKeysError: pqcKeysQuery.error,
+    pqcKeysIsRetrying: pqcKeysQuery.isFetching,
+    retryPqcKeys,
     canSubmit,
     handlePasswordChange,
     handleConfirmPasswordChange,

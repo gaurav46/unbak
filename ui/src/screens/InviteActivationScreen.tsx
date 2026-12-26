@@ -48,6 +48,13 @@ export function InviteActivationScreen({
       subtitle="Set your password to join the governance console"
       securityBannerAriaLabel="Activation security status"
       webCryptoAvailable={setup.webCryptoAvailable}
+      pqcKeysIsError={setup.pqcKeysIsError}
+      pqcKeysError={setup.pqcKeysError}
+      pqcKeysIsRetrying={setup.pqcKeysIsRetrying}
+      onRetryPqcKeys={setup.retryPqcKeys}
+      kemKey={setup.kemKey}
+      pqcReadyLabel="Password encrypted with ML-KEM-768 before leaving your browser."
+      pqcLoadingLabel="Preparing encrypted account activation…"
       isLoading={inviteQuery.isLoading}
       loadingAriaLabel="Validating invitation"
       loadingMessage="Verifying invitation link…"
@@ -93,8 +100,6 @@ export function InviteActivationScreen({
           </div>
         ) : null
       }
-      hasKemKey={setup.hasKemKey}
-      pqcNoticeText="Password encrypted with ML-KEM-768 before leaving your browser."
       passwordFieldId="invite-password"
       confirmPasswordFieldId="invite-confirm-password"
       password={setup.password}

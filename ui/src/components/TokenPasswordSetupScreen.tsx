@@ -1,5 +1,6 @@
 import type { ReactNode, SubmitEvent } from 'react';
-import { AlertTriangle, ArrowLeft, KeyRound, Loader2, Shield } from 'lucide-react';
+import { AlertTriangle, ArrowLeft, Loader2, Shield } from 'lucide-react';
+import type { PqcKeySummary } from '../api/types';
 import {
   ActionButton,
   FormErrorSummary,
@@ -7,7 +8,7 @@ import {
   OutlinedButton,
   TextInput,
 } from './FormControls';
-import { SecureContextBanner } from './SecureContextBanner';
+import { PqcKeyStatusBanner } from './PqcKeyStatusBanner';
 import { ThemeSwitcher } from './ThemeSwitcher';
 import type { TokenPasswordFieldErrors } from './useTokenPasswordSetup';
 
@@ -16,6 +17,13 @@ export interface TokenPasswordSetupScreenProps {
   subtitle: string;
   securityBannerAriaLabel: string;
   webCryptoAvailable: boolean;
+  pqcKeysIsError: boolean;
+  pqcKeysError: unknown;
+  pqcKeysIsRetrying: boolean;
+  onRetryPqcKeys: () => void;
+  kemKey?: PqcKeySummary;
+  pqcReadyLabel: string;
+  pqcLoadingLabel: string;
   completionCard?: ReactNode;
   isLoading: boolean;
   loadingAriaLabel: string;
@@ -26,8 +34,6 @@ export interface TokenPasswordSetupScreenProps {
   invalidMessage: string;
   formAriaLabel: string;
   summaryCard: ReactNode;
-  hasKemKey: boolean;
-  pqcNoticeText: string;
   passwordFieldId: string;
   confirmPasswordFieldId: string;
   password: string;
@@ -50,6 +56,13 @@ export function TokenPasswordSetupScreen({
   subtitle,
   securityBannerAriaLabel,
   webCryptoAvailable,
+  pqcKeysIsError,
+  pqcKeysError,
+  pqcKeysIsRetrying,
+  onRetryPqcKeys,
+  kemKey,
+  pqcReadyLabel,
+  pqcLoadingLabel,
   completionCard,
   isLoading,
   loadingAriaLabel,
@@ -60,8 +73,6 @@ export function TokenPasswordSetupScreen({
   invalidMessage,
   formAriaLabel,
   summaryCard,
-  hasKemKey,
-  pqcNoticeText,
   passwordFieldId,
   confirmPasswordFieldId,
   password,
@@ -94,7 +105,19 @@ export function TokenPasswordSetupScreen({
           </div>
         </div>
 
-        {!webCryptoAvailable && <SecureContextBanner ariaLabel={securityBannerAriaLabel} />}
+        {!completionCard && (
+          <PqcKeyStatusBanner
+            ariaLabel={securityBannerAriaLabel}
+            webCryptoAvailable={webCryptoAvailable}
+            isError={pqcKeysIsError}
+            error={pqcKeysError}
+            isRetrying={pqcKeysIsRetrying}
+            onRetry={onRetryPqcKeys}
+            kemKey={kemKey}
+            readyLabel={pqcReadyLabel}
+            loadingLabel={pqcLoadingLabel}
+          />
+        )}
 
         {completionCard ? (
           completionCard
@@ -135,13 +158,6 @@ export function TokenPasswordSetupScreen({
             className="rounded-xl border border-outline bg-white p-6 space-y-4"
           >
             {summaryCard}
-
-            {hasKemKey && (
-              <div className="flex items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-900">
-                <KeyRound className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                <span>{pqcNoticeText}</span>
-              </div>
-            )}
 
             <FormField
               id={passwordFieldId}
