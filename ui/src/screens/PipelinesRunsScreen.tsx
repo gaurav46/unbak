@@ -4537,11 +4537,7 @@ function EditPipelineForm({
     key: string,
     updater: (row: ScheduleRowDraft) => ScheduleRowDraft,
   ) => {
-    const next = scheduleRows.map((row) => (row.key === key ? updater(row) : row));
-    setScheduleRows(next);
-    if (evaluateScheduleRows(next).activeConfigurationCount > 0) {
-      setConfirmClearSchedules(false);
-    }
+    setScheduleRows((prev) => prev.map((row) => (row.key === key ? updater(row) : row)));
     setError(null);
   };
 

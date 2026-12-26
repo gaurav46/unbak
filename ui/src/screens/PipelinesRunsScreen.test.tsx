@@ -10787,6 +10787,7 @@ describe('PipelinesRunsScreen', () => {
     await user.click(screen.getByRole('button', { name: /collapse dbo\.claims/i }));
     await user.click(screen.getByRole('button', { name: /expand dbo\.claims/i }));
     expect(highlightedRow).not.toHaveFocus();
+  });
 
   it('edits multi-schedule pipelines without 422 errors, omits unchanged schedules, and requires confirmation to clear all schedules in EditPipelineForm', async () => {
     const user = userEvent.setup();

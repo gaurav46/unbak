@@ -5499,7 +5499,6 @@ describe('TransformPresetDrawer', () => {
     );
   });
 
-
   it('shows inline consistent_with notice, strips consistent_with on preset save, and keeps column binding', async () => {
     const user = userEvent.setup();
     const queryClient = createQueryClient();
