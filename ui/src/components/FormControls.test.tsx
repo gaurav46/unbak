@@ -459,6 +459,74 @@ describe('FormControls', () => {
     expect(reenabledToggle).not.toHaveAttribute('aria-describedby');
   });
 
+  it('keeps Switch focusable with aria-disabled="true" and aria-busy="true" while pending, suppresses activation, and supports preserveFocusWhenPending={false} opt-out', async () => {
+    const user = userEvent.setup();
+    const onClick = vi.fn();
+    const { rerender } = render(
+      <Switch checked={false} aria-label="Enable Slack channel" onClick={onClick} />,
+    );
+
+    const toggle = screen.getByRole('switch', { name: 'Enable Slack channel' });
+    toggle.focus();
+    expect(toggle).toHaveFocus();
+    expect(toggle).toBeEnabled();
+    expect(toggle).not.toHaveAttribute('aria-disabled');
+    expect(toggle).not.toHaveAttribute('aria-busy');
+
+    rerender(
+      <Switch checked={false} pending aria-label="Enable Slack channel" onClick={onClick} />,
+    );
+
+    const pendingToggle = screen.getByRole('switch', { name: 'Enable Slack channel' });
+    expect(pendingToggle).toHaveFocus();
+    expect(pendingToggle).not.toBeDisabled();
+    expect(pendingToggle).toHaveAttribute('aria-disabled', 'true');
+    expect(pendingToggle).toHaveAttribute('aria-busy', 'true');
+    expect(pendingToggle).toHaveClass(
+      'aria-disabled:cursor-not-allowed',
+      'aria-disabled:opacity-50',
+    );
+    await user.click(pendingToggle);
+    await user.keyboard('{Enter}');
+    await user.keyboard(' ');
+    expect(onClick).not.toHaveBeenCalled();
+    expect(pendingToggle).toHaveFocus();
+
+    // Passing preserveFocusWhenPending={false} opts back into native disabled while pending.
+    rerender(
+      <Switch
+        checked={false}
+        pending
+        preserveFocusWhenPending={false}
+        aria-label="Enable Slack channel"
+        onClick={onClick}
+      />,
+    );
+
+    const nativeDisabledPendingToggle = screen.getByRole('switch', {
+      name: 'Enable Slack channel',
+    });
+    expect(nativeDisabledPendingToggle).toBeDisabled();
+    expect(nativeDisabledPendingToggle).not.toHaveAttribute('aria-disabled');
+    expect(nativeDisabledPendingToggle).toHaveAttribute('aria-busy', 'true');
+
+    // Explicit disabled still applies native disabled even when preserveFocusWhenPending is true.
+    rerender(
+      <Switch
+        checked={false}
+        disabled
+        pending
+        aria-label="Enable Slack channel"
+        onClick={onClick}
+      />,
+    );
+
+    const disabledToggle = screen.getByRole('switch', { name: 'Enable Slack channel' });
+    expect(disabledToggle).toBeDisabled();
+    expect(disabledToggle).not.toHaveAttribute('aria-disabled');
+    expect(disabledToggle).toHaveAttribute('aria-busy', 'true');
+  });
+
   it('sets aria-invalid and rose error border classes on TextInput, Select, and TextArea when invalid', () => {
     const { rerender } = render(
       <div>

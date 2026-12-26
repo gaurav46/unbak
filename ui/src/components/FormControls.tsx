@@ -768,6 +768,14 @@ export interface SwitchProps extends Omit<
   checked: boolean;
   /** Visual size preset: `'sm'` (`h-5 w-9`) or `'md'` (`h-6 w-11`). Defaults to `'md'`. */
   size?: SwitchSize;
+  /** True while the toggle mutation triggered by this switch is in flight. */
+  pending?: boolean;
+  /**
+   * When `true` (default), keeps the switch focusable while `pending` (using `aria-disabled="true"`
+   * instead of native `disabled`) so activating the switch does not drop keyboard focus.
+   * Pass `false` to opt into native `disabled` while pending.
+   */
+  preserveFocusWhenPending?: boolean;
   /** Plain-language explanation surfaced via `title` and `aria-describedby` when disabled. */
   disabledReason?: string;
 }
@@ -798,19 +806,33 @@ const SWITCH_SIZES: Record<
 export function Switch({
   checked,
   size = 'md',
+  pending = false,
+  preserveFocusWhenPending = true,
   disabled,
   disabledReason,
   title,
   'aria-describedby': ariaDescribedBy,
+  'aria-disabled': ariaDisabledProp,
+  onClick,
   className,
   ...props
 }: SwitchProps) {
   const reasonId = useId();
+  const isSoftDisabled = Boolean(preserveFocusWhenPending && pending && !disabled);
+  const isNativeDisabled = Boolean(disabled || (pending && !preserveFocusWhenPending));
   const showReason = Boolean(disabled && disabledReason);
   const describedBy = showReason
     ? [ariaDescribedBy, reasonId].filter(Boolean).join(' ')
     : ariaDescribedBy;
   const sizeStyles = SWITCH_SIZES[size];
+
+  const handleClick: ComponentPropsWithRef<'button'>['onClick'] = (event) => {
+    if (isSoftDisabled) {
+      event.preventDefault();
+      return;
+    }
+    onClick?.(event);
+  };
 
   return (
     <>
@@ -819,11 +841,14 @@ export function Switch({
         type="button"
         role="switch"
         aria-checked={checked}
-        disabled={disabled}
+        disabled={isNativeDisabled}
+        aria-disabled={isSoftDisabled ? true : ariaDisabledProp}
+        aria-busy={pending ? true : undefined}
+        onClick={onClick || isSoftDisabled ? handleClick : undefined}
         title={showReason ? (title ?? disabledReason) : title}
         aria-describedby={describedBy}
         className={cx(
-          'relative inline-flex shrink-0 cursor-pointer items-center rounded-full border-2 transition-colors disabled:cursor-not-allowed disabled:opacity-50',
+          'relative inline-flex shrink-0 cursor-pointer items-center rounded-full border-2 transition-colors disabled:cursor-not-allowed disabled:opacity-50 aria-disabled:cursor-not-allowed aria-disabled:opacity-50',
           sizeStyles.track,
           checked ? 'border-primary bg-primary' : 'border-outline bg-surface-container-high',
           className,

@@ -2825,4 +2825,348 @@ describe('AlertsScreen — Alert Channels & Webhooks', () => {
       pipeline_ids: [],
     });
   });
+
+  it('preserves focus on SMTP Retry while refetching and across repeated failures', async () => {
+    const user = userEvent.setup();
+    let smtpPhase: 'initial-fail' | 'retry-fail' | 'retry-succeed' = 'initial-fail';
+    let retryFailAttempts = 0;
+    let releaseRetryFail!: () => void;
+    const retryFailGate = new Promise<void>((resolve) => {
+      releaseRetryFail = resolve;
+    });
+    let releaseRetrySucceed!: () => void;
+    const retrySucceedGate = new Promise<void>((resolve) => {
+      releaseRetrySucceed = resolve;
+    });
+
+    server.use(
+      http.get(`${API_BASE}/notifications/smtp`, async () => {
+        if (smtpPhase === 'initial-fail') {
+          return HttpResponse.json({ error: 'smtp store unavailable' }, { status: 500 });
+        }
+        if (smtpPhase === 'retry-fail') {
+          retryFailAttempts += 1;
+          await retryFailGate;
+          return HttpResponse.json({ error: 'smtp store still unavailable' }, { status: 500 });
+        }
+        await retrySucceedGate;
+        return HttpResponse.json({
+          configured: true,
+          host: 'smtp.corp.example.com',
+          port: 587,
+          tls_mode: 'starttls',
+          from_address: 'alerts@unbak.example.com',
+          username: 'alerts-relay',
+          secret_id: null,
+        });
+      }),
+    );
+
+    renderAppAs('casey.admin', 'alerts');
+
+    const smtpRegion = await screen.findByRole('region', { name: /workspace smtp relay/i });
+    const retryBtn = await within(smtpRegion).findByRole('button', { name: /^retry$/i });
+    const configureBtn = within(smtpRegion).getByRole('button', { name: /configure smtp/i });
+
+    smtpPhase = 'retry-fail';
+    await user.click(retryBtn);
+
+    await waitFor(() => {
+      expect(retryBtn).toHaveAttribute('aria-disabled', 'true');
+      expect(retryBtn).toHaveAttribute('aria-busy', 'true');
+    });
+    expect(retryBtn).not.toBeDisabled();
+    expect(retryBtn).toHaveTextContent('Retrying…');
+    expect(retryBtn).toHaveFocus();
+    expect(document.activeElement).toBe(retryBtn);
+
+    // Duplicate click while soft-disabled does not trigger another fetch.
+    await user.click(retryBtn);
+    expect(retryFailAttempts).toBe(1);
+
+    // Failing again keeps focus on Retry.
+    releaseRetryFail();
+    await waitFor(() => {
+      expect(retryBtn).not.toHaveAttribute('aria-disabled');
+      expect(retryBtn).not.toHaveAttribute('aria-busy');
+    });
+    expect(retryBtn).toHaveTextContent('Retry');
+    expect(retryBtn).toHaveFocus();
+
+    // Succeeding on the next retry restores focus to Configure SMTP.
+    smtpPhase = 'retry-succeed';
+    await user.click(retryBtn);
+    await waitFor(() => {
+      expect(retryBtn).toHaveAttribute('aria-busy', 'true');
+    });
+    expect(retryBtn).toHaveFocus();
+    releaseRetrySucceed();
+
+    expect(await within(smtpRegion).findByText(/^configured$/i)).toBeInTheDocument();
+    await waitFor(() => {
+      expect(configureBtn).toBeEnabled();
+      expect(configureBtn).toHaveFocus();
+    });
+  });
+
+  it('preserves focus with soft-disabled states across Test SMTP, channel Switch, Send test, draft Send test, Save channel, and Refresh', async () => {
+    const user = userEvent.setup();
+    const channelId = '00000000-0000-4000-8020-000000000077';
+    let channelRecord = {
+      id: channelId,
+      name: 'Ops Slack Focus Channel',
+      kind: 'slack_webhook' as const,
+      url: 'https://hooks.slack.com/services/T000/B000/FOCUS',
+      recipients: [],
+      events: ['run_failed'],
+      pipeline_ids: [],
+      environments: [],
+      enabled: true,
+      secret_id: null,
+      custom_headers: [],
+      payload_properties: [],
+      created_at: '2026-12-01T10:00:00Z',
+      updated_at: '2026-12-01T10:05:00Z',
+    };
+
+    let releaseSmtpTest!: () => void;
+    const smtpTestGate = new Promise<void>((resolve) => {
+      releaseSmtpTest = resolve;
+    });
+    let releaseToggle!: () => void;
+    const toggleGate = new Promise<void>((resolve) => {
+      releaseToggle = resolve;
+    });
+    let releaseChannelTest!: () => void;
+    const channelTestGate = new Promise<void>((resolve) => {
+      releaseChannelTest = resolve;
+    });
+    let releaseDraftTest!: () => void;
+    const draftTestGate = new Promise<void>((resolve) => {
+      releaseDraftTest = resolve;
+    });
+    let releaseCreate!: () => void;
+    const createGate = new Promise<void>((resolve) => {
+      releaseCreate = resolve;
+    });
+    let gateDeliveriesRefresh = false;
+    let releaseDeliveriesRefresh!: () => void;
+    const deliveriesRefreshGate = new Promise<void>((resolve) => {
+      releaseDeliveriesRefresh = resolve;
+    });
+
+    let smtpTestCount = 0;
+    let toggleCount = 0;
+    let channelTestCount = 0;
+    let draftTestCount = 0;
+    let createCount = 0;
+    let gatedDeliveriesRefreshCount = 0;
+
+    server.use(
+      http.get(`${API_BASE}/notifications/smtp`, () =>
+        HttpResponse.json({
+          configured: true,
+          host: 'smtp.corp.example.com',
+          port: 587,
+          tls_mode: 'starttls',
+          from_address: 'alerts@unbak.example.com',
+          username: 'alerts-relay',
+          secret_id: null,
+        }),
+      ),
+      http.post(`${API_BASE}/notifications/smtp/test`, async () => {
+        smtpTestCount += 1;
+        await smtpTestGate;
+        return HttpResponse.json({ ok: true, message: 'SMTP 250 OK' });
+      }),
+      http.get(`${API_BASE}/notifications/channels`, () => HttpResponse.json([channelRecord])),
+      http.patch(`${API_BASE}/notifications/channels/${channelId}`, async ({ request }) => {
+        toggleCount += 1;
+        const body = (await request.json()) as { enabled?: boolean };
+        await toggleGate;
+        channelRecord = {
+          ...channelRecord,
+          enabled: body.enabled ?? channelRecord.enabled,
+          updated_at: '2026-12-01T10:06:00Z',
+        };
+        return HttpResponse.json(channelRecord);
+      }),
+      http.post(`${API_BASE}/notifications/channels/${channelId}/test`, async () => {
+        channelTestCount += 1;
+        await channelTestGate;
+        return HttpResponse.json({
+          id: '00000000-0000-4000-8021-000000000077',
+          channel_id: channelId,
+          channel_name: channelRecord.name,
+          event_kind: 'test',
+          status: 'delivered',
+          http_status: 200,
+          created_at: '2026-12-01T10:07:00Z',
+        });
+      }),
+      http.post(`${API_BASE}/notifications/channels/test`, async () => {
+        draftTestCount += 1;
+        await draftTestGate;
+        return HttpResponse.json({
+          status: 'delivered',
+          http_status: 200,
+          message: 'Draft test delivered',
+        });
+      }),
+      http.post(`${API_BASE}/notifications/channels`, async ({ request }) => {
+        createCount += 1;
+        const body = (await request.json()) as { name: string; url: string };
+        await createGate;
+        return HttpResponse.json(
+          {
+            ...channelRecord,
+            id: '00000000-0000-4000-8020-000000000078',
+            name: body.name,
+            url: body.url,
+          },
+          { status: 201 },
+        );
+      }),
+      http.get(`${API_BASE}/notifications/deliveries`, async () => {
+        if (gateDeliveriesRefresh) {
+          gatedDeliveriesRefreshCount += 1;
+          await deliveriesRefreshGate;
+        }
+        return HttpResponse.json([]);
+      }),
+    );
+
+    renderAppAs('casey.admin', 'alerts');
+
+    const smtpRegion = await screen.findByRole('region', { name: /workspace smtp relay/i });
+    const channelsRegion = await screen.findByRole('region', {
+      name: /configured alert channels/i,
+    });
+    const formRegion = screen.getByRole('region', { name: /new alert channel/i });
+    const deliveriesRegion = screen.getByRole('region', {
+      name: /^recent notification deliveries$/i,
+    });
+    expect(await within(channelsRegion).findByText('Ops Slack Focus Channel')).toBeInTheDocument();
+
+    // 1. Status strip Test SMTP
+    const testSmtpBtn = await within(smtpRegion).findByRole('button', { name: /^test smtp$/i });
+    await user.click(testSmtpBtn);
+    await waitFor(() => {
+      expect(testSmtpBtn).toHaveAttribute('aria-disabled', 'true');
+      expect(testSmtpBtn).toHaveAttribute('aria-busy', 'true');
+    });
+    expect(testSmtpBtn).not.toBeDisabled();
+    expect(testSmtpBtn).toHaveTextContent('Testing…');
+    expect(document.activeElement).toBe(testSmtpBtn);
+    await user.click(testSmtpBtn);
+    expect(smtpTestCount).toBe(1);
+    releaseSmtpTest();
+    await waitFor(() => {
+      expect(testSmtpBtn).not.toHaveAttribute('aria-busy');
+    });
+
+    // 2. Per-channel Switch
+    const toggleSwitch = within(channelsRegion).getByRole('switch', {
+      name: 'Enable Ops Slack Focus Channel',
+    });
+    await user.click(toggleSwitch);
+    await waitFor(() => {
+      expect(toggleSwitch).toHaveAttribute('aria-disabled', 'true');
+      expect(toggleSwitch).toHaveAttribute('aria-busy', 'true');
+    });
+    expect(toggleSwitch).not.toBeDisabled();
+    expect(document.activeElement).toBe(toggleSwitch);
+    await user.click(toggleSwitch);
+    expect(toggleCount).toBe(1);
+    releaseToggle();
+    await waitFor(() => {
+      expect(toggleSwitch).not.toHaveAttribute('aria-busy');
+    });
+
+    // 3. Per-channel Send test
+    const rowSendTestBtn = within(channelsRegion).getByRole('button', {
+      name: 'Send test for Ops Slack Focus Channel',
+    });
+    await user.click(rowSendTestBtn);
+    await waitFor(() => {
+      expect(rowSendTestBtn).toHaveAttribute('aria-disabled', 'true');
+      expect(rowSendTestBtn).toHaveAttribute('aria-busy', 'true');
+    });
+    expect(rowSendTestBtn).not.toBeDisabled();
+    expect(rowSendTestBtn).toHaveTextContent('Sending…');
+    expect(document.activeElement).toBe(rowSendTestBtn);
+    await user.click(rowSendTestBtn);
+    expect(channelTestCount).toBe(1);
+    releaseChannelTest();
+    await waitFor(() => {
+      expect(rowSendTestBtn).not.toHaveAttribute('aria-busy');
+    });
+
+    // 4. Draft Send test
+    const nameInput = within(formRegion).getByLabelText(/^name$/i);
+    await user.click(nameInput);
+    await user.paste('Draft Focus Channel');
+    const urlInput = within(formRegion).getByLabelText(/endpoint url/i);
+    await user.click(urlInput);
+    await user.paste('https://hooks.slack.com/services/T000/B000/DRAFT');
+
+    const draftSendTestBtn = within(formRegion).getByRole('button', { name: /^send test$/i });
+    await user.click(draftSendTestBtn);
+    await waitFor(() => {
+      expect(draftSendTestBtn).toHaveAttribute('aria-disabled', 'true');
+      expect(draftSendTestBtn).toHaveAttribute('aria-busy', 'true');
+    });
+    expect(draftSendTestBtn).not.toBeDisabled();
+    expect(draftSendTestBtn).toHaveTextContent('Testing…');
+    expect(document.activeElement).toBe(draftSendTestBtn);
+    await user.click(draftSendTestBtn);
+    expect(draftTestCount).toBe(1);
+    releaseDraftTest();
+    await waitFor(() => {
+      expect(draftSendTestBtn).not.toHaveAttribute('aria-busy');
+    });
+
+    // 5. Save channel ActionButton + duplicate Enter submit guard in handleSubmit
+    const saveBtn = within(formRegion).getByRole('button', { name: /^save channel$/i });
+    await user.click(saveBtn);
+    await waitFor(() => {
+      expect(saveBtn).toHaveAttribute('aria-disabled', 'true');
+      expect(saveBtn).toHaveAttribute('aria-busy', 'true');
+    });
+    expect(saveBtn).not.toBeDisabled();
+    expect(saveBtn).toHaveTextContent('Saving…');
+    expect(document.activeElement).toBe(saveBtn);
+    await user.click(saveBtn);
+    expect(createCount).toBe(1);
+
+    // Pressing Enter inside a sibling form input while saving must not submit a duplicate request.
+    nameInput.focus();
+    await user.keyboard('{Enter}');
+    expect(createCount).toBe(1);
+    releaseCreate();
+    await waitFor(() => {
+      expect(saveBtn).not.toHaveAttribute('aria-busy');
+    });
+
+    // 6. Recent Deliveries Refresh
+    const refreshBtn = within(deliveriesRegion).getByRole('button', { name: /^refresh$/i });
+    await waitFor(() => {
+      expect(refreshBtn).not.toHaveAttribute('aria-busy');
+    });
+    gateDeliveriesRefresh = true;
+    await user.click(refreshBtn);
+    await waitFor(() => {
+      expect(refreshBtn).toHaveAttribute('aria-disabled', 'true');
+      expect(refreshBtn).toHaveAttribute('aria-busy', 'true');
+    });
+    expect(refreshBtn).not.toBeDisabled();
+    expect(refreshBtn).toHaveTextContent('Refresh');
+    expect(document.activeElement).toBe(refreshBtn);
+    await user.click(refreshBtn);
+    expect(gatedDeliveriesRefreshCount).toBe(1);
+    releaseDeliveriesRefresh();
+    await waitFor(() => {
+      expect(refreshBtn).not.toHaveAttribute('aria-busy');
+    });
+  });
 });
