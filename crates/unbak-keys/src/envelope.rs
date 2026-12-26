@@ -12,20 +12,12 @@ use zeroize::Zeroizing;
 
 use crate::error::{KeyError, Result};
 use crate::kek::{KEK_LEN, KekMaterial, KekProvider};
-use crate::pqc::{MlKem768Keypair, PQC_CREDENTIAL_ENVELOPE_ALGORITHM, derive_hybrid_kek};
 
 /// Algorithm tag stored on v1 classical AES-256-GCM [`WrappedSecret`] envelopes.
 pub const ENVELOPE_ALGORITHM_AES_256_GCM: &str = "AES-256-GCM";
 
-/// Algorithm tag stored on v2 post-quantum hybrid [`WrappedSecret`] envelopes
-/// (`ML-KEM-768 + HKDF-SHA256 + AES-256-GCM`).
-pub const ENVELOPE_ALGORITHM_ML_KEM_768_AES_256_GCM: &str = PQC_CREDENTIAL_ENVELOPE_ALGORITHM;
-
 /// Envelope schema version for v1 AES-256-GCM wrapped secrets.
 pub const ENVELOPE_VERSION_V1: u32 = 1;
-
-/// Envelope schema version for v2 hybrid ML-KEM-768 + AES-256-GCM wrapped secrets.
-pub const ENVELOPE_VERSION_V2: u32 = 2;
 
 /// Byte length of each per-secret random data-encryption key (DEK).
 pub const DEK_LEN: usize = 32;
@@ -39,8 +31,9 @@ const DEK_WRAP_TAG: &[u8] = b"dek-wrap";
 
 /// Envelope-encrypted secret stored in the metadata database (ADR 0008).
 ///
-/// Contains only AES-256-GCM ciphertexts, optional ML-KEM-768 KEM ciphertexts (v2 hybrid),
-/// nonces, and non-sensitive metadata — never plaintext secret bytes or KEK material.
+/// Contains only AES-256-GCM ciphertexts, optional reserved KEM metadata fields for schema
+/// compatibility, nonces, and non-sensitive metadata — never plaintext secret bytes or KEK
+/// material.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WrappedSecret {
     /// Logical secret identifier (for example `"tok-lowerenv-2026"`).
@@ -49,12 +42,11 @@ pub struct WrappedSecret {
     pub purpose: String,
     /// Identifier of the KEK that currently wraps `wrapped_dek`.
     pub kek_id: String,
-    /// AEAD algorithm identifier ([`ENVELOPE_ALGORITHM_AES_256_GCM`] in v1 or
-    /// [`ENVELOPE_ALGORITHM_ML_KEM_768_AES_256_GCM`] in v2).
+    /// AEAD algorithm identifier ([`ENVELOPE_ALGORITHM_AES_256_GCM`]).
     pub algorithm: String,
-    /// Envelope schema version ([`ENVELOPE_VERSION_V1`] or [`ENVELOPE_VERSION_V2`]).
+    /// Envelope schema version ([`ENVELOPE_VERSION_V1`]).
     pub version: u32,
-    /// AES-256-GCM ciphertext of the 32-byte DEK wrapped under `kek_id` (and ML-KEM-768 in v2).
+    /// AES-256-GCM ciphertext of the 32-byte DEK wrapped under `kek_id`.
     #[serde(with = "b64_vec")]
     pub wrapped_dek: Vec<u8>,
     /// 96-bit nonce used to wrap the DEK.
@@ -66,10 +58,10 @@ pub struct WrappedSecret {
     /// 96-bit nonce used to encrypt the secret plaintext.
     #[serde(with = "b64_nonce")]
     pub data_nonce: [u8; NONCE_LEN],
-    /// Optional ML-KEM-768 ciphertext present on v2 hybrid envelopes.
+    /// Optional KEM ciphertext retained for JSON and SQL schema compatibility (`None` in v1).
     #[serde(default, skip_serializing_if = "Option::is_none", with = "b64_opt_vec")]
     pub kem_ciphertext: Option<Vec<u8>>,
-    /// Optional ML-KEM-768 keypair ID present on v2 hybrid envelopes.
+    /// Optional PQC keypair ID retained for JSON and SQL schema compatibility (`None` in v1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pqc_key_id: Option<String>,
 }
@@ -160,54 +152,6 @@ impl EnvelopeCipher {
         })
     }
 
-    /// Envelope-encrypt `plaintext` under a fresh random 256-bit DEK and wrap that DEK under a
-    /// post-quantum hybrid key derived from BOTH the active classical 256-bit KEK and a fresh
-    /// FIPS 203 `ML-KEM-768` encapsulation against `kem_key` (envelope v2).
-    ///
-    /// # Errors
-    /// Returns [`KeyError`] if metadata is invalid, RNG fails, KEK lookup fails, or encryption
-    /// fails.
-    pub async fn wrap_secret_pqc(
-        &self,
-        kem_key: &MlKem768Keypair,
-        secret_id: impl Into<String>,
-        purpose: impl Into<String>,
-        plaintext: &[u8],
-    ) -> Result<WrappedSecret> {
-        let secret_id = secret_id.into();
-        let purpose = purpose.into();
-        let encrypted = encrypt_plaintext_with_fresh_dek(&secret_id, &purpose, plaintext)?;
-
-        let (kek_id, kek) = self.resolve_target_kek(None).await?;
-        let (kem_ct, kem_ss) = kem_key.encapsulate_raw()?;
-        let hybrid_kek = derive_hybrid_kek(
-            kek.expose_secret(),
-            &kem_ss,
-            &kem_ct,
-            &secret_id,
-            &kek_id,
-            kem_key.key_id(),
-        )?;
-
-        let kek_cipher = cipher_from_32_bytes(&hybrid_kek[..])?;
-        let (wrapped_dek, dek_nonce) =
-            wrap_dek_with_cipher(&kek_cipher, &secret_id, &kek_id, &encrypted.dek)?;
-
-        Ok(WrappedSecret {
-            secret_id,
-            purpose,
-            kek_id,
-            algorithm: ENVELOPE_ALGORITHM_ML_KEM_768_AES_256_GCM.to_owned(),
-            version: ENVELOPE_VERSION_V2,
-            wrapped_dek,
-            dek_nonce,
-            ciphertext: encrypted.ciphertext,
-            data_nonce: encrypted.data_nonce,
-            kem_ciphertext: Some(kem_ct),
-            pqc_key_id: Some(kem_key.key_id().to_owned()),
-        })
-    }
-
     /// Unwrap a v1 classical `WrappedSecret` into a redacted, automatically zeroized
     /// [`SecretBytes`] buffer, verifying both AES-256-GCM authentication tags and AAD bindings.
     ///
@@ -218,22 +162,6 @@ impl EnvelopeCipher {
         validate_wrapped_header(wrapped)?;
 
         let dek = self.unwrap_dek(wrapped).await?;
-        decrypt_secret_with_dek(wrapped, &dek)
-    }
-
-    /// Unwrap a v2 hybrid `ML-KEM-768 + AES-256-GCM` [`WrappedSecret`] using both the classical
-    /// KEK provider and `kem_key`.
-    ///
-    /// # Errors
-    /// Returns [`KeyError`] if the envelope format/version/key ID does not match or authentication
-    /// fails.
-    pub async fn unwrap_secret_pqc(
-        &self,
-        kem_key: &MlKem768Keypair,
-        wrapped: &WrappedSecret,
-    ) -> Result<SecretBytes> {
-        validate_wrapped_pqc_header(wrapped, kem_key)?;
-        let dek = self.unwrap_dek_pqc(kem_key, wrapped).await?;
         decrypt_secret_with_dek(wrapped, &dek)
     }
 
@@ -271,50 +199,6 @@ impl EnvelopeCipher {
         })
     }
 
-    /// Re-wrap a v2 hybrid DEK under a rotated classical KEK and/or rotated `ML-KEM-768` keypair
-    /// without decrypting or touching `wrapped.ciphertext` or `wrapped.data_nonce`.
-    ///
-    /// # Errors
-    /// Returns [`KeyError`] if unwrapping under the old keys or re-wrapping under the new keys fails.
-    pub async fn rewrap_dek_pqc(
-        &self,
-        old_kem_key: &MlKem768Keypair,
-        new_kem_key: &MlKem768Keypair,
-        wrapped: &WrappedSecret,
-        new_kek_id: Option<&str>,
-    ) -> Result<WrappedSecret> {
-        validate_wrapped_pqc_header(wrapped, old_kem_key)?;
-        let dek = self.unwrap_dek_pqc(old_kem_key, wrapped).await?;
-        let (target_kek_id, target_kek) = self.resolve_target_kek(new_kek_id).await?;
-        let (kem_ct, kem_ss) = new_kem_key.encapsulate_raw()?;
-        let hybrid_kek = derive_hybrid_kek(
-            target_kek.expose_secret(),
-            &kem_ss,
-            &kem_ct,
-            &wrapped.secret_id,
-            &target_kek_id,
-            new_kem_key.key_id(),
-        )?;
-
-        let target_cipher = cipher_from_32_bytes(&hybrid_kek[..])?;
-        let (new_wrapped_dek, new_dek_nonce) =
-            wrap_dek_with_cipher(&target_cipher, &wrapped.secret_id, &target_kek_id, &dek)?;
-
-        Ok(WrappedSecret {
-            secret_id: wrapped.secret_id.clone(),
-            purpose: wrapped.purpose.clone(),
-            kek_id: target_kek_id,
-            algorithm: ENVELOPE_ALGORITHM_ML_KEM_768_AES_256_GCM.to_owned(),
-            version: ENVELOPE_VERSION_V2,
-            wrapped_dek: new_wrapped_dek,
-            dek_nonce: new_dek_nonce,
-            ciphertext: wrapped.ciphertext.clone(),
-            data_nonce: wrapped.data_nonce,
-            kem_ciphertext: Some(kem_ct),
-            pqc_key_id: Some(new_kem_key.key_id().to_owned()),
-        })
-    }
-
     async fn resolve_target_kek(
         &self,
         target_kek_id: Option<&str>,
@@ -331,40 +215,6 @@ impl EnvelopeCipher {
         let kek = self.kek_provider.get_kek(&wrapped.kek_id).await?;
         let dek_aad = build_dek_wrap_aad(&wrapped.secret_id, &wrapped.kek_id);
         let kek_cipher = cipher_from_32_bytes(kek.expose_secret())?;
-        decrypt_dek_with_cipher(&kek_cipher, wrapped, &dek_aad)
-    }
-
-    async fn unwrap_dek_pqc(
-        &self,
-        kem_key: &MlKem768Keypair,
-        wrapped: &WrappedSecret,
-    ) -> Result<Zeroizing<[u8; DEK_LEN]>> {
-        let kem_ct = wrapped
-            .kem_ciphertext
-            .as_deref()
-            .ok_or_else(|| KeyError::PqcCrypto {
-                stage: "ml-kem-decap",
-                reason: "v2 hybrid envelope missing kem_ciphertext".to_owned(),
-            })?;
-        let pqc_key_id = wrapped
-            .pqc_key_id
-            .as_deref()
-            .ok_or_else(|| KeyError::PqcCrypto {
-                stage: "ml-kem-decap",
-                reason: "v2 hybrid envelope missing pqc_key_id".to_owned(),
-            })?;
-        let kek = self.kek_provider.get_kek(&wrapped.kek_id).await?;
-        let kem_ss = kem_key.decapsulate_raw(kem_ct)?;
-        let hybrid_kek = derive_hybrid_kek(
-            kek.expose_secret(),
-            &kem_ss,
-            kem_ct,
-            &wrapped.secret_id,
-            &wrapped.kek_id,
-            pqc_key_id,
-        )?;
-        let dek_aad = build_dek_wrap_aad(&wrapped.secret_id, &wrapped.kek_id);
-        let kek_cipher = cipher_from_32_bytes(&hybrid_kek[..])?;
         decrypt_dek_with_cipher(&kek_cipher, wrapped, &dek_aad)
     }
 }
@@ -509,29 +359,6 @@ fn validate_wrapped_header(wrapped: &WrappedSecret) -> Result<()> {
         return Err(KeyError::UnsupportedFormat {
             algorithm: wrapped.algorithm.clone(),
             version: wrapped.version,
-        });
-    }
-    Ok(())
-}
-
-fn validate_wrapped_pqc_header(wrapped: &WrappedSecret, kem_key: &MlKem768Keypair) -> Result<()> {
-    validate_metadata(&wrapped.secret_id, &wrapped.purpose)?;
-    if wrapped.algorithm != ENVELOPE_ALGORITHM_ML_KEM_768_AES_256_GCM
-        || wrapped.version != ENVELOPE_VERSION_V2
-    {
-        return Err(KeyError::UnsupportedFormat {
-            algorithm: wrapped.algorithm.clone(),
-            version: wrapped.version,
-        });
-    }
-    if wrapped.pqc_key_id.as_deref() != Some(kem_key.key_id()) {
-        return Err(KeyError::PqcCrypto {
-            stage: "ml-kem-decap",
-            reason: format!(
-                "v2 hybrid envelope targets pqc_key_id `{:?}`, supplied `{}`",
-                wrapped.pqc_key_id,
-                kem_key.key_id()
-            ),
         });
     }
     Ok(())
