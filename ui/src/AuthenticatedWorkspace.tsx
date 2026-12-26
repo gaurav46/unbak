@@ -2,6 +2,7 @@ import { Suspense, useCallback, useEffect, useMemo, useRef, useState, type React
 import { errorMessage } from './api/client';
 import type { UserProfile } from './api/types';
 import { AppShell } from './components/AppShell';
+import { DialogErrorBoundary } from './components/DialogErrorBoundary';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { ScreenLoadingFallback } from './components/ScreenLoadingFallback';
 import type { SnapshotChangeOptions, SnapshotSelection } from './components/SnapshotPicker';
@@ -805,53 +806,67 @@ function AuthenticatedWorkspaceContent({
       </ErrorBoundary>
 
       {pendingNav !== null && (
-        <Suspense fallback={null}>
-          <UnsavedChangesDialog
-            open={true}
-            title={pendingNav.title}
-            description={pendingNav.description}
-            discardLabel={pendingNav.discardLabel}
-            saveLabel={pendingNav.saveLabel}
-            canSave={pendingNav.canSave}
-            saveDisabledReason={pendingNav.saveDisabledReason}
-            saving={guardSaving}
-            saveError={guardError}
-            onStay={() => {
-              setPendingNav(null);
-              setGuardError(null);
-            }}
-            onDiscard={() => {
-              const pending = pendingNav;
-              dirtyGuardRef.current?.discard();
-              dirtyGuardRef.current = null;
-              setPendingNav(null);
-              setGuardError(null);
-              pending.execute();
-            }}
-            onSaveAndContinue={() => {
-              const guard = dirtyGuardRef.current;
-              const pending = pendingNav;
-              if (!guard || !pending || guard.canSave === false) return;
-              const sessionUserId = user.id;
-              setGuardSaving(true);
-              setGuardError(null);
-              void guard
-                .save()
-                .then(() => {
-                  if (activeUserIdRef.current !== sessionUserId) return;
-                  dirtyGuardRef.current = null;
-                  setGuardSaving(false);
-                  setPendingNav(null);
-                  pending.execute();
-                })
-                .catch((err: unknown) => {
-                  if (activeUserIdRef.current !== sessionUserId) return;
-                  setGuardSaving(false);
-                  setGuardError(errorMessage(err));
-                });
-            }}
-          />
-        </Suspense>
+        <DialogErrorBoundary
+          title="Unable to open confirmation dialog"
+          chunkDescription={`This dialog could not be loaded after a brief network interruption. Your unsaved edits in ${activeNav.label} are still intact.`}
+          description={`Something went wrong while opening this dialog. Your unsaved edits in ${activeNav.label} are still intact.`}
+          dismissLabel="Stay on page"
+          onReset={() => {
+            UnsavedChangesDialog.reset();
+          }}
+          onDismiss={() => {
+            setPendingNav(null);
+            setGuardError(null);
+          }}
+        >
+          <Suspense fallback={null}>
+            <UnsavedChangesDialog
+              open={true}
+              title={pendingNav.title}
+              description={pendingNav.description}
+              discardLabel={pendingNav.discardLabel}
+              saveLabel={pendingNav.saveLabel}
+              canSave={pendingNav.canSave}
+              saveDisabledReason={pendingNav.saveDisabledReason}
+              saving={guardSaving}
+              saveError={guardError}
+              onStay={() => {
+                setPendingNav(null);
+                setGuardError(null);
+              }}
+              onDiscard={() => {
+                const pending = pendingNav;
+                dirtyGuardRef.current?.discard();
+                dirtyGuardRef.current = null;
+                setPendingNav(null);
+                setGuardError(null);
+                pending.execute();
+              }}
+              onSaveAndContinue={() => {
+                const guard = dirtyGuardRef.current;
+                const pending = pendingNav;
+                if (!guard || !pending || guard.canSave === false) return;
+                const sessionUserId = user.id;
+                setGuardSaving(true);
+                setGuardError(null);
+                void guard
+                  .save()
+                  .then(() => {
+                    if (activeUserIdRef.current !== sessionUserId) return;
+                    dirtyGuardRef.current = null;
+                    setGuardSaving(false);
+                    setPendingNav(null);
+                    pending.execute();
+                  })
+                  .catch((err: unknown) => {
+                    if (activeUserIdRef.current !== sessionUserId) return;
+                    setGuardSaving(false);
+                    setGuardError(errorMessage(err));
+                  });
+              }}
+            />
+          </Suspense>
+        </DialogErrorBoundary>
       )}
     </AppShell>
   );
