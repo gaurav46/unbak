@@ -4927,4 +4927,140 @@ describe('PolicyEditorScreen', () => {
       /showing 3 matching columns/i,
     );
   });
+
+  it('supports Noise Mode radiogroup arrow-key navigation, single Tab stop, and linked noise bounds FieldError', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByText('v3');
+
+    await user.selectOptions(screen.getByLabelText('Action for mrn'), 'noise');
+    await user.click(screen.getByRole('button', { name: /configure parameters for mrn/i }));
+
+    const dialog = await screen.findByRole('dialog');
+    const radiogroup = within(dialog).getByRole('radiogroup', { name: 'Noise Mode' });
+    const labelId = radiogroup.getAttribute('aria-labelledby');
+    expect(labelId).toBeTruthy();
+    expect(document.getElementById(labelId ?? '')).toHaveTextContent('Noise Mode');
+
+    const additiveRadio = within(radiogroup).getByRole('radio', { name: 'Additive' });
+    const multiplicativeRadio = within(radiogroup).getByRole('radio', { name: 'Multiplicative' });
+
+    expect(additiveRadio).toHaveAttribute('aria-checked', 'true');
+    expect(additiveRadio).toHaveAttribute('tabindex', '0');
+    expect(multiplicativeRadio).toHaveAttribute('aria-checked', 'false');
+    expect(multiplicativeRadio).toHaveAttribute('tabindex', '-1');
+
+    additiveRadio.focus();
+    await user.keyboard('{ArrowRight}');
+    expect(multiplicativeRadio).toHaveFocus();
+    expect(multiplicativeRadio).toHaveAttribute('aria-checked', 'true');
+    expect(multiplicativeRadio).toHaveAttribute('tabindex', '0');
+    expect(additiveRadio).toHaveAttribute('aria-checked', 'false');
+    expect(additiveRadio).toHaveAttribute('tabindex', '-1');
+
+    await user.keyboard('{ArrowLeft}');
+    expect(additiveRadio).toHaveFocus();
+    expect(additiveRadio).toHaveAttribute('aria-checked', 'true');
+    expect(additiveRadio).toHaveAttribute('tabindex', '0');
+    expect(multiplicativeRadio).toHaveAttribute('aria-checked', 'false');
+    expect(multiplicativeRadio).toHaveAttribute('tabindex', '-1');
+
+    await user.keyboard('{ArrowDown}');
+    expect(multiplicativeRadio).toHaveFocus();
+    expect(multiplicativeRadio).toHaveAttribute('aria-checked', 'true');
+
+    await user.keyboard('{ArrowUp}');
+    expect(additiveRadio).toHaveFocus();
+    expect(additiveRadio).toHaveAttribute('aria-checked', 'true');
+
+    const minInput = within(dialog).getByLabelText('Min bound');
+    const maxInput = within(dialog).getByLabelText('Max bound');
+    expect(minInput).not.toHaveAttribute('aria-invalid', 'true');
+    expect(minInput).not.toHaveAttribute('aria-describedby');
+    expect(maxInput).not.toHaveAttribute('aria-invalid', 'true');
+    expect(maxInput).not.toHaveAttribute('aria-describedby');
+
+    await user.click(minInput);
+    await user.paste('100');
+    await user.click(maxInput);
+    await user.paste('10');
+
+    const boundsMessage = within(dialog).getByText('Min bound cannot exceed max bound.');
+    const liveContainer = boundsMessage.closest('[aria-live="polite"]');
+    expect(liveContainer).not.toBeNull();
+    const errorId = liveContainer?.getAttribute('id');
+    expect(errorId).toBeTruthy();
+
+    expect(minInput).toHaveAttribute('aria-invalid', 'true');
+    expect(minInput).toHaveAttribute('aria-describedby', errorId);
+    expect(maxInput).toHaveAttribute('aria-invalid', 'true');
+    expect(maxInput).toHaveAttribute('aria-describedby', errorId);
+
+    await user.clear(maxInput);
+    await user.click(maxInput);
+    await user.paste('200');
+
+    expect(
+      within(dialog).queryByText('Min bound cannot exceed max bound.'),
+    ).not.toBeInTheDocument();
+    expect(minInput).not.toHaveAttribute('aria-invalid', 'true');
+    expect(minInput).not.toHaveAttribute('aria-describedby');
+    expect(maxInput).not.toHaveAttribute('aria-invalid', 'true');
+    expect(maxInput).not.toHaveAttribute('aria-describedby');
+  });
+
+  it('links row-rule validation errors to the invalid control and moves focus on submit failure', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByText('v3');
+
+    const rowRulesSection = screen.getByRole('region', { name: /row rules/i });
+    const kindSelect = within(rowRulesSection).getByLabelText(/row rule kind/i);
+    const exprInput = within(rowRulesSection).getByLabelText(/row rule expression/i);
+    const addButton = within(rowRulesSection).getByRole('button', { name: /^add rule$/i });
+
+    await user.click(addButton);
+    const exprAlert = within(rowRulesSection).getByRole('alert');
+    expect(exprAlert).toHaveTextContent(/enter a row rule expression/i);
+    const exprErrorId = exprAlert.getAttribute('id');
+    expect(exprErrorId).toBeTruthy();
+    expect(exprInput).toHaveFocus();
+    expect(exprInput).toHaveAttribute('aria-invalid', 'true');
+    expect(exprInput).toHaveAttribute('aria-describedby', exprErrorId);
+
+    await user.paste("status = 'archived'");
+    expect(within(rowRulesSection).queryByRole('alert')).not.toBeInTheDocument();
+    expect(exprInput).not.toHaveAttribute('aria-invalid', 'true');
+    expect(exprInput).not.toHaveAttribute('aria-describedby');
+
+    await user.selectOptions(kindSelect, 'when');
+    const overrideColumn = within(rowRulesSection).getByLabelText(/override column/i);
+    await user.click(addButton);
+
+    const columnAlert = within(rowRulesSection).getByRole('alert');
+    expect(columnAlert).toHaveTextContent(/select an allowed column to override/i);
+    const columnErrorId = columnAlert.getAttribute('id');
+    expect(columnErrorId).toBeTruthy();
+    expect(overrideColumn).toHaveFocus();
+    expect(overrideColumn).toHaveAttribute('aria-invalid', 'true');
+    expect(overrideColumn).toHaveAttribute('aria-describedby', columnErrorId);
+    expect(exprInput).not.toHaveAttribute('aria-invalid', 'true');
+    expect(exprInput).not.toHaveAttribute('aria-describedby');
+
+    await user.selectOptions(overrideColumn, 'zip_code');
+    expect(within(rowRulesSection).queryByRole('alert')).not.toBeInTheDocument();
+    expect(overrideColumn).not.toHaveAttribute('aria-invalid', 'true');
+    expect(overrideColumn).not.toHaveAttribute('aria-describedby');
+
+    // Trigger column error again, then switch kind back to exclude_when -> error clears.
+    await user.selectOptions(overrideColumn, '');
+    await user.click(addButton);
+    expect(within(rowRulesSection).getByRole('alert')).toHaveTextContent(
+      /select an allowed column to override/i,
+    );
+    await user.selectOptions(kindSelect, 'exclude_when');
+    expect(within(rowRulesSection).queryByRole('alert')).not.toBeInTheDocument();
+    expect(exprInput).not.toHaveAttribute('aria-invalid', 'true');
+    expect(exprInput).not.toHaveAttribute('aria-describedby');
+  });
 });
