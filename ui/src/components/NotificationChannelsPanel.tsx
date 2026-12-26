@@ -426,7 +426,7 @@ export function NotificationChannelsPanel({
   const isWebhookEndpointLocked =
     !canManageKeys &&
     editingId !== null &&
-    kind === 'generic_webhook' &&
+    editBaseline?.kind === 'generic_webhook' &&
     Boolean(editBaseline?.secretId);
   const isWebhookSecretLocked = !canManageKeys;
   const isSmtpQuerySuccess = smtpQuery.isSuccess;
@@ -1513,15 +1513,21 @@ export function NotificationChannelsPanel({
               <div className="grid grid-cols-3 gap-1 rounded-xl bg-slate-100 p-1">
                 <button
                   type="button"
+                  disabled={isWebhookEndpointLocked}
                   aria-pressed={kind === 'slack_webhook'}
+                  title={
+                    isWebhookEndpointLocked
+                      ? 'Changing target type requires keys:manage (Admin role) while a signing secret is bound'
+                      : undefined
+                  }
                   onClick={() => {
                     setKind('slack_webhook');
                     setFieldErrors((prev) => ({ ...prev, recipients: undefined }));
                   }}
-                  className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-semibold transition-colors ${
+                  className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-60 ${
                     kind === 'slack_webhook'
                       ? 'bg-white text-slate-900 shadow-xs'
-                      : 'text-slate-600 hover:text-slate-900'
+                      : 'text-slate-600 hover:text-slate-900 disabled:hover:text-slate-600'
                   }`}
                 >
                   <MessageSquare className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
@@ -1529,15 +1535,21 @@ export function NotificationChannelsPanel({
                 </button>
                 <button
                   type="button"
+                  disabled={isWebhookEndpointLocked}
                   aria-pressed={kind === 'generic_webhook'}
+                  title={
+                    isWebhookEndpointLocked
+                      ? 'Changing target type requires keys:manage (Admin role) while a signing secret is bound'
+                      : undefined
+                  }
                   onClick={() => {
                     setKind('generic_webhook');
                     setFieldErrors((prev) => ({ ...prev, recipients: undefined }));
                   }}
-                  className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-semibold transition-colors ${
+                  className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-60 ${
                     kind === 'generic_webhook'
                       ? 'bg-white text-slate-900 shadow-xs'
-                      : 'text-slate-600 hover:text-slate-900'
+                      : 'text-slate-600 hover:text-slate-900 disabled:hover:text-slate-600'
                   }`}
                 >
                   <Globe className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
@@ -1545,21 +1557,33 @@ export function NotificationChannelsPanel({
                 </button>
                 <button
                   type="button"
+                  disabled={isWebhookEndpointLocked}
                   aria-pressed={kind === 'email'}
+                  title={
+                    isWebhookEndpointLocked
+                      ? 'Changing target type requires keys:manage (Admin role) while a signing secret is bound'
+                      : undefined
+                  }
                   onClick={() => {
                     setKind('email');
                     setFieldErrors((prev) => ({ ...prev, url: undefined }));
                   }}
-                  className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-semibold transition-colors ${
+                  className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-60 ${
                     kind === 'email'
                       ? 'bg-white text-slate-900 shadow-xs'
-                      : 'text-slate-600 hover:text-slate-900'
+                      : 'text-slate-600 hover:text-slate-900 disabled:hover:text-slate-600'
                   }`}
                 >
                   <Mail className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                   <span className="truncate">Email</span>
                 </button>
               </div>
+              {isWebhookEndpointLocked && (
+                <p className="text-[11px] text-slate-500">
+                  Target type requires <code className="font-mono">keys:manage</code> (Admin role)
+                  while a signing secret is bound.
+                </p>
+              )}
             </fieldset>
 
             <FormField

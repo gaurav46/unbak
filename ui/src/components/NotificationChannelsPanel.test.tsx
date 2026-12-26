@@ -184,6 +184,12 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
     await user.click(await screen.findByRole('button', { name: /discard changes/i }));
 
     const editForm = screen.getByRole('region', { name: /edit alert channel/i });
+    expect(within(editForm).getByRole('button', { name: /slack webhook/i })).toBeDisabled();
+    expect(within(editForm).getByRole('button', { name: /generic https/i })).toBeDisabled();
+    expect(within(editForm).getByRole('button', { name: /^email$/i })).toBeDisabled();
+    expect(within(editForm).getByText(/target type requires/i)).toHaveTextContent(
+      /keys:manage.*admin role/i,
+    );
     expect(within(editForm).getByLabelText(/endpoint url/i)).toBeDisabled();
     expect(within(editForm).getByText(/endpoint url requires/i)).toHaveTextContent(
       /keys:manage.*admin role/i,
@@ -236,12 +242,15 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
       within(unsignedCard).getByRole('button', { name: /^edit unsigned ops webhook$/i }),
     );
     const unsignedEditForm = screen.getByRole('region', { name: /edit alert channel/i });
+    expect(within(unsignedEditForm).getByRole('button', { name: /slack webhook/i })).toBeEnabled();
+    expect(within(unsignedEditForm).getByRole('button', { name: /generic https/i })).toBeEnabled();
+    expect(within(unsignedEditForm).getByRole('button', { name: /^email$/i })).toBeEnabled();
     expect(within(unsignedEditForm).getByLabelText(/endpoint url/i)).toBeEnabled();
     expect(
       within(unsignedEditForm).getByLabelText(/signing secret id \(optional uuid\)/i),
     ).toBeDisabled();
 
-    // Editing a signed webhook locks BOTH Endpoint URL and Signing secret ID (without Clear button).
+    // Editing a signed webhook locks Target type, Endpoint URL, and Signing secret ID (without Clear button).
     const pagerDutyCard = within(channelsRegion)
       .getByText('PagerDuty Security Webhook')
       .closest('li')!;
@@ -249,6 +258,15 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
       within(pagerDutyCard).getByRole('button', { name: /^edit pagerduty security webhook$/i }),
     );
     const signedEditForm = screen.getByRole('region', { name: /edit alert channel/i });
+    const slackTypeBtn = within(signedEditForm).getByRole('button', { name: /slack webhook/i });
+    const genericTypeBtn = within(signedEditForm).getByRole('button', { name: /generic https/i });
+    const emailTypeBtn = within(signedEditForm).getByRole('button', { name: /^email$/i });
+    expect(slackTypeBtn).toBeDisabled();
+    expect(genericTypeBtn).toBeDisabled();
+    expect(emailTypeBtn).toBeDisabled();
+    expect(within(signedEditForm).getByText(/target type requires/i)).toHaveTextContent(
+      /keys:manage.*admin role/i,
+    );
     expect(within(signedEditForm).getByLabelText(/endpoint url/i)).toBeDisabled();
     expect(within(signedEditForm).getByText(/endpoint url requires/i)).toHaveTextContent(
       /keys:manage.*admin role/i,
