@@ -182,6 +182,7 @@ export function useConnectionsOverview(options?: {
   return useQuery({
     queryKey,
     enabled: options?.enabled ?? true,
+    staleTime: CONNECTIONS_HYDRATION_STALE_TIME_MS,
     queryFn: async ({ signal }) => {
       const overview = await apiCall('get', '/connections/overview', {
         ...(query ? { query } : {}),
@@ -449,10 +450,10 @@ export function useProbeJob(jobId: string | null) {
 }
 
 /** Snapshots are listed per connection: the server has no global snapshot list. */
-export function useSnapshots(connectionId: string | null) {
+export function useSnapshots(connectionId: string | null, options?: { enabled?: boolean }) {
   return useQuery({
     queryKey: ['connections', connectionId, 'snapshots'],
-    enabled: Boolean(connectionId),
+    enabled: Boolean(connectionId) && (options?.enabled ?? true),
     staleTime: CONNECTIONS_HYDRATION_STALE_TIME_MS,
     queryFn: ({ signal }) =>
       apiCall('get', '/connections/{id}/snapshots', {
@@ -466,11 +467,11 @@ export function useSnapshots(connectionId: string | null) {
  * Discovery jobs for a source connection; pauses polling while the realtime WebSocket is connected
  * and polls every 1,500 ms as a fallback while any job is pending or leased during outages.
  */
-export function useDiscoveryJobs(connectionId: string | null) {
+export function useDiscoveryJobs(connectionId: string | null, options?: { enabled?: boolean }) {
   const connectionState = useRealtimeConnectionState();
   return useQuery({
     queryKey: ['connections', connectionId, 'discovery-jobs'],
-    enabled: Boolean(connectionId),
+    enabled: Boolean(connectionId) && (options?.enabled ?? true),
     staleTime: CONNECTIONS_HYDRATION_STALE_TIME_MS,
     queryFn: ({ signal }) =>
       apiCall('get', '/connections/{id}/discovery-jobs', {
@@ -1723,8 +1724,17 @@ export function usePipelineSyncSummary(
   });
 }
 
+export type PipelineTimelineTimeframe = '24h' | '7d' | '30d' | 'all';
+
+const TIMELINE_TIMEFRAME_DURATION_MS: Record<Exclude<PipelineTimelineTimeframe, 'all'>, number> = {
+  '24h': 24 * 60 * 60 * 1000,
+  '7d': 7 * 24 * 60 * 60 * 1000,
+  '30d': 30 * 24 * 60 * 60 * 1000,
+};
+
 export interface PipelineTimelineFilters {
   event_types?: PipelineTimelineCategory[];
+  timeframe?: PipelineTimelineTimeframe;
   from?: string;
   to?: string;
   limit?: number;
@@ -1748,6 +1758,7 @@ export function usePipelineTimeline(
       pipelineId,
       {
         event_types: eventTypesParam ?? null,
+        timeframe: filters.timeframe ?? null,
         from: filters.from ?? null,
         to: filters.to ?? null,
         limit,
@@ -1756,18 +1767,25 @@ export function usePipelineTimeline(
     ],
     enabled: Boolean(pipelineId) && (options?.enabled ?? false),
     placeholderData: keepPreviousData,
-    queryFn: ({ signal }) =>
-      apiCall('get', '/pipelines/{id}/timeline', {
+    queryFn: ({ signal }) => {
+      let fromParam = filters.from;
+      if (fromParam === undefined && filters.timeframe && filters.timeframe !== 'all') {
+        fromParam = new Date(
+          Date.now() - TIMELINE_TIMEFRAME_DURATION_MS[filters.timeframe],
+        ).toISOString();
+      }
+      return apiCall('get', '/pipelines/{id}/timeline', {
         path: { id: pipelineId ?? '' },
         query: {
           event_types: eventTypesParam,
-          from: filters.from,
+          from: fromParam,
           to: filters.to,
           limit,
           offset,
         },
         signal,
-      }),
+      });
+    },
   });
 }
 

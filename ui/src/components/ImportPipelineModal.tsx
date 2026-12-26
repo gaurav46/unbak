@@ -963,43 +963,42 @@ function ImportPipelineModalBody({
               </ul>
             )}
           </div>
-
-          {/* 5. Unmatched exported tags notice */}
-          {tagResolution.skippedNames.length > 0 && (
-            <div
-              data-testid="import-skipped-tags-notice"
-              className="flex items-start gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3.5 py-2 text-xs text-amber-900"
-            >
-              <AlertTriangle
-                className="mt-0.5 h-4 w-4 shrink-0 text-amber-700"
-                aria-hidden="true"
-              />
-              <p className="wrap-break-word">
-                {tagResolution.skippedNames.length === 1
-                  ? '1 exported tag not found in this workspace will be skipped: '
-                  : `${tagResolution.skippedNames.length} exported tags not found in this workspace will be skipped: `}
-                <span className="font-mono text-[11px] font-medium">
-                  {tagResolution.skippedNames.join(', ')}
-                </span>
-                {tagResolution.matchedNames.length > 0 && (
-                  <>
-                    {' '}
-                    (
-                    {tagResolution.matchedNames.length === 1
-                      ? '1 tag matched: '
-                      : `${tagResolution.matchedNames.length} tags matched: `}
-                    <span className="font-mono text-[11px] font-medium">
-                      {tagResolution.matchedNames.join(', ')}
-                    </span>
-                    )
-                  </>
-                )}
-                .
-              </p>
-            </div>
-          )}
         </div>
       )}
+
+      {/* 5. Unmatched exported tags notice */}
+      <div role="status" aria-live="polite" aria-atomic="true" className="empty:m-0">
+        {bundle && tagResolution.skippedNames.length > 0 && (
+          <div
+            data-testid="import-skipped-tags-notice"
+            className="flex items-start gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3.5 py-2 text-xs text-amber-900"
+          >
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
+            <p className="wrap-break-word">
+              {tagResolution.skippedNames.length === 1
+                ? '1 exported tag not found in this workspace will be skipped: '
+                : `${tagResolution.skippedNames.length} exported tags not found in this workspace will be skipped: `}
+              <span className="font-mono text-[11px] font-medium">
+                {tagResolution.skippedNames.join(', ')}
+              </span>
+              {tagResolution.matchedNames.length > 0 && (
+                <>
+                  {' '}
+                  (
+                  {tagResolution.matchedNames.length === 1
+                    ? '1 tag matched: '
+                    : `${tagResolution.matchedNames.length} tags matched: `}
+                  <span className="font-mono text-[11px] font-medium">
+                    {tagResolution.matchedNames.join(', ')}
+                  </span>
+                  )
+                </>
+              )}
+              .
+            </p>
+          </div>
+        )}
+      </div>
     </>
   );
 }
@@ -1234,6 +1233,7 @@ export function ImportPipelineModal({
 
   const handleSubmit = (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (importPipeline.isPending || hasLookupError || isAnyLookupLoading) return;
     setSubmitError(null);
 
     if (!bundle) {
@@ -1430,8 +1430,9 @@ export function ImportPipelineModal({
           </OutlinedButton>
           <ActionButton
             type="submit"
-            disabled={importPipeline.isPending || hasLookupError || isAnyLookupLoading}
+            disabled={hasLookupError || isAnyLookupLoading}
             pending={importPipeline.isPending}
+            preserveFocusWhenPending
             pendingLabel={mode === 'create' ? 'Importing…' : 'Updating…'}
             className="rounded-full px-4 py-1.5 text-xs font-semibold"
           >

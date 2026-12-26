@@ -1,11 +1,11 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { render, screen, within } from '@testing-library/react';
+import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import type { PolicyColumnRule, PolicyTableRule } from '../api/types';
-import { SessionProvider } from '../context/SessionContext';
-import { POLICY_CLINICAL } from '../mocks/data';
+import { SessionProvider, useSession } from '../context/SessionContext';
+import { POLICY_CLINICAL, SNAP_CLINICAL_FULL } from '../mocks/data';
 import { issueMockSession } from '../mocks/handlers';
 import { ColumnPreviewDrawer } from './ColumnPreviewDrawer';
 
@@ -26,7 +26,7 @@ const SAMPLE_TABLE_RULE: PolicyTableRule = {
   rows: [],
 };
 
-function renderDrawer(onClose = vi.fn()) {
+function renderDrawer(onClose = vi.fn(), snapshotId = SNAP_CLINICAL_FULL) {
   const queryClient = new QueryClient({
     defaultOptions: {
       queries: { retry: false, staleTime: 0 },
@@ -42,7 +42,7 @@ function renderDrawer(onClose = vi.fn()) {
         <SessionProvider initialSession={session}>
           <ColumnPreviewDrawer
             policyId={POLICY_CLINICAL}
-            snapshotId="snap-clinical-2026-04-01"
+            snapshotId={snapshotId}
             tableRule={SAMPLE_TABLE_RULE}
             columnRule={SAMPLE_COLUMN_RULE}
             onClose={onClose}
@@ -258,6 +258,212 @@ describe('ColumnPreviewDrawer', () => {
     expect(bodyRegion).toHaveFocus();
 
     await user.tab();
+    expect(closeButton).toHaveFocus();
+  });
+
+  it('restores focus to the replacement Preview unmasked trigger when activating Use masked samples', async () => {
+    const user = userEvent.setup();
+    renderDrawer();
+
+    const dialog = screen.getByRole('dialog', { name: /column preview/i });
+    const unmaskSection = within(dialog).getByRole('region', { name: /audited unmasked preview/i });
+
+    // Switch to audited unmasked preview.
+    await user.click(within(unmaskSection).getByRole('button', { name: /preview unmasked/i }));
+    const reasonInput = within(unmaskSection).getByRole('textbox', { name: 'Business reason' });
+    await user.click(reasonInput);
+    await user.paste('Approver verification of MRN tokenization format');
+    await user.click(within(unmaskSection).getByRole('button', { name: /run audited preview/i }));
+
+    const returnToMaskedButton = within(unmaskSection).getByRole('button', {
+      name: /use masked samples/i,
+    });
+    expect(await within(dialog).findByText('Unmasked Input')).toBeInTheDocument();
+
+    // Activating Use masked samples unmounts itself and moves focus to Preview unmasked.
+    await user.click(returnToMaskedButton);
+    const replacementTrigger = within(unmaskSection).getByRole('button', {
+      name: /preview unmasked/i,
+    });
+    expect(replacementTrigger).toHaveFocus();
+    expect(document.activeElement).not.toBe(document.body);
+
+    // InlineDisclosure still coordinates focus on the replacement trigger after returning.
+    await user.click(replacementTrigger);
+    expect(within(unmaskSection).getByRole('textbox', { name: 'Business reason' })).toHaveFocus();
+    await user.keyboard('{Escape}');
+    expect(replacementTrigger).toHaveFocus();
+  });
+
+  it('falls back to closeButtonRef inside the drawer when canUnmask turns false while returning to masked mode', async () => {
+    const user = userEvent.setup();
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        queries: { retry: false, staleTime: 0 },
+        mutations: { retry: false },
+      },
+    });
+    const approverSession = issueMockSession('morgan.approver');
+    const stewardProfile = issueMockSession('alex.steward').user;
+    const revokedProfile = {
+      ...approverSession.user,
+      roles: stewardProfile.roles,
+      permissions: stewardProfile.permissions,
+    };
+
+    function RevokingDrawerHarness() {
+      const { applyLiveProfileUpdate } = useSession();
+
+      useEffect(() => {
+        const handleClick = (event: MouseEvent) => {
+          if (
+            event.target instanceof HTMLElement &&
+            event.target.closest('button')?.textContent?.includes('Use masked samples')
+          ) {
+            applyLiveProfileUpdate(revokedProfile);
+          }
+        };
+        document.addEventListener('click', handleClick);
+        return () => document.removeEventListener('click', handleClick);
+      }, [applyLiveProfileUpdate]);
+
+      return (
+        <>
+          <main id="main-content" tabIndex={-1}>
+            Background main content
+          </main>
+          <ColumnPreviewDrawer
+            policyId={POLICY_CLINICAL}
+            snapshotId={SNAP_CLINICAL_FULL}
+            tableRule={SAMPLE_TABLE_RULE}
+            columnRule={SAMPLE_COLUMN_RULE}
+            onClose={vi.fn()}
+          />
+        </>
+      );
+    }
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <SessionProvider initialSession={approverSession}>
+          <RevokingDrawerHarness />
+        </SessionProvider>
+      </QueryClientProvider>,
+    );
+
+    const dialog = screen.getByRole('dialog', { name: /column preview/i });
+    const closeButton = within(dialog).getByRole('button', { name: /close column preview/i });
+    const unmaskSection = within(dialog).getByRole('region', { name: /audited unmasked preview/i });
+
+    await user.click(within(unmaskSection).getByRole('button', { name: /preview unmasked/i }));
+    const reasonInput = within(unmaskSection).getByRole('textbox', { name: 'Business reason' });
+    await user.click(reasonInput);
+    await user.paste('Approver verification before role update');
+    await user.click(within(unmaskSection).getByRole('button', { name: /run audited preview/i }));
+
+    const returnToMaskedButton = within(unmaskSection).getByRole('button', {
+      name: /use masked samples/i,
+    });
+    await user.click(returnToMaskedButton);
+
+    expect(
+      within(dialog).queryByRole('region', { name: /audited unmasked preview/i }),
+    ).not.toBeInTheDocument();
+    expect(closeButton).toHaveFocus();
+    expect(document.getElementById('main-content')).not.toHaveFocus();
+    expect(document.activeElement).not.toBe(document.body);
+  });
+
+  it('mounts persistent polite role="status" containers for warnings, info, and dropped banners without stealing focus', async () => {
+    const user = userEvent.setup();
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        queries: { retry: false, staleTime: 0 },
+        mutations: { retry: false },
+      },
+    });
+    const session = issueMockSession('morgan.approver');
+
+    const warningColumnRule: PolicyColumnRule = {
+      column: 'mrn',
+      action: 'keep',
+      classification: 'phi.direct',
+    };
+    const droppedColumnRule: PolicyColumnRule = {
+      column: 'mrn',
+      action: 'drop',
+      classification: 'phi.direct',
+    };
+
+    const { rerender } = render(
+      <QueryClientProvider client={queryClient}>
+        <SessionProvider initialSession={session}>
+          <ColumnPreviewDrawer
+            policyId={POLICY_CLINICAL}
+            snapshotId={SNAP_CLINICAL_FULL}
+            tableRule={{ ...SAMPLE_TABLE_RULE, columns: [warningColumnRule] }}
+            columnRule={warningColumnRule}
+            onClose={vi.fn()}
+          />
+        </SessionProvider>
+      </QueryClientProvider>,
+    );
+
+    const dialog = screen.getByRole('dialog', { name: /column preview/i });
+    const closeButton = within(dialog).getByRole('button', { name: /close column preview/i });
+    expect(closeButton).toHaveFocus();
+
+    // All three persistent status containers are mounted and empty before the debounced preview resolves.
+    const persistentRegions = within(dialog)
+      .getAllByRole('status')
+      .filter((el) => !el.textContent?.includes('Updating preview'));
+    expect(persistentRegions).toHaveLength(3);
+    for (const region of persistentRegions) {
+      expect(region).toHaveAttribute('aria-live', 'polite');
+      expect(region).toHaveAttribute('aria-atomic', 'true');
+      expect(region).toBeEmptyDOMElement();
+    }
+    const [warningsRegion, infoRegion, droppedRegion] = persistentRegions;
+
+    // Wait for warnings + info to populate inside their existing persistent status nodes.
+    const warningsBanner = await within(dialog).findByTestId('column-preview-warnings');
+    const infoBanner = within(dialog).getByTestId('column-preview-info');
+    expect(warningsRegion).toContainElement(warningsBanner);
+    expect(infoRegion).toContainElement(infoBanner);
+    expect(droppedRegion).toBeEmptyDOMElement();
+    expect(closeButton).toHaveFocus();
+
+    // Switch to a dropped column: dropped notice populates its persistent status node and warnings clear.
+    rerender(
+      <QueryClientProvider client={queryClient}>
+        <SessionProvider initialSession={session}>
+          <ColumnPreviewDrawer
+            policyId={POLICY_CLINICAL}
+            snapshotId={SNAP_CLINICAL_FULL}
+            tableRule={{ ...SAMPLE_TABLE_RULE, columns: [droppedColumnRule] }}
+            columnRule={droppedColumnRule}
+            onClose={vi.fn()}
+          />
+        </SessionProvider>
+      </QueryClientProvider>,
+    );
+
+    const droppedBanner = await within(dialog).findByTestId('column-preview-dropped');
+    expect(droppedRegion).toContainElement(droppedBanner);
+    expect(warningsRegion).toBeEmptyDOMElement();
+    expect(closeButton).toHaveFocus();
+
+    // Switch to audited unmasked mode and verify audit_entry_id updates inside the same persistent info region.
+    const unmaskSection = within(dialog).getByRole('region', { name: /audited unmasked preview/i });
+    await user.click(within(unmaskSection).getByRole('button', { name: /preview unmasked/i }));
+    const reasonInput = within(unmaskSection).getByRole('textbox', { name: 'Business reason' });
+    await user.click(reasonInput);
+    await user.paste('Approver audit verification');
+    await user.click(within(unmaskSection).getByRole('button', { name: /run audited preview/i }));
+
+    await waitFor(() => {
+      expect(within(infoRegion!).getByTestId('column-preview-info')).toHaveTextContent(/audit /i);
+    });
     expect(closeButton).toHaveFocus();
   });
 });

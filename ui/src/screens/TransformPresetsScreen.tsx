@@ -1,3 +1,4 @@
+import { useVirtualizer, type Rect } from '@tanstack/react-virtual';
 import {
   AlertTriangle,
   ArrowUpRight,
@@ -53,6 +54,7 @@ import { EmptyState } from '../components/EmptyState';
 import {
   ActionButton,
   Checkbox,
+  ClearableTextInput,
   FormErrorSummary,
   FormField,
   OutlinedButton,
@@ -71,6 +73,7 @@ import { PermissionGateNotice } from '../components/PermissionGateNotice';
 import type { PickerQueryStatus } from '../components/PickerQueryState';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import { ScrollableRegion } from '../components/ScrollableRegion';
+import { VirtualizedList } from '../components/VirtualizedList';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useCurrentUser, useSession } from '../context/SessionContext';
 import { formatTimestamp } from '../lib/format';
@@ -79,13 +82,17 @@ import { isModifiedClick, serializeRoute, type AppRoute } from '../lib/router';
 import { buildDefaultScreenAction } from '../lib/screenAccess';
 import {
   actionSupportsKeyName,
+  formatColumnActionLabel,
   getConsistentWithFromParams,
   LEAF_COLUMN_ACTIONS,
+  MAX_LINK_GROUP_LEN,
   sanitizeTransformParamsForAction,
   seedTransformParamsForAction,
   stripConsistentWithFromParams,
+  validateLinkGroupName,
 } from '../lib/transformParams';
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
+import { observeElementRectWithFallback } from '../lib/virtualizer';
 
 export interface TransformPresetsScreenProps {
   selectedPresetId?: string | null;
@@ -116,10 +123,6 @@ const COMPOSITE_ACTIONS: ReadonlySet<ColumnAction> = new Set([
 
 function isCompositeAction(action: ColumnAction): boolean {
   return COMPOSITE_ACTIONS.has(action);
-}
-
-function formatActionLabel(action: ColumnAction): string {
-  return action.replace(/_/g, ' ');
 }
 
 function formatParamsSummary(params: TransformParams | null | undefined): string {
@@ -280,6 +283,190 @@ function parseImportJson(raw: string): ParsedImportPreview {
   return { presets: normalized, error: null };
 }
 
+const CATALOG_ROW_ESTIMATE_PX = 60;
+const CATALOG_HEADER_HEIGHT_PX = 36;
+const CATALOG_OVERSCAN = 6;
+const CATALOG_INITIAL_RECT: Rect = { width: 720, height: 560 };
+
+const BASELINE_OCCURRENCE_ESTIMATE_PX = 56;
+const OVERRIDE_OCCURRENCE_ESTIMATE_PX = 84;
+const POLICY_CHECKLIST_ITEM_ESTIMATE_PX = 28;
+const INSPECTOR_LIST_OVERSCAN = 6;
+const OCCURRENCE_LIST_INITIAL_RECT: Rect = { width: 440, height: 320 };
+const POLICY_LIST_INITIAL_RECT: Rect = { width: 440, height: 192 };
+
+interface PresetCatalogTableProps {
+  filteredPresets: readonly TransformPresetRecord[];
+  usageByPresetId: ReadonlyMap<string, TransformPresetUsage>;
+  selectedPresetId: string | null;
+  usageUnavailable: boolean;
+  usageLoading: boolean;
+  onSelectPreset: (presetId: string) => void;
+}
+
+function PresetCatalogTable({
+  filteredPresets,
+  usageByPresetId,
+  selectedPresetId,
+  usageUnavailable,
+  usageLoading,
+  onSelectPreset,
+}: PresetCatalogTableProps) {
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+
+  // eslint-disable-next-line react-hooks/incompatible-library -- TanStack Virtual returns imperative accessors; React Compiler is not enabled.
+  const rowVirtualizer = useVirtualizer({
+    count: filteredPresets.length,
+    getScrollElement: () => scrollContainerRef.current,
+    estimateSize: () => CATALOG_ROW_ESTIMATE_PX,
+    overscan: CATALOG_OVERSCAN,
+    initialRect: CATALOG_INITIAL_RECT,
+    getItemKey: (index) => filteredPresets[index]?.id ?? index,
+    observeElementRect: observeElementRectWithFallback,
+  });
+
+  const virtualRows = rowVirtualizer.getVirtualItems();
+  const totalHeight = rowVirtualizer.getTotalSize();
+  const paddingTop = virtualRows.length > 0 ? virtualRows[0]!.start : 0;
+  const paddingBottom =
+    virtualRows.length > 0
+      ? Math.max(0, totalHeight - virtualRows.at(-1)!.end)
+      : 0;
+
+  return (
+    <ScrollableRegion
+      ref={scrollContainerRef}
+      axis="both"
+      ariaLabel="Transform presets catalog"
+      scrollPaddingTop={CATALOG_HEADER_HEIGHT_PX}
+      className="max-h-[600px]"
+    >
+      <table
+        aria-rowcount={filteredPresets.length + 1}
+        className="w-full text-left border-collapse"
+      >
+        <thead className="sticky top-0 z-10">
+          <tr
+            aria-rowindex={1}
+            className="border-b border-slate-200 bg-slate-50 text-[11px] font-semibold uppercase tracking-wider text-slate-500"
+          >
+            <th scope="col" className="px-4 py-2.5">
+              Preset Name
+            </th>
+            <th scope="col" className="px-3 py-2.5">
+              Action
+            </th>
+            <th scope="col" className="px-3 py-2.5">
+              Source
+            </th>
+            <th scope="col" className="px-3 py-2.5 text-right">
+              Baseline
+            </th>
+            <th scope="col" className="px-4 py-2.5 text-right">
+              Overrides
+            </th>
+          </tr>
+        </thead>
+        <tbody className="divide-y divide-slate-100 text-sm">
+          {paddingTop > 0 && (
+            <tr aria-hidden="true">
+              <td colSpan={5} style={{ height: `${paddingTop}px`, padding: 0, border: 0 }} />
+            </tr>
+          )}
+          {virtualRows.map((virtualRow) => {
+            const preset = filteredPresets[virtualRow.index];
+            if (!preset) return null;
+            const usage = usageByPresetId.get(preset.id);
+            const baseline = usage?.baseline_count ?? 0;
+            const overrides = usage?.override_count ?? 0;
+            const isSelected = selectedPresetId === preset.id;
+            return (
+              <tr
+                key={preset.id}
+                aria-rowindex={virtualRow.index + 2}
+                className={
+                  isSelected
+                    ? 'bg-indigo-50/70 transition-colors'
+                    : 'hover:bg-slate-50 transition-colors'
+                }
+              >
+                <td className="px-4 py-3">
+                  <button
+                    type="button"
+                    onClick={() => onSelectPreset(preset.id)}
+                    aria-current={isSelected ? 'true' : undefined}
+                    className="group w-full text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 rounded"
+                  >
+                    <div className="font-medium text-slate-900 group-hover:text-indigo-800">
+                      {preset.name}
+                    </div>
+                    {preset.description && (
+                      <div className="mt-0.5 line-clamp-1 text-xs text-slate-500">
+                        {preset.description}
+                      </div>
+                    )}
+                  </button>
+                </td>
+                <td className="px-3 py-3 whitespace-nowrap">
+                  <span className="inline-flex items-center rounded-md border border-slate-200 bg-slate-50 px-2 py-0.5 text-xs font-medium text-slate-700">
+                    {formatColumnActionLabel(preset.action)}
+                  </span>
+                </td>
+                <td className="px-3 py-3 whitespace-nowrap">
+                  {preset.built_in ? (
+                    <span className="inline-flex items-center rounded-full border border-slate-200 bg-slate-100 px-2.5 py-0.5 text-xs font-medium text-slate-700">
+                      Built-in
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center rounded-full border border-indigo-200 bg-indigo-50 px-2.5 py-0.5 text-xs font-medium text-indigo-800">
+                      Custom
+                    </span>
+                  )}
+                </td>
+                <td className="px-3 py-3 text-right tabular-nums text-slate-700">
+                  {usageUnavailable ? (
+                    <span
+                      role="img"
+                      className="text-slate-600"
+                      aria-label={usageLoading ? 'Loading usage' : 'Usage unavailable'}
+                    >
+                      —
+                    </span>
+                  ) : (
+                    baseline
+                  )}
+                </td>
+                <td className="px-4 py-3 text-right tabular-nums">
+                  {usageUnavailable ? (
+                    <span
+                      role="img"
+                      className="text-slate-600"
+                      aria-label={usageLoading ? 'Loading usage' : 'Usage unavailable'}
+                    >
+                      —
+                    </span>
+                  ) : overrides > 0 ? (
+                    <span className="inline-flex items-center rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-xs font-semibold text-amber-800">
+                      {overrides}
+                    </span>
+                  ) : (
+                    <span className="text-slate-600">0</span>
+                  )}
+                </td>
+              </tr>
+            );
+          })}
+          {paddingBottom > 0 && (
+            <tr aria-hidden="true">
+              <td colSpan={5} style={{ height: `${paddingBottom}px`, padding: 0, border: 0 }} />
+            </tr>
+          )}
+        </tbody>
+      </table>
+    </ScrollableRegion>
+  );
+}
+
 export function TransformPresetsScreen({
   selectedPresetId = null,
   onSelectPreset,
@@ -333,6 +520,7 @@ export function TransformPresetsScreen({
   });
   const [editorNameError, setEditorNameError] = useState<string | null>(null);
   const [editorSubmitError, setEditorSubmitError] = useState<string | null>(null);
+  const [invalidLinkGroupDraft, setInvalidLinkGroupDraft] = useState<string | null>(null);
   const flushParamsRef = useRef<(() => TransformParams | null) | null>(null);
   const exportButtonRef = useRef<HTMLButtonElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
@@ -378,10 +566,25 @@ export function TransformPresetsScreen({
   const nameFieldId = useId();
   const descFieldId = useId();
   const actionFieldId = useId();
+  const linkGroupFieldId = useId();
+  const linkGroupDatalistId = useId();
   const importTextareaId = useId();
   const conflictModeId = useId();
+  const baselineHeadingId = useId();
+  const overridesHeadingId = useId();
+  const targetPoliciesHeadingId = useId();
 
   const presets = useMemo(() => presetsQuery.data ?? [], [presetsQuery.data]);
+  const existingLinkGroups = useMemo(() => {
+    const groups = new Set<string>();
+    for (const preset of presets) {
+      if (preset.action === 'fake') {
+        const trimmed = preset.transform_params?.link_group?.trim();
+        if (trimmed) groups.add(trimmed);
+      }
+    }
+    return Array.from(groups).sort();
+  }, [presets]);
   const usageByPresetId = useMemo(() => {
     const map = new Map<string, TransformPresetUsage>();
     for (const item of usageQuery.data ?? []) {
@@ -425,6 +628,7 @@ export function TransformPresetsScreen({
         preset.name.toLowerCase().includes(q) ||
         preset.description.toLowerCase().includes(q) ||
         preset.action.toLowerCase().includes(q) ||
+        formatColumnActionLabel(preset.action).toLowerCase().includes(q) ||
         (preset.key_name?.toLowerCase().includes(q) ?? false)
       );
     });
@@ -462,16 +666,14 @@ export function TransformPresetsScreen({
       (item) => item.preset_id === selectedPreset.id,
     );
     if (detail) return detail;
-    return (
-      usageByPresetId.get(selectedPreset.id) ?? {
-        preset_id: selectedPreset.id,
-        baseline_count: 0,
-        override_count: 0,
-        affected_policy_count: 0,
-        occurrences: [],
-      }
-    );
-  }, [selectedPreset, selectedUsageDetailQuery.data, usageByPresetId]);
+    return {
+      preset_id: selectedPreset.id,
+      baseline_count: 0,
+      override_count: 0,
+      affected_policy_count: 0,
+      occurrences: [],
+    };
+  }, [selectedPreset, selectedUsageDetailQuery.data]);
 
   const baselineOccurrences = useMemo(
     () => (selectedUsage?.occurrences ?? []).filter((occ) => !occ.is_override),
@@ -535,6 +737,11 @@ export function TransformPresetsScreen({
     return activePropagation.selectedPolicyIds.filter((id) => valid.has(id));
   }, [affectedPolicies, activePropagation.selectedPolicyIds]);
 
+  const activeSelectedPolicyIdSet = useMemo(
+    () => new Set(activeSelectedPolicyIds),
+    [activeSelectedPolicyIds],
+  );
+
   const parsedImport = useMemo(() => parseImportJson(importJsonText), [importJsonText]);
   const existingNameSet = useMemo(
     () => new Set(presets.map((p) => p.name.toLowerCase())),
@@ -588,6 +795,7 @@ export function TransformPresetsScreen({
     setDraftParams({ format_preserving: false });
     setEditorNameError(null);
     setEditorSubmitError(null);
+    setInvalidLinkGroupDraft(null);
   };
 
   const openEditModal = (preset: TransformPresetRecord) => {
@@ -600,25 +808,40 @@ export function TransformPresetsScreen({
     setDraftParams(preset.transform_params ? { ...preset.transform_params } : null);
     setEditorNameError(null);
     setEditorSubmitError(null);
+    setInvalidLinkGroupDraft(null);
   };
 
   const handleActionChange = (nextAction: ColumnAction) => {
     const nextParams = seedTransformParamsForAction(nextAction, draftParams);
     setDraftAction(nextAction);
     setDraftParams(nextParams);
+    setInvalidLinkGroupDraft(null);
     if (!actionSupportsKeyName(nextAction, nextParams)) {
       setDraftKeyName(null);
     }
   };
 
+  const linkGroupInputValue = invalidLinkGroupDraft ?? draftParams?.link_group ?? '';
+  const linkGroupError =
+    draftAction === 'fake' && invalidLinkGroupDraft !== null
+      ? validateLinkGroupName(invalidLinkGroupDraft)
+      : draftAction === 'fake' && draftParams?.link_group
+        ? validateLinkGroupName(draftParams.link_group)
+        : null;
+
   const handleSubmitEditor = async (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (createPreset.isPending || updatePreset.isPending) return;
     setEditorNameError(null);
     setEditorSubmitError(null);
     const trimmedName = draftName.trim();
     if (!trimmedName) {
       setEditorNameError('Preset name is required.');
       focusFieldById(nameFieldId);
+      return;
+    }
+    if (draftAction === 'fake' && linkGroupError) {
+      focusFieldById(linkGroupFieldId);
       return;
     }
     const flushedParams =
@@ -665,7 +888,7 @@ export function TransformPresetsScreen({
   };
 
   const handleConfirmDelete = async () => {
-    if (!deleteTarget) return;
+    if (!deleteTarget || deletePreset.isPending) return;
     setDeleteError(null);
     try {
       await deletePreset.mutateAsync(deleteTarget.id);
@@ -681,6 +904,7 @@ export function TransformPresetsScreen({
   };
 
   const handleExportJson = async () => {
+    if (exportPresets.isPending) return;
     setExportError(null);
     setExportStatus(null);
     try {
@@ -723,6 +947,7 @@ export function TransformPresetsScreen({
 
   const handleRunImport = async (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (importPresets.isPending) return;
     setImportError(null);
     setImportResult(null);
     if (parsedImport.error || parsedImport.presets.length === 0) {
@@ -748,7 +973,8 @@ export function TransformPresetsScreen({
   };
 
   const handlePropagate = async () => {
-    if (!selectedPreset || activeSelectedPolicyIds.length === 0) return;
+    if (!selectedPreset || activeSelectedPolicyIds.length === 0 || propagatePreset.isPending)
+      return;
     const targetPresetId = selectedPreset.id;
     setPropagationState({
       presetId: targetPresetId,
@@ -773,7 +999,11 @@ export function TransformPresetsScreen({
       }));
       setRecentEditPresetId(null);
       const totalDrafts = response.drafts_created + response.drafts_updated;
-      announce(`Propagated ${response.preset_name} to ${totalDrafts} policy draft(s).`);
+      announce(
+        totalDrafts === 0
+          ? `No policy drafts needed updates for ${response.preset_name} (all selected columns already match).`
+          : `Propagated ${response.preset_name} to ${totalDrafts} policy draft${totalDrafts === 1 ? '' : 's'} (${response.total_columns_updated} column${response.total_columns_updated === 1 ? '' : 's'} updated).`,
+      );
     } catch (err) {
       setPropagationState((prev) => ({
         ...prev,
@@ -808,7 +1038,7 @@ export function TransformPresetsScreen({
   };
 
   const togglePolicySelection = (policyId: string) => {
-    const current = new Set(activeSelectedPolicyIds);
+    const current = new Set(activeSelectedPolicyIdSet);
     if (current.has(policyId)) {
       current.delete(policyId);
     } else {
@@ -839,9 +1069,11 @@ export function TransformPresetsScreen({
     );
   }
 
-  const usageUnavailable = usageQuery.isLoading || usageQuery.isError;
+  const summaryUsageUnavailable = usageQuery.isLoading || usageQuery.isError;
+  const detailUsageUnavailable =
+    selectedUsageDetailQuery.isLoading || selectedUsageDetailQuery.isError;
   const deleteUsage =
-    !usageUnavailable && deleteTarget ? usageByPresetId.get(deleteTarget.id) : null;
+    !summaryUsageUnavailable && deleteTarget ? usageByPresetId.get(deleteTarget.id) : null;
   const deleteOccurrenceCount = deleteUsage
     ? deleteUsage.baseline_count + deleteUsage.override_count
     : 0;
@@ -888,16 +1120,19 @@ export function TransformPresetsScreen({
                 Import JSON
               </OutlinedButton>
             )}
-            <OutlinedButton
+            <ActionButton
               ref={exportButtonRef}
+              tone="outlined"
               type="button"
-              disabled={exportPresets.isPending}
+              pending={exportPresets.isPending}
+              pendingLabel="Exporting…"
+              preserveFocusWhenPending
+              icon={<Download className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />}
               onClick={() => void handleExportJson()}
-              className="inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-medium transition-colors"
+              className="rounded-lg px-3 py-2 text-xs font-medium"
             >
-              <Download className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-              {exportPresets.isPending ? 'Exporting…' : 'Export JSON'}
-            </OutlinedButton>
+              Export JSON
+            </ActionButton>
             {canAuthor && (
               <ActionButton
                 type="button"
@@ -994,7 +1229,7 @@ export function TransformPresetsScreen({
                 <option value="all">All actions</option>
                 {POLICY_COLUMN_ACTIONS.map((action) => (
                   <option key={action} value={action}>
-                    {action}
+                    {formatColumnActionLabel(action)}
                   </option>
                 ))}
               </Select>
@@ -1006,7 +1241,7 @@ export function TransformPresetsScreen({
               <QueryErrorBanner
                 tone="warning"
                 compact
-                title="Policy usage audit unavailable"
+                title="Summary counts unavailable"
                 error={usageQuery.error}
                 isRetrying={usageQuery.isFetching}
                 onRetry={() => void usageQuery.refetch()}
@@ -1047,115 +1282,14 @@ export function TransformPresetsScreen({
               />
             </div>
           ) : (
-            <ScrollableRegion axis="x" ariaLabel="Transform presets catalog">
-              <table className="w-full text-left border-collapse">
-                <thead>
-                  <tr className="border-b border-slate-200 bg-slate-50/50 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
-                    <th scope="col" className="px-4 py-2.5">
-                      Preset Name
-                    </th>
-                    <th scope="col" className="px-3 py-2.5">
-                      Action
-                    </th>
-                    <th scope="col" className="px-3 py-2.5">
-                      Source
-                    </th>
-                    <th scope="col" className="px-3 py-2.5 text-right">
-                      Baseline
-                    </th>
-                    <th scope="col" className="px-4 py-2.5 text-right">
-                      Overrides
-                    </th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 text-sm">
-                  {filteredPresets.map((preset) => {
-                    const usage = usageByPresetId.get(preset.id);
-                    const baseline = usage?.baseline_count ?? 0;
-                    const overrides = usage?.override_count ?? 0;
-                    const isSelected = selectedPreset?.id === preset.id;
-                    return (
-                      <tr
-                        key={preset.id}
-                        className={
-                          isSelected
-                            ? 'bg-indigo-50/70 transition-colors'
-                            : 'hover:bg-slate-50 transition-colors'
-                        }
-                      >
-                        <td className="px-4 py-3">
-                          <button
-                            type="button"
-                            onClick={() => selectPreset(preset.id)}
-                            aria-current={isSelected ? 'true' : undefined}
-                            className="group w-full text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 rounded"
-                          >
-                            <div className="font-medium text-slate-900 group-hover:text-indigo-800">
-                              {preset.name}
-                            </div>
-                            {preset.description && (
-                              <div className="mt-0.5 line-clamp-1 text-xs text-slate-500">
-                                {preset.description}
-                              </div>
-                            )}
-                          </button>
-                        </td>
-                        <td className="px-3 py-3 whitespace-nowrap">
-                          <span className="inline-flex items-center rounded-md border border-slate-200 bg-slate-50 px-2 py-0.5 font-mono text-xs text-slate-700">
-                            {preset.action}
-                          </span>
-                        </td>
-                        <td className="px-3 py-3 whitespace-nowrap">
-                          {preset.built_in ? (
-                            <span className="inline-flex items-center rounded-full border border-slate-200 bg-slate-100 px-2.5 py-0.5 text-xs font-medium text-slate-700">
-                              Built-in
-                            </span>
-                          ) : (
-                            <span className="inline-flex items-center rounded-full border border-indigo-200 bg-indigo-50 px-2.5 py-0.5 text-xs font-medium text-indigo-800">
-                              Custom
-                            </span>
-                          )}
-                        </td>
-                        <td className="px-3 py-3 text-right tabular-nums text-slate-700">
-                          {usageUnavailable ? (
-                            <span
-                              role="img"
-                              className="text-slate-600"
-                              aria-label={
-                                usageQuery.isLoading ? 'Loading usage' : 'Usage unavailable'
-                              }
-                            >
-                              —
-                            </span>
-                          ) : (
-                            baseline
-                          )}
-                        </td>
-                        <td className="px-4 py-3 text-right tabular-nums">
-                          {usageUnavailable ? (
-                            <span
-                              role="img"
-                              className="text-slate-600"
-                              aria-label={
-                                usageQuery.isLoading ? 'Loading usage' : 'Usage unavailable'
-                              }
-                            >
-                              —
-                            </span>
-                          ) : overrides > 0 ? (
-                            <span className="inline-flex items-center rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-xs font-semibold text-amber-800">
-                              {overrides}
-                            </span>
-                          ) : (
-                            <span className="text-slate-600">0</span>
-                          )}
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </ScrollableRegion>
+            <PresetCatalogTable
+              filteredPresets={filteredPresets}
+              usageByPresetId={usageByPresetId}
+              selectedPresetId={selectedPreset?.id ?? null}
+              usageUnavailable={summaryUsageUnavailable}
+              usageLoading={usageQuery.isLoading}
+              onSelectPreset={selectPreset}
+            />
           )}
         </section>
 
@@ -1175,7 +1309,7 @@ export function TransformPresetsScreen({
           ) : (
             <div className="flex flex-col">
               {/* Inspector Header */}
-              <div className="border-b border-slate-200 p-5 space-y-3">
+              <div className="border-b border-slate-200 p-5">
                 <div className="flex items-start justify-between gap-3">
                   <div className="min-w-0 space-y-1">
                     <div className="flex flex-wrap items-center gap-2">
@@ -1230,23 +1364,24 @@ export function TransformPresetsScreen({
                   )}
                 </div>
 
-                {recentEditPresetId === selectedPreset.id &&
-                  !usageUnavailable &&
-                  affectedPolicies.length > 0 && (
-                    <div
-                      role="status"
-                      className="rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-2 text-xs text-indigo-900"
-                    >
-                      Preset updated. Use the propagation bar below to roll this change into policy
-                      drafts for four-eyes approval.
-                    </div>
-                  )}
+                <LiveStatusRegion
+                  tone="info"
+                  testId="recent-edit-propagation-status"
+                  message={
+                    recentEditPresetId === selectedPreset.id &&
+                    !detailUsageUnavailable &&
+                    affectedPolicies.length > 0
+                      ? 'Preset updated. Use the propagation bar below to roll this change into policy drafts for four-eyes approval.'
+                      : null
+                  }
+                  className="mt-3 rounded-lg px-3 py-2 text-xs"
+                />
 
                 {selectedLegacyConsistentWith && (
                   <div
-                    role="status"
+                    role="note"
                     data-testid="legacy-preset-consistent-with-banner"
-                    className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900"
+                    className="mt-3 flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900"
                   >
                     <AlertTriangle
                       className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700"
@@ -1270,8 +1405,8 @@ export function TransformPresetsScreen({
                 <dl className="grid grid-cols-1 gap-2.5 text-xs sm:grid-cols-2">
                   <div className="rounded-lg border border-slate-200 bg-white px-3 py-2">
                     <dt className="text-[11px] font-medium text-slate-500">Action</dt>
-                    <dd className="mt-0.5 font-mono font-medium text-slate-900">
-                      {selectedPreset.action}
+                    <dd className="mt-0.5 font-medium text-slate-900">
+                      {formatColumnActionLabel(selectedPreset.action)}
                     </dd>
                   </div>
                   <div className="rounded-lg border border-slate-200 bg-white px-3 py-2">
@@ -1291,26 +1426,26 @@ export function TransformPresetsScreen({
 
               {/* Policy Usage Audit */}
               <div className="p-5 space-y-5">
-                {usageQuery.isLoading || selectedUsageDetailQuery.isLoading ? (
+                {selectedUsageDetailQuery.isLoading ? (
                   <LoadingStatus>Loading policy usage audit…</LoadingStatus>
-                ) : usageQuery.isError || selectedUsageDetailQuery.isError ? (
+                ) : selectedUsageDetailQuery.isError ? (
                   <QueryErrorBanner
                     tone="warning"
                     compact
                     title="Usage audit unavailable"
-                    error={usageQuery.error ?? selectedUsageDetailQuery.error}
-                    isRetrying={usageQuery.isFetching || selectedUsageDetailQuery.isFetching}
-                    onRetry={() => {
-                      if (usageQuery.isError) void usageQuery.refetch();
-                      if (selectedUsageDetailQuery.isError) void selectedUsageDetailQuery.refetch();
-                    }}
+                    error={selectedUsageDetailQuery.error}
+                    isRetrying={selectedUsageDetailQuery.isFetching}
+                    onRetry={() => void selectedUsageDetailQuery.refetch()}
                   />
                 ) : (
                   <>
                     {/* Baseline matches */}
                     <div className="space-y-2.5">
                       <div className="flex items-center justify-between">
-                        <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-600">
+                        <h4
+                          id={baselineHeadingId}
+                          className="text-xs font-semibold uppercase tracking-wider text-slate-600"
+                        >
                           Baseline matches ({baselineOccurrences.length})
                         </h4>
                       </div>
@@ -1320,18 +1455,34 @@ export function TransformPresetsScreen({
                           configuration.
                         </p>
                       ) : (
-                        <ul className="divide-y divide-slate-100 rounded-lg border border-slate-200 bg-white">
-                          {baselineOccurrences.map((occ, index) => {
+                        <VirtualizedList
+                          key={selectedPreset.id}
+                          ariaLabelledBy={baselineHeadingId}
+                          items={baselineOccurrences}
+                          estimateSize={BASELINE_OCCURRENCE_ESTIMATE_PX}
+                          measureElement={true}
+                          overscan={INSPECTOR_LIST_OVERSCAN}
+                          initialRect={OCCURRENCE_LIST_INITIAL_RECT}
+                          getItemKey={(occ, index) =>
+                            `${occ.policy_id}-${occ.schema}.${occ.table}-${occ.column}-${occ.row_rule_when ?? 'col'}-${index}`
+                          }
+                          className="max-h-80 rounded-lg border border-slate-200 bg-white"
+                          itemClassName={(_occ, index) =>
+                            `flex items-center justify-between gap-3 px-3 py-2.5 text-xs${
+                              index < baselineOccurrences.length - 1
+                                ? ' border-b border-slate-100'
+                                : ''
+                            }`
+                          }
+                          data-testid="preset-baseline-occurrences-list"
+                          renderItem={(occ) => {
                             const tableKey = `${occ.schema}.${occ.table}`;
                             const href = serializeRoute({
                               screen: 'policies',
                               params: { policyId: occ.policy_id, table: tableKey },
                             });
                             return (
-                              <li
-                                key={`${occ.policy_id}-${tableKey}-${occ.column}-${occ.row_rule_when ?? 'col'}-${index}`}
-                                className="flex items-center justify-between gap-3 px-3 py-2.5 text-xs"
-                              >
+                              <>
                                 <div className="min-w-0">
                                   <div className="flex items-center gap-1.5">
                                     <span className="font-medium text-slate-900 truncate">
@@ -1355,17 +1506,20 @@ export function TransformPresetsScreen({
                                   Open
                                   <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
                                 </a>
-                              </li>
+                              </>
                             );
-                          })}
-                        </ul>
+                          }}
+                        />
                       )}
                     </div>
 
                     {/* Overrides */}
                     <div className="space-y-2.5">
                       <div className="flex items-center justify-between">
-                        <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-600">
+                        <h4
+                          id={overridesHeadingId}
+                          className="text-xs font-semibold uppercase tracking-wider text-slate-600"
+                        >
                           Overrides ({overrideOccurrences.length})
                         </h4>
                       </div>
@@ -1374,18 +1528,34 @@ export function TransformPresetsScreen({
                           No columns have diverged from this preset&apos;s configuration.
                         </p>
                       ) : (
-                        <ul className="divide-y divide-amber-100 rounded-lg border border-amber-200 bg-amber-50/30">
-                          {overrideOccurrences.map((occ, index) => {
+                        <VirtualizedList
+                          key={selectedPreset.id}
+                          ariaLabelledBy={overridesHeadingId}
+                          items={overrideOccurrences}
+                          estimateSize={OVERRIDE_OCCURRENCE_ESTIMATE_PX}
+                          measureElement={true}
+                          overscan={INSPECTOR_LIST_OVERSCAN}
+                          initialRect={OCCURRENCE_LIST_INITIAL_RECT}
+                          getItemKey={(occ, index) =>
+                            `${occ.policy_id}-${occ.schema}.${occ.table}-${occ.column}-${occ.row_rule_when ?? 'col'}-${index}`
+                          }
+                          className="max-h-80 rounded-lg border border-amber-200 bg-amber-50/30"
+                          itemClassName={(_occ, index) =>
+                            `flex items-start justify-between gap-3 px-3 py-2.5 text-xs${
+                              index < overrideOccurrences.length - 1
+                                ? ' border-b border-amber-100'
+                                : ''
+                            }`
+                          }
+                          data-testid="preset-override-occurrences-list"
+                          renderItem={(occ) => {
                             const tableKey = `${occ.schema}.${occ.table}`;
                             const href = serializeRoute({
                               screen: 'policies',
                               params: { policyId: occ.policy_id, table: tableKey },
                             });
                             return (
-                              <li
-                                key={`${occ.policy_id}-${tableKey}-${occ.column}-${occ.row_rule_when ?? 'col'}-${index}`}
-                                className="flex items-start justify-between gap-3 px-3 py-2.5 text-xs"
-                              >
+                              <>
                                 <div className="min-w-0 space-y-0.5">
                                   <div className="flex flex-wrap items-center gap-1.5">
                                     <span className="font-medium text-slate-900 truncate">
@@ -1402,10 +1572,14 @@ export function TransformPresetsScreen({
                                     {tableKey}.{occ.column}
                                     {occ.row_rule_when ? ` (when ${occ.row_rule_when})` : ''}
                                   </div>
-                                  <div className="font-mono text-[11px] text-amber-900/90 wrap-break-word">
-                                    {occ.action}
-                                    {occ.key_name ? ` · key=${occ.key_name}` : ''} ·{' '}
-                                    {formatParamsSummary(occ.transform_params)}
+                                  <div className="text-[11px] text-amber-900/90 wrap-break-word">
+                                    <span className="font-medium">
+                                      {formatColumnActionLabel(occ.action)}
+                                    </span>
+                                    <span className="font-mono">
+                                      {occ.key_name ? ` · key=${occ.key_name}` : ''} ·{' '}
+                                      {formatParamsSummary(occ.transform_params)}
+                                    </span>
                                   </div>
                                 </div>
                                 <a
@@ -1416,10 +1590,10 @@ export function TransformPresetsScreen({
                                   Open
                                   <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
                                 </a>
-                              </li>
+                              </>
                             );
-                          })}
-                        </ul>
+                          }}
+                        />
                       )}
                     </div>
                   </>
@@ -1427,21 +1601,32 @@ export function TransformPresetsScreen({
               </div>
 
               {/* Sticky Bottom Propagation Bar */}
-              {canAuthor && !usageUnavailable && affectedPolicies.length > 0 && (
+              {canAuthor && !detailUsageUnavailable && affectedPolicies.length > 0 && (
                 <div className="border-t border-slate-200 bg-slate-50/90 p-4 space-y-3">
                   <div className="space-y-1.5">
-                    <div className="text-xs font-semibold text-slate-800">
+                    <div
+                      id={targetPoliciesHeadingId}
+                      className="text-xs font-semibold text-slate-800"
+                    >
                       Target policies ({activeSelectedPolicyIds.length} of {affectedPolicies.length}
                       )
                     </div>
-                    <div className="space-y-1.5">
-                      {affectedPolicies.map((pol) => {
-                        const checked = activeSelectedPolicyIds.includes(pol.policyId);
+                    <VirtualizedList
+                      key={selectedPreset.id}
+                      ariaLabelledBy={targetPoliciesHeadingId}
+                      items={affectedPolicies}
+                      estimateSize={POLICY_CHECKLIST_ITEM_ESTIMATE_PX}
+                      measureElement={true}
+                      gap={6}
+                      overscan={INSPECTOR_LIST_OVERSCAN}
+                      initialRect={POLICY_LIST_INITIAL_RECT}
+                      getItemKey={(pol) => pol.policyId}
+                      className="max-h-48"
+                      data-testid="preset-target-policies-list"
+                      renderItem={(pol) => {
+                        const checked = activeSelectedPolicyIdSet.has(pol.policyId);
                         return (
-                          <label
-                            key={pol.policyId}
-                            className="flex items-start gap-2 text-xs text-slate-700 cursor-pointer"
-                          >
+                          <label className="flex items-start gap-2 text-xs text-slate-700 cursor-pointer">
                             <Checkbox
                               checked={checked}
                               onChange={() => togglePolicySelection(pol.policyId)}
@@ -1453,8 +1638,8 @@ export function TransformPresetsScreen({
                             </span>
                           </label>
                         );
-                      })}
-                    </div>
+                      }}
+                    />
                   </div>
 
                   {overrideOccurrences.length > 0 && (
@@ -1491,7 +1676,8 @@ export function TransformPresetsScreen({
 
                   {propagateResult && (
                     <div
-                      role="status"
+                      role="region"
+                      aria-label="Propagation results"
                       className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2.5 text-xs text-emerald-950 space-y-1.5"
                     >
                       <div className="font-semibold flex items-center gap-1.5">
@@ -1545,6 +1731,7 @@ export function TransformPresetsScreen({
                       disabled={activeSelectedPolicyIds.length === 0}
                       pending={propagatePreset.isPending}
                       pendingLabel="Propagating…"
+                      preserveFocusWhenPending
                       icon={<Send className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />}
                       onClick={() => void handlePropagate()}
                       className="w-full rounded-lg px-4 py-2 text-xs font-semibold"
@@ -1604,6 +1791,7 @@ export function TransformPresetsScreen({
               type="submit"
               pending={editorPending}
               pendingLabel="Saving…"
+              preserveFocusWhenPending
               className="rounded-lg px-3.5 py-1.5 text-xs font-semibold"
             >
               {editorMode === 'create' ? 'Create preset' : 'Save changes'}
@@ -1658,7 +1846,7 @@ export function TransformPresetsScreen({
             >
               {modalActionOptions.map((action) => (
                 <option key={action} value={action}>
-                  {action} ({formatActionLabel(action)})
+                  {formatColumnActionLabel(action)}
                 </option>
               ))}
             </Select>
@@ -1707,9 +1895,9 @@ export function TransformPresetsScreen({
           )}
           {isEditingComposite ? (
             <p className="text-xs leading-relaxed text-slate-600">
-              Composite transform rules (<code className="font-mono">{draftAction}</code>) must be
-              edited in the Policy Editor drawer. Saving here updates preset metadata while
-              preserving its existing rules.
+              Composite transform rules ({formatColumnActionLabel(draftAction)}) must be edited in
+              the Policy Editor drawer. Saving here updates preset metadata while preserving its
+              existing rules.
             </p>
           ) : (
             <LeafTransformParamsEditor
@@ -1720,6 +1908,61 @@ export function TransformPresetsScreen({
               draftSourceKey={`${editorMode ?? 'closed'}:${editingPresetId ?? 'new'}:${draftAction}`}
               onChange={setDraftParams}
               flushRef={flushParamsRef}
+              extraFakeContent={
+                <div className="space-y-1.5">
+                  <FormField
+                    id={linkGroupFieldId}
+                    label="Link group"
+                    error={linkGroupError}
+                    className="space-y-1"
+                  >
+                    {(controlProps) => (
+                      <ClearableTextInput
+                        {...controlProps}
+                        list={linkGroupDatalistId}
+                        value={linkGroupInputValue}
+                        maxLength={MAX_LINK_GROUP_LEN}
+                        placeholder="e.g. patient_identity"
+                        clearLabel="Clear link group"
+                        clearButtonContent="Clear"
+                        containerClassName="mt-1"
+                        onChange={(e) => {
+                          const raw = e.target.value;
+                          const trimmed = raw.trim();
+                          if (!trimmed) {
+                            setInvalidLinkGroupDraft(null);
+                            setDraftParams((prev) => ({ ...(prev ?? {}), link_group: undefined }));
+                            return;
+                          }
+                          if (validateLinkGroupName(trimmed) === null) {
+                            setInvalidLinkGroupDraft(null);
+                            setDraftParams((prev) => ({ ...(prev ?? {}), link_group: trimmed }));
+                          } else {
+                            setInvalidLinkGroupDraft(raw);
+                          }
+                        }}
+                        onClear={() => {
+                          setInvalidLinkGroupDraft(null);
+                          setDraftParams((prev) => ({ ...(prev ?? {}), link_group: undefined }));
+                        }}
+                        className="rounded-md px-2.5 py-1.5 font-mono text-xs"
+                        clearButtonClassName="rounded-md"
+                      >
+                        <datalist id={linkGroupDatalistId}>
+                          {existingLinkGroups.map((group) => (
+                            <option key={group} value={group} />
+                          ))}
+                        </datalist>
+                      </ClearableTextInput>
+                    )}
+                  </FormField>
+                  {!linkGroupError && (
+                    <p className="text-[11px] text-slate-500">
+                      Shares deterministic synthetic seed across columns in the same link group.
+                    </p>
+                  )}
+                </div>
+              }
             />
           )}
         </div>
@@ -1800,14 +2043,17 @@ export function TransformPresetsScreen({
             >
               Cancel
             </OutlinedButton>
-            <button
+            <ActionButton
+              tone="danger"
               type="button"
-              disabled={deletePreset.isPending}
+              pending={deletePreset.isPending}
+              pendingLabel="Deleting…"
+              preserveFocusWhenPending
               onClick={() => void handleConfirmDelete()}
-              className="inline-flex items-center rounded-lg bg-rose-600 px-3.5 py-2 text-sm font-semibold text-white hover:bg-rose-700 disabled:opacity-50"
+              className="rounded-lg px-3.5 py-2 text-sm font-semibold"
             >
-              {deletePreset.isPending ? 'Deleting…' : 'Delete preset'}
-            </button>
+              Delete preset
+            </ActionButton>
           </div>
         </div>
       </ModalDialog>
@@ -1858,6 +2104,7 @@ export function TransformPresetsScreen({
               disabled={Boolean(parsedImport.error) || parsedImport.presets.length === 0}
               pending={importPresets.isPending}
               pendingLabel="Importing…"
+              preserveFocusWhenPending
               className="rounded-lg px-3.5 py-1.5 text-xs font-semibold"
             >
               Import presets
