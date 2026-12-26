@@ -2226,7 +2226,7 @@ def check_ui_ci_commands(repo_root: Path) -> tuple[int, list[str]]:
     commands: list[str] = []
     cmd_jobs: dict[str, list[str]] = {}
     job_errors: list[str] = []
-    for job_name in ("ui-checks", "ui-e2e"):
+    for job_name in ("ui-checks", "ui-unit", "ui-e2e"):
         job_block = _extract_workflow_job_block(ci_text, job_name)
         if job_block is None:
             job_errors.append(
