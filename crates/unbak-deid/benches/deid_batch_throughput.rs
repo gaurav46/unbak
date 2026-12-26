@@ -1727,6 +1727,176 @@ async fn build_multi_rule_semi_transform(
         .expect("build multi-rule semi transform")
 }
 
+fn build_sparse_50node_json_batch(
+    rows: usize,
+    match_every: Option<usize>,
+) -> (TableMeta, RecordBatch) {
+    let table_id = TableId::new("dbo", "json_sparse_bench");
+    let meta = TableMeta {
+        id: table_id,
+        columns: vec![
+            col_meta(0, "patient_id", LogicalType::Utf8, false),
+            col_meta(1, "payload_json", LogicalType::Utf8, false),
+        ],
+        primary_key: vec!["patient_id".to_owned()],
+        foreign_keys: vec![],
+        estimated_rows: Some(rows as u64),
+        estimated_bytes: None,
+    };
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("patient_id", DataType::Utf8, false),
+        Field::new("payload_json", DataType::Utf8, false),
+    ]));
+    let ids: Vec<String> = (0..rows).map(|i| format!("PAT-{i:08}")).collect();
+    let docs: Vec<String> = (0..rows)
+        .map(|i| {
+            let mrn = format!("{:08}", 10_000_000 + i);
+            let zip = format!("{:05}", 10_000 + (i % 89_000));
+            let phone = format!("555-{:03}-{:04}", 200 + (i % 700), i % 10_000);
+            let sensitive_fragment = if match_every.is_some_and(|n| i % n == 0) {
+                let ssn = format!("900-{:02}-{:04}", 10 + (i % 89), i % 10_000);
+                format!(r#","sensitive_ssn":"{ssn}""#)
+            } else {
+                String::new()
+            };
+            format!(
+                r#"{{"encounter":{{"id":"ENC-{i:06}","facility":"F-01","dept":"CARD","status":"FINAL","patient":{{"mrn":"{mrn}","first_name":"SynthFirst{i}","last_name":"SynthLast{i}","dob":"1984-03-19","email":"p{i}@example.test","phone":"{phone}"{sensitive_fragment},"address":{{"line1":"{i} Oak St","city":"Metropolis","state":"NY","zip":"{zip}"}},"contacts":[{{"kind":"home","phone":"{phone}","email":"c1-{i}@example.test","name":"ContactA{i}"}},{{"kind":"work","phone":"{phone}","email":"c2-{i}@example.test","name":"ContactB{i}"}}]}},"provider":{{"npi":"1234567890","name":"Dr Synth{i}","phone":"{phone}","email":"dr{i}@example.test","clinic":"North","tax_id":"99-{i:07}"}},"claims":[{{"claim_id":"CLM-{i:06}-1","member_id":"MEM-{i:06}","amount":"125.00","code":"J06.9","note":"routine"}},{{"claim_id":"CLM-{i:06}-2","member_id":"MEM-{i:06}","amount":"250.00","code":"I10","note":"followup"}}],"meta":{{"source":"ehr","version":"2","region":"east","batch":"b1","tag":"t1","audit_id":"AUD-{i:06}"}}}}}}"#
+            )
+        })
+        .collect();
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(StringArray::from(ids)),
+            Arc::new(StringArray::from(docs)),
+        ],
+    )
+    .expect("json sparse batch");
+    (meta, batch)
+}
+
+fn build_sparse_50node_xml_batch(
+    rows: usize,
+    match_every: Option<usize>,
+) -> (TableMeta, RecordBatch) {
+    let table_id = TableId::new("dbo", "xml_sparse_bench");
+    let meta = TableMeta {
+        id: table_id,
+        columns: vec![
+            col_meta(0, "patient_id", LogicalType::Utf8, false),
+            col_meta(1, "payload_xml", LogicalType::Utf8, false),
+        ],
+        primary_key: vec!["patient_id".to_owned()],
+        foreign_keys: vec![],
+        estimated_rows: Some(rows as u64),
+        estimated_bytes: None,
+    };
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("patient_id", DataType::Utf8, false),
+        Field::new("payload_xml", DataType::Utf8, false),
+    ]));
+    let ids: Vec<String> = (0..rows).map(|i| format!("PAT-{i:08}")).collect();
+    let docs: Vec<String> = (0..rows)
+        .map(|i| {
+            let mrn = format!("{:08}", 10_000_000 + i);
+            let zip = format!("{:05}", 10_000 + (i % 89_000));
+            let phone = format!("555-{:03}-{:04}", 200 + (i % 700), i % 10_000);
+            let sensitive_fragment = if match_every.is_some_and(|n| i % n == 0) {
+                let ssn = format!("900-{:02}-{:04}", 10 + (i % 89), i % 10_000);
+                format!("<sensitive_ssn>{ssn}</sensitive_ssn>")
+            } else {
+                String::new()
+            };
+            format!(
+                r#"<?xml version="1.0"?><encounter id="ENC-{i:06}" facility="F-01" dept="CARD" status="FINAL"><patient mrn="{mrn}"><first_name>SynthFirst{i}</first_name><last_name>SynthLast{i}</last_name><dob>1984-03-19</dob><email>p{i}@example.test</email><phone>{phone}</phone>{sensitive_fragment}<address><line1>{i} Oak St</line1><city>Metropolis</city><state>NY</state><zip>{zip}</zip></address><contacts><contact kind="home"><phone>{phone}</phone><email>c1-{i}@example.test</email><name>ContactA{i}</name></contact><contact kind="work"><phone>{phone}</phone><email>c2-{i}@example.test</email><name>ContactB{i}</name></contact></contacts></patient><provider npi="1234567890"><name>Dr Synth{i}</name><phone>{phone}</phone><email>dr{i}@example.test</email><clinic>North</clinic><tax_id>99-{i:07}</tax_id></provider><claims><claim id="CLM-{i:06}-1"><member_id>MEM-{i:06}</member_id><amount>125.00</amount><code>J06.9</code><note>routine</note></claim><claim id="CLM-{i:06}-2"><member_id>MEM-{i:06}</member_id><amount>250.00</amount><code>I10</code><note>followup</note></claim></claims><meta><source>ehr</source><version>2</version><region>east</region><batch>b1</batch><tag>t1</tag><audit_id>AUD-{i:06}</audit_id></meta></encounter>"#
+            )
+        })
+        .collect();
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(StringArray::from(ids)),
+            Arc::new(StringArray::from(docs)),
+        ],
+    )
+    .expect("xml sparse batch");
+    (meta, batch)
+}
+
+async fn build_sparse_semi_transform(
+    meta: &TableMeta,
+    keys: &EnvelopeKeyProvider,
+    is_json: bool,
+) -> DeidTransform {
+    let (col_name, rule) = if is_json {
+        (
+            "payload_json",
+            ColumnRule::JsonMask {
+                path_rules: vec![
+                    PathMaskRule {
+                        path: "$.encounter.patient.sensitive_ssn".to_owned(),
+                        rule: Box::new(ColumnRule::Redact {
+                            mask_char: '*',
+                            keep_last: 4,
+                        }),
+                    },
+                    PathMaskRule {
+                        path: "$.encounter.sensitive_note".to_owned(),
+                        rule: Box::new(ColumnRule::Drop),
+                    },
+                ],
+                on_parse_error: ParseErrorFallback::FailRun,
+            },
+        )
+    } else {
+        (
+            "payload_xml",
+            ColumnRule::XmlMask {
+                path_rules: vec![
+                    PathMaskRule {
+                        path: "/encounter/patient/sensitive_ssn".to_owned(),
+                        rule: Box::new(ColumnRule::Redact {
+                            mask_char: '*',
+                            keep_last: 4,
+                        }),
+                    },
+                    PathMaskRule {
+                        path: "/encounter/@sensitive_tag".to_owned(),
+                        rule: Box::new(ColumnRule::Drop),
+                    },
+                ],
+                on_parse_error: ParseErrorFallback::FailRun,
+            },
+        )
+    };
+    let policy = PolicySpec {
+        subsetting: None,
+        id: format!("pol-bench-sparse-{col_name}"),
+        version: 1,
+        state: PolicyState::Approved,
+        environment: EnvironmentTag::LowerEnv,
+        tables: vec![TablePolicy {
+            mode: unbak_policy::TableMode::DeIdentify,
+            table: meta.id.clone(),
+            columns: vec![
+                ColumnPolicy::new("patient_id", ColumnRule::Keep),
+                ColumnPolicy::new(col_name, rule),
+            ],
+            row_rules: vec![],
+            entity_binding: None,
+            extra_entity_keys: BTreeMap::new(),
+        }],
+    };
+    let classifications = BTreeMap::from([
+        ("patient_id".to_owned(), ClassificationLabel::Public),
+        (col_name.to_owned(), ClassificationLabel::PhiDirect),
+    ]);
+    let plan = PolicyCompiler::compile(&policy, meta, &classifications).expect("compile policy");
+    DeidTransform::from_plan(plan, keys)
+        .await
+        .expect("build sparse semi transform")
+}
+
 async fn run_multi_rule_semi_structured_benches(keys: &EnvelopeKeyProvider) {
     let (meta_json, batch_json) = build_nested_50node_json_batch(ROWS_PER_BATCH);
     for rule_count in [1_usize, 8, 32, 64] {
@@ -1741,6 +1911,36 @@ async fn run_multi_rule_semi_structured_benches(keys: &EnvelopeKeyProvider) {
         let label = format!("xml_mask_nested50_{rule_count}rules");
         bench_scenario(&label, &t, &batch_xml);
     }
+
+    let (meta_sparse_json, batch_sparse_json_5pct) =
+        build_sparse_50node_json_batch(ROWS_PER_BATCH, Some(20));
+    let (_, batch_sparse_json_0pct) = build_sparse_50node_json_batch(ROWS_PER_BATCH, None);
+    let t_sparse_json = build_sparse_semi_transform(&meta_sparse_json, keys, true).await;
+    bench_scenario(
+        "json_mask_nested50_sparse_5pct",
+        &t_sparse_json,
+        &batch_sparse_json_5pct,
+    );
+    bench_scenario(
+        "json_mask_nested50_unmodified_0pct",
+        &t_sparse_json,
+        &batch_sparse_json_0pct,
+    );
+
+    let (meta_sparse_xml, batch_sparse_xml_5pct) =
+        build_sparse_50node_xml_batch(ROWS_PER_BATCH, Some(20));
+    let (_, batch_sparse_xml_0pct) = build_sparse_50node_xml_batch(ROWS_PER_BATCH, None);
+    let t_sparse_xml = build_sparse_semi_transform(&meta_sparse_xml, keys, false).await;
+    bench_scenario(
+        "xml_mask_nested50_sparse_5pct",
+        &t_sparse_xml,
+        &batch_sparse_xml_5pct,
+    );
+    bench_scenario(
+        "xml_mask_nested50_unmodified_0pct",
+        &t_sparse_xml,
+        &batch_sparse_xml_0pct,
+    );
 }
 
 fn bench_scenario(label: &str, transform: &DeidTransform, batch: &RecordBatch) {

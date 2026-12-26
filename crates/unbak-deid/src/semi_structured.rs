@@ -49,7 +49,9 @@ use crate::entity::{
 use crate::error::{DeidError, Result};
 use crate::fake::{LinkedFakeSeedCache, LinkedFakeSeedCacheKey, format_fake_into};
 use crate::noise::noise_scalar_f64;
-use crate::path_automaton::{CompiledJsonPlan, CompiledXmlPlan, apply_json_plan, apply_xml_plan};
+use crate::path_automaton::{
+    CompiledJsonPlan, CompiledXmlPlan, XmlPlanOutcome, apply_json_plan, apply_xml_plan,
+};
 use crate::redact::{generalize_zip3_bytes, redact_str, redact_str_into};
 use crate::tokenize::{fpe_tokenize_str_into, tokenize_str_into};
 
@@ -489,8 +491,16 @@ pub fn mask_semi_structured_array(
 
 enum DocumentMaskOutcome {
     Masked,
+    Unmodified,
     Dropped,
     ParseError,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LeafMutation {
+    Unmodified,
+    Modified,
+    Dropped,
 }
 
 pub(crate) fn mask_semi_structured_array_compiled<'a>(
@@ -524,6 +534,9 @@ pub(crate) fn mask_semi_structured_array_compiled<'a>(
             match masked {
                 Ok(DocumentMaskOutcome::Masked) => {
                     sink.append_value(&row_ctx.scratch.serialize_buf);
+                }
+                Ok(DocumentMaskOutcome::Unmodified) => {
+                    sink.append_value(raw);
                 }
                 Ok(DocumentMaskOutcome::Dropped) => sink.append_null(),
                 Ok(DocumentMaskOutcome::ParseError) => match on_parse_error {
@@ -985,7 +998,9 @@ fn mask_json_document<'a>(
         return Ok(DocumentMaskOutcome::ParseError);
     };
 
-    apply_json_plan(&mut doc, plan, ctx, budget)?;
+    if !apply_json_plan(&mut doc, plan, ctx, budget)? {
+        return Ok(DocumentMaskOutcome::Unmodified);
+    }
 
     let mut bytes = std::mem::take(&mut ctx.scratch.serialize_buf).into_bytes();
     bytes.clear();
@@ -1110,7 +1125,7 @@ fn apply_json_terminal<'a>(
         JsonPathSegment::Field(name) => {
             if let Value::Object(map) = node
                 && let Some(target) = map.get_mut(name)
-                && mutate_json_leaf(target, rule, ctx)?
+                && mutate_json_leaf(target, rule, ctx)? == LeafMutation::Dropped
             {
                 map.remove(name);
             }
@@ -1118,7 +1133,7 @@ fn apply_json_terminal<'a>(
         JsonPathSegment::Index(idx) => {
             if let Value::Array(arr) = node
                 && let Some(target) = arr.get_mut(*idx)
-                && mutate_json_leaf(target, rule, ctx)?
+                && mutate_json_leaf(target, rule, ctx)? == LeafMutation::Dropped
             {
                 arr.remove(*idx);
             }
@@ -1127,7 +1142,7 @@ fn apply_json_terminal<'a>(
             Value::Object(map) => {
                 let mut to_remove = Vec::new();
                 for (k, v) in map.iter_mut() {
-                    if mutate_json_leaf(v, rule, ctx)? {
+                    if mutate_json_leaf(v, rule, ctx)? == LeafMutation::Dropped {
                         to_remove.push(k.clone());
                     }
                 }
@@ -1150,7 +1165,7 @@ fn apply_json_terminal<'a>(
             Value::Object(map) => {
                 let mut to_remove = Vec::new();
                 for (k, v) in map.iter_mut() {
-                    if k == name && mutate_json_leaf(v, rule, ctx)? {
+                    if k == name && mutate_json_leaf(v, rule, ctx)? == LeafMutation::Dropped {
                         to_remove.push(k.clone());
                         continue;
                     }
@@ -1173,7 +1188,7 @@ fn apply_json_terminal<'a>(
                 for (k, v) in map.iter_mut() {
                     if matches!(v, Value::Object(_) | Value::Array(_)) {
                         apply_json_terminal(v, segment, rule, ctx, budget)?;
-                    } else if mutate_json_leaf(v, rule, ctx)? {
+                    } else if mutate_json_leaf(v, rule, ctx)? == LeafMutation::Dropped {
                         to_remove.push(k.clone());
                     }
                 }
@@ -1228,19 +1243,19 @@ fn apply_json_recursive_wildcard_array<'a>(
     Ok(())
 }
 
-/// Mutate a JSON leaf value in place. Returns `true` if the entry should be removed (`Drop`).
+/// Mutate a JSON leaf value in place, reporting whether it was unmodified, modified, or dropped.
 #[expect(clippy::too_many_lines)]
 pub(crate) fn mutate_json_leaf<'a>(
     val: &mut Value,
     rule: &'a CompiledLeafRule,
     ctx: &mut RowTransformCtx<'a, '_>,
-) -> Result<bool> {
+) -> Result<LeafMutation> {
     if matches!(rule, CompiledLeafRule::Drop) {
-        return Ok(true);
+        return Ok(LeafMutation::Dropped);
     }
     if matches!(rule, CompiledLeafRule::Null) {
         *val = Value::Null;
-        return Ok(false);
+        return Ok(LeafMutation::Modified);
     }
 
     if let CompiledLeafRule::Constant {
@@ -1249,10 +1264,10 @@ pub(crate) fn mutate_json_leaf<'a>(
     } = rule
     {
         if matches!(val, Value::Null) && *preserve_nulls {
-            return Ok(false);
+            return Ok(LeafMutation::Unmodified);
         }
         if matches!(val, Value::Array(_) | Value::Object(_)) {
-            return Ok(false);
+            return Ok(LeafMutation::Unmodified);
         }
         *val = match val {
             Value::Number(_) => {
@@ -1277,7 +1292,7 @@ pub(crate) fn mutate_json_leaf<'a>(
             }
             _ => Value::String(value.clone()),
         };
-        return Ok(false);
+        return Ok(LeafMutation::Modified);
     }
 
     if let CompiledLeafRule::Noise {
@@ -1291,7 +1306,7 @@ pub(crate) fn mutate_json_leaf<'a>(
         && matches!(val, Value::Null)
     {
         if *preserve_nulls {
-            return Ok(false);
+            return Ok(LeafMutation::Unmodified);
         }
         let perturbed = noise_scalar_f64(
             ctx.column,
@@ -1304,8 +1319,9 @@ pub(crate) fn mutate_json_leaf<'a>(
         )?;
         if let Some(num) = serde_json::Number::from_f64(perturbed) {
             *val = Value::Number(num);
+            return Ok(LeafMutation::Modified);
         }
-        return Ok(false);
+        return Ok(LeafMutation::Unmodified);
     }
 
     let action = match val {
@@ -1318,15 +1334,15 @@ pub(crate) fn mutate_json_leaf<'a>(
             let raw_str = n.to_string();
             apply_leaf_rule(&raw_str, rule, ctx)?
         }
-        Value::Null | Value::Array(_) | Value::Object(_) => return Ok(false),
+        Value::Null | Value::Array(_) | Value::Object(_) => return Ok(LeafMutation::Unmodified),
     };
 
     let replacement = match &action {
-        LeafActionResult::Keep => return Ok(false),
-        LeafActionResult::Remove => return Ok(true),
+        LeafActionResult::Keep => return Ok(LeafMutation::Unmodified),
+        LeafActionResult::Remove => return Ok(LeafMutation::Dropped),
         LeafActionResult::Null => {
             *val = Value::Null;
-            return Ok(false);
+            return Ok(LeafMutation::Modified);
         }
         LeafActionResult::ReplaceOutBuf => ctx.scratch.out_buf.as_str(),
         LeafActionResult::ReplaceFpeBuf => ctx.scratch.fpe.out.as_str(),
@@ -1339,13 +1355,13 @@ pub(crate) fn mutate_json_leaf<'a>(
     {
         if let Ok(n) = replacement.parse::<i64>() {
             *val = Value::Number(n.into());
-            return Ok(false);
+            return Ok(LeafMutation::Modified);
         }
         if let Ok(f) = replacement.parse::<f64>()
             && let Some(num) = serde_json::Number::from_f64(f)
         {
             *val = Value::Number(num);
-            return Ok(false);
+            return Ok(LeafMutation::Modified);
         }
     }
 
@@ -1356,7 +1372,7 @@ pub(crate) fn mutate_json_leaf<'a>(
         && let Ok(n) = replacement.parse::<i64>()
     {
         *val = Value::Number(n.into());
-        return Ok(false);
+        return Ok(LeafMutation::Modified);
     }
 
     if let Value::String(existing) = val {
@@ -1368,7 +1384,7 @@ pub(crate) fn mutate_json_leaf<'a>(
     if matches!(action, LeafActionResult::ReplaceScrambleBuf) {
         ctx.scratch.scramble.clear_output_and_zeroize();
     }
-    Ok(false)
+    Ok(LeafMutation::Modified)
 }
 
 // ---------------------------------------------------------------------------
@@ -1413,8 +1429,10 @@ fn mask_xml_document<'a>(
         return Ok(DocumentMaskOutcome::ParseError);
     };
 
-    if apply_xml_plan(&mut doc.root, plan, ctx, budget)? {
-        return Ok(DocumentMaskOutcome::Dropped);
+    match apply_xml_plan(&mut doc.root, plan, ctx, budget)? {
+        XmlPlanOutcome::Unmodified => return Ok(DocumentMaskOutcome::Unmodified),
+        XmlPlanOutcome::RootDropped => return Ok(DocumentMaskOutcome::Dropped),
+        XmlPlanOutcome::Modified => {}
     }
 
     serialize_xml_document_into(&doc, &mut ctx.scratch.serialize_buf, raw.len());
@@ -1769,7 +1787,7 @@ fn apply_xpath_to_root<'a>(
                 && element_matches_predicate(root, first.predicate.as_ref(), 1)
             {
                 if rest.is_empty() {
-                    return mutate_xml_element_leaf(root, rule, ctx);
+                    return Ok(mutate_xml_element_leaf(root, rule, ctx)? == LeafMutation::Dropped);
                 }
                 apply_xpath_children(root, rest, rule, ctx, budget)?;
             }
@@ -1779,7 +1797,7 @@ fn apply_xpath_to_root<'a>(
                 && element_matches_predicate(root, first.predicate.as_ref(), 1)
             {
                 if rest.is_empty() {
-                    if mutate_xml_element_leaf(root, rule, ctx)? {
+                    if mutate_xml_element_leaf(root, rule, ctx)? == LeafMutation::Dropped {
                         return Ok(true);
                     }
                 } else {
@@ -1830,7 +1848,7 @@ fn apply_xpath_children<'a>(
             return Ok(());
         }
         XPathNodeTest::Text => {
-            if mutate_xml_element_leaf(parent, rule, ctx)? {
+            if mutate_xml_element_leaf(parent, rule, ctx)? == LeafMutation::Dropped {
                 parent
                     .children
                     .retain(|c| !matches!(c, XmlNode::Text(_) | XmlNode::CData(_)));
@@ -1960,42 +1978,63 @@ pub(crate) fn mutate_xml_attributes<'a>(
     target_attr: Option<&str>,
     rule: &'a CompiledLeafRule,
     ctx: &mut RowTransformCtx<'a, '_>,
-) -> Result<()> {
+) -> Result<bool> {
     if matches!(rule, CompiledLeafRule::Drop | CompiledLeafRule::Null) {
+        let before_len = elem.attrs.len();
         elem.attrs
             .retain(|(k, _)| target_attr.is_some_and(|t| t != *k));
-        return Ok(());
+        return Ok(elem.attrs.len() != before_len);
     }
+    let mut modified = false;
     for (k, v) in &mut elem.attrs {
         if target_attr.is_none_or(|t| t == *k) {
             match apply_leaf_rule(v, rule, ctx)? {
                 LeafActionResult::Keep | LeafActionResult::Remove | LeafActionResult::Null => {}
-                LeafActionResult::ReplaceOutBuf => replace_cow_str(v, &ctx.scratch.out_buf),
-                LeafActionResult::ReplaceFpeBuf => replace_cow_str(v, &ctx.scratch.fpe.out),
+                LeafActionResult::ReplaceOutBuf => {
+                    replace_cow_str(v, &ctx.scratch.out_buf);
+                    modified = true;
+                }
+                LeafActionResult::ReplaceFpeBuf => {
+                    replace_cow_str(v, &ctx.scratch.fpe.out);
+                    modified = true;
+                }
                 LeafActionResult::ReplaceScrambleBuf => {
                     replace_cow_str(v, ctx.scratch.scramble.as_str());
                     ctx.scratch.scramble.clear_output_and_zeroize();
+                    modified = true;
                 }
-                LeafActionResult::ReplaceStr(s) => replace_cow_str(v, s),
+                LeafActionResult::ReplaceStr(s) => {
+                    replace_cow_str(v, s);
+                    modified = true;
+                }
             }
         }
     }
-    Ok(())
+    Ok(modified)
 }
 
-/// Mutate an XML element's leaf text content. Returns `true` if the element should be dropped.
+fn strip_xml_text_children(elem: &mut XmlElement<'_>) -> LeafMutation {
+    let before_len = elem.children.len();
+    elem.children
+        .retain(|c| !matches!(c, XmlNode::Text(_) | XmlNode::CData(_)));
+    if elem.children.len() == before_len {
+        LeafMutation::Unmodified
+    } else {
+        LeafMutation::Modified
+    }
+}
+
+/// Mutate an XML element's leaf text content, reporting whether it was unmodified, modified, or dropped.
 pub(crate) fn mutate_xml_element_leaf<'a>(
     elem: &mut XmlElement<'_>,
     rule: &'a CompiledLeafRule,
     ctx: &mut RowTransformCtx<'a, '_>,
-) -> Result<bool> {
+) -> Result<LeafMutation> {
     if matches!(rule, CompiledLeafRule::Drop) {
-        return Ok(true);
+        return Ok(LeafMutation::Dropped);
     }
     if matches!(rule, CompiledLeafRule::Null) {
-        elem.children
-            .retain(|c| !matches!(c, XmlNode::Text(_) | XmlNode::CData(_)));
-        return Ok(false);
+        return Ok(strip_xml_text_children(elem));
     }
 
     let mut text_count = 0_usize;
@@ -2007,7 +2046,7 @@ pub(crate) fn mutate_xml_element_leaf<'a>(
         }
     }
     if text_count == 0 {
-        return Ok(false);
+        return Ok(LeafMutation::Unmodified);
     }
 
     let action = if text_count == 1 {
@@ -2017,7 +2056,7 @@ pub(crate) fn mutate_xml_element_leaf<'a>(
             _ => "",
         };
         if raw_text.is_empty() {
-            return Ok(false);
+            return Ok(LeafMutation::Unmodified);
         }
         apply_leaf_rule(raw_text, rule, ctx)?
     } else {
@@ -2030,19 +2069,15 @@ pub(crate) fn mutate_xml_element_leaf<'a>(
             }
         }
         if text.is_empty() {
-            return Ok(false);
+            return Ok(LeafMutation::Unmodified);
         }
         apply_leaf_rule(&text, rule, ctx)?
     };
 
     match &action {
-        LeafActionResult::Keep => return Ok(false),
-        LeafActionResult::Remove => return Ok(true),
-        LeafActionResult::Null => {
-            elem.children
-                .retain(|c| !matches!(c, XmlNode::Text(_) | XmlNode::CData(_)));
-            return Ok(false);
-        }
+        LeafActionResult::Keep => return Ok(LeafMutation::Unmodified),
+        LeafActionResult::Remove => return Ok(LeafMutation::Dropped),
+        LeafActionResult::Null => return Ok(strip_xml_text_children(elem)),
         LeafActionResult::ReplaceOutBuf
         | LeafActionResult::ReplaceFpeBuf
         | LeafActionResult::ReplaceScrambleBuf
@@ -2064,7 +2099,7 @@ pub(crate) fn mutate_xml_element_leaf<'a>(
             LeafActionResult::Keep | LeafActionResult::Remove | LeafActionResult::Null => {}
         }
         elem.self_closing = false;
-        return Ok(false);
+        return Ok(LeafMutation::Modified);
     }
 
     let owned = match action {
@@ -2077,14 +2112,14 @@ pub(crate) fn mutate_xml_element_leaf<'a>(
         }
         LeafActionResult::ReplaceStr(s) => s.to_owned(),
         LeafActionResult::Keep | LeafActionResult::Remove | LeafActionResult::Null => {
-            return Ok(false);
+            return Ok(LeafMutation::Unmodified);
         }
     };
     elem.children
         .retain(|c| !matches!(c, XmlNode::Text(_) | XmlNode::CData(_)));
     elem.children.push(XmlNode::Text(Cow::Owned(owned)));
     elem.self_closing = false;
-    Ok(false)
+    Ok(LeafMutation::Modified)
 }
 
 #[cfg(test)]
@@ -3877,17 +3912,26 @@ mod tests {
 
         // JSON caller: CharacterScramble copies and zeroizes scramble buffer.
         let mut json_val = serde_json::json!("REF-1234");
-        assert!(!mutate_json_leaf(&mut json_val, &scramble, &mut ctx).expect("json scramble"));
+        assert_eq!(
+            mutate_json_leaf(&mut json_val, &scramble, &mut ctx).expect("json scramble"),
+            LeafMutation::Modified
+        );
         assert_eq!(json_val, serde_json::json!(expected_scrambled));
         assert_eq!(ctx.scratch.scramble.as_str(), "");
 
         // JSON caller edge case: non-string leaf hitting Cast fallback converts to Value::String(raw).
         let mut num_val = serde_json::json!(42);
-        assert!(!mutate_json_leaf(&mut num_val, &cast_bool, &mut ctx).expect("json num cast"));
+        assert_eq!(
+            mutate_json_leaf(&mut num_val, &cast_bool, &mut ctx).expect("json num cast"),
+            LeafMutation::Modified
+        );
         assert_eq!(num_val, serde_json::json!("42"));
 
         let mut bool_val = serde_json::json!(true);
-        assert!(!mutate_json_leaf(&mut bool_val, &cast_int, &mut ctx).expect("json bool cast"));
+        assert_eq!(
+            mutate_json_leaf(&mut bool_val, &cast_int, &mut ctx).expect("json bool cast"),
+            LeafMutation::Modified
+        );
         assert_eq!(bool_val, serde_json::json!("true"));
 
         // XML attribute and element callers: CharacterScramble copies and zeroizes scramble buffer.
@@ -3897,12 +3941,17 @@ mod tests {
             children: vec![XmlNode::Text(Cow::Borrowed("REF-1234"))],
             self_closing: false,
         };
-        mutate_xml_attributes(&mut xml_elem, Some("code"), &scramble, &mut ctx)
-            .expect("xml attr scramble");
+        assert!(
+            mutate_xml_attributes(&mut xml_elem, Some("code"), &scramble, &mut ctx)
+                .expect("xml attr scramble")
+        );
         assert_eq!(xml_elem.attrs[0].1.as_ref(), expected_scrambled);
         assert_eq!(ctx.scratch.scramble.as_str(), "");
 
-        assert!(!mutate_xml_element_leaf(&mut xml_elem, &scramble, &mut ctx).expect("xml elem"));
+        assert_eq!(
+            mutate_xml_element_leaf(&mut xml_elem, &scramble, &mut ctx).expect("xml elem"),
+            LeafMutation::Modified
+        );
         match &xml_elem.children[0] {
             XmlNode::Text(t) => assert_eq!(t.as_ref(), expected_scrambled),
             other => panic!("expected XmlNode::Text, got {other:?}"),
@@ -3916,8 +3965,9 @@ mod tests {
             children: vec![XmlNode::Text(Cow::Borrowed("REF-")), XmlNode::CData("1234")],
             self_closing: false,
         };
-        assert!(
-            !mutate_xml_element_leaf(&mut multi_elem, &scramble, &mut ctx).expect("xml multi elem")
+        assert_eq!(
+            mutate_xml_element_leaf(&mut multi_elem, &scramble, &mut ctx).expect("xml multi elem"),
+            LeafMutation::Modified
         );
         match &multi_elem.children[0] {
             XmlNode::Text(t) => assert_eq!(t.as_ref(), expected_scrambled),
@@ -4007,8 +4057,14 @@ mod tests {
             TraversalBudget::new(MAX_PATH_TRAVERSAL_STEPS, SemiStructuredFormat::Json, 0);
         let outcome =
             mask_json_document(raw, json_plan, &mut ctx, &mut budget).expect("automaton json");
-        assert!(matches!(outcome, DocumentMaskOutcome::Masked));
-        let doc: Value = serde_json::from_str(&scratch.serialize_buf).expect("parse masked json");
+        let serialized = match outcome {
+            DocumentMaskOutcome::Masked => scratch.serialize_buf.as_str(),
+            DocumentMaskOutcome::Unmodified => raw,
+            DocumentMaskOutcome::Dropped | DocumentMaskOutcome::ParseError => {
+                panic!("unexpected json outcome")
+            }
+        };
+        let doc: Value = serde_json::from_str(serialized).expect("parse masked json");
         (
             doc,
             MAX_PATH_TRAVERSAL_STEPS - budget.remaining,
@@ -4106,6 +4162,7 @@ mod tests {
             mask_xml_document(raw, xml_plan, &mut ctx, &mut budget).expect("automaton xml");
         let out = match outcome {
             DocumentMaskOutcome::Masked => Some(scratch.serialize_buf.clone()),
+            DocumentMaskOutcome::Unmodified => Some(raw.to_owned()),
             DocumentMaskOutcome::Dropped => None,
             DocumentMaskOutcome::ParseError => panic!("unexpected parse error"),
         };
@@ -4606,5 +4663,611 @@ mod tests {
             let (actual, _, _) = eval_xml_automaton_with_steps(raw, &rules, Some("PAT-1"), &keys);
             proptest::prop_assert_eq!(actual, expected);
         }
+    }
+
+    fn test_mask_xml_row(
+        raw: &str,
+        idx: usize,
+        batch_rows: usize,
+        compiled_rules: &CompiledXmlPlan,
+        scratch: &mut SemiStructuredScratch,
+    ) -> DocumentMaskOutcome {
+        let mut ctx = RowTransformCtx {
+            column: "payload_xml",
+            entity_key_column: None,
+            key_row: idx,
+            batch_rows,
+            entity_key: Some("P-100"),
+            date_ref: DateShiftRef::from_reference_date_days(DEFAULT_REFERENCE_DATE_DAYS),
+            entity_links: None,
+            date_offsets: None,
+            linked_fake_seeds: None,
+            scratch,
+            date_shift_stats: None,
+            fake_seed_stats: None,
+        };
+        let mut budget =
+            TraversalBudget::new(MAX_PATH_TRAVERSAL_STEPS, SemiStructuredFormat::Xml, idx);
+        mask_xml_document(raw, compiled_rules, &mut ctx, &mut budget).expect("mask xml row")
+    }
+
+    #[test]
+    #[expect(clippy::too_many_lines)]
+    fn unmodified_json_skips_serialization_and_preserves_exact_formatting() {
+        let keys = test_keys();
+        // Deliberately non-canonical whitespace and reverse key ordering.
+        let raw = "{\n  \"z_last\" : 42 ,\n  \"a_first\" : \"hello\",\n  \"empty_null\" : null,\n  \"nested\" : { \"inner\" : \"stay\" },\n  \"not_a_number\" : \"abc\"\n}";
+
+        let noop_rule_sets: Vec<(&str, Vec<PathMaskRule>)> = vec![
+            (
+                "missing path",
+                vec![pmr(
+                    "$.does_not_exist",
+                    ColumnRule::Redact {
+                        mask_char: '*',
+                        keep_last: 2,
+                    },
+                )],
+            ),
+            ("keep rule", vec![pmr("$.a_first", ColumnRule::Keep)]),
+            (
+                "constant preserve_nulls",
+                vec![pmr(
+                    "$.empty_null",
+                    ColumnRule::Constant {
+                        value: "X".to_owned(),
+                        preserve_nulls: true,
+                    },
+                )],
+            ),
+            (
+                "noise preserve_nulls",
+                vec![pmr(
+                    "$.empty_null",
+                    ColumnRule::Noise {
+                        mode: unbak_policy::NoiseMode::Additive,
+                        scale: unbak_policy::FiniteF64::new(1.0).expect("finite"),
+                        min: None,
+                        max: None,
+                        consistent: true,
+                        key_ref: Some("k-tok".to_owned()),
+                        preserve_nulls: true,
+                    },
+                )],
+            ),
+            (
+                "noise on non-numeric string",
+                vec![pmr(
+                    "$.not_a_number",
+                    ColumnRule::Noise {
+                        mode: unbak_policy::NoiseMode::Additive,
+                        scale: unbak_policy::FiniteF64::new(1.0).expect("finite"),
+                        min: None,
+                        max: None,
+                        consistent: true,
+                        key_ref: Some("k-tok".to_owned()),
+                        preserve_nulls: false,
+                    },
+                )],
+            ),
+            (
+                "redact on container",
+                vec![pmr(
+                    "$.nested",
+                    ColumnRule::Redact {
+                        mask_char: '*',
+                        keep_last: 0,
+                    },
+                )],
+            ),
+            (
+                "redact on null",
+                vec![pmr(
+                    "$.empty_null",
+                    ColumnRule::Redact {
+                        mask_char: '*',
+                        keep_last: 0,
+                    },
+                )],
+            ),
+        ];
+
+        for (label, rules) in noop_rule_sets {
+            let plan = CompiledSemiStructuredPlan::compile(
+                "payload_json",
+                SemiStructuredFormat::Json,
+                &rules,
+                &EntityType::Patient,
+                &keys,
+            )
+            .expect("compile json plan");
+            let CompiledPathRules::Json(json_plan) = &plan.rules else {
+                panic!("expected json plan");
+            };
+
+            let mut scratch = SemiStructuredScratch::default();
+            scratch.serialize_buf.push_str("SENTINEL_UNTOUCHED");
+            let outcome = test_mask_json_row(raw, 0, 1, json_plan, &mut scratch);
+            assert!(
+                matches!(outcome, DocumentMaskOutcome::Unmodified),
+                "expected Unmodified for JSON case '{label}'"
+            );
+            assert_eq!(
+                scratch.serialize_buf, "SENTINEL_UNTOUCHED",
+                "serialize_buf must not be overwritten for JSON case '{label}'"
+            );
+
+            // End-to-end array call must emit the original raw bytes verbatim.
+            let arr = StringArray::from(vec![Some(raw)]);
+            let out = mask_semi_structured_array(
+                "payload_json",
+                &arr,
+                SemiStructuredFormat::Json,
+                &rules,
+                ParseErrorFallback::FailRun,
+                &EntityType::Patient,
+                None,
+                &keys,
+                DEFAULT_REFERENCE_DATE_DAYS,
+                None,
+            )
+            .expect("mask json array");
+            let out_str = out
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("utf8 output");
+            assert_eq!(
+                out_str.value(0),
+                raw,
+                "expected verbatim input for JSON case '{label}'"
+            );
+        }
+    }
+
+    #[test]
+    fn unmodified_xml_skips_serialization_and_preserves_exact_formatting() {
+        let keys = test_keys();
+        // Deliberately non-canonical whitespace, single-quoted attributes, and self-closing tag.
+        let raw = "<?xml version='1.0'?>\n<doc   id='42'  >\n  <keep>value</keep>\n  <empty />\n  <no_attrs><nested>ok</nested></no_attrs>\n</doc>";
+
+        let noop_rule_sets: Vec<(&str, Vec<PathMaskRule>)> = vec![
+            (
+                "missing path",
+                vec![pmr(
+                    "/doc/missing",
+                    ColumnRule::Redact {
+                        mask_char: '*',
+                        keep_last: 2,
+                    },
+                )],
+            ),
+            ("keep rule", vec![pmr("/doc/keep", ColumnRule::Keep)]),
+            (
+                "absent attribute redact",
+                vec![pmr(
+                    "/doc/@missing",
+                    ColumnRule::Redact {
+                        mask_char: '*',
+                        keep_last: 0,
+                    },
+                )],
+            ),
+            (
+                "absent attribute drop",
+                vec![pmr("/doc/@missing", ColumnRule::Drop)],
+            ),
+            (
+                "absent any attribute drop",
+                vec![pmr("/doc/no_attrs/@*", ColumnRule::Drop)],
+            ),
+            (
+                "absent text child redact",
+                vec![pmr(
+                    "/doc/empty",
+                    ColumnRule::Redact {
+                        mask_char: '*',
+                        keep_last: 0,
+                    },
+                )],
+            ),
+            (
+                "absent text child null",
+                vec![pmr("/doc/empty", ColumnRule::Null)],
+            ),
+            (
+                "absent text() drop",
+                vec![pmr("/doc/empty/text()", ColumnRule::Drop)],
+            ),
+        ];
+
+        for (label, rules) in noop_rule_sets {
+            let plan = CompiledSemiStructuredPlan::compile(
+                "payload_xml",
+                SemiStructuredFormat::Xml,
+                &rules,
+                &EntityType::Patient,
+                &keys,
+            )
+            .expect("compile xml plan");
+            let CompiledPathRules::Xml(xml_plan) = &plan.rules else {
+                panic!("expected xml plan");
+            };
+
+            let mut scratch = SemiStructuredScratch::default();
+            scratch.serialize_buf.push_str("SENTINEL_UNTOUCHED");
+            let outcome = test_mask_xml_row(raw, 0, 1, xml_plan, &mut scratch);
+            assert!(
+                matches!(outcome, DocumentMaskOutcome::Unmodified),
+                "expected Unmodified for XML case '{label}'"
+            );
+            assert_eq!(
+                scratch.serialize_buf, "SENTINEL_UNTOUCHED",
+                "serialize_buf must not be overwritten for XML case '{label}'"
+            );
+
+            // End-to-end array call must emit the original raw bytes verbatim.
+            let arr = StringArray::from(vec![Some(raw)]);
+            let out = mask_semi_structured_array(
+                "payload_xml",
+                &arr,
+                SemiStructuredFormat::Xml,
+                &rules,
+                ParseErrorFallback::FailRun,
+                &EntityType::Patient,
+                None,
+                &keys,
+                DEFAULT_REFERENCE_DATE_DAYS,
+                None,
+            )
+            .expect("mask xml array");
+            let out_str = out
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("utf8 output");
+            assert_eq!(
+                out_str.value(0),
+                raw,
+                "expected verbatim input for XML case '{label}'"
+            );
+        }
+    }
+
+    #[test]
+    #[expect(clippy::too_many_lines)]
+    fn every_mutating_json_action_marks_document_modified_and_serializes() {
+        let keys = test_keys();
+        let raw = r#"{"s":"secret-1234","n":47,"null_field":null}"#;
+
+        let cases: Vec<(&str, PathMaskRule)> = vec![
+            ("drop", pmr("$.s", ColumnRule::Drop)),
+            ("null", pmr("$.s", ColumnRule::Null)),
+            (
+                "constant",
+                pmr(
+                    "$.s",
+                    ColumnRule::Constant {
+                        value: "CONST".to_owned(),
+                        preserve_nulls: true,
+                    },
+                ),
+            ),
+            (
+                "constant_on_null",
+                pmr(
+                    "$.null_field",
+                    ColumnRule::Constant {
+                        value: "FILLED".to_owned(),
+                        preserve_nulls: false,
+                    },
+                ),
+            ),
+            (
+                "redact",
+                pmr(
+                    "$.s",
+                    ColumnRule::Redact {
+                        mask_char: '*',
+                        keep_last: 2,
+                    },
+                ),
+            ),
+            (
+                "tokenize",
+                pmr(
+                    "$.s",
+                    ColumnRule::Tokenize {
+                        key_ref: "k-tok".to_owned(),
+                        format_preserving: false,
+                    },
+                ),
+            ),
+            (
+                "noise_num",
+                pmr(
+                    "$.n",
+                    ColumnRule::Noise {
+                        mode: unbak_policy::NoiseMode::Additive,
+                        scale: unbak_policy::FiniteF64::new(2.0).expect("finite"),
+                        min: None,
+                        max: None,
+                        consistent: true,
+                        key_ref: Some("k-tok".to_owned()),
+                        preserve_nulls: true,
+                    },
+                ),
+            ),
+            (
+                "noise_null",
+                pmr(
+                    "$.null_field",
+                    ColumnRule::Noise {
+                        mode: unbak_policy::NoiseMode::Additive,
+                        scale: unbak_policy::FiniteF64::new(2.0).expect("finite"),
+                        min: None,
+                        max: None,
+                        consistent: true,
+                        key_ref: Some("k-tok".to_owned()),
+                        preserve_nulls: false,
+                    },
+                ),
+            ),
+            (
+                "generalize",
+                pmr(
+                    "$.n",
+                    ColumnRule::Generalize {
+                        mode: GeneralizeMode::Bucket(10),
+                    },
+                ),
+            ),
+            (
+                "character_scramble",
+                pmr(
+                    "$.s",
+                    ColumnRule::CharacterScramble {
+                        preserve_case: true,
+                        consistent: true,
+                        key_ref: Some("k-tok".to_owned()),
+                    },
+                ),
+            ),
+        ];
+
+        for (label, rule) in cases {
+            let plan = CompiledSemiStructuredPlan::compile(
+                "payload_json",
+                SemiStructuredFormat::Json,
+                &[rule],
+                &EntityType::Patient,
+                &keys,
+            )
+            .expect("compile json plan");
+            let CompiledPathRules::Json(json_plan) = &plan.rules else {
+                panic!("expected json plan");
+            };
+            let mut scratch = SemiStructuredScratch::default();
+            let outcome = test_mask_json_row(raw, 0, 1, json_plan, &mut scratch);
+            assert!(
+                matches!(outcome, DocumentMaskOutcome::Masked),
+                "expected Masked for JSON action '{label}'"
+            );
+            assert!(
+                !scratch.serialize_buf.is_empty(),
+                "expected serialized JSON output for action '{label}'"
+            );
+            let parsed: Value = serde_json::from_str(&scratch.serialize_buf)
+                .expect("serialized JSON must be valid");
+            assert!(parsed.is_object());
+        }
+    }
+
+    #[test]
+    #[expect(clippy::too_many_lines)]
+    fn every_mutating_xml_action_marks_document_modified_or_dropped_and_serializes() {
+        let keys = test_keys();
+        let raw = r#"<doc attr="secret-1234"><s code="A1">secret-1234</s><n>47</n></doc>"#;
+
+        let masked_cases: Vec<(&str, PathMaskRule)> = vec![
+            ("drop_child", pmr("/doc/s", ColumnRule::Drop)),
+            ("null_elem", pmr("/doc/s", ColumnRule::Null)),
+            (
+                "constant",
+                pmr(
+                    "/doc/s",
+                    ColumnRule::Constant {
+                        value: "CONST".to_owned(),
+                        preserve_nulls: true,
+                    },
+                ),
+            ),
+            (
+                "redact",
+                pmr(
+                    "/doc/s",
+                    ColumnRule::Redact {
+                        mask_char: '*',
+                        keep_last: 2,
+                    },
+                ),
+            ),
+            (
+                "tokenize",
+                pmr(
+                    "/doc/s",
+                    ColumnRule::Tokenize {
+                        key_ref: "k-tok".to_owned(),
+                        format_preserving: false,
+                    },
+                ),
+            ),
+            (
+                "noise",
+                pmr(
+                    "/doc/n",
+                    ColumnRule::Noise {
+                        mode: unbak_policy::NoiseMode::Additive,
+                        scale: unbak_policy::FiniteF64::new(2.0).expect("finite"),
+                        min: None,
+                        max: None,
+                        consistent: true,
+                        key_ref: Some("k-tok".to_owned()),
+                        preserve_nulls: true,
+                    },
+                ),
+            ),
+            (
+                "generalize",
+                pmr(
+                    "/doc/n",
+                    ColumnRule::Generalize {
+                        mode: GeneralizeMode::Bucket(10),
+                    },
+                ),
+            ),
+            (
+                "character_scramble",
+                pmr(
+                    "/doc/s",
+                    ColumnRule::CharacterScramble {
+                        preserve_case: true,
+                        consistent: true,
+                        key_ref: Some("k-tok".to_owned()),
+                    },
+                ),
+            ),
+            (
+                "attr_redact",
+                pmr(
+                    "/doc/@attr",
+                    ColumnRule::Redact {
+                        mask_char: '*',
+                        keep_last: 2,
+                    },
+                ),
+            ),
+            ("attr_drop", pmr("/doc/@attr", ColumnRule::Drop)),
+            ("any_attr_drop", pmr("/doc/s/@*", ColumnRule::Drop)),
+            (
+                "text_redact",
+                pmr(
+                    "/doc/s/text()",
+                    ColumnRule::Redact {
+                        mask_char: '*',
+                        keep_last: 2,
+                    },
+                ),
+            ),
+            ("text_drop", pmr("/doc/s/text()", ColumnRule::Drop)),
+        ];
+
+        for (label, rule) in masked_cases {
+            let plan = CompiledSemiStructuredPlan::compile(
+                "payload_xml",
+                SemiStructuredFormat::Xml,
+                &[rule],
+                &EntityType::Patient,
+                &keys,
+            )
+            .expect("compile xml plan");
+            let CompiledPathRules::Xml(xml_plan) = &plan.rules else {
+                panic!("expected xml plan");
+            };
+            let mut scratch = SemiStructuredScratch::default();
+            let outcome = test_mask_xml_row(raw, 0, 1, xml_plan, &mut scratch);
+            assert!(
+                matches!(outcome, DocumentMaskOutcome::Masked),
+                "expected Masked for XML action '{label}'"
+            );
+            assert!(
+                !scratch.serialize_buf.is_empty(),
+                "expected serialized XML output for action '{label}'"
+            );
+            assert!(
+                parse_xml_document(&scratch.serialize_buf).is_ok(),
+                "serialized XML must be valid for action '{label}'"
+            );
+        }
+
+        // Root drop returns DocumentMaskOutcome::Dropped without serializing.
+        let drop_root_plan = CompiledSemiStructuredPlan::compile(
+            "payload_xml",
+            SemiStructuredFormat::Xml,
+            &[pmr("/doc", ColumnRule::Drop)],
+            &EntityType::Patient,
+            &keys,
+        )
+        .expect("compile xml root drop plan");
+        let CompiledPathRules::Xml(xml_plan) = &drop_root_plan.rules else {
+            panic!("expected xml plan");
+        };
+        let mut scratch = SemiStructuredScratch::default();
+        scratch.serialize_buf.push_str("SENTINEL_DROP");
+        let outcome = test_mask_xml_row(raw, 0, 1, xml_plan, &mut scratch);
+        assert!(matches!(outcome, DocumentMaskOutcome::Dropped));
+        assert_eq!(scratch.serialize_buf, "SENTINEL_DROP");
+    }
+
+    #[test]
+    fn sparse_batch_preserves_unmodified_formatting_and_parse_error_fallbacks() {
+        let keys = test_keys();
+        let json_rules = vec![pmr(
+            "$.secret",
+            ColumnRule::Redact {
+                mask_char: '*',
+                keep_last: 2,
+            },
+        )];
+        let unmodified_json = "{ \"b\" : 2 , \"a\" : 1 }";
+        let modified_json = "{ \"secret\" : \"abcd\", \"a\" : 1 }";
+        let malformed_json = "{broken";
+        let arr = StringArray::from(vec![
+            Some(unmodified_json),
+            Some(modified_json),
+            None,
+            Some(malformed_json),
+        ]);
+
+        let out_null = mask_semi_structured_array(
+            "payload_json",
+            &arr,
+            SemiStructuredFormat::Json,
+            &json_rules,
+            ParseErrorFallback::Null,
+            &EntityType::Patient,
+            None,
+            &keys,
+            DEFAULT_REFERENCE_DATE_DAYS,
+            None,
+        )
+        .expect("sparse json null fallback");
+        let out_null = out_null
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("utf8");
+        assert_eq!(out_null.value(0), unmodified_json);
+        assert_eq!(out_null.value(1), r#"{"a":1,"secret":"**cd"}"#);
+        assert!(out_null.is_null(2));
+        assert!(out_null.is_null(3));
+
+        let err = mask_semi_structured_array(
+            "payload_json",
+            &arr,
+            SemiStructuredFormat::Json,
+            &json_rules,
+            ParseErrorFallback::FailRun,
+            &EntityType::Patient,
+            None,
+            &keys,
+            DEFAULT_REFERENCE_DATE_DAYS,
+            None,
+        );
+        assert!(matches!(
+            err,
+            Err(DeidError::ParseError {
+                row_index: 3,
+                format: "json",
+                ..
+            })
+        ));
     }
 }
