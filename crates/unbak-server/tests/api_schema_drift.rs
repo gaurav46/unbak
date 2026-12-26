@@ -3337,10 +3337,8 @@ async fn schema_changes_summary_endpoint_enforces_rbac_filters_by_connection_and
     let steward_pw = format!("SumSteward-{}!", Uuid::new_v4().simple());
     let no_cat_pw = format!("NoCat-{}!", Uuid::new_v4().simple());
 
-    let admin_tok =
-        create_and_login(&app, &store, "sum_admin", &admin_pw, vec![Role::Admin]).await;
-    let op_tok =
-        create_and_login(&app, &store, "sum_operator", &op_pw, vec![Role::Operator]).await;
+    let admin_tok = create_and_login(&app, &store, "sum_admin", &admin_pw, vec![Role::Admin]).await;
+    let op_tok = create_and_login(&app, &store, "sum_operator", &op_pw, vec![Role::Operator]).await;
     let steward_tok = create_and_login(
         &app,
         &store,
