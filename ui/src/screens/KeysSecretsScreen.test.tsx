@@ -1391,6 +1391,9 @@ describe('KeysSecretsScreen', () => {
 
       await user.click(screen.getByRole('button', { name: /rotate key live-sync-token-key/i }));
       const rotateDialog = await screen.findByRole('dialog');
+      const rotateKekInput = within(rotateDialog).getByLabelText(/target kek id/i);
+      rotateKekInput.focus();
+      expect(rotateKekInput).toHaveFocus();
 
       currentSecrets = [];
       await act(async () => {
@@ -1406,6 +1409,13 @@ describe('KeysSecretsScreen', () => {
       expect(
         within(rotateDialog).getByRole('button', { name: /confirm rotation/i }),
       ).toBeDisabled();
+      await waitFor(() => {
+        expect(document.activeElement).not.toBe(document.body);
+        expect(rotateDialog.contains(document.activeElement)).toBe(true);
+        expect(document.activeElement).toBe(
+          within(rotateDialog).getByRole('button', { name: /^close$/i }),
+        );
+      });
     });
 
     it('renders role="alert" with Retry when /keys/metadata fails in Rotate Key modal and recovers on Retry', async () => {

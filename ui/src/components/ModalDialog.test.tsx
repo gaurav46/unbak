@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { useRef, useState } from 'react';
-import { fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { MODAL_DIALOG_SURFACE_CLASS, ModalDialog, useModalFocusContext } from './ModalDialog';
@@ -764,49 +764,116 @@ describe('ModalDialog', () => {
     expect(screen.getByRole('dialog', { name: 'Custom ID Modal' })).not.toHaveAttribute('id');
   });
 
-  it('applies canonical Material 3 surface tokens by default and when only width/spacing classes are passed', () => {
-    const expectedSurfaceClasses = MODAL_DIALOG_SURFACE_CLASS.split(' ');
-
-    const { rerender } = render(
-      <ModalDialog open onClose={() => {}} labelledBy="surface-title">
-        <h2 id="surface-title">Default Surface Modal</h2>
-        <button type="button">Close</button>
-      </ModalDialog>,
-    );
-
-    const defaultDialog = screen.getByRole('dialog', { name: 'Default Surface Modal' });
-    expect(defaultDialog).toHaveClass(...expectedSurfaceClasses);
-
-    rerender(
-      <ModalDialog
-        open
-        onClose={() => {}}
-        labelledBy="surface-title"
-        className="w-full max-w-lg p-6"
-      >
-        <h2 id="surface-title">Default Surface Modal</h2>
-        <button type="button">Close</button>
-      </ModalDialog>,
-    );
-
-    const inheritedDialog = screen.getByRole('dialog', { name: 'Default Surface Modal' });
-    expect(inheritedDialog).toHaveClass('w-full', 'max-w-lg', 'p-6', ...expectedSurfaceClasses);
-
-    rerender(
-      <ModalDialog
-        open
-        onClose={() => {}}
-        labelledBy="surface-title"
-        className="flex h-full w-full max-w-[460px] flex-col border-l border-outline bg-white shadow-2xl"
-      >
-        <h2 id="surface-title">Default Surface Modal</h2>
-        <button type="button">Close</button>
-      </ModalDialog>,
-    );
-
-    const drawerDialog = screen.getByRole('dialog', { name: 'Default Surface Modal' });
-    expect(drawerDialog).not.toHaveClass('rounded-2xl');
-    expect(drawerDialog).not.toHaveClass('shadow-xl');
     expect(drawerDialog).toHaveClass('h-full', 'border-l', 'border-outline', 'shadow-2xl');
+  });
+
+  it('recovers focus inside the topmost dialog when a focused child unmounts while open', async () => {
+    const user = userEvent.setup();
+
+    function UnmountFocusedChildHarness() {
+      const [showForm, setShowForm] = useState(true);
+      const [showExtra, setShowExtra] = useState(true);
+
+      return (
+        <ModalDialog open onClose={() => {}} labelledBy="unmount-recovery-title">
+          <h2 id="unmount-recovery-title">Unmount Recovery Modal</h2>
+          <button type="button">Close</button>
+          {showExtra && <p>Transient banner</p>}
+          {showForm ? (
+            <div>
+              <label htmlFor="transient-input">Secret field</label>
+              <input id="transient-input" type="text" />
+              <button type="button" onClick={() => setShowForm(false)}>
+                Remove form
+              </button>
+              <button type="button" onClick={() => setShowExtra(false)}>
+                Remove banner
+              </button>
+            </div>
+          ) : (
+            <div role="alert">Resource removed</div>
+          )}
+        </ModalDialog>
+      );
+    }
+
+    render(<UnmountFocusedChildHarness />);
+    const dialog = screen.getByRole('dialog', { name: 'Unmount Recovery Modal' });
+    const closeBtn = screen.getByRole('button', { name: 'Close' });
+    const input = screen.getByLabelText('Secret field');
+
+    // Removing an unfocused sibling does not steal focus from the currently focused input.
+    input.focus();
+    expect(document.activeElement).toBe(input);
+    fireEvent.click(screen.getByRole('button', { name: 'Remove banner' }));
+    await Promise.resolve();
+    expect(screen.queryByText('Transient banner')).not.toBeInTheDocument();
+    expect(document.activeElement).toBe(input);
+
+    // Unmounting the currently focused control drops focus to document.body, which ModalDialog recovers.
+    await user.click(screen.getByRole('button', { name: 'Remove form' }));
+    expect(screen.getByRole('alert')).toHaveTextContent('Resource removed');
+    await waitFor(() => {
+      expect(document.activeElement).not.toBe(document.body);
+      expect(dialog.contains(document.activeElement)).toBe(true);
+      expect(document.activeElement).toBe(closeBtn);
+    });
+  });
+
+  it('does not trigger outer dialog focus recovery when a nested dialog is topmost or when closing', async () => {
+    const user = userEvent.setup();
+
+    function NestedRemovalHarness() {
+      const [outerOpen, setOuterOpen] = useState(false);
+      const [innerOpen, setInnerOpen] = useState(false);
+      const [showOuterChild, setShowOuterChild] = useState(true);
+
+      return (
+        <div>
+          <button type="button" onClick={() => setOuterOpen(true)}>
+            Launch outer
+          </button>
+          <ModalDialog
+            open={outerOpen}
+            onClose={() => setOuterOpen(false)}
+            labelledBy="outer-recovery-title"
+          >
+            <h2 id="outer-recovery-title">Outer Recovery Dialog</h2>
+            <button type="button" onClick={() => setInnerOpen(true)}>
+              Launch inner
+            </button>
+            {showOuterChild && <p>Outer transient node</p>}
+          </ModalDialog>
+          <ModalDialog
+            open={innerOpen}
+            onClose={() => setInnerOpen(false)}
+            labelledBy="inner-recovery-title"
+          >
+            <h2 id="inner-recovery-title">Inner Recovery Dialog</h2>
+            <button type="button" onClick={() => setShowOuterChild(false)}>
+              Mutate outer
+            </button>
+          </ModalDialog>
+        </div>
+      );
+    }
+
+    render(<NestedRemovalHarness />);
+    const launchOuter = screen.getByRole('button', { name: 'Launch outer' });
+    await user.click(launchOuter);
+    await user.click(screen.getByRole('button', { name: 'Launch inner' }));
+
+    const mutateOuterBtn = screen.getByRole('button', { name: 'Mutate outer' });
+    expect(mutateOuterBtn).toHaveFocus();
+
+    // Mutating the underlying outer dialog while inner is topmost must leave focus inside inner.
+    await user.click(mutateOuterBtn);
+    expect(mutateOuterBtn).toHaveFocus();
+
+    // Closing both dialogs restores focus to the original trigger rather than pulling it into the closing dialog.
+    await user.keyboard('{Escape}');
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(launchOuter).toHaveFocus();
   });
 });

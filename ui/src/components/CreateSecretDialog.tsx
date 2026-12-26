@@ -371,7 +371,6 @@ export function CreateSecretDialog({
             tone="primary"
             pending={isSubmitting}
             pendingLabel="Encrypting…"
-            preserveFocusWhenPending={false}
           >
             {isServerGenerated ? 'Generate Key' : 'Save Secret'}
           </ActionButton>
