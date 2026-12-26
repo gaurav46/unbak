@@ -10276,4 +10276,303 @@ describe('PipelinesRunsScreen', () => {
     expect(within(form).getByText(/max 10 reached/i)).toBeInTheDocument();
     expect(addBtn).toBeDisabled();
   });
+
+  it('exposes extra pipeline schedules via a keyboard-accessible DetailPopover', async () => {
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+
+    await user.click(
+      await screen.findByRole('button', { name: /edit schedule for claims-to-iceberg-lake/i }),
+    );
+    const form = await screen.findByRole('form', {
+      name: /edit schedule for claims-to-iceberg-lake/i,
+    });
+    await user.click(within(form).getByRole('button', { name: /add configuration/i }));
+    const row1 = within(form).getByTestId('schedule-config-row-1');
+    const labelInput = within(row1).getByLabelText(/label/i);
+    await user.click(labelInput);
+    await user.paste('Weekend nightly');
+    await user.click(within(row1).getByRole('tab', { name: /^cron$/i }));
+    const cronInput = within(row1).getByLabelText(/cron expression/i);
+    await user.clear(cronInput);
+    await user.paste('0 2 * * 0,6');
+    await user.selectOptions(within(row1).getByLabelText(/time zone/i), 'America/New_York');
+    await user.click(within(form).getByRole('button', { name: /save schedule/i }));
+
+    const trigger = await screen.findByTestId(`pipeline-extra-schedules-${PIPELINE_CLAIMS}`);
+    expect(trigger.tagName).toBe('BUTTON');
+    expect(trigger).toHaveTextContent('+1 more');
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
+
+    trigger.focus();
+    await user.keyboard('{Enter}');
+
+    const dialog = screen.getByRole('dialog', {
+      name: /all schedules for claims-to-iceberg-lake/i,
+    });
+    expect(dialog).toBeInTheDocument();
+    expect(dialog).toHaveTextContent('0 2 * * * (UTC)');
+    expect(dialog).toHaveTextContent('Weekend nightly: 0 2 * * 0,6 (America/New_York)');
+    expect(trigger).toHaveAttribute('aria-expanded', 'true');
+    expect(trigger).toHaveAttribute('aria-controls', dialog.id);
+
+    await user.keyboard('{Escape}');
+    expect(
+      screen.queryByRole('dialog', { name: /all schedules for claims-to-iceberg-lake/i }),
+    ).not.toBeInTheDocument();
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
+    expect(trigger).toHaveFocus();
+  });
+
+  it('exposes accurate disclosure state and aria-label on PipelineRunSparkline', async () => {
+    const user = userEvent.setup();
+    renderAppAs('pat.viewer', 'pipelines');
+
+    const sparkline = await screen.findByTestId(`pipeline-sparkline-${PIPELINE_CLINICAL}`);
+    expect(sparkline).toHaveAttribute('aria-expanded', 'false');
+    expect(sparkline).not.toHaveAttribute('aria-controls');
+    expect(sparkline).toHaveAttribute(
+      'aria-label',
+      expect.stringMatching(/Open Status & History\.$/),
+    );
+
+    await user.click(sparkline);
+    expect(sparkline).toHaveAttribute('aria-expanded', 'true');
+    expect(sparkline).toHaveAttribute(
+      'aria-controls',
+      `pipeline-status-panel-${PIPELINE_CLINICAL}`,
+    );
+    expect(sparkline).toHaveAttribute(
+      'aria-label',
+      expect.stringMatching(/Close Status & History\.$/),
+    );
+    expect(document.getElementById(`pipeline-status-panel-${PIPELINE_CLINICAL}`)).not.toBeNull();
+
+    await user.click(sparkline);
+    expect(sparkline).toHaveAttribute('aria-expanded', 'false');
+    expect(sparkline).not.toHaveAttribute('aria-controls');
+    expect(sparkline).toHaveAttribute(
+      'aria-label',
+      expect.stringMatching(/Open Status & History\.$/),
+    );
+  });
+
+  it('preserves focus and omits permission aria-describedby on Export JSON while exporting', async () => {
+    const createObjectUrlSpy = vi
+      .spyOn(URL, 'createObjectURL')
+      .mockReturnValue('blob:mock-pipeline-export');
+    const revokeObjectUrlSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+    let resolveExport: () => void = () => {};
+    let exportCalls = 0;
+    server.use(
+      http.get(`${API_BASE}/pipelines/${PIPELINE_CLINICAL}/export`, async () => {
+        exportCalls += 1;
+        await new Promise<void>((resolve) => {
+          resolveExport = resolve;
+        });
+        return HttpResponse.json({
+          schema_version: 1,
+          pipeline: { name: 'clinical-lowerenv-to-clickhouse' },
+        });
+      }),
+    );
+
+    try {
+      const user = userEvent.setup();
+      renderAppAs('riley.operator', 'pipelines');
+
+      const exportBtn = await screen.findByRole('button', {
+        name: /export json for clinical-lowerenv-to-clickhouse/i,
+      });
+      expect(exportBtn).not.toBeDisabled();
+      expect(exportBtn).not.toHaveAttribute('aria-disabled');
+      expect(exportBtn).not.toHaveAttribute('aria-busy');
+      expect(exportBtn).not.toHaveAttribute('aria-describedby');
+
+      exportBtn.focus();
+      await user.keyboard('{Enter}');
+
+      await waitFor(() => {
+        expect(exportBtn).toHaveTextContent('Exporting…');
+      });
+      expect(exportBtn).not.toBeDisabled();
+      expect(exportBtn).toHaveAttribute('aria-disabled', 'true');
+      expect(exportBtn).toHaveAttribute('aria-busy', 'true');
+      expect(exportBtn).not.toHaveAttribute('aria-describedby');
+      expect(exportBtn).toHaveFocus();
+
+      // Duplicate keyboard activation while exporting must be ignored.
+      await user.keyboard('{Enter}');
+      expect(exportCalls).toBe(1);
+
+      resolveExport();
+      await waitFor(() => {
+        expect(exportBtn).toHaveTextContent('Export JSON');
+      });
+      expect(exportBtn).not.toHaveAttribute('aria-disabled');
+      expect(exportBtn).not.toHaveAttribute('aria-busy');
+      expect(screen.getByTestId('live-announcer')).toHaveTextContent(
+        /exported pipeline "clinical-lowerenv-to-clickhouse"/i,
+      );
+    } finally {
+      createObjectUrlSpy.mockRestore();
+      revokeObjectUrlSpy.mockRestore();
+    }
+  });
+
+  it('focuses the target partition row and announces the jump when inspecting a retried partition from RunTimelinePanel', async () => {
+    const user = userEvent.setup();
+    const syntheticRunId = '00000000-0000-4000-8888-000000000991';
+    server.use(
+      http.get(`${API_BASE}/runs/${syntheticRunId}`, () =>
+        HttpResponse.json({
+          id: syntheticRunId,
+          pipeline_id: PIPELINE_CLINICAL,
+          pipeline_name: 'clinical-lowerenv-to-clickhouse',
+          policy_version_id: '00000000-0000-4000-8009-000000000002',
+          snapshot_id: null,
+          status: 'committed',
+          read_mode: 'selective',
+          partitions_total: 2,
+          partitions_completed: 2,
+          data_committed: true,
+          post_job_results: [],
+          destination_targets: [],
+          wave_order: [['dbo.claims']],
+          partitions: [
+            {
+              id: '00000000-0000-4000-800d-000000000991',
+              run_id: syntheticRunId,
+              table_schema: 'dbo',
+              table_name: 'claims',
+              partition_id: 'p_2026_01',
+              spec: {},
+              status: 'completed',
+              attempts: 1,
+              max_attempts: 3,
+              lease_owner: 'worker-01',
+              lease_expires_at: null,
+              next_attempt_at: null,
+              checkpoint: null,
+              error_kind: null,
+              error_detail: null,
+              write_manifest: {
+                partition_id: 'p_2026_01',
+                rows_in: 50,
+                rows_out: 50,
+                bytes_written: 1024,
+                artifact_ids: ['a1'],
+              },
+              started_at: '2026-12-06T00:00:05Z',
+              finished_at: '2026-12-06T00:00:40Z',
+              wave_index: 0,
+              attempt_history: [
+                {
+                  attempt: 1,
+                  worker_id: 'worker-01',
+                  started_at: '2026-12-06T00:00:05Z',
+                  finished_at: '2026-12-06T00:00:40Z',
+                  outcome: 'completed',
+                },
+              ],
+            },
+            {
+              id: '00000000-0000-4000-800d-000000000992',
+              run_id: syntheticRunId,
+              table_schema: 'dbo',
+              table_name: 'claims',
+              partition_id: 'p_2026_02',
+              spec: {},
+              status: 'completed',
+              attempts: 2,
+              max_attempts: 3,
+              lease_owner: 'worker-02',
+              lease_expires_at: null,
+              next_attempt_at: null,
+              checkpoint: null,
+              error_kind: null,
+              error_detail: null,
+              write_manifest: {
+                partition_id: 'p_2026_02',
+                rows_in: 50,
+                rows_out: 50,
+                bytes_written: 1024,
+                artifact_ids: ['a2'],
+              },
+              started_at: '2026-12-06T00:00:10Z',
+              finished_at: '2026-12-06T00:01:40Z',
+              wave_index: 0,
+              attempt_history: [
+                {
+                  attempt: 1,
+                  worker_id: 'worker-01',
+                  started_at: '2026-12-06T00:00:10Z',
+                  finished_at: '2026-12-06T00:00:50Z',
+                  outcome: 'failed',
+                  error_kind: 'transient_connection_reset',
+                },
+                {
+                  attempt: 2,
+                  worker_id: 'worker-02',
+                  started_at: '2026-12-06T00:01:00Z',
+                  finished_at: '2026-12-06T00:01:40Z',
+                  outcome: 'completed',
+                },
+              ],
+            },
+          ],
+          rows_in: 100,
+          rows_out: 100,
+          bytes_written: 2048,
+          key_versions: {},
+          triggered_by: '00000000-0000-4000-8001-000000000005',
+          started_at: '2026-12-06T00:00:00Z',
+          finished_at: '2026-12-06T00:02:00Z',
+          commit_id: 'commit-jump-991',
+          stage_id: 'stage-991',
+        }),
+      ),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+    const runIdInput = screen.getByLabelText(/open run by id/i);
+    await user.click(runIdInput);
+    await user.paste(syntheticRunId);
+    await user.click(screen.getByRole('button', { name: /^open$/i }));
+
+    // Table dbo.claims has only completed partitions, so it starts collapsed in Tables & Partitions.
+    const collapseOrExpand = await screen.findByRole('button', { name: /expand dbo\.claims/i });
+    expect(collapseOrExpand).toHaveAttribute('aria-expanded', 'false');
+
+    const timelineTab = await screen.findByRole('tab', { name: /^timeline$/i });
+    await user.click(timelineTab);
+
+    const panel = await screen.findByTestId('run-timeline-panel');
+    const retriedPartitionBtn = await within(panel).findByRole('button', { name: 'p_2026_02' });
+    await user.click(retriedPartitionBtn);
+
+    const partitionsTab = screen.getByRole('tab', { name: /tables.*partitions/i });
+    expect(partitionsTab).toHaveAttribute('aria-selected', 'true');
+
+    const highlightedRow = document.querySelector<HTMLTableRowElement>(
+      'tr[data-partition-id="p_2026_02"][data-highlighted="true"]',
+    );
+    expect(highlightedRow).not.toBeNull();
+    expect(highlightedRow).toHaveAttribute('tabindex', '-1');
+    expect(highlightedRow).toHaveFocus();
+
+    const announcer = screen.getByTestId('live-announcer');
+    expect(announcer).toHaveAttribute('role', 'status');
+    expect(announcer).toHaveAttribute('aria-live', 'polite');
+    expect(announcer).toHaveTextContent(/p_2026_02/i);
+    expect(announcer).toHaveTextContent(/dbo\.claims/i);
+
+    // Moving focus away and causing an unrelated re-render must not re-steal focus.
+    partitionsTab.focus();
+    expect(partitionsTab).toHaveFocus();
+    await user.click(screen.getByRole('button', { name: /collapse dbo\.claims/i }));
+    await user.click(screen.getByRole('button', { name: /expand dbo\.claims/i }));
+    expect(highlightedRow).not.toHaveFocus();
+  });
 });

@@ -5,6 +5,8 @@ export interface PipelineRunSparklineProps {
   pipelineName: string;
   healthItem: PipelineHealthItem | undefined;
   onOpenHistory: () => void;
+  isExpanded?: boolean;
+  controlsId?: string;
 }
 
 const SPARKLINE_SLOTS = 8;
@@ -135,6 +137,8 @@ export function PipelineRunSparkline({
   pipelineName,
   healthItem,
   onOpenHistory,
+  isExpanded = false,
+  controlsId,
 }: PipelineRunSparklineProps) {
   const runs = healthItem?.recent_runs ?? [];
   const { ariaLabel, caption } = buildSparklineSummary(healthItem);
@@ -144,7 +148,9 @@ export function PipelineRunSparkline({
       type="button"
       onClick={onOpenHistory}
       data-testid={`pipeline-sparkline-${pipelineId}`}
-      aria-label={`${caption} — ${ariaLabel} for ${pipelineName}. Open Status & History.`}
+      aria-expanded={isExpanded}
+      aria-controls={isExpanded ? controlsId : undefined}
+      aria-label={`${caption} — ${ariaLabel} for ${pipelineName}. ${isExpanded ? 'Close' : 'Open'} Status & History.`}
       title={ariaLabel}
       className="inline-flex flex-wrap items-center gap-2.5 rounded-lg px-2 py-1 text-left transition-colors hover:bg-slate-100 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 cursor-pointer"
     >
