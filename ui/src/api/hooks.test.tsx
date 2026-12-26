@@ -35,6 +35,7 @@ import {
   useBulkResolveSchemaChanges,
   useBulkUpdatePipelineSchedule,
   useCatalog,
+  useClassifications,
   useClearPipeline,
   useClonePipeline,
   useClonePolicy,
@@ -85,6 +86,7 @@ import {
 import * as privacySummaryLib from '../lib/privacySummary';
 import type {
   CatalogResponse,
+  ClassificationListResponse,
   Pipeline,
   PolicyExport,
   PolicyPrivacySummaryRequest,
@@ -459,10 +461,11 @@ describe('useReviewClassifications', () => {
     expect(outcome.failures.map((f) => f.suggestionId)).toEqual(['sug-2', 'sug-7']);
   });
 
-  it('patches cached catalog labels in place for accept/override, invalidates only classifications, triggers zero catalog refetches, and records echo IDs', async () => {
+  it('patches cached catalog labels and classification pages in place for accept/override/reject, triggers zero catalog or classification refetches, and records echo IDs', async () => {
     const snapshotId = '00000000-0000-4000-8004-000000000301';
     const otherSnapshotId = '00000000-0000-4000-8004-000000000302';
     let catalogFetchCount = 0;
+    let classificationsFetchCount = 0;
 
     const initialCatalog: CatalogResponse = {
       snapshot: {
@@ -550,10 +553,74 @@ describe('useReviewClassifications', () => {
       ],
     };
 
+    const initialClassificationsPage: ClassificationListResponse = {
+      items: [
+        {
+          id: 'sug-accept',
+          snapshot_id: snapshotId,
+          column_id: 'col-ssn',
+          table_ref: 'dbo.patients',
+          column_name: 'ssn',
+          suggested_label: 'phi.direct',
+          score: 0.98,
+          detector: 'ssn_regex',
+          match_rate: 0.99,
+          masked_samples: ['***-**-6789'],
+          evidence_hash: 'ev-accept',
+          status: 'pending',
+          recommended_action: 'tokenize_or_fake',
+          approved_classification: null,
+        },
+        {
+          id: 'sug-override',
+          snapshot_id: snapshotId,
+          column_id: 'col-zip',
+          table_ref: 'dbo.patients',
+          column_name: 'zip_code',
+          suggested_label: 'pii',
+          score: 0.86,
+          detector: 'zip_regex',
+          match_rate: 0.95,
+          masked_samples: ['902**'],
+          evidence_hash: 'ev-override',
+          status: 'pending',
+          recommended_action: 'tokenize_or_fake',
+          approved_classification: null,
+        },
+        {
+          id: 'sug-reject',
+          snapshot_id: snapshotId,
+          column_id: 'col-note',
+          table_ref: 'dbo.patients',
+          column_name: 'note',
+          suggested_label: 'secret',
+          score: 0.72,
+          detector: 'token_regex',
+          match_rate: 0.5,
+          masked_samples: ['abc***'],
+          evidence_hash: 'ev-reject',
+          status: 'pending',
+          recommended_action: 'drop',
+          approved_classification: null,
+        },
+      ],
+      total: 3,
+      snapshot_total: 3,
+      has_reviewed: false,
+      tables: ['dbo.patients'],
+      limit: 100,
+      offset: 0,
+      has_more: false,
+    };
+
     server.use(
       http.get(`${API_BASE}/snapshots/${snapshotId}/catalog`, () => {
         catalogFetchCount += 1;
         return HttpResponse.json(initialCatalog);
+      }),
+      http.get(`${API_BASE}/snapshots/${snapshotId}/classifications`, () => {
+        classificationsFetchCount += 1;
+        return HttpResponse.json(initialClassificationsPage);
       }),
       http.post(`${API_BASE}/classifications/:id/review`, async ({ params, request }) => {
         const suggestionId = String(params.id);
@@ -585,20 +652,32 @@ describe('useReviewClassifications', () => {
     const queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
     });
-    queryClient.setQueryData(['snapshots', snapshotId, 'classifications'], []);
+    // Seed a status-filtered classifications cache entry to verify mismatched items are removed in place.
+    queryClient.setQueryData(['snapshots', snapshotId, 'classifications', { status: 'pending' }], {
+      pages: [initialClassificationsPage],
+      pageParams: [0],
+    });
     queryClient.setQueryData(['snapshots', otherSnapshotId, 'catalog'], { tables: [] });
-    queryClient.setQueryData(['snapshots', otherSnapshotId, 'classifications'], []);
+    queryClient.setQueryData(['snapshots', otherSnapshotId, 'classifications', {}], {
+      pages: [{ ...initialClassificationsPage, items: [], total: 0, snapshot_total: 0 }],
+      pageParams: [0],
+    });
 
     const wrapper = ({ children }: { children: ReactNode }) => (
       <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
     );
 
-    // Mount an active catalog observer so any invalidation of ['snapshots', snapshotId, 'catalog'] would trigger a refetch.
+    // Mount active catalog and classifications observers so any invalidation would trigger a refetch.
     const { result: catalogResult } = renderHook(() => useCatalog(snapshotId), { wrapper });
+    const { result: classificationsResult } = renderHook(() => useClassifications(snapshotId), {
+      wrapper,
+    });
     await waitFor(() => {
       expect(catalogResult.current.isSuccess).toBe(true);
+      expect(classificationsResult.current.isSuccess).toBe(true);
     });
     expect(catalogFetchCount).toBe(1);
+    expect(classificationsFetchCount).toBe(1);
     const untouchedTableBefore = catalogResult.current.data?.tables[1];
 
     const policyId = '00000000-0000-4000-8006-000000000301';
@@ -648,12 +727,35 @@ describe('useReviewClassifications', () => {
     ]);
     expect(patchedCatalog?.tables[1]).toBe(untouchedTableBefore);
 
-    // Invalidates ['snapshots', snapshotId, 'classifications'] and matching privacy-summary queries;
-    // catalog, other snapshots, unrelated policies, versions, and subset-estimate stay fresh with zero catalog refetches.
-    expect(invalidateSpy).toHaveBeenCalledTimes(2);
-    expect(invalidateSpy).toHaveBeenCalledWith({
-      queryKey: ['snapshots', snapshotId, 'classifications'],
-    });
+    // Unfiltered classifications cache is patched in place with new status, approved_classification, recommended_action, and has_reviewed.
+    const patchedUnfiltered = queryClient.getQueryData<{
+      pages: ClassificationListResponse[];
+    }>(['snapshots', snapshotId, 'classifications', {}]);
+    expect(patchedUnfiltered?.pages[0]?.has_reviewed).toBe(true);
+    expect(patchedUnfiltered?.pages[0]?.items.map((i) => i.status)).toEqual([
+      'accepted',
+      'overridden',
+      'rejected',
+    ]);
+    expect(patchedUnfiltered?.pages[0]?.items[0]?.approved_classification?.label).toBe(
+      'phi.direct',
+    );
+    expect(patchedUnfiltered?.pages[0]?.items[1]?.approved_classification?.label).toBe('phi.quasi');
+    expect(patchedUnfiltered?.pages[0]?.items[1]?.recommended_action).toBe(
+      'generalize_or_date_shift',
+    );
+    expect(patchedUnfiltered?.pages[0]?.items[2]?.approved_classification).toBeNull();
+
+    // Status-filtered ('pending') cache removes reviewed items and decrements total in place.
+    const patchedPending = queryClient.getQueryData<{
+      pages: ClassificationListResponse[];
+    }>(['snapshots', snapshotId, 'classifications', { status: 'pending' }]);
+    expect(patchedPending?.pages[0]?.items).toHaveLength(0);
+    expect(patchedPending?.pages[0]?.total).toBe(0);
+    expect(patchedPending?.pages[0]?.has_reviewed).toBe(true);
+
+    // Only matching privacy-summary queries are invalidated; catalog and classifications stay fresh with zero refetches.
+    expect(invalidateSpy).toHaveBeenCalledTimes(1);
     const privacySummaryCall = invalidateSpy.mock.calls.find(
       ([arg]) => JSON.stringify(arg?.queryKey) === JSON.stringify(['policies']),
     );
@@ -662,13 +764,14 @@ describe('useReviewClassifications', () => {
       false,
     );
     expect(
-      queryClient.getQueryState(['snapshots', snapshotId, 'classifications'])?.isInvalidated,
-    ).toBe(true);
+      queryClient.getQueryState(['snapshots', snapshotId, 'classifications', {}])?.isInvalidated,
+    ).toBe(false);
     expect(
       queryClient.getQueryState(['snapshots', otherSnapshotId, 'catalog'])?.isInvalidated,
     ).toBe(false);
     expect(
-      queryClient.getQueryState(['snapshots', otherSnapshotId, 'classifications'])?.isInvalidated,
+      queryClient.getQueryState(['snapshots', otherSnapshotId, 'classifications', {}])
+        ?.isInvalidated,
     ).toBe(false);
     expect(
       queryClient.getQueryState(['policies', policyId, 'privacy-summary', 'hash-target'])
@@ -694,6 +797,7 @@ describe('useReviewClassifications', () => {
       queryClient.getQueryState(['policies', policyId, 'subset-estimate', 'hash-1'])?.isInvalidated,
     ).toBe(false);
     expect(catalogFetchCount).toBe(1);
+    expect(classificationsFetchCount).toBe(1);
 
     // Returned ClassificationRecord IDs are recorded in the local echo registry.
     expect(hasClassificationReviewEcho('cls-sug-accept')).toBe(true);
