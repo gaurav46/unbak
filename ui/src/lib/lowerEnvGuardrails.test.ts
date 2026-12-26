@@ -108,6 +108,7 @@ describe('lowerEnvGuardrails', () => {
       'keep',
       'generalize',
       'cast',
+      'noise',
       'categorical',
     ]);
     expect(getUnionLowerEnvForbiddenActions('lower-env', ['phi.direct', 'secret'])).toEqual([
@@ -115,6 +116,7 @@ describe('lowerEnvGuardrails', () => {
       'redact',
       'generalize',
       'cast',
+      'noise',
       'categorical',
     ]);
     expect(getUnionLowerEnvForbiddenActions('prod-analytics', ['phi.direct', 'secret'])).toEqual(

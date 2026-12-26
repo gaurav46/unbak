@@ -52,7 +52,7 @@ import type {
   PolicySubsetEstimateRequest,
   PolicyVersionState,
   PreviewSchemaChangesForDraftResponse,
-    PropagateTransformPresetRequest, RequestPasswordResetRequest,
+  PropagateTransformPresetRequest,
   ResetPasswordRequest,
   ApplySchemaChangesToDraftRequest,
   ResolveSchemaChangeRequest,

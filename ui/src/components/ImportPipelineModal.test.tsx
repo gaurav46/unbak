@@ -102,7 +102,10 @@ describe('Pipelines JSON export and import UI', () => {
       expect(typeof rawContent).toBe('string');
       expect(filename).toMatch(/\.json$/);
       expect(mimeType).toContain('application/json');
-      const parsed = JSON.parse(rawContent as string) as { export_version: string; pipeline: { name: string } };
+      const parsed = JSON.parse(rawContent as string) as {
+        export_version: string;
+        pipeline: { name: string };
+      };
       expect(parsed.export_version).toBe('1');
       expect(parsed.pipeline.name.length).toBeGreaterThan(0);
     } finally {

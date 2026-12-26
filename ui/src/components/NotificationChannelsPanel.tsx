@@ -307,7 +307,9 @@ function renderWebhookTemplatePreview(template: string): string {
   return out;
 }
 
-function toCustomHeaderDrafts(headers: readonly WebhookCustomHeader[] | undefined): CustomHeaderDraft[] {
+function toCustomHeaderDrafts(
+  headers: readonly WebhookCustomHeader[] | undefined,
+): CustomHeaderDraft[] {
   return (headers ?? []).map((h, idx) => ({
     id: `hdr-init-${idx}-${h.name}`,
     name: h.name,
@@ -1585,13 +1587,8 @@ export function NotificationChannelsPanel({
     ]);
   };
 
-  const updateCustomHeaderRow = (
-    rowId: string,
-    patch: Partial<Omit<CustomHeaderDraft, 'id'>>,
-  ) => {
-    setCustomHeaders((prev) =>
-      prev.map((row) => (row.id === rowId ? { ...row, ...patch } : row)),
-    );
+  const updateCustomHeaderRow = (rowId: string, patch: Partial<Omit<CustomHeaderDraft, 'id'>>) => {
+    setCustomHeaders((prev) => prev.map((row) => (row.id === rowId ? { ...row, ...patch } : row)));
     setHeaderRowErrors((prev) => {
       if (!prev[rowId]) return prev;
       const next = { ...prev };
@@ -1613,10 +1610,7 @@ export function NotificationChannelsPanel({
   const addPayloadPropertyRow = (initialKey = '', initialValue = '') => {
     if (payloadProperties.length >= MAX_PAYLOAD_PROPERTIES) return;
     const id = `prop-${nextDraftRowIdRef.current++}`;
-    setPayloadProperties((prev) => [
-      ...prev,
-      { id, key: initialKey, valueTemplate: initialValue },
-    ]);
+    setPayloadProperties((prev) => [...prev, { id, key: initialKey, valueTemplate: initialValue }]);
     return id;
   };
 
@@ -2314,29 +2308,49 @@ export function NotificationChannelsPanel({
                           label="Endpoint URL"
                           labelClassName="block text-xs font-semibold text-slate-700"
                           hint={
-                            <>
-                              Must use <code className="font-mono">https://</code>. Loopback,
-                              link-local, metadata, and private IPs are blocked by server policy.
-                            </>
+                            isWebhookEndpointLocked ? (
+                              <>
+                                Endpoint URL requires <code className="font-mono">keys:manage</code>{' '}
+                                (Admin role) while a signing secret is bound.
+                              </>
+                            ) : (
+                              <>
+                                Must use <code className="font-mono">https://</code>. Loopback,
+                                link-local, metadata, and private IPs are blocked by server policy.
+                              </>
+                            )
                           }
                           error={fieldErrors.url}
                           className="space-y-1.5"
                         >
                           {(controlProps) => (
-                            <TextInput
-                              {...controlProps}
-                              type="url"
-                              value={url}
-                              onChange={(ev) => {
-                                setUrl(ev.target.value);
-                                if (fieldErrors.url) {
-                                  setFieldErrors((prev) => ({ ...prev, url: undefined }));
-                                }
-                              }}
-                              className="w-full rounded-lg px-3 py-2 text-xs"
-                              placeholder="https://hooks.example.com/unbak-alerts"
-                              required
-                            />
+                            <div className="relative">
+                              <TextInput
+                                {...controlProps}
+                                type="url"
+                                disabled={isWebhookEndpointLocked}
+                                value={url}
+                                onChange={(ev) => {
+                                  setUrl(ev.target.value);
+                                  if (fieldErrors.url) {
+                                    setFieldErrors((prev) => ({ ...prev, url: undefined }));
+                                  }
+                                }}
+                                className={`w-full rounded-lg px-3 py-2 text-xs ${
+                                  isWebhookEndpointLocked
+                                    ? 'pr-8 bg-slate-100 text-slate-500 cursor-not-allowed'
+                                    : ''
+                                }`}
+                                placeholder="https://hooks.example.com/unbak-alerts"
+                                required
+                              />
+                              {isWebhookEndpointLocked && (
+                                <Lock
+                                  className="pointer-events-none absolute right-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500"
+                                  aria-hidden="true"
+                                />
+                              )}
+                            </div>
                           )}
                         </FormField>
 
@@ -2375,16 +2389,26 @@ export function NotificationChannelsPanel({
                                   <TextInput
                                     id="notif-channel-secret"
                                     type="text"
+                                    disabled={isWebhookSecretLocked}
                                     value={secretId}
                                     onChange={(ev) => setSecretId(ev.target.value)}
                                     placeholder="e.g. 00000000-0000-4000-8013-000000000001"
-                                    className="w-full rounded-lg px-3 py-2 text-xs font-mono"
+                                    className={`w-full rounded-lg px-3 py-2 text-xs font-mono ${
+                                      isWebhookSecretLocked
+                                        ? 'bg-slate-100 text-slate-500 cursor-not-allowed'
+                                        : ''
+                                    }`}
                                   />
                                 ) : undefined
                               }
+                              disabled={isWebhookSecretLocked}
                               value={secretId}
                               onChange={(ev) => setSecretId(ev.target.value)}
-                              className="w-full rounded-lg px-3 py-2 text-xs"
+                              className={`w-full rounded-lg px-3 py-2 text-xs ${
+                                isWebhookSecretLocked
+                                  ? 'bg-slate-100 text-slate-500 cursor-not-allowed'
+                                  : ''
+                              }`}
                             >
                               <option value="">None (unsigned)</option>
                               {webhookSigningSecrets.map((sec) => (
@@ -2401,9 +2425,19 @@ export function NotificationChannelsPanel({
                               )}
                             </QueryBackedSelect>
                             <p className="text-[11px] text-slate-500">
-                              Select a <code className="font-mono">webhook_signing</code> secret.
-                              Adds <code className="font-mono">X-Unbak-Timestamp</code> and{' '}
-                              <code className="font-mono">X-Unbak-Signature-256</code> headers.
+                              {isWebhookSecretLocked ? (
+                                <>
+                                  Attaching or changing a signing secret requires{' '}
+                                  <code className="font-mono">keys:manage</code> (Admin role).
+                                </>
+                              ) : (
+                                <>
+                                  Select a <code className="font-mono">webhook_signing</code>{' '}
+                                  secret. Adds <code className="font-mono">X-Unbak-Timestamp</code>{' '}
+                                  and <code className="font-mono">X-Unbak-Signature-256</code>{' '}
+                                  headers.
+                                </>
+                              )}
                             </p>
                           </div>
                         ) : (
@@ -2417,6 +2451,7 @@ export function NotificationChannelsPanel({
                             <ClearableTextInput
                               id="notif-channel-secret"
                               type="text"
+                              disabled={isWebhookSecretLocked}
                               value={secretId}
                               onChange={(ev) => setSecretId(ev.target.value)}
                               onClear={() => setSecretId('')}
@@ -2424,16 +2459,35 @@ export function NotificationChannelsPanel({
                               clearButtonContent="Clear"
                               placeholder="e.g. 00000000-0000-4000-8013-000000000001"
                               containerClassName="gap-2"
-                              className="rounded-lg px-3 py-2 text-xs font-mono"
+                              className={`rounded-lg px-3 py-2 text-xs font-mono ${
+                                isWebhookSecretLocked
+                                  ? 'bg-slate-100 text-slate-500 cursor-not-allowed'
+                                  : ''
+                              }`}
                               clearButtonClassName="min-h-[34px] min-w-6 px-3"
                             />
                             <p className="text-[11px] text-slate-500">
-                              Paste a <code className="font-mono text-slate-700">webhook_signing</code>{' '}
-                              secret UUID from an administrator. Adds{' '}
-                              <code className="font-mono text-slate-700">X-Unbak-Timestamp</code>{' '}
-                              and{' '}
-                              <code className="font-mono text-slate-700">X-Unbak-Signature-256</code>{' '}
-                              headers.
+                              {isWebhookSecretLocked ? (
+                                <>
+                                  Attaching or changing a signing secret requires{' '}
+                                  <code className="font-mono text-slate-700">keys:manage</code>{' '}
+                                  (Admin role).
+                                </>
+                              ) : (
+                                <>
+                                  Paste a{' '}
+                                  <code className="font-mono text-slate-700">webhook_signing</code>{' '}
+                                  secret UUID from an administrator. Adds{' '}
+                                  <code className="font-mono text-slate-700">
+                                    X-Unbak-Timestamp
+                                  </code>{' '}
+                                  and{' '}
+                                  <code className="font-mono text-slate-700">
+                                    X-Unbak-Signature-256
+                                  </code>{' '}
+                                  headers.
+                                </>
+                              )}
                             </p>
                           </div>
                         )}
@@ -2539,7 +2593,9 @@ export function NotificationChannelsPanel({
                                               }
                                               className="min-w-0 flex-1 rounded-lg px-2.5 py-1.5 text-xs"
                                             >
-                                              <option value="">Select webhook_signing secret…</option>
+                                              <option value="">
+                                                Select webhook_signing secret…
+                                              </option>
                                               {webhookSigningSecrets.map((sec) => (
                                                 <option key={sec.id} value={sec.id}>
                                                   {sec.name} (v{sec.version})
@@ -2585,7 +2641,10 @@ export function NotificationChannelsPanel({
                                     )}
 
                                     {rowErr && (
-                                      <p role="alert" className="text-[11px] font-medium text-rose-700">
+                                      <p
+                                        role="alert"
+                                        className="text-[11px] font-medium text-rose-700"
+                                      >
                                         {rowErr}
                                       </p>
                                     )}
@@ -2667,8 +2726,8 @@ export function NotificationChannelsPanel({
                               <code className="font-mono">severity</code>,{' '}
                               <code className="font-mono">summary</code>,{' '}
                               <code className="font-mono">console_path</code>, and delivery
-                              metadata. Switch to <strong>Custom properties</strong> to map keys
-                              for PagerDuty, Opsgenie, or custom incident APIs.
+                              metadata. Switch to <strong>Custom properties</strong> to map keys for
+                              PagerDuty, Opsgenie, or custom incident APIs.
                             </p>
                           </div>
                         ) : (
@@ -2820,9 +2879,15 @@ export function NotificationChannelsPanel({
                               Live JSON preview
                             </span>
                             {showLiveJsonPreview ? (
-                              <ChevronDown className="h-3.5 w-3.5 text-slate-500" aria-hidden="true" />
+                              <ChevronDown
+                                className="h-3.5 w-3.5 text-slate-500"
+                                aria-hidden="true"
+                              />
                             ) : (
-                              <ChevronRight className="h-3.5 w-3.5 text-slate-500" aria-hidden="true" />
+                              <ChevronRight
+                                className="h-3.5 w-3.5 text-slate-500"
+                                aria-hidden="true"
+                              />
                             )}
                           </button>
                           {showLiveJsonPreview && (
@@ -2988,168 +3053,183 @@ export function NotificationChannelsPanel({
                   aria-invalid={fieldErrors.events ? true : undefined}
                   aria-describedby={fieldErrors.events ? 'notif-events-error' : undefined}
                 >
-              <legend className="text-xs font-semibold text-slate-700">Events</legend>
-              <div
-                className={`space-y-2 rounded-xl border bg-slate-50/60 p-3 ${
-                  fieldErrors.events
-                    ? 'border-rose-600 ring-2 ring-rose-600/20'
-                    : 'border-slate-200'
-                }`}
-              >
-                {PRIMARY_EVENT_OPTIONS.map((opt) => {
-                  const inputId = `notif-event-${opt.kind}`;
-                  return (
-                    <div key={opt.kind} className="flex items-start gap-2.5 select-none">
-                      <Checkbox
-                        id={inputId}
-                        checked={selectedEvents.includes(opt.kind)}
-                        onChange={() => toggleEvent(opt.kind)}
-                        className="mt-0.5"
-                      />
-                      <label htmlFor={inputId} className="min-w-0 cursor-pointer">
-                        <span className="block text-xs font-medium text-slate-900">
-                          {opt.label}
-                        </span>
-                        <span className="block text-[11px] text-slate-500">{opt.description}</span>
-                      </label>
-                    </div>
-                  );
-                })}
-
-                <InlineDisclosure open={showMoreEvents} onOpenChange={setShowMoreEvents}>
-                  {(disclosure) => (
-                    <>
-                      {disclosure.open && (
-                        <div {...disclosure.panelProps} className="space-y-2">
-                          {ADDITIONAL_EVENT_OPTIONS.map((opt) => {
-                            const inputId = `notif-event-${opt.kind}`;
-                            return (
-                              <div key={opt.kind} className="flex items-start gap-2.5 select-none">
-                                <Checkbox
-                                  id={inputId}
-                                  checked={selectedEvents.includes(opt.kind)}
-                                  onChange={() => toggleEvent(opt.kind)}
-                                  className="mt-0.5"
-                                />
-                                <label htmlFor={inputId} className="min-w-0 cursor-pointer">
-                                  <span className="block text-xs font-medium text-slate-900">
-                                    {opt.label}
-                                  </span>
-                                  <span className="block text-[11px] text-slate-500">
-                                    {opt.description}
-                                  </span>
-                                </label>
-                              </div>
-                            );
-                          })}
-                        </div>
-                      )}
-
-                      <button
-                        {...disclosure.triggerProps}
-                        type="button"
-                        onClick={disclosure.toggle}
-                        className="text-xs font-semibold text-indigo-700 hover:underline pt-1"
-                      >
-                        {disclosure.open ? 'Hide additional events' : 'Show more events…'}
-                      </button>
-                    </>
-                  )}
-                </InlineDisclosure>
-              </div>
-              <FieldError id="notif-events-error" error={fieldErrors.events} />
-            </fieldset>
-
-            <fieldset className="space-y-2">
-              <legend className="text-xs font-semibold text-slate-700">
-                Environments (optional)
-              </legend>
-              <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50/60 p-3">
-                {ENVIRONMENT_OPTIONS.map((opt) => {
-                  const inputId = `notif-env-${opt.value}`;
-                  return (
-                    <div key={opt.value} className="flex items-start gap-2.5 select-none">
-                      <Checkbox
-                        id={inputId}
-                        checked={selectedEnvironments.includes(opt.value)}
-                        onChange={() => toggleEnvironment(opt.value)}
-                        className="mt-0.5"
-                      />
-                      <label htmlFor={inputId} className="min-w-0 cursor-pointer">
-                        <span className="block text-xs font-medium text-slate-900">
-                          {opt.label}
-                        </span>
-                        <span className="block text-[11px] text-slate-500">{opt.description}</span>
-                      </label>
-                    </div>
-                  );
-                })}
-              </div>
-              <p className="text-[11px] text-slate-500">
-                Leave unchecked to deliver matching events across all environments.
-              </p>
-            </fieldset>
-
-            <fieldset className="space-y-2">
-              <legend className="text-xs font-semibold text-slate-700">Pipelines (optional)</legend>
-              {canReadCatalog ? (
-                <PickerQueryState
-                  isLoading={pipelinesQuery.isLoading}
-                  error={pipelinesQuery.error}
-                  isFetching={pipelinesQuery.isFetching}
-                  onRetry={() => void pipelinesQuery.refetch()}
-                  isEmpty={pipelines.length === 0}
-                  loadingLabel="Loading pipelines…"
-                  errorTitle="Could not load pipelines"
-                  emptyContent={
-                    <p className="rounded-xl border border-slate-200 bg-slate-50/60 px-3 py-2 text-xs text-slate-600">
-                      No pipelines configured yet. Leave empty to match all pipelines.
-                    </p>
-                  }
-                >
-                  <div className="max-h-36 overflow-y-auto space-y-2 rounded-xl border border-slate-200 bg-slate-50/60 p-3">
-                    {pipelines.map((pipeline) => {
-                      const inputId = `notif-pipeline-${pipeline.id}`;
+                  <legend className="text-xs font-semibold text-slate-700">Events</legend>
+                  <div
+                    className={`space-y-2 rounded-xl border bg-slate-50/60 p-3 ${
+                      fieldErrors.events
+                        ? 'border-rose-600 ring-2 ring-rose-600/20'
+                        : 'border-slate-200'
+                    }`}
+                  >
+                    {PRIMARY_EVENT_OPTIONS.map((opt) => {
+                      const inputId = `notif-event-${opt.kind}`;
                       return (
-                        <div key={pipeline.id} className="flex items-center gap-2.5 select-none">
+                        <div key={opt.kind} className="flex items-start gap-2.5 select-none">
                           <Checkbox
                             id={inputId}
-                            checked={selectedPipelineIds.includes(pipeline.id)}
-                            onChange={() => togglePipelineId(pipeline.id)}
+                            checked={selectedEvents.includes(opt.kind)}
+                            onChange={() => toggleEvent(opt.kind)}
+                            className="mt-0.5"
                           />
-                          <label
-                            htmlFor={inputId}
-                            className="min-w-0 flex-1 cursor-pointer text-xs font-medium text-slate-900 truncate"
+                          <label htmlFor={inputId} className="min-w-0 cursor-pointer">
+                            <span className="block text-xs font-medium text-slate-900">
+                              {opt.label}
+                            </span>
+                            <span className="block text-[11px] text-slate-500">
+                              {opt.description}
+                            </span>
+                          </label>
+                        </div>
+                      );
+                    })}
+
+                    <InlineDisclosure open={showMoreEvents} onOpenChange={setShowMoreEvents}>
+                      {(disclosure) => (
+                        <>
+                          {disclosure.open && (
+                            <div {...disclosure.panelProps} className="space-y-2">
+                              {ADDITIONAL_EVENT_OPTIONS.map((opt) => {
+                                const inputId = `notif-event-${opt.kind}`;
+                                return (
+                                  <div
+                                    key={opt.kind}
+                                    className="flex items-start gap-2.5 select-none"
+                                  >
+                                    <Checkbox
+                                      id={inputId}
+                                      checked={selectedEvents.includes(opt.kind)}
+                                      onChange={() => toggleEvent(opt.kind)}
+                                      className="mt-0.5"
+                                    />
+                                    <label htmlFor={inputId} className="min-w-0 cursor-pointer">
+                                      <span className="block text-xs font-medium text-slate-900">
+                                        {opt.label}
+                                      </span>
+                                      <span className="block text-[11px] text-slate-500">
+                                        {opt.description}
+                                      </span>
+                                    </label>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+
+                          <button
+                            {...disclosure.triggerProps}
+                            type="button"
+                            onClick={disclosure.toggle}
+                            className="text-xs font-semibold text-indigo-700 hover:underline pt-1"
                           >
-                            {pipeline.name}
+                            {disclosure.open ? 'Hide additional events' : 'Show more events…'}
+                          </button>
+                        </>
+                      )}
+                    </InlineDisclosure>
+                  </div>
+                  <FieldError id="notif-events-error" error={fieldErrors.events} />
+                </fieldset>
+
+                <fieldset className="space-y-2">
+                  <legend className="text-xs font-semibold text-slate-700">
+                    Environments (optional)
+                  </legend>
+                  <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50/60 p-3">
+                    {ENVIRONMENT_OPTIONS.map((opt) => {
+                      const inputId = `notif-env-${opt.value}`;
+                      return (
+                        <div key={opt.value} className="flex items-start gap-2.5 select-none">
+                          <Checkbox
+                            id={inputId}
+                            checked={selectedEnvironments.includes(opt.value)}
+                            onChange={() => toggleEnvironment(opt.value)}
+                            className="mt-0.5"
+                          />
+                          <label htmlFor={inputId} className="min-w-0 cursor-pointer">
+                            <span className="block text-xs font-medium text-slate-900">
+                              {opt.label}
+                            </span>
+                            <span className="block text-[11px] text-slate-500">
+                              {opt.description}
+                            </span>
                           </label>
                         </div>
                       );
                     })}
                   </div>
-                </PickerQueryState>
-              ) : (
-                <p className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600">
-                  Pipeline scope filtering requires{' '}
-                  <code className="font-mono text-[11px]">catalog:read</code> to browse pipelines.
-                </p>
-              )}
-              <p className="text-[11px] text-slate-500">
-                Leave empty to receive matching events from all pipelines.
-              </p>
-            </fieldset>
+                  <p className="text-[11px] text-slate-500">
+                    Leave unchecked to deliver matching events across all environments.
+                  </p>
+                </fieldset>
 
-            <label
-              htmlFor="notif-channel-enabled"
-              className="flex items-center gap-2 cursor-pointer select-none"
-            >
-              <Checkbox
-                id="notif-channel-enabled"
-                checked={enabled}
-                onChange={(ev) => setEnabled(ev.target.checked)}
-              />
-              <span className="text-xs font-medium text-slate-700">Enable channel immediately</span>
-            </label>
+                <fieldset className="space-y-2">
+                  <legend className="text-xs font-semibold text-slate-700">
+                    Pipelines (optional)
+                  </legend>
+                  {canReadCatalog ? (
+                    <PickerQueryState
+                      isLoading={pipelinesQuery.isLoading}
+                      error={pipelinesQuery.error}
+                      isFetching={pipelinesQuery.isFetching}
+                      onRetry={() => void pipelinesQuery.refetch()}
+                      isEmpty={pipelines.length === 0}
+                      loadingLabel="Loading pipelines…"
+                      errorTitle="Could not load pipelines"
+                      emptyContent={
+                        <p className="rounded-xl border border-slate-200 bg-slate-50/60 px-3 py-2 text-xs text-slate-600">
+                          No pipelines configured yet. Leave empty to match all pipelines.
+                        </p>
+                      }
+                    >
+                      <div className="max-h-36 overflow-y-auto space-y-2 rounded-xl border border-slate-200 bg-slate-50/60 p-3">
+                        {pipelines.map((pipeline) => {
+                          const inputId = `notif-pipeline-${pipeline.id}`;
+                          return (
+                            <div
+                              key={pipeline.id}
+                              className="flex items-center gap-2.5 select-none"
+                            >
+                              <Checkbox
+                                id={inputId}
+                                checked={selectedPipelineIds.includes(pipeline.id)}
+                                onChange={() => togglePipelineId(pipeline.id)}
+                              />
+                              <label
+                                htmlFor={inputId}
+                                className="min-w-0 flex-1 cursor-pointer text-xs font-medium text-slate-900 truncate"
+                              >
+                                {pipeline.name}
+                              </label>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </PickerQueryState>
+                  ) : (
+                    <p className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600">
+                      Pipeline scope filtering requires{' '}
+                      <code className="font-mono text-[11px]">catalog:read</code> to browse
+                      pipelines.
+                    </p>
+                  )}
+                  <p className="text-[11px] text-slate-500">
+                    Leave empty to receive matching events from all pipelines.
+                  </p>
+                </fieldset>
+
+                <label
+                  htmlFor="notif-channel-enabled"
+                  className="flex items-center gap-2 cursor-pointer select-none"
+                >
+                  <Checkbox
+                    id="notif-channel-enabled"
+                    checked={enabled}
+                    onChange={(ev) => setEnabled(ev.target.checked)}
+                  />
+                  <span className="text-xs font-medium text-slate-700">
+                    Enable channel immediately
+                  </span>
+                </label>
               </>
             )}
 

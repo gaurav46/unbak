@@ -5040,6 +5040,7 @@ describe('TransformPresetDrawer', () => {
     expect(within(dialog).queryByLabelText(/^consistent with$/i)).not.toBeInTheDocument();
     expect(updates.at(-1)?.transform_params?.consistent).toBe(false);
     expect(updates.at(-1)?.transform_params?.consistent_with).toBeUndefined();
+  });
 
   it('renders Manage all presets link pointing to /presets and invokes onManagePresets', async () => {
     const user = userEvent.setup();

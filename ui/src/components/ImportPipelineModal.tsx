@@ -32,10 +32,7 @@ const MAX_IMPORT_BYTES = 1024 * 1024; // 1 MiB
 const MAX_IMPORT_JSON_DEPTH = 32;
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
-function checkImportPayloadSafety(
-  value: unknown,
-  depth = 0,
-): 'forbidden_key' | 'max_depth' | null {
+function checkImportPayloadSafety(value: unknown, depth = 0): 'forbidden_key' | 'max_depth' | null {
   if (depth > MAX_IMPORT_JSON_DEPTH) return 'max_depth';
   if (value === null || typeof value !== 'object') return null;
   if (Array.isArray(value)) {
@@ -370,7 +367,12 @@ export function ImportPipelineModal({
       setSubmitError('Pipeline name is required.');
       return;
     }
-    if (!effectiveConnectionId || !effectiveSinkId || !effectivePolicyId || effectivePolicyVersion === null) {
+    if (
+      !effectiveConnectionId ||
+      !effectiveSinkId ||
+      !effectivePolicyId ||
+      effectivePolicyVersion === null
+    ) {
       setSubmitError('Select a valid source connection, target sink, and approved policy version.');
       return;
     }

@@ -9342,7 +9342,8 @@ export const handlers: HttpHandler[] = [
         consecutive_failures: existing?.consecutive_failures ?? 0,
         first_failure_at: existing?.first_failure_at ?? null,
         failure_warning_sent_at: existing?.failure_warning_sent_at ?? null,
-        auto_disabled_at: activateSchedule || !rawCron ? null : (existing?.auto_disabled_at ?? null),
+        auto_disabled_at:
+          activateSchedule || !rawCron ? null : (existing?.auto_disabled_at ?? null),
         auto_disable_reason:
           activateSchedule || !rawCron ? null : (existing?.auto_disable_reason ?? null),
         failure_warning_count:

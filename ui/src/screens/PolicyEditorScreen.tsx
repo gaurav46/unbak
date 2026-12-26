@@ -5017,9 +5017,11 @@ function TableRuleEditor({
       return;
     }
     if (ruleKind === 'when' && rowOverrideForbiddenSet.has(ruleAction)) {
-      setRuleError(
-        `\`${ruleAction}\` is blocked in lower-env for ${rowOverrideClassification ?? 'this'} column.`,
-      );
+      setRuleError({
+        field: 'column',
+        message: `\`${ruleAction}\` is blocked in lower-env for ${rowOverrideClassification ?? 'this'} column.`,
+      });
+      rowRuleColumnSelectRef.current?.focus();
       return;
     }
     setRuleError(null);

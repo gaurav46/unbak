@@ -1846,7 +1846,9 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
 
     // Live JSON preview reflects seeded custom properties
     const preview = within(formRegion).getByTestId('webhook-live-json-preview');
-    expect(preview.textContent).toContain('"title": "pqc_key_rotation_overdue: ML-KEM-768 rotation window exceeded"');
+    expect(preview.textContent).toContain(
+      '"title": "pqc_key_rotation_overdue: ML-KEM-768 rotation window exceeded"',
+    );
     expect(preview.textContent).toContain('"severity": "high"');
     expect(preview.textContent).toContain('"source_url": "/security-audit/pqc-keys/key_01"');
 
