@@ -166,19 +166,242 @@ fn create_private_spill_file(path: &Path) -> std::io::Result<File> {
     opts.open(path)
 }
 
+fn build_fence_keys_from_sorted(digests: &[KeyDigest]) -> Vec<KeyDigest> {
+    digests.iter().step_by(DIGESTS_PER_PAGE).copied().collect()
+}
+
+fn retain_fence_index_from_permit(
+    budget: &ByteBudget,
+    fence_keys: Vec<KeyDigest>,
+    held_permit: &mut Option<BudgetPermit>,
+    min_headroom: usize,
+) -> (Option<Vec<KeyDigest>>, Option<BudgetPermit>) {
+    let Some(index_bytes) = fence_keys.len().checked_mul(KEY_DIGEST_BYTES) else {
+        return (None, None);
+    };
+    let max_index_bytes = budget.capacity().saturating_sub(min_headroom);
+    let Some(permit) = held_permit.as_mut() else {
+        return (None, None);
+    };
+    let post_available = budget.available().saturating_add(permit.bytes());
+    if index_bytes == 0
+        || index_bytes > max_index_bytes
+        || index_bytes > permit.bytes()
+        || post_available < index_bytes.saturating_add(min_headroom)
+    {
+        return (None, None);
+    }
+    match permit.split(index_bytes) {
+        Ok(fence_permit) => (Some(fence_keys), Some(fence_permit)),
+        Err(_) => (None, None),
+    }
+}
+
+fn dedup_pending_digests(
+    pending: &mut [(KeyDigest, usize)],
+) -> (Vec<KeyDigest>, Vec<(usize, usize)>) {
+    pending.sort_unstable_by_key(|a| a.0);
+    let mut unique_digests = Vec::new();
+    let mut unique_spans = Vec::new();
+    let mut cursor = 0usize;
+    while cursor < pending.len() {
+        let digest = pending[cursor].0;
+        let mut end = cursor + 1;
+        while end < pending.len() && pending[end].0 == digest {
+            end += 1;
+        }
+        unique_digests.push(digest);
+        unique_spans.push((cursor, end));
+        cursor = end;
+    }
+    (unique_digests, unique_spans)
+}
+
+struct IndexedSpillView<'a> {
+    file: &'a PositionalFile,
+    count: u64,
+    fence_index: Option<&'a [KeyDigest]>,
+    page_reads: &'a AtomicU64,
+}
+
+fn read_and_search_page(
+    view: &IndexedSpillView<'_>,
+    page_idx: usize,
+    page_buf: &mut [u8; SPILL_PAGE_BYTES],
+    sorted_unique: &[KeyDigest],
+    matched: &mut [bool],
+    candidates: &[usize],
+) -> std::io::Result<usize> {
+    if candidates.is_empty() {
+        return Ok(0);
+    }
+    let digests_per_page_u64 = u64::try_from(DIGESTS_PER_PAGE).unwrap_or(128);
+    let digest_bytes_u64 = u64::try_from(KEY_DIGEST_BYTES).unwrap_or(32);
+
+    let page_idx_u64 = u64::try_from(page_idx)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "page index overflow"))?;
+    let page_start_record = page_idx_u64
+        .checked_mul(digests_per_page_u64)
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "page record offset overflow",
+            )
+        })?;
+    let records_in_page_u64 = view
+        .count
+        .saturating_sub(page_start_record)
+        .min(digests_per_page_u64);
+    let records_in_page = usize::try_from(records_in_page_u64).unwrap_or(0);
+    if records_in_page == 0 {
+        return Ok(0);
+    }
+    let bytes_to_read = records_in_page
+        .checked_mul(KEY_DIGEST_BYTES)
+        .ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "page byte length overflow")
+        })?;
+    let byte_offset = page_start_record
+        .checked_mul(digest_bytes_u64)
+        .ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "page byte offset overflow")
+        })?;
+    let page_slice = page_buf.get_mut(..bytes_to_read).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "page buffer slice overflow",
+        )
+    })?;
+    view.file.read_exact_at(byte_offset, page_slice)?;
+    view.page_reads.fetch_add(1, Ordering::Relaxed);
+
+    let mut newly_matched = 0usize;
+    for &idx in candidates {
+        if let Some(digest) = sorted_unique.get(idx)
+            && binary_search_page(page_slice, records_in_page, digest)
+            && let Some(slot) = matched.get_mut(idx)
+            && !*slot
+        {
+            *slot = true;
+            newly_matched = newly_matched.saturating_add(1);
+        }
+    }
+    Ok(newly_matched)
+}
+
+fn lookup_sorted_unique_digests(
+    view: &IndexedSpillView<'_>,
+    sorted_unique: &[KeyDigest],
+    matched: &mut [bool],
+) -> std::io::Result<usize> {
+    if view.count == 0 || sorted_unique.is_empty() {
+        return Ok(0);
+    }
+
+    let mut newly_matched = 0usize;
+    if let Some(fence_keys) = view.fence_index {
+        let mut page_buf = [0_u8; SPILL_PAGE_BYTES];
+        let mut current_page: Option<usize> = None;
+        let mut page_candidates: Vec<usize> = Vec::new();
+
+        for (idx, digest) in sorted_unique.iter().enumerate() {
+            if matched.get(idx).copied().unwrap_or(true) {
+                continue;
+            }
+            let pos = fence_keys.partition_point(|k| k <= digest);
+            if pos == 0 {
+                continue;
+            }
+            let page_idx = pos - 1;
+            if fence_keys.get(page_idx) == Some(digest) {
+                if let Some(slot) = matched.get_mut(idx) {
+                    *slot = true;
+                }
+                newly_matched = newly_matched.saturating_add(1);
+                continue;
+            }
+            if current_page != Some(page_idx) {
+                if let Some(prev_page) = current_page {
+                    newly_matched = newly_matched.saturating_add(read_and_search_page(
+                        view,
+                        prev_page,
+                        &mut page_buf,
+                        sorted_unique,
+                        matched,
+                        &page_candidates,
+                    )?);
+                    page_candidates.clear();
+                }
+                current_page = Some(page_idx);
+            }
+            page_candidates.push(idx);
+        }
+
+        if let Some(last_page) = current_page {
+            newly_matched = newly_matched.saturating_add(read_and_search_page(
+                view,
+                last_page,
+                &mut page_buf,
+                sorted_unique,
+                matched,
+                &page_candidates,
+            )?);
+        }
+        return Ok(newly_matched);
+    }
+
+    // Unindexed fallback (e.g. tiny ByteBudget): run lock-free positional binary search per
+    // unresolved unique digest.
+    for (idx, digest) in sorted_unique.iter().enumerate() {
+        if matched.get(idx).copied().unwrap_or(true) {
+            continue;
+        }
+        if positional_binary_search(view.file, view.count, digest)? {
+            if let Some(slot) = matched.get_mut(idx) {
+                *slot = true;
+            }
+            newly_matched = newly_matched.saturating_add(1);
+        }
+    }
+    Ok(newly_matched)
+}
+
 /// On-disk sorted, deduplicated fixed-width 32-byte keyed-HMAC digest chunk enabling O(log N)
-/// lock-free positional binary search with zero plaintext PK/FK values on disk (ADR 0008).
+/// lock-free positional binary search and page-coalesced indexed lookups with zero plaintext
+/// PK/FK values on disk (ADR 0008).
 #[derive(Debug)]
 struct SpillChunk {
     path: PathBuf,
     file: Arc<PositionalFile>,
     count: u64,
+    min_digest: Option<KeyDigest>,
+    max_digest: Option<KeyDigest>,
+    fence_index: Option<Arc<Vec<KeyDigest>>>,
+    fence_permit: Option<BudgetPermit>,
+    page_reads: Arc<AtomicU64>,
+}
+
+/// Lightweight lock-free reader snapshot of a [`SpillChunk`] without holding its [`BudgetPermit`].
+struct SpillChunkSnapshot {
+    file: Arc<PositionalFile>,
+    count: u64,
+    min_digest: Option<KeyDigest>,
+    max_digest: Option<KeyDigest>,
+    fence_index: Option<Arc<Vec<KeyDigest>>>,
+    page_reads: Arc<AtomicU64>,
 }
 
 impl SpillChunk {
-    fn write_sorted(path: PathBuf, digests: &mut Vec<KeyDigest>) -> std::io::Result<Self> {
+    fn write_sorted(
+        path: PathBuf,
+        digests: &mut Vec<KeyDigest>,
+    ) -> std::io::Result<(Self, Vec<KeyDigest>)> {
         digests.sort_unstable();
         digests.dedup();
+
+        let min_digest = digests.first().copied();
+        let max_digest = digests.last().copied();
+        let fence_keys = build_fence_keys_from_sorted(digests);
 
         let file = create_private_spill_file(&path)?;
         let mut writer = BufWriter::new(file);
@@ -204,15 +427,30 @@ impl SpillChunk {
             }
         };
 
-        Ok(Self {
-            path,
-            file: read_file,
-            count: u64::try_from(digests.len()).unwrap_or(0),
-        })
+        Ok((
+            Self {
+                path,
+                file: read_file,
+                count: u64::try_from(digests.len()).unwrap_or(0),
+                min_digest,
+                max_digest,
+                fence_index: None,
+                fence_permit: None,
+                page_reads: Arc::new(AtomicU64::new(0)),
+            },
+            fence_keys,
+        ))
     }
 
-    fn contains(&self, target: &KeyDigest) -> std::io::Result<bool> {
-        positional_binary_search(&self.file, self.count, target)
+    fn snapshot(&self) -> SpillChunkSnapshot {
+        SpillChunkSnapshot {
+            file: Arc::clone(&self.file),
+            count: self.count,
+            min_digest: self.min_digest,
+            max_digest: self.max_digest,
+            fence_index: self.fence_index.clone(),
+            page_reads: Arc::clone(&self.page_reads),
+        }
     }
 }
 
@@ -232,114 +470,32 @@ impl SealedSpilledFile {
             return Ok(results);
         }
 
-        if let Some(ref fence_keys) = self.fence_index {
-            let mut pending: Vec<(usize, usize, KeyDigest)> = Vec::new();
-            for (row_idx, opt_digest) in hashed.iter().enumerate() {
-                let Some(digest) = opt_digest else {
-                    continue;
-                };
-                let pos = fence_keys.partition_point(|k| k <= digest);
-                if pos == 0 {
-                    continue;
-                }
-                let page_idx = pos - 1;
-                if fence_keys.get(page_idx) == Some(digest) {
-                    results[row_idx] = true;
-                    continue;
-                }
-                pending.push((page_idx, row_idx, *digest));
-            }
-
-            pending.sort_unstable_by_key(|(page_idx, _, _)| *page_idx);
-
-            let mut page_buf = [0_u8; SPILL_PAGE_BYTES];
-            let digests_per_page_u64 = u64::try_from(DIGESTS_PER_PAGE).unwrap_or(128);
-            let digest_bytes_u64 = u64::try_from(KEY_DIGEST_BYTES).unwrap_or(32);
-
-            let mut cursor = 0usize;
-            while cursor < pending.len() {
-                let page_idx = pending[cursor].0;
-                let mut end = cursor + 1;
-                while end < pending.len() && pending[end].0 == page_idx {
-                    end += 1;
-                }
-
-                let page_idx_u64 = u64::try_from(page_idx).map_err(|_| {
-                    std::io::Error::new(std::io::ErrorKind::InvalidData, "page index overflow")
-                })?;
-                let page_start_record =
-                    page_idx_u64
-                        .checked_mul(digests_per_page_u64)
-                        .ok_or_else(|| {
-                            std::io::Error::new(
-                                std::io::ErrorKind::InvalidData,
-                                "page record offset overflow",
-                            )
-                        })?;
-                let records_in_page_u64 = self
-                    .count
-                    .saturating_sub(page_start_record)
-                    .min(digests_per_page_u64);
-                let records_in_page = usize::try_from(records_in_page_u64).unwrap_or(0);
-                if records_in_page > 0 {
-                    let bytes_to_read =
-                        records_in_page
-                            .checked_mul(KEY_DIGEST_BYTES)
-                            .ok_or_else(|| {
-                                std::io::Error::new(
-                                    std::io::ErrorKind::InvalidData,
-                                    "page byte length overflow",
-                                )
-                            })?;
-                    let byte_offset =
-                        page_start_record
-                            .checked_mul(digest_bytes_u64)
-                            .ok_or_else(|| {
-                                std::io::Error::new(
-                                    std::io::ErrorKind::InvalidData,
-                                    "page byte offset overflow",
-                                )
-                            })?;
-                    self.file
-                        .read_exact_at(byte_offset, &mut page_buf[..bytes_to_read])?;
-                    self.page_reads.fetch_add(1, Ordering::Relaxed);
-
-                    for &(_, row_idx, ref digest) in &pending[cursor..end] {
-                        if binary_search_page(&page_buf[..bytes_to_read], records_in_page, digest) {
-                            results[row_idx] = true;
-                        }
-                    }
-                }
-
-                cursor = end;
-            }
-            return Ok(results);
-        }
-
-        // Unindexed fallback (e.g. tiny ByteBudget): deduplicate queries within the batch and
-        // run lock-free positional binary search on the single merged file.
         let mut pending: Vec<(KeyDigest, usize)> = Vec::new();
         for (row_idx, opt_digest) in hashed.iter().enumerate() {
             if let Some(digest) = opt_digest {
                 pending.push((*digest, row_idx));
             }
         }
-        pending.sort_unstable_by_key(|a| a.0);
+        if pending.is_empty() {
+            return Ok(results);
+        }
 
-        let mut cursor = 0usize;
-        while cursor < pending.len() {
-            let digest = pending[cursor].0;
-            let mut end = cursor + 1;
-            while end < pending.len() && pending[end].0 == digest {
-                end += 1;
-            }
-            let found = positional_binary_search(&self.file, self.count, &digest)?;
-            if found {
-                for &(_, row_idx) in &pending[cursor..end] {
+        let (unique_digests, unique_spans) = dedup_pending_digests(&mut pending);
+        let mut unique_matched = vec![false; unique_digests.len()];
+        let view = IndexedSpillView {
+            file: &self.file,
+            count: self.count,
+            fence_index: self.fence_index.as_deref(),
+            page_reads: &self.page_reads,
+        };
+        let _ = lookup_sorted_unique_digests(&view, &unique_digests, &mut unique_matched)?;
+
+        for (matched, (start, end)) in unique_matched.into_iter().zip(unique_spans) {
+            if matched {
+                for &(_, row_idx) in &pending[start..end] {
                     results[row_idx] = true;
                 }
             }
-            cursor = end;
         }
         Ok(results)
     }
@@ -369,7 +525,7 @@ impl SealedKeySet {
 struct MutableBucket {
     in_memory: HashSet<KeyDigest>,
     permit: Option<BudgetPermit>,
-    spilled: Vec<Arc<SpillChunk>>,
+    spilled: Vec<SpillChunk>,
     spilling_in_flight: Vec<(u64, Arc<HashSet<KeyDigest>>)>,
 }
 
@@ -904,8 +1060,9 @@ impl KeptKeyStore {
             .map_err(|_| Error::bug("kept-key store lock poisoned"))?;
 
         match write_result {
-            Ok(chunk) => {
+            Ok((mut chunk, fence_keys)) => {
                 let mut removed_arc = None;
+                let mut remaining_permit = held_permit;
                 if let Some(BucketState::Mutable(bucket)) = guard.buckets.get_mut(bucket_id) {
                     if let Some(pos) = bucket
                         .spilling_in_flight
@@ -914,12 +1071,27 @@ impl KeptKeyStore {
                     {
                         removed_arc = Some(bucket.spilling_in_flight.swap_remove(pos).1);
                     }
-                    bucket.spilled.push(Arc::new(chunk));
+                    // Keep at least 75% of the budget free for in-memory buffering so unsealed
+                    // chunk fence indexes never shrink the write buffer into tiny 1-key files.
+                    let unsealed_headroom = self
+                        .budget
+                        .capacity()
+                        .saturating_sub(self.budget.capacity() / 4)
+                        .max(KEY_DIGEST_BYTES);
+                    let (fence_index, fence_permit) = retain_fence_index_from_permit(
+                        &self.budget,
+                        fence_keys,
+                        &mut remaining_permit,
+                        unsealed_headroom,
+                    );
+                    chunk.fence_index = fence_index.map(Arc::new);
+                    chunk.fence_permit = fence_permit;
+                    bucket.spilled.push(chunk);
                 }
                 guard.spill_count = guard.spill_count.saturating_add(1);
                 drop(removed_arc);
                 drop(detached);
-                drop(held_permit);
+                drop(remaining_permit);
                 guard.active_spills = guard.active_spills.saturating_sub(1);
                 self.spill_done.notify_all();
                 Ok(())
@@ -994,7 +1166,7 @@ impl KeptKeyStore {
             .map_err(|_| Error::bug("kept-key store lock poisoned"))?;
 
         match write_result {
-            Ok(chunk) => {
+            Ok((chunk, fence_keys)) => {
                 let mut old_permit = None;
                 let mut old_sealed = None;
                 if let Some(BucketState::Sealed {
@@ -1003,15 +1175,22 @@ impl KeptKeyStore {
                     spilling,
                 }) = guard.buckets.get_mut(bucket_id)
                 {
+                    old_permit = permit.take();
+                    let (fence_index, fence_permit) = retain_fence_index_from_permit(
+                        &self.budget,
+                        fence_keys,
+                        &mut old_permit,
+                        KEY_DIGEST_BYTES,
+                    );
                     let replacement = Arc::new(SealedKeySet::Spilled(SealedSpilledFile {
                         path: chunk.path,
                         file: chunk.file,
                         count: chunk.count,
-                        fence_index: None,
+                        fence_index,
                         page_reads: AtomicU64::new(0),
                     }));
                     old_sealed = Some(std::mem::replace(sealed, replacement));
-                    old_permit = permit.take();
+                    *permit = fence_permit;
                     *spilling = false;
                 }
                 guard.spill_count = guard.spill_count.saturating_add(1);
@@ -1151,11 +1330,16 @@ impl KeptKeyStore {
                 return Err(Error::bug("expected single spill chunk"));
             };
             let count = chunk.count;
-            let path = chunk.path.clone();
-            let file = Arc::clone(&chunk.file);
-            drop(chunk);
+            let path = chunk.path;
+            let file = chunk.file;
+            let existing_fence = chunk
+                .fence_index
+                .map(|arc| Arc::try_unwrap(arc).unwrap_or_else(|shared| (*shared).clone()));
+            let existing_permit = chunk.fence_permit;
 
             let sealed_state = if count == 0 {
+                drop(existing_fence);
+                drop(existing_permit);
                 let _ = fs::remove_file(&path);
                 BucketState::Sealed {
                     sealed: Arc::new(SealedKeySet::Empty),
@@ -1163,7 +1347,14 @@ impl KeptKeyStore {
                     spilling: false,
                 }
             } else {
-                let (fence_index, index_permit) = build_fence_index(&self.budget, &file, count)?;
+                let (fence_index, index_permit) = match (existing_fence, existing_permit) {
+                    (Some(fence), Some(permit)) => (Some(fence), Some(permit)),
+                    (fence, permit) => {
+                        drop(fence);
+                        drop(permit);
+                        build_fence_index(&self.budget, &file, count)?
+                    }
+                };
                 BucketState::Sealed {
                     sealed: Arc::new(SealedKeySet::Spilled(SealedSpilledFile {
                         path,
@@ -1333,7 +1524,7 @@ impl KeptKeyStore {
             Sealed(Arc<SealedKeySet>),
             Unsealed {
                 results: Vec<bool>,
-                chunks: Vec<Arc<SpillChunk>>,
+                chunks: Vec<SpillChunkSnapshot>,
             },
         }
 
@@ -1367,7 +1558,7 @@ impl KeptKeyStore {
                             }
                         }
                         let chunks = if any_unresolved && !bucket.spilled.is_empty() {
-                            bucket.spilled.clone()
+                            bucket.spilled.iter().map(SpillChunk::snapshot).collect()
                         } else {
                             Vec::new()
                         };
@@ -1392,22 +1583,60 @@ impl KeptKeyStore {
                 if chunks.is_empty() {
                     return Ok(results);
                 }
-                for (idx, opt_digest) in hashed.iter().enumerate() {
-                    if results[idx] {
+                let mut pending: Vec<(KeyDigest, usize)> = Vec::new();
+                for (row_idx, opt_digest) in hashed.iter().enumerate() {
+                    if results[row_idx] {
                         continue;
                     }
-                    let Some(digest) = opt_digest else {
+                    if let Some(digest) = opt_digest {
+                        pending.push((*digest, row_idx));
+                    }
+                }
+                if pending.is_empty() {
+                    return Ok(results);
+                }
+
+                let (unique_digests, unique_spans) = dedup_pending_digests(&mut pending);
+                let mut unique_matched = vec![false; unique_digests.len()];
+                let mut remaining_unresolved = unique_digests.len();
+
+                for chunk in &chunks {
+                    if remaining_unresolved == 0 {
+                        break;
+                    }
+                    let (Some(min_digest), Some(max_digest)) = (chunk.min_digest, chunk.max_digest)
+                    else {
                         continue;
                     };
-                    for chunk in &chunks {
-                        if chunk.contains(digest).map_err(|err| {
-                            Error::transient(
-                                "kept_key_spill_read",
-                                format!("spill lookup failed: {err}"),
-                            )
-                        })? {
-                            results[idx] = true;
-                            break;
+                    let lo = unique_digests.partition_point(|d| d < &min_digest);
+                    let hi = unique_digests.partition_point(|d| d <= &max_digest);
+                    if lo >= hi {
+                        continue;
+                    }
+                    let view = IndexedSpillView {
+                        file: &chunk.file,
+                        count: chunk.count,
+                        fence_index: chunk.fence_index.as_deref().map(Vec::as_slice),
+                        page_reads: &chunk.page_reads,
+                    };
+                    let newly_matched = lookup_sorted_unique_digests(
+                        &view,
+                        &unique_digests[lo..hi],
+                        &mut unique_matched[lo..hi],
+                    )
+                    .map_err(|err| {
+                        Error::transient(
+                            "kept_key_spill_read",
+                            format!("spill lookup failed: {err}"),
+                        )
+                    })?;
+                    remaining_unresolved = remaining_unresolved.saturating_sub(newly_matched);
+                }
+
+                for (matched, (start, end)) in unique_matched.into_iter().zip(unique_spans) {
+                    if matched {
+                        for &(_, row_idx) in &pending[start..end] {
+                            results[row_idx] = true;
                         }
                     }
                 }
@@ -1509,11 +1738,19 @@ fn detach_spill_victim(
         });
     }
 
-    // 3. Last resort: drop the largest sealed fence-key index to reclaim budget permits.
-    let target_fence = inner
-        .buckets
-        .iter()
-        .filter_map(|(k, state)| match state {
+    // 3. Last resort: drop the largest fence-key index across sealed spilled buckets and
+    // unsealed spill chunks to reclaim budget permits.
+    enum FenceVictim {
+        Sealed(KeySetId),
+        UnsealedChunk {
+            bucket_id: KeySetId,
+            chunk_idx: usize,
+        },
+    }
+
+    let mut target_fence: Option<(FenceVictim, usize)> = None;
+    for (k, state) in &inner.buckets {
+        match state {
             BucketState::Sealed {
                 sealed,
                 permit: Some(permit),
@@ -1526,30 +1763,69 @@ fn detach_spill_victim(
                 })
             ) =>
             {
-                Some((k, permit.bytes()))
+                let bytes = permit.bytes();
+                if target_fence.as_ref().is_none_or(|(_, best)| bytes > *best) {
+                    target_fence = Some((FenceVictim::Sealed(k.clone()), bytes));
+                }
             }
-            _ => None,
-        })
-        .max_by_key(|(_, bytes)| *bytes)
-        .map(|(k, _)| k.clone());
+            BucketState::Mutable(bucket) => {
+                for (chunk_idx, chunk) in bucket.spilled.iter().enumerate() {
+                    if chunk.fence_index.is_some()
+                        && let Some(ref permit) = chunk.fence_permit
+                    {
+                        let bytes = permit.bytes();
+                        if target_fence.as_ref().is_none_or(|(_, best)| bytes > *best) {
+                            target_fence = Some((
+                                FenceVictim::UnsealedChunk {
+                                    bucket_id: k.clone(),
+                                    chunk_idx,
+                                },
+                                bytes,
+                            ));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 
-    if let Some(bucket_id) = target_fence {
-        let Some(BucketState::Sealed { sealed, permit, .. }) = inner.buckets.get_mut(&bucket_id)
-        else {
-            return Err(Error::bug("selected sealed fence bucket missing"));
-        };
-        let SealedKeySet::Spilled(ref spilled) = *sealed.as_ref() else {
-            return Err(Error::bug("expected spilled sealed bucket"));
-        };
-        *sealed = Arc::new(SealedKeySet::Spilled(SealedSpilledFile {
-            path: spilled.path.clone(),
-            file: Arc::clone(&spilled.file),
-            count: spilled.count,
-            fence_index: None,
-            page_reads: AtomicU64::new(spilled.page_reads.load(Ordering::Relaxed)),
-        }));
-        let _ = permit.take();
-        return Ok(SpillAction::FenceDropped);
+    if let Some((victim, _)) = target_fence {
+        match victim {
+            FenceVictim::Sealed(bucket_id) => {
+                let Some(BucketState::Sealed { sealed, permit, .. }) =
+                    inner.buckets.get_mut(&bucket_id)
+                else {
+                    return Err(Error::bug("selected sealed fence bucket missing"));
+                };
+                let SealedKeySet::Spilled(ref spilled) = *sealed.as_ref() else {
+                    return Err(Error::bug("expected spilled sealed bucket"));
+                };
+                *sealed = Arc::new(SealedKeySet::Spilled(SealedSpilledFile {
+                    path: spilled.path.clone(),
+                    file: Arc::clone(&spilled.file),
+                    count: spilled.count,
+                    fence_index: None,
+                    page_reads: AtomicU64::new(spilled.page_reads.load(Ordering::Relaxed)),
+                }));
+                let _ = permit.take();
+                return Ok(SpillAction::FenceDropped);
+            }
+            FenceVictim::UnsealedChunk {
+                bucket_id,
+                chunk_idx,
+            } => {
+                let Some(BucketState::Mutable(bucket)) = inner.buckets.get_mut(&bucket_id) else {
+                    return Err(Error::bug("selected unsealed fence bucket missing"));
+                };
+                let Some(chunk) = bucket.spilled.get_mut(chunk_idx) else {
+                    return Err(Error::bug("selected unsealed fence chunk missing"));
+                };
+                chunk.fence_index = None;
+                chunk.fence_permit = None;
+                return Ok(SpillAction::FenceDropped);
+            }
+        }
     }
 
     if inner.active_spills > 0 {
@@ -4013,6 +4289,352 @@ mod tests {
                     .expect("contains b"),
                 vec![true, true, false]
             );
+        }
+        assert_eq!(budget.stats().in_use, 0);
+    }
+
+    #[test]
+    fn evicted_sealed_bucket_retains_fence_index_and_coalesces_page_reads() {
+        let budget = Arc::new(ByteBudget::new(512 * KEY_DIGEST_BYTES).expect("16 KiB budget"));
+        {
+            let store = KeptKeyStore::with_budget(Arc::clone(&budget), std::env::temp_dir())
+                .expect("store");
+            let ks_a = KeySetId {
+                source_table: TableId::new("dbo", "evicted_parents"),
+                columns: vec!["id".to_owned()],
+            };
+            let ks_b = KeySetId {
+                source_table: TableId::new("dbo", "pressure_parents"),
+                columns: vec!["id".to_owned()],
+            };
+
+            let keys_a: Vec<Vec<u8>> = (0..512)
+                .map(|i| format!("EVICT-A-{i:06}").into_bytes())
+                .collect();
+            store.insert_batch(&ks_a, keys_a).expect("insert a");
+            assert_eq!(store.spill_count(), 0);
+            store.seal_key_set(&ks_a).expect("seal a");
+
+            // Inserting into ks_b forces complete_sealed_spill on ks_a.
+            let keys_b: Vec<Vec<u8>> = (0..16)
+                .map(|i| format!("EVICT-B-{i:06}").into_bytes())
+                .collect();
+            store.insert_batch(&ks_b, keys_b).expect("insert b");
+            assert_eq!(store.spill_count(), 1);
+
+            let expected_pages = 512_usize.div_ceil(DIGESTS_PER_PAGE); // 4 pages
+            let (fence_len, reads_before) =
+                sealed_spilled_stats(&store, &ks_a).expect("evicted sealed spilled stats");
+            assert_eq!(
+                fence_len,
+                Some(expected_pages),
+                "evicted sealed bucket must retain its sparse 4 KiB fence index"
+            );
+            assert_eq!(reads_before, 0);
+            // Only ks_a's 128B fence index + ks_b's 16*32B in-memory keys should be budgeted.
+            assert_eq!(
+                budget.stats().in_use,
+                expected_pages * KEY_DIGEST_BYTES + 16 * KEY_DIGEST_BYTES,
+                "evicting sealed bucket must release >99% of its old permit"
+            );
+
+            // Query all 512 present + 100 absent + None in one batch: bounded by expected_pages.
+            let mut lookups: Vec<Option<Vec<u8>>> = (0..612)
+                .map(|i| Some(format!("EVICT-A-{i:06}").into_bytes()))
+                .collect();
+            lookups.push(None);
+            let matched = store
+                .contains_batch(&ks_a, &lookups)
+                .expect("contains_batch");
+            assert_eq!(matched.len(), 613);
+            assert!(matched[..512].iter().all(|&b| b));
+            assert!(matched[512..].iter().all(|&b| !b));
+
+            let (_, reads_after) =
+                sealed_spilled_stats(&store, &ks_a).expect("evicted sealed spilled stats");
+            assert!(
+                reads_after > 0,
+                "expected indexed page reads to be recorded"
+            );
+            assert!(
+                reads_after <= expected_pages as u64,
+                "evicted sealed lookup across {expected_pages} pages issued {reads_after} reads"
+            );
+
+            // Repeated single-key lookup issues at most 1 page read.
+            let repeated = vec![Some(b"EVICT-A-000250".to_vec()); 32];
+            let rep_matched = store
+                .contains_batch(&ks_a, &repeated)
+                .expect("repeated contains_batch");
+            assert!(rep_matched.iter().all(|&b| b));
+            let (_, reads_after_rep) =
+                sealed_spilled_stats(&store, &ks_a).expect("evicted sealed spilled stats");
+            assert!(
+                reads_after_rep - reads_after <= 1,
+                "repeated lookup issued {} reads",
+                reads_after_rep - reads_after
+            );
+        }
+        assert_eq!(budget.stats().in_use, 0);
+
+        // Minimal 32B budget: evicted sealed bucket cannot keep a fence index due to headroom rule
+        // and must fall back cleanly to binary search with identical membership semantics.
+        let tiny_budget = Arc::new(ByteBudget::new(KEY_DIGEST_BYTES).expect("32B budget"));
+        {
+            let store = KeptKeyStore::with_budget(Arc::clone(&tiny_budget), std::env::temp_dir())
+                .expect("tiny store");
+            let ks_a = KeySetId {
+                source_table: TableId::new("dbo", "tiny_a"),
+                columns: vec!["id".to_owned()],
+            };
+            let ks_b = KeySetId {
+                source_table: TableId::new("dbo", "tiny_b"),
+                columns: vec!["id".to_owned()],
+            };
+            store
+                .insert_batch(&ks_a, vec![b"ONLY-1".to_vec()])
+                .expect("insert tiny a");
+            store.seal_key_set(&ks_a).expect("seal tiny a");
+            store
+                .insert_batch(&ks_b, vec![b"ONLY-2".to_vec()])
+                .expect("insert tiny b");
+
+            let (fence_len, _) =
+                sealed_spilled_stats(&store, &ks_a).expect("tiny evicted sealed stats");
+            assert_eq!(
+                fence_len, None,
+                "32B budget must omit fence index to preserve one-digest headroom"
+            );
+            assert_eq!(
+                store
+                    .contains_batch(
+                        &ks_a,
+                        &[Some(b"ONLY-1".to_vec()), Some(b"MISS".to_vec()), None]
+                    )
+                    .expect("tiny contains a"),
+                vec![true, false, false]
+            );
+        }
+        assert_eq!(tiny_budget.stats().in_use, 0);
+    }
+
+    #[test]
+    fn unsealed_spilled_batch_lookup_deduplicates_prunes_chunks_and_coalesces_pages() {
+        let budget = Arc::new(ByteBudget::new(4096).expect("4 KiB budget"));
+        {
+            let store = KeptKeyStore::with_budget(Arc::clone(&budget), std::env::temp_dir())
+                .expect("store");
+            let key_set = KeySetId {
+                source_table: TableId::new("dbo", "unsealed_orders"),
+                columns: vec!["order_id".to_owned()],
+            };
+
+            let keys: Vec<Vec<u8>> = (0..500)
+                .map(|i| format!("UNSEALED-{i:06}").into_bytes())
+                .collect();
+            store.insert_batch(&key_set, keys).expect("insert");
+
+            // Snapshot unsealed chunk metadata before any reads.
+            struct ChunkStats {
+                fence_len: Option<usize>,
+                min_digest: Option<KeyDigest>,
+                max_digest: Option<KeyDigest>,
+                page_reads: u64,
+            }
+            let chunk_snapshot = |store: &KeptKeyStore| -> Vec<ChunkStats> {
+                let guard = store.inner.lock().expect("lock");
+                let Some(BucketState::Mutable(bucket)) = guard.buckets.get(&key_set) else {
+                    panic!("expected mutable bucket");
+                };
+                bucket
+                    .spilled
+                    .iter()
+                    .map(|c| ChunkStats {
+                        fence_len: c.fence_index.as_ref().map(|f| f.len()),
+                        min_digest: c.min_digest,
+                        max_digest: c.max_digest,
+                        page_reads: c.page_reads.load(Ordering::Relaxed),
+                    })
+                    .collect()
+            };
+
+            let before = chunk_snapshot(&store);
+            assert!(
+                before.len() >= 3,
+                "expected multiple unsealed spill chunks, got {}",
+                before.len()
+            );
+            let mut total_pages = 0u64;
+            for stats in &before {
+                let pages = stats
+                    .fence_len
+                    .expect("unsealed chunk must retain fence index");
+                total_pages += pages as u64;
+                assert!(stats.min_digest.is_some() && stats.max_digest.is_some());
+                assert!(stats.min_digest <= stats.max_digest);
+                assert_eq!(stats.page_reads, 0);
+            }
+
+            // Query all 500 present keys + duplicates + absent keys + None in one batch.
+            let mut lookups: Vec<Option<Vec<u8>>> = (0..600)
+                .map(|i| Some(format!("UNSEALED-{i:06}").into_bytes()))
+                .collect();
+            for _ in 0..32 {
+                lookups.push(Some(b"UNSEALED-000010".to_vec()));
+                lookups.push(Some(b"UNSEALED-999999".to_vec()));
+                lookups.push(None);
+            }
+            let matched = store
+                .contains_batch(&key_set, &lookups)
+                .expect("unsealed contains_batch");
+            assert!(matched[..500].iter().all(|&b| b));
+            assert!(matched[500..600].iter().all(|&b| !b));
+            for triple in matched[600..].as_chunks::<3>().0 {
+                assert_eq!(triple, &[true, false, false]);
+            }
+
+            let after_batch = chunk_snapshot(&store);
+            let total_reads_after_batch: u64 = after_batch.iter().map(|c| c.page_reads).sum();
+            assert!(
+                total_reads_after_batch > 0,
+                "expected page-coalesced reads on unsealed spilled chunks"
+            );
+            assert!(
+                total_reads_after_batch <= total_pages,
+                "coalesced unsealed batch issued {total_reads_after_batch} reads across {total_pages} total pages"
+            );
+
+            // Out-of-range digests must be pruned by [min_digest, max_digest] with zero disk reads.
+            let min_all = before
+                .iter()
+                .filter_map(|c| c.min_digest)
+                .min()
+                .expect("min digest across chunks");
+            let max_all = before
+                .iter()
+                .filter_map(|c| c.max_digest)
+                .max()
+                .expect("max digest across chunks");
+            let mut out_of_range = Vec::new();
+            if min_all > [0_u8; KEY_DIGEST_BYTES] {
+                out_of_range.push(Some([0_u8; KEY_DIGEST_BYTES]));
+            }
+            if max_all < [0xFF_u8; KEY_DIGEST_BYTES] {
+                out_of_range.push(Some([0xFF_u8; KEY_DIGEST_BYTES]));
+            }
+            if !out_of_range.is_empty() {
+                let pruned = store
+                    .contains_digests(&key_set, &out_of_range)
+                    .expect("out-of-range contains_digests");
+                assert!(pruned.iter().all(|&b| !b));
+                let after_pruned = chunk_snapshot(&store);
+                let total_reads_after_pruned: u64 = after_pruned.iter().map(|c| c.page_reads).sum();
+                assert_eq!(
+                    total_reads_after_pruned, total_reads_after_batch,
+                    "out-of-range digests must prune all chunks with zero disk reads"
+                );
+            }
+        }
+        assert_eq!(budget.stats().in_use, 0);
+    }
+
+    #[test]
+    fn unsealed_chunk_fence_indexes_are_evicted_under_extreme_budget_pressure() {
+        let budget = Arc::new(ByteBudget::new(256).expect("256B budget"));
+        {
+            let store = KeptKeyStore::with_budget(Arc::clone(&budget), std::env::temp_dir())
+                .expect("store");
+            let ks_a = KeySetId {
+                source_table: TableId::new("dbo", "tight_a"),
+                columns: vec!["id".to_owned()],
+            };
+            let ks_b = KeySetId {
+                source_table: TableId::new("dbo", "tight_b"),
+                columns: vec!["id".to_owned()],
+            };
+            let ks_c = KeySetId {
+                source_table: TableId::new("dbo", "tight_c"),
+                columns: vec!["id".to_owned()],
+            };
+
+            // 8 keys fill 256B; inserting into ks_b spills ks_a's 8-key chunk with a 32B fence
+            // index while leaving ks_a.in_memory empty.
+            let keys_a: Vec<Vec<u8>> = (0..8)
+                .map(|i| format!("TIGHT-A-{i:04}").into_bytes())
+                .collect();
+            store.insert_batch(&ks_a, keys_a).expect("insert tight a");
+            store
+                .insert_batch(&ks_b, vec![b"TIGHT-B-0000".to_vec()])
+                .expect("insert tight b0");
+
+            let has_unsealed_fence = |store: &KeptKeyStore| -> bool {
+                let guard = store.inner.lock().expect("lock");
+                let Some(BucketState::Mutable(bucket)) = guard.buckets.get(&ks_a) else {
+                    return false;
+                };
+                bucket.spilled.iter().any(|c| c.fence_index.is_some())
+            };
+            assert!(
+                has_unsealed_fence(&store),
+                "expected initial unsealed chunk to retain a fence index"
+            );
+
+            // Occupy the remaining 192B externally, force ks_b to spill and seal into an unindexed
+            // Sealed::Spilled bucket, then occupy the freed 32B so ks_a's 32B unsealed fence index
+            // is the sole reclaimable ByteBudget victim.
+            let ext_1 = budget
+                .try_acquire(192)
+                .expect("try_acquire")
+                .expect("external permit 192B");
+            store
+                .insert_batch(&ks_b, vec![b"TIGHT-B-0001".to_vec()])
+                .expect("insert tight b1");
+            store.seal_key_set(&ks_b).expect("seal tight b");
+            let ext_2 = budget
+                .try_acquire(32)
+                .expect("try_acquire")
+                .expect("external permit 32B");
+            assert_eq!(budget.available(), 0);
+
+            // Inserting into ks_c must invoke detach_spill_victim Step 3 and drop ks_a's unsealed
+            // chunk fence index rather than failing with BudgetExceeded.
+            store
+                .insert_batch(&ks_c, vec![b"TIGHT-C-0000".to_vec()])
+                .expect("insert tight c must evict unsealed fence index");
+            assert!(
+                !has_unsealed_fence(&store),
+                "detach_spill_victim must evict unsealed chunk fence index under budget pressure"
+            );
+            drop(ext_2);
+            drop(ext_1);
+            assert!(budget.stats().in_use <= 256);
+
+            let lookups_a: Vec<Option<Vec<u8>>> = (0..10)
+                .map(|i| Some(format!("TIGHT-A-{i:04}").into_bytes()))
+                .collect();
+            let res_a = store
+                .contains_batch(&ks_a, &lookups_a)
+                .expect("contains tight a");
+            assert!(res_a[..8].iter().all(|&b| b));
+            assert!(res_a[8..].iter().all(|&b| !b));
+
+            let res_b = store
+                .contains_batch(
+                    &ks_b,
+                    &[
+                        Some(b"TIGHT-B-0000".to_vec()),
+                        Some(b"TIGHT-B-0001".to_vec()),
+                        Some(b"TIGHT-B-9999".to_vec()),
+                        None,
+                    ],
+                )
+                .expect("contains tight b");
+            assert_eq!(res_b, vec![true, true, false, false]);
+
+            let res_c = store
+                .contains_batch(&ks_c, &[Some(b"TIGHT-C-0000".to_vec()), None])
+                .expect("contains tight c");
+            assert_eq!(res_c, vec![true, false]);
         }
         assert_eq!(budget.stats().in_use, 0);
     }
