@@ -24,3 +24,8 @@ unbak-types.workspace = true
 proptest.workspace = true
 serde_json.workspace = true
 unbak-testkit = { path = "../unbak-testkit" }
+
+[[bench]]
+name = "classify_wide_table"
+harness = false
+
