@@ -52,12 +52,10 @@ describe('WorkerFleetStatus and System Status', () => {
     expect(await within(popover).findByText('worker-prod-east-1')).toBeInTheDocument();
     expect(within(popover).getByText('worker-prod-east-2')).toBeInTheDocument();
 
-    const openTabButton = within(popover).getByRole('button', { name: /open system status tab/i });
+    const openTabButton = within(popover).getByRole('button', { name: /open system status/i });
     await user.click(openTabButton);
 
-    expect(
-      await screen.findByRole('heading', { name: 'Security & Audit', level: 1 }),
-    ).toBeVisible();
+    expect(await screen.findByRole('heading', { name: 'System Status', level: 1 })).toBeVisible();
     expect(await screen.findByTestId('system-status-panel')).toBeInTheDocument();
     expect(await screen.findByRole('heading', { name: /worker instances/i })).toBeInTheDocument();
   });
@@ -146,9 +144,7 @@ describe('WorkerFleetStatus and System Status', () => {
       },
     ]);
 
-    const { unmount } = renderAppAs('casey.admin', 'security');
-    const systemTab = await screen.findByRole('tab', { name: /system status/i });
-    await user.click(systemTab);
+    const { unmount } = renderAppAs('casey.admin', 'system');
 
     await screen.findByTestId('system-status-panel');
     expect(await screen.findByText('worker-alpha-1')).toBeInTheDocument();
@@ -169,9 +165,7 @@ describe('WorkerFleetStatus and System Status', () => {
     window.history.replaceState(null, '', '/');
 
     setMockWorkers([]);
-    renderAppAs('casey.admin', 'security');
-    const systemTabOffline = await screen.findByRole('tab', { name: /system status/i });
-    await user.click(systemTabOffline);
+    renderAppAs('casey.admin', 'system');
 
     const remediation = await screen.findByTestId('worker-offline-remediation');
     expect(remediation).toBeInTheDocument();
@@ -186,10 +180,7 @@ describe('WorkerFleetStatus and System Status', () => {
     vi.stubEnv('VITE_WORKER_SERVER_URL', 'https://control-plane.example.com/');
     setMockWorkers([]);
 
-    const user = userEvent.setup();
-    renderAppAs('casey.admin', 'security');
-    const systemTab = await screen.findByRole('tab', { name: /system status/i });
-    await user.click(systemTab);
+    renderAppAs('casey.admin', 'system');
 
     const remediation = await screen.findByTestId('worker-offline-remediation');
     expect(remediation).toHaveTextContent(
@@ -234,9 +225,7 @@ describe('WorkerFleetStatus and System Status', () => {
     );
 
     const user = userEvent.setup();
-    renderAppAs('casey.admin', 'security');
-    const systemTab = await screen.findByRole('tab', { name: /system status/i });
-    await user.click(systemTab);
+    renderAppAs('casey.admin', 'system');
 
     const panel = await screen.findByTestId('system-status-panel');
     const pill = await screen.findByTestId('worker-fleet-header-pill');
@@ -368,9 +357,7 @@ describe('WorkerFleetStatus and System Status', () => {
     );
 
     const user = userEvent.setup();
-    renderAppAs('casey.admin', 'security');
-    const systemTab = await screen.findByRole('tab', { name: /system status/i });
-    await user.click(systemTab);
+    renderAppAs('casey.admin', 'system');
 
     const panel = await screen.findByTestId('system-status-panel');
     const apiBadge = within(panel).getByTestId('system-status-api-badge');
@@ -413,9 +400,7 @@ describe('WorkerFleetStatus and System Status', () => {
     ]);
 
     const user = userEvent.setup();
-    renderAppAs('casey.admin', 'security');
-    const systemTab = await screen.findByRole('tab', { name: /system status/i });
-    await user.click(systemTab);
+    renderAppAs('casey.admin', 'system');
 
     const panel = await screen.findByTestId('system-status-panel');
     const pill = await screen.findByTestId('worker-fleet-header-pill');
@@ -513,7 +498,6 @@ describe('WorkerFleetStatus and System Status', () => {
 
   it('polls every 10s in SystemStatusPanel and pauses heartbeat aging with stale annotation when a subsequent fetch fails', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
-    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
 
     let shouldFail = false;
     let activityKind: 'idle' | 'discovery' = 'idle';
@@ -538,9 +522,7 @@ describe('WorkerFleetStatus and System Status', () => {
       }),
     );
 
-    renderAppAs('casey.admin', 'security');
-    const systemTab = await screen.findByRole('tab', { name: /system status/i });
-    await user.click(systemTab);
+    renderAppAs('casey.admin', 'system');
 
     const panel = await screen.findByTestId('system-status-panel');
     expect(await within(panel).findByText('worker-panel-poll-1')).toBeInTheDocument();
@@ -592,20 +574,11 @@ describe('WorkerFleetStatus and System Status', () => {
 
     await user.click(openStatusBtn);
 
-    expect(
-      await screen.findByRole('heading', { name: 'Security & Audit', level: 1 }),
-    ).toBeVisible();
-    expect(window.location.pathname + window.location.search).toBe('/security?tab=system');
+    expect(await screen.findByRole('heading', { name: 'System Status', level: 1 })).toBeVisible();
+    expect(window.location.pathname + window.location.search).toBe('/system');
     expect(await screen.findByTestId('system-status-panel')).toBeInTheDocument();
     expect(await screen.findByTestId('worker-offline-remediation')).toBeInTheDocument();
-    expect(screen.getByTestId('security-tabs-permission-note')).toHaveTextContent(
-      /audit log, pqc keys, and alert channels require security permissions/i,
-    );
-    expect(screen.queryByRole('tab', { name: /audit log/i })).not.toBeInTheDocument();
-    expect(screen.queryByRole('tab', { name: /pqc key management/i })).not.toBeInTheDocument();
-    expect(
-      screen.queryByRole('tab', { name: /alert channels & webhooks/i }),
-    ).not.toBeInTheDocument();
+    expect(screen.queryByTestId('security-tabs-permission-note')).not.toBeInTheDocument();
 
     unmount();
     window.history.replaceState(null, '', '/');
@@ -616,37 +589,50 @@ describe('WorkerFleetStatus and System Status', () => {
     const pill = await screen.findByTestId('worker-fleet-header-pill');
     await user.click(pill);
     const popover = await screen.findByTestId('system-status-popover');
-    await user.click(within(popover).getByRole('button', { name: /open system status tab/i }));
+    await user.click(within(popover).getByRole('button', { name: /open system status/i }));
 
-    expect(
-      await screen.findByRole('heading', { name: 'Security & Audit', level: 1 }),
-    ).toBeVisible();
-    expect(window.location.pathname + window.location.search).toBe('/security?tab=system');
+    expect(await screen.findByRole('heading', { name: 'System Status', level: 1 })).toBeVisible();
+    expect(window.location.pathname + window.location.search).toBe('/system');
     expect(await screen.findByTestId('system-status-panel')).toBeInTheDocument();
   });
 
-  it('syncs ?tab=system in the URL when selecting System Status and preserves it across reloads', async () => {
+  it('lets a zero-permission user open /system directly without restricted-tab banners', async () => {
+    server.use(
+      http.get(`${API_BASE}/auth/me`, () =>
+        HttpResponse.json({
+          id: 'user-zero-perm',
+          username: 'zero.user',
+          roles: [],
+          permissions: [],
+          must_change_password: false,
+        }),
+      ),
+    );
+    window.history.replaceState(null, '', '/system');
+    renderAppAs('pat.viewer');
+
+    expect(await screen.findByRole('heading', { name: 'System Status', level: 1 })).toBeVisible();
+    expect(await screen.findByTestId('system-status-panel')).toBeInTheDocument();
+    expect(screen.queryByTestId('security-tabs-permission-note')).not.toBeInTheDocument();
+    expect(screen.queryByText(/permission required/i)).not.toBeInTheDocument();
+  });
+
+  it('navigates to /system from Primary navigation and preserves it across reloads', async () => {
     const user = userEvent.setup();
     const { unmount } = renderAppAs('casey.admin', 'security');
 
-    const systemTab = await screen.findByRole('tab', { name: /system status/i });
-    await user.click(systemTab);
+    const nav = screen.getByRole('navigation', { name: 'Primary navigation' });
+    await user.click(within(nav).getByRole('link', { name: /system status/i }));
 
     expect(await screen.findByTestId('system-status-panel')).toBeInTheDocument();
-    expect(window.location.pathname + window.location.search).toBe('/security?tab=system');
+    expect(window.location.pathname + window.location.search).toBe('/system');
 
-    // Simulate reload at /security?tab=system.
+    // Simulate reload at /system.
     unmount();
     renderAppAs('casey.admin');
 
-    expect(
-      await screen.findByRole('heading', { name: 'Security & Audit', level: 1 }),
-    ).toBeVisible();
+    expect(await screen.findByRole('heading', { name: 'System Status', level: 1 })).toBeVisible();
     expect(await screen.findByTestId('system-status-panel')).toBeInTheDocument();
-    expect(screen.getByRole('tab', { name: /system status/i })).toHaveAttribute(
-      'aria-selected',
-      'true',
-    );
   });
 
   it('exposes the popover worker list as a keyboard-focusable scrollable region without dismissing on Tab', async () => {
@@ -682,7 +668,7 @@ describe('WorkerFleetStatus and System Status', () => {
     expect(workerRegion).toHaveClass('overflow-y-auto');
 
     const openTabButton = within(popover).getByRole('button', {
-      name: /open system status tab/i,
+      name: /open system status/i,
     });
     openTabButton.focus();
     expect(openTabButton).toHaveFocus();
@@ -711,9 +697,7 @@ describe('WorkerFleetStatus and System Status', () => {
       },
     ]);
 
-    renderAppAs('casey.admin', 'security');
-    const systemTab = await screen.findByRole('tab', { name: /system status/i });
-    await user.click(systemTab);
+    renderAppAs('casey.admin', 'system');
 
     const panel = await screen.findByTestId('system-status-panel');
     expect(await within(panel).findByText('worker-shared-1')).toBeInTheDocument();
@@ -770,9 +754,7 @@ describe('WorkerFleetStatus and System Status', () => {
     unmount();
     window.history.replaceState(null, '', '/');
 
-    renderAppAs('casey.admin', 'security');
-    const systemTab = await screen.findByRole('tab', { name: /system status/i });
-    await user.click(systemTab);
+    renderAppAs('casey.admin', 'system');
 
     const panelLoading = await screen.findByText(/loading tracked workers…/i);
     expect(panelLoading).toHaveAttribute('role', 'status');
@@ -804,9 +786,7 @@ describe('WorkerFleetStatus and System Status', () => {
       },
     ]);
 
-    const { unmount } = renderAppAs('casey.admin', 'security');
-    const systemTab = await screen.findByRole('tab', { name: /system status/i });
-    await user.click(systemTab);
+    const { unmount } = renderAppAs('casey.admin', 'system');
 
     await screen.findByTestId('system-status-panel');
     expect(await screen.findByText('worker-alpha-1')).toBeInTheDocument();
@@ -896,9 +876,7 @@ describe('WorkerFleetStatus and System Status', () => {
     window.history.replaceState(null, '', '/');
 
     setMockWorkers([]);
-    renderAppAs('casey.admin', 'security');
-    const systemTabEmpty = await screen.findByRole('tab', { name: /system status/i });
-    await user.click(systemTabEmpty);
+    renderAppAs('casey.admin', 'system');
     await screen.findByText(/no workers have polled this server yet/i);
 
     const emptyAnnouncer = screen.getByTestId('live-announcer');
@@ -1019,10 +997,7 @@ describe('WorkerFleetStatus and System Status', () => {
     const writeText = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue(undefined);
 
     setMockWorkers([]);
-    renderAppAs('casey.admin', 'security');
-
-    const systemTab = await screen.findByRole('tab', { name: /system status/i });
-    await user.click(systemTab);
+    renderAppAs('casey.admin', 'system');
 
     const remediation = await screen.findByTestId('worker-offline-remediation');
     const kekInput = within(remediation).getByLabelText(/kek file path/i);
@@ -1162,10 +1137,7 @@ describe('WorkerFleetStatus and System Status', () => {
       ),
     );
 
-    const user = userEvent.setup();
-    renderAppAs('casey.admin', 'security');
-    const systemTab = await screen.findByRole('tab', { name: /system status/i });
-    await user.click(systemTab);
+    renderAppAs('casey.admin', 'system');
 
     const panel = await screen.findByTestId('system-status-panel');
 

@@ -1,5 +1,5 @@
 <section id="screens">
-<div class="head"><p class="eyebrow">The UI</p><h2>Eleven authenticated screens, all shipped</h2></div>
+<div class="head"><p class="eyebrow">The UI</p><h2>Thirteen authenticated screens, all shipped</h2></div>
 <table class="rise" style="--i:1">
 <tr class="hd"><th style="width:28%">Screen</th><th style="width:72%">What it does</th></tr>
 <tr><td>Connections &amp; Snapshots</td><td>Backup locations, sinks, full and differential chains</td></tr>
@@ -9,9 +9,11 @@
 <tr><td>Transform Presets</td><td>Reusable masking presets, policy usage audit, draft-safe propagation, JSON import/export</td></tr>
 <tr><td>Approvals (Four-Eyes)</td><td>Diff between policy versions, schema drift resolution, peer decision</td></tr>
 <tr><td>Pipelines &amp; Runs</td><td>Scheduling, dry-run plan, live progress, lineage, compliance report</td></tr>
-<tr><td>Keys &amp; Secrets</td><td>Envelope-encrypted DEKs, ML-KEM-768 sealed secrets, key rotation</td></tr>
+<tr><td>Keys &amp; Secrets</td><td>Envelope-encrypted DEKs, ML-KEM-768 sealed secrets, FIPS 203/204 PQC key rotation</td></tr>
 <tr><td>Users &amp; Access</td><td>Users, custom roles, 18-permission RBAC matrix and overrides</td></tr>
-<tr><td>Security &amp; Audit</td><td>FIPS 203/204 PQC keys, audit filtering/export, client-side ML-DSA-65 verify, Alert Channels &amp; Webhooks</td></tr>
+<tr><td>Alerts &amp; Webhooks</td><td>Webhook endpoints, SMTP relay, scoped event routing, delivery retry</td></tr>
+<tr><td>Audit Log</td><td>Hash-chained audit trail, filtering/export, client-side ML-DSA-65 verification</td></tr>
+<tr><td>System Status</td><td>Control-plane storage mode, live worker fleet health, offline worker command builder</td></tr>
 <tr><td>Account Settings</td><td>Personal profile, effective permissions, ML-DSA-65 API tokens</td></tr>
 </table>
 <p class="note">React, TypeScript and Vite, plus 3 public auth screens outside AppShell (LoginScreen, InviteActivationScreen, PasswordResetScreen). API types are generated from the server’s OpenAPI, so the UI can be built against mocks in parallel.</p>

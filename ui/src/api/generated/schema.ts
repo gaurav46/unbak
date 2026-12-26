@@ -2458,9 +2458,9 @@ export interface components {
             comment?: string;
         };
         ApprovalQueueEntry: {
-            current: components["schemas"]["PolicyExport"];
+            current: components["schemas"]["PolicyExportSummary"];
             policy: components["schemas"]["Policy"];
-            previous?: components["schemas"]["PolicyExport"] | null;
+            previous?: components["schemas"]["PolicyExportSummary"] | null;
         };
         ApprovalRecord: {
             approver_display_name?: string | null;
@@ -3341,6 +3341,7 @@ export interface components {
         /** @enum {string} */
         NoiseMode: "additive" | "multiplicative";
         NotificationChannel: {
+            auto_paused_reason?: string | null;
             /** Format: date-time */
             created_at: string;
             custom_headers?: components["schemas"]["WebhookCustomHeader"][];
@@ -3725,6 +3726,13 @@ export interface components {
             export_version: string;
             policy: components["schemas"]["Policy"];
             version: components["schemas"]["PolicyVersion"];
+        };
+        PolicyExportSummary: {
+            approvals: components["schemas"]["ApprovalRecord"][];
+            export_version: string;
+            policy?: components["schemas"]["Policy"];
+            table_count?: number;
+            version: components["schemas"]["PolicyVersionSummary"];
         };
         PolicyPreviewRequest: {
             column?: string | null;
@@ -5017,6 +5025,12 @@ export interface operations {
                 include_policy_id?: string[];
                 /** @description Optional policy version ID to resolve and include directly (for version-only deep links) */
                 version_id?: string;
+                /** @description Include full PolicyDefinition rule trees on current and previous exports (defaults to true; set false for compact summary entries with table_count) */
+                include_definitions?: boolean;
+                /** @description Optional maximum number of deterministically ordered approval queue entries to return */
+                limit?: number;
+                /** @description Optional number of deterministically ordered approval queue entries to skip before returning results */
+                offset?: number;
             };
             header?: never;
             path?: never;

@@ -1061,6 +1061,27 @@ fn build_paths() -> Value {
                         "required": false,
                         "description": "Optional policy version ID to resolve and include directly (for version-only deep links)",
                         "schema": { "type": "string", "format": "uuid" }
+                    },
+                    {
+                        "name": "include_definitions",
+                        "in": "query",
+                        "required": false,
+                        "description": "Include full PolicyDefinition rule trees on current and previous exports (defaults to true; set false for compact summary entries with table_count)",
+                        "schema": { "type": "boolean", "default": true }
+                    },
+                    {
+                        "name": "limit",
+                        "in": "query",
+                        "required": false,
+                        "description": "Optional maximum number of deterministically ordered approval queue entries to return",
+                        "schema": { "type": "integer", "minimum": 1 }
+                    },
+                    {
+                        "name": "offset",
+                        "in": "query",
+                        "required": false,
+                        "description": "Optional number of deterministically ordered approval queue entries to skip before returning results",
+                        "schema": { "type": "integer", "minimum": 0 }
                     }
                 ]),
                 None,
@@ -4779,14 +4800,28 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "PolicyExportSummary",
+        json!({
+            "type": "object",
+            "required": ["export_version", "version", "approvals"],
+            "properties": {
+                "export_version": { "type": "string" },
+                "policy": ref_schema("Policy"),
+                "version": ref_schema("PolicyVersionSummary"),
+                "approvals": { "type": "array", "items": ref_schema("ApprovalRecord") },
+                "table_count": { "type": "integer", "minimum": 0 }
+            }
+        }),
+    );
+    add(
         "ApprovalQueueEntry",
         json!({
             "type": "object",
             "required": ["policy", "current"],
             "properties": {
                 "policy": ref_schema("Policy"),
-                "current": ref_schema("PolicyExport"),
-                "previous": { "anyOf": [ref_schema("PolicyExport"), { "type": "null" }] }
+                "current": ref_schema("PolicyExportSummary"),
+                "previous": { "anyOf": [ref_schema("PolicyExportSummary"), { "type": "null" }] }
             }
         }),
     );
@@ -6993,6 +7028,7 @@ fn build_schemas() -> Value {
                 "pipeline_ids": { "type": "array", "items": { "type": "string", "format": "uuid" } },
                 "environments": { "type": "array", "items": ref_schema("PolicyEnvironment") },
                 "enabled": { "type": "boolean" },
+                "auto_paused_reason": { "type": ["string", "null"] },
                 "secret_id": { "type": ["string", "null"], "format": "uuid" },
                 "custom_headers": { "type": "array", "items": ref_schema("WebhookCustomHeader"), "maxItems": 16 },
                 "payload_properties": { "type": "array", "items": ref_schema("WebhookPayloadProperty"), "maxItems": 32 },

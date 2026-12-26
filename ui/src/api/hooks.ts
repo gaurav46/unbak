@@ -1308,16 +1308,29 @@ export interface UseApprovalQueueOptions {
   showAll?: boolean;
   includePolicyIds?: ReadonlySet<string>;
   versionId?: string | null;
+  includeDefinitions?: boolean;
+  limit?: number;
+  offset?: number;
   enabled?: boolean;
 }
 
 /**
  * Server-aggregated policy versions for the approvals screen (`GET /api/approvals/queue`).
- * Hydrates individual `['policies', id, 'versions', v]` cache entries so navigating to
- * `PolicyEditorScreen` reuses warm exports without refetching.
+ * Defaults to `include_definitions=false` so large queues transfer compact metadata summaries
+ * while active cards lazily fetch full exports via `usePolicyVersion`. When full definitions are
+ * present in the response, hydrates individual `['policies', id, 'versions', v]` cache entries so
+ * navigating to `PolicyEditorScreen` reuses warm exports without refetching.
  */
 export function useApprovalQueue(options: UseApprovalQueueOptions = {}) {
-  const { showAll = false, includePolicyIds, versionId = null, enabled = true } = options;
+  const {
+    showAll = false,
+    includePolicyIds,
+    versionId = null,
+    includeDefinitions = false,
+    limit,
+    offset,
+    enabled = true,
+  } = options;
   const queryClient = useQueryClient();
   const sortedIncludeIds = includePolicyIds ? Array.from(includePolicyIds).sort() : [];
 
@@ -1325,7 +1338,14 @@ export function useApprovalQueue(options: UseApprovalQueueOptions = {}) {
     queryKey: [
       'approvals',
       'queue',
-      { showAll, includePolicyIds: sortedIncludeIds, versionId },
+      {
+        showAll,
+        includePolicyIds: sortedIncludeIds,
+        versionId,
+        includeDefinitions,
+        limit: limit ?? null,
+        offset: offset ?? null,
+      },
     ] as const,
     enabled,
     placeholderData: keepPreviousData,
@@ -1335,18 +1355,41 @@ export function useApprovalQueue(options: UseApprovalQueueOptions = {}) {
           show_all: showAll ? true : undefined,
           include_policy_id: sortedIncludeIds.length > 0 ? sortedIncludeIds : undefined,
           version_id: versionId ?? undefined,
+          include_definitions: includeDefinitions ? undefined : false,
+          limit,
+          offset,
         },
         signal,
       });
       for (const entry of entries) {
-        queryClient.setQueryData(
-          ['policies', entry.policy.id, 'versions', entry.current.version.version],
-          entry.current,
-        );
-        if (entry.previous) {
+        if (entry.current.version.definition != null) {
+          const fullCurrent: PolicyExport = {
+            export_version: entry.current.export_version,
+            policy: entry.current.policy ?? entry.policy,
+            version: {
+              ...entry.current.version,
+              definition: entry.current.version.definition,
+            },
+            approvals: entry.current.approvals,
+          };
+          queryClient.setQueryData(
+            ['policies', entry.policy.id, 'versions', entry.current.version.version],
+            fullCurrent,
+          );
+        }
+        if (entry.previous && entry.previous.version.definition != null) {
+          const fullPrevious: PolicyExport = {
+            export_version: entry.previous.export_version,
+            policy: entry.previous.policy ?? entry.policy,
+            version: {
+              ...entry.previous.version,
+              definition: entry.previous.version.definition,
+            },
+            approvals: entry.previous.approvals,
+          };
           queryClient.setQueryData(
             ['policies', entry.policy.id, 'versions', entry.previous.version.version],
-            entry.previous,
+            fullPrevious,
           );
         }
       }
@@ -1384,7 +1427,7 @@ export function usePolicyDecision() {
         ? apiCall('post', '/policies/{id}/versions/{v}/approve', { path, body })
         : apiCall('post', '/policies/{id}/versions/{v}/reject', { path, body });
     },
-    onSuccess: (_data, variables) => {
+    onSuccess: (data, variables) => {
       // Do not return the refetch promise: per-call `onSuccess` must record the decided version
       // before the invalidated queue refetches and filters out non-review cards.
       void queryClient.invalidateQueries({ queryKey: ['policies'], exact: true });
@@ -1392,21 +1435,57 @@ export function usePolicyDecision() {
         queryKey: ['policies', 'include-archived'],
         exact: true,
       });
+      // Patch any already-cached PolicyExport in place (definition is immutable across decisions)
+      // and mark affected version exports stale with `refetchType: 'none'` so active ApprovalCard
+      // observers do not trigger redundant `GET /policies/{id}/export` refetches on decide.
+      queryClient.setQueryData<PolicyExport>(
+        ['policies', variables.policyId, 'versions', variables.version],
+        (existing) => {
+          if (!existing || !data?.policy_version || !data?.approval) return existing;
+          const hasApproval = existing.approvals.some((a) => a.id === data.approval.id);
+          return {
+            ...existing,
+            policy:
+              variables.decision === 'approve'
+                ? {
+                    ...existing.policy,
+                    latest_approved_version: variables.version,
+                    latest_version_state:
+                      existing.policy.latest_version === variables.version
+                        ? data.policy_version.state
+                        : existing.policy.latest_version_state,
+                  }
+                : {
+                    ...existing.policy,
+                    latest_version_state:
+                      existing.policy.latest_version === variables.version
+                        ? data.policy_version.state
+                        : existing.policy.latest_version_state,
+                  },
+            version: data.policy_version,
+            approvals: hasApproval ? existing.approvals : [...existing.approvals, data.approval],
+          };
+        },
+      );
+      // Keep `refetchType: 'none'` for the decided version (already patched in place above when the
+      // decision response includes both `policy_version` and `approval`).
+      void queryClient.invalidateQueries({
+        queryKey: ['policies', variables.policyId, 'versions', variables.version],
+        exact: true,
+        refetchType: 'none',
+      });
       if (variables.decision === 'approve') {
+        // Approved predecessors are retired server-side by this approval and are not included in
+        // the mutation response, so active observers must refetch to observe `retired`.
         void queryClient.invalidateQueries({
           queryKey: ['policies', variables.policyId, 'versions'],
           predicate: (query) => {
             if (query.queryKey.length === 4 && query.queryKey[3] === variables.version) {
-              return true;
+              return false;
             }
             const cached = query.state.data as PolicyExport | undefined;
             return cached?.version?.state === 'approved';
           },
-        });
-      } else {
-        void queryClient.invalidateQueries({
-          queryKey: ['policies', variables.policyId, 'versions', variables.version],
-          exact: true,
         });
       }
       void queryClient.invalidateQueries({

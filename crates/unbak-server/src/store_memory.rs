@@ -95,10 +95,10 @@ use crate::models::{
     PipelineScheduleStatus, PipelineSyncRunPoint, PipelineSyncSummaryResponse,
     PipelineTableFreshness, PipelineTag, PipelineTimelineCategory, PipelineTimelineItem,
     PipelineTimelineResponse, PlannedReadMode, Policy, PolicyColumnRule, PolicyDecisionResponse,
-    PolicyDefinition, PolicyEnvironment, PolicyExport, PolicyRowRule, PolicyTableRef,
-    PolicyTableRule, PolicyVersion, PolicyVersionState, PolicyVersionSummary, PostJobFailurePolicy,
-    PostJobScript, PostJobScriptExecution, PostJobScriptInput, PostJobScriptStatus,
-    PqcChallengeResponse, PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary,
+    PolicyDefinition, PolicyEnvironment, PolicyExport, PolicyExportSummary, PolicyRowRule,
+    PolicyTableRef, PolicyTableRule, PolicyVersion, PolicyVersionState, PolicyVersionSummary,
+    PostJobFailurePolicy, PostJobScript, PostJobScriptExecution, PostJobScriptInput,
+    PostJobScriptStatus, PqcChallengeResponse, PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary,
     PqcPublicKeysResponse, PresetImportConflictMode, PreviewSchemaChangesForDraftRequest,
     PreviewSchemaChangesForDraftResponse, ProbeJob, ProbeJobStatus, ProbeJobTargetKind,
     ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus, PropagatePolicyDraftOutcome,
@@ -2983,6 +2983,12 @@ struct RunPartitionStatusCounts {
     completed: u32,
 }
 
+#[derive(Debug, Default)]
+struct PrunedNotificationChannels {
+    pruned_channel_ids: Vec<Uuid>,
+    auto_paused_channel_ids: Vec<Uuid>,
+}
+
 /// Aggregate per-table row and byte counters from the latest completed run for the given policy
 /// and connection so downstream and upstream-lookup subset estimates can be calibrated.
 fn latest_completed_run_calibration(
@@ -3625,6 +3631,33 @@ impl StoreInner {
             policy: policy.clone(),
             version: pv,
             approvals,
+        })
+    }
+
+    fn build_policy_export_summary(
+        &self,
+        policy: &Policy,
+        version: u32,
+        include_definition: bool,
+    ) -> Option<PolicyExportSummary> {
+        let pv = self.policy_versions.get(&(policy.id, version))?;
+        let table_count = (!include_definition).then_some(pv.definition.tables.len());
+        let version_summary = self.enrich_policy_version_summary(pv, include_definition);
+        let approvals = self
+            .approvals
+            .get(&pv.id)
+            .map(|list| {
+                list.iter()
+                    .map(|a| self.enrich_approval_record(a))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(PolicyExportSummary {
+            export_version: "1".to_owned(),
+            policy: include_definition.then(|| policy.clone()),
+            version: version_summary,
+            approvals,
+            table_count,
         })
     }
 
@@ -4312,6 +4345,18 @@ impl StoreInner {
         self.insert_policy_version_with_target_index(pv, target_index);
     }
 
+    fn recompute_latest_approved_version(&mut self, policy_id: Uuid) {
+        let latest_approved = self
+            .policy_versions
+            .range((policy_id, 0)..=(policy_id, u32::MAX))
+            .rev()
+            .find(|(_, pv)| pv.state == PolicyVersionState::Approved)
+            .map(|((_, v), _)| *v);
+        if let Some(policy) = self.policies.get_mut(&policy_id) {
+            policy.latest_approved_version = latest_approved;
+        }
+    }
+
     fn insert_policy_version_with_target_index(
         &mut self,
         pv: PolicyVersion,
@@ -4320,14 +4365,30 @@ impl StoreInner {
         let key = (pv.policy_id, pv.version);
         let pv_id = pv.id;
         let policy_id = pv.policy_id;
+        let pv_version = pv.version;
+        let pv_is_approved = pv.state == PolicyVersionState::Approved;
         self.index_policy_version_key_names(policy_id, &pv.definition);
-        if let Some(prev) = self.policy_versions.insert(key, pv) {
+        let replaced_approved = if let Some(prev) = self.policy_versions.insert(key, pv) {
             self.policy_version_key_by_id.remove(&prev.id);
             self.policy_version_targets.remove(&prev.id);
             self.unindex_policy_version_key_names(prev.policy_id, &prev.definition);
-        }
+            prev.state == PolicyVersionState::Approved
+        } else {
+            false
+        };
         self.policy_version_key_by_id.insert(pv_id, key);
         self.policy_version_targets.insert(pv_id, target_index);
+        if pv_is_approved {
+            if let Some(policy) = self.policies.get_mut(&policy_id) {
+                policy.latest_approved_version = Some(
+                    policy
+                        .latest_approved_version
+                        .map_or(pv_version, |cur| cur.max(pv_version)),
+                );
+            }
+        } else if replaced_approved {
+            self.recompute_latest_approved_version(policy_id);
+        }
         self.sync_policy_preset_index(policy_id);
     }
 
@@ -4336,6 +4397,9 @@ impl StoreInner {
         self.policy_version_key_by_id.remove(&prev.id);
         self.policy_version_targets.remove(&prev.id);
         self.unindex_policy_version_key_names(prev.policy_id, &prev.definition);
+        if prev.state == PolicyVersionState::Approved {
+            self.recompute_latest_approved_version(prev.policy_id);
+        }
         self.sync_policy_preset_index(prev.policy_id);
         Some(prev)
     }
@@ -8426,6 +8490,39 @@ impl InMemoryStore {
         self.publish_notification_routing_snapshot(&guard.notification_channels);
     }
 
+    fn prune_deleted_pipelines_from_notification_channels(
+        channels: &mut BTreeMap<Uuid, NotificationChannel>,
+        deleted_pipeline_ids: &[Uuid],
+    ) -> PrunedNotificationChannels {
+        let mut result = PrunedNotificationChannels::default();
+        if deleted_pipeline_ids.is_empty() {
+            return result;
+        }
+        let now = Timestamp::now();
+        for channel in channels.values_mut() {
+            if channel.pipeline_ids.is_empty() {
+                continue;
+            }
+            let before_len = channel.pipeline_ids.len();
+            channel
+                .pipeline_ids
+                .retain(|pid| !deleted_pipeline_ids.contains(pid));
+            if channel.pipeline_ids.len() < before_len {
+                result.pruned_channel_ids.push(channel.id);
+                channel.updated_at = now;
+                if channel.pipeline_ids.is_empty() {
+                    let was_enabled = channel.enabled;
+                    channel.enabled = false;
+                    if was_enabled {
+                        channel.auto_paused_reason = Some("scoped_pipeline_deleted".to_owned());
+                        result.auto_paused_channel_ids.push(channel.id);
+                    }
+                }
+            }
+        }
+        result
+    }
+
     fn write(&self) -> Result<RwLockWriteGuard<'_, StoreInner>> {
         self.inner
             .write()
@@ -11231,6 +11328,7 @@ impl MetadataStore for InMemoryStore {
                 )));
             }
 
+            let mut pruned_channels = PrunedNotificationChannels::default();
             if cascade {
                 for &pipeline_id in &dependent_pipeline_ids {
                     if let Some(active_run) = guard.find_blocking_active_run(pipeline_id) {
@@ -11315,6 +11413,16 @@ impl MetadataStore for InMemoryStore {
                     }
                     guard.policies.remove(&policy_id);
                     guard.sync_policy_preset_index(policy_id);
+                }
+
+                let deleted_pipeline_ids: Vec<Uuid> =
+                    dependent_pipeline_ids.iter().copied().collect();
+                pruned_channels = Self::prune_deleted_pipelines_from_notification_channels(
+                    &mut guard.notification_channels,
+                    &deleted_pipeline_ids,
+                );
+                if !pruned_channels.pruned_channel_ids.is_empty() {
+                    self.publish_notification_routing_snapshot(&guard.notification_channels);
                 }
             }
 
@@ -11446,21 +11554,30 @@ impl MetadataStore for InMemoryStore {
                 || pipelines_deleted > 0;
 
             let audit_event = if deleted {
+                let mut metadata = json!({
+                    "cascade": cascade,
+                    "connections_deleted": connections_deleted,
+                    "sinks_deleted": sinks_deleted,
+                    "snapshots_deleted": snapshots_deleted,
+                    "suggestions_deleted": suggestions_deleted,
+                    "policies_deleted": policies_deleted,
+                    "pipelines_deleted": pipelines_deleted,
+                });
+                if !pruned_channels.pruned_channel_ids.is_empty() {
+                    metadata["pruned_notification_channel_ids"] =
+                        json!(pruned_channels.pruned_channel_ids);
+                }
+                if !pruned_channels.auto_paused_channel_ids.is_empty() {
+                    metadata["auto_paused_notification_channel_ids"] =
+                        json!(pruned_channels.auto_paused_channel_ids);
+                }
                 Some(AuditEvent {
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
                     action: "onboarding.sample_dataset.delete".to_owned(),
                     resource_kind: "sample_dataset".to_owned(),
                     resource_id: SAMPLE_CONNECTION_ID.to_string(),
-                    metadata: json!({
-                        "cascade": cascade,
-                        "connections_deleted": connections_deleted,
-                        "sinks_deleted": sinks_deleted,
-                        "snapshots_deleted": snapshots_deleted,
-                        "suggestions_deleted": suggestions_deleted,
-                        "policies_deleted": policies_deleted,
-                        "pipelines_deleted": pipelines_deleted,
-                    }),
+                    metadata,
                 })
             } else {
                 None
@@ -15585,13 +15702,19 @@ impl MetadataStore for InMemoryStore {
         show_all: bool,
         include_policy_ids: &[Uuid],
         version_id: Option<Uuid>,
+        include_definitions: bool,
+        limit: Option<usize>,
+        offset: Option<usize>,
     ) -> Result<Vec<ApprovalQueueEntry>> {
         let guard = self.read()?;
         let include_set: HashSet<Uuid> = include_policy_ids.iter().copied().collect();
         let matched_version: Option<(Uuid, u32)> =
             version_id.and_then(|vid| guard.policy_version_key_by_id.get(&vid).copied());
 
-        let mut entries = Vec::new();
+        // `guard.policies` is a BTreeMap<Uuid, Policy>, so iterating its values yields a
+        // deterministic policy order (UUID ascending), and emitting latest_version before any
+        // historical matched_ver_for_policy preserves descending version order per policy.
+        let mut candidates: Vec<(Uuid, u32)> = Vec::new();
         for policy in guard.policies.values() {
             if policy.latest_version == 0 {
                 continue;
@@ -15614,44 +15737,49 @@ impl MetadataStore for InMemoryStore {
                 continue;
             }
 
-            let mut hydrated_policy = policy.clone();
-            hydrated_policy.latest_approved_version = guard
-                .policy_versions
-                .range((policy.id, 0)..=(policy.id, u32::MAX))
-                .rev()
-                .find(|(_, pv)| pv.state == PolicyVersionState::Approved)
-                .map(|((_, v), _)| *v);
-            let baseline_for = |target_ver: u32| -> Option<PolicyExport> {
-                let prev_ver = hydrated_policy
-                    .latest_approved_version
-                    .filter(|&approved| approved < target_ver)
-                    .or_else(|| (target_ver > 1).then_some(target_ver - 1))?;
-                guard.build_policy_export(&hydrated_policy, prev_ver)
-            };
-
             if include_latest
-                && let Some(current) =
-                    guard.build_policy_export(&hydrated_policy, hydrated_policy.latest_version)
+                && guard
+                    .policy_versions
+                    .contains_key(&(policy.id, policy.latest_version))
             {
-                let previous = baseline_for(hydrated_policy.latest_version);
-                entries.push(ApprovalQueueEntry {
-                    policy: hydrated_policy.clone(),
-                    current,
-                    previous,
-                });
+                candidates.push((policy.id, policy.latest_version));
             }
-
             if let Some(target_ver) = matched_ver_for_policy
-                && target_ver != hydrated_policy.latest_version
-                && let Some(current) = guard.build_policy_export(&hydrated_policy, target_ver)
+                && target_ver != policy.latest_version
+                && guard.policy_versions.contains_key(&(policy.id, target_ver))
             {
-                let previous = baseline_for(target_ver);
-                entries.push(ApprovalQueueEntry {
-                    policy: hydrated_policy.clone(),
-                    current,
-                    previous,
-                });
+                candidates.push((policy.id, target_ver));
             }
+        }
+
+        let start = offset.unwrap_or(0).min(candidates.len());
+        let end = match limit {
+            Some(lim) => start.saturating_add(lim).min(candidates.len()),
+            None => candidates.len(),
+        };
+        let window = &candidates[start..end];
+
+        let mut entries = Vec::with_capacity(window.len());
+        for &(policy_id, target_ver) in window {
+            let Some(policy) = guard.policies.get(&policy_id) else {
+                continue;
+            };
+            let Some(current) =
+                guard.build_policy_export_summary(policy, target_ver, include_definitions)
+            else {
+                continue;
+            };
+            let prev_ver = policy
+                .latest_approved_version
+                .filter(|&approved| approved < target_ver)
+                .or_else(|| (target_ver > 1).then_some(target_ver - 1));
+            let previous = prev_ver
+                .and_then(|v| guard.build_policy_export_summary(policy, v, include_definitions));
+            entries.push(ApprovalQueueEntry {
+                policy: policy.clone(),
+                current,
+                previous,
+            });
         }
         Ok(entries)
     }
@@ -17656,13 +17784,31 @@ impl MetadataStore for InMemoryStore {
                 }
             }
 
+            let pruned_channels = Self::prune_deleted_pipelines_from_notification_channels(
+                &mut guard.notification_channels,
+                &[pipeline_id],
+            );
+            if !pruned_channels.pruned_channel_ids.is_empty() {
+                self.publish_notification_routing_snapshot(&guard.notification_channels);
+            }
+
+            let mut metadata = json!({"name": existing.name});
+            if !pruned_channels.pruned_channel_ids.is_empty() {
+                metadata["pruned_notification_channel_ids"] =
+                    json!(pruned_channels.pruned_channel_ids);
+            }
+            if !pruned_channels.auto_paused_channel_ids.is_empty() {
+                metadata["auto_paused_notification_channel_ids"] =
+                    json!(pruned_channels.auto_paused_channel_ids);
+            }
+
             let audit_event = AuditEvent {
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "pipeline.delete".to_owned(),
                 resource_kind: "pipeline".to_owned(),
                 resource_id: pipeline_id.to_string(),
-                metadata: json!({"name": existing.name}),
+                metadata,
             };
             Ok((
                 DeletePipelineResponse {
@@ -23818,6 +23964,7 @@ impl MetadataStore for InMemoryStore {
                 pipeline_ids,
                 environments,
                 enabled: req.enabled,
+                auto_paused_reason: None,
                 secret_id: req.secret_id,
                 custom_headers,
                 payload_properties,
@@ -23881,6 +24028,7 @@ impl MetadataStore for InMemoryStore {
                 existing_kind,
                 existing_url,
                 existing_recipients,
+                existing_pipeline_ids,
                 existing_secret_id,
                 existing_custom_headers,
                 existing_payload_properties,
@@ -23892,6 +24040,7 @@ impl MetadataStore for InMemoryStore {
                         existing.kind,
                         existing.url.clone(),
                         existing.recipients.clone(),
+                        existing.pipeline_ids.clone(),
                         existing.secret_id,
                         existing.custom_headers.clone(),
                         existing.payload_properties.clone(),
@@ -23962,7 +24111,9 @@ impl MetadataStore for InMemoryStore {
             )?;
             if let Some(ref pipeline_ids) = next_pipeline_ids {
                 for &pipeline_id in pipeline_ids {
-                    if !guard.pipelines.contains_key(&pipeline_id) {
+                    if !existing_pipeline_ids.contains(&pipeline_id)
+                        && !guard.pipelines.contains_key(&pipeline_id)
+                    {
                         return Err(ServerError::NotFound {
                             resource: "pipeline",
                             id: pipeline_id.to_string(),
@@ -23998,6 +24149,9 @@ impl MetadataStore for InMemoryStore {
                     entry.events = events;
                 }
                 if let Some(pipeline_ids) = next_pipeline_ids {
+                    if !pipeline_ids.is_empty() {
+                        entry.auto_paused_reason = None;
+                    }
                     entry.pipeline_ids = pipeline_ids;
                 }
                 if let Some(environments) = next_environments {
@@ -24005,6 +24159,9 @@ impl MetadataStore for InMemoryStore {
                 }
                 if let Some(enabled) = req.enabled {
                     entry.enabled = enabled;
+                    if enabled {
+                        entry.auto_paused_reason = None;
+                    }
                 }
                 entry.secret_id = next_secret_id;
                 entry.custom_headers = validated_custom_headers;
@@ -44907,7 +45064,7 @@ mod tests {
         let queue_start = Instant::now();
         for _ in 0..READ_ITERS {
             let queue = store
-                .list_approval_queue(false, &[], Some(target_v9_id))
+                .list_approval_queue(false, &[], Some(target_v9_id), true, None, None)
                 .await
                 .expect("list_approval_queue");
             assert_eq!(queue.len(), 2);
@@ -44916,6 +45073,70 @@ mod tests {
             assert_eq!(queue[1].current.version.version, 9);
         }
         let queue_elapsed = queue_start.elapsed();
+
+        // 2b. Measure show_all=true full vs summary mode (lock-hold duration & serialized bytes).
+        let mut full_durations = Vec::with_capacity(READ_ITERS as usize);
+        let mut baseline_bytes = 0usize;
+        for iter in 0..READ_ITERS {
+            let t0 = Instant::now();
+            let queue = store
+                .list_approval_queue(true, &[], None, true, None, None)
+                .await
+                .expect("list_approval_queue show_all full");
+            full_durations.push(t0.elapsed());
+            assert_eq!(queue.len(), 200);
+            if iter == 0 {
+                baseline_bytes = serde_json::to_vec(&queue)
+                    .expect("serialize full queue")
+                    .len();
+            }
+        }
+        let mut summary_durations = Vec::with_capacity(READ_ITERS as usize);
+        let mut summary_bytes = 0usize;
+        for iter in 0..READ_ITERS {
+            let t0 = Instant::now();
+            let queue = store
+                .list_approval_queue(true, &[], None, false, None, None)
+                .await
+                .expect("list_approval_queue show_all summary");
+            summary_durations.push(t0.elapsed());
+            assert_eq!(queue.len(), 200);
+            if iter == 0 {
+                for entry in &queue {
+                    assert!(
+                        entry.current.version.definition.is_none(),
+                        "summary mode must omit current definition"
+                    );
+                    assert_eq!(entry.current.table_count, Some(4));
+                    if let Some(prev) = &entry.previous {
+                        assert!(
+                            prev.version.definition.is_none(),
+                            "summary mode must omit previous definition"
+                        );
+                        assert_eq!(prev.table_count, Some(4));
+                    }
+                }
+                summary_bytes = serde_json::to_vec(&queue)
+                    .expect("serialize summary queue")
+                    .len();
+            }
+        }
+        full_durations.sort_unstable();
+        summary_durations.sort_unstable();
+        let full_mean = full_durations.iter().copied().sum::<Duration>() / READ_ITERS;
+        let summary_mean = summary_durations.iter().copied().sum::<Duration>() / READ_ITERS;
+        let p95_idx = ((READ_ITERS as usize) * 95 / 100).min(READ_ITERS as usize - 1);
+        let full_p95 = full_durations[p95_idx];
+        let summary_p95 = summary_durations[p95_idx];
+        let payload_reduction_pct =
+            100.0 * (1.0 - (summary_bytes as f64) / (baseline_bytes as f64));
+        assert!(
+            payload_reduction_pct >= 80.0,
+            "expected >= 80% payload byte reduction, got {payload_reduction_pct:.1}% (baseline={baseline_bytes}B, summary={summary_bytes}B)"
+        );
+        eprintln!(
+            "200 policies show_all approval queue: full mean={full_mean:?} p95={full_p95:?} ({baseline_bytes} B) vs summary mean={summary_mean:?} p95={summary_p95:?} ({summary_bytes} B, -{payload_reduction_pct:.1}% bytes)"
+        );
 
         // 3. Measure approve_policy_version (retire prior approved version of target policy).
         const WRITE_ITERS: u32 = 20;
@@ -45566,7 +45787,7 @@ mod tests {
 
         // Default queue: only active InReview policy (skips zero-version, Draft, and Archived).
         let default_q = store
-            .list_approval_queue(false, &[], None)
+            .list_approval_queue(false, &[], None, true, None, None)
             .await
             .expect("default queue");
         assert_eq!(default_q.len(), 1);
@@ -45580,7 +45801,7 @@ mod tests {
 
         // show_all: includes active non-zero policies (pol_in_review and pol_approved_draft), still skips zero and archived.
         let show_all_q = store
-            .list_approval_queue(true, &[], None)
+            .list_approval_queue(true, &[], None, true, None, None)
             .await
             .expect("show_all queue");
         let show_all_ids: HashSet<Uuid> = show_all_q.iter().map(|e| e.policy.id).collect();
@@ -45591,7 +45812,7 @@ mod tests {
 
         // include_policy_ids: explicitly requested archived policy is included; zero-version policy remains skipped.
         let inc_q = store
-            .list_approval_queue(false, &[pol_archived, pol_zero], None)
+            .list_approval_queue(false, &[pol_archived, pol_zero], None, true, None, None)
             .await
             .expect("include_policy_ids queue");
         let inc_ids: HashSet<Uuid> = inc_q.iter().map(|e| e.policy.id).collect();
@@ -45599,7 +45820,7 @@ mod tests {
 
         // version_id pointing to archived policy's version includes it.
         let archived_ver_q = store
-            .list_approval_queue(false, &[], Some(archived_v1_id))
+            .list_approval_queue(false, &[], Some(archived_v1_id), true, None, None)
             .await
             .expect("archived version_id queue");
         let archived_ver_ids: HashSet<Uuid> = archived_ver_q.iter().map(|e| e.policy.id).collect();
@@ -45610,7 +45831,7 @@ mod tests {
 
         // version_id pointing to non-latest v1 of pol_approved_draft includes only v1 (not Draft v2).
         let non_latest_q = store
-            .list_approval_queue(false, &[], Some(approved_draft_v1_id))
+            .list_approval_queue(false, &[], Some(approved_draft_v1_id), true, None, None)
             .await
             .expect("non-latest version_id queue");
         let draft_entries: Vec<u32> = non_latest_q
@@ -45622,7 +45843,7 @@ mod tests {
 
         // version_id pointing to non-latest v1 of pol_in_review includes both latest v2 and matched v1.
         let both_q = store
-            .list_approval_queue(false, &[], Some(in_review_v1_id))
+            .list_approval_queue(false, &[], Some(in_review_v1_id), true, None, None)
             .await
             .expect("both latest and matched version_id queue");
         let in_review_versions: Vec<u32> = both_q
@@ -45631,6 +45852,46 @@ mod tests {
             .map(|e| e.current.version.version)
             .collect();
         assert_eq!(in_review_versions, vec![2, 1]);
+
+        // Summary mode (`include_definitions = false`) omits full definitions and populates `table_count`.
+        let summary_q = store
+            .list_approval_queue(true, &[], None, false, None, None)
+            .await
+            .expect("summary queue");
+        assert_eq!(summary_q.len(), 2);
+        for entry in &summary_q {
+            assert!(
+                entry.current.version.definition.is_none(),
+                "summary mode must omit current.version.definition"
+            );
+            assert_eq!(entry.current.table_count, Some(0));
+            if let Some(prev) = &entry.previous {
+                assert!(
+                    prev.version.definition.is_none(),
+                    "summary mode must omit previous.version.definition"
+                );
+                assert_eq!(prev.table_count, Some(0));
+            }
+        }
+
+        // Pagination (`limit` and `offset`) slices the deterministic order cleanly.
+        let page0 = store
+            .list_approval_queue(true, &[], None, false, Some(1), Some(0))
+            .await
+            .expect("page 0");
+        let page1 = store
+            .list_approval_queue(true, &[], None, false, Some(1), Some(1))
+            .await
+            .expect("page 1");
+        let page2 = store
+            .list_approval_queue(true, &[], None, false, Some(1), Some(2))
+            .await
+            .expect("page 2");
+        assert_eq!(page0.len(), 1);
+        assert_eq!(page1.len(), 1);
+        assert!(page2.is_empty());
+        assert_eq!(page0[0].policy.id, summary_q[0].policy.id);
+        assert_eq!(page1[0].policy.id, summary_q[1].policy.id);
     }
 
     #[tokio::test]
@@ -55104,6 +55365,387 @@ mod tests {
             "expected >= 90% overview payload reduction, got {reduction_pct:.2}% \
              (unbounded={unbounded_bytes}B, bounded={bounded_bytes}B)"
         );
+    }
+
+    #[tokio::test]
+    async fn delete_pipeline_prunes_channel_scopes_and_auto_pauses_last_scoped_channel() {
+        let store = InMemoryStore::new();
+        let (op, p1) = setup_lineage_test_pipeline(&store, simple_public_table_rules()).await;
+        let p2 = store
+            .clone_pipeline(
+                &op,
+                p1.id,
+                ClonePipelineRequest {
+                    name: "second-scoped-pipeline".to_owned(),
+                    ..ClonePipelineRequest::default()
+                },
+            )
+            .await
+            .expect("clone second pipeline");
+
+        let single_scoped = store
+            .create_notification_channel(
+                &op,
+                CreateNotificationChannelRequest {
+                    name: "single-scoped-alerts".to_owned(),
+                    kind: NotificationChannelKind::SlackWebhook,
+                    url: "https://hooks.slack.com/services/T000/B000/SINGLE".to_owned(),
+                    recipients: Vec::new(),
+                    events: vec![crate::RealtimeEventKind::RunFailed],
+                    pipeline_ids: vec![p1.id],
+                    environments: Vec::new(),
+                    enabled: true,
+                    secret_id: None,
+                    custom_headers: Vec::new(),
+                    payload_properties: Vec::new(),
+                },
+            )
+            .await
+            .expect("create single-scoped channel");
+
+        let multi_scoped = store
+            .create_notification_channel(
+                &op,
+                CreateNotificationChannelRequest {
+                    name: "multi-scoped-alerts".to_owned(),
+                    kind: NotificationChannelKind::SlackWebhook,
+                    url: "https://hooks.slack.com/services/T000/B000/MULTI".to_owned(),
+                    recipients: Vec::new(),
+                    events: vec![crate::RealtimeEventKind::RunFailed],
+                    pipeline_ids: vec![p1.id, p2.id],
+                    environments: Vec::new(),
+                    enabled: true,
+                    secret_id: None,
+                    custom_headers: Vec::new(),
+                    payload_properties: Vec::new(),
+                },
+            )
+            .await
+            .expect("create multi-scoped channel");
+
+        let workspace_wide = store
+            .create_notification_channel(
+                &op,
+                CreateNotificationChannelRequest {
+                    name: "workspace-wide-alerts".to_owned(),
+                    kind: NotificationChannelKind::SlackWebhook,
+                    url: "https://hooks.slack.com/services/T000/B000/ALL".to_owned(),
+                    recipients: Vec::new(),
+                    events: vec![crate::RealtimeEventKind::RunFailed],
+                    pipeline_ids: Vec::new(),
+                    environments: Vec::new(),
+                    enabled: true,
+                    secret_id: None,
+                    custom_headers: Vec::new(),
+                    payload_properties: Vec::new(),
+                },
+            )
+            .await
+            .expect("create workspace-wide channel");
+
+        store
+            .delete_pipeline(&op, p1.id)
+            .await
+            .expect("delete first pipeline");
+
+        let single_after = store
+            .get_notification_channel(single_scoped.id)
+            .await
+            .expect("get single channel");
+        assert!(single_after.pipeline_ids.is_empty());
+        assert!(!single_after.enabled);
+        assert_eq!(
+            single_after.auto_paused_reason.as_deref(),
+            Some("scoped_pipeline_deleted")
+        );
+
+        let multi_after = store
+            .get_notification_channel(multi_scoped.id)
+            .await
+            .expect("get multi channel");
+        assert_eq!(multi_after.pipeline_ids, vec![p2.id]);
+        assert!(multi_after.enabled);
+        assert!(multi_after.auto_paused_reason.is_none());
+
+        let wide_after = store
+            .get_notification_channel(workspace_wide.id)
+            .await
+            .expect("get workspace-wide channel");
+        assert!(wide_after.pipeline_ids.is_empty());
+        assert!(wide_after.enabled);
+        assert!(wide_after.auto_paused_reason.is_none());
+
+        let audit = store
+            .list_audit(AuditListParams {
+                action: Some("pipeline.delete".to_owned()),
+                ..AuditListParams::default()
+            })
+            .await
+            .expect("list pipeline.delete audit entries");
+        let entry = audit
+            .entries
+            .into_iter()
+            .find(|e| e.resource_id == p1.id.to_string())
+            .expect("pipeline.delete audit entry");
+        let pruned_ids = entry.metadata["pruned_notification_channel_ids"]
+            .as_array()
+            .expect("pruned_notification_channel_ids array");
+        assert!(pruned_ids.contains(&json!(single_scoped.id)));
+        assert!(pruned_ids.contains(&json!(multi_scoped.id)));
+        let auto_paused_ids = entry.metadata["auto_paused_notification_channel_ids"]
+            .as_array()
+            .expect("auto_paused_notification_channel_ids array");
+        assert_eq!(auto_paused_ids, &[json!(single_scoped.id)]);
+
+        // Re-enabling the channel clears auto_paused_reason.
+        let resumed = store
+            .update_notification_channel(
+                &op,
+                single_scoped.id,
+                UpdateNotificationChannelRequest {
+                    enabled: Some(true),
+                    ..UpdateNotificationChannelRequest::default()
+                },
+            )
+            .await
+            .expect("re-enable single channel");
+        assert!(resumed.enabled);
+        assert!(resumed.auto_paused_reason.is_none());
+    }
+
+    #[tokio::test]
+    async fn delete_sample_dataset_cascade_prunes_and_auto_pauses_notification_channels() {
+        let store = InMemoryStore::new();
+        let admin = mk_fast_user(&store, "sample-cascade-admin", vec![Role::Admin]).await;
+        let seeded = store
+            .seed_sample_dataset(Some(&admin))
+            .await
+            .expect("seed sample dataset");
+
+        let policy = store
+            .create_policy(
+                &admin,
+                CreatePolicyRequest {
+                    name: "sample-policy".to_owned(),
+                    description: "sample policy".to_owned(),
+                    connection_id: seeded.connection.id,
+                    sink_id: seeded.sink.id,
+                    environment: PolicyEnvironment::LowerEnv,
+                    target_mode: TargetMode::Lake,
+                },
+            )
+            .await
+            .expect("create sample policy");
+        let pv = store
+            .create_policy_version(
+                &admin,
+                policy.id,
+                CreatePolicyVersionRequest {
+                    definition: PolicyDefinition {
+                        tables: simple_public_table_rules(),
+                        subsetting: None,
+                    },
+                },
+            )
+            .await
+            .expect("create policy version");
+        store
+            .submit_policy_version(&admin, policy.id, pv.version)
+            .await
+            .expect("submit policy version");
+        let approver = mk_fast_user(&store, "peer-approver", vec![Role::Admin]).await;
+        store
+            .approve_policy_version(
+                &approver,
+                policy.id,
+                pv.version,
+                ApprovalDecisionRequest {
+                    comment: "approved".to_owned(),
+                },
+            )
+            .await
+            .expect("approve policy version");
+
+        let pipeline = store
+            .create_pipeline(
+                &admin,
+                CreatePipelineRequest {
+                    name: "sample-cascade-pipeline".to_owned(),
+                    connection_id: seeded.connection.id,
+                    sink_id: seeded.sink.id,
+                    policy_id: policy.id,
+                    policy_version: pv.version,
+                    target_mode: TargetMode::Lake,
+                    drift_policy: None,
+                    pre_run_freshness_check_enabled: None,
+                    pre_run_freshness_limit_secs: None,
+                    schedule_cron: None,
+                    schedule_timezone: None,
+                    post_job_scripts: Vec::new(),
+                    retry_max_attempts: None,
+                    retry_initial_delay_secs: None,
+                    retry_max_delay_secs: None,
+                    retry_backoff_multiplier: None,
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
+                    tag_ids: Vec::new(),
+                },
+            )
+            .await
+            .expect("create sample pipeline");
+
+        let channel = store
+            .create_notification_channel(
+                &admin,
+                CreateNotificationChannelRequest {
+                    name: "sample-scoped-channel".to_owned(),
+                    kind: NotificationChannelKind::SlackWebhook,
+                    url: "https://hooks.slack.com/services/T000/B000/SAMPLE".to_owned(),
+                    recipients: Vec::new(),
+                    events: vec![crate::RealtimeEventKind::RunFailed],
+                    pipeline_ids: vec![pipeline.id],
+                    environments: Vec::new(),
+                    enabled: true,
+                    secret_id: None,
+                    custom_headers: Vec::new(),
+                    payload_properties: Vec::new(),
+                },
+            )
+            .await
+            .expect("create channel scoped to sample pipeline");
+
+        let deleted = store
+            .delete_sample_dataset(&admin, true)
+            .await
+            .expect("cascade delete sample dataset");
+        assert!(deleted.deleted);
+        assert_eq!(deleted.pipelines_deleted, 1);
+
+        let channel_after = store
+            .get_notification_channel(channel.id)
+            .await
+            .expect("get channel after sample cascade");
+        assert!(channel_after.pipeline_ids.is_empty());
+        assert!(!channel_after.enabled);
+        assert_eq!(
+            channel_after.auto_paused_reason.as_deref(),
+            Some("scoped_pipeline_deleted")
+        );
+
+        let audit = store
+            .list_audit(AuditListParams {
+                action: Some("onboarding.sample_dataset.delete".to_owned()),
+                ..AuditListParams::default()
+            })
+            .await
+            .expect("list sample dataset delete audit");
+        let entry = audit
+            .entries
+            .first()
+            .expect("sample dataset delete audit entry");
+        assert_eq!(
+            entry.metadata["pruned_notification_channel_ids"],
+            json!([channel.id])
+        );
+        assert_eq!(
+            entry.metadata["auto_paused_notification_channel_ids"],
+            json!([channel.id])
+        );
+    }
+
+    #[tokio::test]
+    async fn update_notification_channel_allows_legacy_deleted_pipeline_ids_but_rejects_new_missing_ids()
+     {
+        let store = InMemoryStore::new();
+        let (op, live_pipeline) =
+            setup_lineage_test_pipeline(&store, simple_public_table_rules()).await;
+
+        let channel = store
+            .create_notification_channel(
+                &op,
+                CreateNotificationChannelRequest {
+                    name: "legacy-scope-channel".to_owned(),
+                    kind: NotificationChannelKind::SlackWebhook,
+                    url: "https://hooks.slack.com/services/T000/B000/LEGACY".to_owned(),
+                    recipients: Vec::new(),
+                    events: vec![crate::RealtimeEventKind::RunFailed],
+                    pipeline_ids: vec![live_pipeline.id],
+                    environments: Vec::new(),
+                    enabled: true,
+                    secret_id: None,
+                    custom_headers: Vec::new(),
+                    payload_properties: Vec::new(),
+                },
+            )
+            .await
+            .expect("create channel");
+
+        // Simulate a legacy channel that already holds a deleted pipeline ID.
+        let legacy_deleted_id = Uuid::new_v4();
+        {
+            let mut guard = store.write().expect("lock store");
+            guard
+                .notification_channels
+                .get_mut(&channel.id)
+                .expect("channel exists")
+                .pipeline_ids
+                .push(legacy_deleted_id);
+        }
+
+        // 1. Editing unrelated fields while leaving pipeline_ids untouched succeeds.
+        let renamed = store
+            .update_notification_channel(
+                &op,
+                channel.id,
+                UpdateNotificationChannelRequest {
+                    name: Some("legacy-scope-renamed".to_owned()),
+                    pipeline_ids: Some(vec![live_pipeline.id, legacy_deleted_id]),
+                    ..UpdateNotificationChannelRequest::default()
+                },
+            )
+            .await
+            .expect("rename channel with existing deleted pipeline ID");
+        assert_eq!(renamed.name, "legacy-scope-renamed");
+        assert_eq!(
+            renamed.pipeline_ids,
+            vec![live_pipeline.id, legacy_deleted_id]
+        );
+
+        // 2. Removing the deleted pipeline ID succeeds.
+        let cleaned = store
+            .update_notification_channel(
+                &op,
+                channel.id,
+                UpdateNotificationChannelRequest {
+                    pipeline_ids: Some(vec![live_pipeline.id]),
+                    ..UpdateNotificationChannelRequest::default()
+                },
+            )
+            .await
+            .expect("remove deleted pipeline ID");
+        assert_eq!(cleaned.pipeline_ids, vec![live_pipeline.id]);
+
+        // 3. Adding a newly supplied nonexistent pipeline ID still fails with 404.
+        let brand_new_missing = Uuid::new_v4();
+        let err = store
+            .update_notification_channel(
+                &op,
+                channel.id,
+                UpdateNotificationChannelRequest {
+                    pipeline_ids: Some(vec![live_pipeline.id, brand_new_missing]),
+                    ..UpdateNotificationChannelRequest::default()
+                },
+            )
+            .await
+            .expect_err("adding brand-new nonexistent pipeline ID must fail");
+        assert!(matches!(
+            err,
+            ServerError::NotFound {
+                resource: "pipeline",
+                ..
+            }
+        ));
     }
 }
 

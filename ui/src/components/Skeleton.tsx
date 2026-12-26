@@ -356,6 +356,8 @@ function renderScreenBody(screen: ScreenId | undefined): ReactNode {
     case 'keys':
     case 'users':
     case 'security':
+    case 'alerts':
+    case 'system':
       return (
         <>
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">

@@ -5026,6 +5026,13 @@ async fn approvals_queue_enforces_rbac_and_filters_by_query_params() {
         "/api/approvals/queue?include_policy_id=not-a-uuid",
         "/api/approvals/queue?version_id=not-a-uuid",
         "/api/approvals/queue?show_all=true&show_all=false",
+        "/api/approvals/queue?include_definitions=maybe",
+        "/api/approvals/queue?include_definitions=true&include_definitions=false",
+        "/api/approvals/queue?limit=0",
+        "/api/approvals/queue?limit=-1",
+        "/api/approvals/queue?limit=1&limit=2",
+        "/api/approvals/queue?offset=abc",
+        "/api/approvals/queue?offset=0&offset=1",
     ] {
         let (st, err) = send_json(&h.app, Method::GET, bad_url, Some(&h.viewer_tok), None).await;
         assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "url={bad_url}: {err}");
@@ -5279,6 +5286,78 @@ async fn approvals_queue_enforces_rbac_and_filters_by_query_params() {
         hist_items
             .iter()
             .any(|e| e["current"]["version"]["id"] == p_review_v1_id)
+    );
+
+    // 10. `include_definitions=false` omits `definition` on both `current` and `previous`,
+    //     populates `table_count`, and preserves `approvals` metadata.
+    let (st, summary_q) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/approvals/queue?show_all=true&include_definitions=false",
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let summary_items = summary_q.as_array().expect("summary array");
+    assert_eq!(summary_items.len(), 3);
+    for item in summary_items {
+        assert!(
+            item["current"]["version"].get("definition").is_none(),
+            "include_definitions=false must omit current.version.definition: {item}"
+        );
+        assert_eq!(item["current"]["table_count"], 1);
+        if !item["previous"].is_null() {
+            assert!(
+                item["previous"]["version"].get("definition").is_none(),
+                "include_definitions=false must omit previous.version.definition: {item}"
+            );
+            assert_eq!(item["previous"]["table_count"], 1);
+        }
+    }
+    let review_summary = summary_items
+        .iter()
+        .find(|e| e["policy"]["id"] == p_review)
+        .expect("review summary entry");
+    assert_eq!(
+        review_summary["previous"]["approvals"][0]["approver_username"],
+        "approver"
+    );
+
+    // 11. `limit` and `offset` paginate deterministically across `show_all=true`.
+    let (st, page0) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/approvals/queue?show_all=true&include_definitions=false&limit=2&offset=0",
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let page0_items = page0.as_array().expect("page0 array");
+    assert_eq!(page0_items.len(), 2);
+    let (st, page1) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/approvals/queue?show_all=true&include_definitions=false&limit=2&offset=2",
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let page1_items = page1.as_array().expect("page1 array");
+    assert_eq!(page1_items.len(), 1);
+    assert_eq!(
+        page0_items[0]["policy"]["id"],
+        summary_items[0]["policy"]["id"]
+    );
+    assert_eq!(
+        page0_items[1]["policy"]["id"],
+        summary_items[1]["policy"]["id"]
+    );
+    assert_eq!(
+        page1_items[0]["policy"]["id"],
+        summary_items[2]["policy"]["id"]
     );
 }
 

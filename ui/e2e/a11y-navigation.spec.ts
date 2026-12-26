@@ -8,11 +8,14 @@ const EXPECTED_SCREENS = [
   { button: /catalog explorer/i, title: 'Catalog Explorer - unbak' },
   { button: /classification queue/i, title: 'Classification Queue - unbak' },
   { button: /policy editor/i, title: 'Policy Editor - unbak' },
+  { button: /transform presets/i, title: 'Transform Presets - unbak' },
   { button: /approvals \(four-eyes\)/i, title: 'Approvals (Four-Eyes) - unbak' },
   { button: /pipelines & runs/i, title: 'Pipelines & Runs - unbak' },
   { button: /keys & secrets/i, title: 'Keys & Secrets - unbak' },
   { button: /users & access/i, title: 'Users & Access - unbak' },
-  { button: /security & audit/i, title: 'Security & Audit - unbak' },
+  { button: /alerts & webhooks/i, title: 'Alerts & Webhooks - unbak' },
+  { button: /audit log/i, title: 'Audit Log - unbak' },
+  { button: /system status/i, title: 'System Status - unbak' },
 ] as const;
 
 async function signIn(page: Page, username: string) {

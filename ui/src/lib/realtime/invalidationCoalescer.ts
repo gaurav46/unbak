@@ -239,6 +239,7 @@ export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly Inv
       return [
         opTarget(['pipelines']),
         opTarget(['pipeline-health-summary']),
+        opTarget(['notifications', 'channels']),
         opTarget(['connections'], { exact: true }),
         opTarget(['sinks']),
         opTarget(['runs', 'list']),
