@@ -117,10 +117,7 @@ impl EnvelopeKeyProvider {
             guard.values().cloned().collect()
         };
 
-        let mut rotated = Vec::with_capacity(snapshot.len());
-        for env in &snapshot {
-            rotated.push(self.cipher.rewrap_dek(env, target_kek_id).await?);
-        }
+        let rotated = self.cipher.rewrap_deks(&snapshot, target_kek_id).await?;
 
         let count = rotated.len();
         let mut guard = self.secrets.write().map_err(|_| KeyError::LockPoisoned)?;

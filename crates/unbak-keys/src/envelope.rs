@@ -1,11 +1,14 @@
 //! AES-256-GCM envelope encryption, decryption, and KEK rotation (ADR 0008).
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::engine::general_purpose::STANDARD;
+use futures::future::try_join;
+use futures::stream::{self, StreamExt as _, TryStreamExt as _};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use unbak_core::SecretBytes;
 use zeroize::Zeroizing;
@@ -36,6 +39,7 @@ pub const NONCE_LEN: usize = 12;
 const DATA_AAD_DOMAIN: &[u8] = b"unbak:secret:v1\0";
 const DEK_WRAP_AAD_DOMAIN: &[u8] = b"unbak:dek-wrap:v1\0";
 const DEK_WRAP_TAG: &[u8] = b"dek-wrap";
+const DEFAULT_KEK_FETCH_CONCURRENCY: usize = 16;
 
 /// Envelope-encrypted secret stored in the metadata database (ADR 0008).
 ///
@@ -240,6 +244,9 @@ impl EnvelopeCipher {
     /// Re-wrap the DEK of `wrapped` under `new_kek_id` (or the active KEK when `None`) without
     /// decrypting or modifying `wrapped.ciphertext` or `wrapped.data_nonce` (ADR 0008).
     ///
+    /// Fetches the KEK once when source and target KEK IDs match, or fetches both KEKs
+    /// concurrently via `try_join` when they differ.
+    ///
     /// # Errors
     /// Returns [`KeyError`] if the old DEK cannot be authenticated/unwrapped or if the target KEK
     /// is missing.
@@ -250,25 +257,78 @@ impl EnvelopeCipher {
     ) -> Result<WrappedSecret> {
         validate_wrapped_header(wrapped)?;
 
-        let dek = self.unwrap_dek(wrapped).await?;
-        let (target_kek_id, target_kek) = self.resolve_target_kek(new_kek_id).await?;
-        let target_cipher = cipher_from_32_bytes(target_kek.expose_secret())?;
-        let (new_wrapped_dek, new_dek_nonce) =
-            wrap_dek_with_cipher(&target_cipher, &wrapped.secret_id, &target_kek_id, &dek)?;
+        let (target_kek_id, source_kek, target_kek_opt) = self
+            .fetch_source_and_target_keks(&wrapped.kek_id, new_kek_id)
+            .await?;
+        let source_cipher = cipher_from_32_bytes(source_kek.expose_secret())?;
+        drop(source_kek);
 
-        Ok(WrappedSecret {
-            secret_id: wrapped.secret_id.clone(),
-            purpose: wrapped.purpose.clone(),
-            kek_id: target_kek_id,
-            algorithm: wrapped.algorithm.clone(),
-            version: wrapped.version,
-            wrapped_dek: new_wrapped_dek,
-            dek_nonce: new_dek_nonce,
-            ciphertext: wrapped.ciphertext.clone(),
-            data_nonce: wrapped.data_nonce,
-            kem_ciphertext: None,
-            pqc_key_id: None,
-        })
+        if let Some(target_kek) = target_kek_opt {
+            let target_cipher = cipher_from_32_bytes(target_kek.expose_secret())?;
+            drop(target_kek);
+            rewrap_v1_with_ciphers(wrapped, &source_cipher, &target_kek_id, &target_cipher)
+        } else {
+            rewrap_v1_with_ciphers(wrapped, &source_cipher, &target_kek_id, &source_cipher)
+        }
+    }
+
+    /// Re-wrap a batch of v1 classical [`WrappedSecret`] DEKs under `new_kek_id` (or the active
+    /// KEK when `None`) without decrypting or modifying any secret ciphertext or `data_nonce`.
+    ///
+    /// Resolves the target KEK once, fetches each distinct required KEK with bounded concurrency,
+    /// expands each `Aes256Gcm` key schedule once per unique KEK, and re-wraps all DEKs locally.
+    /// All KEK material and expanded ciphers remain scoped to this call and are zeroized on drop.
+    ///
+    /// # Errors
+    /// Returns [`KeyError`] if any envelope header is invalid, any KEK lookup fails, or any DEK
+    /// fails authentication or re-wrapping.
+    pub async fn rewrap_deks(
+        &self,
+        envelopes: &[WrappedSecret],
+        new_kek_id: Option<&str>,
+    ) -> Result<Vec<WrappedSecret>> {
+        if envelopes.is_empty() {
+            return Ok(Vec::new());
+        }
+        for wrapped in envelopes {
+            validate_wrapped_header(wrapped)?;
+        }
+
+        let target_kek_id = self.resolve_target_kek_id(new_kek_id).await?;
+        let mut unique_kek_ids: BTreeSet<&str> =
+            envelopes.iter().map(|env| env.kek_id.as_str()).collect();
+        unique_kek_ids.insert(target_kek_id.as_str());
+
+        let keks = self.fetch_keks_bounded(&unique_kek_ids).await?;
+        let mut ciphers: BTreeMap<String, Aes256Gcm> = BTreeMap::new();
+        for (kek_id, kek) in keks {
+            let cipher = cipher_from_32_bytes(kek.expose_secret())?;
+            ciphers.insert(kek_id, cipher);
+        }
+
+        let target_cipher =
+            ciphers
+                .get(target_kek_id.as_str())
+                .ok_or_else(|| KeyError::KekNotFound {
+                    kek_id: target_kek_id.clone(),
+                })?;
+
+        let mut rotated = Vec::with_capacity(envelopes.len());
+        for wrapped in envelopes {
+            let source_cipher =
+                ciphers
+                    .get(wrapped.kek_id.as_str())
+                    .ok_or_else(|| KeyError::KekNotFound {
+                        kek_id: wrapped.kek_id.clone(),
+                    })?;
+            rotated.push(rewrap_v1_with_ciphers(
+                wrapped,
+                source_cipher,
+                &target_kek_id,
+                target_cipher,
+            )?);
+        }
+        Ok(rotated)
     }
 
     /// Re-wrap a v2 hybrid DEK under a rotated classical KEK and/or rotated `ML-KEM-768` keypair
@@ -315,16 +375,53 @@ impl EnvelopeCipher {
         })
     }
 
+    async fn resolve_target_kek_id(&self, target_kek_id: Option<&str>) -> Result<String> {
+        match target_kek_id {
+            Some(id) => Ok(id.to_owned()),
+            None => self.kek_provider.active_kek_id().await,
+        }
+    }
+
     async fn resolve_target_kek(
         &self,
         target_kek_id: Option<&str>,
     ) -> Result<(String, KekMaterial)> {
-        let kek_id = match target_kek_id {
-            Some(id) => id.to_owned(),
-            None => self.kek_provider.active_kek_id().await?,
-        };
+        let kek_id = self.resolve_target_kek_id(target_kek_id).await?;
         let kek = self.kek_provider.get_kek(&kek_id).await?;
         Ok((kek_id, kek))
+    }
+
+    async fn fetch_source_and_target_keks(
+        &self,
+        source_kek_id: &str,
+        new_kek_id: Option<&str>,
+    ) -> Result<(String, KekMaterial, Option<KekMaterial>)> {
+        let target_kek_id = self.resolve_target_kek_id(new_kek_id).await?;
+        if target_kek_id == source_kek_id {
+            let kek = self.kek_provider.get_kek(source_kek_id).await?;
+            Ok((target_kek_id, kek, None))
+        } else {
+            let (source_kek, target_kek) = try_join(
+                self.kek_provider.get_kek(source_kek_id),
+                self.kek_provider.get_kek(&target_kek_id),
+            )
+            .await?;
+            Ok((target_kek_id, source_kek, Some(target_kek)))
+        }
+    }
+
+    async fn fetch_keks_bounded(
+        &self,
+        kek_ids: &BTreeSet<&str>,
+    ) -> Result<BTreeMap<String, KekMaterial>> {
+        stream::iter(kek_ids.iter().copied())
+            .map(|kek_id| async move {
+                let kek = self.kek_provider.get_kek(kek_id).await?;
+                Ok::<(String, KekMaterial), KeyError>((kek_id.to_owned(), kek))
+            })
+            .buffer_unordered(DEFAULT_KEK_FETCH_CONCURRENCY)
+            .try_collect()
+            .await
     }
 
     async fn unwrap_dek(&self, wrapped: &WrappedSecret) -> Result<Zeroizing<[u8; DEK_LEN]>> {
@@ -367,6 +464,32 @@ impl EnvelopeCipher {
         let kek_cipher = cipher_from_32_bytes(&hybrid_kek[..])?;
         decrypt_dek_with_cipher(&kek_cipher, wrapped, &dek_aad)
     }
+}
+
+fn rewrap_v1_with_ciphers(
+    wrapped: &WrappedSecret,
+    source_cipher: &Aes256Gcm,
+    target_kek_id: &str,
+    target_cipher: &Aes256Gcm,
+) -> Result<WrappedSecret> {
+    let dek_aad = build_dek_wrap_aad(&wrapped.secret_id, &wrapped.kek_id);
+    let dek = decrypt_dek_with_cipher(source_cipher, wrapped, &dek_aad)?;
+    let (new_wrapped_dek, new_dek_nonce) =
+        wrap_dek_with_cipher(target_cipher, &wrapped.secret_id, target_kek_id, &dek)?;
+
+    Ok(WrappedSecret {
+        secret_id: wrapped.secret_id.clone(),
+        purpose: wrapped.purpose.clone(),
+        kek_id: target_kek_id.to_owned(),
+        algorithm: wrapped.algorithm.clone(),
+        version: wrapped.version,
+        wrapped_dek: new_wrapped_dek,
+        dek_nonce: new_dek_nonce,
+        ciphertext: wrapped.ciphertext.clone(),
+        data_nonce: wrapped.data_nonce,
+        kem_ciphertext: None,
+        pqc_key_id: None,
+    })
 }
 
 fn wrap_dek_with_cipher(
