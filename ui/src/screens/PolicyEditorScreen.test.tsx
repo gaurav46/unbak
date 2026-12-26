@@ -5390,4 +5390,54 @@ describe('PolicyEditorScreen', () => {
       /blocked in lower-env: `generalize` is not allowed for phi\.direct/i,
     );
   });
+
+  it('preserves existing column key_name when bulk applying a keyless consistent preset', async () => {
+    const user = userEvent.setup();
+    const keylessConsistentPresetId = '00000000-0000-0000-0000-000000000999';
+    server.use(
+      http.get(`${API_BASE}/transform-presets`, () =>
+        HttpResponse.json([
+          {
+            id: keylessConsistentPresetId,
+            name: 'Keyless Consistent Scramble',
+            description: 'Consistent character scramble that inherits column key',
+            action: 'character_scramble',
+            key_name: null,
+            transform_params: { consistent: true, preserve_case: true },
+            built_in: false,
+            created_by: 'alex.steward',
+            created_at: '2026-11-15T10:00:00Z',
+            updated_at: '2026-11-15T10:00:00Z',
+          },
+        ]),
+      ),
+    );
+
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+
+    // mrn starts with tokenize + patient-token-key
+    expect(
+      await screen.findByRole('button', { name: /configure parameters for mrn/i }),
+    ).toHaveTextContent(/patient-token-key/i);
+
+    await user.click(screen.getByRole('checkbox', { name: /select column mrn/i }));
+    const bulkBar = screen.getByRole('region', { name: /bulk column actions/i });
+    const bulkPresetSelect = await within(bulkBar).findByLabelText(
+      /apply preset to selected columns/i,
+    );
+    await waitFor(() => {
+      expect(
+        within(bulkPresetSelect).getByRole('option', { name: /keyless consistent scramble/i }),
+      ).toBeInTheDocument();
+    });
+
+    await user.selectOptions(bulkPresetSelect, keylessConsistentPresetId);
+    await user.click(within(bulkBar).getByRole('button', { name: /^apply$/i }));
+
+    expect(screen.getByLabelText('Action for mrn')).toHaveValue('character_scramble');
+    expect(screen.getByRole('button', { name: /configure parameters for mrn/i })).toHaveTextContent(
+      /patient-token-key/i,
+    );
+  });
 });

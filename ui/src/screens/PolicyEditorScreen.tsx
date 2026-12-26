@@ -4932,7 +4932,7 @@ function TableRuleEditor({
         const nextAction = chosenPreset.action;
         const nextKeyName = chosenPreset.key_name
           ? chosenPreset.key_name
-          : actionSupportsKeyName(nextAction)
+          : actionSupportsKeyName(nextAction, chosenPreset.transform_params)
             ? (col.key_name ?? null)
             : null;
         return {

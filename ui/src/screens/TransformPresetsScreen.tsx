@@ -68,6 +68,7 @@ import {
 import { LiveStatusRegion, LoadingStatus } from '../components/LiveStatusRegion';
 import { ModalDialog } from '../components/ModalDialog';
 import { PermissionGateNotice } from '../components/PermissionGateNotice';
+import type { PickerQueryStatus } from '../components/PickerQueryState';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import { ScrollableRegion } from '../components/ScrollableRegion';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
@@ -76,7 +77,12 @@ import { formatTimestamp } from '../lib/format';
 import { POLICY_COLUMN_ACTIONS } from '../lib/policyJson';
 import { isModifiedClick, serializeRoute, type AppRoute } from '../lib/router';
 import { buildDefaultScreenAction } from '../lib/screenAccess';
-import { actionSupportsKeyName, sanitizeTransformParamsForAction } from '../lib/transformParams';
+import {
+  actionSupportsKeyName,
+  LEAF_COLUMN_ACTIONS,
+  sanitizeTransformParamsForAction,
+  seedTransformParamsForAction,
+} from '../lib/transformParams';
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 
 export interface TransformPresetsScreenProps {
@@ -99,6 +105,16 @@ const FORBIDDEN_SECRET_KEYS = new Set([
 ]);
 
 const VALID_ACTIONS = new Set<string>(POLICY_COLUMN_ACTIONS);
+
+const COMPOSITE_ACTIONS: ReadonlySet<ColumnAction> = new Set([
+  'json_mask',
+  'xml_mask',
+  'regex_mask',
+]);
+
+function isCompositeAction(action: ColumnAction): boolean {
+  return COMPOSITE_ACTIONS.has(action);
+}
 
 function formatActionLabel(action: ColumnAction): string {
   return action.replace(/_/g, ' ');
@@ -372,6 +388,25 @@ export function TransformPresetsScreen({
     return map;
   }, [usageQuery.data]);
 
+  const {
+    isLoading: keysLoading,
+    error: keysError,
+    isFetching: keysFetching,
+    refetch: refetchKeys,
+  } = keysQuery;
+  const keysQueryStatus = useMemo<PickerQueryStatus | undefined>(
+    () =>
+      canReadKeys
+        ? {
+            isLoading: keysLoading,
+            error: keysError,
+            isFetching: keysFetching,
+            onRetry: () => void refetchKeys(),
+          }
+        : undefined,
+    [canReadKeys, keysLoading, keysError, keysFetching, refetchKeys],
+  );
+
   const tokenizationKeys = useMemo(
     () => (keysQuery.data ?? []).filter((k) => k.purpose === 'tokenization'),
     [keysQuery.data],
@@ -545,11 +580,12 @@ export function TransformPresetsScreen({
   };
 
   const handleActionChange = (nextAction: ColumnAction) => {
+    const nextParams = seedTransformParamsForAction(nextAction, draftParams);
     setDraftAction(nextAction);
-    if (!actionSupportsKeyName(nextAction)) {
+    setDraftParams(nextParams);
+    if (!actionSupportsKeyName(nextAction, nextParams)) {
       setDraftKeyName(null);
     }
-    setDraftParams(sanitizeTransformParamsForAction(nextAction, draftParams));
   };
 
   const handleSubmitEditor = async (event: SubmitEvent<HTMLFormElement>) => {
@@ -562,9 +598,14 @@ export function TransformPresetsScreen({
       focusFieldById(nameFieldId);
       return;
     }
-    const flushedParams = flushParamsRef.current ? flushParamsRef.current() : draftParams;
+    const flushedParams =
+      !isCompositeAction(draftAction) && flushParamsRef.current
+        ? flushParamsRef.current()
+        : draftParams;
     const sanitizedParams = sanitizeTransformParamsForAction(draftAction, flushedParams);
-    const keyName = actionSupportsKeyName(draftAction) ? draftKeyName?.trim() || null : null;
+    const keyName = actionSupportsKeyName(draftAction, sanitizedParams)
+      ? draftKeyName?.trim() || null
+      : null;
 
     try {
       if (editorMode === 'create') {
@@ -773,10 +814,18 @@ export function TransformPresetsScreen({
     );
   }
 
-  const deleteUsage = deleteTarget ? usageByPresetId.get(deleteTarget.id) : null;
+  const usageUnavailable = usageQuery.isLoading || usageQuery.isError;
+  const deleteUsage =
+    !usageUnavailable && deleteTarget ? usageByPresetId.get(deleteTarget.id) : null;
   const deleteOccurrenceCount = deleteUsage?.occurrences.length ?? 0;
   const deletePolicyCount = deleteUsage?.affected_policy_count ?? 0;
   const editorPending = createPreset.isPending || updatePreset.isPending;
+
+  const isEditingComposite = editorMode === 'edit' && isCompositeAction(draftAction);
+  const modalActionOptions: readonly ColumnAction[] =
+    editorMode === 'edit' && !LEAF_COLUMN_ACTIONS.includes(draftAction)
+      ? [draftAction, ...LEAF_COLUMN_ACTIONS]
+      : LEAF_COLUMN_ACTIONS;
 
   return (
     <div className="flex flex-col gap-5 p-6">
@@ -848,10 +897,11 @@ export function TransformPresetsScreen({
         />
       </div>
 
-      {(presetsQuery.isError || usageQuery.isError) && (
+      {presetsQuery.isError && (
         <QueryErrorBanner
           title="Could not load transform presets"
-          error={presetsQuery.error ?? usageQuery.error}
+          error={presetsQuery.error}
+          isRetrying={presetsQuery.isFetching}
           onRetry={() => {
             void presetsQuery.refetch();
             void usageQuery.refetch();
@@ -922,6 +972,19 @@ export function TransformPresetsScreen({
               </Select>
             </div>
           </div>
+
+          {!presetsQuery.isError && usageQuery.isError && (
+            <div className="border-b border-slate-200 px-4 py-2.5">
+              <QueryErrorBanner
+                tone="warning"
+                compact
+                title="Policy usage audit unavailable"
+                error={usageQuery.error}
+                isRetrying={usageQuery.isFetching}
+                onRetry={() => void usageQuery.refetch()}
+              />
+            </div>
+          )}
 
           {presetsQuery.isLoading ? (
             <div className="p-8">
@@ -1026,10 +1089,30 @@ export function TransformPresetsScreen({
                           )}
                         </td>
                         <td className="px-3 py-3 text-right tabular-nums text-slate-700">
-                          {baseline}
+                          {usageUnavailable ? (
+                            <span
+                              className="text-slate-400"
+                              aria-label={
+                                usageQuery.isLoading ? 'Loading usage' : 'Usage unavailable'
+                              }
+                            >
+                              —
+                            </span>
+                          ) : (
+                            baseline
+                          )}
                         </td>
                         <td className="px-4 py-3 text-right tabular-nums">
-                          {overrides > 0 ? (
+                          {usageUnavailable ? (
+                            <span
+                              className="text-slate-400"
+                              aria-label={
+                                usageQuery.isLoading ? 'Loading usage' : 'Usage unavailable'
+                              }
+                            >
+                              —
+                            </span>
+                          ) : overrides > 0 ? (
                             <span className="inline-flex items-center rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-xs font-semibold text-amber-800">
                               {overrides}
                             </span>
@@ -1117,15 +1200,17 @@ export function TransformPresetsScreen({
                   )}
                 </div>
 
-                {recentEditPresetId === selectedPreset.id && affectedPolicies.length > 0 && (
-                  <div
-                    role="status"
-                    className="rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-2 text-xs text-indigo-900"
-                  >
-                    Preset updated. Use the propagation bar below to roll this change into policy
-                    drafts for four-eyes approval.
-                  </div>
-                )}
+                {recentEditPresetId === selectedPreset.id &&
+                  !usageUnavailable &&
+                  affectedPolicies.length > 0 && (
+                    <div
+                      role="status"
+                      className="rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-2 text-xs text-indigo-900"
+                    >
+                      Preset updated. Use the propagation bar below to roll this change into policy
+                      drafts for four-eyes approval.
+                    </div>
+                  )}
               </div>
 
               {/* Configuration Card */}
@@ -1157,124 +1242,140 @@ export function TransformPresetsScreen({
 
               {/* Policy Usage Audit */}
               <div className="p-5 space-y-5">
-                {/* Baseline matches */}
-                <div className="space-y-2.5">
-                  <div className="flex items-center justify-between">
-                    <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-600">
-                      Baseline matches ({baselineOccurrences.length})
-                    </h4>
-                  </div>
-                  {baselineOccurrences.length === 0 ? (
-                    <p className="rounded-lg border border-dashed border-slate-200 px-3 py-2.5 text-xs text-slate-500">
-                      No columns currently match this preset&apos;s exact baseline configuration.
-                    </p>
-                  ) : (
-                    <ul className="divide-y divide-slate-100 rounded-lg border border-slate-200 bg-white">
-                      {baselineOccurrences.map((occ, index) => {
-                        const tableKey = `${occ.schema}.${occ.table}`;
-                        const href = serializeRoute({
-                          screen: 'policies',
-                          params: { policyId: occ.policy_id, table: tableKey },
-                        });
-                        return (
-                          <li
-                            key={`${occ.policy_id}-${tableKey}-${occ.column}-${occ.row_rule_when ?? 'col'}-${index}`}
-                            className="flex items-center justify-between gap-3 px-3 py-2.5 text-xs"
-                          >
-                            <div className="min-w-0">
-                              <div className="flex items-center gap-1.5">
-                                <span className="font-medium text-slate-900 truncate">
-                                  {occ.policy_name}
-                                </span>
-                                <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-600">
-                                  v{occ.policy_version} ·{' '}
-                                  {formatPolicyStateLabel(occ.policy_version_state)}
-                                </span>
-                              </div>
-                              <div className="mt-0.5 font-mono text-[11px] text-slate-600 truncate">
-                                {tableKey}.{occ.column}
-                                {occ.row_rule_when ? ` (when ${occ.row_rule_when})` : ''}
-                              </div>
-                            </div>
-                            <a
-                              href={href}
-                              onClick={(e) => handleOpenOccurrence(e, occ)}
-                              className="inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-indigo-700 hover:bg-indigo-50"
-                            >
-                              Open
-                              <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
-                            </a>
-                          </li>
-                        );
-                      })}
-                    </ul>
-                  )}
-                </div>
+                {usageQuery.isLoading ? (
+                  <LoadingStatus>Loading policy usage audit…</LoadingStatus>
+                ) : usageQuery.isError ? (
+                  <QueryErrorBanner
+                    tone="warning"
+                    compact
+                    title="Usage audit unavailable"
+                    error={usageQuery.error}
+                    isRetrying={usageQuery.isFetching}
+                    onRetry={() => void usageQuery.refetch()}
+                  />
+                ) : (
+                  <>
+                    {/* Baseline matches */}
+                    <div className="space-y-2.5">
+                      <div className="flex items-center justify-between">
+                        <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-600">
+                          Baseline matches ({baselineOccurrences.length})
+                        </h4>
+                      </div>
+                      {baselineOccurrences.length === 0 ? (
+                        <p className="rounded-lg border border-dashed border-slate-200 px-3 py-2.5 text-xs text-slate-500">
+                          No columns currently match this preset&apos;s exact baseline
+                          configuration.
+                        </p>
+                      ) : (
+                        <ul className="divide-y divide-slate-100 rounded-lg border border-slate-200 bg-white">
+                          {baselineOccurrences.map((occ, index) => {
+                            const tableKey = `${occ.schema}.${occ.table}`;
+                            const href = serializeRoute({
+                              screen: 'policies',
+                              params: { policyId: occ.policy_id, table: tableKey },
+                            });
+                            return (
+                              <li
+                                key={`${occ.policy_id}-${tableKey}-${occ.column}-${occ.row_rule_when ?? 'col'}-${index}`}
+                                className="flex items-center justify-between gap-3 px-3 py-2.5 text-xs"
+                              >
+                                <div className="min-w-0">
+                                  <div className="flex items-center gap-1.5">
+                                    <span className="font-medium text-slate-900 truncate">
+                                      {occ.policy_name}
+                                    </span>
+                                    <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-600">
+                                      v{occ.policy_version} ·{' '}
+                                      {formatPolicyStateLabel(occ.policy_version_state)}
+                                    </span>
+                                  </div>
+                                  <div className="mt-0.5 font-mono text-[11px] text-slate-600 truncate">
+                                    {tableKey}.{occ.column}
+                                    {occ.row_rule_when ? ` (when ${occ.row_rule_when})` : ''}
+                                  </div>
+                                </div>
+                                <a
+                                  href={href}
+                                  onClick={(e) => handleOpenOccurrence(e, occ)}
+                                  className="inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-indigo-700 hover:bg-indigo-50"
+                                >
+                                  Open
+                                  <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
+                                </a>
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      )}
+                    </div>
 
-                {/* Overrides */}
-                <div className="space-y-2.5">
-                  <div className="flex items-center justify-between">
-                    <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-600">
-                      Overrides ({overrideOccurrences.length})
-                    </h4>
-                  </div>
-                  {overrideOccurrences.length === 0 ? (
-                    <p className="rounded-lg border border-dashed border-slate-200 px-3 py-2.5 text-xs text-slate-500">
-                      No columns have diverged from this preset&apos;s configuration.
-                    </p>
-                  ) : (
-                    <ul className="divide-y divide-amber-100 rounded-lg border border-amber-200 bg-amber-50/30">
-                      {overrideOccurrences.map((occ, index) => {
-                        const tableKey = `${occ.schema}.${occ.table}`;
-                        const href = serializeRoute({
-                          screen: 'policies',
-                          params: { policyId: occ.policy_id, table: tableKey },
-                        });
-                        return (
-                          <li
-                            key={`${occ.policy_id}-${tableKey}-${occ.column}-${occ.row_rule_when ?? 'col'}-${index}`}
-                            className="flex items-start justify-between gap-3 px-3 py-2.5 text-xs"
-                          >
-                            <div className="min-w-0 space-y-0.5">
-                              <div className="flex flex-wrap items-center gap-1.5">
-                                <span className="font-medium text-slate-900 truncate">
-                                  {occ.policy_name}
-                                </span>
-                                <span className="rounded-full border border-amber-200 bg-amber-100 px-2 py-0.5 text-[10px] font-semibold text-amber-900">
-                                  Custom params
-                                </span>
-                                <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-600">
-                                  v{occ.policy_version}
-                                </span>
-                              </div>
-                              <div className="font-mono text-[11px] text-slate-700 truncate">
-                                {tableKey}.{occ.column}
-                                {occ.row_rule_when ? ` (when ${occ.row_rule_when})` : ''}
-                              </div>
-                              <div className="font-mono text-[11px] text-amber-900/90 wrap-break-word">
-                                {occ.action}
-                                {occ.key_name ? ` · key=${occ.key_name}` : ''} ·{' '}
-                                {formatParamsSummary(occ.transform_params)}
-                              </div>
-                            </div>
-                            <a
-                              href={href}
-                              onClick={(e) => handleOpenOccurrence(e, occ)}
-                              className="inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-indigo-700 hover:bg-indigo-50"
-                            >
-                              Open
-                              <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
-                            </a>
-                          </li>
-                        );
-                      })}
-                    </ul>
-                  )}
-                </div>
+                    {/* Overrides */}
+                    <div className="space-y-2.5">
+                      <div className="flex items-center justify-between">
+                        <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-600">
+                          Overrides ({overrideOccurrences.length})
+                        </h4>
+                      </div>
+                      {overrideOccurrences.length === 0 ? (
+                        <p className="rounded-lg border border-dashed border-slate-200 px-3 py-2.5 text-xs text-slate-500">
+                          No columns have diverged from this preset&apos;s configuration.
+                        </p>
+                      ) : (
+                        <ul className="divide-y divide-amber-100 rounded-lg border border-amber-200 bg-amber-50/30">
+                          {overrideOccurrences.map((occ, index) => {
+                            const tableKey = `${occ.schema}.${occ.table}`;
+                            const href = serializeRoute({
+                              screen: 'policies',
+                              params: { policyId: occ.policy_id, table: tableKey },
+                            });
+                            return (
+                              <li
+                                key={`${occ.policy_id}-${tableKey}-${occ.column}-${occ.row_rule_when ?? 'col'}-${index}`}
+                                className="flex items-start justify-between gap-3 px-3 py-2.5 text-xs"
+                              >
+                                <div className="min-w-0 space-y-0.5">
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <span className="font-medium text-slate-900 truncate">
+                                      {occ.policy_name}
+                                    </span>
+                                    <span className="rounded-full border border-amber-200 bg-amber-100 px-2 py-0.5 text-[10px] font-semibold text-amber-900">
+                                      Custom params
+                                    </span>
+                                    <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-600">
+                                      v{occ.policy_version}
+                                    </span>
+                                  </div>
+                                  <div className="font-mono text-[11px] text-slate-700 truncate">
+                                    {tableKey}.{occ.column}
+                                    {occ.row_rule_when ? ` (when ${occ.row_rule_when})` : ''}
+                                  </div>
+                                  <div className="font-mono text-[11px] text-amber-900/90 wrap-break-word">
+                                    {occ.action}
+                                    {occ.key_name ? ` · key=${occ.key_name}` : ''} ·{' '}
+                                    {formatParamsSummary(occ.transform_params)}
+                                  </div>
+                                </div>
+                                <a
+                                  href={href}
+                                  onClick={(e) => handleOpenOccurrence(e, occ)}
+                                  className="inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-indigo-700 hover:bg-indigo-50"
+                                >
+                                  Open
+                                  <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
+                                </a>
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      )}
+                    </div>
+                  </>
+                )}
               </div>
 
               {/* Sticky Bottom Propagation Bar */}
-              {canAuthor && affectedPolicies.length > 0 && (
+              {canAuthor && !usageUnavailable && affectedPolicies.length > 0 && (
                 <div className="border-t border-slate-200 bg-slate-50/90 p-4 space-y-3">
                   <div className="space-y-1.5">
                     <div className="text-xs font-semibold text-slate-800">
@@ -1490,15 +1591,20 @@ export function TransformPresetsScreen({
           )}
         </FormField>
 
-        <FormField id={actionFieldId} label="Transform action">
+        <FormField
+          id={actionFieldId}
+          label="Transform action"
+          hint="Leaf transform actions only; edit JSON, XML, and regex rules in Policy Editor."
+        >
           {(controlProps) => (
             <Select
               {...controlProps}
               value={draftAction}
+              disabled={isEditingComposite}
               onChange={(e) => handleActionChange(e.target.value as ColumnAction)}
               className="w-full rounded-lg px-3 py-2 text-sm"
             >
-              {POLICY_COLUMN_ACTIONS.map((action) => (
+              {modalActionOptions.map((action) => (
                 <option key={action} value={action}>
                   {action} ({formatActionLabel(action)})
                 </option>
@@ -1507,30 +1613,46 @@ export function TransformPresetsScreen({
           )}
         </FormField>
 
-        {actionSupportsKeyName(draftAction) && (
-          <KeyReferenceField
-            label="Logical key name (optional)"
-            emptyOptionLabel="No default key (use policy/column key)"
-            placeholder="e.g. patient-token-key"
-            value={draftKeyName}
-            tokenizationKeys={tokenizationKeys}
-            canReadKeys={canReadKeys}
-            editable={true}
-            onChange={setDraftKeyName}
-          />
+        {actionSupportsKeyName(draftAction, draftParams) && (
+          <div className="space-y-1">
+            <KeyReferenceField
+              label="Logical key name (optional)"
+              emptyOptionLabel="No default key (use policy/column key)"
+              placeholder="e.g. patient-token-key"
+              value={draftKeyName}
+              tokenizationKeys={tokenizationKeys}
+              canReadKeys={canReadKeys}
+              keysQueryStatus={keysQueryStatus}
+              editable={true}
+              onChange={setDraftKeyName}
+            />
+            {draftParams?.consistent === true && (
+              <p className="text-[11px] text-slate-500">
+                Preserved when Consistent mode is enabled
+              </p>
+            )}
+          </div>
         )}
 
         <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3.5">
           <div className="text-xs font-semibold text-slate-700 mb-2">Transform parameters</div>
-          <LeafTransformParamsEditor
-            action={draftAction}
-            params={draftParams}
-            editable={true}
-            maxKeepLast={64}
-            draftSourceKey={`${editorMode ?? 'closed'}:${editingPresetId ?? 'new'}:${draftAction}`}
-            onChange={setDraftParams}
-            flushRef={flushParamsRef}
-          />
+          {isEditingComposite ? (
+            <p className="text-xs leading-relaxed text-slate-600">
+              Composite transform rules (<code className="font-mono">{draftAction}</code>) must be
+              edited in the Policy Editor drawer. Saving here updates preset metadata while
+              preserving its existing rules.
+            </p>
+          ) : (
+            <LeafTransformParamsEditor
+              action={draftAction}
+              params={draftParams}
+              editable={true}
+              maxKeepLast={64}
+              draftSourceKey={`${editorMode ?? 'closed'}:${editingPresetId ?? 'new'}:${draftAction}`}
+              onChange={setDraftParams}
+              flushRef={flushParamsRef}
+            />
+          )}
         </div>
       </ModalDialog>
 
@@ -1552,24 +1674,49 @@ export function TransformPresetsScreen({
               <h3 id={deleteTitleId} className="text-base font-semibold text-slate-900">
                 Delete preset &ldquo;{deleteTarget?.name}&rdquo;?
               </h3>
-              <p className="text-sm text-slate-600">
-                {deleteOccurrenceCount > 0 ? (
-                  <>
-                    This preset is currently referenced by{' '}
-                    <strong>
-                      {deleteOccurrenceCount} column{deleteOccurrenceCount === 1 ? '' : 's'}
-                    </strong>{' '}
-                    across{' '}
-                    <strong>
-                      {deletePolicyCount} polic{deletePolicyCount === 1 ? 'y' : 'ies'}
-                    </strong>
-                    . Existing policy versions keep their snapshotted transform configuration intact
-                    and will not be modified.
-                  </>
-                ) : (
-                  'This custom preset is not currently referenced by any active policy. Existing policy snapshots remain unaffected.'
-                )}
-              </p>
+              {usageQuery.isLoading ? (
+                <div className="space-y-2">
+                  <p className="text-sm text-amber-800">
+                    Policy usage is currently unverified while the usage audit is loading. Existing
+                    policy snapshots remain unaffected.
+                  </p>
+                  <LoadingStatus>Loading policy usage audit…</LoadingStatus>
+                </div>
+              ) : usageQuery.isError ? (
+                <div className="space-y-2">
+                  <p className="text-sm text-amber-800">
+                    Policy usage is unverified because the usage audit failed to load. Deleting now
+                    proceeds without reference counts; existing policy snapshots remain unaffected.
+                  </p>
+                  <QueryErrorBanner
+                    tone="warning"
+                    compact
+                    title="Policy usage audit unavailable"
+                    error={usageQuery.error}
+                    isRetrying={usageQuery.isFetching}
+                    onRetry={() => void usageQuery.refetch()}
+                  />
+                </div>
+              ) : (
+                <p className="text-sm text-slate-600">
+                  {deleteOccurrenceCount > 0 ? (
+                    <>
+                      This preset is currently referenced by{' '}
+                      <strong>
+                        {deleteOccurrenceCount} column{deleteOccurrenceCount === 1 ? '' : 's'}
+                      </strong>{' '}
+                      across{' '}
+                      <strong>
+                        {deletePolicyCount} polic{deletePolicyCount === 1 ? 'y' : 'ies'}
+                      </strong>
+                      . Existing policy versions keep their snapshotted transform configuration
+                      intact and will not be modified.
+                    </>
+                  ) : (
+                    'This custom preset is not currently referenced by any active policy. Existing policy snapshots remain unaffected.'
+                  )}
+                </p>
+              )}
             </div>
           </div>
 
