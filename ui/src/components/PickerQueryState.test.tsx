@@ -1,9 +1,14 @@
 import { useRef, useState } from 'react';
-import { render, screen } from '@testing-library/react';
+import { render, renderHook, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { ModalDialog } from './ModalDialog';
-import { PickerQueryState, QueryBackedSelect } from './PickerQueryState';
+import {
+  PickerQueryState,
+  QueryBackedSelect,
+  usePickerQueryStatus,
+  type PickerQueryLike,
+} from './PickerQueryState';
 
 describe('PickerQueryState', () => {
   it('renders LoadingStatus with role="status" and suppresses error, fallback, empty, and children while loading', () => {
@@ -373,5 +378,126 @@ describe('QueryBackedSelect', () => {
     expect(document.activeElement).not.toBe(screen.getByRole('button', { name: 'Close' }));
     expect(document.activeElement).not.toBe(document.getElementById('main-content'));
     expect(document.activeElement).not.toBe(document.body);
+  });
+});
+
+describe('usePickerQueryStatus', () => {
+  it('maps query fields to PickerQueryStatus by default and forwards onRetry to refetch', () => {
+    const refetch = vi.fn().mockResolvedValue({ data: [] });
+    const error = new Error('Key service unavailable');
+
+    const { result } = renderHook(() =>
+      usePickerQueryStatus({
+        isLoading: false,
+        error,
+        isFetching: true,
+        refetch,
+      }),
+    );
+
+    expect(result.current.isLoading).toBe(false);
+    expect(result.current.error).toBe(error);
+    expect(result.current.isFetching).toBe(true);
+    expect(typeof result.current.onRetry).toBe('function');
+
+    const retryReturn = result.current.onRetry?.();
+    expect(retryReturn).toBeUndefined();
+    expect(refetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('returns undefined when enabled is false and transitions when enabled changes', () => {
+    const refetch = vi.fn();
+    const query: PickerQueryLike = {
+      isLoading: true,
+      error: null,
+      isFetching: true,
+      refetch,
+    };
+
+    const { result, rerender } = renderHook(
+      ({ enabled }: { enabled: boolean }) => usePickerQueryStatus(query, enabled),
+      { initialProps: { enabled: false } },
+    );
+
+    expect(result.current).toBeUndefined();
+
+    rerender({ enabled: true });
+    expect(result.current).toBeDefined();
+    expect(result.current?.isLoading).toBe(true);
+    expect(result.current?.error).toBeNull();
+    expect(result.current?.isFetching).toBe(true);
+
+    rerender({ enabled: false });
+    expect(result.current).toBeUndefined();
+  });
+
+  it('preserves memoized object identity across new query wrappers with unchanged fields and invalidates when any tracked field changes', () => {
+    const refetchA = vi.fn();
+    const refetchB = vi.fn();
+    const errA = new Error('Timeout');
+
+    const initialQuery: PickerQueryLike = {
+      isLoading: false,
+      error: null,
+      isFetching: false,
+      refetch: refetchA,
+    };
+
+    const { result, rerender } = renderHook(
+      ({ query, enabled }: { query: PickerQueryLike; enabled: boolean }) =>
+        usePickerQueryStatus(query, enabled),
+      {
+        initialProps: {
+          query: initialQuery,
+          enabled: true,
+        },
+      },
+    );
+
+    const initial = result.current;
+
+    // Fresh query wrapper object with identical field values preserves reference identity.
+    rerender({
+      query: { isLoading: false, error: null, isFetching: false, refetch: refetchA },
+      enabled: true,
+    });
+    expect(result.current).toBe(initial);
+
+    // Changing isLoading produces a new memoized object.
+    rerender({
+      query: { isLoading: true, error: null, isFetching: false, refetch: refetchA },
+      enabled: true,
+    });
+    const loadingStatus = result.current;
+    expect(loadingStatus).not.toBe(initial);
+    expect(loadingStatus?.isLoading).toBe(true);
+
+    // Changing error produces a new memoized object.
+    rerender({
+      query: { isLoading: false, error: errA, isFetching: false, refetch: refetchA },
+      enabled: true,
+    });
+    const errorStatus = result.current;
+    expect(errorStatus).not.toBe(loadingStatus);
+    expect(errorStatus?.error).toBe(errA);
+
+    // Changing isFetching produces a new memoized object.
+    rerender({
+      query: { isLoading: false, error: errA, isFetching: true, refetch: refetchA },
+      enabled: true,
+    });
+    const fetchingStatus = result.current;
+    expect(fetchingStatus).not.toBe(errorStatus);
+    expect(fetchingStatus?.isFetching).toBe(true);
+
+    // Changing refetch produces a new memoized object bound to the new refetch callback.
+    rerender({
+      query: { isLoading: false, error: errA, isFetching: true, refetch: refetchB },
+      enabled: true,
+    });
+    expect(result.current).not.toBe(fetchingStatus);
+    result.current?.onRetry?.();
+    expect(refetchA).not.toHaveBeenCalled();
+    expect(refetchB).toHaveBeenCalledTimes(1);
   });
 });

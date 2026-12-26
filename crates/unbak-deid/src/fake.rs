@@ -629,15 +629,7 @@ pub(crate) fn fake_array_with_cache(
     cached_seeds: Option<&mut LinkedFakeSeedCache>,
     #[cfg(test)] stats: Option<&mut FakeSeedLookupStats>,
 ) -> Result<ArrayRef> {
-    let n = array.len();
-    let actual_key_len = row_indices.map_or_else(|| entity_keys.len(), <[usize]>::len);
-    if actual_key_len != n {
-        return Err(DeidError::LengthMismatch {
-            column: column.to_owned(),
-            expected: n,
-            actual: actual_key_len,
-        });
-    }
+    entity_keys.validate_len(column, array.len(), row_indices)?;
     if !matches!(array.data_type(), DataType::Utf8 | DataType::LargeUtf8) {
         return Err(DeidError::UnsupportedType {
             column: column.to_owned(),

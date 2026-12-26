@@ -56,13 +56,17 @@ use crate::models::{
     TestWorkspaceSmtpSettingsResponse, WebhookPayloadProperty,
 };
 use crate::probes::{ProbePolicy, validate_probe_hostname, validate_probe_ip};
+#[cfg(not(any(test, feature = "test-support")))]
+use crate::store::validate_notification_webhook_url;
+#[cfg(any(test, feature = "test-support"))]
+use crate::store::validate_notification_webhook_url_with_options;
 use crate::store::{
     MAX_NOTIFICATION_PAYLOAD_PREVIEW_BYTES, MAX_NOTIFICATION_RESPONSE_SNIPPET_BYTES, MetadataStore,
     sanitize_error_detail, sanitize_text_bounded_bytes, validate_email_address,
     validate_notification_channel_name, validate_notification_custom_headers,
     validate_notification_email_recipients, validate_notification_events,
-    validate_notification_payload_properties, validate_notification_webhook_url_with_options,
-    validate_smtp_host, validate_smtp_port, validate_smtp_username, validate_webhook_header_name,
+    validate_notification_payload_properties, validate_smtp_host, validate_smtp_port,
+    validate_smtp_username, validate_webhook_header_name,
 };
 
 type HmacSha256 = Hmac<Sha256>;
@@ -189,10 +193,12 @@ pub struct NotificationDispatcherConfig {
     pub request_timeout: Duration,
     /// Test-only escape hatch allowing `http://` URLs against ephemeral localhost mock servers.
     /// Always `false` in production.
+    #[cfg(any(test, feature = "test-support"))]
     pub allow_http_for_tests: bool,
     /// Test-only escape hatch allowing self-signed/untrusted TLS certificates on ephemeral
     /// localhost mock SMTP servers (still enforces TLS/STARTTLS handshake). Always `false` in
     /// production.
+    #[cfg(any(test, feature = "test-support"))]
     pub allow_insecure_smtp_tls_for_tests: bool,
 }
 
@@ -216,7 +222,9 @@ impl NotificationDispatcherConfig {
             max_concurrency_per_channel: DEFAULT_NOTIFICATION_MAX_CONCURRENCY_PER_CHANNEL,
             channel_idle_timeout: DEFAULT_NOTIFICATION_CHANNEL_IDLE_TIMEOUT,
             request_timeout: NOTIFICATION_HTTP_TIMEOUT,
+            #[cfg(any(test, feature = "test-support"))]
             allow_http_for_tests: false,
+            #[cfg(any(test, feature = "test-support"))]
             allow_insecure_smtp_tls_for_tests: false,
         }
     }
@@ -872,6 +880,7 @@ struct SmtpTransportCacheKey {
     port: u16,
     tls_mode: SmtpTlsMode,
     per_attempt_timeout: Duration,
+    #[cfg(any(test, feature = "test-support"))]
     allow_insecure_smtp_tls_for_tests: bool,
     credentials_digest: Option<[u8; 32]>,
 }
@@ -902,6 +911,7 @@ fn build_smtp_transport_cache_key(
         port,
         tls_mode,
         per_attempt_timeout,
+        #[cfg(any(test, feature = "test-support"))]
         allow_insecure_smtp_tls_for_tests: config.allow_insecure_smtp_tls_for_tests,
         credentials_digest,
     }
@@ -919,6 +929,7 @@ fn build_smtp_transport(
     credentials: Option<SmtpCredentials>,
 ) -> std::result::Result<SharedSmtpTransport, String> {
     let tls_builder = TlsParameters::builder(key.host.clone());
+    #[cfg(any(test, feature = "test-support"))]
     let tls_builder = if key.allow_insecure_smtp_tls_for_tests {
         tls_builder.dangerous_accept_invalid_certs(true)
     } else {
@@ -1002,8 +1013,11 @@ fn validate_target_url(
 ) -> std::result::Result<reqwest::Url, String> {
     let parsed =
         reqwest::Url::parse(raw_url.trim()).map_err(|_| "malformed webhook URL".to_owned())?;
+    #[cfg(any(test, feature = "test-support"))]
     let scheme_ok =
         parsed.scheme() == "https" || (config.allow_http_for_tests && parsed.scheme() == "http");
+    #[cfg(not(any(test, feature = "test-support")))]
+    let scheme_ok = parsed.scheme() == "https";
     if !scheme_ok {
         return Err("webhook target must use https://".to_owned());
     }
@@ -2433,13 +2447,14 @@ pub async fn test_notification_channel_draft(
                     "recipients are only supported for `email` notification channels".to_owned(),
                 ));
             }
-            (
-                validate_notification_webhook_url_with_options(
-                    &req.url,
-                    config.allow_http_for_tests,
-                )?,
-                Vec::new(),
-            )
+            #[cfg(any(test, feature = "test-support"))]
+            let validated_url = validate_notification_webhook_url_with_options(
+                &req.url,
+                config.allow_http_for_tests,
+            )?;
+            #[cfg(not(any(test, feature = "test-support")))]
+            let validated_url = validate_notification_webhook_url(&req.url)?;
+            (validated_url, Vec::new())
         }
     };
     let events = if req.events.is_empty() {
