@@ -8,8 +8,7 @@ use base64::engine::general_purpose::STANDARD;
 use unbak_keys::{
     KeyError, ML_DSA_65_SIG_LEN, ML_DSA_65_VK_LEN, ML_KEM_768_EK_LEN, MlDsa65Keypair,
     MlDsa65VerifyingKey, MlKem768Keypair, PQC_AUDIT_SIG_CONTEXT, PQC_CREDENTIAL_ENVELOPE_ALGORITHM,
-    decapsulate_open, encapsulate_seal, encapsulate_seal_deterministic, verify_ml_dsa_65,
-    verify_ml_dsa_65_b64,
+    decapsulate_open, encapsulate_seal, encapsulate_seal_deterministic,
 };
 
 #[test]
@@ -120,8 +119,6 @@ fn ml_dsa_65_sign_verify_and_tamper_detection() {
         .sign_raw_with_context(PQC_AUDIT_SIG_CONTEXT, digest)
         .expect("sign raw audit digest");
     assert_eq!(sig_raw.len(), ML_DSA_65_SIG_LEN);
-    kp.verify_raw_with_context(PQC_AUDIT_SIG_CONTEXT, digest, &sig_raw)
-        .expect("raw signature verifies");
 
     let cached_vk = kp.verifying_key();
     assert!(format!("{cached_vk:?}").contains("MlDsa65VerifyingKey"));
@@ -133,39 +130,36 @@ fn ml_dsa_65_sign_verify_and_tamper_detection() {
     decoded_vk
         .verify_raw(PQC_AUDIT_SIG_CONTEXT, digest, &sig_raw)
         .expect("decoded vk bytes verifies raw signature");
-    let decoded_vk_b64 =
-        MlDsa65VerifyingKey::from_b64(&kp.verifying_key_b64()).expect("decode vk b64");
-    decoded_vk_b64
-        .verify_raw(PQC_AUDIT_SIG_CONTEXT, digest, &sig_raw)
-        .expect("decoded vk b64 verifies raw signature");
+    assert_eq!(
+        STANDARD
+            .decode(kp.verifying_key_b64())
+            .expect("decode vk b64"),
+        kp.verifying_key_bytes()
+    );
 
     let sig_b64 = kp
         .sign_with_context(PQC_AUDIT_SIG_CONTEXT, digest)
         .expect("sign audit digest");
     assert_eq!(STANDARD.decode(&sig_b64).expect("b64"), sig_raw);
 
-    kp.verify_with_context(PQC_AUDIT_SIG_CONTEXT, digest, &sig_b64)
-        .expect("valid signature verifies");
     cached_vk
         .verify_b64(PQC_AUDIT_SIG_CONTEXT, digest, &sig_b64)
         .expect("cached vk verifies b64 signature");
-    verify_ml_dsa_65_b64(
-        &kp.verifying_key_b64(),
-        PQC_AUDIT_SIG_CONTEXT,
-        digest,
-        &sig_b64,
-    )
-    .expect("base64 vk verifies");
+    decoded_vk
+        .verify_b64(PQC_AUDIT_SIG_CONTEXT, digest, &sig_b64)
+        .expect("decoded vk verifies b64 signature");
 
     // Modified message must fail verification.
     assert!(
-        kp.verify_with_context(PQC_AUDIT_SIG_CONTEXT, b"tampered-digest", &sig_b64)
+        cached_vk
+            .verify_b64(PQC_AUDIT_SIG_CONTEXT, b"tampered-digest", &sig_b64)
             .is_err()
     );
 
     // Wrong FIPS 204 domain context must fail verification.
     assert!(
-        kp.verify_with_context(b"wrong-context", digest, &sig_b64)
+        cached_vk
+            .verify_b64(b"wrong-context", digest, &sig_b64)
             .is_err()
     );
 
@@ -173,31 +167,28 @@ fn ml_dsa_65_sign_verify_and_tamper_detection() {
     let other = MlDsa65Keypair::generate("pqc-dsa-test-2").expect("other kp");
     assert!(
         other
-            .verify_with_context(PQC_AUDIT_SIG_CONTEXT, digest, &sig_b64)
+            .verifying_key()
+            .verify_b64(PQC_AUDIT_SIG_CONTEXT, digest, &sig_b64)
             .is_err()
     );
 
     // Malformed inputs fail cleanly.
-    assert!(verify_ml_dsa_65(&[0_u8; 10], PQC_AUDIT_SIG_CONTEXT, digest, &sig_b64).is_err());
+    assert!(MlDsa65VerifyingKey::from_bytes(&[0_u8; 10]).is_err());
     assert!(
-        verify_ml_dsa_65(
-            kp.verifying_key_bytes(),
-            PQC_AUDIT_SIG_CONTEXT,
-            digest,
-            "%%%"
-        )
-        .is_err()
+        decoded_vk
+            .verify_b64(PQC_AUDIT_SIG_CONTEXT, digest, "%%%")
+            .is_err()
     );
     assert!(
-        verify_ml_dsa_65(
-            kp.verifying_key_bytes(),
-            PQC_AUDIT_SIG_CONTEXT,
-            digest,
-            &STANDARD.encode([0_u8; 10]),
-        )
-        .is_err()
+        decoded_vk
+            .verify_b64(PQC_AUDIT_SIG_CONTEXT, digest, &STANDARD.encode([0_u8; 10]))
+            .is_err()
     );
-    assert!(verify_ml_dsa_65_b64("%%%", PQC_AUDIT_SIG_CONTEXT, digest, &sig_b64).is_err());
+    assert!(
+        decoded_vk
+            .verify_raw(PQC_AUDIT_SIG_CONTEXT, digest, &[0_u8; 10])
+            .is_err()
+    );
     // Overlong context (>255 bytes) fails cleanly.
     assert!(kp.sign_with_context(&[b'x'; 256], digest).is_err());
 }
@@ -262,6 +253,7 @@ fn deterministic_cross_language_test_vector_is_reproducible() {
     );
 
     dsa_kp
-        .verify_with_context(PQC_AUDIT_SIG_CONTEXT, b"interop-audit-entry-hash", &sig)
+        .verifying_key()
+        .verify_b64(PQC_AUDIT_SIG_CONTEXT, b"interop-audit-entry-hash", &sig)
         .expect("deterministic verify");
 }

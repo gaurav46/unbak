@@ -445,20 +445,6 @@ impl MlDsa65VerifyingKey {
         Ok(Self { verifying_key })
     }
 
-    /// Decode a standard base64-encoded FIPS 204 `ML-DSA-65` verifying key.
-    ///
-    /// # Errors
-    /// Returns [`KeyError::PqcCrypto`] if base64 decoding fails or the key length is invalid.
-    pub fn from_b64(verifying_key_b64: &str) -> Result<Self> {
-        let vk_bytes = STANDARD
-            .decode(verifying_key_b64)
-            .map_err(|_| KeyError::PqcCrypto {
-                stage: "ml-dsa-verify",
-                reason: "malformed base64 in ML-DSA-65 verifying key".to_owned(),
-            })?;
-        Self::from_bytes(&vk_bytes)
-    }
-
     /// Verify a raw 3,309-byte FIPS 204 `ML-DSA-65` signature without re-decoding the public key.
     ///
     /// # Errors
@@ -612,65 +598,6 @@ impl MlDsa65Keypair {
         let sig_bytes = self.sign_raw_with_context(context, message)?;
         Ok(STANDARD.encode(&sig_bytes))
     }
-
-    /// Verify a raw 3,309-byte ML-DSA-65 signature against this keypair's pre-decoded verifying key.
-    ///
-    /// # Errors
-    /// Returns [`KeyError::PqcCrypto`] if decoding fails or the signature is invalid.
-    pub fn verify_raw_with_context(
-        &self,
-        context: &[u8],
-        message: &[u8],
-        signature_bytes: &[u8],
-    ) -> Result<()> {
-        self.verifying_key
-            .verify_raw(context, message, signature_bytes)
-    }
-
-    /// Verify a base64-encoded ML-DSA-65 signature against this keypair's pre-decoded verifying key.
-    ///
-    /// # Errors
-    /// Returns [`KeyError::PqcCrypto`] if decoding fails or the signature is invalid.
-    pub fn verify_with_context(
-        &self,
-        context: &[u8],
-        message: &[u8],
-        signature_b64: &str,
-    ) -> Result<()> {
-        self.verifying_key
-            .verify_b64(context, message, signature_b64)
-    }
-}
-
-/// Verify a standard base64-encoded FIPS 204 `ML-DSA-65` signature using raw public key bytes.
-///
-/// # Errors
-/// Returns [`KeyError::PqcCrypto`] if the public key or signature is malformed or fails
-/// cryptographic verification.
-pub fn verify_ml_dsa_65(
-    verifying_key_bytes: &[u8],
-    context: &[u8],
-    message: &[u8],
-    signature_b64: &str,
-) -> Result<()> {
-    MlDsa65VerifyingKey::from_bytes(verifying_key_bytes)?.verify_b64(
-        context,
-        message,
-        signature_b64,
-    )
-}
-
-/// Verify a base64-encoded FIPS 204 `ML-DSA-65` signature using a base64-encoded public key.
-///
-/// # Errors
-/// Returns [`KeyError::PqcCrypto`] if base64 decoding fails or signature verification fails.
-pub fn verify_ml_dsa_65_b64(
-    verifying_key_b64: &str,
-    context: &[u8],
-    message: &[u8],
-    signature_b64: &str,
-) -> Result<()> {
-    MlDsa65VerifyingKey::from_b64(verifying_key_b64)?.verify_b64(context, message, signature_b64)
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
