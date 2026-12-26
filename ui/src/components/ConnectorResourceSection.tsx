@@ -108,6 +108,7 @@ export interface ConnectorResourceSectionProps<
   keysById: Map<string, SecretRef>;
   crud: ConnectorResourceCrudState<TItem, TForm>;
   selectedItemId?: string | null;
+  onSelectItem?: (itemId: string | null) => void;
   renderFields: (props: ConnectorFieldRenderProps<TForm>) => ReactNode;
   renderSetupGuide?: (props: ConnectorSetupGuideRenderProps<TForm>) => ReactNode;
   getAutoHighlightSection?: (prev: TForm, next: TForm) => GuideSectionId | null;
@@ -174,6 +175,7 @@ function ConnectorResourceRow<
   item,
   isSelected,
   hasSelectionSupport,
+  onSelectItem,
   rowIcon: RowIcon,
   kindBadgeClassName,
   configSummaryClassName,
@@ -198,6 +200,7 @@ function ConnectorResourceRow<
   item: TItem;
   isSelected: boolean;
   hasSelectionSupport: boolean;
+  onSelectItem?: (itemId: string | null) => void;
   rowIcon: ComponentType<{ className?: string; 'aria-hidden'?: boolean }>;
   kindBadgeClassName: string;
   configSummaryClassName: string;
@@ -219,6 +222,7 @@ function ConnectorResourceRow<
   onCreateSecret: (mode: 'add' | 'edit') => void;
   onCreateSshTunnelSecret?: (mode: 'add' | 'edit') => void;
 }) {
+  const selectButtonRef = useRef<HTMLButtonElement | null>(null);
   const rowTestButtonRef = useRef<HTMLButtonElement | null>(null);
   const editTestButtonRef = useRef<HTMLButtonElement | null>(null);
   const [editActiveSection, setEditActiveSection] = useState<GuideSectionId | null>(null);
@@ -267,7 +271,19 @@ function ConnectorResourceRow<
             <div className="min-w-0 flex-1">
               <div className="flex flex-wrap items-center gap-2">
                 <RowIcon className="h-4 w-4 text-slate-400 shrink-0" aria-hidden={true} />
-                <span className="text-sm font-semibold text-slate-900">{item.name}</span>
+                {onSelectItem ? (
+                  <button
+                    ref={selectButtonRef}
+                    type="button"
+                    aria-pressed={isSelected}
+                    onClick={() => onSelectItem(isSelected ? null : item.id)}
+                    className="text-left text-sm font-semibold text-slate-900 hover:text-indigo-700 focus-ring-visible rounded-sm transition-colors cursor-pointer"
+                  >
+                    {item.name}
+                  </button>
+                ) : (
+                  <span className="text-sm font-semibold text-slate-900">{item.name}</span>
+                )}
                 {item.is_sample && <SampleBadge />}
                 <span
                   className={`rounded px-1.5 py-0.5 text-[11px] font-mono ${kindBadgeClassName}`}
@@ -296,6 +312,18 @@ function ConnectorResourceRow<
                       Unused
                     </span>
                   ))}
+                {isSelected && onSelectItem && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onSelectItem(null);
+                      selectButtonRef.current?.focus();
+                    }}
+                    className="text-xs font-medium text-indigo-700 hover:text-indigo-900 hover:underline focus-ring-visible rounded-sm cursor-pointer"
+                  >
+                    Clear selection
+                  </button>
+                )}
               </div>
               {renderRowExtra?.(item)}
               <div
@@ -529,6 +557,7 @@ export function ConnectorResourceSection<
   keysById,
   crud,
   selectedItemId,
+  onSelectItem,
   renderFields,
   renderSetupGuide,
   getAutoHighlightSection,
@@ -867,6 +896,7 @@ export function ConnectorResourceSection<
                 item={item}
                 isSelected={selectedItemId != null && selectedItemId === item.id}
                 hasSelectionSupport={selectedItemId !== undefined}
+                onSelectItem={onSelectItem}
                 rowIcon={rowIcon}
                 kindBadgeClassName={kindBadgeClassName}
                 configSummaryClassName={configSummaryClassName}

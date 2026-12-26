@@ -149,6 +149,7 @@ export interface UsersTabProps {
   callerPermissions: readonly Permission[];
   permissions: readonly PermissionInfo[];
   selectedUserId?: string | null;
+  onSelectUser?: (userId: string | null) => void;
   onRegisterDirtyGuard?: RegisterDirtyGuard;
   onRequestNavigation?: RequestNavigation;
 }
@@ -158,6 +159,7 @@ export function UsersTab({
   callerPermissions,
   permissions,
   selectedUserId = null,
+  onSelectUser,
   onRegisterDirtyGuard,
   onRequestNavigation,
 }: UsersTabProps) {
@@ -205,6 +207,7 @@ export function UsersTab({
   const feedbackRef = useRef<HTMLDivElement | null>(null);
   const shouldFocusFeedbackRef = useRef(false);
   const moreTriggerRefs = useRef<Map<string, HTMLButtonElement | null>>(new Map());
+  const selectButtonRefs = useRef<Map<string, HTMLButtonElement | null>>(new Map());
   const restoreMoreFocusUserIdRef = useRef<string | null>(null);
   const announcedPinnedRef = useRef(false);
 
@@ -524,6 +527,9 @@ export function UsersTab({
         setEditingUserId(null);
         setIsEditingDirty(false);
         setLastEditingUser(null);
+      }
+      if (selectedUserId === target.id) {
+        onSelectUser?.(null);
       }
       if (resetUserId === target.id) setResetUserId(null);
       shouldFocusFeedbackRef.current = true;
@@ -873,6 +879,7 @@ export function UsersTab({
                     setEditingUserId(next ? u.id : null);
                     setIsEditingDirty(false);
                     if (next) {
+                      onSelectUser?.(u.id);
                       setResetUserId(null);
                       setPendingAction(null);
                     }
@@ -918,9 +925,35 @@ export function UsersTab({
                         <div className="min-w-0 space-y-1">
                           <div className="flex flex-wrap items-center gap-2">
                             <h3 className="text-base font-semibold text-slate-900">
-                              {u.display_name}
+                              {onSelectUser ? (
+                                <button
+                                  ref={(el) => {
+                                    selectButtonRefs.current.set(u.id, el);
+                                  }}
+                                  type="button"
+                                  aria-pressed={isSelected}
+                                  onClick={() => onSelectUser(isSelected ? null : u.id)}
+                                  className="text-left hover:text-indigo-700 focus-ring-visible rounded-sm transition-colors cursor-pointer"
+                                >
+                                  {u.display_name}
+                                </button>
+                              ) : (
+                                u.display_name
+                              )}
                             </h3>
                             <span className="font-mono text-xs text-slate-600">@{u.username}</span>
+                            {isSelected && onSelectUser && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  onSelectUser(null);
+                                  selectButtonRefs.current.get(u.id)?.focus();
+                                }}
+                                className="text-xs font-medium text-indigo-700 hover:text-indigo-900 hover:underline focus-ring-visible rounded-sm cursor-pointer"
+                              >
+                                Clear selection
+                              </button>
+                            )}
                             {u.email && (
                               <span className="text-xs text-slate-600 wrap-break-word">
                                 {u.email}

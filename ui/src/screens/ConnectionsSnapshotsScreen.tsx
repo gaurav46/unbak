@@ -122,6 +122,8 @@ function isCascadeConflictError(err: unknown, usedCascade: boolean): boolean {
 interface ConnectionsSnapshotsScreenProps {
   selectedConnectionId?: string | null;
   selectedSinkId?: string | null;
+  onSelectConnection?: (connectionId: string | null) => void;
+  onSelectSink?: (sinkId: string | null) => void;
   onInspectSnapshot: (selection: SnapshotSelection) => void;
   onSelectScreen?: (screen: ScreenId) => void;
   onNavigate?: (route: AppRoute) => boolean;
@@ -132,6 +134,8 @@ interface ConnectionsSnapshotsScreenProps {
 export function ConnectionsSnapshotsScreen({
   selectedConnectionId = null,
   selectedSinkId = null,
+  onSelectConnection,
+  onSelectSink,
   onInspectSnapshot,
   onSelectScreen,
   onNavigate,
@@ -376,9 +380,15 @@ export function ConnectionsSnapshotsScreen({
       onSuccess: () => {
         for (const connId of deletedSampleConnIds) {
           connCrud.clearEditingIfDeleted(connId);
+          if (connId === selectedConnectionId) {
+            onSelectConnection?.(null);
+          }
         }
         for (const sinkId of deletedSampleSinkIds) {
           sinkCrud.clearEditingIfDeleted(sinkId);
+          if (sinkId === selectedSinkId) {
+            onSelectSink?.(null);
+          }
         }
         setRemoveSampleDialogOpen(false);
         setRemoveSampleError({ kind: 'none' });
@@ -882,6 +892,11 @@ export function ConnectionsSnapshotsScreen({
     mutation.mutate(deleteTarget.id, {
       onSuccess: () => {
         crud.clearEditingIfDeleted(deleteTarget.id);
+        if (isConnection && deleteTarget.id === selectedConnectionId) {
+          onSelectConnection?.(null);
+        } else if (!isConnection && deleteTarget.id === selectedSinkId) {
+          onSelectSink?.(null);
+        }
         setDeleteTarget(null);
       },
       onError: (err) => setDeleteError(errorMessage(err)),
@@ -1330,6 +1345,7 @@ export function ConnectionsSnapshotsScreen({
           keysById={keysById}
           crud={connCrud}
           selectedItemId={selectedConnectionId}
+          onSelectItem={onSelectConnection}
           searchPlaceholder="Search sources…"
           getPipelineUsageCount={
             pipelineCountByConnectionId
@@ -1446,6 +1462,7 @@ export function ConnectionsSnapshotsScreen({
           keysById={keysById}
           crud={sinkCrud}
           selectedItemId={selectedSinkId}
+          onSelectItem={onSelectSink}
           searchPlaceholder="Search sinks…"
           getPipelineUsageCount={
             pipelineCountBySinkId ? (sink) => pipelineCountBySinkId.get(sink.id) ?? 0 : undefined
