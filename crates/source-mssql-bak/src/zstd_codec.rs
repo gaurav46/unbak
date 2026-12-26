@@ -25,9 +25,6 @@ pub const ZSTD_FRAME_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
 /// Hard upper bound on a single ZSTD backup chunk's decompressed size (4 MiB).
 pub const MAX_ZSTD_CHUNK_OUTPUT: usize = 4 * 1024 * 1024;
 
-/// Fixed stack read-chunk size while streaming out of `ruzstd`.
-const READ_CHUNK_BYTES: usize = 8192;
-
 /// Upper bound on streaming `read()` iterations per chunk (loop cap against stalled streams).
 const MAX_READ_ITERATIONS: usize = (MAX_ZSTD_CHUNK_OUTPUT / 64) + 1024;
 
@@ -60,6 +57,8 @@ impl ZstdChunkDecoder {
     /// Decompress a single RFC 8878 ZSTD chunk `input` into `out`, expecting exactly
     /// `expected_len` output bytes and enforcing [`MAX_ZSTD_CHUNK_OUTPUT`].
     ///
+    /// `out` is cleared before writing.
+    ///
     /// # Errors
     /// Returns:
     /// - [`BakError::DecompressionBomb`] if `expected_len > MAX_ZSTD_CHUNK_OUTPUT`, if the frame
@@ -73,33 +72,32 @@ impl ZstdChunkDecoder {
         expected_len: usize,
         out: &mut Vec<u8>,
     ) -> BakResult<()> {
-        if expected_len > MAX_ZSTD_CHUNK_OUTPUT {
-            return Err(BakError::DecompressionBomb {
-                context: "zstd_chunk_expected_len",
-                actual: expected_len,
-                limit: MAX_ZSTD_CHUNK_OUTPUT,
-            });
-        }
+        out.clear();
+        self.decompress_append_into(input, expected_len, out)
+    }
 
-        if input.get(0..4) != Some(ZSTD_FRAME_MAGIC.as_slice()) {
-            return Err(BakError::InvalidZstd {
-                offset: 0,
-                detail: "missing RFC 8878 ZSTD frame magic (0x28 0xB5 0x2F 0xFD)",
-            });
-        }
-
-        // Inspect RFC 8878 Window_Descriptor BEFORE initializing `ruzstd` so a crafted tiny frame
-        // with `Frame_Content_Size = 0` and `Window_Descriptor = 0xFF` cannot allocate a multi-MiB
-        // ring buffer outside `ByteBudget`.
-        if let Some(window_size) = parse_zstd_window_size(input)?
-            && window_size > u64::try_from(MAX_ZSTD_CHUNK_OUTPUT).unwrap_or(u64::MAX)
-        {
-            return Err(BakError::DecompressionBomb {
-                context: "zstd_window_size",
-                actual: usize::try_from(window_size).unwrap_or(usize::MAX),
-                limit: MAX_ZSTD_CHUNK_OUTPUT,
-            });
-        }
+    /// Decompress a single RFC 8878 ZSTD chunk `input` by appending directly to the end of `out`,
+    /// expecting exactly `expected_len` output bytes and enforcing [`MAX_ZSTD_CHUNK_OUTPUT`].
+    ///
+    /// Reads directly from [`StreamingDecoder`] into the appended slice of `out` without an
+    /// intermediate stack buffer, then probes one extra byte after `expected_len` to catch
+    /// over-expansion bombs. On any error, `out` is truncated back to its pre-chunk length so
+    /// callers never observe partial corrupt bytes.
+    ///
+    /// # Errors
+    /// Returns:
+    /// - [`BakError::DecompressionBomb`] if `expected_len > MAX_ZSTD_CHUNK_OUTPUT`, if the frame
+    ///   header declares a larger content size than `expected_len`, or if decoded bytes exceed
+    ///   `expected_len`.
+    /// - [`BakError::InvalidZstd`] if `input` is empty, lacks the ZSTD magic, is corrupt, or
+    ///   produces fewer than `expected_len` bytes.
+    pub fn decompress_append_into(
+        &mut self,
+        input: &[u8],
+        expected_len: usize,
+        out: &mut Vec<u8>,
+    ) -> BakResult<()> {
+        validate_zstd_chunk_header(input, expected_len)?;
 
         let mut reader = StreamingDecoder::new_with_decoder(input, &mut self.frame_decoder)
             .map_err(|_| BakError::InvalidZstd {
@@ -107,91 +105,164 @@ impl ZstdChunkDecoder {
                 detail: "failed to parse ZSTD frame header",
             })?;
 
-        // Fail fast if the ZSTD frame header declares a non-zero content size exceeding our cap or
-        // the container chunk header's expected uncompressed size.
-        let declared = reader.decoder.content_size();
-        if declared > 0 {
-            let declared_usize =
-                usize::try_from(declared).map_err(|_| BakError::DecompressionBomb {
-                    context: "zstd_declared_content_size",
-                    actual: usize::MAX,
-                    limit: expected_len,
-                })?;
-            if declared_usize > MAX_ZSTD_CHUNK_OUTPUT {
-                return Err(BakError::DecompressionBomb {
-                    context: "zstd_declared_content_size",
-                    actual: declared_usize,
-                    limit: MAX_ZSTD_CHUNK_OUTPUT,
-                });
-            }
-            if declared_usize > expected_len {
-                return Err(BakError::DecompressionBomb {
-                    context: "zstd_declared_exceeds_chunk_header",
-                    actual: declared_usize,
-                    limit: expected_len,
-                });
-            }
-        }
+        validate_zstd_declared_content_size(reader.decoder.content_size(), expected_len)?;
 
-        out.clear();
-        out.reserve(expected_len);
-
-        let mut scratch = [0u8; READ_CHUNK_BYTES];
-        let mut iterations = 0usize;
-
-        loop {
-            iterations += 1;
-            if iterations > MAX_READ_ITERATIONS {
-                return Err(BakError::DecompressionBomb {
-                    context: "zstd_read_iterations",
-                    actual: iterations,
-                    limit: MAX_READ_ITERATIONS,
-                });
-            }
-
-            let remaining = expected_len.saturating_sub(out.len());
-            // Allow reading up to `remaining + 1` bytes so any over-expansion triggers a bomb error
-            // immediately without allocating unbounded memory.
-            let max_read = remaining.saturating_add(1).min(scratch.len());
-            let read_slice = scratch.get_mut(0..max_read).ok_or(BakError::Overflow {
-                context: "zstd_scratch_slice",
-            })?;
-
-            let n = reader.read(read_slice).map_err(|_| BakError::InvalidZstd {
-                offset: out.len(),
-                detail: "corrupt ZSTD compressed block",
-            })?;
-
-            if n == 0 {
-                break;
-            }
-
-            let new_len = out.len().checked_add(n).ok_or(BakError::Overflow {
+        let base_len = out.len();
+        let target_len = base_len
+            .checked_add(expected_len)
+            .ok_or(BakError::Overflow {
                 context: "zstd_output_len",
             })?;
-            if new_len > expected_len {
-                return Err(BakError::DecompressionBomb {
-                    context: "zstd_chunk_output",
-                    actual: new_len,
-                    limit: expected_len,
-                });
-            }
 
-            let produced = read_slice.get(0..n).ok_or(BakError::Overflow {
-                context: "zstd_produced_slice",
-            })?;
-            out.extend_from_slice(produced);
+        let result = stream_zstd_append(&mut reader, base_len, expected_len, target_len, out);
+        if result.is_err() {
+            out.truncate(base_len);
         }
+        result
+    }
+}
 
-        if out.len() != expected_len {
-            return Err(BakError::InvalidZstd {
-                offset: out.len(),
-                detail: "ZSTD frame produced fewer bytes than declared in chunk header",
+fn validate_zstd_chunk_header(input: &[u8], expected_len: usize) -> BakResult<()> {
+    if expected_len > MAX_ZSTD_CHUNK_OUTPUT {
+        return Err(BakError::DecompressionBomb {
+            context: "zstd_chunk_expected_len",
+            actual: expected_len,
+            limit: MAX_ZSTD_CHUNK_OUTPUT,
+        });
+    }
+
+    if input.get(0..4) != Some(ZSTD_FRAME_MAGIC.as_slice()) {
+        return Err(BakError::InvalidZstd {
+            offset: 0,
+            detail: "missing RFC 8878 ZSTD frame magic (0x28 0xB5 0x2F 0xFD)",
+        });
+    }
+
+    // Inspect RFC 8878 Window_Descriptor BEFORE initializing `ruzstd` so a crafted tiny frame
+    // with `Frame_Content_Size = 0` and `Window_Descriptor = 0xFF` cannot allocate a multi-MiB
+    // ring buffer outside `ByteBudget`.
+    if let Some(window_size) = parse_zstd_window_size(input)?
+        && window_size > u64::try_from(MAX_ZSTD_CHUNK_OUTPUT).unwrap_or(u64::MAX)
+    {
+        return Err(BakError::DecompressionBomb {
+            context: "zstd_window_size",
+            actual: usize::try_from(window_size).unwrap_or(usize::MAX),
+            limit: MAX_ZSTD_CHUNK_OUTPUT,
+        });
+    }
+
+    Ok(())
+}
+
+fn validate_zstd_declared_content_size(declared: u64, expected_len: usize) -> BakResult<()> {
+    // Fail fast if the ZSTD frame header declares a non-zero content size exceeding our cap or
+    // the container chunk header's expected uncompressed size.
+    if declared > 0 {
+        let declared_usize =
+            usize::try_from(declared).map_err(|_| BakError::DecompressionBomb {
+                context: "zstd_declared_content_size",
+                actual: usize::MAX,
+                limit: expected_len,
+            })?;
+        if declared_usize > MAX_ZSTD_CHUNK_OUTPUT {
+            return Err(BakError::DecompressionBomb {
+                context: "zstd_declared_content_size",
+                actual: declared_usize,
+                limit: MAX_ZSTD_CHUNK_OUTPUT,
+            });
+        }
+        if declared_usize > expected_len {
+            return Err(BakError::DecompressionBomb {
+                context: "zstd_declared_exceeds_chunk_header",
+                actual: declared_usize,
+                limit: expected_len,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn stream_zstd_append(
+    reader: &mut StreamingDecoder<&[u8], &mut FrameDecoder>,
+    base_len: usize,
+    expected_len: usize,
+    target_len: usize,
+    out: &mut Vec<u8>,
+) -> BakResult<()> {
+    out.resize(target_len, 0);
+
+    let mut written = 0usize;
+    let mut iterations = 0usize;
+
+    while written < expected_len {
+        iterations += 1;
+        if iterations > MAX_READ_ITERATIONS {
+            return Err(BakError::DecompressionBomb {
+                context: "zstd_read_iterations",
+                actual: iterations,
+                limit: MAX_READ_ITERATIONS,
             });
         }
 
-        Ok(())
+        let start = base_len.checked_add(written).ok_or(BakError::Overflow {
+            context: "zstd_output_len",
+        })?;
+        let dst = out.get_mut(start..target_len).ok_or(BakError::Overflow {
+            context: "zstd_output_slice",
+        })?;
+
+        let n = reader.read(dst).map_err(|_| BakError::InvalidZstd {
+            offset: written,
+            detail: "corrupt ZSTD compressed block",
+        })?;
+
+        if n == 0 {
+            break;
+        }
+
+        written = written.checked_add(n).ok_or(BakError::Overflow {
+            context: "zstd_output_len",
+        })?;
+        if written > expected_len {
+            return Err(BakError::DecompressionBomb {
+                context: "zstd_chunk_output",
+                actual: written,
+                limit: expected_len,
+            });
+        }
     }
+
+    if written != expected_len {
+        return Err(BakError::InvalidZstd {
+            offset: written,
+            detail: "ZSTD frame produced fewer bytes than declared in chunk header",
+        });
+    }
+
+    // Probe one extra byte after `expected_len` to detect over-expansion bombs (including frames
+    // that omit `Frame_Content_Size`) and drive `ruzstd` to EOF / checksum verification.
+    iterations += 1;
+    if iterations > MAX_READ_ITERATIONS {
+        return Err(BakError::DecompressionBomb {
+            context: "zstd_read_iterations",
+            actual: iterations,
+            limit: MAX_READ_ITERATIONS,
+        });
+    }
+    let mut probe = [0u8; 1];
+    let extra = reader.read(&mut probe).map_err(|_| BakError::InvalidZstd {
+        offset: written,
+        detail: "corrupt ZSTD compressed block",
+    })?;
+    if extra > 0 {
+        return Err(BakError::DecompressionBomb {
+            context: "zstd_chunk_output",
+            actual: expected_len.saturating_add(extra),
+            limit: expected_len,
+        });
+    }
+
+    Ok(())
 }
 
 /// Parse the RFC 8878 §3.1.1.1.2 `Window_Size` from a ZSTD frame header when `Single_Segment_Flag`
@@ -349,5 +420,54 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn decompress_append_into_appends_probes_over_expansion_and_rolls_back() {
+        let mut dec = ZstdChunkDecoder::new();
+        let c0 = b"chunk-zero-payload";
+        let c1 = b"chunk-one-payload-longer";
+        let z0 = compress_to_vec(&c0[..], CompressionLevel::Fastest);
+        let z1 = compress_to_vec(&c1[..], CompressionLevel::Fastest);
+
+        let mut out = b"HEAD:".to_vec();
+        dec.decompress_append_into(&z0, c0.len(), &mut out)
+            .expect("append c0");
+        dec.decompress_append_into(&z1, c1.len(), &mut out)
+            .expect("append c1");
+        let mut expected = b"HEAD:".to_vec();
+        expected.extend_from_slice(c0);
+        expected.extend_from_slice(c1);
+        assert_eq!(out, expected);
+
+        // Craft a raw ZSTD frame with Single_Segment=0, Frame_Content_Size omitted (0),
+        // Window_Descriptor=0 (1 KiB window), and a single last raw block emitting 5 bytes
+        // when `expected_len` is 4 -> triggers 1-byte over-expansion probe bomb + rollback.
+        let mut raw_5b_no_fcs = vec![
+            0x28, 0xB5, 0x2F, 0xFD, // magic
+            0x00, // FHD: Single_Segment=0, FCS omitted
+            0x00, // Window_Descriptor: 1 KiB
+        ];
+        // Block_Header (24-bit LE): Last_Block=1, Block_Type=0 (Raw), Block_Size=5 -> (5 << 3) | 1 = 41
+        let block_hdr: u32 = (5 << 3) | 1;
+        raw_5b_no_fcs.extend_from_slice(&block_hdr.to_le_bytes()[0..3]);
+        raw_5b_no_fcs.extend_from_slice(b"ABCDE");
+
+        assert!(matches!(
+            dec.decompress_append_into(&raw_5b_no_fcs, 4, &mut out),
+            Err(BakError::DecompressionBomb {
+                context: "zstd_chunk_output",
+                actual: 5,
+                limit: 4,
+            })
+        ));
+        assert_eq!(out, expected, "over-expansion bomb must roll back out");
+
+        // Short output must fail with InvalidZstd and roll back out.
+        assert!(matches!(
+            dec.decompress_append_into(&z0, c0.len() + 8, &mut out),
+            Err(BakError::InvalidZstd { .. })
+        ));
+        assert_eq!(out, expected, "short output must roll back out");
     }
 }
