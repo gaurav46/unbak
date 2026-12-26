@@ -768,9 +768,9 @@ export function ActionButton({
   ...props
 }: ActionButtonProps) {
   const reasonId = useId();
-  const isSoftDisabled = Boolean(preserveFocusWhenPending && pending && !disabled);
-  const isNativeDisabled = Boolean(disabled || (pending && !preserveFocusWhenPending));
-  const showReason = Boolean(disabled && disabledReason);
+  const isSoftDisabled = Boolean(preserveFocusWhenPending && pending);
+  const isNativeDisabled = Boolean((disabled || pending) && !isSoftDisabled);
+  const showReason = Boolean(isNativeDisabled && disabledReason);
   const describedBy = showReason
     ? [ariaDescribedBy, reasonId].filter(Boolean).join(' ')
     : ariaDescribedBy;
@@ -878,9 +878,9 @@ export function Switch({
   ...props
 }: SwitchProps) {
   const reasonId = useId();
-  const isSoftDisabled = Boolean(preserveFocusWhenPending && pending && !disabled);
-  const isNativeDisabled = Boolean(disabled || (pending && !preserveFocusWhenPending));
-  const showReason = Boolean(disabled && disabledReason);
+  const isSoftDisabled = Boolean(preserveFocusWhenPending && pending);
+  const isNativeDisabled = Boolean((disabled || pending) && !isSoftDisabled);
+  const showReason = Boolean(isNativeDisabled && disabledReason);
   const describedBy = showReason
     ? [ariaDescribedBy, reasonId].filter(Boolean).join(' ')
     : ariaDescribedBy;

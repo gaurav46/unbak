@@ -69,7 +69,7 @@ function ChangePasswordDialogContent({
 
   const pqcStatus = usePqcKeyStatus({ onRecovered: () => setServerError(null) });
   const canSubmit =
-    pqcStatus.webCryptoAvailable && Boolean(pqcStatus.kemKey) && !pqcStatus.isOffline && !pending;
+    pqcStatus.webCryptoAvailable && Boolean(pqcStatus.kemKey) && !pqcStatus.isOffline;
   const activeApiTokenCount = apiTokensQuery.data
     ? apiTokensQuery.data.filter((tok) => tok.status === 'active').length
     : undefined;
@@ -99,6 +99,7 @@ function ChangePasswordDialogContent({
 
   const handleSubmit = async (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (pending) return;
     setSubmitted(true);
     setServerError(null);
 

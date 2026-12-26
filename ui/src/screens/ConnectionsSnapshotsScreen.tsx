@@ -997,7 +997,7 @@ export function ConnectionsSnapshotsScreen({
                 {hasSampleData && (
                   <ActionButton
                     tone="outlined"
-                    disabled={isSampleBusy}
+                    disabled={seedSampleDataset.isPending}
                     pending={deleteSampleDataset.isPending}
                     pendingLabel="Removing…"
                     onClick={() => handleRemoveSampleDataset('load-sample-button')}
@@ -1009,7 +1009,7 @@ export function ConnectionsSnapshotsScreen({
                 <ActionButton
                   ref={loadSampleButtonRef}
                   tone="outlined"
-                  disabled={isSampleBusy}
+                  disabled={deleteSampleDataset.isPending}
                   pending={seedSampleDataset.isPending}
                   pendingLabel="Loading…"
                   onClick={handleLoadSampleDataset}
@@ -1059,7 +1059,7 @@ export function ConnectionsSnapshotsScreen({
               <>
                 <ActionButton
                   tone="outlined"
-                  disabled={isSampleBusy}
+                  disabled={deleteSampleDataset.isPending}
                   pending={seedSampleDataset.isPending}
                   pendingLabel="Loading…"
                   onClick={handleLoadSampleDataset}
@@ -1068,7 +1068,7 @@ export function ConnectionsSnapshotsScreen({
                 </ActionButton>
                 <ActionButton
                   tone="outlined-danger"
-                  disabled={isSampleBusy}
+                  disabled={seedSampleDataset.isPending}
                   pending={deleteSampleDataset.isPending}
                   pendingLabel="Removing…"
                   onClick={() => handleRemoveSampleDataset('sources-heading')}
@@ -1132,7 +1132,7 @@ export function ConnectionsSnapshotsScreen({
             secondaryAction: (
               <ActionButton
                 tone="outlined"
-                disabled={isSampleBusy}
+                disabled={deleteSampleDataset.isPending}
                 pending={seedSampleDataset.isPending}
                 pendingLabel="Loading…"
                 onClick={handleLoadSampleDatasetFromEmptyState}

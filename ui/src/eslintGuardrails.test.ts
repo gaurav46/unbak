@@ -56,4 +56,69 @@ describe('ESLint button primitive guardrails', () => {
 
     expect(violations).toEqual([]);
   });
+
+  it('rejects passing the same pending identifier to both disabled and pending on ActionButton', async () => {
+    const violations = await lintSnippet(`
+      import { ActionButton } from './FormControls';
+
+      export function RedundantPendingButtons({
+        saving,
+        submitting,
+        isRetryPending,
+        canExecute,
+        submitIntent,
+      }: {
+        saving: boolean;
+        submitting: boolean;
+        isRetryPending: boolean;
+        canExecute: boolean;
+        submitIntent: 'save' | 'rescan';
+      }) {
+        return (
+          <div>
+            <ActionButton disabled={submitting} pending={submitting}>Submit</ActionButton>
+            <ActionButton disabled={saving} pending={saving && submitIntent === 'save'}>Save</ActionButton>
+            <ActionButton disabled={!canExecute || isRetryPending} pending={isRetryPending && canExecute}>Retry</ActionButton>
+          </div>
+        );
+      }
+    `);
+
+    expect(violations).toHaveLength(3);
+    for (const v of violations) {
+      expect(v.message).toContain('preserving keyboard focus');
+    }
+  });
+
+  it('allows non-pending preconditions and sibling-exclusion guards on ActionButton', async () => {
+    const violations = await lintSnippet(`
+      import { ActionButton } from './FormControls';
+
+      export function ValidPendingButtons({
+        saving,
+        isBlocked,
+        isRetryPending,
+        isRetryingThisPartition,
+        canExecute,
+        submitIntent,
+      }: {
+        saving: boolean;
+        isBlocked: boolean;
+        isRetryPending: boolean;
+        isRetryingThisPartition: boolean;
+        canExecute: boolean;
+        submitIntent: 'save' | 'rescan';
+      }) {
+        return (
+          <div>
+            <ActionButton disabled={isBlocked} pending={saving}>Submit</ActionButton>
+            <ActionButton disabled={saving && submitIntent !== 'save'} pending={saving && submitIntent === 'save'}>Save</ActionButton>
+            <ActionButton disabled={!canExecute || (isRetryPending && !isRetryingThisPartition)} pending={isRetryPending && isRetryingThisPartition}>Retry</ActionButton>
+          </div>
+        );
+      }
+    `);
+
+    expect(violations).toEqual([]);
+  });
 });

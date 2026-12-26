@@ -184,6 +184,35 @@ const NO_BUTTON_PRIMITIVE_STYLE_OVERRIDE_RULES = BUTTON_PRIMITIVE_FORBIDDEN_CLAS
   ],
 );
 
+const ACTION_BUTTON_PENDING_IDENTIFIERS = [
+  'pending',
+  'isPending',
+  'saving',
+  'isSaving',
+  'submitting',
+  'isSubmitting',
+  'loading',
+  'isLoading',
+  'deleting',
+  'isDeleting',
+  'retrying',
+  'isRetrying',
+  'isRetryPending',
+  'isRetryFailedPending',
+  'busy',
+  'isBusy',
+];
+
+const ACTION_BUTTON_REDUNDANT_DISABLED_PENDING_MESSAGE =
+  'Do not pass the same pending/busy identifier to both `disabled` and `pending` on ActionButton; `pending` already soft-disables the button while preserving keyboard focus (WCAG 2.2 SC 2.4.3). Pass only non-pending preconditions or sibling-exclusion guards to `disabled`.';
+
+const NO_ACTION_BUTTON_REDUNDANT_DISABLED_PENDING_RULES = ACTION_BUTTON_PENDING_IDENTIFIERS.map(
+  (id) => ({
+    selector: `JSXOpeningElement[name.name="ActionButton"]:has(JSXAttribute[name.name="pending"] Identifier[name="${id}"]):has(JSXAttribute[name.name="disabled"]:matches([value.expression.type="Identifier"][value.expression.name="${id}"], :has(LogicalExpression[operator="||"]:matches([left.type="Identifier"][left.name="${id}"], [right.type="Identifier"][right.name="${id}"]))))`,
+    message: ACTION_BUTTON_REDUNDANT_DISABLED_PENDING_MESSAGE,
+  }),
+);
+
 export default defineConfig(
   globalIgnores([
     'dist',
@@ -241,6 +270,7 @@ export default defineConfig(
         ...NO_DARK_REMAPPED_PALETTE_RULES,
         ...NO_LEGACY_TAILWIND_V3_UTILITY_RULES,
         ...NO_BUTTON_PRIMITIVE_STYLE_OVERRIDE_RULES,
+        ...NO_ACTION_BUTTON_REDUNDANT_DISABLED_PENDING_RULES,
         NO_LABEL_ARIA_LABEL_RULE,
         NO_UNCONDITIONAL_ARIA_CONTROLS_RULE,
         NO_BARE_FOCUS_OUTLINE_NONE_ON_PROGRAMMATIC_TARGET_RULE,
@@ -257,6 +287,7 @@ export default defineConfig(
         ...NO_DARK_REMAPPED_PALETTE_RULES,
         ...NO_LEGACY_TAILWIND_V3_UTILITY_RULES,
         ...NO_BUTTON_PRIMITIVE_STYLE_OVERRIDE_RULES,
+        ...NO_ACTION_BUTTON_REDUNDANT_DISABLED_PENDING_RULES,
         NO_LABEL_ARIA_LABEL_RULE,
         NO_UNCONDITIONAL_ARIA_CONTROLS_RULE,
         NO_BARE_FOCUS_OUTLINE_NONE_ON_PROGRAMMATIC_TARGET_RULE,
@@ -274,6 +305,7 @@ export default defineConfig(
         ...NO_DARK_REMAPPED_PALETTE_RULES,
         ...NO_LEGACY_TAILWIND_V3_UTILITY_RULES,
         ...NO_BUTTON_PRIMITIVE_STYLE_OVERRIDE_RULES,
+        ...NO_ACTION_BUTTON_REDUNDANT_DISABLED_PENDING_RULES,
         NO_LABEL_ARIA_LABEL_RULE,
         NO_BARE_FOCUS_OUTLINE_NONE_ON_PROGRAMMATIC_TARGET_RULE,
         NO_LEGACY_LAST_ELEMENT_INDEXING_RULE,

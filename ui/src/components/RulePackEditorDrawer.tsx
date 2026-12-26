@@ -930,7 +930,7 @@ function RulePackEditorDrawerContent({
               <ActionButton
                 type="submit"
                 tone={showSaveAndRescan ? 'outlined-primary' : 'primary'}
-                disabled={saving}
+                disabled={saving && submitIntent !== 'save'}
                 pending={saving && submitIntent === 'save'}
                 pendingLabel="Saving…"
                 size="lg"
@@ -942,7 +942,7 @@ function RulePackEditorDrawerContent({
                 <ActionButton
                   type="button"
                   tone="primary"
-                  disabled={saving}
+                  disabled={saving && submitIntent !== 'rescan'}
                   pending={saving && submitIntent === 'rescan'}
                   pendingLabel="Saving…"
                   onClick={handleSubmitAndRescan}

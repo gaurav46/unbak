@@ -100,7 +100,8 @@ describe('DeleteResourceDialog', () => {
     await user.click(screen.getByRole('button', { name: /open delete dialog/i }));
     const dialog = screen.getByRole('dialog');
     const deletingBtn = within(dialog).getByRole('button', { name: /deleting…/i });
-    expect(deletingBtn).toBeDisabled();
+    expect(deletingBtn).not.toBeDisabled();
+    expect(deletingBtn).toHaveAttribute('aria-disabled', 'true');
     expect(deletingBtn).toHaveAttribute('aria-busy', 'true');
 
     await user.keyboard('{Escape}');
