@@ -2867,11 +2867,13 @@ describe('PipelinesRunsScreen', () => {
     expect(resumeBtn).toBeDisabled();
 
     pendingRequest.resolve?.();
-    const pauseSummary = await within(main).findByRole('status');
-    expect(pauseSummary).toHaveTextContent(/bulk pause complete: 1 updated/i);
+    const pauseSummary = (
+      await within(main).findByText(/bulk pause complete: 1 updated/i)
+    ).closest('[role="status"]');
+    expect(pauseSummary).not.toBeNull();
 
     await user.click(within(main).getByRole('button', { name: /dismiss bulk schedule summary/i }));
-    expect(within(main).queryByRole('status')).not.toBeInTheDocument();
+    expect(within(main).queryByText(/bulk pause complete: 1 updated/i)).not.toBeInTheDocument();
     expect(document.activeElement).not.toBe(document.body);
     expect(within(main).getByLabelText(/search pipelines/i)).toHaveFocus();
 
@@ -2893,8 +2895,10 @@ describe('PipelinesRunsScreen', () => {
     expect(nextPauseBtn).toBeDisabled();
 
     pendingRequest.resolve?.();
-    const resumeSummary = await within(main).findByRole('status');
-    expect(resumeSummary).toHaveTextContent(/bulk resume complete: 1 updated/i);
+    const resumeSummary = (
+      await within(main).findByText(/bulk resume complete: 1 updated/i)
+    ).closest('[role="status"]');
+    expect(resumeSummary).not.toBeNull();
   });
 
   it('prunes hidden selections when filters settle, announces cleared count, and scopes Select All Visible and submission payloads to visible pipelines', async () => {
