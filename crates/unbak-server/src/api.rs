@@ -103,11 +103,11 @@ use crate::probes::{
 use crate::sample_dataset::{SAMPLE_CONNECTION_ID, SAMPLE_SINK_ID};
 use crate::scheduler::publish_worker_fleet_transition;
 use crate::store::{
-    AuditListParams, AuditSortOrder, MAX_AUDIT_EXPORT_BYTES, MAX_AUDIT_EXPORT_LIMIT,
-    MAX_RUN_LOG_BYTES_PER_RUN, MetadataStore, PipelineListParams, PipelineTimelineParams,
-    RunListParams, RunLogListParams, SchemaChangeListParams, SessionClientMetadata,
-    extract_secret_target_binding, extract_tls_client_secret_id, parse_ssh_tunnel_config,
-    validate_password_strength,
+    AuditListParams, AuditSortOrder, ConnectionsOverviewParams, MAX_AUDIT_EXPORT_BYTES,
+    MAX_AUDIT_EXPORT_LIMIT, MAX_RUN_LOG_BYTES_PER_RUN, MetadataStore, PipelineListParams,
+    PipelineTimelineParams, RunListParams, RunLogListParams, SchemaChangeListParams,
+    SessionClientMetadata, extract_secret_target_binding, extract_tls_client_secret_id,
+    parse_ssh_tunnel_config, validate_password_strength,
 };
 
 const SESSION_TTL_HOURS: i64 = 12;
@@ -1997,12 +1997,28 @@ async fn list_connections(
     Ok(Json(state.store.list_connections().await?))
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConnectionsOverviewQuery {
+    snapshot_limit: Option<std::num::NonZeroUsize>,
+    discovery_job_limit: Option<std::num::NonZeroUsize>,
+}
+
 async fn list_connections_overview(
     user: AuthUser,
     State(state): State<AppState>,
+    ApiQuery(query): ApiQuery<ConnectionsOverviewQuery>,
 ) -> Result<Json<Vec<ConnectionOverview>>> {
     user.require_permission(Permission::CatalogRead)?;
-    Ok(Json(state.store.list_connections_overview().await?))
+    Ok(Json(
+        state
+            .store
+            .list_connections_overview(ConnectionsOverviewParams {
+                snapshot_limit: query.snapshot_limit.map(std::num::NonZeroUsize::get),
+                discovery_job_limit: query.discovery_job_limit.map(std::num::NonZeroUsize::get),
+            })
+            .await?,
+    ))
 }
 
 async fn get_governance_readiness(

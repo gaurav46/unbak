@@ -1799,6 +1799,207 @@ describe('ConnectionsSnapshotsScreen', () => {
     expect(discoveryJobsCount).toBe(0);
   });
 
+  it('shows total_snapshot_count and fetches full snapshot history on demand when Show all snapshots is clicked', async () => {
+    const user = userEvent.setup();
+    const conn1Id = '00000000-0000-4000-8002-000000000511';
+    const conn2Id = '00000000-0000-4000-8002-000000000512';
+    const fetchedSnapshotConnectionIds: string[] = [];
+
+    const allConn1Snapshots = Array.from({ length: 25 }, (_, idx) => ({
+      id: `00000000-0000-4000-8004-00000000${String(idx + 1).padStart(4, '0')}`,
+      connection_id: conn1Id,
+      snapshot_key: `snap-history-${String(idx + 1).padStart(2, '0')}`,
+      database_name: 'SyntheticHistoryDB',
+      backup_lsn: `00000010:00000001:${String(idx + 1).padStart(4, '0')}`,
+      content_hash: `sha256:history-${idx + 1}`,
+      discovered_at: `2026-12-14T00:${String(idx).padStart(2, '0')}:00Z`,
+    }));
+
+    const recentConn1Snapshots = allConn1Snapshots.slice(-20);
+
+    server.use(
+      http.get(`${API_BASE}/connections/overview`, () =>
+        HttpResponse.json([
+          {
+            connection: {
+              id: conn1Id,
+              name: 'history-heavy-source',
+              kind: 'mssql-bak',
+              config: { uri: 's3://synthetic-backups/history.bak' },
+              secret_id: null,
+              created_by: '00000000-0000-4000-8001-000000000001',
+              created_at: '2026-12-14T00:00:00Z',
+              latest_snapshot_id: allConn1Snapshots[24]!.id,
+            },
+            snapshots: recentConn1Snapshots,
+            total_snapshot_count: 25,
+            has_more_snapshots: true,
+            discovery_jobs: [],
+          },
+          {
+            connection: {
+              id: conn2Id,
+              name: 'small-history-source',
+              kind: 'mssql-bak',
+              config: { uri: 's3://synthetic-backups/small.bak' },
+              secret_id: null,
+              created_by: '00000000-0000-4000-8001-000000000001',
+              created_at: '2026-12-14T00:00:00Z',
+              latest_snapshot_id: null,
+            },
+            snapshots: [],
+            total_snapshot_count: 0,
+            has_more_snapshots: false,
+            discovery_jobs: [],
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/connections/:id/snapshots`, ({ params }) => {
+        const id = String(params.id);
+        fetchedSnapshotConnectionIds.push(id);
+        if (id === conn1Id) {
+          return HttpResponse.json(allConn1Snapshots);
+        }
+        return HttpResponse.json([]);
+      }),
+    );
+
+    renderAppAs('riley.operator', 'connections');
+
+    // Initial mount renders total_snapshot_count (25) and the 20 newest snapshots without extra fetches.
+    expect(await screen.findByText('(25 snapshots)')).toBeInTheDocument();
+    expect(screen.getByText('snap-history-25')).toBeInTheDocument();
+    expect(screen.getByText('snap-history-06')).toBeInTheDocument();
+    expect(screen.queryByText('snap-history-01')).not.toBeInTheDocument();
+    expect(screen.getByText(/showing 20 most recent of 25 snapshots/i)).toBeInTheDocument();
+    expect(fetchedSnapshotConnectionIds).toEqual([]);
+
+    // Clicking "Show all snapshots" fetches GET /api/connections/{id}/snapshots only for conn1.
+    const showAllBtn = screen.getByRole('button', {
+      name: /show all snapshots for history-heavy-source/i,
+    });
+    await user.click(showAllBtn);
+
+    expect(await screen.findByText('snap-history-01')).toBeInTheDocument();
+    expect(fetchedSnapshotConnectionIds).toEqual([conn1Id]);
+    expect(
+      screen.queryByRole('button', { name: /show all snapshots for history-heavy-source/i }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByText('(25 snapshots)')).toBeInTheDocument();
+  });
+
+  it('does not poison or clobber the shared snapshots cache on bounded overview mount or refetch', async () => {
+    const user = userEvent.setup();
+    const connId = '00000000-0000-4000-8002-000000000519';
+
+    const allSnapshots = Array.from({ length: 25 }, (_, idx) => ({
+      id: `00000000-0000-4000-8004-00000001${String(idx + 1).padStart(4, '0')}`,
+      connection_id: connId,
+      snapshot_key: `snap-cache-${String(idx + 1).padStart(2, '0')}`,
+      database_name: 'SyntheticCacheDB',
+      backup_lsn: `00000010:00000001:${String(idx + 1).padStart(4, '0')}`,
+      content_hash: `sha256:cache-${idx + 1}`,
+      discovered_at: `2026-12-14T00:${String(idx).padStart(2, '0')}:00Z`,
+    }));
+    const newSnapshot26 = {
+      id: '00000000-0000-4000-8004-000000010026',
+      connection_id: connId,
+      snapshot_key: 'snap-cache-26',
+      database_name: 'SyntheticCacheDB',
+      backup_lsn: '00000010:00000001:0026',
+      content_hash: 'sha256:cache-26',
+      discovered_at: '2026-12-14T00:25:00Z',
+    };
+
+    let overviewCalls = 0;
+    server.use(
+      http.get(`${API_BASE}/connections/overview`, () => {
+        overviewCalls += 1;
+        const currentAll = overviewCalls >= 2 ? [...allSnapshots, newSnapshot26] : allSnapshots;
+        const recent = currentAll.slice(-20);
+        return HttpResponse.json([
+          {
+            connection: {
+              id: connId,
+              name: 'cache-guard-source',
+              kind: 'mssql-bak',
+              config: { uri: 's3://synthetic-backups/cache-guard.bak' },
+              secret_id: null,
+              created_by: '00000000-0000-4000-8001-000000000001',
+              created_at: '2026-12-14T00:00:00Z',
+              latest_snapshot_id: recent.at(-1)?.id ?? null,
+            },
+            snapshots: recent,
+            total_snapshot_count: currentAll.length,
+            has_more_snapshots: true,
+            discovery_jobs: [],
+          },
+        ]);
+      }),
+      http.get(`${API_BASE}/connections/${connId}/snapshots`, () =>
+        HttpResponse.json(allSnapshots),
+      ),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <SessionProvider initialSession={issueMockSession('riley.operator')}>
+          <RealtimeConnectionContext
+            value={{ connectionState: 'connected', transportKind: 'direct-ws' }}
+          >
+            <ConnectionsSnapshotsScreen onInspectSnapshot={() => {}} />
+          </RealtimeConnectionContext>
+        </SessionProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText('(25 snapshots)')).toBeInTheDocument();
+    expect(screen.getByText('snap-cache-25')).toBeInTheDocument();
+    expect(screen.queryByText('snap-cache-01')).not.toBeInTheDocument();
+
+    // Shared snapshots cache must NOT be populated with the truncated 20-item overview slice.
+    expect(queryClient.getQueryData(['connections', connId, 'snapshots'])).toBeUndefined();
+
+    // Expand full snapshot history on demand.
+    await user.click(
+      screen.getByRole('button', { name: /show all snapshots for cache-guard-source/i }),
+    );
+    expect(await screen.findByText('snap-cache-01')).toBeInTheDocument();
+    expect(queryClient.getQueryData<unknown[]>(['connections', connId, 'snapshots'])).toHaveLength(
+      25,
+    );
+
+    // A subsequent overview refetch with has_more_snapshots=true must NOT truncate the 25 cached
+    // snapshots back to 20, and should merge newly discovered snapshot #26.
+    await queryClient.refetchQueries({ queryKey: ['connections', 'overview'] });
+
+    expect(await screen.findByText('snap-cache-26')).toBeInTheDocument();
+    expect(screen.getByText('snap-cache-01')).toBeInTheDocument();
+    expect(screen.getByText('(26 snapshots)')).toBeInTheDocument();
+    expect(queryClient.getQueryData<unknown[]>(['connections', connId, 'snapshots'])).toHaveLength(
+      26,
+    );
+  });
+
+  it('rejects invalid overview limit query parameters with 422 in mock handlers', async () => {
+    const { accessToken } = issueMockSession('riley.operator');
+    for (const query of [
+      'snapshot_limit=0',
+      'discovery_job_limit=0',
+      'snapshot_limit=abc',
+      'discovery_job_limit=-1',
+    ]) {
+      const response = await fetch(`${API_BASE}/connections/overview?${query}`, {
+        headers: { Authorization: `Bearer ${accessToken}` },
+      });
+      expect(response.status).toBe(422);
+    }
+  });
+
   it('never invalidates the broad ["snapshots"] prefix when a discovery job completes in ConnectionSnapshots', async () => {
     const connId = '00000000-0000-4000-8002-000000000601';
     const completedSnapId = '00000000-0000-4000-8004-000000000601';

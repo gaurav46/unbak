@@ -771,6 +771,8 @@ async fn connections_overview_requires_catalog_read_and_returns_grouped_snapshot
         .find(|e| e.connection.id == conn1_id)
         .expect("conn1 overview");
     assert_eq!(entry1.snapshots.len(), 1);
+    assert_eq!(entry1.total_snapshot_count, 1);
+    assert!(!entry1.has_more_snapshots);
     assert_eq!(entry1.snapshots[0].snapshot_key, "snap-overview-001");
     assert_eq!(entry1.discovery_jobs.len(), 1);
     assert_eq!(entry1.discovery_jobs[0].id, job1.id);
@@ -784,9 +786,160 @@ async fn connections_overview_requires_catalog_read_and_returns_grouped_snapshot
         .find(|e| e.connection.id == conn2_id)
         .expect("conn2 overview");
     assert!(entry2.snapshots.is_empty());
+    assert_eq!(entry2.total_snapshot_count, 0);
+    assert!(!entry2.has_more_snapshots);
     assert_eq!(entry2.discovery_jobs.len(), 1);
     assert_eq!(entry2.discovery_jobs[0].id, job2.id);
     assert_eq!(entry2.discovery_jobs[0].status, DiscoveryJobStatus::Pending);
+}
+
+#[tokio::test]
+async fn connections_overview_endpoint_respects_default_and_explicit_limits() {
+    let store = Arc::new(InMemoryStore::new());
+    let app = build_router(AppState::new(store.clone()));
+
+    let operator_tok = create_and_login(
+        &app,
+        &store,
+        "operator.overview.limits",
+        "SyntheticPass!1234",
+        vec![Role::Operator],
+    )
+    .await;
+    let viewer_tok = create_and_login(
+        &app,
+        &store,
+        "viewer.overview.limits",
+        "SyntheticPass!1234",
+        vec![Role::Viewer],
+    )
+    .await;
+
+    let (status, conn_body) = send_json(
+        &app,
+        Method::POST,
+        "/api/connections",
+        Some(&operator_tok),
+        Some(json!({
+            "name": "overview-bounded-src",
+            "kind": "mssql-bak",
+            "config": { "uri": "s3://synthetic-backups/bounded.bak" }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let conn_id: Uuid = serde_json::from_value(conn_body["id"].clone()).expect("conn_id");
+
+    // Seed 25 snapshots via discovery completions (more than default snapshot_limit=20 and discovery_job_limit=5).
+    for idx in 0..25usize {
+        let (status, job_body) = send_json(
+            &app,
+            Method::POST,
+            &format!("/api/connections/{conn_id}/discover"),
+            Some(&operator_tok),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let job: DiscoveryJob = serde_json::from_value(job_body).expect("job");
+
+        let (status, _) = send_json(
+            &app,
+            Method::POST,
+            "/api/worker/discovery/lease",
+            Some(&operator_tok),
+            Some(json!({ "worker_id": "worker-overview-limits", "lease_ttl_secs": 30 })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let complete_req = CompleteDiscoveryJobRequest {
+            worker_id: "worker-overview-limits".to_owned(),
+            snapshot_key: format!("snap-bounded-{idx:03}"),
+            database_name: Some("SyntheticBoundedDB".to_owned()),
+            backup_lsn: None,
+            tables: Vec::new(),
+            suggestions: Vec::new(),
+            table_samples: Vec::new(),
+        };
+        let (status, _) = send_json(
+            &app,
+            Method::POST,
+            &format!("/api/worker/discovery/{}/complete", job.id),
+            Some(&operator_tok),
+            Some(serde_json::to_value(complete_req).expect("serialize complete")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    // Default request applies snapshot_limit=20 and discovery_job_limit=5.
+    let (status, body) = send_json(
+        &app,
+        Method::GET,
+        "/api/connections/overview",
+        Some(&viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let overview: Vec<ConnectionOverview> = serde_json::from_value(body).expect("default overview");
+    assert_eq!(overview.len(), 1);
+    assert_eq!(overview[0].snapshots.len(), 20);
+    assert_eq!(overview[0].total_snapshot_count, 25);
+    assert!(overview[0].has_more_snapshots);
+    assert_eq!(overview[0].discovery_jobs.len(), 5);
+    assert_eq!(overview[0].snapshots[0].snapshot_key, "snap-bounded-005");
+    assert_eq!(overview[0].snapshots[19].snapshot_key, "snap-bounded-024");
+
+    // Explicit query params override defaults.
+    let (status, body) = send_json(
+        &app,
+        Method::GET,
+        "/api/connections/overview?snapshot_limit=3&discovery_job_limit=2",
+        Some(&viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let small: Vec<ConnectionOverview> = serde_json::from_value(body).expect("small overview");
+    assert_eq!(small[0].snapshots.len(), 3);
+    assert_eq!(small[0].total_snapshot_count, 25);
+    assert!(small[0].has_more_snapshots);
+    assert_eq!(small[0].discovery_jobs.len(), 2);
+    assert_eq!(small[0].snapshots[0].snapshot_key, "snap-bounded-022");
+    assert_eq!(small[0].snapshots[2].snapshot_key, "snap-bounded-024");
+
+    // Explicit limit covering all snapshots sets has_more_snapshots = false.
+    let (status, body) = send_json(
+        &app,
+        Method::GET,
+        "/api/connections/overview?snapshot_limit=50&discovery_job_limit=10",
+        Some(&viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let full: Vec<ConnectionOverview> = serde_json::from_value(body).expect("full overview");
+    assert_eq!(full[0].snapshots.len(), 25);
+    assert_eq!(full[0].total_snapshot_count, 25);
+    assert!(!full[0].has_more_snapshots);
+    assert_eq!(full[0].discovery_jobs.len(), 10);
+
+    // Zero and non-numeric limit values are rejected with 422 (matching OpenAPI minimum: 1).
+    for invalid_url in [
+        "/api/connections/overview?snapshot_limit=0",
+        "/api/connections/overview?discovery_job_limit=0",
+        "/api/connections/overview?snapshot_limit=abc",
+        "/api/connections/overview?discovery_job_limit=-1",
+    ] {
+        let (status, _) = send_json(&app, Method::GET, invalid_url, Some(&viewer_tok), None).await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "expected 422 for {invalid_url}"
+        );
+    }
 }
 
 #[tokio::test]
