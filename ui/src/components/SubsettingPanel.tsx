@@ -1596,6 +1596,8 @@ export const SubsettingPanel = memo(function SubsettingPanel({
   const vfkParentErrorId = `${targetSelectId}-vfk-parent-table-error`;
   const childColsListId = `${targetSelectId}-vfk-child-cols`;
   const parentColsListId = `${targetSelectId}-vfk-parent-cols`;
+  const outOfSubsetSelectId = `${targetSelectId}-out-of-subset-mode`;
+  const outOfSubsetCountId = `${targetSelectId}-out-of-subset-count`;
   const targetSelectRef = useRef<HTMLSelectElement | null>(null);
   const addTargetBtnRef = useRef<HTMLButtonElement | null>(null);
   const firstCycleBreakBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -2220,9 +2222,13 @@ export const SubsettingPanel = memo(function SubsettingPanel({
               </Select>
             </label>
 
-            <label className="block space-y-1">
-              <span className="font-medium text-slate-700">Out-of-subset tables</span>
+            <div className="block space-y-1">
+              <label htmlFor={outOfSubsetSelectId} className="font-medium text-slate-700">
+                Out-of-subset tables
+              </label>
               <Select
+                id={outOfSubsetSelectId}
+                aria-describedby={preview.valid ? outOfSubsetCountId : undefined}
                 disabled={!editable}
                 value={subsetting.out_of_subset_mode ?? 'full'}
                 onChange={(e) =>
@@ -2235,6 +2241,7 @@ export const SubsettingPanel = memo(function SubsettingPanel({
               </Select>
               {preview.valid && (
                 <p
+                  id={outOfSubsetCountId}
                   data-testid="out-of-subset-count"
                   className="text-[11px] leading-snug text-slate-500"
                 >
@@ -2243,7 +2250,7 @@ export const SubsettingPanel = memo(function SubsettingPanel({
                     : `${preview.outOfSubsetCount ?? 0} unconnected ${(preview.outOfSubsetCount ?? 0) === 1 ? 'table' : 'tables'} will copy all rows.`}
                 </p>
               )}
-            </label>
+            </div>
           </div>
 
           <div

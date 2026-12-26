@@ -24,6 +24,7 @@ import {
   formatFakeKind,
   SIMPLE_CAST_TYPES,
 } from '../lib/transformParams';
+import { useDismissFocusRestore, useListRemovalFocus } from '../lib/useDismissFocusRestore';
 import { Checkbox, FieldError, FormField, Select, TextInput } from './FormControls';
 import { QueryBackedSelect, type PickerQueryStatus } from './PickerQueryState';
 
@@ -231,6 +232,7 @@ function ConsistentWithSelector({
   onChange,
 }: ConsistentWithSelectorProps) {
   const selectId = useId();
+  const descriptionId = useId();
   const trimmedValue = value?.trim() ?? '';
   const options = tableColumns.filter((c) => c.name !== currentColumnName);
   const isUnknownRef = trimmedValue.length > 0 && !options.some((c) => c.name === trimmedValue);
@@ -260,6 +262,7 @@ function ConsistentWithSelector({
         </label>
         <Select
           id={selectId}
+          aria-describedby={descriptionId}
           disabled={!editable}
           value={trimmedValue}
           onChange={(e) => onChange(e.target.value ? e.target.value : undefined)}
@@ -274,7 +277,7 @@ function ConsistentWithSelector({
           ))}
         </Select>
       </div>
-      <p className="text-[11px] text-slate-600 leading-snug">
+      <p id={descriptionId} className="text-[11px] text-slate-600 leading-snug">
         {trimmedValue ? (
           <>
             Derives {outputNoun} from{' '}
@@ -327,6 +330,22 @@ export function LeafTransformParamsEditor({
   const noiseModeLabelId = useId();
   const noiseBoundsErrorId = useId();
   const noiseModeRadioRefs = useRef<Map<NoiseMode, HTMLButtonElement>>(new Map());
+  const firstCategoryValueInputRef = useRef<HTMLInputElement | null>(null);
+  const addCategoryValueBtnRef = useRef<HTMLButtonElement | null>(null);
+
+  const customCategoryEntries: CustomCategoryValue[] =
+    action === 'custom_categorical' && Array.isArray(params?.values) ? params.values : [];
+  const { armRemovalFocus: armCategoryRemovalFocus, getItemRef: getCategoryRemoveBtnRef } =
+    useListRemovalFocus({
+      itemCount: customCategoryEntries.length,
+      fallbackRef: firstCategoryValueInputRef,
+      fallbackRefs: [addCategoryValueBtnRef],
+    });
+  const armLoadDefaultsFocusRestore = useDismissFocusRestore({
+    isVisible: action === 'custom_categorical' && customCategoryEntries.length === 0,
+    returnFocusRef: firstCategoryValueInputRef,
+    fallbackRef: addCategoryValueBtnRef,
+  });
 
   const gModeKey = generalizeModeKey(params?.mode);
   const cTypeKey = castTypeKey(params?.target_type);
@@ -1714,7 +1733,7 @@ export function LeafTransformParamsEditor({
   }
 
   if (action === 'custom_categorical') {
-    const entries: CustomCategoryValue[] = Array.isArray(params?.values) ? params.values : [];
+    const entries = customCategoryEntries;
     const consistent = Boolean(params?.consistent);
 
     const updateEntries = (nextValues: CustomCategoryValue[]) => {
@@ -1739,6 +1758,7 @@ export function LeafTransformParamsEditor({
     };
 
     const handleRemoveEntry = (removeIndex: number) => {
+      armCategoryRemovalFocus(removeIndex);
       setCategoryWeightDrafts((prev) => {
         if (!prev || prev.source !== fullDraftSourceKey) return null;
         const shifted: Record<number, string> = {};
@@ -1764,6 +1784,7 @@ export function LeafTransformParamsEditor({
             <span className={labelClass}>Values &amp; weights</span>
             {editable && entries.length < 1024 && (
               <button
+                ref={addCategoryValueBtnRef}
                 type="button"
                 onClick={() => updateEntries([...entries, { value: '', weight: 1 }])}
                 className="text-[11px] font-medium text-indigo-600 hover:text-indigo-700 cursor-pointer"
@@ -1782,6 +1803,7 @@ export function LeafTransformParamsEditor({
                 <button
                   type="button"
                   onClick={() => {
+                    armLoadDefaultsFocusRestore();
                     setCategoryWeightDrafts(null);
                     updateEntries(defaultCustomCategories());
                   }}
@@ -1821,6 +1843,7 @@ export function LeafTransformParamsEditor({
                   <div key={idx}>
                     <div className="flex items-center gap-1.5">
                       <TextInput
+                        ref={idx === 0 ? firstCategoryValueInputRef : undefined}
                         aria-label={`Category value ${idx + 1}`}
                         invalid={Boolean(valueError)}
                         aria-describedby={valueError ? rowErrorId : undefined}
@@ -1894,12 +1917,13 @@ export function LeafTransformParamsEditor({
                       />
                       {editable && entries.length > 1 && (
                         <button
+                          ref={getCategoryRemoveBtnRef(idx)}
                           type="button"
                           aria-label={`Remove category ${idx + 1}`}
                           onClick={() => handleRemoveEntry(idx)}
-                          className="rounded px-1.5 py-1 text-xs text-slate-400 hover:bg-slate-100 hover:text-slate-600 cursor-pointer"
+                          className="inline-flex min-h-6 min-w-6 items-center justify-center rounded text-xs text-slate-600 hover:bg-slate-100 hover:text-slate-800 cursor-pointer"
                         >
-                          ×
+                          <span aria-hidden="true">×</span>
                         </button>
                       )}
                     </div>
