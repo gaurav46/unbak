@@ -6,6 +6,7 @@
 //! modification, deletion, reordering, or key forgery breaks [`verify_chain_with_pqc_decoded`].
 
 use std::collections::BTreeMap;
+use std::num::NonZeroUsize;
 
 use jiff::Timestamp;
 use sha2::{Digest, Sha256};
@@ -118,6 +119,20 @@ pub fn build_entry(seq: u64, prev_hash: &str, event: AuditEvent) -> Result<Audit
     })
 }
 
+/// Maximum number of scoped worker threads used to compute independent `ML-DSA-65`
+/// signatures across a pre-chained audit batch.
+const MAX_AUDIT_SIGN_THREADS: usize = 16;
+
+fn sign_entry_in_place(entry: &mut AuditEntry, signing_key: &MlDsa65Keypair) -> Result<()> {
+    let sig_b64 = signing_key
+        .sign_with_context(PQC_AUDIT_SIG_CONTEXT, entry.entry_hash.as_bytes())
+        .map_err(|e| ServerError::Crypto(format!("ML-DSA-65 audit signing failed: {e}")))?;
+    entry.pqc_key_id = Some(signing_key.key_id().to_owned());
+    entry.pqc_algorithm = Some(PQC_SIG_ALGORITHM.to_owned());
+    entry.pqc_signature_b64 = Some(sig_b64);
+    Ok(())
+}
+
 /// Construct a SHA-256 hash-chained AND NIST FIPS 204 `ML-DSA-65` signed [`AuditEntry`].
 ///
 /// The detached signature is computed over `entry.entry_hash.as_bytes()` with FIPS 204 domain
@@ -133,13 +148,106 @@ pub fn build_signed_entry(
     signing_key: &MlDsa65Keypair,
 ) -> Result<AuditEntry> {
     let mut entry = build_entry(seq, prev_hash, event)?;
-    let sig_b64 = signing_key
-        .sign_with_context(PQC_AUDIT_SIG_CONTEXT, entry.entry_hash.as_bytes())
-        .map_err(|e| ServerError::Crypto(format!("ML-DSA-65 audit signing failed: {e}")))?;
-    entry.pqc_key_id = Some(signing_key.key_id().to_owned());
-    entry.pqc_algorithm = Some(PQC_SIG_ALGORITHM.to_owned());
-    entry.pqc_signature_b64 = Some(sig_b64);
+    sign_entry_in_place(&mut entry, signing_key)?;
     Ok(entry)
+}
+
+/// Construct a contiguous batch of SHA-256 hash-chained AND NIST FIPS 204 `ML-DSA-65` signed
+/// [`AuditEntry`] records starting at `(start_seq, start_prev_hash)`.
+///
+/// SHA-256 hash chaining runs strictly sequentially in FIFO order over `events`. Once every
+/// entry's `entry_hash` is computed, the independent detached `ML-DSA-65` signatures are
+/// computed concurrently across the batch using scoped worker threads.
+///
+/// # Errors
+/// Returns [`ServerError::Internal`] on sequence overflow or metadata serialization failure,
+/// or [`ServerError::Crypto`] if `ML-DSA-65` signing fails.
+pub fn build_signed_entries_batch(
+    start_seq: u64,
+    start_prev_hash: &str,
+    events: Vec<AuditEvent>,
+    signing_key: &MlDsa65Keypair,
+) -> Result<Vec<AuditEntry>> {
+    if events.is_empty() {
+        return Ok(Vec::new());
+    }
+    if events.len() == 1 {
+        let mut iter = events.into_iter();
+        if let Some(event) = iter.next() {
+            return Ok(vec![build_signed_entry(
+                start_seq,
+                start_prev_hash,
+                event,
+                signing_key,
+            )?]);
+        }
+        return Ok(Vec::new());
+    }
+
+    let mut entries = Vec::with_capacity(events.len());
+    let mut prev_hash = start_prev_hash.to_owned();
+    for (idx, event) in events.into_iter().enumerate() {
+        let seq = u64::try_from(idx)
+            .ok()
+            .and_then(|n| start_seq.checked_add(n))
+            .ok_or_else(|| ServerError::Internal("audit sequence overflow".to_owned()))?;
+        let entry = build_entry(seq, &prev_hash, event)?;
+        prev_hash = entry.entry_hash.clone();
+        entries.push(entry);
+    }
+
+    let worker_count = std::thread::available_parallelism()
+        .map(NonZeroUsize::get)
+        .unwrap_or(1)
+        .min(MAX_AUDIT_SIGN_THREADS)
+        .min(entries.len());
+
+    if worker_count <= 1 {
+        for entry in &mut entries {
+            sign_entry_in_place(entry, signing_key)?;
+        }
+        return Ok(entries);
+    }
+
+    let chunk_len = entries.len().div_ceil(worker_count);
+    let worker_results: Vec<Result<()>> = std::thread::scope(|scope| {
+        let mut chunks = entries.chunks_mut(chunk_len);
+        let first_chunk = chunks.next();
+        let handles: Vec<_> = chunks
+            .map(|chunk| {
+                scope.spawn(move || {
+                    for entry in chunk {
+                        sign_entry_in_place(entry, signing_key)?;
+                    }
+                    Ok(())
+                })
+            })
+            .collect();
+
+        let first_result = if let Some(chunk) = first_chunk {
+            chunk
+                .iter_mut()
+                .try_for_each(|entry| sign_entry_in_place(entry, signing_key))
+        } else {
+            Ok(())
+        };
+
+        let mut results = Vec::with_capacity(handles.len() + 1);
+        results.push(first_result);
+        for handle in handles {
+            let joined = handle.join().map_err(|_| {
+                ServerError::Internal("audit batch signing worker thread panicked".to_owned())
+            });
+            results.push(joined.and_then(|res| res));
+        }
+        results
+    });
+
+    for res in worker_results {
+        res?;
+    }
+
+    Ok(entries)
 }
 
 /// Verify that an ordered slice of [`AuditEntry`] rows forms an intact SHA-256 hash chain
@@ -543,5 +651,75 @@ mod tests {
             verify_chain(&[bad_seq]),
             Err(ServerError::AuditIntegrity { seq: 2, .. })
         ));
+    }
+
+    #[test]
+    fn build_signed_entries_batch_chains_and_signs_identically_to_single_entry() {
+        let kp = MlDsa65Keypair::from_seed("audit-batch-key-1", &[0x5A; 32]);
+        let mut keys = BTreeMap::new();
+        keys.insert(kp.key_id().to_owned(), kp.verifying_key());
+
+        // Empty batch returns empty vec.
+        let empty =
+            build_signed_entries_batch(1, GENESIS_PREV_HASH, Vec::new(), &kp).expect("empty batch");
+        assert!(empty.is_empty());
+
+        // Single-item batch matches build_signed_entry format.
+        let single_events = vec![AuditEvent {
+            actor_id: None,
+            actor_role: "system:scheduler".to_owned(),
+            action: "run.start".to_owned(),
+            resource_kind: "run".to_owned(),
+            resource_id: "single-0".to_owned(),
+            metadata: json!({"idx": 0}),
+        }];
+        let single = build_signed_entries_batch(1, GENESIS_PREV_HASH, single_events, &kp)
+            .expect("single batch");
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].seq, 1);
+        assert_eq!(single[0].prev_hash, GENESIS_PREV_HASH);
+        assert_eq!(single[0].pqc_key_id.as_deref(), Some("audit-batch-key-1"));
+        assert_eq!(single[0].pqc_algorithm.as_deref(), Some(PQC_SIG_ALGORITHM));
+        assert!(single[0].pqc_signature_b64.is_some());
+
+        // Multi-item batch continuing from single[0] chains contiguously and verifies cleanly.
+        let batch_events: Vec<AuditEvent> = (1..=32)
+            .map(|i| AuditEvent {
+                actor_id: None,
+                actor_role: "system:scheduler".to_owned(),
+                action: "run.start".to_owned(),
+                resource_kind: "run".to_owned(),
+                resource_id: format!("batch-{i}"),
+                metadata: json!({"idx": i}),
+            })
+            .collect();
+        let batch = build_signed_entries_batch(2, &single[0].entry_hash, batch_events, &kp)
+            .expect("multi batch");
+        assert_eq!(batch.len(), 32);
+
+        let mut all = single;
+        all.extend(batch);
+        for (i, entry) in all.iter().enumerate() {
+            assert_eq!(entry.seq, u64::try_from(i + 1).expect("seq fits u64"));
+            assert_eq!(entry.pqc_key_id.as_deref(), Some("audit-batch-key-1"));
+            assert_eq!(entry.pqc_algorithm.as_deref(), Some(PQC_SIG_ALGORITHM));
+            let expected_sig = kp
+                .sign_with_context(PQC_AUDIT_SIG_CONTEXT, entry.entry_hash.as_bytes())
+                .expect("deterministic sig");
+            assert_eq!(
+                entry.pqc_signature_b64.as_deref(),
+                Some(expected_sig.as_str())
+            );
+        }
+
+        let report = verify_chain_with_pqc_decoded(&all, &keys);
+        assert!(report.chain_valid, "chain_valid failed: {:?}", report.error);
+        assert!(
+            report.pqc_signatures_valid,
+            "pqc_signatures_valid failed: {:?}",
+            report.error
+        );
+        assert_eq!(report.entries_checked, 33);
+        assert_eq!(report.signed_entries, 33);
     }
 }
