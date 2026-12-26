@@ -10,20 +10,26 @@
 #![warn(clippy::pedantic)]
 #![expect(clippy::expect_used, clippy::cast_precision_loss)]
 
-use std::collections::BTreeMap;
+use std::collections::HashSet;
 use std::hint::black_box;
 use std::io;
+use std::sync::Arc;
 use std::time::Instant;
 
 use ruzstd::encoding::{CompressionLevel, compress_to_vec};
 use source_mssql_bak::{
-    AllocationIndex, BakContainer, BakReadAt, CompressedChunkDesc, CompressionAlgorithm,
-    ContainerFormat, ExtentRange, PAGE_SIZE, PageId, PfsMap, SeekIndexEntry, container::ChunkKind,
-    locate_chunk_via_seek_index, selective::bench_plan_and_decompress_windows,
+    AllocationIndex, AllocationIndexBuilder, BakContainer, BakReadAt, CompressedChunkDesc,
+    CompressionAlgorithm, ContainerFormat, ExtentRange, IamPage, PAGE_SIZE, Page, PageId, PfsMap,
+    PfsPage, SeekIndexEntry,
+    container::ChunkKind,
+    locate_chunk_via_seek_index,
+    selective::{PFS_FLAG_ALLOCATED, PFS_INTERVAL_PAGES, bench_plan_and_decompress_windows},
 };
+use unbak_core::ByteBudget;
 
 const NUM_SEEK_ENTRIES: usize = 50_000;
 const NUM_PAGES: usize = 10_000;
+const INDEX_BENCH_PAGES: usize = 100_000;
 const CHUNK_UNCOMP_LEN: usize = 65_536;
 const CHUNK_PAYLOAD_LEN: usize = 4_096;
 const PAGES_PER_EXTENT: usize = 8;
@@ -216,18 +222,14 @@ fn build_synthetic_fixture() -> (BakContainer, AllocationIndex, Vec<ExtentRange>
 
     // Spread 10,000 pages across the container's uncompressed space.
     let stride = (container.total_uncompressed_bytes / (NUM_PAGES as u64)).max(PAGE_SIZE as u64);
-    let mut page_mtf_offsets = BTreeMap::new();
+    let mut page_mtf_offsets = Vec::with_capacity(NUM_PAGES);
     for p in 0..NUM_PAGES {
         let pid = i32::try_from(p).expect("page_id fits i32");
         let off = ((p as u64) * stride) % (container.total_uncompressed_bytes - PAGE_SIZE as u64);
-        page_mtf_offsets.insert(PageId::new(1, pid), off);
+        page_mtf_offsets.push((PageId::new(1, pid), off));
     }
 
-    let alloc_index = AllocationIndex {
-        iam_pages: Vec::new(),
-        pfs_map: PfsMap::default(),
-        page_mtf_offsets,
-    };
+    let alloc_index = AllocationIndex::from_parts(Vec::new(), PfsMap::default(), page_mtf_offsets);
 
     let total_extents = (NUM_PAGES.div_ceil(PAGES_PER_EXTENT)) as u64;
     let mut extent_ranges = Vec::new();
@@ -246,11 +248,146 @@ fn build_synthetic_fixture() -> (BakContainer, AllocationIndex, Vec<ExtentRange>
     (container, alloc_index, extent_ranges)
 }
 
+/// Read Linux `VmRSS` in bytes from `/proc/self/status` when available.
+fn read_rss_bytes() -> Option<usize> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            let kb: usize = rest.split_whitespace().next()?.parse().ok()?;
+            return Some(kb.saturating_mul(1024));
+        }
+    }
+    None
+}
+
+fn craft_data_page(file_id: i16, page_id: i32, obj_id: i32, index_id: u16) -> [u8; PAGE_SIZE] {
+    let mut raw = [0u8; PAGE_SIZE];
+    raw[0] = 1; // header version
+    raw[1] = 1; // PageType::Data
+    raw[6..8].copy_from_slice(&index_id.to_le_bytes());
+    raw[24..28].copy_from_slice(&obj_id.to_le_bytes());
+    raw[32..36].copy_from_slice(&page_id.to_le_bytes());
+    raw[36..38].copy_from_slice(&file_id.to_le_bytes());
+    raw
+}
+
+fn craft_pfs_interval_page(file_id: i16, start_page_id: i32) -> [u8; PAGE_SIZE] {
+    let pfs_page_id = if start_page_id == 0 { 1 } else { start_page_id };
+    let mut raw = [0u8; PAGE_SIZE];
+    raw[0] = 1;
+    raw[1] = 11; // PageType::Pfs
+    raw[22..24].copy_from_slice(&1u16.to_le_bytes());
+    raw[32..36].copy_from_slice(&pfs_page_id.to_le_bytes());
+    raw[36..38].copy_from_slice(&file_id.to_le_bytes());
+    raw[PAGE_SIZE - 2..PAGE_SIZE].copy_from_slice(&96u16.to_le_bytes());
+    raw[98..100].copy_from_slice(&8092u16.to_le_bytes());
+    raw[100..100 + 8088].fill(PFS_FLAG_ALLOCATED);
+    raw
+}
+
+fn bench_index_and_extent_planning_100k() {
+    let target_obj_id = 500i32;
+    let target_index_id = 1u16;
+    let other_obj_id = 501i32;
+    let mut raw_target = craft_data_page(1, 0, target_obj_id, target_index_id);
+    let mut raw_other = craft_data_page(1, 0, other_obj_id, target_index_id);
+    let target_au = Page::parse(&raw_target)
+        .expect("valid synthetic page")
+        .header()
+        .allocation_unit_id();
+    let relevant_aus = HashSet::from([target_au]);
+
+    let budget = Arc::new(ByteBudget::new(64 * 1024 * 1024).expect("64 MiB budget"));
+    let rss_before = read_rss_bytes();
+    let t_obs = Instant::now();
+    let mut builder = AllocationIndexBuilder::with_budget(Arc::clone(&budget));
+    // Observe 100,000 pages in reverse-ish / interleaved order across 2 AUs (half relevant).
+    for i in 0..INDEX_BENCH_PAGES {
+        let pid = i32::try_from(INDEX_BENCH_PAGES - 1 - i).expect("i32");
+        let off = (i as u64) * (PAGE_SIZE as u64);
+        let raw = if i % 2 == 0 {
+            &mut raw_target
+        } else {
+            &mut raw_other
+        };
+        raw[32..36].copy_from_slice(&pid.to_le_bytes());
+        let page = Page::parse(raw).expect("valid synthetic page");
+        builder.observe_page(off, &page).expect("observe_page");
+    }
+    let observe_elapsed = t_obs.elapsed();
+
+    let t_finish = Instant::now();
+    let mut alloc_index = builder.finish(Some(&relevant_aus));
+    let finish_elapsed = t_finish.elapsed();
+    let rss_after = read_rss_bytes();
+    let peak_budget_bytes = budget.stats().peak_in_use;
+    assert_eq!(budget.stats().in_use, 0);
+
+    // Populate IAM + PFS covering 100,000 pages (12,500 extents) for extent-planning benchmark.
+    let num_extents = (INDEX_BENCH_PAGES / PAGES_PER_EXTENT) as u64;
+    alloc_index.iam_pages.push(IamPage {
+        allocation_unit_id: target_au,
+        iam_page_id: PageId::new(1, 10),
+        next_iam_page: None,
+        start_page: PageId::new(1, 0),
+        single_page_slots: vec![PageId::new(1, 3), PageId::new(1, 5)],
+        allocated_extents: (1..=num_extents).collect(),
+    });
+    let num_pfs = (i32::try_from(INDEX_BENCH_PAGES).expect("i32") + 16) / PFS_INTERVAL_PAGES + 1;
+    let mut pfs_map = PfsMap::default();
+    for k in 0..num_pfs {
+        let raw_pfs = craft_pfs_interval_page(1, k * PFS_INTERVAL_PAGES);
+        let pfs = PfsPage::parse(&Page::parse(&raw_pfs).expect("pfs page")).expect("parse pfs");
+        pfs_map.insert(pfs);
+    }
+    alloc_index.pfs_map = pfs_map;
+
+    let t_pageset = Instant::now();
+    let page_set = alloc_index.page_set_for_aus(black_box(&relevant_aus));
+    let ranges_via_pageset = page_set.extent_ranges(black_box(EXTENTS_PER_PARTITION));
+    let pageset_elapsed = t_pageset.elapsed();
+
+    let t_direct = Instant::now();
+    let ranges_direct = alloc_index
+        .extent_ranges_for_aus(black_box(&relevant_aus), black_box(EXTENTS_PER_PARTITION));
+    let direct_elapsed = t_direct.elapsed();
+    assert_eq!(ranges_direct, ranges_via_pageset);
+    black_box(&ranges_direct);
+
+    println!();
+    println!("=== 100,000-page AllocationIndexBuilder & extent planning benchmark ===");
+    println!(
+        "observe_page ({INDEX_BENCH_PAGES} pages): {:.3} ms (peak_budget={peak_budget_bytes} B)",
+        observe_elapsed.as_secs_f64() * 1_000.0
+    );
+    println!(
+        "AllocationIndexBuilder::finish ({INDEX_BENCH_PAGES} -> {} retained): {:.3} ms (rss_delta={:?} B)",
+        alloc_index.page_mtf_offsets().len(),
+        finish_elapsed.as_secs_f64() * 1_000.0,
+        rss_before.zip(rss_after).map(|(b, a)| a.saturating_sub(b)),
+    );
+    println!(
+        "PageSet::from_iam_and_pfs + extent_ranges ({num_extents} extents -> {} ranges): {:.3} ms",
+        ranges_via_pageset.len(),
+        pageset_elapsed.as_secs_f64() * 1_000.0
+    );
+    println!(
+        "AllocationIndex::extent_ranges_for_aus    ({num_extents} extents -> {} ranges): {:.3} ms ({:.1}x faster)",
+        ranges_direct.len(),
+        direct_elapsed.as_secs_f64() * 1_000.0,
+        pageset_elapsed.as_secs_f64() / direct_elapsed.as_secs_f64().max(1e-9),
+    );
+}
+
 fn main() {
     let (container, alloc_index, extent_ranges) = build_synthetic_fixture();
 
     // 1. Direct `locate_chunk_via_seek_index` across all 10,000 page offsets.
-    let offsets: Vec<u64> = alloc_index.page_mtf_offsets.values().copied().collect();
+    let offsets: Vec<u64> = alloc_index
+        .page_mtf_offsets()
+        .iter()
+        .map(|&(_, off)| off)
+        .collect();
     let t0 = Instant::now();
     let mut found = 0usize;
     for &off in &offsets {
@@ -291,6 +428,8 @@ fn main() {
         extent_ranges.len(),
         plan_elapsed.as_secs_f64() * 1_000.0,
     );
+
+    bench_index_and_extent_planning_100k();
 
     println!();
     println!(
