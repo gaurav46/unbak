@@ -18,6 +18,7 @@ import {
   Edit3,
   Filter,
   Globe,
+  Info,
   Lock,
   Mail,
   MessageSquare,
@@ -3488,10 +3489,27 @@ export function NotificationChannelsPanel({
                     Pipelines (optional)
                   </legend>
                   {unresolvedPipelineIds.length > 0 && (
-                    <div className="space-y-2 rounded-xl border border-amber-200 bg-amber-50 p-3">
+                    <div
+                      className={`space-y-2 rounded-xl border p-3 ${
+                        canReadCatalog
+                          ? 'border-amber-200 bg-amber-50'
+                          : 'border-slate-200 bg-slate-50'
+                      }`}
+                    >
                       <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-amber-900">
-                          <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                        <div
+                          className={`inline-flex items-center gap-1.5 text-xs font-semibold ${
+                            canReadCatalog ? 'text-amber-900' : 'text-slate-800'
+                          }`}
+                        >
+                          {canReadCatalog ? (
+                            <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                          ) : (
+                            <Info
+                              className="h-3.5 w-3.5 shrink-0 text-slate-600"
+                              aria-hidden="true"
+                            />
+                          )}
                           <span>
                             {canReadCatalog
                               ? `${unresolvedPipelineIds.length} deleted ${unresolvedPipelineIds.length === 1 ? 'pipeline' : 'pipelines'} in scope`
@@ -3501,18 +3519,31 @@ export function NotificationChannelsPanel({
                         <button
                           type="button"
                           onClick={removeUnresolvedPipelines}
-                          className="rounded text-xs font-semibold text-amber-900 underline hover:text-amber-950 focus-ring-visible"
+                          className={`rounded text-xs font-semibold underline focus-ring-visible ${
+                            canReadCatalog
+                              ? 'text-amber-900 hover:text-amber-950'
+                              : 'text-slate-700 hover:text-slate-900'
+                          }`}
                         >
-                          Remove deleted pipelines
+                          {canReadCatalog ? 'Remove deleted pipelines' : 'Clear pipeline scope'}
                         </button>
                       </div>
+                      {!canReadCatalog && (
+                        <p className="text-xs text-slate-600">
+                          Clearing these scopes lets this channel match all pipelines.
+                        </p>
+                      )}
                       <div className="flex flex-wrap gap-1.5">
                         {unresolvedPipelineIds.map((pid) => {
                           const shortId = pid.slice(0, 8);
                           return (
                             <span
                               key={pid}
-                              className="inline-flex items-center gap-1.5 rounded-md border border-amber-300 bg-white px-2 py-0.5 text-xs font-medium text-amber-900"
+                              className={`inline-flex items-center gap-1.5 rounded-md border bg-white px-2 py-0.5 text-xs font-medium ${
+                                canReadCatalog
+                                  ? 'border-amber-300 text-amber-900'
+                                  : 'border-slate-300 text-slate-800'
+                              }`}
                             >
                               <span>
                                 {canReadCatalog ? 'Deleted pipeline' : 'Scoped pipeline'} (
@@ -3527,7 +3558,11 @@ export function NotificationChannelsPanel({
                                   }
                                   togglePipelineId(pid);
                                 }}
-                                className="rounded p-0.5 text-amber-800 hover:bg-amber-100 hover:text-amber-950 focus-ring-visible"
+                                className={`rounded p-0.5 focus-ring-visible ${
+                                  canReadCatalog
+                                    ? 'text-amber-800 hover:bg-amber-100 hover:text-amber-950'
+                                    : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                                }`}
                               >
                                 <X className="h-3 w-3" aria-hidden="true" />
                               </button>
