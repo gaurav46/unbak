@@ -15,6 +15,7 @@ import {
   TextInput,
   focusFieldById,
 } from './FormControls';
+import { KekMetadataStatus } from './KekMetadataStatus';
 import { ModalDialog } from './ModalDialog';
 import {
   ConnectionCredentialFields,
@@ -448,16 +449,15 @@ export function CreateSecretDialog({
           placeholder={activeKekId || 'Server active KEK'}
           className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
         />
-        <p className="mt-1 text-[11px] text-slate-500">
-          {activeKekId ? (
-            <>
-              Server active KEK: <span className="font-mono">{activeKekId}</span>. Leave blank to
-              use the active KEK.
-            </>
-          ) : (
-            'Leave blank to use the server active KEK.'
-          )}
-        </p>
+        <KekMetadataStatus
+          variant="create"
+          activeKekId={activeKekId}
+          isLoading={keyMetadata.isLoading}
+          isError={keyMetadata.isError}
+          isFetching={keyMetadata.isFetching}
+          error={keyMetadata.error}
+          onRetry={() => void keyMetadata.refetch()}
+        />
       </div>
 
       {isServerGenerated ? (

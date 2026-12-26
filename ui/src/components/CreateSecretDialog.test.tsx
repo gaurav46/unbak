@@ -714,6 +714,11 @@ describe('CreateSecretDialog active KEK discovery and secret preservation', () =
     it('blocks non-PEM text for backup_cert before sealing and focuses Secret Value', async () => {
       const user = userEvent.setup();
       const sealSpy = vi.spyOn(secretEnvelope, 'sealSecretForUpload');
+      server.use(
+        http.get(`${API_BASE}/keys/metadata`, () =>
+          HttpResponse.json({ active_kek_id: 'dev-kek-01' }),
+        ),
+      );
 
       render(
         <CreateSecretHarness defaultPurpose="backup_cert" allowedPurposes={['backup_cert']} />,
@@ -840,6 +845,9 @@ describe('CreateSecretDialog active KEK discovery and secret preservation', () =
       const sealSpy = vi.spyOn(secretEnvelope, 'sealSecretForUpload');
 
       server.use(
+        http.get(`${API_BASE}/keys/metadata`, () =>
+          HttpResponse.json({ active_kek_id: 'dev-kek-01' }),
+        ),
         http.post(`${API_BASE}/keys`, async ({ request }) => {
           const body = (await request.json()) as Record<string, unknown>;
           return HttpResponse.json(
@@ -1027,6 +1035,105 @@ describe('CreateSecretDialog active KEK discovery and secret preservation', () =
         username: 'claims_reader',
         password: 'synthetic-pg-password',
       });
+    });
+  });
+
+  describe('KEK metadata loading, error recovery, and manual entry', () => {
+    it('shows explicit loading state while /keys/metadata is pending', async () => {
+      const user = userEvent.setup();
+      let resolveMetadata!: () => void;
+      const pendingMetadata = new Promise<void>((resolve) => {
+        resolveMetadata = resolve;
+      });
+      server.use(
+        http.get(`${API_BASE}/keys/metadata`, async () => {
+          await pendingMetadata;
+          return HttpResponse.json({ active_kek_id: 'dev-kek-02' });
+        }),
+      );
+
+      render(<CreateSecretHarness defaultPurpose="tokenization" />);
+      await user.click(screen.getByRole('button', { name: /launch secret modal/i }));
+
+      const dialog = screen.getByRole('dialog');
+      expect(within(dialog).getByRole('status')).toHaveTextContent(/loading server active kek/i);
+
+      resolveMetadata();
+      await waitFor(() => {
+        expect(within(dialog).getByLabelText(/kek id/i)).toHaveValue('dev-kek-02');
+      });
+      expect(
+        within(dialog).getByText(/server active kek:.*leave blank to use the active kek/i),
+      ).toBeInTheDocument();
+    });
+
+    it('renders role="alert" with Retry on /keys/metadata error, recovers on Retry, and preserves manual KEK ID entry', async () => {
+      const user = userEvent.setup();
+      let metadataAttempts = 0;
+      const capturedBodies: Array<Record<string, unknown>> = [];
+
+      server.use(
+        http.get(`${API_BASE}/keys/metadata`, () => {
+          metadataAttempts += 1;
+          if (metadataAttempts === 1) {
+            return HttpResponse.json(
+              { error: { code: 'internal_error', message: 'KMS backend unavailable' } },
+              { status: 503 },
+            );
+          }
+          return HttpResponse.json({ active_kek_id: 'dev-kek-recovered' });
+        }),
+        http.post(`${API_BASE}/keys`, async ({ request }) => {
+          const body = (await request.json()) as Record<string, unknown>;
+          capturedBodies.push(body);
+          return HttpResponse.json(
+            {
+              id: 'sec-manual-kek',
+              name: String(body.name),
+              purpose: String(body.purpose),
+              kek_id: String(body.kek_id),
+              algorithm: 'AES-256-GCM',
+              version: 1,
+              created_by: 'u-admin',
+              created_at: new Date().toISOString(),
+              rotated_at: null,
+            },
+            { status: 201 },
+          );
+        }),
+      );
+
+      render(<CreateSecretHarness defaultPurpose="tokenization" />);
+      await user.click(screen.getByRole('button', { name: /launch secret modal/i }));
+
+      const dialog = screen.getByRole('dialog');
+      const alert = await within(dialog).findByRole('alert');
+      expect(alert).toHaveTextContent(/could not load server active kek metadata/i);
+      expect(alert).toHaveTextContent(/kms backend unavailable/i);
+
+      // Manual KEK ID entry remains enabled even while metadata failed to load.
+      const kekInput = within(dialog).getByLabelText(/kek id/i);
+      expect(kekInput).toBeEnabled();
+      await user.type(kekInput, 'manual-kek-override');
+      expect(kekInput).toHaveValue('manual-kek-override');
+
+      // Clicking Retry re-fetches /keys/metadata and clears the alert without overwriting manual input.
+      await user.click(within(alert).getByRole('button', { name: /retry/i }));
+      await waitFor(() => {
+        expect(within(dialog).queryByRole('alert')).not.toBeInTheDocument();
+      });
+      expect(metadataAttempts).toBe(2);
+      expect(within(dialog).getByText(/dev-kek-recovered/i)).toBeInTheDocument();
+      expect(kekInput).toHaveValue('manual-kek-override');
+
+      // Submitting with the manual KEK ID succeeds.
+      await user.type(within(dialog).getByLabelText(/secret name/i), 'manual-kek-secret');
+      await user.click(within(dialog).getByRole('button', { name: /generate key/i }));
+      await waitFor(() => {
+        expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      });
+      expect(capturedBodies).toHaveLength(1);
+      expect(capturedBodies[0]?.kek_id).toBe('manual-kek-override');
     });
   });
 });
