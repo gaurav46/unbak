@@ -1,6 +1,8 @@
-import { fireEvent, render, screen } from '@testing-library/react';
-import { describe, expect, it, vi } from 'vitest';
+import { act, fireEvent, render, screen } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Run, RunPartition } from '../api/types';
+import * as runTimeline from '../lib/runTimeline';
+import * as useLiveClockModule from '../lib/useLiveClock';
 import { RunTimelinePanel } from './RunTimelinePanel';
 
 const BASE_MS = Date.parse('2026-04-15T10:00:00.000Z');
@@ -444,5 +446,257 @@ describe('RunTimelinePanel', () => {
     expect(commitRow).toBeInTheDocument();
     expect(commitRow).toHaveTextContent('failed');
     expect(screen.getByTestId('timeline-bar-bar:commit')).toHaveClass('bg-rose-600');
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  it('calls buildRunTimeline exactly once across hover, focus, scroll, zoom, filter, and table toggles on a completed 500-partition run', () => {
+    const buildSpy = vi.spyOn(runTimeline, 'buildRunTimeline');
+
+    const manyPartitions: RunPartition[] = Array.from({ length: 500 }, (_, i) => ({
+      id: `p-${i}`,
+      run_id: 'run-large-memo',
+      partition_id: `partition_${String(i).padStart(3, '0')}`,
+      table_schema: 'public',
+      table_name: 'events',
+      spec: {},
+      status: 'completed',
+      attempts: 1,
+      max_attempts: 3,
+      lease_owner: 'worker-1',
+      lease_expires_at: null,
+      next_attempt_at: null,
+      checkpoint: null,
+      error_kind: null,
+      error_detail: null,
+      write_manifest: null,
+      started_at: isoAt(i),
+      finished_at: isoAt(i + 5),
+      wave_index: 0,
+      attempt_history: [
+        {
+          attempt: 1,
+          worker_id: 'worker-1',
+          started_at: isoAt(i),
+          finished_at: isoAt(i + 5),
+          outcome: 'completed',
+          error_kind: null,
+        },
+      ],
+    }));
+
+    render(
+      <RunTimelinePanel
+        run={buildFixtureRun({
+          id: 'run-large-memo',
+          partitions_total: 500,
+          partitions_completed: 500,
+          partitions: manyPartitions,
+          wave_order: [['public.events']],
+          finished_at: isoAt(520),
+        })}
+      />,
+    );
+    expect(buildSpy).toHaveBeenCalledTimes(1);
+
+    // Expand table to mount virtualized 500-partition list
+    fireEvent.click(screen.getByRole('button', { name: 'public.events' }));
+    const virtualBody = screen.getByTestId('timeline-virtual-body');
+
+    // Hover five bars
+    const bars = screen.getAllByTestId(/^timeline-bar-/).slice(0, 5);
+    expect(bars).toHaveLength(5);
+    for (const bar of bars) {
+      fireEvent.mouseEnter(bar);
+      expect(screen.getByTestId('timeline-tooltip')).toBeInTheDocument();
+      fireEvent.mouseLeave(bar);
+      expect(screen.queryByTestId('timeline-tooltip')).not.toBeInTheDocument();
+    }
+
+    // Focus and dismiss via Escape
+    fireEvent.focus(bars[0]!);
+    expect(screen.getByTestId('timeline-tooltip')).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByTestId('timeline-tooltip')).not.toBeInTheDocument();
+
+    // Scroll virtualized body
+    virtualBody.scrollTop = 400;
+    fireEvent.scroll(virtualBody);
+    virtualBody.scrollTop = 800;
+    fireEvent.scroll(virtualBody);
+    virtualBody.scrollTop = 0;
+    fireEvent.scroll(virtualBody);
+
+    // Toggle table closed and back open, switch zoom and stage filter
+    fireEvent.click(screen.getByRole('button', { name: 'public.events' }));
+    fireEvent.click(screen.getByRole('button', { name: 'public.events' }));
+    fireEvent.click(screen.getByRole('button', { name: '2x' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Partitions' }));
+    fireEvent.click(screen.getByRole('button', { name: 'All stages' }));
+
+    expect(buildSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('isolates tooltip hover and virtualized scroll from re-rendering the root panel and sibling rows', () => {
+    const clockSpy = vi.spyOn(useLiveClockModule, 'useLiveClock');
+    const rowElapsedSpy = vi.spyOn(runTimeline, 'formatRowElapsed');
+
+    const manyPartitions: RunPartition[] = Array.from({ length: 500 }, (_, i) => ({
+      id: `p-iso-${i}`,
+      run_id: 'run-large-iso',
+      partition_id: `partition_${String(i).padStart(3, '0')}`,
+      table_schema: 'public',
+      table_name: 'events',
+      spec: {},
+      status: 'completed',
+      attempts: 1,
+      max_attempts: 3,
+      lease_owner: 'worker-1',
+      lease_expires_at: null,
+      next_attempt_at: null,
+      checkpoint: null,
+      error_kind: null,
+      error_detail: null,
+      write_manifest: null,
+      started_at: isoAt(i),
+      finished_at: isoAt(i + 5),
+      wave_index: 0,
+      attempt_history: [
+        {
+          attempt: 1,
+          worker_id: 'worker-1',
+          started_at: isoAt(i),
+          finished_at: isoAt(i + 5),
+          outcome: 'completed',
+          error_kind: null,
+        },
+      ],
+    }));
+
+    render(
+      <RunTimelinePanel
+        run={buildFixtureRun({
+          id: 'run-large-iso',
+          partitions_total: 500,
+          partitions_completed: 500,
+          partitions: manyPartitions,
+          wave_order: [['public.events']],
+          finished_at: isoAt(520),
+        })}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'public.events' }));
+    const virtualBody = screen.getByTestId('timeline-virtual-body');
+    const bars = screen.getAllByTestId(/^timeline-bar-/).slice(0, 5);
+
+    clockSpy.mockClear();
+    rowElapsedSpy.mockClear();
+
+    // Hovering bars must not re-render root RunTimelinePanel (toolbar/legend/header) or sibling rows
+    for (const bar of bars) {
+      fireEvent.mouseEnter(bar);
+      const tooltip = screen.getByTestId('timeline-tooltip');
+      expect(bar).toHaveAttribute('aria-describedby', tooltip.id);
+      fireEvent.mouseLeave(bar);
+      expect(bar).not.toHaveAttribute('aria-describedby');
+    }
+    expect(clockSpy).not.toHaveBeenCalled();
+    expect(rowElapsedSpy).not.toHaveBeenCalled();
+
+    // Scrolling virtualized body must not re-render root RunTimelinePanel (toolbar/legend/header)
+    for (let offset = 200; offset <= 1000; offset += 200) {
+      virtualBody.scrollTop = offset;
+      fireEvent.scroll(virtualBody);
+    }
+    expect(clockSpy).not.toHaveBeenCalled();
+  });
+
+  it('wires aria-describedby on focus across standard and backoff bars and dismisses on blur or Escape', () => {
+    render(<RunTimelinePanel run={buildFixtureRun()} />);
+
+    const ordersBar = screen.getByTestId('timeline-bar-table-bar:public.orders');
+    fireEvent.focus(ordersBar);
+    const tooltip = screen.getByTestId('timeline-tooltip');
+    expect(tooltip).toHaveAttribute('role', 'tooltip');
+    expect(ordersBar).toHaveAttribute('aria-describedby', tooltip.id);
+
+    // Mouse leave should not dismiss a focus-pinned tooltip
+    fireEvent.mouseLeave(ordersBar);
+    expect(screen.getByTestId('timeline-tooltip')).toBeInTheDocument();
+    expect(ordersBar).toHaveAttribute('aria-describedby', tooltip.id);
+
+    // Blur dismisses the focus-pinned tooltip and clears aria-describedby
+    fireEvent.blur(ordersBar);
+    expect(screen.queryByTestId('timeline-tooltip')).not.toBeInTheDocument();
+    expect(ordersBar).not.toHaveAttribute('aria-describedby');
+
+    // Backoff bar also supports focus, aria-describedby, and Escape dismissal
+    const backoffBar = screen.getByTestId('timeline-bar-p-ord-2-backoff-1');
+    fireEvent.focus(backoffBar);
+    const backoffTooltip = screen.getByTestId('timeline-tooltip');
+    expect(backoffBar).toHaveAttribute('aria-describedby', backoffTooltip.id);
+
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByTestId('timeline-tooltip')).not.toBeInTheDocument();
+    expect(backoffBar).not.toHaveAttribute('aria-describedby');
+  });
+
+  it('advances active runs on each one-second live clock tick without rebuilding on hover between ticks', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(BASE_MS + 30_000);
+    const buildSpy = vi.spyOn(runTimeline, 'buildRunTimeline');
+
+    const activeRun = buildFixtureRun({
+      status: 'running',
+      data_committed: false,
+      finished_at: null,
+      commit_started_at: null,
+      commit_finished_at: null,
+      post_job_started_at: null,
+      post_job_results: [],
+      partitions: [
+        {
+          ...buildFixtureRun().partitions[0]!,
+          id: 'p-live',
+          partition_id: 'partition_live',
+          status: 'leased',
+          started_at: isoAt(0),
+          finished_at: null,
+          attempt_history: [
+            {
+              attempt: 1,
+              worker_id: 'worker-live-1',
+              started_at: isoAt(0),
+              finished_at: null,
+              outcome: 'running',
+              error_kind: null,
+            },
+          ],
+        },
+      ],
+      wave_order: [['public.customers']],
+    });
+
+    render(<RunTimelinePanel run={activeRun} />);
+    expect(buildSpy).toHaveBeenCalledTimes(1);
+
+    const liveBar = screen.getByTestId('timeline-bar-table-bar:public.customers');
+    fireEvent.mouseEnter(liveBar);
+    expect(screen.getByTestId('timeline-tooltip')).toHaveTextContent('30s');
+    fireEvent.mouseLeave(liveBar);
+    // Hovering between ticks does not rebuild the model
+    expect(buildSpy).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      vi.advanceTimersByTime(1_000);
+    });
+    expect(buildSpy).toHaveBeenCalledTimes(2);
+
+    fireEvent.mouseEnter(liveBar);
+    expect(screen.getByTestId('timeline-tooltip')).toHaveTextContent('31s');
   });
 });

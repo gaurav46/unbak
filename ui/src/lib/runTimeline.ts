@@ -301,7 +301,7 @@ function resolveDestinationForTable(run: Run, tableKey: string): string | null {
   return `${target.destination_namespace}.${target.destination_table}`;
 }
 
-export function buildRunTimeline(run: Run, nowMs: number = Date.now()): RunTimelineModel {
+export function buildRunTimeline(run: Run, nowMs?: number | null): RunTimelineModel {
   const isActive = ACTIVE_RUN_STATUSES.has(run.status);
   const partitions = run.partitions ?? [];
   const postJobResults = run.post_job_results ?? [];
@@ -331,14 +331,18 @@ export function buildRunTimeline(run: Run, nowMs: number = Date.now()): RunTimel
     pushTs(s.finished_at);
   }
 
+  const needsFallbackNow = isActive || candidateTimestamps.length === 0;
+  const resolvedNowMs = nowMs ?? (needsFallbackNow ? Date.now() : 0);
+
   const parsedRunStart = parseIsoMs(run.started_at);
-  const earliestTs = candidateTimestamps.length > 0 ? Math.min(...candidateTimestamps) : nowMs;
+  const earliestTs =
+    candidateTimestamps.length > 0 ? Math.min(...candidateTimestamps) : resolvedNowMs;
   const runStartMs = parsedRunStart !== null ? Math.min(parsedRunStart, earliestTs) : earliestTs;
 
   const latestTs = candidateTimestamps.length > 0 ? Math.max(...candidateTimestamps) : runStartMs;
   const parsedRunFinished = parseIsoMs(run.finished_at);
   const rawEndMs = isActive
-    ? Math.max(nowMs, latestTs, runStartMs + 1_000)
+    ? Math.max(resolvedNowMs, latestTs, runStartMs + 1_000)
     : Math.max(parsedRunFinished ?? latestTs, latestTs, runStartMs + 1_000);
   const totalDurationMs = Math.max(1, rawEndMs - runStartMs);
 

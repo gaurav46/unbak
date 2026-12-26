@@ -155,7 +155,7 @@ export function RunTimelinePanel({ run, onInspectPartition }: RunTimelinePanelPr
     run.status === 'committing' ||
     run.status === 'post_job';
   const liveClockMs = useLiveClock(runActive, 1_000);
-  const nowMs = liveClockMs ?? Date.now();
+  const nowMs = runActive ? liveClockMs : null;
 
   const model = useMemo(() => buildRunTimeline(run, nowMs), [run, nowMs]);
   const ticks = useMemo(
