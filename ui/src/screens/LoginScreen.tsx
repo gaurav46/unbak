@@ -29,12 +29,14 @@ import {
   TextInput,
   focusFieldById,
 } from '../components/FormControls';
+import { LoadingStatus } from '../components/LiveStatusRegion';
 import { SecureContextBanner } from '../components/SecureContextBanner';
 import { ThemeSwitcher } from '../components/ThemeSwitcher';
 import { useSession } from '../context/SessionContext';
 import { getUserPolicyDraftSummary, subscribePolicyDrafts } from '../lib/policyDraftStorage';
 import { isWebCryptoAvailable, shortFingerprint } from '../lib/pqcCommon';
 import { getScreenMeta, type ScreenId } from '../lib/screenMeta';
+import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 import { useDocumentTitle } from '../lib/useDocumentTitle';
 import { MOCK_LOGIN_HINT } from '../mocks/loginHint';
 
@@ -74,7 +76,12 @@ export function LoginScreen({ preservedScreen = null }: LoginScreenProps) {
   const [resetFieldError, setResetFieldError] = useState<string | undefined>(undefined);
   const [resetSubmitError, setResetSubmitError] = useState<string | null>(null);
   const [resetConfirmation, setResetConfirmation] = useState<string | null>(null);
+  const mainRef = useRef<HTMLElement | null>(null);
+  const usernameInputRef = useRef<HTMLInputElement | null>(null);
   const passwordInputRef = useRef<HTMLInputElement | null>(null);
+  const resetHeadingRef = useRef<HTMLHeadingElement | null>(null);
+  const forgotPasswordButtonRef = useRef<HTMLButtonElement | null>(null);
+  const prevForgotPasswordOpenRef = useRef(forgotPasswordOpen);
 
   const resetStatusQuery = usePasswordResetStatus(forgotPasswordOpen);
   const requestPasswordReset = useRequestPasswordReset();
@@ -101,12 +108,28 @@ export function LoginScreen({ preservedScreen = null }: LoginScreenProps) {
     }
   }, [expiredUsername]);
 
+  useEffect(() => {
+    const wasOpen = prevForgotPasswordOpenRef.current;
+    prevForgotPasswordOpenRef.current = forgotPasswordOpen;
+    if (!wasOpen && forgotPasswordOpen) {
+      resetHeadingRef.current?.focus();
+    } else if (wasOpen && !forgotPasswordOpen) {
+      forgotPasswordButtonRef.current?.focus();
+    }
+  }, [forgotPasswordOpen]);
+
   const webCryptoAvailable = isWebCryptoAvailable();
   const kemKey = pqcKeysQuery.data?.credential_kem;
   const isOffline = pqcKeysQuery.isError || retryingError !== null;
   const isRetrying = pqcKeysQuery.isFetching || retryingError !== null;
   const offlineError = pqcKeysQuery.isError ? pqcKeysQuery.error : retryingError;
   const canSubmit = webCryptoAvailable && Boolean(kemKey) && !isOffline;
+
+  const armOfflineRetryFocusRestore = useDismissFocusRestore({
+    isVisible: isOffline,
+    returnFocusRef: expiredUsername ? passwordInputRef : usernameInputRef,
+    fallbackRef: mainRef,
+  });
 
   const prevDataUpdatedAt = useRef(pqcKeysQuery.dataUpdatedAt);
   useEffect(() => {
@@ -117,6 +140,7 @@ export function LoginScreen({ preservedScreen = null }: LoginScreenProps) {
   }, [pqcKeysQuery.dataUpdatedAt, pqcKeysQuery.isError, kemKey]);
 
   const handleRetry = async () => {
+    armOfflineRetryFocusRestore();
     setRetryingError(pqcKeysQuery.error ?? new Error(OFFLINE_KEY_FETCH_MESSAGE));
     try {
       const result = await pqcKeysQuery.refetch();
@@ -187,7 +211,11 @@ export function LoginScreen({ preservedScreen = null }: LoginScreenProps) {
   };
 
   return (
-    <main className="relative min-h-screen bg-surface flex items-center justify-center px-4 py-16">
+    <main
+      ref={mainRef}
+      tabIndex={-1}
+      className="focus-ring-visible relative min-h-screen bg-surface flex items-center justify-center px-4 py-16"
+    >
       <div className="absolute right-4 top-4">
         <ThemeSwitcher />
       </div>
@@ -321,19 +349,30 @@ export function LoginScreen({ preservedScreen = null }: LoginScreenProps) {
             className="rounded-xl border border-outline bg-white p-6 space-y-4"
           >
             <div className="space-y-1">
-              <h2 className="text-base font-semibold text-slate-900">Reset your password</h2>
+              <h2
+                ref={resetHeadingRef}
+                tabIndex={-1}
+                className="focus-ring-visible text-base font-semibold text-slate-900"
+              >
+                Reset your password
+              </h2>
               <p className="text-xs text-slate-600">
                 Request a one-time password reset link sent via your workspace SMTP relay.
               </p>
             </div>
 
             {resetStatusQuery.isLoading ? (
-              <div className="flex items-center gap-2 text-xs text-slate-600 py-2">
+              <LoadingStatus className="flex items-center gap-2 text-xs text-slate-600 py-2">
                 <Loader2 className="h-4 w-4 animate-spin text-indigo-600" aria-hidden="true" />
                 <span>Checking workspace email configuration…</span>
-              </div>
+              </LoadingStatus>
             ) : resetStatusQuery.data && !resetStatusQuery.data.smtp_configured ? (
-              <div className="rounded-lg border border-amber-200 bg-amber-50 p-3.5 text-xs text-amber-900 space-y-1.5">
+              <div
+                role="status"
+                aria-live="polite"
+                aria-atomic="true"
+                className="rounded-lg border border-amber-200 bg-amber-50 p-3.5 text-xs text-amber-900 space-y-1.5"
+              >
                 <div className="font-semibold text-amber-950">
                   Self-service email reset is not enabled
                 </div>
@@ -426,6 +465,7 @@ export function LoginScreen({ preservedScreen = null }: LoginScreenProps) {
               {(controlProps) => (
                 <TextInput
                   {...controlProps}
+                  ref={usernameInputRef}
                   type="text"
                   autoComplete="username"
                   required
@@ -476,6 +516,7 @@ export function LoginScreen({ preservedScreen = null }: LoginScreenProps) {
 
             <div className="flex justify-center pt-1">
               <button
+                ref={forgotPasswordButtonRef}
                 type="button"
                 onClick={() => {
                   setForgotPasswordOpen(true);

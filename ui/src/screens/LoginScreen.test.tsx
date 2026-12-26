@@ -505,4 +505,167 @@ describe('LoginScreen', () => {
     // 1 initial load + 1 login() key fetch + 1 disconnect refetch.
     expect(pqcKeyRequests).toBe(3);
   });
+
+  it('moves focus to the reset heading when opening Forgot password and returns focus to the trigger when closing', async () => {
+    const user = userEvent.setup();
+
+    render(<App />);
+
+    const statusRegion = screen.getByRole('region', { name: /sign-in security status/i });
+    await waitFor(() => {
+      expect(statusRegion).toHaveTextContent(/encrypted sign-in active/i);
+    });
+
+    await user.click(screen.getByRole('button', { name: /forgot password\?/i }));
+
+    const resetHeading = screen.getByRole('heading', { name: /reset your password/i });
+    expect(resetHeading).toHaveAttribute('tabindex', '-1');
+    expect(resetHeading).toHaveFocus();
+
+    await user.click(screen.getByRole('button', { name: /back to sign in/i }));
+
+    expect(screen.getByRole('button', { name: /forgot password\?/i })).toHaveFocus();
+  });
+
+  it('restores focus to the username input instead of document.body after offline Retry recovers', async () => {
+    const user = userEvent.setup();
+    let offline = true;
+
+    server.use(
+      http.get(PQC_KEYS_URL, () => {
+        if (offline) {
+          return new HttpResponse('Bad Gateway', {
+            status: 502,
+            headers: { 'Content-Type': 'text/plain' },
+          });
+        }
+        return HttpResponse.json({
+          credential_kem: {
+            algorithm: 'ML-KEM-768',
+            key_id: 'kem-focus-retry',
+            public_key_b64: 'AAAA',
+            fingerprint_sha256: '0123456789abcdef0123456789abcdef',
+          },
+          audit_signature: {
+            algorithm: 'ML-DSA-65',
+            key_id: 'dsa-focus-retry',
+            public_key_b64: 'BBBB',
+            fingerprint_sha256: 'fedcba9876543210fedcba9876543210',
+          },
+        });
+      }),
+    );
+
+    render(<App />);
+
+    const statusRegion = await screen.findByRole('region', {
+      name: /sign-in security status/i,
+    });
+    await waitFor(() => {
+      expect(within(statusRegion).getByRole('alert')).toHaveTextContent(/server unreachable/i);
+    });
+
+    offline = false;
+    await user.click(within(statusRegion).getByRole('button', { name: /^retry$/i }));
+
+    await waitFor(() => {
+      expect(statusRegion).toHaveTextContent(/encrypted sign-in active/i);
+    });
+    expect(document.activeElement).not.toBe(document.body);
+    expect(screen.getByLabelText(/username/i)).toHaveFocus();
+  });
+
+  it('falls back focus to main when offline Retry recovers while the sign-in form is unmounted', async () => {
+    const user = userEvent.setup();
+    let offline = true;
+
+    server.use(
+      http.get(PQC_KEYS_URL, () => {
+        if (offline) {
+          return new HttpResponse('Bad Gateway', {
+            status: 502,
+            headers: { 'Content-Type': 'text/plain' },
+          });
+        }
+        return HttpResponse.json({
+          credential_kem: {
+            algorithm: 'ML-KEM-768',
+            key_id: 'kem-main-fallback',
+            public_key_b64: 'AAAA',
+            fingerprint_sha256: '0123456789abcdef0123456789abcdef',
+          },
+          audit_signature: {
+            algorithm: 'ML-DSA-65',
+            key_id: 'dsa-main-fallback',
+            public_key_b64: 'BBBB',
+            fingerprint_sha256: 'fedcba9876543210fedcba9876543210',
+          },
+        });
+      }),
+    );
+
+    render(<App />);
+
+    const statusRegion = await screen.findByRole('region', {
+      name: /sign-in security status/i,
+    });
+    await waitFor(() => {
+      expect(within(statusRegion).getByRole('alert')).toHaveTextContent(/server unreachable/i);
+    });
+
+    // Switch to the password reset view so the sign-in inputs are unmounted.
+    await user.click(screen.getByRole('button', { name: /forgot password\?/i }));
+    expect(screen.getByRole('heading', { name: /reset your password/i })).toHaveFocus();
+
+    offline = false;
+    await user.click(within(statusRegion).getByRole('button', { name: /^retry$/i }));
+
+    await waitFor(() => {
+      expect(statusRegion).toHaveTextContent(/encrypted sign-in active/i);
+    });
+    expect(document.activeElement).not.toBe(document.body);
+    expect(screen.getByRole('main')).toHaveFocus();
+  });
+
+  it('exposes polite status live regions for SMTP loading and disabled password reset notices', async () => {
+    const user = userEvent.setup();
+    let releaseResetStatus!: () => void;
+    const resetStatusGate = new Promise<void>((resolve) => {
+      releaseResetStatus = resolve;
+    });
+
+    server.use(
+      http.get(`${API_BASE}/auth/password-reset/status`, async () => {
+        await resetStatusGate;
+        return HttpResponse.json({
+          smtp_configured: false,
+          available: false,
+        });
+      }),
+    );
+
+    render(<App />);
+
+    const securityRegion = screen.getByRole('region', { name: /sign-in security status/i });
+    await waitFor(() => {
+      expect(securityRegion).toHaveTextContent(/encrypted sign-in active/i);
+    });
+
+    await user.click(screen.getByRole('button', { name: /forgot password\?/i }));
+
+    const resetSection = screen.getByRole('region', { name: /reset password/i });
+    const loadingStatus = within(resetSection).getByRole('status');
+    expect(loadingStatus).toHaveAttribute('aria-live', 'polite');
+    expect(loadingStatus).toHaveAttribute('aria-atomic', 'true');
+    expect(loadingStatus).toHaveTextContent(/checking workspace email configuration/i);
+
+    releaseResetStatus();
+
+    await waitFor(() => {
+      const disabledStatus = within(resetSection).getByRole('status');
+      expect(disabledStatus).toHaveAttribute('aria-live', 'polite');
+      expect(disabledStatus).toHaveAttribute('aria-atomic', 'true');
+      expect(disabledStatus).toHaveTextContent(/self-service email reset is not enabled/i);
+    });
+  });
 });
