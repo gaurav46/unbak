@@ -2508,8 +2508,7 @@ pub struct CreatedPasswordReset {
 /// Persistence contract for the unbak control plane (ADR 0003, ADR 0008, ADR 0010).
 ///
 /// Implemented by [`crate::store_memory::InMemoryStore`] for fast offline tests and local dev,
-/// with matching PostgreSQL queries defined in [`crate::sql`] and schema in
-/// `migrations/0001_initial_schema.up.sql`.
+/// with the PostgreSQL schema defined in `migrations/`.
 #[async_trait]
 pub trait MetadataStore: Send + Sync {
     /// Return the server's configured allowed local backup directory prefix, if any.
