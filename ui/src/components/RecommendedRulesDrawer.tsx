@@ -11,7 +11,7 @@ import {
   X,
 } from 'lucide-react';
 import { errorMessage } from '../api/client';
-import { previewPolicyColumns, useKeys } from '../api/hooks';
+import { previewPolicyColumns } from '../api/hooks';
 import type {
   ClassificationLabel,
   ColumnAction,
@@ -40,6 +40,7 @@ import { formatColumnAction } from '../lib/presentation';
 import { formatRbacRequirement } from '../lib/rbacGuidance';
 import { actionSupportsKeyName } from '../lib/transformParams';
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
+import { useTokenizationKeyPicker } from '../lib/useTokenizationKeyPicker';
 import { ActionButton, Checkbox, OutlinedButton, Select, TextInput } from './FormControls';
 import { LoadingStatus } from './LiveStatusRegion';
 import { QueryErrorBanner } from './QueryErrorBanner';
@@ -536,7 +537,7 @@ function RecommendedRulesDrawerContent({
   const announce = useLiveAnnounce();
   const { hasPermission } = useSession();
   const canReadKeys = hasPermission('keys:read');
-  const keysQuery = useKeys(canReadKeys);
+  const { keysQuery, tokenizationKeys } = useTokenizationKeyPicker({ enabled: canReadKeys });
   const keysLoading = canReadKeys && keysQuery.isLoading;
   const keysError = canReadKeys ? keysQuery.error : null;
   const keysFetching = canReadKeys && keysQuery.isFetching;
@@ -544,10 +545,6 @@ function RecommendedRulesDrawerContent({
   const handleRetryKeys = useCallback(() => {
     void keysQuery.refetch();
   }, [keysQuery]);
-  const tokenizationKeys = useMemo(
-    () => (keysQuery.data ?? []).filter((k) => k.purpose === 'tokenization'),
-    [keysQuery.data],
-  );
   const defaultTokenKey = tokenizationKeys[0]?.name ?? '';
   const controlsDisabled = !canAuthor || !editable;
 

@@ -137,39 +137,33 @@ struct FpeSkeletonCache {
 }
 
 impl FpeSkeletonCache {
-    fn get(&self, fpe_prefix: &FramedHmacPrefix, skeleton: &str) -> Option<&CachedFpeSkeleton> {
-        let prefix_ptr = std::ptr::from_ref(fpe_prefix).addr();
-        let bucket = self
-            .buckets
-            .iter()
-            .find(|bucket| bucket.prefix_ptr == prefix_ptr)?;
-        bucket.entries.get(skeleton)
-    }
-
-    fn insert(
+    fn get_or_insert(
         &mut self,
         fpe_prefix: &FramedHmacPrefix,
         skeleton: &str,
     ) -> Option<&CachedFpeSkeleton> {
-        if self.total_entries >= MAX_FPE_SKELETON_CACHE_ENTRIES {
-            return None;
-        }
         let prefix_ptr = std::ptr::from_ref(fpe_prefix).addr();
-        let key = ZeroizingSkeletonKey(Zeroizing::new(skeleton.to_owned()));
-        let cached = CachedFpeSkeleton::new(fpe_prefix, skeleton);
         if let Some(bucket_idx) = self
             .buckets
             .iter()
             .position(|bucket| bucket.prefix_ptr == prefix_ptr)
         {
-            return match self.buckets[bucket_idx].entries.entry(key) {
-                std::collections::hash_map::Entry::Occupied(entry) => Some(entry.into_mut()),
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    self.total_entries += 1;
-                    Some(entry.insert(cached))
+            if !self.buckets[bucket_idx].entries.contains_key(skeleton) {
+                if self.total_entries >= MAX_FPE_SKELETON_CACHE_ENTRIES {
+                    return None;
                 }
-            };
+                let key = ZeroizingSkeletonKey(Zeroizing::new(skeleton.to_owned()));
+                let cached = CachedFpeSkeleton::new(fpe_prefix, skeleton);
+                self.buckets[bucket_idx].entries.insert(key, cached);
+                self.total_entries += 1;
+            }
+            return self.buckets[bucket_idx].entries.get(skeleton);
         }
+        if self.total_entries >= MAX_FPE_SKELETON_CACHE_ENTRIES {
+            return None;
+        }
+        let key = ZeroizingSkeletonKey(Zeroizing::new(skeleton.to_owned()));
+        let cached = CachedFpeSkeleton::new(fpe_prefix, skeleton);
         let mut entries = HashMap::new();
         entries.insert(key, cached);
         self.total_entries += 1;
@@ -420,7 +414,7 @@ pub fn tokenize_str(
     if format_preserving {
         let fpe_prefix = FramedHmacPrefix::new(key, DOMAIN_FPE).with_part(entity_tag);
         let mut scratch = FpeScratch::default();
-        fpe_tokenize_str_into_uncached(value, &tok_prefix, &fpe_prefix, &mut scratch);
+        fpe_tokenize_str_into_impl(value, &tok_prefix, &fpe_prefix, &mut scratch, false);
         return std::mem::take(&mut scratch.out);
     }
     let mut out = String::with_capacity(28);
@@ -453,40 +447,35 @@ pub(crate) fn fpe_tokenize_str_into(
     fpe_prefix: &FramedHmacPrefix,
     scratch: &mut FpeScratch,
 ) {
-    if !prepare_fpe_symbols(value, tok_prefix, &mut scratch.work, &mut scratch.out) {
-        return;
-    }
-
-    if let Some(cached) = scratch
-        .skeleton_cache
-        .get(fpe_prefix, &scratch.work.skeleton)
-    {
-        feistel_permute_mixed_radix_cached(cached, &mut scratch.work);
-    } else if let Some(cached) = scratch
-        .skeleton_cache
-        .insert(fpe_prefix, &scratch.work.skeleton)
-    {
-        feistel_permute_mixed_radix_cached(cached, &mut scratch.work);
-    } else {
-        let tweak_prefix = fpe_prefix.with_part(scratch.work.skeleton.as_bytes());
-        feistel_permute_mixed_radix_uncached(&tweak_prefix, &mut scratch.work);
-    }
-
-    write_fpe_output(value, &scratch.work.sym_vals, &mut scratch.out);
+    fpe_tokenize_str_into_impl(value, tok_prefix, fpe_prefix, scratch, true);
 }
 
-fn fpe_tokenize_str_into_uncached(
+fn fpe_tokenize_str_into_impl(
     value: &str,
     tok_prefix: &FramedHmacPrefix,
     fpe_prefix: &FramedHmacPrefix,
     scratch: &mut FpeScratch,
+    use_cache: bool,
 ) {
     if !prepare_fpe_symbols(value, tok_prefix, &mut scratch.work, &mut scratch.out) {
         return;
     }
 
-    let tweak_prefix = fpe_prefix.with_part(scratch.work.skeleton.as_bytes());
-    feistel_permute_mixed_radix_uncached(&tweak_prefix, &mut scratch.work);
+    if use_cache
+        && let Some(cached) = scratch
+            .skeleton_cache
+            .get_or_insert(fpe_prefix, &scratch.work.skeleton)
+    {
+        feistel_permute_mixed_radix(
+            &cached.tweak_prefix,
+            Some(&cached.round_prefixes),
+            &mut scratch.work,
+        );
+    } else {
+        let tweak_prefix = fpe_prefix.with_part(scratch.work.skeleton.as_bytes());
+        feistel_permute_mixed_radix(&tweak_prefix, None, &mut scratch.work);
+    }
+
     write_fpe_output(value, &scratch.work.sym_vals, &mut scratch.out);
 }
 
@@ -554,33 +543,6 @@ fn write_fpe_output(value: &str, sym_vals: &[u8], out: &mut String) {
     }
 }
 
-/// Bijective 8-round unbalanced mixed-radix Feistel permutation using precomputed per-round
-/// `FramedHmacPrefix` midstates.
-fn feistel_permute_mixed_radix_cached(cached: &CachedFpeSkeleton, work: &mut FpeWorkScratch) {
-    let n = work.sym_vals.len();
-    if n == 0 {
-        return;
-    }
-    if n == 1 {
-        apply_single_symbol_shift(&cached.tweak_prefix, work);
-        return;
-    }
-
-    let mid = split_feistel_halves(work);
-    for round_prefix in &cached.round_prefixes {
-        prf_expand_feistel_round_prefix_into(
-            round_prefix,
-            &work.right_vals,
-            work.left_vals.len(),
-            &mut work.prf_buf,
-        );
-        feistel_mix_and_swap(work);
-    }
-
-    work.sym_vals[..mid].copy_from_slice(&work.left_vals);
-    work.sym_vals[mid..].copy_from_slice(&work.right_vals);
-}
-
 /// Bijective 8-round unbalanced mixed-radix Feistel permutation over `work.sym_vals` and
 /// `work.sym_radices` (`0 <= value < radix`, `radix` in `{10, 26}`).
 ///
@@ -588,8 +550,11 @@ fn feistel_permute_mixed_radix_cached(cached: &CachedFpeSkeleton, work: &mut Fpe
 /// using carry-propagating mixed-radix addition, then swaps `(left, right)`. Because
 /// `FEISTEL_ROUNDS` is even (8), every position returns with its exact original radix while every
 /// output symbol depends cryptographically on every input symbol across all character classes.
-fn feistel_permute_mixed_radix_uncached(
+/// When `round_prefixes` is `Some`, uses the precomputed per-round `FramedHmacPrefix` midstates
+/// instead of hashing the round index on every call.
+fn feistel_permute_mixed_radix(
     tweak_prefix: &FramedHmacPrefix,
+    round_prefixes: Option<&[FramedHmacPrefix; FEISTEL_ROUNDS as usize]>,
     work: &mut FpeWorkScratch,
 ) {
     let n = work.sym_vals.len();
@@ -603,9 +568,13 @@ fn feistel_permute_mixed_radix_uncached(
 
     let mid = split_feistel_halves(work);
     for round in 0..FEISTEL_ROUNDS {
+        let (prefix, round_arg) = match round_prefixes {
+            Some(prefixes) => (&prefixes[usize::from(round)], None),
+            None => (tweak_prefix, Some(round)),
+        };
         prf_expand_feistel_round_into(
-            tweak_prefix,
-            round,
+            prefix,
+            round_arg,
             &work.right_vals,
             work.left_vals.len(),
             &mut work.prf_buf,
@@ -660,40 +629,32 @@ fn feistel_mix_and_swap(work: &mut FpeWorkScratch) {
     std::mem::swap(&mut work.left_radices, &mut work.right_radices);
 }
 
-fn prf_expand_feistel_round_prefix_into(
-    round_prefix: &FramedHmacPrefix,
-    right_vals: &[u8],
-    needed: usize,
-    out: &mut Vec<u8>,
-) {
-    out.clear();
-    if needed <= 32 {
-        let ctr_bytes = 0_u32.to_be_bytes();
-        let block = round_prefix.finalize_with(&[right_vals, &ctr_bytes]);
-        out.extend_from_slice(&block[..needed]);
-        return;
-    }
-    let round_right_prefix = round_prefix.with_part(right_vals);
-    prf_expand_into(&round_right_prefix, needed, out);
-}
-
 fn prf_expand_feistel_round_into(
-    tweak_prefix: &FramedHmacPrefix,
-    round: u8,
+    prefix: &FramedHmacPrefix,
+    round: Option<u8>,
     right_vals: &[u8],
     needed: usize,
     out: &mut Vec<u8>,
 ) {
     out.clear();
-    let round_buf = [round];
     if needed <= 32 {
         let ctr_bytes = 0_u32.to_be_bytes();
-        let block = tweak_prefix.finalize_with(&[&round_buf, right_vals, &ctr_bytes]);
+        let block = if let Some(round) = round {
+            let round_buf = [round];
+            prefix.finalize_with(&[&round_buf, right_vals, &ctr_bytes])
+        } else {
+            prefix.finalize_with(&[right_vals, &ctr_bytes])
+        };
         out.extend_from_slice(&block[..needed]);
         return;
     }
-    let round_prefix = tweak_prefix.with_part(&round_buf).with_part(right_vals);
-    prf_expand_into(&round_prefix, needed, out);
+    let round_right_prefix = if let Some(round) = round {
+        let round_buf = [round];
+        prefix.with_part(&round_buf).with_part(right_vals)
+    } else {
+        prefix.with_part(right_vals)
+    };
+    prf_expand_into(&round_right_prefix, needed, out);
 }
 
 fn prf_expand_into(base_prefix: &FramedHmacPrefix, needed: usize, out: &mut Vec<u8>) {

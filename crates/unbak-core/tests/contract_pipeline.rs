@@ -1,5 +1,4 @@
-//! End-to-end contract test exercising `Source` -> `Transform` -> `Sink` through
-//! `ConnectorRegistry`, proving:
+//! End-to-end contract test exercising `Source` -> `Transform` -> `Sink`, proving:
 //! 1. Deterministic planning (`plan` called twice produces identical `ReadPlan` & `PartitionId`s).
 //! 2. Byte-identical partition re-read (Arrow IPC bytes match bit-for-bit).
 //! 3. Mandatory projection pushdown (exact column order and complete exclusion of unselected columns).
@@ -19,10 +18,10 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use tokio_util::sync::CancellationToken;
 use unbak_core::{
-    ByteBudget, Catalog, ColumnMeta, CommitInfo, ConnectorRegistry, Ctx, Error, KeyProvider,
-    Partition, PartitionId, PartitionSpec, PartitionWrite, Projection, ReadMode, ReadPlan, RunId,
-    SampleRequest, SecretBytes, Selection, SendableBatchStream, Sink, Source, SourceCaps,
-    StageHandle, TableId, TableMeta, TargetSchema, Transform, TypeMapper, WriteMode, secret_bytes,
+    ByteBudget, Catalog, ColumnMeta, CommitInfo, Ctx, Error, KeyProvider, Partition, PartitionId,
+    PartitionSpec, PartitionWrite, Projection, ReadMode, ReadPlan, RunId, SampleRequest,
+    SecretBytes, Selection, SendableBatchStream, Sink, Source, SourceCaps, StageHandle, TableId,
+    TableMeta, TargetSchema, Transform, TypeMapper, WriteMode, secret_bytes,
 };
 use unbak_types::{LogicalType, NativeType, TypeError};
 
@@ -471,12 +470,8 @@ async fn end_to_end_contract_pipeline_enforces_all_invariants() {
         })
         .collect();
 
-    let source = Arc::new(InMemorySource::new(rows, 4));
-    let sink = Arc::new(InMemorySink::new());
-
-    let mut registry = ConnectorRegistry::new();
-    registry.register_source(source).expect("register source");
-    registry.register_sink(Arc::clone(&sink) as Arc<dyn Sink>);
+    let source = InMemorySource::new(rows, 4);
+    let sink = InMemorySink::new();
 
     let budget = Arc::new(ByteBudget::new(1024 * 1024).expect("budget"));
     let ctx = Ctx::new(
@@ -496,16 +491,14 @@ async fn end_to_end_contract_pipeline_enforces_all_invariants() {
     assert_eq!(format!("{key:?}"), "<redacted>");
     assert_eq!(key.expose_secret().len(), 32);
 
-    let src = registry.source("in-memory-test").expect("source");
-    let dst = registry.sink("in-memory-sink").expect("sink");
     assert_eq!(
-        dst.type_mapper()
+        sink.type_mapper()
             .to_sink_ddl(&LogicalType::Int64, false)
             .expect("ddl"),
         "int64"
     );
 
-    let catalog = src.discover(&ctx).await.expect("discover");
+    let catalog = source.discover(&ctx).await.expect("discover");
     let table = catalog
         .table(&TableId::new("dbo", "synthetic_ledger"))
         .expect("table");
@@ -519,14 +512,14 @@ async fn end_to_end_contract_pipeline_enforces_all_invariants() {
     let selection = Selection::new(table.id.clone(), projection);
 
     // 1. Deterministic planning: two calls produce identical ReadPlan and PartitionIds.
-    let plan_a = src.plan(&ctx, &selection).await.expect("plan A");
-    let plan_b = src.plan(&ctx, &selection).await.expect("plan B");
+    let plan_a = source.plan(&ctx, &selection).await.expect("plan A");
+    let plan_b = source.plan(&ctx, &selection).await.expect("plan B");
     assert_eq!(plan_a, plan_b);
     assert_eq!(plan_a.partitions.len(), 3); // 4 + 4 + 2 = 10 rows
 
     // 2. Byte-identical partition re-read + projection pushdown order & exclusion.
     let first_part = &plan_a.partitions[0];
-    let read_once: Vec<RecordBatch> = src
+    let read_once: Vec<RecordBatch> = source
         .read(&ctx, first_part)
         .await
         .expect("read 1")
@@ -535,7 +528,7 @@ async fn end_to_end_contract_pipeline_enforces_all_invariants() {
         .into_iter()
         .collect::<unbak_core::Result<Vec<_>>>()
         .expect("batches 1");
-    let read_twice: Vec<RecordBatch> = src
+    let read_twice: Vec<RecordBatch> = source
         .read(&ctx, first_part)
         .await
         .expect("read 2")
@@ -580,20 +573,20 @@ async fn end_to_end_contract_pipeline_enforces_all_invariants() {
         primary_key: vec!["row_id".to_owned()],
         destination_naming: None,
     };
-    let handle = dst
+    let handle = sink
         .prepare(&ctx, &target_schema, WriteMode::Raw)
         .await
         .expect("prepare");
 
     let mut writes = Vec::with_capacity(plan_a.partitions.len());
     for part in &plan_a.partitions {
-        let raw_stream = src.read(&ctx, part).await.expect("read");
+        let raw_stream = source.read(&ctx, part).await.expect("read");
         let t = Arc::clone(&transform);
         let transformed: SendableBatchStream = Box::pin(raw_stream.map(move |item| {
             let batch = item?;
             t.apply(batch)
         }));
-        let pw = dst
+        let pw = sink
             .write(&ctx, &handle, part, transformed)
             .await
             .expect("write");
@@ -603,14 +596,14 @@ async fn end_to_end_contract_pipeline_enforces_all_invariants() {
     // 4. Duplicate partition rejection in commit (and in write).
     let mut dup_writes = writes.clone();
     dup_writes.push(writes[0].clone());
-    let dup_err = dst
+    let dup_err = sink
         .commit(&ctx, handle.clone(), dup_writes)
         .await
         .expect_err("duplicate partition must be rejected");
     assert!(matches!(dup_err, Error::DuplicatePartition { .. }));
 
     // Valid commit succeeds and publishes transformed rows.
-    let commit = dst
+    let commit = sink
         .commit(&ctx, handle.clone(), writes)
         .await
         .expect("commit");

@@ -3953,18 +3953,28 @@ function ClonePipelineModal({
   const [preRunFreshnessLimitSecs, setPreRunFreshnessLimitSecs] = useState<number>(
     () => source?.pre_run_freshness_limit_secs ?? DEFAULT_PRE_RUN_FRESHNESS_LIMIT_SECS,
   );
-  const nextScheduleRowKeyRef = useRef(1);
-  const [initialScheduleRows] = useState<ScheduleRowDraft[]>(() =>
-    source ? buildInitialScheduleRows(source, { emptyMode: 'manual', forceEnabled: false }) : [],
-  );
-  const [scheduleRows, setScheduleRows] = useState<ScheduleRowDraft[]>(() => initialScheduleRows);
-  const [expandedScheduleKey, setExpandedScheduleKey] = useState<string | null>(
-    () => initialScheduleRows.at(-1)?.key ?? null,
-  );
-  const initialSerializedSchedules = useMemo(
-    () => serializeScheduleRows(evaluateScheduleRows(initialScheduleRows).rowEvaluations),
-    [initialScheduleRows],
-  );
+  const [nameError, setNameError] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const {
+    scheduleRows,
+    setScheduleRows,
+    expandedScheduleKey,
+    setExpandedScheduleKey,
+    initialSerializedSchedules,
+    currentSerializedSchedules,
+    rowEvaluations,
+    firstInvalidRow,
+    isScheduleInvalid,
+    hasAnyScheduledRow,
+    handleUpdateScheduleRow,
+    handleAddScheduleRow,
+    handleRemoveScheduleRow,
+  } = useScheduleRowDrafts({
+    pipeline: source,
+    initialOptions: { emptyMode: 'manual', forceEnabled: false },
+    newRowEnabled: (serialized) => serialized.some((entry) => entry.enabled),
+    onMutate: () => setError(null),
+  });
   const [namingDraft, setNamingDraft] = useState<DestinationNamingDraft>(() => ({
     mode: source?.destination_namespace_mode ?? 'destination_defined',
     format: source?.destination_namespace_format ?? '',
@@ -3976,8 +3986,6 @@ function ClonePipelineModal({
       workspaceTags,
       workspaceTagsReady,
     });
-  const [nameError, setNameError] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
 
   const availablePolicies = policies.filter(
     (p) => !p.archived_at || (source !== null && p.id === source.policy_id),
@@ -4009,16 +4017,6 @@ function ClonePipelineModal({
     namingDraft,
   });
 
-  const { rowEvaluations, firstInvalidRow, scheduleListError, hasInvalidCron } = useMemo(
-    () => evaluateScheduleRows(scheduleRows),
-    [scheduleRows],
-  );
-  const currentSerializedSchedules = useMemo(
-    () => serializeScheduleRows(rowEvaluations),
-    [rowEvaluations],
-  );
-  const isScheduleInvalid = hasInvalidCron || scheduleListError !== null;
-  const hasAnyScheduledRow = scheduleRows.some((row) => row.mode !== 'manual');
   const hasAnyEnabledSchedule = currentSerializedSchedules.some((entry) => entry.enabled);
   const allSchedulesUniformEnabled =
     currentSerializedSchedules.length === 0 ||
@@ -4032,44 +4030,6 @@ function ClonePipelineModal({
   if (!source) return null;
 
   const effectiveTargetMode: TargetMode = selectedPolicy?.target_mode ?? source.target_mode;
-
-  const handleUpdateScheduleRow = (
-    key: string,
-    updater: (row: ScheduleRowDraft) => ScheduleRowDraft,
-  ) => {
-    setScheduleRows((prev) => prev.map((row) => (row.key === key ? updater(row) : row)));
-    setError(null);
-  };
-
-  const handleAddScheduleRow = (): string | null => {
-    if (scheduleRows.length >= MAX_PIPELINE_SCHEDULES) return null;
-    const newKey = `schedule-new-${nextScheduleRowKeyRef.current++}`;
-    const defaultCron = pickNextScheduleDefaultCron(scheduleRows);
-    setScheduleRows((prev) => [
-      ...prev,
-      {
-        key: newKey,
-        id: null,
-        label: '',
-        mode: 'scheduled',
-        cron: defaultCron,
-        timezone: 'UTC',
-        enabled: hasAnyEnabledSchedule,
-      },
-    ]);
-    setExpandedScheduleKey(newKey);
-    setError(null);
-    return newKey;
-  };
-
-  const handleRemoveScheduleRow = (key: string) => {
-    const next = scheduleRows.filter((row) => row.key !== key);
-    setScheduleRows(next);
-    if (expandedScheduleKey === key) {
-      setExpandedScheduleKey(next.at(-1)?.key ?? null);
-    }
-    setError(null);
-  };
 
   const handleSubmit = (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -4461,19 +4421,34 @@ function EditPipelineForm({
   const [preRunFreshnessLimitSecs, setPreRunFreshnessLimitSecs] = useState<number>(
     pipeline.pre_run_freshness_limit_secs,
   );
-  const nextScheduleRowKeyRef = useRef(1);
-  const [initialScheduleRows] = useState<ScheduleRowDraft[]>(() =>
-    buildInitialScheduleRows(pipeline, { emptyMode: 'manual' }),
-  );
-  const [scheduleRows, setScheduleRows] = useState<ScheduleRowDraft[]>(() => initialScheduleRows);
-  const [expandedScheduleKey, setExpandedScheduleKey] = useState<string | null>(
-    () => initialScheduleRows.at(-1)?.key ?? null,
-  );
   const [confirmClearSchedules, setConfirmClearSchedules] = useState(false);
-  const initialSerializedSchedules = useMemo(
-    () => serializeScheduleRows(evaluateScheduleRows(initialScheduleRows).rowEvaluations),
-    [initialScheduleRows],
-  );
+  const [nameError, setNameError] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const {
+    scheduleRows,
+    expandedScheduleKey,
+    setExpandedScheduleKey,
+    initialSerializedSchedules,
+    currentSerializedSchedules,
+    rowEvaluations,
+    firstInvalidRow,
+    activeConfigurationCount,
+    isScheduleInvalid,
+    hasAnyScheduledRow,
+    handleUpdateScheduleRow,
+    handleAddScheduleRow,
+    handleRemoveScheduleRow,
+  } = useScheduleRowDrafts({
+    pipeline,
+    initialOptions: { emptyMode: 'manual' },
+    onAdd: () => setConfirmClearSchedules(false),
+    onRemove: (nextRows) => {
+      if (evaluateScheduleRows(nextRows).activeConfigurationCount > 0) {
+        setConfirmClearSchedules(false);
+      }
+    },
+    onMutate: () => setError(null),
+  });
   const initialScheduleCount = initialSerializedSchedules.length;
   const [namingDraft, setNamingDraft] = useState<DestinationNamingDraft>(() => ({
     mode: pipeline.destination_namespace_mode ?? 'destination_defined',
@@ -4495,8 +4470,6 @@ function EditPipelineForm({
   const [postJobFocusRequest, setPostJobFocusRequest] = useState<PostJobScriptFocusRequest | null>(
     null,
   );
-  const [nameError, setNameError] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
 
   const selectedSink = sinks.find((s) => s.id === pipeline.sink_id) ?? null;
   const {
@@ -4527,66 +4500,11 @@ function EditPipelineForm({
         },
       ];
 
-  const {
-    rowEvaluations,
-    firstInvalidRow,
-    scheduleListError,
-    hasInvalidCron,
-    activeConfigurationCount,
-  } = useMemo(() => evaluateScheduleRows(scheduleRows), [scheduleRows]);
-  const currentSerializedSchedules = useMemo(
-    () => serializeScheduleRows(rowEvaluations),
-    [rowEvaluations],
-  );
-  const isScheduleInvalid = hasInvalidCron || scheduleListError !== null;
-  const hasAnyScheduledRow = scheduleRows.some((row) => row.mode !== 'manual');
   const schedulesChanged = !areScheduleInputsEqual(
     initialSerializedSchedules,
     currentSerializedSchedules,
   );
   const requiresClearConfirmation = initialScheduleCount > 1 && activeConfigurationCount === 0;
-
-  const handleUpdateScheduleRow = (
-    key: string,
-    updater: (row: ScheduleRowDraft) => ScheduleRowDraft,
-  ) => {
-    setScheduleRows((prev) => prev.map((row) => (row.key === key ? updater(row) : row)));
-    setError(null);
-  };
-
-  const handleAddScheduleRow = (): string | null => {
-    if (scheduleRows.length >= MAX_PIPELINE_SCHEDULES) return null;
-    const newKey = `schedule-new-${nextScheduleRowKeyRef.current++}`;
-    const defaultCron = pickNextScheduleDefaultCron(scheduleRows);
-    setScheduleRows((prev) => [
-      ...prev,
-      {
-        key: newKey,
-        id: null,
-        label: '',
-        mode: 'scheduled',
-        cron: defaultCron,
-        timezone: 'UTC',
-        enabled: true,
-      },
-    ]);
-    setExpandedScheduleKey(newKey);
-    setConfirmClearSchedules(false);
-    setError(null);
-    return newKey;
-  };
-
-  const handleRemoveScheduleRow = (key: string) => {
-    const next = scheduleRows.filter((row) => row.key !== key);
-    setScheduleRows(next);
-    if (expandedScheduleKey === key) {
-      setExpandedScheduleKey(next.at(-1)?.key ?? null);
-    }
-    if (evaluateScheduleRows(next).activeConfigurationCount > 0) {
-      setConfirmClearSchedules(false);
-    }
-    setError(null);
-  };
 
   const submit = (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -5433,14 +5351,132 @@ function pickNextScheduleDefaultCron(rows: readonly ScheduleRowDraft[]): string 
   return DEFAULT_PRESET_CRON;
 }
 
+interface UseScheduleRowDraftsOptions {
+  pipeline: Pipeline | null;
+  initialOptions?: BuildInitialScheduleRowsOptions;
+  newRowEnabled?: boolean | ((serialized: readonly PipelineScheduleEntryInput[]) => boolean);
+  onMutate?: () => void;
+  onAdd?: () => void;
+  onRemove?: (nextRows: readonly ScheduleRowDraft[]) => void;
+}
+
+function useScheduleRowDrafts({
+  pipeline,
+  initialOptions,
+  newRowEnabled,
+  onMutate,
+  onAdd,
+  onRemove,
+}: UseScheduleRowDraftsOptions) {
+  const nextScheduleRowKeyRef = useRef(1);
+  const [initialScheduleRows] = useState<ScheduleRowDraft[]>(() =>
+    pipeline ? buildInitialScheduleRows(pipeline, initialOptions) : [],
+  );
+  const [scheduleRows, setScheduleRows] = useState<ScheduleRowDraft[]>(() => initialScheduleRows);
+  const [expandedScheduleKey, setExpandedScheduleKey] = useState<string | null>(
+    () => initialScheduleRows.at(-1)?.key ?? null,
+  );
+  const initialSerializedSchedules = useMemo(
+    () => serializeScheduleRows(evaluateScheduleRows(initialScheduleRows).rowEvaluations),
+    [initialScheduleRows],
+  );
+  const {
+    rowEvaluations,
+    firstInvalidRow,
+    scheduleListError,
+    hasInvalidCron,
+    activeConfigurationCount,
+  } = useMemo(() => evaluateScheduleRows(scheduleRows), [scheduleRows]);
+  const currentSerializedSchedules = useMemo(
+    () => serializeScheduleRows(rowEvaluations),
+    [rowEvaluations],
+  );
+  const isScheduleInvalid = hasInvalidCron || scheduleListError !== null;
+  const hasAnyScheduledRow = scheduleRows.some((row) => row.mode !== 'manual');
+
+  const handleUpdateScheduleRow = (
+    key: string,
+    updater: (row: ScheduleRowDraft) => ScheduleRowDraft,
+  ) => {
+    setScheduleRows((prev) => prev.map((row) => (row.key === key ? updater(row) : row)));
+    onMutate?.();
+  };
+
+  const handleAddScheduleRow = (): string | null => {
+    if (scheduleRows.length >= MAX_PIPELINE_SCHEDULES) return null;
+    const newKey = `schedule-new-${nextScheduleRowKeyRef.current++}`;
+    const defaultCron = pickNextScheduleDefaultCron(scheduleRows);
+    const enabled =
+      typeof newRowEnabled === 'function'
+        ? newRowEnabled(currentSerializedSchedules)
+        : (newRowEnabled ?? true);
+    setScheduleRows((prev) => [
+      ...prev,
+      {
+        key: newKey,
+        id: null,
+        label: '',
+        mode: 'scheduled',
+        cron: defaultCron,
+        timezone: 'UTC',
+        enabled,
+      },
+    ]);
+    setExpandedScheduleKey(newKey);
+    onAdd?.();
+    onMutate?.();
+    return newKey;
+  };
+
+  const handleRemoveScheduleRow = (key: string) => {
+    const next = scheduleRows.filter((row) => row.key !== key);
+    setScheduleRows(next);
+    if (expandedScheduleKey === key) {
+      setExpandedScheduleKey(next.at(-1)?.key ?? null);
+    }
+    onRemove?.(next);
+    onMutate?.();
+  };
+
+  return {
+    scheduleRows,
+    setScheduleRows,
+    expandedScheduleKey,
+    setExpandedScheduleKey,
+    initialSerializedSchedules,
+    currentSerializedSchedules,
+    rowEvaluations,
+    firstInvalidRow,
+    scheduleListError,
+    hasInvalidCron,
+    activeConfigurationCount,
+    isScheduleInvalid,
+    hasAnyScheduledRow,
+    handleUpdateScheduleRow,
+    handleAddScheduleRow,
+    handleRemoveScheduleRow,
+  };
+}
+
 function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClose: () => void }) {
   const updateSchedule = useUpdatePipelineSchedule();
   const announce = useLiveAnnounce();
-  const nextRowKeyRef = useRef(1);
-  const [rows, setRows] = useState<ScheduleRowDraft[]>(() => buildInitialScheduleRows(pipeline));
-  const [expandedKey, setExpandedKey] = useState<string | null>(() => {
-    const initial = buildInitialScheduleRows(pipeline);
-    return initial.at(-1)?.key ?? null;
+  const [error, setError] = useState<string | null>(null);
+  const {
+    scheduleRows: rows,
+    expandedScheduleKey: expandedKey,
+    setExpandedScheduleKey: setExpandedKey,
+    currentSerializedSchedules: serializedSchedules,
+    rowEvaluations,
+    firstInvalidRow,
+    scheduleListError,
+    hasInvalidCron,
+    handleUpdateScheduleRow,
+    handleAddScheduleRow,
+    handleRemoveScheduleRow,
+  } = useScheduleRowDrafts({
+    pipeline,
+    onMutate: () => setError(null),
   });
   const [warnCountInput, setWarnCountInput] = useState(
     String(pipeline.failure_warning_count ?? 20),
@@ -5469,12 +5505,6 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
   );
   const [retryMaxDelayInput, setRetryMaxDelayInput] = useState(
     String(pipeline.retry_max_delay_secs ?? 300),
-  );
-  const [error, setError] = useState<string | null>(null);
-
-  const { rowEvaluations, firstInvalidRow, scheduleListError, hasInvalidCron } = useMemo(
-    () => evaluateScheduleRows(rows),
-    [rows],
   );
 
   const parsedWarnCount = Number.parseInt(warnCountInput, 10);
@@ -5587,41 +5617,6 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
   const validationError = scheduleListError ?? guardrailError ?? retryPolicyError;
   const canSave = !hasInvalidCron && validationError === null;
 
-  const updateRow = (key: string, updater: (row: ScheduleRowDraft) => ScheduleRowDraft) => {
-    setRows((prev) => prev.map((row) => (row.key === key ? updater(row) : row)));
-    setError(null);
-  };
-
-  const handleAddRow = (): string | null => {
-    if (rows.length >= MAX_PIPELINE_SCHEDULES) return null;
-    const newKey = `schedule-new-${nextRowKeyRef.current++}`;
-    const defaultCron = pickNextScheduleDefaultCron(rows);
-    setRows((prev) => [
-      ...prev,
-      {
-        key: newKey,
-        id: null,
-        label: '',
-        mode: 'scheduled',
-        cron: defaultCron,
-        timezone: 'UTC',
-        enabled: true,
-      },
-    ]);
-    setExpandedKey(newKey);
-    setError(null);
-    return newKey;
-  };
-
-  const handleRemoveRow = (key: string) => {
-    const next = rows.filter((row) => row.key !== key);
-    setRows(next);
-    if (expandedKey === key) {
-      setExpandedKey(next.at(-1)?.key ?? null);
-    }
-    setError(null);
-  };
-
   const handleSubmit = (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
     if (updateSchedule.isPending) return;
@@ -5643,8 +5638,6 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
       return;
     }
     setError(null);
-
-    const serializedSchedules = serializeScheduleRows(rowEvaluations);
 
     const enabledEntries = serializedSchedules.filter((s) => s.enabled);
     const primaryProjected = enabledEntries[0] ?? serializedSchedules[0] ?? null;
@@ -5696,9 +5689,9 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
         rowEvaluations={rowEvaluations}
         expandedKey={expandedKey}
         onExpandedKeyChange={setExpandedKey}
-        onUpdateRow={updateRow}
-        onAddRow={handleAddRow}
-        onRemoveRow={handleRemoveRow}
+        onUpdateRow={handleUpdateScheduleRow}
+        onAddRow={handleAddScheduleRow}
+        onRemoveRow={handleRemoveScheduleRow}
         disabled={updateSchedule.isPending}
       />
 
