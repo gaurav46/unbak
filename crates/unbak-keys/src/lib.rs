@@ -37,6 +37,6 @@ pub use pqc::{
     MlDsa65VerifyingKey, MlKem768Keypair, PQC_AUDIT_SIG_CONTEXT, PQC_CREDENTIAL_ENVELOPE_ALGORITHM,
     PQC_CREDENTIAL_INFO_PREFIX, PQC_HYBRID_KEK_INFO_PREFIX, PQC_KEM_ALGORITHM, PQC_SIG_ALGORITHM,
     PQC_TOKEN_SIG_CONTEXT, PqcEncryptedEnvelope, decapsulate_open, derive_hybrid_kek,
-    encapsulate_seal, encapsulate_seal_deterministic, verify_ml_dsa_65, verify_ml_dsa_65_b64,
+    encapsulate_seal, encapsulate_seal_deterministic,
 };
 pub use provider::EnvelopeKeyProvider;

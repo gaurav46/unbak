@@ -51,9 +51,14 @@ import {
   Select,
   TextInput,
   focusFirstCheckbox,
+  Heading,
 } from '../components/FormControls';
 import { InlineConfirmAction } from '../components/InlineConfirmAction';
-import { LoadingStatus, restoreFocusOrFallback } from '../components/LiveStatusRegion';
+import {
+  LiveStatusRegion,
+  LoadingStatus,
+  restoreFocusOrFallback,
+} from '../components/LiveStatusRegion';
 import { ModalDialog } from '../components/ModalDialog';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import { ScrollableRegion } from '../components/ScrollableRegion';
@@ -665,11 +670,7 @@ interface CopyCurlButtonProps {
 
 function CopyCurlButton({ copied, disabled, onClick }: CopyCurlButtonProps) {
   return (
-    <OutlinedButton
-      onClick={onClick}
-      disabled={disabled}
-      className="inline-flex h-9 items-center gap-1.5 rounded-lg px-3 text-xs font-medium whitespace-nowrap"
-    >
+    <OutlinedButton onClick={onClick} disabled={disabled} className="whitespace-nowrap">
       {copied ? (
         <>
           <Check className="h-3.5 w-3.5 text-emerald-700" aria-hidden="true" />
@@ -1381,14 +1382,15 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
       >
         <div className="px-6 py-5 border-b border-outline-variant flex flex-wrap items-center justify-between gap-4">
           <div>
-            <h2
+            <Heading
+              level="section"
               id="active-sessions-heading"
               ref={sessionsHeadingRef}
               tabIndex={-1}
-              className="text-base font-semibold text-on-surface focus:outline-none focus-visible:outline-2 focus-visible:outline-solid"
+              className="focus:outline-none focus-visible:outline-2 focus-visible:outline-solid"
             >
               Active Sessions
-            </h2>
+            </Heading>
             <p className="text-xs text-on-surface-variant mt-0.5">
               Interactive browser sessions expire after 12 hours. Revoking sessions does not affect
               personal API tokens.
@@ -1423,30 +1425,15 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
             </div>
           )}
 
-          {sessionConfirmation && (
-            <div
-              role="status"
-              data-testid="session-revoke-confirmation-banner"
-              className="flex items-center justify-between gap-4 rounded-xl border border-emerald-300 bg-emerald-50 px-4 py-2.5 text-xs font-medium text-emerald-900"
-            >
-              <div className="flex items-center gap-2.5 min-w-0">
-                <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-700" aria-hidden="true" />
-                <span className="wrap-break-word">{sessionConfirmation}</span>
-              </div>
-              <button
-                type="button"
-                aria-label="Dismiss session revocation confirmation"
-                onClick={() => {
-                  setSessionConfirmation(null);
-                  restoreFocusOrFallback(sessionsHeadingRef);
-                }}
-                className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-emerald-900 hover:bg-emerald-100 transition-colors shrink-0"
-              >
-                <span>Dismiss</span>
-                <X className="h-3.5 w-3.5" aria-hidden="true" />
-              </button>
-            </div>
-          )}
+          <LiveStatusRegion
+            message={sessionConfirmation}
+            tone="success"
+            bannerTestId="session-revoke-confirmation-banner"
+            onDismiss={() => setSessionConfirmation(null)}
+            dismissLabel="Dismiss"
+            returnFocusRef={sessionsHeadingRef}
+            className="text-xs"
+          />
 
           {sessionsQuery.isError ? (
             <QueryErrorBanner
@@ -1541,16 +1528,16 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
                               Current
                             </span>
                           ) : (
-                            <button
+                            <OutlinedButton
                               ref={getSessionRevokeRef(removableIndex)}
-                              type="button"
-                              disabled={isRevoking || signingOutOthers}
+                              pending={isRevoking}
+                              disabled={signingOutOthers}
                               aria-label={`Revoke session ${session.device}`}
                               onClick={() => void handleRevokeSession(session, removableIndex)}
-                              className="inline-flex h-8 items-center justify-center rounded-full border border-outline-variant bg-surface px-3.5 text-xs font-medium text-on-surface hover:border-primary hover:text-primary transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                              size="sm"
                             >
                               {isRevoking ? 'Revoking…' : 'Revoke'}
-                            </button>
+                            </OutlinedButton>
                           )}
                         </td>
                       </tr>
@@ -1570,14 +1557,15 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
       >
         <div className="px-6 py-5 border-b border-outline-variant flex flex-wrap items-center justify-between gap-4">
           <div>
-            <h2
+            <Heading
+              level="section"
               id="personal-api-tokens-heading"
               ref={tokensHeadingRef}
               tabIndex={-1}
-              className="text-base font-semibold text-on-surface focus-ring-visible"
+              className="focus-ring-visible"
             >
               Personal API Tokens
-            </h2>
+            </Heading>
             <p className="text-xs text-on-surface-variant mt-0.5">
               Create named bearer tokens for unbak-worker (requires runs:execute) and REST API
               clients ({activeCount}/{MAX_ACTIVE_TOKENS} active)
@@ -1593,7 +1581,7 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
                 ? `Maximum of ${MAX_ACTIVE_TOKENS} active personal API tokens reached. Revoke an unused token first.`
                 : undefined
             }
-            className="h-9 rounded-full px-4 text-xs font-semibold whitespace-nowrap"
+            className="whitespace-nowrap"
           >
             Create API Token
           </ActionButton>
@@ -1725,7 +1713,7 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
                 <OutlinedButton
                   ref={copyButtonRef}
                   onClick={() => void handleCopy('token')}
-                  className="inline-flex h-9 items-center gap-1.5 rounded-lg px-3 text-xs font-medium whitespace-nowrap"
+                  className="whitespace-nowrap"
                 >
                   {copiedMode === 'token' ? (
                     <>
@@ -1906,7 +1894,7 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
                     <OutlinedButton
                       onClick={() => void handleCopy('worker')}
                       disabled={!canCopyWorkerSnippet}
-                      className="inline-flex h-9 items-center gap-1.5 rounded-lg px-3 text-xs font-medium whitespace-nowrap"
+                      className="whitespace-nowrap"
                     >
                       {copiedMode === 'worker' ? (
                         <>
@@ -1997,11 +1985,7 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
                     You have not copied this token yet. Once dismissed, it cannot be viewed again.
                   </p>
                   <div className="flex items-center gap-2 shrink-0">
-                    <OutlinedButton
-                      ref={keepOpenButtonRef}
-                      onClick={handleCancelDismiss}
-                      className="h-8 rounded-full px-3 text-xs font-medium"
-                    >
+                    <OutlinedButton ref={keepOpenButtonRef} onClick={handleCancelDismiss} size="sm">
                       Keep open
                     </OutlinedButton>
                     <button
@@ -2038,7 +2022,7 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
                   type="button"
                   icon={<Plus className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />}
                   onClick={openCreateDialog}
-                  className="h-9 rounded-full px-4 text-xs font-semibold whitespace-nowrap"
+                  className="whitespace-nowrap"
                 >
                   Create API Token
                 </ActionButton>
@@ -2189,9 +2173,9 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
         header={
           <div className="flex items-start justify-between gap-4 border-b border-outline-variant px-6 pt-6 pb-4">
             <div>
-              <h2 id={modalTitleId} className="text-lg font-semibold text-on-surface">
+              <Heading level="dialog" id={modalTitleId}>
                 Create Personal API Token
-              </h2>
+              </Heading>
               <p id={modalDescId} className="mt-1 text-xs text-on-surface-variant">
                 Mint a scoped ML-DSA-65 bearer token. The secret is shown once.
               </p>
@@ -2210,19 +2194,10 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
         bodyClassName="p-6 space-y-5"
         footer={
           <div className="flex items-center justify-end gap-2.5 border-t border-outline-variant bg-surface-container-low/50 px-6 py-4">
-            <OutlinedButton
-              onClick={closeCreateDialog}
-              disabled={createToken.isPending}
-              className="h-9 rounded-full px-4 text-xs font-semibold"
-            >
+            <OutlinedButton onClick={closeCreateDialog} disabled={createToken.isPending}>
               Cancel
             </OutlinedButton>
-            <ActionButton
-              type="submit"
-              pending={createToken.isPending}
-              pendingLabel="Creating…"
-              className="h-9 rounded-full px-5 text-xs font-semibold"
-            >
+            <ActionButton type="submit" pending={createToken.isPending} pendingLabel="Creating…">
               Create token
             </ActionButton>
           </div>

@@ -6,7 +6,7 @@ import {
   type ReactNode,
   type RefObject,
 } from 'react';
-import { BookOpen, Loader2, Plus, Trash2 } from 'lucide-react';
+import { BookOpen, Plus, Trash2 } from 'lucide-react';
 import type { SecretRef } from '../api/types';
 import { isGuideSectionId, type GuideSectionId } from '../lib/connectorSetupGuides';
 import { formatRbacRequirement } from '../lib/rbacGuidance';
@@ -14,7 +14,7 @@ import { AsyncSection } from './AsyncSection';
 import { TestResultBox } from './ConnectorFormFields';
 import { useSetupGuideVisibility } from './ConnectorSetupGuidePanel';
 import { EmptyState, type EmptyStateIconComponent } from './EmptyState';
-import { ActionButton, FormErrorSummary, OutlinedButton } from './FormControls';
+import { ActionButton, FormErrorSummary, OutlinedButton, Heading } from './FormControls';
 import { InlineDisclosure } from './InlineDisclosure';
 import { SampleBadge } from './StatusBadge';
 import type {
@@ -295,9 +295,11 @@ function ConnectorResourceRow<
               )}
             </div>
             <div className="flex items-center gap-1.5 shrink-0">
-              <OutlinedButton
+              <ActionButton
                 ref={rowTestButtonRef}
-                disabled={!canRegister || isSample || isProbingRow}
+                tone="outlined"
+                pending={isProbingRow}
+                disabled={!canRegister || isSample}
                 disabledReason={
                   isSample
                     ? sampleTestDisabledReason
@@ -307,20 +309,18 @@ function ConnectorResourceRow<
                 }
                 onClick={() => crud.handleTestRow(item.id)}
                 aria-label={`Test ${item.name}`}
-                className="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium"
+                size="sm"
               >
-                {isProbingRow && <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />}
                 Test
-              </OutlinedButton>
+              </ActionButton>
               <OutlinedButton
                 {...triggerProps}
                 disabled={!canRegister}
                 disabledReason={`Editing ${resourcePluralLabel} requires the Operator or Admin role.`}
                 onClick={toggle}
                 aria-label={`Edit ${item.name}`}
-                className={`rounded-md px-2.5 py-1 text-xs font-medium ${
-                  isEditOpen ? 'border-indigo-600 bg-indigo-50 text-indigo-700' : ''
-                }`}
+                size="sm"
+                className={`${isEditOpen ? 'border-indigo-600 bg-indigo-50 text-indigo-700' : ''}`}
               >
                 Edit
               </OutlinedButton>
@@ -330,7 +330,7 @@ function ConnectorResourceRow<
                 disabledReason={`Deleting ${resourcePluralLabel} requires the Operator or Admin role.`}
                 onClick={() => onRequestDelete(item)}
                 aria-label={`Delete ${item.name}`}
-                className="inline-flex items-center justify-center rounded-md p-1.5"
+                iconOnly
               >
                 <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
               </OutlinedButton>
@@ -414,28 +414,26 @@ function ConnectorResourceRow<
                         <OutlinedButton
                           onClick={crud.handleCancelEdit}
                           disabled={crud.isTesting || crud.isUpdating}
-                          className="rounded-full px-3 py-1.5 text-xs font-medium hover:bg-slate-100"
+                          className="hover:bg-slate-100"
                         >
                           Cancel
                         </OutlinedButton>
-                        <OutlinedButton
+                        <ActionButton
                           ref={editTestButtonRef}
+                          tone="outlined"
                           onClick={crud.handleTestEdit}
-                          disabled={isSample || crud.isTesting || crud.isUpdating}
+                          pending={crud.isTesting}
+                          disabled={isSample || crud.isUpdating}
                           disabledReason={isSample ? sampleTestDisabledReason : undefined}
-                          className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium hover:bg-slate-100"
+                          className="hover:bg-slate-100"
                         >
-                          {crud.isTesting && (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                          )}
                           {testButtonLabel}
-                        </OutlinedButton>
+                        </ActionButton>
                         <ActionButton
                           type="submit"
                           disabled={crud.isTesting}
                           pending={crud.isUpdating}
                           pendingLabel="Saving…"
-                          className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
                         >
                           Save Changes
                         </ActionButton>
@@ -534,14 +532,15 @@ export function ConnectorResourceSection<
               <div className="flex items-center gap-2.5 min-w-0">
                 <HeaderIcon className="h-5 w-5 text-indigo-600 shrink-0" aria-hidden={true} />
                 <div className="min-w-0">
-                  <h2
+                  <Heading
+                    level="section"
                     id={headingId}
                     ref={headingRef}
                     tabIndex={headingRef ? -1 : undefined}
-                    className="text-base font-semibold text-slate-900 focus-ring-visible"
+                    className="focus-ring-visible"
                   >
                     {title}
-                  </h2>
+                  </Heading>
                   <p className="text-xs text-slate-500">{subtitle}</p>
                 </div>
               </div>
@@ -564,7 +563,7 @@ export function ConnectorResourceSection<
                   disabledReason={`Registering ${resourcePluralLabel} requires the Operator or Admin role.`}
                   onClick={toggle}
                   icon={<Plus className="h-3.5 w-3.5" aria-hidden="true" />}
-                  className="rounded-full px-3 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
+                  className="whitespace-nowrap shrink-0"
                 >
                   {addButtonLabel}
                 </ActionButton>
@@ -626,27 +625,25 @@ export function ConnectorResourceSection<
                       <div className="flex flex-wrap justify-end gap-2">
                         <OutlinedButton
                           onClick={() => crud.handleAddDisclosureChange(false)}
-                          className="rounded-full px-3 py-1.5 text-xs font-medium hover:bg-slate-100"
+                          className="hover:bg-slate-100"
                         >
                           Cancel
                         </OutlinedButton>
-                        <OutlinedButton
+                        <ActionButton
                           ref={addTestButtonRef}
+                          tone="outlined"
                           onClick={crud.handleTestAdd}
-                          disabled={crud.isTesting || crud.isCreating}
-                          className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium hover:bg-slate-100"
+                          pending={crud.isTesting}
+                          disabled={crud.isCreating}
+                          className="hover:bg-slate-100"
                         >
-                          {crud.isTesting && (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                          )}
                           {testButtonLabel}
-                        </OutlinedButton>
+                        </ActionButton>
                         <ActionButton
                           type="submit"
                           disabled={crud.isTesting}
                           pending={crud.isCreating}
                           pendingLabel="Saving…"
-                          className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
                         >
                           {saveAddButtonLabel}
                         </ActionButton>

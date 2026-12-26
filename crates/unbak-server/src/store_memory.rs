@@ -36,7 +36,8 @@ use unbak_keys::{
 use uuid::Uuid;
 
 use crate::audit::{
-    AuditEvent, GENESIS_PREV_HASH, build_signed_entry, verify_chain_segment_with_pqc_decoded,
+    AuditEvent, GENESIS_PREV_HASH, build_signed_entries_batch,
+    verify_chain_segment_with_pqc_decoded,
 };
 use crate::auth::{
     Argon2Limiter, AuthUser, AuthenticatedToken, ZeroizingSecret, dummy_password_hash_async,
@@ -110,17 +111,18 @@ use crate::models::{
     RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, RowColumnOverride, RulePack, Run,
     RunDestinationTarget, RunListResponse, RunLogEntry, RunLogsResponse, RunPartition, RunStatus,
     ScheduledTickOutcome, SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus,
-    SecretRef, SecretUsageRef, SeedSampleDatasetResponse, SinkPolicyTablesEntry, SinkRecord,
-    SourceSnapshot, StartPostJobRequest, StartRunRequest, SuggestionStatus, TableMode,
-    TableSyncStatus, TargetMode, TransformParams, TransformPresetExportBundle,
-    TransformPresetOccurrence, TransformPresetRecord, TransformPresetUsage, UnmaskSampleRequest,
-    UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
-    UpdateNotificationChannelRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
-    UpdatePipelineTagRequest, UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest,
-    UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
-    UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UserInvitation, UserProfile,
-    ValidateInvitationResponse, ValidatePasswordResetResponse, WorkerActivityKind,
-    WorkerFleetStatus, WorkerFleetSummary, WorkerFleetTransition, WorkerHealthStatus, WorkerStatus,
+    SchemaChangesSummary, SecretRef, SecretUsageRef, SeedSampleDatasetResponse,
+    SinkPolicyTablesEntry, SinkRecord, SourceSnapshot, StartPostJobRequest, StartRunRequest,
+    SuggestionStatus, TableMode, TableSyncStatus, TargetMode, TransformParams,
+    TransformPresetExportBundle, TransformPresetOccurrence, TransformPresetRecord,
+    TransformPresetUsage, UnmaskSampleRequest, UnmaskSampleResponse,
+    UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
+    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePipelineTagRequest,
+    UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest, UpdateSinkRequest,
+    UpdateTransformPresetRequest, UpdateUserRequest, UpdateWorkspaceSmtpSettingsRequest,
+    UpsertDocRequest, UserInvitation, UserProfile, ValidateInvitationResponse,
+    ValidatePasswordResetResponse, WorkerActivityKind, WorkerFleetStatus, WorkerFleetSummary,
+    WorkerFleetTransition, WorkerHealthStatus, WorkerStatus,
     WorkspacePipelineHealthSummaryResponse, WorkspaceSmtpSettings,
 };
 use crate::notifications::ResolvedEventScope;
@@ -147,24 +149,25 @@ use crate::store::{
     MAX_SCHEMA_CHANGES_PAGE_LIMIT, MAX_TRACKED_WORKERS, MAX_TRANSFORM_PRESET_NAME_LEN,
     MetadataStore, NewUser, NotificationRoutingSnapshot, NotificationRoutingSubscription,
     PasswordChangeRevocations, PipelineListParams, PipelineTimelineParams, RunListParams,
-    RunLogListParams, SESSION_LAST_SEEN_THROTTLE_SECS, SchemaChangeListParams, SecretTargetBinding,
-    SessionClientMetadata, TransformPresetUsageParams, WORKER_EVICTION_TTL_SECS,
-    WORKER_ONLINE_THRESHOLD_SECS, WORKER_STALE_THRESHOLD_SECS,
-    allowed_credential_secret_purposes_for_target, apply_preset_params_preserving_consistent_with,
-    builtin_classification_rule_packs, builtin_transform_presets, compute_schema_drift,
-    connector_supports_ssh_tunnel, extract_secret_target_binding, extract_tls_client_secret_id,
-    forbidden_actions_for_column, format_schema_drift_warning, has_full_admin_permissions,
-    hash_policy_definition, is_allowed_credential_secret_purpose_for_target,
-    is_allowed_smtp_secret_purpose, is_allowed_ssh_tunnel_secret_purpose,
-    is_allowed_tls_client_secret_purpose, is_allowed_webhook_secret_purpose,
-    is_builtin_rule_pack_id, is_builtin_transform_preset_id, is_builtin_transform_preset_name,
-    is_selectable_connector_secret_purpose, is_server_generated_secret_purpose,
-    parse_ssh_tunnel_config, policy_definition_references_change, reject_credential_keys_in_config,
-    render_duckdb_views_sql, sanitize_client_ip, sanitize_error_detail,
-    sanitize_text_bounded_bytes, strip_consistent_with_from_params, summarize_user_agent,
-    target_endpoint_changed, transform_preset_config_matches, validate_api_token_request,
-    validate_api_token_scopes, validate_connection_config, validate_custom_rule_pack,
-    validate_custom_transform_preset, validate_email_address, validate_notification_channel_name,
+    RunLogListParams, SESSION_LAST_SEEN_THROTTLE_SECS, SchemaChangeListParams,
+    SchemaChangesSummaryParams, SecretTargetBinding, SessionClientMetadata,
+    TransformPresetUsageParams, WORKER_EVICTION_TTL_SECS, WORKER_ONLINE_THRESHOLD_SECS,
+    WORKER_STALE_THRESHOLD_SECS, allowed_credential_secret_purposes_for_target,
+    apply_preset_params_preserving_consistent_with, builtin_classification_rule_packs,
+    builtin_transform_presets, compute_schema_drift, connector_supports_ssh_tunnel,
+    extract_secret_target_binding, extract_tls_client_secret_id, forbidden_actions_for_column,
+    format_schema_drift_warning, has_full_admin_permissions, hash_policy_definition,
+    is_allowed_credential_secret_purpose_for_target, is_allowed_smtp_secret_purpose,
+    is_allowed_ssh_tunnel_secret_purpose, is_allowed_tls_client_secret_purpose,
+    is_allowed_webhook_secret_purpose, is_builtin_rule_pack_id, is_builtin_transform_preset_id,
+    is_builtin_transform_preset_name, is_selectable_connector_secret_purpose,
+    is_server_generated_secret_purpose, parse_ssh_tunnel_config,
+    policy_definition_references_change, reject_credential_keys_in_config, render_duckdb_views_sql,
+    sanitize_client_ip, sanitize_error_detail, sanitize_text_bounded_bytes,
+    strip_consistent_with_from_params, summarize_user_agent, target_endpoint_changed,
+    transform_preset_config_matches, validate_api_token_request, validate_api_token_scopes,
+    validate_connection_config, validate_custom_rule_pack, validate_custom_transform_preset,
+    validate_email_address, validate_notification_channel_name,
     validate_notification_custom_headers, validate_notification_email_recipients,
     validate_notification_environments, validate_notification_events,
     validate_notification_payload_properties, validate_notification_pipeline_ids,
@@ -1522,6 +1525,15 @@ const MAX_PQC_KEM_CT_B64_LEN: usize = 2048;
 /// Upper bound on base64-encoded AES-256-GCM nonce length (valid 12-byte nonce is 16 chars).
 const MAX_PQC_NONCE_B64_LEN: usize = 64;
 const AUDIT_QUEUE_CAPACITY: usize = 1024;
+/// Bounded number of scheduled/deferred pipelines committed under one store write lock per chunk.
+/// Strictly smaller than [`AUDIT_QUEUE_CAPACITY`] so `reserve_many` cannot deadlock on large bursts.
+const SCHEDULED_COMMIT_BATCH_SIZE: usize = 128;
+/// Maximum number of queued audit items drained and signed together per audit worker iteration.
+const AUDIT_WORKER_MAX_BATCH_SIZE: usize = 256;
+const _: () =
+    assert!(SCHEDULED_COMMIT_BATCH_SIZE > 0 && SCHEDULED_COMMIT_BATCH_SIZE < AUDIT_QUEUE_CAPACITY);
+const _: () =
+    assert!(AUDIT_WORKER_MAX_BATCH_SIZE > 0 && AUDIT_WORKER_MAX_BATCH_SIZE <= AUDIT_QUEUE_CAPACITY);
 const MAX_CONCURRENT_AUDIT_VERIFICATIONS: usize = 2;
 const AUDIT_VERIFY_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -7172,16 +7184,57 @@ impl ReservedAuditSlot<'_> {
     }
 }
 
+struct ReservedAuditSlots<'a> {
+    permits: mpsc::PermitIterator<'a, AuditQueueItem>,
+}
+
+impl<'a> ReservedAuditSlots<'a> {
+    fn take_slot(&mut self) -> Result<ReservedAuditSlot<'a>> {
+        self.permits
+            .next()
+            .map(|permit| ReservedAuditSlot { permit })
+            .ok_or_else(|| {
+                ServerError::Internal("exhausted pre-reserved audit permits in batch".to_owned())
+            })
+    }
+}
+
 async fn await_audit_entry(rx: oneshot::Receiver<Result<AuditEntry>>) -> Result<AuditEntry> {
     rx.await
         .map_err(|_| ServerError::Internal("audit signing worker dropped reply".to_owned()))?
 }
 
-async fn sign_and_push_audit_entry(
+async fn await_audit_batch(
+    pending: Vec<(ScheduledTickOutcome, oneshot::Receiver<Result<AuditEntry>>)>,
+    outcomes: &mut Vec<ScheduledTickOutcome>,
+) -> Result<()> {
+    for (outcome, audit_rx) in pending {
+        await_audit_entry(audit_rx).await?;
+        outcomes.push(outcome);
+    }
+    Ok(())
+}
+
+fn clone_audit_batch_error(err: &ServerError) -> ServerError {
+    match err {
+        ServerError::Crypto(msg) => ServerError::Crypto(msg.clone()),
+        ServerError::AuditIntegrity { seq, detail } => ServerError::AuditIntegrity {
+            seq: *seq,
+            detail: detail.clone(),
+        },
+        other => ServerError::Internal(other.to_string()),
+    }
+}
+
+async fn sign_and_push_audit_batch(
     audit_log: &Arc<RwLock<AuditLogState>>,
     pqc: &Arc<RwLock<PqcKeyState>>,
-    event: AuditEvent,
-) -> Result<AuditEntry> {
+    events: Vec<AuditEvent>,
+) -> Result<Vec<AuditEntry>> {
+    if events.is_empty() {
+        return Ok(Vec::new());
+    }
+
     let (next_seq, prev_hash) = {
         let log = audit_log
             .read()
@@ -7204,8 +7257,8 @@ async fn sign_and_push_audit_entry(
         Arc::clone(&pqc_guard.audit_signing)
     };
 
-    let entry = tokio::task::spawn_blocking(move || {
-        build_signed_entry(next_seq, &prev_hash, event, &signing_key)
+    let entries = tokio::task::spawn_blocking(move || {
+        build_signed_entries_batch(next_seq, &prev_hash, events, &signing_key)
     })
     .await
     .map_err(|e| ServerError::Internal(format!("audit signing task failed: {e}")))??;
@@ -7214,10 +7267,13 @@ async fn sign_and_push_audit_entry(
         let mut log = audit_log
             .write()
             .map_err(|_| ServerError::Internal("audit log lock poisoned".to_owned()))?;
-        log.push(entry.clone());
+        log.entries.reserve(entries.len());
+        for entry in &entries {
+            log.push(entry.clone());
+        }
     }
 
-    Ok(entry)
+    Ok(entries)
 }
 
 async fn run_audit_worker(
@@ -7225,10 +7281,28 @@ async fn run_audit_worker(
     audit_log: Arc<RwLock<AuditLogState>>,
     pqc: Arc<RwLock<PqcKeyState>>,
 ) {
-    while let Some(item) = rx.recv().await {
-        let result = sign_and_push_audit_entry(&audit_log, &pqc, item.event).await;
-        // Ignore send errors: caller future may have been cancelled after state commit.
-        let _ = item.reply.send(result);
+    let mut batch = Vec::with_capacity(AUDIT_WORKER_MAX_BATCH_SIZE);
+    while rx.recv_many(&mut batch, AUDIT_WORKER_MAX_BATCH_SIZE).await > 0 {
+        let mut events = Vec::with_capacity(batch.len());
+        let mut replies = Vec::with_capacity(batch.len());
+        for item in batch.drain(..) {
+            events.push(item.event);
+            replies.push(item.reply);
+        }
+
+        match sign_and_push_audit_batch(&audit_log, &pqc, events).await {
+            Ok(entries) => {
+                for (reply, entry) in replies.into_iter().zip(entries) {
+                    // Ignore send errors: caller future may have been cancelled after state commit.
+                    let _ = reply.send(Ok(entry));
+                }
+            }
+            Err(err) => {
+                for reply in replies {
+                    let _ = reply.send(Err(clone_audit_batch_error(&err)));
+                }
+            }
+        }
     }
 }
 
@@ -7466,6 +7540,8 @@ pub struct InMemoryStore {
     token_last_used_write_count: Arc<AtomicUsize>,
     #[cfg(any(test, feature = "test-support"))]
     inner_read_lock_count: Arc<AtomicUsize>,
+    #[cfg(any(test, feature = "test-support"))]
+    inner_write_lock_count: Arc<AtomicUsize>,
     allowed_backup_dir: Option<PathBuf>,
     notification_deliveries: Arc<StdMutex<VecDeque<NotificationDelivery>>>,
     notification_routing_tx: Arc<watch::Sender<Arc<NotificationRoutingSnapshot>>>,
@@ -7640,6 +7716,8 @@ impl InMemoryStore {
             token_last_used_write_count: Arc::new(AtomicUsize::new(0)),
             #[cfg(any(test, feature = "test-support"))]
             inner_read_lock_count: Arc::new(AtomicUsize::new(0)),
+            #[cfg(any(test, feature = "test-support"))]
+            inner_write_lock_count: Arc::new(AtomicUsize::new(0)),
             allowed_backup_dir: None,
             notification_deliveries: Arc::new(StdMutex::new(VecDeque::new())),
             notification_routing_tx: Arc::new(notification_routing_tx),
@@ -8508,6 +8586,15 @@ impl InMemoryStore {
         self.inner_read_lock_count.load(Ordering::Relaxed)
     }
 
+    /// Number of times this store acquired the global `StoreInner` write lock.
+    ///
+    /// Exposed for tests and contention benchmarks verifying batched commit lock reductions.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn inner_write_lock_count(&self) -> usize {
+        self.inner_write_lock_count.load(Ordering::Relaxed)
+    }
+
     fn publish_notification_routing_snapshot(
         &self,
         channels: &BTreeMap<Uuid, NotificationChannel>,
@@ -8573,6 +8660,8 @@ impl InMemoryStore {
     }
 
     fn write(&self) -> Result<RwLockWriteGuard<'_, StoreInner>> {
+        #[cfg(any(test, feature = "test-support"))]
+        self.inner_write_lock_count.fetch_add(1, Ordering::Relaxed);
         self.inner
             .write()
             .map_err(|_| ServerError::Internal("metadata store lock poisoned".to_owned()))
@@ -8622,6 +8711,56 @@ impl InMemoryStore {
             .await
             .map_err(|_| ServerError::Internal("audit signing worker stopped".to_owned()))?;
         Ok(ReservedAuditSlot { permit })
+    }
+
+    async fn reserve_audit_slots(&self, count: usize) -> Result<ReservedAuditSlots<'_>> {
+        self.ensure_audit_worker_started()?;
+        let permits = self
+            .audit_tx
+            .reserve_many(count)
+            .await
+            .map_err(|_| ServerError::Internal("audit signing worker stopped".to_owned()))?;
+        Ok(ReservedAuditSlots { permits })
+    }
+
+    async fn resolve_deferred_pipeline_ids(
+        &self,
+        pipeline_ids: &[Uuid],
+        now: Timestamp,
+        outcomes: &mut Vec<ScheduledTickOutcome>,
+    ) -> Result<()> {
+        for chunk in pipeline_ids.chunks(SCHEDULED_COMMIT_BATCH_SIZE) {
+            let mut audit_permits = self.reserve_audit_slots(chunk.len()).await?;
+            let (pending_chunk, chunk_err) = {
+                let mut guard = self.write()?;
+                let mut pending = Vec::with_capacity(chunk.len());
+                let mut err_opt = None;
+                for &pipeline_id in chunk {
+                    let audit_permit = match audit_permits.take_slot() {
+                        Ok(slot) => slot,
+                        Err(err) => {
+                            err_opt = Some(err);
+                            break;
+                        }
+                    };
+                    match guard.resolve_deferred_pipeline_locked(pipeline_id, now, audit_permit) {
+                        Ok(Some(item)) => pending.push(item),
+                        Ok(None) => {}
+                        Err(err) => {
+                            err_opt = Some(err);
+                            break;
+                        }
+                    }
+                }
+                (pending, err_opt)
+            };
+            drop(audit_permits);
+            await_audit_batch(pending_chunk, outcomes).await?;
+            if let Some(err) = chunk_err {
+                return Err(err);
+            }
+        }
+        Ok(())
     }
 
     /// Enqueue an audit event onto the bounded FIFO signing worker and await its committed entry.
@@ -12790,6 +12929,41 @@ impl MetadataStore for InMemoryStore {
             .collect())
     }
 
+    async fn get_schema_changes_summary(
+        &self,
+        params: SchemaChangesSummaryParams,
+    ) -> Result<SchemaChangesSummary> {
+        let guard = self.read()?;
+        let (unresolved_count, unresolved_breaking_count) = match params.connection_id {
+            Some(connection_id) => (
+                guard
+                    .unresolved_schema_changes_by_connection
+                    .get(&connection_id)
+                    .map_or(0, BTreeSet::len),
+                guard
+                    .unresolved_breaking_schema_changes_by_connection
+                    .get(&connection_id)
+                    .map_or(0, BTreeSet::len),
+            ),
+            None => (
+                guard
+                    .unresolved_schema_changes_by_connection
+                    .values()
+                    .map(BTreeSet::len)
+                    .sum(),
+                guard
+                    .unresolved_breaking_schema_changes_by_connection
+                    .values()
+                    .map(BTreeSet::len)
+                    .sum(),
+            ),
+        };
+        Ok(SchemaChangesSummary {
+            unresolved_count,
+            unresolved_breaking_count,
+        })
+    }
+
     async fn resolve_schema_change(
         &self,
         actor: &AuthUser,
@@ -16529,16 +16703,35 @@ impl MetadataStore for InMemoryStore {
             None,
         )?;
         let now = Timestamp::now();
-        let parsed_incoming_tz = parse_incoming_schedule_timezone(req.schedule_timezone.map(Some))?;
-        let parsed_incoming_cron = parse_incoming_schedule_cron(req.schedule_cron.map(Some))?;
-        let resolved_schedule = resolve_pipeline_schedule(
-            None,
-            parsed_incoming_cron,
-            parsed_incoming_tz,
-            ScheduleEnablePolicy::InheritOrOverride(None),
-            false,
-            now,
-        )?;
+        let schedules = if let Some(ref inputs) = req.schedules {
+            validate_and_resolve_schedule_entries(inputs, &[], now)?
+        } else {
+            let parsed_incoming_tz =
+                parse_incoming_schedule_timezone(req.schedule_timezone.map(Some))?;
+            let parsed_incoming_cron = parse_incoming_schedule_cron(req.schedule_cron.map(Some))?;
+            let resolved_schedule = resolve_pipeline_schedule(
+                None,
+                parsed_incoming_cron,
+                parsed_incoming_tz,
+                ScheduleEnablePolicy::InheritOrOverride(None),
+                false,
+                now,
+            )?;
+            resolved_schedule
+                .cron
+                .as_ref()
+                .map_or_else(Vec::new, |cron| {
+                    vec![PipelineScheduleEntry {
+                        id: Uuid::new_v4(),
+                        label: None,
+                        cron: cron.clone(),
+                        timezone: resolved_schedule.timezone.clone(),
+                        enabled: resolved_schedule.enabled,
+                        next_run_at: resolved_schedule.next_run_at,
+                        last_scheduled_at: None,
+                    }]
+                })
+        };
         let pipeline = self
             .audited_write(|guard| {
                 let policy = guard.validate_pipeline_write_bindings(
@@ -16602,21 +16795,6 @@ impl MetadataStore for InMemoryStore {
                 let (assigned_tag_ids, resolved_tags) =
                     validate_and_resolve_pipeline_tags(guard, &req.tag_ids)?;
 
-                let schedules = resolved_schedule
-                    .cron
-                    .as_ref()
-                    .map_or_else(Vec::new, |cron| {
-                        vec![PipelineScheduleEntry {
-                            id: Uuid::new_v4(),
-                            label: None,
-                            cron: cron.clone(),
-                            timezone: resolved_schedule.timezone.clone(),
-                            enabled: resolved_schedule.enabled,
-                            next_run_at: resolved_schedule.next_run_at,
-                            last_scheduled_at: None,
-                        }]
-                    });
-
                 let mut pipeline = Pipeline {
                     id: Uuid::new_v4(),
                     name: req.name,
@@ -16631,10 +16809,10 @@ impl MetadataStore for InMemoryStore {
                     pending_freshness_discovery_job_id: None,
                     pending_freshness_scheduled_for: None,
                     pending_freshness_snapshot_at: None,
-                    schedule_cron: resolved_schedule.cron,
-                    schedule_timezone: resolved_schedule.timezone,
-                    schedule_enabled: resolved_schedule.enabled,
-                    next_run_at: resolved_schedule.next_run_at,
+                    schedule_cron: None,
+                    schedule_timezone: None,
+                    schedule_enabled: false,
+                    next_run_at: None,
                     last_scheduled_at: None,
                     schedules,
                     consecutive_failures: 0,
@@ -18306,129 +18484,122 @@ impl MetadataStore for InMemoryStore {
 
         let mut outcomes = Vec::with_capacity(deferred_ready_ids.len() + due_ids.len());
 
-        for pipeline_id in deferred_ready_ids {
-            let audit_permit = self.reserve_audit_slot().await?;
-            let maybe_outcome = {
+        self.resolve_deferred_pipeline_ids(&deferred_ready_ids, now, &mut outcomes)
+            .await?;
+
+        // Kept outside `audited_write*`: commits due pipelines in bounded chunks under one
+        // store write lock per chunk with pre-reserved audit permits, then awaits the batch
+        // of signed audit entries after releasing the write lock.
+        for chunk in due_ids.chunks(SCHEDULED_COMMIT_BATCH_SIZE) {
+            let mut audit_permits = self.reserve_audit_slots(chunk.len()).await?;
+            let (pending_chunk, chunk_err) = {
                 let mut guard = self.write()?;
-                guard.resolve_deferred_pipeline_locked(pipeline_id, now, audit_permit)?
-            };
-            if let Some((outcome, audit_rx)) = maybe_outcome {
-                await_audit_entry(audit_rx).await?;
-                outcomes.push(outcome);
-            }
-        }
+                let mut pending = Vec::with_capacity(chunk.len());
+                let mut err_opt = None;
 
-        // Kept outside `audited_write*`: loops over due pipelines with per-iteration
-        // permit reservation and delegates skip/deferral event enqueuing to
-        // `StoreInner::skip_scheduled_pipeline` and `StoreInner::defer_scheduled_pipeline_for_discovery`.
-        for pipeline_id in due_ids {
-            let audit_permit = self.reserve_audit_slot().await?;
-            let maybe_outcome = {
-                let mut guard = self.write()?;
-                let Some(pipeline_snapshot) = guard.pipelines.get(&pipeline_id).cloned() else {
-                    continue;
-                };
-                if !pipeline_snapshot.schedule_enabled
-                    || pipeline_snapshot
-                        .pending_freshness_discovery_job_id
-                        .is_some()
-                {
-                    continue;
-                }
-                let Some(scheduled_for) = pipeline_snapshot.next_run_at else {
-                    continue;
-                };
-                if scheduled_for > now {
-                    continue;
-                }
-                let Some(advanced) = advance_due_schedule_entries(&pipeline_snapshot, now)? else {
-                    continue;
-                };
-                if advanced.due_indices.is_empty() {
-                    // All due entries were unparseable and disabled.
-                    guard.mutate_pipeline(pipeline_id, |p| {
-                        p.schedules = advanced.updated_schedules;
-                        sync_pipeline_schedule_projections(p);
-                    });
-                    continue;
-                }
-                let scheduled_for = advanced.earliest_due;
-                let updated_schedules = advanced.updated_schedules;
-                let due_indices = advanced.due_indices;
-                let next_slot = advanced.next_pipeline_slot;
+                // Kept outside `audited_write*`: commits due pipelines in bounded chunks with
+                // pre-reserved permits and delegates skip/deferral event enqueuing to
+                // `StoreInner::skip_scheduled_pipeline` and `StoreInner::defer_scheduled_pipeline_for_discovery`.
+                for &pipeline_id in chunk {
+                    let audit_permit = match audit_permits.take_slot() {
+                        Ok(slot) => slot,
+                        Err(err) => {
+                            err_opt = Some(err);
+                            break;
+                        }
+                    };
+                    let Some(pipeline_snapshot) = guard.pipelines.get(&pipeline_id).cloned() else {
+                        continue;
+                    };
+                    if !pipeline_snapshot.schedule_enabled
+                        || pipeline_snapshot
+                            .pending_freshness_discovery_job_id
+                            .is_some()
+                    {
+                        continue;
+                    }
+                    let Some(scheduled_for) = pipeline_snapshot.next_run_at else {
+                        continue;
+                    };
+                    if scheduled_for > now {
+                        continue;
+                    }
+                    let advanced = match advance_due_schedule_entries(&pipeline_snapshot, now) {
+                        Ok(Some(advanced)) => advanced,
+                        Ok(None) => continue,
+                        Err(err) => {
+                            err_opt = Some(err);
+                            break;
+                        }
+                    };
+                    if advanced.due_indices.is_empty() {
+                        // All due entries were unparseable and disabled.
+                        guard.mutate_pipeline(pipeline_id, |p| {
+                            p.schedules = advanced.updated_schedules;
+                            sync_pipeline_schedule_projections(p);
+                        });
+                        continue;
+                    }
+                    let scheduled_for = advanced.earliest_due;
+                    let updated_schedules = advanced.updated_schedules;
+                    let due_indices = advanced.due_indices;
+                    let next_slot = advanced.next_pipeline_slot;
 
-                // Governance check: bound policy must be active (not archived) and version Approved.
-                let policy_approved = guard.resolve_approved_policy_version(&pipeline_snapshot);
+                    // Governance check: bound policy must be active (not archived) and version Approved.
+                    let policy_approved = guard.resolve_approved_policy_version(&pipeline_snapshot);
 
-                if let Some(pv) = policy_approved {
-                    // Overlap protection: skip if any run for this pipeline is planned/running/committing.
-                    let active_run_id = guard
-                        .find_blocking_active_run(pipeline_id)
-                        .map(|run| run.id);
+                    let maybe_outcome = if let Some(pv) = policy_approved {
+                        // Overlap protection: skip if any run for this pipeline is planned/running/committing.
+                        let active_run_id = guard
+                            .find_blocking_active_run(pipeline_id)
+                            .map(|run| run.id);
 
-                    if let Some(active_id) = active_run_id {
-                        guard.skip_scheduled_pipeline(
-                            pipeline_id,
-                            scheduled_for,
-                            updated_schedules,
-                            next_slot,
-                            ScheduledSkipReason::ActiveRunOverlap {
-                                active_run_id: active_id,
-                            },
-                            audit_permit,
-                        )
-                    } else {
-                        let latest_snapshot = guard
-                            .latest_snapshot_id_for_connection(pipeline_snapshot.connection_id)
-                            .and_then(|sid| guard.snapshots.get(&sid))
-                            .cloned();
+                        if let Some(active_id) = active_run_id {
+                            guard.skip_scheduled_pipeline(
+                                pipeline_id,
+                                scheduled_for,
+                                updated_schedules,
+                                next_slot,
+                                ScheduledSkipReason::ActiveRunOverlap {
+                                    active_run_id: active_id,
+                                },
+                                audit_permit,
+                            )
+                        } else {
+                            let latest_snapshot = guard
+                                .latest_snapshot_id_for_connection(pipeline_snapshot.connection_id)
+                                .and_then(|sid| guard.snapshots.get(&sid))
+                                .cloned();
 
-                        let needs_freshness_discovery = pipeline_snapshot
-                            .pre_run_freshness_check_enabled
-                            && !latest_snapshot.as_ref().is_some_and(|snap| {
-                                now.duration_since(snap.discovered_at)
-                                    <= SignedDuration::from_secs(i64::from(
-                                        pipeline_snapshot.pre_run_freshness_limit_secs,
-                                    ))
-                            });
+                            let needs_freshness_discovery = pipeline_snapshot
+                                .pre_run_freshness_check_enabled
+                                && !latest_snapshot.as_ref().is_some_and(|snap| {
+                                    now.duration_since(snap.discovered_at)
+                                        <= SignedDuration::from_secs(i64::from(
+                                            pipeline_snapshot.pre_run_freshness_limit_secs,
+                                        ))
+                                });
 
-                        if needs_freshness_discovery {
-                            let _ = guard.reap_expired_pending_discovery_jobs(now);
-                            let existing_active_job = guard
-                                .active_discovery_by_connection
-                                .get(&pipeline_snapshot.connection_id)
-                                .copied()
-                                .and_then(|jid| guard.discovery_jobs.get(&jid).cloned());
+                            if needs_freshness_discovery {
+                                let _ = guard.reap_expired_pending_discovery_jobs(now);
+                                let existing_active_job = guard
+                                    .active_discovery_by_connection
+                                    .get(&pipeline_snapshot.connection_id)
+                                    .copied()
+                                    .and_then(|jid| guard.discovery_jobs.get(&jid).cloned());
 
-                            if let Some(existing_job) = existing_active_job {
-                                guard.defer_scheduled_pipeline_for_discovery(
-                                    &pipeline_snapshot,
-                                    existing_job,
-                                    scheduled_for,
-                                    latest_snapshot.as_ref().map(|s| s.discovered_at),
-                                    false,
-                                    audit_permit,
-                                )
-                            } else if guard.active_discovery_by_connection.len()
-                                >= MAX_ACTIVE_DISCOVERY_JOBS
-                            {
-                                guard.skip_scheduled_pipeline(
-                                    pipeline_id,
-                                    scheduled_for,
-                                    updated_schedules,
-                                    next_slot,
-                                    ScheduledSkipReason::DiscoveryQueueFull,
-                                    audit_permit,
-                                )
-                            } else {
-                                let mut capacity_ok = true;
-                                while guard.discovery_jobs.len() >= MAX_DISCOVERY_JOBS {
-                                    if !guard.evict_oldest_terminal_discovery_job() {
-                                        capacity_ok = false;
-                                        break;
-                                    }
-                                }
-                                if !capacity_ok {
+                                if let Some(existing_job) = existing_active_job {
+                                    guard.defer_scheduled_pipeline_for_discovery(
+                                        &pipeline_snapshot,
+                                        existing_job,
+                                        scheduled_for,
+                                        latest_snapshot.as_ref().map(|s| s.discovered_at),
+                                        false,
+                                        audit_permit,
+                                    )
+                                } else if guard.active_discovery_by_connection.len()
+                                    >= MAX_ACTIVE_DISCOVERY_JOBS
+                                {
                                     guard.skip_scheduled_pipeline(
                                         pipeline_id,
                                         scheduled_for,
@@ -18438,79 +18609,110 @@ impl MetadataStore for InMemoryStore {
                                         audit_permit,
                                     )
                                 } else {
-                                    let job = DiscoveryJob {
-                                        id: Uuid::new_v4(),
-                                        connection_id: pipeline_snapshot.connection_id,
-                                        status: DiscoveryJobStatus::Pending,
-                                        trigger_source: DiscoveryJobTrigger::Scheduler,
-                                        requested_by: None,
-                                        lease_owner: None,
-                                        lease_expires_at: None,
-                                        snapshot_id: None,
-                                        tables_discovered: 0,
-                                        suggestions_registered: 0,
-                                        error_detail: None,
-                                        created_at: now,
-                                        started_at: None,
-                                        finished_at: None,
-                                    };
-                                    guard.insert_pending_discovery_job(job.clone());
-                                    guard.defer_scheduled_pipeline_for_discovery(
-                                        &pipeline_snapshot,
-                                        job,
+                                    let mut capacity_ok = true;
+                                    while guard.discovery_jobs.len() >= MAX_DISCOVERY_JOBS {
+                                        if !guard.evict_oldest_terminal_discovery_job() {
+                                            capacity_ok = false;
+                                            break;
+                                        }
+                                    }
+                                    if !capacity_ok {
+                                        guard.skip_scheduled_pipeline(
+                                            pipeline_id,
+                                            scheduled_for,
+                                            updated_schedules,
+                                            next_slot,
+                                            ScheduledSkipReason::DiscoveryQueueFull,
+                                            audit_permit,
+                                        )
+                                    } else {
+                                        let job = DiscoveryJob {
+                                            id: Uuid::new_v4(),
+                                            connection_id: pipeline_snapshot.connection_id,
+                                            status: DiscoveryJobStatus::Pending,
+                                            trigger_source: DiscoveryJobTrigger::Scheduler,
+                                            requested_by: None,
+                                            lease_owner: None,
+                                            lease_expires_at: None,
+                                            snapshot_id: None,
+                                            tables_discovered: 0,
+                                            suggestions_registered: 0,
+                                            error_detail: None,
+                                            created_at: now,
+                                            started_at: None,
+                                            finished_at: None,
+                                        };
+                                        guard.insert_pending_discovery_job(job.clone());
+                                        guard.defer_scheduled_pipeline_for_discovery(
+                                            &pipeline_snapshot,
+                                            job,
+                                            scheduled_for,
+                                            latest_snapshot.as_ref().map(|s| s.discovered_at),
+                                            true,
+                                            audit_permit,
+                                        )
+                                    }
+                                }
+                            } else {
+                                let blocking_drift_ids =
+                                    guard.blocking_schema_change_ids(&pipeline_snapshot, &pv);
+                                if !blocking_drift_ids.is_empty() {
+                                    guard.skip_scheduled_pipeline(
+                                        pipeline_id,
                                         scheduled_for,
-                                        latest_snapshot.as_ref().map(|s| s.discovered_at),
-                                        true,
+                                        updated_schedules,
+                                        next_slot,
+                                        ScheduledSkipReason::SchemaDriftBlocked {
+                                            drift_policy: pipeline_snapshot.drift_policy,
+                                            blocking_schema_change_ids: blocking_drift_ids,
+                                        },
                                         audit_permit,
                                     )
+                                } else {
+                                    match guard.start_scheduled_run_for_pipeline(
+                                        pipeline_id,
+                                        &pipeline_snapshot,
+                                        &pv,
+                                        scheduled_for,
+                                        updated_schedules,
+                                        &due_indices,
+                                        next_slot,
+                                        now,
+                                        latest_snapshot.map(|s| s.id),
+                                        audit_permit,
+                                    ) {
+                                        Ok(outcome) => outcome,
+                                        Err(err) => {
+                                            err_opt = Some(err);
+                                            break;
+                                        }
+                                    }
                                 }
                             }
-                        } else {
-                            let blocking_drift_ids =
-                                guard.blocking_schema_change_ids(&pipeline_snapshot, &pv);
-                            if !blocking_drift_ids.is_empty() {
-                                guard.skip_scheduled_pipeline(
-                                    pipeline_id,
-                                    scheduled_for,
-                                    updated_schedules,
-                                    next_slot,
-                                    ScheduledSkipReason::SchemaDriftBlocked {
-                                        drift_policy: pipeline_snapshot.drift_policy,
-                                        blocking_schema_change_ids: blocking_drift_ids,
-                                    },
-                                    audit_permit,
-                                )
-                            } else {
-                                guard.start_scheduled_run_for_pipeline(
-                                    pipeline_id,
-                                    &pipeline_snapshot,
-                                    &pv,
-                                    scheduled_for,
-                                    updated_schedules,
-                                    &due_indices,
-                                    next_slot,
-                                    now,
-                                    latest_snapshot.map(|s| s.id),
-                                    audit_permit,
-                                )?
-                            }
                         }
+                    } else {
+                        guard.skip_scheduled_pipeline(
+                            pipeline_id,
+                            scheduled_for,
+                            updated_schedules,
+                            next_slot,
+                            ScheduledSkipReason::PolicyNotApproved,
+                            audit_permit,
+                        )
+                    };
+
+                    if let Some(item) = maybe_outcome {
+                        pending.push(item);
                     }
-                } else {
-                    guard.skip_scheduled_pipeline(
-                        pipeline_id,
-                        scheduled_for,
-                        updated_schedules,
-                        next_slot,
-                        ScheduledSkipReason::PolicyNotApproved,
-                        audit_permit,
-                    )
                 }
+
+                (pending, err_opt)
             };
 
-            if let Some((outcome, audit_rx)) = maybe_outcome {
-                await_audit_entry(audit_rx).await?;
-                outcomes.push(outcome);
+            drop(audit_permits);
+            await_audit_batch(pending_chunk, &mut outcomes).await?;
+            if let Some(err) = chunk_err {
+                return Err(err);
             }
         }
 
@@ -18544,17 +18746,8 @@ impl MetadataStore for InMemoryStore {
         };
 
         let mut outcomes = Vec::with_capacity(waiting_ids.len());
-        for pipeline_id in waiting_ids {
-            let audit_permit = self.reserve_audit_slot().await?;
-            let maybe_outcome = {
-                let mut guard = self.write()?;
-                guard.resolve_deferred_pipeline_locked(pipeline_id, now, audit_permit)?
-            };
-            if let Some((outcome, audit_rx)) = maybe_outcome {
-                await_audit_entry(audit_rx).await?;
-                outcomes.push(outcome);
-            }
-        }
+        self.resolve_deferred_pipeline_ids(&waiting_ids, now, &mut outcomes)
+            .await?;
 
         Ok(outcomes)
     }
@@ -25787,6 +25980,7 @@ mod tests {
                     pre_run_freshness_limit_secs: None,
                     schedule_cron: None,
                     schedule_timezone: None,
+                    schedules: None,
                     post_job_scripts: Vec::new(),
                     retry_max_attempts: None,
                     retry_initial_delay_secs: None,
@@ -27577,6 +27771,7 @@ mod tests {
                     pre_run_freshness_limit_secs: None,
                     schedule_cron: None,
                     schedule_timezone: None,
+                    schedules: None,
                     post_job_scripts: Vec::new(),
                     retry_max_attempts: None,
                     retry_initial_delay_secs: None,
@@ -27655,6 +27850,7 @@ mod tests {
                     pre_run_freshness_limit_secs: None,
                     schedule_cron: None,
                     schedule_timezone: None,
+                    schedules: None,
                     post_job_scripts: Vec::new(),
                     retry_max_attempts: None,
                     retry_initial_delay_secs: None,
@@ -28808,6 +29004,7 @@ mod tests {
                     pre_run_freshness_limit_secs: None,
                     schedule_cron: None,
                     schedule_timezone: None,
+                    schedules: None,
                     post_job_scripts: Vec::new(),
                     retry_max_attempts: None,
                     retry_initial_delay_secs: None,
@@ -33869,6 +34066,7 @@ mod tests {
                     pre_run_freshness_limit_secs: None,
                     schedule_cron: None,
                     schedule_timezone: None,
+                    schedules: None,
                     post_job_scripts: Vec::new(),
                     retry_max_attempts: None,
                     retry_initial_delay_secs: None,
@@ -36334,6 +36532,7 @@ mod tests {
                     pre_run_freshness_limit_secs: None,
                     schedule_cron: None,
                     schedule_timezone: None,
+                    schedules: None,
                     post_job_scripts: Vec::new(),
                     retry_max_attempts: None,
                     retry_initial_delay_secs: None,
@@ -37554,6 +37753,7 @@ mod tests {
                     target_mode: TargetMode::Lake,
                     schedule_cron: None,
                     schedule_timezone: None,
+                    schedules: None,
                     drift_policy: Some(DriftPolicy::BlockBreaking),
                     pre_run_freshness_check_enabled: None,
                     pre_run_freshness_limit_secs: None,
@@ -37690,6 +37890,369 @@ mod tests {
             approve_elapsed,
             disc_elapsed,
         );
+    }
+
+    #[tokio::test]
+    async fn get_schema_changes_summary_tracks_insert_resolve_snapshot_cleanup_and_delete() {
+        let store = InMemoryStore::new();
+        let steward = mk_fast_user(&store, "sum-steward", vec![Role::DataSteward]).await;
+        let op = mk_fast_user(&store, "sum-op", vec![Role::Operator]).await;
+
+        let conn_a = mk_discovery_connection(&store, &op, "summary-conn-a").await;
+        let conn_b = mk_discovery_connection(&store, &op, "summary-conn-b").await;
+
+        // Initially zero globally and per connection.
+        assert_eq!(
+            store
+                .get_schema_changes_summary(SchemaChangesSummaryParams::default())
+                .await
+                .expect("initial global summary"),
+            SchemaChangesSummary {
+                unresolved_count: 0,
+                unresolved_breaking_count: 0,
+            }
+        );
+        assert_eq!(
+            store
+                .get_schema_changes_summary(SchemaChangesSummaryParams {
+                    connection_id: Some(Uuid::new_v4()),
+                })
+                .await
+                .expect("unknown connection summary"),
+            SchemaChangesSummary {
+                unresolved_count: 0,
+                unresolved_breaking_count: 0,
+            }
+        );
+
+        let snap_a1 = store
+            .register_snapshot(conn_a.id, "a-snap-1.bak".to_owned(), None, None, vec![])
+            .await
+            .expect("snap_a1");
+        let snap_b1 = store
+            .register_snapshot(conn_b.id, "b-snap-1.bak".to_owned(), None, None, vec![])
+            .await
+            .expect("snap_b1");
+
+        let now = Timestamp::now();
+        let make_change = |conn_id: Uuid,
+                           snap_id: Uuid,
+                           col: &str,
+                           severity: SchemaChangeSeverity,
+                           status: SchemaChangeStatus| SchemaChange {
+            id: Uuid::new_v4(),
+            connection_id: conn_id,
+            previous_snapshot_id: snap_id,
+            snapshot_id: snap_id,
+            schema_name: "dbo".to_owned(),
+            table_name: "patients".to_owned(),
+            column_name: Some(col.to_owned()),
+            change_kind: if severity == SchemaChangeSeverity::Breaking {
+                SchemaChangeKind::ColumnRemoved
+            } else {
+                SchemaChangeKind::ColumnAdded
+            },
+            severity,
+            status,
+            previous_native_type: Some("varchar(64)".to_owned()),
+            new_native_type: None,
+            previous_logical_type: Some("string".to_owned()),
+            new_logical_type: None,
+            previous_nullable: Some(true),
+            new_nullable: None,
+            previous_is_primary_key: Some(false),
+            new_is_primary_key: None,
+            details: format!("Synthetic change for {col}"),
+            affected_policy_ids: Vec::new(),
+            affected_policies: Vec::new(),
+            detected_at: now,
+            resolved_by: None,
+            resolved_at: None,
+            resolution_note: None,
+        };
+
+        let a_breaking = make_change(
+            conn_a.id,
+            snap_a1.id,
+            "col_a_break",
+            SchemaChangeSeverity::Breaking,
+            SchemaChangeStatus::Unresolved,
+        );
+        let a_non_breaking = make_change(
+            conn_a.id,
+            snap_a1.id,
+            "col_a_nonbreak",
+            SchemaChangeSeverity::NonBreaking,
+            SchemaChangeStatus::Unresolved,
+        );
+        let a_already_resolved = make_change(
+            conn_a.id,
+            snap_a1.id,
+            "col_a_done",
+            SchemaChangeSeverity::Breaking,
+            SchemaChangeStatus::Resolved,
+        );
+        let b_breaking = make_change(
+            conn_b.id,
+            snap_b1.id,
+            "col_b_break",
+            SchemaChangeSeverity::Breaking,
+            SchemaChangeStatus::Unresolved,
+        );
+
+        {
+            let mut guard = store.write().expect("write");
+            guard.insert_schema_change(a_breaking.clone());
+            guard.insert_schema_change(a_non_breaking.clone());
+            guard.insert_schema_change(a_already_resolved.clone());
+            guard.insert_schema_change(b_breaking.clone());
+        }
+
+        // Verify global and per-connection counts after insert.
+        assert_eq!(
+            store
+                .get_schema_changes_summary(SchemaChangesSummaryParams::default())
+                .await
+                .expect("global summary after insert"),
+            SchemaChangesSummary {
+                unresolved_count: 3,
+                unresolved_breaking_count: 2,
+            }
+        );
+        assert_eq!(
+            store
+                .get_schema_changes_summary(SchemaChangesSummaryParams {
+                    connection_id: Some(conn_a.id),
+                })
+                .await
+                .expect("conn_a summary after insert"),
+            SchemaChangesSummary {
+                unresolved_count: 2,
+                unresolved_breaking_count: 1,
+            }
+        );
+        assert_eq!(
+            store
+                .get_schema_changes_summary(SchemaChangesSummaryParams {
+                    connection_id: Some(conn_b.id),
+                })
+                .await
+                .expect("conn_b summary after insert"),
+            SchemaChangesSummary {
+                unresolved_count: 1,
+                unresolved_breaking_count: 1,
+            }
+        );
+
+        // Resolving a breaking change on conn_a decrements both unresolved and breaking counts.
+        store
+            .resolve_schema_change(
+                &steward,
+                a_breaking.id,
+                ResolveSchemaChangeRequest {
+                    status: SchemaChangeStatus::Resolved,
+                    note: Some("Triaged".to_owned()),
+                },
+            )
+            .await
+            .expect("resolve a_breaking");
+        assert_eq!(
+            store
+                .get_schema_changes_summary(SchemaChangesSummaryParams {
+                    connection_id: Some(conn_a.id),
+                })
+                .await
+                .expect("conn_a summary after resolve"),
+            SchemaChangesSummary {
+                unresolved_count: 1,
+                unresolved_breaking_count: 0,
+            }
+        );
+        assert_eq!(
+            store
+                .get_schema_changes_summary(SchemaChangesSummaryParams::default())
+                .await
+                .expect("global summary after resolve"),
+            SchemaChangesSummary {
+                unresolved_count: 2,
+                unresolved_breaking_count: 1,
+            }
+        );
+
+        // Acknowledging the remaining unresolved change on conn_a brings conn_a to zero.
+        store
+            .resolve_schema_change(
+                &steward,
+                a_non_breaking.id,
+                ResolveSchemaChangeRequest {
+                    status: SchemaChangeStatus::Acknowledged,
+                    note: Some("Acknowledged".to_owned()),
+                },
+            )
+            .await
+            .expect("acknowledge a_non_breaking");
+        assert_eq!(
+            store
+                .get_schema_changes_summary(SchemaChangesSummaryParams {
+                    connection_id: Some(conn_a.id),
+                })
+                .await
+                .expect("conn_a summary after acknowledge"),
+            SchemaChangesSummary {
+                unresolved_count: 0,
+                unresolved_breaking_count: 0,
+            }
+        );
+        assert_eq!(
+            store
+                .get_schema_changes_summary(SchemaChangesSummaryParams::default())
+                .await
+                .expect("global summary after acknowledge"),
+            SchemaChangesSummary {
+                unresolved_count: 1,
+                unresolved_breaking_count: 1,
+            }
+        );
+
+        // Connection schema-change cleanup clears conn_b's unresolved changes from the summary.
+        {
+            let mut guard = store.write().expect("write cleanup");
+            guard.remove_schema_changes_for_connection(conn_b.id);
+        }
+        assert_eq!(
+            store
+                .get_schema_changes_summary(SchemaChangesSummaryParams::default())
+                .await
+                .expect("global summary after connection cleanup"),
+            SchemaChangesSummary {
+                unresolved_count: 0,
+                unresolved_breaking_count: 0,
+            }
+        );
+        assert_schema_change_indexes_consistent(&store);
+    }
+
+    #[tokio::test]
+    async fn get_schema_changes_summary_benchmark_vs_list_at_150_unresolved() {
+        let store = InMemoryStore::new();
+        let op = mk_fast_user(&store, "bench-op", vec![Role::Operator]).await;
+        let conn = mk_discovery_connection(&store, &op, "summary-bench-conn").await;
+        let snap = store
+            .register_snapshot(conn.id, "summary-bench.bak".to_owned(), None, None, vec![])
+            .await
+            .expect("snap");
+
+        let now = Timestamp::now();
+        {
+            let mut guard = store.write().expect("write");
+            // Seed 1,000 historical resolved changes + 150 unresolved changes (60 breaking).
+            for i in 0..1_150usize {
+                let is_unresolved = i < 150;
+                let is_breaking = i < 60;
+                guard.insert_schema_change(SchemaChange {
+                    id: Uuid::new_v4(),
+                    connection_id: conn.id,
+                    previous_snapshot_id: snap.id,
+                    snapshot_id: snap.id,
+                    schema_name: "dbo".to_owned(),
+                    table_name: format!("bench_table_{:02}", i % 25),
+                    column_name: Some(format!("bench_col_{i:04}")),
+                    change_kind: if is_breaking {
+                        SchemaChangeKind::ColumnRemoved
+                    } else {
+                        SchemaChangeKind::ColumnAdded
+                    },
+                    severity: if is_breaking {
+                        SchemaChangeSeverity::Breaking
+                    } else {
+                        SchemaChangeSeverity::NonBreaking
+                    },
+                    status: if is_unresolved {
+                        SchemaChangeStatus::Unresolved
+                    } else {
+                        SchemaChangeStatus::Resolved
+                    },
+                    previous_native_type: Some("nvarchar(255)".to_owned()),
+                    new_native_type: Some("nvarchar(512)".to_owned()),
+                    previous_logical_type: Some("string".to_owned()),
+                    new_logical_type: Some("string".to_owned()),
+                    previous_nullable: Some(true),
+                    new_nullable: Some(false),
+                    previous_is_primary_key: Some(false),
+                    new_is_primary_key: Some(false),
+                    details: format!(
+                        "Synthetic drift record #{i} describing structural metadata change"
+                    ),
+                    affected_policy_ids: Vec::new(),
+                    affected_policies: Vec::new(),
+                    detected_at: now,
+                    resolved_by: None,
+                    resolved_at: None,
+                    resolution_note: None,
+                });
+            }
+        }
+
+        // Before: full list fetch (default limit 100) + JSON serialization.
+        let mut list_samples = Vec::with_capacity(50);
+        let mut list_json_bytes = 0usize;
+        for _ in 0..50 {
+            let start = std::time::Instant::now();
+            let list = store
+                .list_schema_changes(SchemaChangeListParams {
+                    status: Some(SchemaChangeStatus::Unresolved),
+                    ..Default::default()
+                })
+                .await
+                .expect("list unresolved");
+            let bytes = serde_json::to_vec(&list).expect("serialize list");
+            list_samples.push(start.elapsed());
+            list_json_bytes = bytes.len();
+            assert_eq!(list.len(), DEFAULT_SCHEMA_CHANGES_PAGE_LIMIT);
+        }
+        list_samples.sort();
+        let list_p50 = list_samples[25];
+
+        // After: lightweight summary fetch + JSON serialization.
+        let mut summary_samples = Vec::with_capacity(50);
+        let mut summary_json_bytes = 0usize;
+        for _ in 0..50 {
+            let start = std::time::Instant::now();
+            let summary = store
+                .get_schema_changes_summary(SchemaChangesSummaryParams::default())
+                .await
+                .expect("summary unresolved");
+            let bytes = serde_json::to_vec(&summary).expect("serialize summary");
+            summary_samples.push(start.elapsed());
+            summary_json_bytes = bytes.len();
+            assert_eq!(
+                summary,
+                SchemaChangesSummary {
+                    unresolved_count: 150,
+                    unresolved_breaking_count: 60,
+                }
+            );
+        }
+        summary_samples.sort();
+        let summary_p50 = summary_samples[25];
+
+        eprintln!(
+            "[schema_changes_summary_benchmark] 150_unresolved + 1000_resolved: list_p50={list_p50:?} ({list_json_bytes} B) vs summary_p50={summary_p50:?} ({summary_json_bytes} B)"
+        );
+
+        assert!(
+            summary_json_bytes < 100,
+            "summary JSON should be tiny, got {summary_json_bytes} bytes"
+        );
+        assert!(
+            list_json_bytes > summary_json_bytes * 100,
+            "expected list JSON ({list_json_bytes} B) to be >100x larger than summary JSON ({summary_json_bytes} B)"
+        );
+        assert!(
+            summary_p50 < list_p50,
+            "expected summary_p50 ({summary_p50:?}) to be faster than list_p50 ({list_p50:?})"
+        );
+        assert_schema_change_indexes_consistent(&store);
     }
 
     #[test]
@@ -42924,6 +43487,7 @@ mod tests {
                     pre_run_freshness_limit_secs: None,
                     schedule_cron: None,
                     schedule_timezone: None,
+                    schedules: None,
                     retry_max_attempts: None,
                     retry_initial_delay_secs: None,
                     retry_max_delay_secs: None,
@@ -43280,6 +43844,7 @@ mod tests {
                         pre_run_freshness_limit_secs: None,
                         schedule_cron: None,
                         schedule_timezone: None,
+                        schedules: None,
                         retry_max_attempts: None,
                         retry_initial_delay_secs: None,
                         retry_max_delay_secs: None,
@@ -43326,6 +43891,7 @@ mod tests {
                     pre_run_freshness_limit_secs: None,
                     schedule_cron: None,
                     schedule_timezone: None,
+                    schedules: None,
                     retry_max_attempts: None,
                     retry_initial_delay_secs: None,
                     retry_max_delay_secs: None,
@@ -44241,6 +44807,7 @@ mod tests {
                         target_mode: TargetMode::Lake,
                         schedule_cron: None,
                         schedule_timezone: None,
+                        schedules: None,
                         drift_policy: Some(drift_policy),
                         pre_run_freshness_check_enabled: None,
                         pre_run_freshness_limit_secs: None,
@@ -44365,6 +44932,7 @@ mod tests {
                     target_mode: TargetMode::Lake,
                     schedule_cron: None,
                     schedule_timezone: None,
+                    schedules: None,
                     drift_policy: Some(DriftPolicy::BlockBreaking),
                     pre_run_freshness_check_enabled: None,
                     pre_run_freshness_limit_secs: None,
@@ -44628,6 +45196,7 @@ mod tests {
                     target_mode: TargetMode::Lake,
                     schedule_cron: None,
                     schedule_timezone: None,
+                    schedules: None,
                     drift_policy: Some(DriftPolicy::BlockBreaking),
                     pre_run_freshness_check_enabled: None,
                     pre_run_freshness_limit_secs: None,
@@ -44656,6 +45225,7 @@ mod tests {
                     target_mode: TargetMode::Lake,
                     schedule_cron: None,
                     schedule_timezone: None,
+                    schedules: None,
                     drift_policy: Some(DriftPolicy::BlockBreaking),
                     pre_run_freshness_check_enabled: None,
                     pre_run_freshness_limit_secs: None,
@@ -46694,6 +47264,7 @@ mod tests {
                     pre_run_freshness_limit_secs: None,
                     schedule_cron: None,
                     schedule_timezone: None,
+                    schedules: None,
                     retry_max_attempts: None,
                     retry_initial_delay_secs: None,
                     retry_max_delay_secs: None,
@@ -47041,6 +47612,7 @@ mod tests {
                     pre_run_freshness_limit_secs: None,
                     schedule_cron: None,
                     schedule_timezone: None,
+                    schedules: None,
                     retry_max_attempts: None,
                     retry_initial_delay_secs: None,
                     retry_max_delay_secs: None,
@@ -48445,6 +49017,7 @@ mod tests {
                     pre_run_freshness_limit_secs: Some(60),
                     schedule_cron: Some("0 * * * *".to_owned()),
                     schedule_timezone: Some("UTC".to_owned()),
+                    schedules: None,
                     post_job_scripts: Vec::new(),
                     retry_max_attempts: Some(1),
                     retry_initial_delay_secs: None,
@@ -48918,6 +49491,7 @@ mod tests {
             pre_run_freshness_limit_secs: Some(60),
             schedule_cron: Some("0 * * * *".to_owned()),
             schedule_timezone: Some("UTC".to_owned()),
+            schedules: None,
             post_job_scripts: Vec::new(),
             retry_max_attempts: Some(1),
             retry_initial_delay_secs: None,
@@ -51097,6 +51671,7 @@ mod tests {
                     pre_run_freshness_limit_secs: None,
                     schedule_cron: None,
                     schedule_timezone: None,
+                    schedules: None,
                     post_job_scripts: Vec::new(),
                     retry_max_attempts: Some(4),
                     retry_initial_delay_secs: Some(1),
@@ -51852,6 +52427,7 @@ mod tests {
                     pre_run_freshness_limit_secs: None,
                     schedule_cron: None,
                     schedule_timezone: None,
+                    schedules: None,
                     post_job_scripts: Vec::new(),
                     retry_max_attempts: None,
                     retry_initial_delay_secs: None,
@@ -52964,6 +53540,153 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn create_pipeline_supports_multi_schedule_array_and_validation() {
+        let store = InMemoryStore::new();
+        let (op, base_pipeline) =
+            setup_lineage_test_pipeline(&store, simple_public_table_rules()).await;
+
+        let make_req = |name: &str, schedules: Option<Vec<PipelineScheduleEntryInput>>| {
+            CreatePipelineRequest {
+                name: name.to_owned(),
+                connection_id: base_pipeline.connection_id,
+                sink_id: base_pipeline.sink_id,
+                policy_id: base_pipeline.policy_id,
+                policy_version: base_pipeline.policy_version,
+                target_mode: TargetMode::Lake,
+                drift_policy: None,
+                pre_run_freshness_check_enabled: Some(false),
+                pre_run_freshness_limit_secs: None,
+                schedule_cron: None,
+                schedule_timezone: None,
+                schedules,
+                post_job_scripts: Vec::new(),
+                retry_max_attempts: None,
+                retry_initial_delay_secs: None,
+                retry_max_delay_secs: None,
+                retry_backoff_multiplier: None,
+                destination_namespace_mode: None,
+                destination_namespace_format: None,
+                destination_table_prefix: None,
+                tag_ids: Vec::new(),
+            }
+        };
+
+        // 1. Creating with multiple schedules persists labels, timezones, enabled flags, and earliest next_run_at.
+        let created = store
+            .create_pipeline(
+                &op,
+                make_req(
+                    "multi-create-pipe",
+                    Some(vec![
+                        PipelineScheduleEntryInput {
+                            id: None,
+                            label: Some("Weekday Daytime".to_owned()),
+                            cron: "*/15 * * * *".to_owned(),
+                            timezone: Some("America/New_York".to_owned()),
+                            enabled: true,
+                        },
+                        PipelineScheduleEntryInput {
+                            id: None,
+                            label: Some("Weekend Backfill".to_owned()),
+                            cron: "0 2 * * 6,0".to_owned(),
+                            timezone: Some("UTC".to_owned()),
+                            enabled: false,
+                        },
+                    ]),
+                ),
+            )
+            .await
+            .expect("create multi-schedule pipeline");
+        assert_eq!(created.schedules.len(), 2);
+        assert_eq!(
+            created.schedules[0].label.as_deref(),
+            Some("Weekday Daytime")
+        );
+        assert_eq!(created.schedules[0].cron, "*/15 * * * *");
+        assert_eq!(
+            created.schedules[0].timezone.as_deref(),
+            Some("America/New_York")
+        );
+        assert!(created.schedules[0].enabled);
+        assert!(created.schedules[0].next_run_at.is_some());
+        assert_eq!(
+            created.schedules[1].label.as_deref(),
+            Some("Weekend Backfill")
+        );
+        assert_eq!(created.schedules[1].cron, "0 2 * * 6,0");
+        assert_eq!(created.schedules[1].timezone.as_deref(), Some("UTC"));
+        assert!(!created.schedules[1].enabled);
+        assert!(created.schedules[1].next_run_at.is_none());
+        assert_eq!(created.schedule_cron.as_deref(), Some("*/15 * * * *"));
+        assert_eq!(
+            created.schedule_timezone.as_deref(),
+            Some("America/New_York")
+        );
+        assert!(created.schedule_enabled);
+        assert_eq!(created.next_run_at, created.schedules[0].next_run_at);
+
+        // 2. Explicit empty schedules array creates a manual-only pipeline.
+        let manual = store
+            .create_pipeline(&op, make_req("manual-empty-schedules", Some(Vec::new())))
+            .await
+            .expect("create manual pipeline with empty schedules");
+        assert!(manual.schedules.is_empty());
+        assert!(manual.schedule_cron.is_none());
+        assert!(!manual.schedule_enabled);
+        assert!(manual.next_run_at.is_none());
+
+        // 3. Duplicate (cron, timezone) pairs are rejected.
+        let dup_err = store
+            .create_pipeline(
+                &op,
+                make_req(
+                    "dup-schedules-pipe",
+                    Some(vec![
+                        PipelineScheduleEntryInput {
+                            id: None,
+                            label: Some("First".to_owned()),
+                            cron: "0 9 * * 1-5".to_owned(),
+                            timezone: Some("UTC".to_owned()),
+                            enabled: true,
+                        },
+                        PipelineScheduleEntryInput {
+                            id: None,
+                            label: Some("Second".to_owned()),
+                            cron: "0  9 * * 1-5".to_owned(),
+                            timezone: None,
+                            enabled: true,
+                        },
+                    ]),
+                ),
+            )
+            .await
+            .expect_err("duplicate schedule pair must be rejected");
+        assert!(
+            matches!(dup_err, ServerError::Validation(ref msg) if msg.contains("duplicate schedule")),
+            "expected duplicate validation error, got: {dup_err:?}"
+        );
+
+        // 4. More than 10 schedules are rejected.
+        let eleven: Vec<PipelineScheduleEntryInput> = (0..11)
+            .map(|i| PipelineScheduleEntryInput {
+                id: None,
+                label: Some(format!("S{i}")),
+                cron: format!("{i} * * * *"),
+                timezone: Some("UTC".to_owned()),
+                enabled: true,
+            })
+            .collect();
+        let cap_err = store
+            .create_pipeline(&op, make_req("too-many-schedules", Some(eleven)))
+            .await
+            .expect_err("more than 10 schedules must be rejected");
+        assert!(
+            matches!(cap_err, ServerError::Validation(ref msg) if msg.contains("at most 10")),
+            "expected max-schedules validation error, got: {cap_err:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn multi_schedule_crud_projections_and_validation() {
         let store = InMemoryStore::new();
         let (op, base_pipeline) =
@@ -52985,6 +53708,7 @@ mod tests {
                     pre_run_freshness_limit_secs: None,
                     schedule_cron: Some("0 2 * * *".to_owned()),
                     schedule_timezone: Some("UTC".to_owned()),
+                    schedules: None,
                     post_job_scripts: Vec::new(),
                     retry_max_attempts: None,
                     retry_initial_delay_secs: None,
@@ -54095,6 +54819,7 @@ mod tests {
                     pre_run_freshness_limit_secs: None,
                     schedule_cron: None,
                     schedule_timezone: None,
+                    schedules: None,
                     post_job_scripts: Vec::new(),
                     retry_max_attempts: None,
                     retry_initial_delay_secs: None,
@@ -54771,6 +55496,7 @@ mod tests {
                     pre_run_freshness_limit_secs: None,
                     schedule_cron: Some("0 0 * * 0".to_owned()),
                     schedule_timezone: Some("UTC".to_owned()),
+                    schedules: None,
                     post_job_scripts: Vec::new(),
                     retry_max_attempts: None,
                     retry_initial_delay_secs: None,
@@ -55730,6 +56456,7 @@ mod tests {
                     pre_run_freshness_limit_secs: None,
                     schedule_cron: None,
                     schedule_timezone: None,
+                    schedules: None,
                     post_job_scripts: Vec::new(),
                     retry_max_attempts: None,
                     retry_initial_delay_secs: None,
@@ -55895,6 +56622,833 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn evaluate_scheduled_pipelines_batches_write_locks_and_preserves_order_and_audit_chain()
+    {
+        let store = InMemoryStore::new();
+        let steward = mk_fast_user(&store, "batch-sched-steward", vec![Role::DataSteward]).await;
+        let approver = mk_fast_user(&store, "batch-sched-approver", vec![Role::Approver]).await;
+        let op = mk_fast_user(&store, "batch-sched-op", vec![Role::Operator]).await;
+
+        let conn = store
+            .create_connection(
+                &op,
+                CreateConnectionRequest {
+                    name: "batch-sched-src".to_owned(),
+                    kind: "mssql-bak".to_owned(),
+                    config: json!({}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                },
+            )
+            .await
+            .expect("create connection");
+        let sink = store
+            .create_sink(
+                &op,
+                CreateSinkRequest {
+                    name: "batch-sched-dst".to_owned(),
+                    kind: "iceberg".to_owned(),
+                    config: json!({}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                    object_store_url: Some("s3://bucket/batch-sched".to_owned()),
+                },
+            )
+            .await
+            .expect("create sink");
+
+        let policy_tables = vec![PolicyTableRule {
+            schema_name: "dbo".to_owned(),
+            table_name: "events".to_owned(),
+            mode: TableMode::DeIdentify,
+            entity_type: None,
+            entity_key_column: None,
+            columns: vec![PolicyColumnRule {
+                column: "id".to_owned(),
+                classification: Some(ClassificationLabel::Public),
+                action: ColumnAction::Keep,
+                entity_type: None,
+                key_name: None,
+                transform_params: None,
+                preset_id: None,
+                comment: None,
+            }],
+            rows: vec![],
+        }];
+
+        let approved_policy = store
+            .create_policy(
+                &steward,
+                CreatePolicyRequest {
+                    name: "batch-sched-approved".to_owned(),
+                    description: "approved policy".to_owned(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    environment: PolicyEnvironment::LowerEnv,
+                    target_mode: TargetMode::Lake,
+                },
+            )
+            .await
+            .expect("create approved policy");
+        let approved_pv = store
+            .create_policy_version(
+                &steward,
+                approved_policy.id,
+                CreatePolicyVersionRequest {
+                    definition: PolicyDefinition {
+                        tables: policy_tables.clone(),
+                        subsetting: None,
+                    },
+                },
+            )
+            .await
+            .expect("create approved pv");
+        store
+            .submit_policy_version(&steward, approved_policy.id, approved_pv.version)
+            .await
+            .expect("submit approved pv");
+        store
+            .approve_policy_version(
+                &approver,
+                approved_policy.id,
+                approved_pv.version,
+                ApprovalDecisionRequest {
+                    comment: "approved".to_owned(),
+                },
+            )
+            .await
+            .expect("approve pv");
+
+        let draft_policy = store
+            .create_policy(
+                &steward,
+                CreatePolicyRequest {
+                    name: "batch-sched-draft".to_owned(),
+                    description: "unapproved draft policy".to_owned(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    environment: PolicyEnvironment::LowerEnv,
+                    target_mode: TargetMode::Lake,
+                },
+            )
+            .await
+            .expect("create draft policy");
+        let draft_pv = store
+            .create_policy_version(
+                &steward,
+                draft_policy.id,
+                CreatePolicyVersionRequest {
+                    definition: PolicyDefinition {
+                        tables: policy_tables,
+                        subsetting: None,
+                    },
+                },
+            )
+            .await
+            .expect("create draft pv");
+        store
+            .submit_policy_version(&steward, draft_policy.id, draft_pv.version)
+            .await
+            .expect("submit draft pv");
+        store
+            .approve_policy_version(
+                &approver,
+                draft_policy.id,
+                draft_pv.version,
+                ApprovalDecisionRequest {
+                    comment: "temporarily approved before pipeline creation".to_owned(),
+                },
+            )
+            .await
+            .expect("approve draft pv");
+
+        let create_pipe =
+            |name: String, policy_id: Uuid, policy_version: u32, freshness_enabled: bool| {
+                CreatePipelineRequest {
+                    name,
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    policy_id,
+                    policy_version,
+                    target_mode: TargetMode::Lake,
+                    drift_policy: None,
+                    pre_run_freshness_check_enabled: Some(freshness_enabled),
+                    pre_run_freshness_limit_secs: Some(60),
+                    schedule_cron: Some("0 * * * *".to_owned()),
+                    schedule_timezone: None,
+                    schedules: None,
+                    post_job_scripts: Vec::new(),
+                    retry_max_attempts: None,
+                    retry_initial_delay_secs: None,
+                    retry_max_delay_secs: None,
+                    retry_backoff_multiplier: None,
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
+                    tag_ids: Vec::new(),
+                }
+            };
+
+        // Create 137 due pipelines (> SCHEDULED_COMMIT_BATCH_SIZE = 128, so 2 chunks):
+        // - 133 normal approved pipelines
+        // - 1 overlapping pipeline with an active run
+        // - 1 unapproved draft policy pipeline
+        // - 2 freshness-check-enabled pipelines (first queues discovery job, second deduplicates)
+        let mut all_due_ids = Vec::with_capacity(137);
+        let mut max_next_run: Option<Timestamp> = None;
+
+        for idx in 0..133 {
+            let p = store
+                .create_pipeline(
+                    &op,
+                    create_pipe(
+                        format!("batch-normal-{idx}"),
+                        approved_policy.id,
+                        approved_pv.version,
+                        false,
+                    ),
+                )
+                .await
+                .expect("create normal pipeline");
+            max_next_run = max_next_run.max(p.next_run_at);
+            all_due_ids.push(p.id);
+        }
+
+        let overlap_pipe = store
+            .create_pipeline(
+                &op,
+                create_pipe(
+                    "batch-overlap".to_owned(),
+                    approved_policy.id,
+                    approved_pv.version,
+                    false,
+                ),
+            )
+            .await
+            .expect("create overlap pipeline");
+        max_next_run = max_next_run.max(overlap_pipe.next_run_at);
+        all_due_ids.push(overlap_pipe.id);
+        store
+            .start_run(
+                &op,
+                overlap_pipe.id,
+                StartRunRequest {
+                    snapshot_id: None,
+                    partition_count: Some(1),
+                    selected_tables: None,
+                },
+            )
+            .await
+            .expect("start active overlapping run");
+
+        let unapproved_pipe = store
+            .create_pipeline(
+                &op,
+                create_pipe(
+                    "batch-unapproved".to_owned(),
+                    draft_policy.id,
+                    draft_pv.version,
+                    false,
+                ),
+            )
+            .await
+            .expect("create unapproved pipeline");
+        {
+            let mut guard = store.write().expect("write");
+            guard
+                .policy_versions
+                .get_mut(&(draft_policy.id, draft_pv.version))
+                .expect("policy version")
+                .state = PolicyVersionState::Draft;
+        }
+        max_next_run = max_next_run.max(unapproved_pipe.next_run_at);
+        all_due_ids.push(unapproved_pipe.id);
+
+        let mut freshness_ids = Vec::new();
+        for idx in 0..2 {
+            let p = store
+                .create_pipeline(
+                    &op,
+                    create_pipe(
+                        format!("batch-freshness-{idx}"),
+                        approved_policy.id,
+                        approved_pv.version,
+                        true,
+                    ),
+                )
+                .await
+                .expect("create freshness pipeline");
+            max_next_run = max_next_run.max(p.next_run_at);
+            all_due_ids.push(p.id);
+            freshness_ids.push(p.id);
+        }
+
+        let tick_now = max_next_run.expect("next_run_at") + SignedDuration::from_secs(1);
+        let expected_order: Vec<Uuid> = {
+            let guard = store.read().expect("read");
+            guard
+                .scheduled_pipelines_by_next_run
+                .range(..=(tick_now, Uuid::max()))
+                .map(|&(_, id)| id)
+                .collect()
+        };
+        assert_eq!(expected_order.len(), 137);
+
+        let audit_before = store
+            .list_audit(AuditListParams {
+                limit: Some(1),
+                ..Default::default()
+            })
+            .await
+            .expect("audit before")
+            .total;
+        let writes_before = store.inner_write_lock_count();
+
+        let outcomes = store
+            .evaluate_scheduled_pipelines(tick_now)
+            .await
+            .expect("evaluate_scheduled_pipelines");
+
+        let writes_after = store.inner_write_lock_count();
+        assert_eq!(
+            writes_after - writes_before,
+            expected_order.len().div_ceil(SCHEDULED_COMMIT_BATCH_SIZE),
+            "expected ceil(137 / 128) == 2 write lock acquisitions"
+        );
+        assert_eq!(outcomes.len(), 137);
+
+        // Verify exact ScheduledTickOutcome ordering and expected variants.
+        let mut started_count = 0usize;
+        let mut overlap_skipped = false;
+        let mut policy_skipped = false;
+        let mut deferred_new = 0usize;
+        let mut deferred_dedup = 0usize;
+        for (outcome, &expected_id) in outcomes.iter().zip(&expected_order) {
+            let outcome_pid = match outcome {
+                ScheduledTickOutcome::Started { pipeline, .. } => {
+                    started_count += 1;
+                    pipeline.id
+                }
+                ScheduledTickOutcome::Skipped {
+                    pipeline, reason, ..
+                } => {
+                    if pipeline.id == overlap_pipe.id {
+                        assert_eq!(*reason, "active_run_overlap");
+                        overlap_skipped = true;
+                    } else if pipeline.id == unapproved_pipe.id {
+                        assert_eq!(*reason, "policy_not_approved");
+                        policy_skipped = true;
+                    } else {
+                        panic!("unexpected skip reason `{reason}` for {}", pipeline.id);
+                    }
+                    pipeline.id
+                }
+                ScheduledTickOutcome::Deferred {
+                    pipeline,
+                    queued_new_job,
+                    ..
+                } => {
+                    assert!(freshness_ids.contains(&pipeline.id));
+                    if *queued_new_job {
+                        deferred_new += 1;
+                    } else {
+                        deferred_dedup += 1;
+                    }
+                    pipeline.id
+                }
+            };
+            assert_eq!(outcome_pid, expected_id);
+        }
+        assert_eq!(started_count, 133);
+        assert!(overlap_skipped);
+        assert!(policy_skipped);
+        assert_eq!(deferred_new, 1);
+        assert_eq!(deferred_dedup, 1);
+
+        // Verify immediate read-your-writes audit visibility in exact commit order.
+        let audit_after = store
+            .list_audit(AuditListParams {
+                offset: Some(usize::try_from(audit_before).expect("audit_before fits usize")),
+                limit: Some(500),
+                ..Default::default()
+            })
+            .await
+            .expect("list_audit");
+        assert_eq!(audit_after.total, audit_before + 137);
+        assert_eq!(audit_after.entries.len(), 137);
+        for (idx, (entry, outcome)) in audit_after.entries.iter().zip(&outcomes).enumerate() {
+            assert_eq!(entry.seq, audit_before + 1 + idx as u64);
+            match outcome {
+                ScheduledTickOutcome::Started { run, .. } => {
+                    assert_eq!(entry.action, "run.start");
+                    assert_eq!(entry.resource_id, run.id.to_string());
+                }
+                ScheduledTickOutcome::Skipped { pipeline, .. } => {
+                    assert_eq!(entry.action, "pipeline.schedule.skipped");
+                    assert_eq!(entry.resource_id, pipeline.id.to_string());
+                }
+                ScheduledTickOutcome::Deferred { pipeline, .. } => {
+                    assert_eq!(entry.action, "pipeline.schedule.deferred");
+                    assert_eq!(entry.resource_id, pipeline.id.to_string());
+                }
+            }
+        }
+
+        let verify = store.verify_audit_log().await.expect("verify_audit_log");
+        assert!(verify.chain_valid, "chain invalid: {:?}", verify.error);
+        assert!(
+            verify.pqc_signatures_valid,
+            "pqc signatures invalid: {:?}",
+            verify.error
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_deferred_pipelines_for_discovery_job_batches_write_locks_and_preserves_audit_order()
+     {
+        let store = InMemoryStore::new();
+        let steward = mk_fast_user(&store, "batch-def-steward", vec![Role::DataSteward]).await;
+        let approver = mk_fast_user(&store, "batch-def-approver", vec![Role::Approver]).await;
+        let op = mk_fast_user(&store, "batch-def-op", vec![Role::Operator]).await;
+
+        let conn = store
+            .create_connection(
+                &op,
+                CreateConnectionRequest {
+                    name: "batch-def-src".to_owned(),
+                    kind: "mssql-bak".to_owned(),
+                    config: json!({}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                },
+            )
+            .await
+            .expect("create connection");
+        let sink = store
+            .create_sink(
+                &op,
+                CreateSinkRequest {
+                    name: "batch-def-dst".to_owned(),
+                    kind: "iceberg".to_owned(),
+                    config: json!({}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                    object_store_url: Some("s3://bucket/batch-def".to_owned()),
+                },
+            )
+            .await
+            .expect("create sink");
+        let policy = store
+            .create_policy(
+                &steward,
+                CreatePolicyRequest {
+                    name: "batch-def-policy".to_owned(),
+                    description: "deferred batch test policy".to_owned(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    environment: PolicyEnvironment::LowerEnv,
+                    target_mode: TargetMode::Lake,
+                },
+            )
+            .await
+            .expect("create policy");
+        let pv = store
+            .create_policy_version(
+                &steward,
+                policy.id,
+                CreatePolicyVersionRequest {
+                    definition: PolicyDefinition {
+                        tables: vec![PolicyTableRule {
+                            schema_name: "dbo".to_owned(),
+                            table_name: "events".to_owned(),
+                            mode: TableMode::DeIdentify,
+                            entity_type: None,
+                            entity_key_column: None,
+                            columns: vec![PolicyColumnRule {
+                                column: "id".to_owned(),
+                                classification: Some(ClassificationLabel::Public),
+                                action: ColumnAction::Keep,
+                                entity_type: None,
+                                key_name: None,
+                                transform_params: None,
+                                preset_id: None,
+                                comment: None,
+                            }],
+                            rows: vec![],
+                        }],
+                        subsetting: None,
+                    },
+                },
+            )
+            .await
+            .expect("create pv");
+        store
+            .submit_policy_version(&steward, policy.id, pv.version)
+            .await
+            .expect("submit pv");
+        store
+            .approve_policy_version(
+                &approver,
+                policy.id,
+                pv.version,
+                ApprovalDecisionRequest {
+                    comment: "approved".to_owned(),
+                },
+            )
+            .await
+            .expect("approve pv");
+
+        const DEFERRED_COUNT: usize = 24;
+        let mut max_next_run: Option<Timestamp> = None;
+        for idx in 0..DEFERRED_COUNT {
+            let p = store
+                .create_pipeline(
+                    &op,
+                    CreatePipelineRequest {
+                        name: format!("batch-def-pipe-{idx}"),
+                        connection_id: conn.id,
+                        sink_id: sink.id,
+                        policy_id: policy.id,
+                        policy_version: pv.version,
+                        target_mode: TargetMode::Lake,
+                        drift_policy: None,
+                        pre_run_freshness_check_enabled: Some(true),
+                        pre_run_freshness_limit_secs: Some(60),
+                        schedule_cron: Some("0 * * * *".to_owned()),
+                        schedule_timezone: None,
+                        schedules: None,
+                        post_job_scripts: Vec::new(),
+                        retry_max_attempts: None,
+                        retry_initial_delay_secs: None,
+                        retry_max_delay_secs: None,
+                        retry_backoff_multiplier: None,
+                        destination_namespace_mode: None,
+                        destination_namespace_format: None,
+                        destination_table_prefix: None,
+                        tag_ids: Vec::new(),
+                    },
+                )
+                .await
+                .expect("create deferred pipeline");
+            max_next_run = max_next_run.max(p.next_run_at);
+        }
+
+        let tick_now = max_next_run.expect("next_run_at") + SignedDuration::from_secs(1);
+        let deferred = store
+            .evaluate_scheduled_pipelines(tick_now)
+            .await
+            .expect("defer pipelines");
+        assert_eq!(deferred.len(), DEFERRED_COUNT);
+        let job_id = match &deferred[0] {
+            ScheduledTickOutcome::Deferred { discovery_job, .. } => discovery_job.id,
+            other => panic!("expected Deferred outcome, got {other:?}"),
+        };
+
+        let leased = store
+            .lease_next_discovery_job(
+                LeaseDiscoveryJobRequest {
+                    worker_id: "batch-def-worker".to_owned(),
+                    lease_ttl_secs: Some(60),
+                },
+                tick_now,
+            )
+            .await
+            .expect("lease discovery job")
+            .expect("job leased");
+        assert_eq!(leased.job.id, job_id);
+
+        store
+            .complete_discovery_job(
+                &op,
+                job_id,
+                CompleteDiscoveryJobRequest {
+                    worker_id: "batch-def-worker".to_owned(),
+                    snapshot_key: "s3://bucket/batch-def-snap.bak".to_owned(),
+                    database_name: Some("batch_def_db".to_owned()),
+                    backup_lsn: None,
+                    tables: Vec::new(),
+                    suggestions: Vec::new(),
+                    table_samples: Vec::new(),
+                },
+            )
+            .await
+            .expect("complete discovery job");
+
+        let resolve_now = tick_now + SignedDuration::from_secs(5);
+        let expected_waiting_order: Vec<Uuid> = {
+            let guard = store.read().expect("read");
+            let mut waiting: Vec<(Timestamp, Uuid)> = guard
+                .pipelines_by_pending_freshness_job
+                .get(&job_id)
+                .into_iter()
+                .flatten()
+                .filter_map(|pid| {
+                    let p = guard.pipelines.get(pid)?;
+                    Some((
+                        p.pending_freshness_scheduled_for
+                            .or(p.next_run_at)
+                            .unwrap_or(resolve_now),
+                        p.id,
+                    ))
+                })
+                .collect();
+            waiting.sort();
+            waiting.into_iter().map(|(_, id)| id).collect()
+        };
+        assert_eq!(expected_waiting_order.len(), DEFERRED_COUNT);
+
+        let audit_before = store
+            .list_audit(AuditListParams {
+                limit: Some(1),
+                ..Default::default()
+            })
+            .await
+            .expect("audit before")
+            .total;
+        let writes_before = store.inner_write_lock_count();
+
+        let outcomes = store
+            .resolve_deferred_pipelines_for_discovery_job(job_id, resolve_now)
+            .await
+            .expect("resolve_deferred_pipelines_for_discovery_job");
+
+        let writes_after = store.inner_write_lock_count();
+        assert_eq!(
+            writes_after - writes_before,
+            1,
+            "all 24 deferred pipelines should commit under 1 write lock"
+        );
+        assert_eq!(outcomes.len(), DEFERRED_COUNT);
+        for (outcome, &expected_id) in outcomes.iter().zip(&expected_waiting_order) {
+            match outcome {
+                ScheduledTickOutcome::Started { pipeline, .. } => {
+                    assert_eq!(pipeline.id, expected_id);
+                }
+                other => panic!("expected Started outcome, got {other:?}"),
+            }
+        }
+
+        let audit_after = store
+            .list_audit(AuditListParams {
+                offset: Some(usize::try_from(audit_before).expect("audit_before fits usize")),
+                limit: Some(200),
+                ..Default::default()
+            })
+            .await
+            .expect("list_audit");
+        assert_eq!(audit_after.total, audit_before + DEFERRED_COUNT as u64);
+        assert_eq!(audit_after.entries.len(), DEFERRED_COUNT);
+        for (idx, (entry, outcome)) in audit_after.entries.iter().zip(&outcomes).enumerate() {
+            assert_eq!(entry.seq, audit_before + 1 + idx as u64);
+            let ScheduledTickOutcome::Started { run, .. } = outcome else {
+                panic!("expected Started outcome");
+            };
+            assert_eq!(entry.action, "run.start");
+            assert_eq!(entry.resource_id, run.id.to_string());
+        }
+
+        let verify = store.verify_audit_log().await.expect("verify_audit_log");
+        assert!(verify.chain_valid, "chain invalid: {:?}", verify.error);
+        assert!(
+            verify.pqc_signatures_valid,
+            "pqc signatures invalid: {:?}",
+            verify.error
+        );
+    }
+
+    #[tokio::test]
+    async fn evaluate_scheduled_pipelines_burst_above_audit_queue_capacity_chunks_without_deadlock()
+    {
+        let store = InMemoryStore::new();
+        let steward = mk_fast_user(&store, "burst-steward", vec![Role::DataSteward]).await;
+        let approver = mk_fast_user(&store, "burst-approver", vec![Role::Approver]).await;
+        let op = mk_fast_user(&store, "burst-op", vec![Role::Operator]).await;
+
+        let conn = store
+            .create_connection(
+                &op,
+                CreateConnectionRequest {
+                    name: "burst-src".to_owned(),
+                    kind: "mssql-bak".to_owned(),
+                    config: json!({}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                },
+            )
+            .await
+            .expect("create connection");
+        let sink = store
+            .create_sink(
+                &op,
+                CreateSinkRequest {
+                    name: "burst-dst".to_owned(),
+                    kind: "iceberg".to_owned(),
+                    config: json!({}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                    object_store_url: Some("s3://bucket/burst".to_owned()),
+                },
+            )
+            .await
+            .expect("create sink");
+        let policy = store
+            .create_policy(
+                &steward,
+                CreatePolicyRequest {
+                    name: "burst-policy".to_owned(),
+                    description: "burst test policy".to_owned(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    environment: PolicyEnvironment::LowerEnv,
+                    target_mode: TargetMode::Lake,
+                },
+            )
+            .await
+            .expect("create policy");
+        let pv = store
+            .create_policy_version(
+                &steward,
+                policy.id,
+                CreatePolicyVersionRequest {
+                    definition: PolicyDefinition {
+                        tables: vec![PolicyTableRule {
+                            schema_name: "dbo".to_owned(),
+                            table_name: "events".to_owned(),
+                            mode: TableMode::DeIdentify,
+                            entity_type: None,
+                            entity_key_column: None,
+                            columns: vec![PolicyColumnRule {
+                                column: "id".to_owned(),
+                                classification: Some(ClassificationLabel::Public),
+                                action: ColumnAction::Keep,
+                                entity_type: None,
+                                key_name: None,
+                                transform_params: None,
+                                preset_id: None,
+                                comment: None,
+                            }],
+                            rows: vec![],
+                        }],
+                        subsetting: None,
+                    },
+                },
+            )
+            .await
+            .expect("create pv");
+        store
+            .submit_policy_version(&steward, policy.id, pv.version)
+            .await
+            .expect("submit pv");
+        store
+            .approve_policy_version(
+                &approver,
+                policy.id,
+                pv.version,
+                ApprovalDecisionRequest {
+                    comment: "approved".to_owned(),
+                },
+            )
+            .await
+            .expect("approve pv");
+
+        // Seed AUDIT_QUEUE_CAPACITY + 76 = 1,100 due pipelines by cloning a template pipeline
+        // directly under one write lock so setup stays fast while evaluate_scheduled_pipelines
+        // exercises > AUDIT_QUEUE_CAPACITY real chunked commits + ML-DSA-65 batch signing.
+        const BURST_COUNT: usize = AUDIT_QUEUE_CAPACITY + 76;
+        let template = store
+            .create_pipeline(
+                &op,
+                CreatePipelineRequest {
+                    name: "burst-pipe-0".to_owned(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    policy_id: policy.id,
+                    policy_version: pv.version,
+                    target_mode: TargetMode::Lake,
+                    drift_policy: None,
+                    pre_run_freshness_check_enabled: Some(false),
+                    pre_run_freshness_limit_secs: None,
+                    schedule_cron: Some("0 * * * *".to_owned()),
+                    schedule_timezone: None,
+                    schedules: None,
+                    post_job_scripts: Vec::new(),
+                    retry_max_attempts: None,
+                    retry_initial_delay_secs: None,
+                    retry_max_delay_secs: None,
+                    retry_backoff_multiplier: None,
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
+                    tag_ids: Vec::new(),
+                },
+            )
+            .await
+            .expect("create template pipeline");
+        let now = template.next_run_at.expect("next_run_at") + SignedDuration::from_secs(1);
+        {
+            let mut guard = store.write().expect("seed burst pipelines");
+            for idx in 1..BURST_COUNT {
+                let mut pipeline = template.clone();
+                pipeline.id = Uuid::new_v4();
+                pipeline.name = format!("burst-pipe-{idx}");
+                for entry in &mut pipeline.schedules {
+                    entry.id = Uuid::new_v4();
+                }
+                sync_pipeline_schedule_projections(&mut pipeline);
+                guard.index_pipeline(&pipeline);
+                guard.pipelines.insert(pipeline.id, pipeline);
+            }
+        }
+
+        let audit_before = store
+            .list_audit(AuditListParams {
+                limit: Some(1),
+                ..Default::default()
+            })
+            .await
+            .expect("audit before")
+            .total;
+        let writes_before = store.inner_write_lock_count();
+
+        let outcomes = tokio::time::timeout(
+            Duration::from_secs(60),
+            store.evaluate_scheduled_pipelines(now),
+        )
+        .await
+        .expect("burst above AUDIT_QUEUE_CAPACITY must not deadlock")
+        .expect("evaluate_scheduled_pipelines");
+
+        let writes_after = store.inner_write_lock_count();
+        assert_eq!(outcomes.len(), BURST_COUNT);
+        assert_eq!(
+            writes_after - writes_before,
+            BURST_COUNT.div_ceil(SCHEDULED_COMMIT_BATCH_SIZE)
+        );
+        assert!(
+            outcomes
+                .iter()
+                .all(|o| matches!(o, ScheduledTickOutcome::Started { .. }))
+        );
+
+        let audit_after = store
+            .list_audit(AuditListParams {
+                limit: Some(1),
+                ..Default::default()
+            })
+            .await
+            .expect("audit after");
+        assert_eq!(audit_after.total, audit_before + BURST_COUNT as u64);
+
+        let verify = store.verify_audit_log().await.expect("verify_audit_log");
+        assert!(verify.chain_valid, "chain invalid: {:?}", verify.error);
+        assert!(
+            verify.pqc_signatures_valid,
+            "pqc signatures invalid: {:?}",
+            verify.error
+        );
     }
 }
 

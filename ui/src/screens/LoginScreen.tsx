@@ -15,6 +15,7 @@ import {
   FormField,
   TextInput,
   focusFieldById,
+  Heading,
 } from '../components/FormControls';
 import { LoadingStatus } from '../components/LiveStatusRegion';
 import {
@@ -179,13 +180,15 @@ export function LoginScreen({
             <Shield className="h-5 w-5" aria-hidden="true" />
           </div>
           <div>
-            <h1
+            <Heading
+              as="h1"
+              level="page"
               ref={headingRef}
               tabIndex={-1}
-              className="focus-ring-visible text-[22px] leading-7 font-medium text-slate-900 rounded-sm"
+              className="focus-ring-visible rounded-sm"
             >
               Sign in to unbak
-            </h1>
+            </Heading>
             <p className="text-xs text-slate-500">Governance console</p>
           </div>
         </div>
@@ -214,7 +217,9 @@ export function LoginScreen({
           >
             <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" aria-hidden="true" />
             <div className="min-w-0 space-y-1">
-              <h2 className="font-semibold text-amber-950">Session expired</h2>
+              <Heading level="card" className="text-amber-950">
+                Session expired
+              </Heading>
               <p className="text-amber-900">{sessionEndedReason}</p>
               {preservedScreenLabel && (
                 <p className="text-amber-900">
@@ -238,13 +243,14 @@ export function LoginScreen({
             className="rounded-xl border border-outline bg-white p-6 space-y-4"
           >
             <div className="space-y-1">
-              <h2
+              <Heading
+                level="section"
                 ref={resetHeadingRef}
                 tabIndex={-1}
-                className="focus-ring-visible text-base font-semibold text-slate-900"
+                className="focus-ring-visible"
               >
                 Reset your password
-              </h2>
+              </Heading>
               <p className="text-xs text-slate-600">
                 Request a one-time password reset link sent via your workspace SMTP relay.
               </p>
@@ -345,7 +351,8 @@ export function LoginScreen({
                   pending={requestPasswordReset.isPending}
                   pendingLabel="Sending reset link…"
                   icon={<Mail className="h-4 w-4" aria-hidden="true" />}
-                  className="w-full rounded-full px-3 py-2 text-sm font-semibold"
+                  size="lg"
+                  className="w-full"
                 >
                   Send reset link
                 </ActionButton>
@@ -421,7 +428,8 @@ export function LoginScreen({
               pendingLabel="Signing in…"
               disabled={!canSubmit}
               icon={<LogIn className="h-4 w-4" aria-hidden="true" />}
-              className="w-full rounded-full px-3 py-2 text-sm font-semibold"
+              size="lg"
+              className="w-full"
             >
               Sign in
             </ActionButton>

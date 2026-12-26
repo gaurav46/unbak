@@ -3652,4 +3652,269 @@ describe('SubsettingPanel', () => {
     expect(screen.queryByTestId('out-of-subset-count')).not.toBeInTheDocument();
     expect(invalidPreviewSelect).not.toHaveAttribute('aria-describedby');
   });
+
+  it('transfers focus to the enabled sibling zoom button at ZOOM_MAX and ZOOM_MIN in both main-graph and cycle-graph toolbars', async () => {
+    const user = userEvent.setup();
+
+    const mainRender = render(
+      <SubsettingPanel
+        tables={TABLES}
+        catalogTables={CATALOG}
+        subsetting={{
+          targets: [
+            {
+              target_schema: 'dbo',
+              target_table: 'Patients',
+              sample_percent: 10,
+              root_predicate: null,
+            },
+          ],
+          seed_ref: 'seed-zoom-focus-main',
+          lookup_mode: 'full',
+          cycle_break_edges: [],
+        }}
+        editable={true}
+        onChange={vi.fn()}
+      />,
+    );
+
+    const mainPreview = screen.getByTestId('fk-cascade-preview');
+    await user.click(within(mainPreview).getByRole('button', { name: 'Graph' }));
+
+    const mainZoomIn = within(mainPreview).getByRole('button', { name: 'Zoom in' });
+    const mainZoomOut = within(mainPreview).getByRole('button', { name: 'Zoom out' });
+    const mainFit = within(mainPreview).getByRole('button', { name: 'Fit to view' });
+
+    // 100% -> 115% -> 130% -> 145% -> 160% -> 175% (ZOOM_MAX)
+    for (let i = 0; i < 5; i += 1) {
+      await user.click(mainZoomIn);
+    }
+    expect(mainPreview).toHaveTextContent('175%');
+    expect(mainZoomIn).toBeDisabled();
+    expect(mainZoomOut).toHaveFocus();
+
+    // 175% -> 160% -> 145% -> 130% -> 115% -> 100% -> 85% -> 70% -> 55% -> 50% (ZOOM_MIN)
+    for (let i = 0; i < 9; i += 1) {
+      await user.click(mainZoomOut);
+    }
+    expect(mainPreview).toHaveTextContent('50%');
+    expect(mainZoomOut).toBeDisabled();
+    expect(mainZoomIn).toHaveFocus();
+
+    // Fit to view clears pending zoom focus and keeps focus on itself.
+    await user.click(mainFit);
+    expect(mainPreview).toHaveTextContent('100%');
+    expect(mainFit).toHaveFocus();
+
+    mainRender.unmount();
+
+    const cyclicCatalog: CatalogTable[] = [
+      {
+        id: 'c1',
+        schema_name: 'dbo',
+        table_name: 'Orders',
+        description: null,
+        estimated_rows: 1000,
+        estimated_bytes: 10000,
+        primary_key: ['order_id'],
+        foreign_keys: [
+          {
+            constraint_name: 'FK_Orders_Invoices',
+            columns: ['invoice_id'],
+            referenced_schema: 'dbo',
+            referenced_table: 'Invoices',
+            referenced_columns: ['invoice_id'],
+          },
+        ],
+        columns: [],
+      },
+      {
+        id: 'c2',
+        schema_name: 'dbo',
+        table_name: 'Invoices',
+        description: null,
+        estimated_rows: 1000,
+        estimated_bytes: 10000,
+        primary_key: ['invoice_id'],
+        foreign_keys: [
+          {
+            constraint_name: 'FK_Invoices_Orders',
+            columns: ['order_id'],
+            referenced_schema: 'dbo',
+            referenced_table: 'Orders',
+            referenced_columns: ['order_id'],
+          },
+        ],
+        columns: [],
+      },
+    ];
+    const cyclicTables: PolicyTableRule[] = [
+      {
+        schema_name: 'dbo',
+        table_name: 'Orders',
+        mode: 'de_identify',
+        columns: [{ column: 'order_id', action: 'keep', classification: 'public' }],
+        rows: [],
+      },
+      {
+        schema_name: 'dbo',
+        table_name: 'Invoices',
+        mode: 'de_identify',
+        columns: [{ column: 'invoice_id', action: 'keep', classification: 'public' }],
+        rows: [],
+      },
+    ];
+
+    render(
+      <SubsettingPanel
+        tables={cyclicTables}
+        catalogTables={cyclicCatalog}
+        subsetting={{
+          targets: [
+            {
+              target_schema: 'dbo',
+              target_table: 'Orders',
+              sample_percent: 10,
+              root_predicate: null,
+            },
+          ],
+          seed_ref: 'seed-zoom-focus-cycle',
+          lookup_mode: 'full',
+          cycle_break_edges: [],
+        }}
+        editable={true}
+        onChange={vi.fn()}
+      />,
+    );
+
+    const cyclePreview = screen.getByTestId('fk-cascade-preview');
+    const cycleZoomIn = within(cyclePreview).getByRole('button', { name: 'Zoom in' });
+    const cycleZoomOut = within(cyclePreview).getByRole('button', { name: 'Zoom out' });
+
+    for (let i = 0; i < 5; i += 1) {
+      await user.click(cycleZoomIn);
+    }
+    expect(cyclePreview).toHaveTextContent('175%');
+    expect(cycleZoomIn).toBeDisabled();
+    expect(cycleZoomOut).toHaveFocus();
+
+    for (let i = 0; i < 9; i += 1) {
+      await user.click(cycleZoomOut);
+    }
+    expect(cyclePreview).toHaveTextContent('50%');
+    expect(cycleZoomOut).toBeDisabled();
+    expect(cycleZoomIn).toHaveFocus();
+  });
+
+  it('keeps an empty role="status" live region persistently mounted in subset-volume-summary across estimation updates', async () => {
+    const policyId = '00000000-0000-4000-8002-000000000042';
+    let requestCount = 0;
+    let resolveSecond!: (value: Response) => void;
+    const secondPromise = new Promise<Response>((resolve) => {
+      resolveSecond = resolve;
+    });
+
+    const makeResponse = (outputRows: number) => ({
+      policy_id: policyId,
+      snapshot_id: '00000000-0000-4000-8003-000000000001',
+      calibration_source: 'catalog_estimates',
+      calibrated_run_id: null,
+      subsetting_enabled: true,
+      wave_count: 2,
+      tables_with_missing_stats: 0,
+      total_source_rows: 4000,
+      total_estimated_output_rows: outputRows,
+      total_source_bytes: 40000,
+      total_estimated_output_bytes: outputRows * 10,
+      row_reduction_pct: ((4000 - outputRows) / 4000) * 100,
+      byte_reduction_pct: ((4000 - outputRows) / 4000) * 100,
+      caveats: [],
+      tables: [],
+    });
+
+    server.use(
+      http.post(`${API_BASE}/policies/${policyId}/subset-estimate`, () => {
+        requestCount += 1;
+        if (requestCount === 1) {
+          return HttpResponse.json(makeResponse(400));
+        }
+        return secondPromise;
+      }),
+    );
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    const baseSubsetting: PolicySubsettingConfig = {
+      targets: [
+        {
+          target_schema: 'dbo',
+          target_table: 'Patients',
+          sample_percent: 10,
+          root_predicate: null,
+        },
+      ],
+      seed_ref: 'lower-env-seed-v1',
+      lookup_mode: 'full',
+      cycle_break_edges: [],
+    };
+
+    const { rerender } = render(
+      <QueryClientProvider client={qc}>
+        <SubsettingPanel
+          policyId={policyId}
+          snapshotId="00000000-0000-4000-8003-000000000001"
+          tables={TABLES}
+          catalogTables={CATALOG}
+          subsetting={baseSubsetting}
+          editable={true}
+          onChange={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('subset-volume-summary')).toHaveTextContent('400 rows');
+    });
+
+    // The role="status" live region is already mounted and empty before re-estimation begins.
+    const summary = screen.getByTestId('subset-volume-summary');
+    const statusRegion = within(summary).getByRole('status');
+    expect(statusRegion).toHaveAttribute('aria-live', 'polite');
+    expect(statusRegion).toHaveAttribute('aria-atomic', 'true');
+    expect(statusRegion).toBeEmptyDOMElement();
+
+    rerender(
+      <QueryClientProvider client={qc}>
+        <SubsettingPanel
+          policyId={policyId}
+          snapshotId="00000000-0000-4000-8003-000000000001"
+          tables={TABLES}
+          catalogTables={CATALOG}
+          subsetting={{
+            ...baseSubsetting,
+            targets: baseSubsetting.targets.map((t, idx) =>
+              idx === 0 ? { ...t, sample_percent: 25 } : t,
+            ),
+          }}
+          editable={true}
+          onChange={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(within(summary).getByRole('status')).toBe(statusRegion);
+      expect(statusRegion).toHaveTextContent('Updating (previous estimate)…');
+    });
+
+    resolveSecond(HttpResponse.json(makeResponse(1000)));
+
+    await waitFor(() => {
+      expect(summary).toHaveTextContent('1,000 rows');
+      expect(within(summary).getByRole('status')).toBe(statusRegion);
+      expect(statusRegion).toBeEmptyDOMElement();
+    });
+  });
 });

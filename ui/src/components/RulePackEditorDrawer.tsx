@@ -34,7 +34,7 @@ import {
   seedTransformParamsForAction,
   validateRustRegexPattern,
 } from '../lib/transformParams';
-import { useDismissFocusRestore, useListRemovalFocus } from '../lib/useDismissFocusRestore';
+import { useListRemovalFocus } from '../lib/useDismissFocusRestore';
 import { useTokenizationKeyPicker } from '../lib/useTokenizationKeyPicker';
 import {
   ActionButton,
@@ -46,8 +46,10 @@ import {
   Select,
   TextInput,
   focusFieldById,
+  Heading,
 } from './FormControls';
 import { KeyReferenceField, LeafTransformParamsEditor } from './LeafTransformParamsEditor';
+import { LiveStatusRegion } from './LiveStatusRegion';
 import type { PickerQueryStatus } from './PickerQueryState';
 import { SlideOverDrawer } from './SlideOverDrawer';
 import { TransformPresetOptions } from './TransformPresetOptions';
@@ -270,18 +272,24 @@ function RulePackEditorDrawerWithPresets(props: Omit<RulePackEditorDrawerProps, 
   });
   const createPresetMutation = useCreateTransformPreset();
 
+  const [retryingPresetsError, setRetryingPresetsError] = useState<string | null>(null);
+  const currentPresetsError = presetsQuery.isError
+    ? errorMessage(presetsQuery.error, 'Could not load transform presets.')
+    : null;
+  const presetsError =
+    currentPresetsError ?? (presetsQuery.isFetching ? retryingPresetsError : null);
+
   return (
     <RulePackEditorDrawerContent
       {...props}
       presets={presetsQuery.data ?? []}
       presetsLoaded={presetsQuery.isSuccess}
-      presetsError={
-        presetsQuery.isError
-          ? errorMessage(presetsQuery.error, 'Could not load transform presets.')
-          : null
-      }
+      presetsError={presetsError}
       presetsFetching={presetsQuery.isFetching}
       onRetryPresets={() => {
+        if (currentPresetsError) {
+          setRetryingPresetsError(currentPresetsError);
+        }
         void presetsQuery.refetch();
       }}
       creatingPreset={createPresetMutation.isPending}
@@ -341,6 +349,7 @@ function RulePackEditorDrawerContent({
   const shouldRestoreCancelFocusRef = useRef(false);
   const quickCreateToggleRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
   const presetSelectRefs = useRef<Map<string, HTMLSelectElement>>(new Map());
+  const pendingPresetsRetryRuleKeyRef = useRef<string | null>(null);
   const quickCreateFlushParamsRef = useRef<(() => TransformParams | null) | null>(null);
   const pendingQuickCreateFocusRef = useRef<{
     ruleKey: string;
@@ -412,13 +421,11 @@ function RulePackEditorDrawerContent({
       ? latestPack.updated_at
       : null;
   const showStaleBanner = !saving && staleToken !== null && dismissedStaleToken !== staleToken;
-
-  const armStaleBannerFocusRestore = useDismissFocusRestore({
-    isVisible: showStaleBanner,
-    returnFocusRef: nameInputRef,
-    fallbackRef: closeButtonRef,
-    fallbackToMainContent: false,
-  });
+  const staleBannerMessage = showStaleBanner
+    ? isPackDeleted
+      ? 'This pack was deleted since you opened it.'
+      : 'This pack was updated since you opened it.'
+    : null;
 
   useEffect(() => {
     if (quickCreateRuleKey !== null || creatingPreset) return;
@@ -437,6 +444,23 @@ function RulePackEditorDrawerContent({
       if (document.activeElement === element) return;
     }
   }, [quickCreateRuleKey, creatingPreset]);
+
+  useEffect(() => {
+    if (presetsError !== null) return;
+    const ruleKey = pendingPresetsRetryRuleKeyRef.current;
+    if (!ruleKey) return;
+    pendingPresetsRetryRuleKeyRef.current = null;
+
+    const active = document.activeElement;
+    if (active !== null && active !== document.body) return;
+
+    const targetElement = presetSelectRefs.current.get(ruleKey);
+    for (const element of [targetElement, closeButtonRef.current]) {
+      if (!element || !element.isConnected || element.disabled) continue;
+      element.focus();
+      if (document.activeElement === element) return;
+    }
+  }, [presetsError]);
 
   useEffect(() => {
     if (effectiveConfirmingDiscard) {
@@ -645,7 +669,6 @@ function RulePackEditorDrawerContent({
 
   const handleReloadLatest = () => {
     if (!latestPack) return;
-    armStaleBannerFocusRestore();
     pendingQuickCreateFocusRef.current = null;
     const nextDrafts = buildInitialDrafts(latestPack);
     setName(latestPack.name);
@@ -839,9 +862,9 @@ function RulePackEditorDrawerContent({
       header={
         <div className="flex items-start justify-between gap-3 border-b border-slate-200 px-6 py-4">
           <div className="min-w-0">
-            <h2 id={titleId} className="text-base font-bold text-slate-900">
+            <Heading level="drawer" id={titleId}>
               {mode === 'create' ? 'Add Rule Pack' : 'Edit Rule Pack'}
-            </h2>
+            </Heading>
             <p className="mt-0.5 text-xs text-slate-600">
               {mode === 'create'
                 ? 'Define custom column-name regex rules dispatched to discovery workers.'
@@ -880,7 +903,7 @@ function RulePackEditorDrawerContent({
                   ref={keepEditingButtonRef}
                   type="button"
                   onClick={handleKeepEditing}
-                  className="rounded-lg px-3 py-1 text-xs font-medium"
+                  size="sm"
                 >
                   Keep editing
                 </OutlinedButton>
@@ -900,7 +923,7 @@ function RulePackEditorDrawerContent({
                 type="button"
                 onClick={handleRequestClose}
                 disabled={saving}
-                className="rounded-lg px-3.5 py-2 text-sm font-semibold"
+                size="lg"
               >
                 Cancel
               </OutlinedButton>
@@ -910,7 +933,8 @@ function RulePackEditorDrawerContent({
                 disabled={saving}
                 pending={saving && submitIntent === 'save'}
                 pendingLabel="Saving…"
-                className="rounded-lg px-3.5 py-2 text-sm font-semibold shadow-xs"
+                size="lg"
+                className="shadow-xs"
               >
                 {mode === 'create' ? 'Create Rule Pack' : 'Save Rule Pack'}
               </ActionButton>
@@ -923,7 +947,8 @@ function RulePackEditorDrawerContent({
                   pendingLabel="Saving…"
                   onClick={handleSubmitAndRescan}
                   icon={<RefreshCw className="h-4 w-4" aria-hidden="true" />}
-                  className="rounded-lg px-3.5 py-2 text-sm font-semibold shadow-xs"
+                  size="lg"
+                  className="shadow-xs"
                 >
                   Save &amp; Re-scan
                 </ActionButton>
@@ -933,43 +958,21 @@ function RulePackEditorDrawerContent({
         </div>
       }
     >
-      {showStaleBanner && (
-        <div
-          role="status"
-          data-testid="rule-pack-stale-banner"
-          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2.5"
-        >
-          <div className="flex min-w-0 items-center gap-2.5">
-            <AlertTriangle className="h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
-            <p className="text-xs font-medium text-amber-900">
-              {isPackDeleted
-                ? 'This pack was deleted since you opened it.'
-                : 'This pack was updated since you opened it.'}
-            </p>
-          </div>
-          <div className="flex shrink-0 items-center gap-2">
-            {!isPackDeleted && latestPack && (
-              <OutlinedButton
-                type="button"
-                onClick={handleReloadLatest}
-                className="rounded-lg border-amber-300 bg-white px-2.5 py-1 text-xs font-semibold text-amber-900 hover:bg-amber-100/60"
-              >
-                Reload latest
-              </OutlinedButton>
-            )}
-            <button
-              type="button"
-              onClick={() => {
-                armStaleBannerFocusRestore();
-                setDismissedStaleToken(staleToken);
-              }}
-              className="rounded-md px-1.5 py-1 text-xs font-semibold text-amber-900 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-700"
-            >
-              Dismiss
-            </button>
-          </div>
-        </div>
-      )}
+      <LiveStatusRegion
+        message={staleBannerMessage}
+        tone="warning"
+        bannerTestId="rule-pack-stale-banner"
+        action={
+          showStaleBanner && !isPackDeleted && latestPack
+            ? { label: 'Reload latest', onClick: handleReloadLatest }
+            : undefined
+        }
+        onDismiss={() => setDismissedStaleToken(staleToken)}
+        returnFocusRef={nameInputRef}
+        fallbackRef={closeButtonRef}
+        fallbackToMainContent={false}
+        className="text-xs"
+      />
 
       <div className="space-y-3.5">
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
@@ -1069,7 +1072,7 @@ function RulePackEditorDrawerContent({
             type="button"
             onClick={handleAddRule}
             disabled={saving}
-            className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-1.5 text-xs font-semibold"
+            className="shrink-0 whitespace-nowrap"
           >
             <Plus className="h-3.5 w-3.5" aria-hidden="true" />
             Add Rule
@@ -1258,7 +1261,8 @@ function RulePackEditorDrawerContent({
                             aria-controls={
                               isQuickCreateOpen ? `${rulePrefix}-quick-create-panel` : undefined
                             }
-                            className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-xs font-semibold"
+                            size="sm"
+                            className="shrink-0 whitespace-nowrap"
                           >
                             <Plus className="h-3.5 w-3.5" aria-hidden="true" />
                             New Preset
@@ -1287,9 +1291,14 @@ function RulePackEditorDrawerContent({
                           {onRetryPresets && (
                             <OutlinedButton
                               type="button"
-                              onClick={onRetryPresets}
-                              disabled={saving || presetsFetching}
-                              className="inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold"
+                              onClick={() => {
+                                pendingPresetsRetryRuleKeyRef.current = rule.key;
+                                onRetryPresets();
+                              }}
+                              pending={presetsFetching}
+                              disabled={saving}
+                              size="sm"
+                              className="shrink-0"
                             >
                               <RefreshCw
                                 className={`h-3 w-3 ${presetsFetching ? 'animate-spin' : ''}`}
@@ -1492,7 +1501,7 @@ function RulePackEditorDrawerContent({
                               type="button"
                               onClick={() => handleCancelQuickCreate(rule.key)}
                               disabled={creatingPreset}
-                              className="rounded-lg px-2.5 py-1 text-xs font-medium"
+                              size="sm"
                             >
                               Cancel
                             </OutlinedButton>
@@ -1500,7 +1509,7 @@ function RulePackEditorDrawerContent({
                               type="button"
                               onClick={() => void handleQuickCreateSave(rule.key)}
                               disabled={creatingPreset}
-                              className="rounded-lg px-3 py-1 text-xs font-semibold"
+                              size="sm"
                             >
                               {creatingPreset ? 'Saving…' : 'Save & Bind'}
                             </ActionButton>

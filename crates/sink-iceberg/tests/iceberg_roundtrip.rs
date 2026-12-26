@@ -2777,3 +2777,475 @@ async fn idempotent_overwrite_and_legacy_manifest_upgrade_preserve_exact_totals(
         .expect("some");
     assert_eq!(manifest.data_files.len(), 2);
 }
+
+#[tokio::test]
+async fn fresh_run_reads_zero_historical_delta_manifests_during_prepare_commit_and_abort() {
+    let oracle = load_p0_synthetic_patients().expect("oracle");
+    let warehouse = TempWarehouse::new("zero-manifest-reads");
+    let catalog = Arc::new(InMemorySqlCatalog::new("unbak_lake").expect("catalog"));
+    let sink = IcebergSink::new(
+        IcebergConfig::new(warehouse.path(), "dbo"),
+        Arc::clone(&catalog) as Arc<dyn LakeCatalog>,
+    )
+    .expect("sink");
+    let target = make_target_schema(&oracle);
+    let budget = Arc::new(ByteBudget::new(16 * 1024 * 1024).expect("budget"));
+
+    // Commit 1 establishes a historical delta manifest.
+    let ctx1 = Ctx::new(
+        RunId::new("hist-run-1"),
+        Arc::clone(&budget),
+        CancellationToken::new(),
+    );
+    let h1 = sink
+        .prepare(&ctx1, &target, WriteMode::Raw)
+        .await
+        .expect("prepare 1");
+    let p0 = make_partition(&oracle, 0, 0, 15);
+    let w1 = sink
+        .write(
+            &ctx1,
+            &h1,
+            &p0,
+            batches_stream(vec![oracle.batch().slice(0, 15)]),
+        )
+        .await
+        .expect("write 1");
+    sink.commit(&ctx1, h1, vec![w1]).await.expect("commit 1");
+
+    let entry1 = catalog
+        .load_table("dbo", "p0_synthetic_patients")
+        .await
+        .expect("load 1")
+        .expect("exists 1");
+    let meta1 = TableMetadataV2::load_from_file(Path::new(&entry1.metadata_location)).expect("m1");
+    let list1 = meta1
+        .load_current_manifest_list()
+        .expect("list 1")
+        .expect("some");
+    assert_eq!(list1.manifests.len(), 1);
+    let historical_delta_path = PathBuf::from(&list1.manifests[0].manifest_path);
+
+    // Corrupt the historical delta manifest so any attempt to read/parse it fails immediately.
+    std::fs::write(&historical_delta_path, b"CORRUPT_DELTA_MANIFEST").expect("corrupt delta");
+    assert!(
+        meta1.load_current_manifest().is_err(),
+        "corrupted delta manifest must fail full manifest load"
+    );
+    assert!(
+        meta1.load_current_manifest_paths().is_err(),
+        "corrupted delta manifest must fail path-only manifest load"
+    );
+
+    // Fresh run 2: prepare -> write -> non-compacting commit must succeed with ZERO reads of the
+    // corrupted historical delta manifest.
+    let ctx2 = Ctx::new(
+        RunId::new("fresh-run-2"),
+        Arc::clone(&budget),
+        CancellationToken::new(),
+    );
+    let h2 = sink
+        .prepare(&ctx2, &target, WriteMode::Raw)
+        .await
+        .expect("fresh prepare must not read historical delta manifests");
+    let p1 = make_partition(&oracle, 1, 15, 30);
+    let w2 = sink
+        .write(
+            &ctx2,
+            &h2,
+            &p1,
+            batches_stream(vec![oracle.batch().slice(15, 15)]),
+        )
+        .await
+        .expect("write 2");
+    let info2 = sink
+        .commit(&ctx2, h2, vec![w2])
+        .await
+        .expect("fresh non-compacting commit must not read historical delta manifests");
+    assert_eq!(info2.total_rows, 15);
+
+    // Fresh run 3: prepare -> write -> abort must also succeed with ZERO reads of the corrupted
+    // historical delta manifest, and still delete its uncommitted file.
+    let ctx3 = Ctx::new(
+        RunId::new("fresh-run-3"),
+        Arc::clone(&budget),
+        CancellationToken::new(),
+    );
+    let h3 = sink
+        .prepare(&ctx3, &target, WriteMode::Raw)
+        .await
+        .expect("fresh prepare 3 must not read historical delta manifests");
+    let p2 = make_partition(&oracle, 2, 30, 40);
+    let w3 = sink
+        .write(
+            &ctx3,
+            &h3,
+            &p2,
+            batches_stream(vec![oracle.batch().slice(30, 10)]),
+        )
+        .await
+        .expect("write 3");
+    let uncommitted_file = PathBuf::from(&w3.artifact_ids[0]);
+    assert!(uncommitted_file.exists());
+    sink.abort(&ctx3, h3)
+        .await
+        .expect("fresh abort must not read historical delta manifests");
+    assert!(!uncommitted_file.exists());
+}
+
+#[tokio::test]
+async fn rerun_committed_run_id_older_than_max_snapshots_protects_on_abort_and_compacts_on_commit()
+{
+    let oracle = load_p0_synthetic_patients().expect("oracle");
+    let warehouse = TempWarehouse::new("pruned-run-id-retry");
+    let catalog = Arc::new(InMemorySqlCatalog::new("unbak_lake").expect("catalog"));
+    // Keep only 2 snapshots in metadata so the initial run_id is pruned from `snapshots`.
+    let sink = IcebergSink::new(
+        IcebergConfig::new(warehouse.path(), "dbo").with_max_snapshots_retained(2),
+        Arc::clone(&catalog) as Arc<dyn LakeCatalog>,
+    )
+    .expect("sink");
+    let target = make_target_schema(&oracle);
+    let budget = Arc::new(ByteBudget::new(16 * 1024 * 1024).expect("budget"));
+
+    // Commit 1 with run_id = "old-committed-run", partition 0 (rows 0..10).
+    let old_ctx = Ctx::new(
+        RunId::new("old-committed-run"),
+        Arc::clone(&budget),
+        CancellationToken::new(),
+    );
+    let h1 = sink
+        .prepare(&old_ctx, &target, WriteMode::Raw)
+        .await
+        .expect("prepare 1");
+    let p0 = make_partition(&oracle, 0, 0, 10);
+    let w0 = sink
+        .write(
+            &old_ctx,
+            &h1,
+            &p0,
+            batches_stream(vec![oracle.batch().slice(0, 10)]),
+        )
+        .await
+        .expect("write 1");
+    let committed_p0_path = PathBuf::from(&w0.artifact_ids[0]);
+    sink.commit(&old_ctx, h1, vec![w0]).await.expect("commit 1");
+
+    // Advance 3 more commits with fresh run_ids so "old-committed-run" is pruned from `snapshots`.
+    for idx in 1..=3_usize {
+        let ctx = Ctx::new(
+            RunId::new(format!("newer-run-{idx}")),
+            Arc::clone(&budget),
+            CancellationToken::new(),
+        );
+        let h = sink
+            .prepare(&ctx, &target, WriteMode::Raw)
+            .await
+            .expect("prepare newer");
+        let start = idx * 10;
+        let part = make_partition(&oracle, u64::try_from(idx).expect("u64"), start, start + 10);
+        let w = sink
+            .write(
+                &ctx,
+                &h,
+                &part,
+                batches_stream(vec![oracle.batch().slice(start, 10)]),
+            )
+            .await
+            .expect("write newer");
+        sink.commit(&ctx, h, vec![w]).await.expect("commit newer");
+    }
+
+    let entry_mid = catalog
+        .load_table("dbo", "p0_synthetic_patients")
+        .await
+        .expect("load mid")
+        .expect("exists mid");
+    let meta_mid =
+        TableMetadataV2::load_from_file(Path::new(&entry_mid.metadata_location)).expect("meta mid");
+    assert_eq!(meta_mid.snapshots.len(), 2);
+    assert!(
+        meta_mid
+            .snapshots
+            .iter()
+            .all(|s| s.summary.get("unbak.run-id").map(String::as_str) != Some("old-committed-run")),
+        "old-committed-run must have been pruned from metadata.snapshots"
+    );
+
+    // Re-run "old-committed-run" and abort: must protect committed p0 while deleting new p4.
+    let h_abort = sink
+        .prepare(&old_ctx, &target, WriteMode::Raw)
+        .await
+        .expect("prepare retry abort");
+    let _w0_overwrite = sink
+        .write(
+            &old_ctx,
+            &h_abort,
+            &p0,
+            batches_stream(vec![oracle.batch().slice(0, 10)]),
+        )
+        .await
+        .expect("write p0 overwrite");
+    let p4 = make_partition(&oracle, 4, 40, 50);
+    let w4_new = sink
+        .write(
+            &old_ctx,
+            &h_abort,
+            &p4,
+            batches_stream(vec![oracle.batch().slice(40, 10)]),
+        )
+        .await
+        .expect("write p4 new");
+    let uncommitted_p4_path = PathBuf::from(&w4_new.artifact_ids[0]);
+    assert!(committed_p0_path.exists());
+    assert!(uncommitted_p4_path.exists());
+
+    sink.abort(&old_ctx, h_abort).await.expect("abort retry");
+    assert!(
+        committed_p0_path.exists(),
+        "abort must protect previously committed file even when its snapshot was pruned"
+    );
+    assert!(
+        !uncommitted_p4_path.exists(),
+        "abort must still delete newly created uncommitted files"
+    );
+
+    // Re-run "old-committed-run" and commit: must detect collision, compact, and deduplicate totals.
+    let h_commit = sink
+        .prepare(&old_ctx, &target, WriteMode::Raw)
+        .await
+        .expect("prepare retry commit");
+    let w0_retry = sink
+        .write(
+            &old_ctx,
+            &h_commit,
+            &p0,
+            batches_stream(vec![oracle.batch().slice(0, 10)]),
+        )
+        .await
+        .expect("write p0 retry");
+    let w4_commit = sink
+        .write(
+            &old_ctx,
+            &h_commit,
+            &p4,
+            batches_stream(vec![oracle.batch().slice(40, 10)]),
+        )
+        .await
+        .expect("write p4 commit");
+    sink.commit(&old_ctx, h_commit, vec![w0_retry, w4_commit])
+        .await
+        .expect("commit retry");
+
+    let entry_final = catalog
+        .load_table("dbo", "p0_synthetic_patients")
+        .await
+        .expect("load final")
+        .expect("exists final");
+    let meta_final = TableMetadataV2::load_from_file(Path::new(&entry_final.metadata_location))
+        .expect("meta final");
+    let snap_final = meta_final.current_snapshot().expect("snap final");
+    assert_eq!(
+        snap_final
+            .summary
+            .get("total-data-files")
+            .map(String::as_str),
+        Some("5"),
+        "overwritten pruned-snapshot path must be deduplicated"
+    );
+    assert_eq!(
+        snap_final.summary.get("total-records").map(String::as_str),
+        Some("50"),
+        "overwritten pruned-snapshot path must not double-count rows"
+    );
+    let manifest_final = meta_final
+        .load_current_manifest()
+        .expect("manifest final")
+        .expect("some");
+    assert_eq!(manifest_final.data_files.len(), 5);
+}
+
+#[tokio::test]
+async fn rerun_crashed_run_id_deletes_uncommitted_orphan_on_abort() {
+    let oracle = load_p0_synthetic_patients().expect("oracle");
+    let warehouse = TempWarehouse::new("crashed-orphan-cleanup");
+    let catalog = Arc::new(InMemorySqlCatalog::new("unbak_lake").expect("catalog"));
+    let sink = IcebergSink::new(
+        IcebergConfig::new(warehouse.path(), "dbo"),
+        Arc::clone(&catalog) as Arc<dyn LakeCatalog>,
+    )
+    .expect("sink");
+    let target = make_target_schema(&oracle);
+    let budget = Arc::new(ByteBudget::new(16 * 1024 * 1024).expect("budget"));
+
+    // Simulate a crashed run that wrote a Parquet file on disk but never committed.
+    let crashed_ctx = Ctx::new(
+        RunId::new("crashed-run"),
+        Arc::clone(&budget),
+        CancellationToken::new(),
+    );
+    let h_crashed = sink
+        .prepare(&crashed_ctx, &target, WriteMode::Raw)
+        .await
+        .expect("prepare crashed");
+    let p0 = make_partition(&oracle, 0, 0, 15);
+    let w_crashed = sink
+        .write(
+            &crashed_ctx,
+            &h_crashed,
+            &p0,
+            batches_stream(vec![oracle.batch().slice(0, 15)]),
+        )
+        .await
+        .expect("write crashed");
+    let orphan_path = PathBuf::from(&w_crashed.artifact_ids[0]);
+    assert!(orphan_path.exists());
+    // Drop handle without commit or abort (simulating worker/process crash).
+    drop(h_crashed);
+
+    // Re-run with a fresh sink instance using the same run_id, then abort.
+    let retry_sink = IcebergSink::new(
+        IcebergConfig::new(warehouse.path(), "dbo"),
+        Arc::clone(&catalog) as Arc<dyn LakeCatalog>,
+    )
+    .expect("retry sink");
+    let h_retry = retry_sink
+        .prepare(&crashed_ctx, &target, WriteMode::Raw)
+        .await
+        .expect("prepare retry");
+    let _w_retry = retry_sink
+        .write(
+            &crashed_ctx,
+            &h_retry,
+            &p0,
+            batches_stream(vec![oracle.batch().slice(0, 15)]),
+        )
+        .await
+        .expect("write retry");
+    assert!(orphan_path.exists());
+
+    retry_sink
+        .abort(&crashed_ctx, h_retry)
+        .await
+        .expect("abort retry");
+    assert!(
+        !orphan_path.exists(),
+        "abort must delete uncommitted orphan file from crashed prior run"
+    );
+}
+
+#[tokio::test]
+async fn distributed_uncached_commit_detects_committed_collision_and_compacts() {
+    let oracle = load_p0_synthetic_patients().expect("oracle");
+    let warehouse = TempWarehouse::new("dist-uncached-collision");
+    let catalog = Arc::new(InMemorySqlCatalog::new("unbak_lake").expect("catalog"));
+    let target = make_target_schema(&oracle);
+    let budget = Arc::new(ByteBudget::new(16 * 1024 * 1024).expect("budget"));
+
+    let coordinator = IcebergSink::new(
+        IcebergConfig::new(warehouse.path(), "dbo"),
+        Arc::clone(&catalog) as Arc<dyn LakeCatalog>,
+    )
+    .expect("coordinator");
+    let worker = IcebergSink::new(
+        IcebergConfig::new(warehouse.path(), "dbo"),
+        Arc::clone(&catalog) as Arc<dyn LakeCatalog>,
+    )
+    .expect("worker");
+
+    let ctx = Ctx::new(
+        RunId::new("dist-collision-run"),
+        Arc::clone(&budget),
+        CancellationToken::new(),
+    );
+    let p0 = make_partition(&oracle, 0, 0, 20);
+    let p1 = make_partition(&oracle, 1, 20, 50);
+
+    // Commit 1: worker writes p0, separate coordinator commits it via uncached artifact path.
+    let ch1 = coordinator
+        .prepare(&ctx, &target, WriteMode::Raw)
+        .await
+        .expect("coord prepare 1");
+    let wh1 = worker
+        .prepare(&ctx, &target, WriteMode::Raw)
+        .await
+        .expect("worker prepare 1");
+    let w0 = worker
+        .write(
+            &ctx,
+            &wh1,
+            &p0,
+            batches_stream(vec![oracle.batch().slice(0, 20)]),
+        )
+        .await
+        .expect("worker write p0");
+    coordinator
+        .commit(&ctx, ch1, vec![w0])
+        .await
+        .expect("coord commit 1");
+
+    // Commit 2: same run_id, worker re-writes p0 (colliding with committed path) and writes p1,
+    // and a separate coordinator (with empty staged_files) commits both via uncached artifacts.
+    let ch2 = coordinator
+        .prepare(&ctx, &target, WriteMode::Raw)
+        .await
+        .expect("coord prepare 2");
+    let wh2 = worker
+        .prepare(&ctx, &target, WriteMode::Raw)
+        .await
+        .expect("worker prepare 2");
+    let w0_retry = worker
+        .write(
+            &ctx,
+            &wh2,
+            &p0,
+            batches_stream(vec![oracle.batch().slice(0, 20)]),
+        )
+        .await
+        .expect("worker write p0 retry");
+    let w1 = worker
+        .write(
+            &ctx,
+            &wh2,
+            &p1,
+            batches_stream(vec![oracle.batch().slice(20, 30)]),
+        )
+        .await
+        .expect("worker write p1");
+    coordinator
+        .commit(&ctx, ch2, vec![w0_retry, w1])
+        .await
+        .expect("coord commit 2");
+
+    let entry = catalog
+        .load_table("dbo", "p0_synthetic_patients")
+        .await
+        .expect("load")
+        .expect("exists");
+    let meta = TableMetadataV2::load_from_file(Path::new(&entry.metadata_location)).expect("meta");
+    let snap = meta.current_snapshot().expect("snap");
+    assert_eq!(
+        snap.summary.get("total-data-files").map(String::as_str),
+        Some("2"),
+        "distributed uncached commit must deduplicate colliding committed path"
+    );
+    assert_eq!(
+        snap.summary.get("total-records").map(String::as_str),
+        Some("50"),
+        "distributed uncached commit must not double-count rows"
+    );
+    let manifest_list = meta
+        .load_current_manifest_list()
+        .expect("list")
+        .expect("some");
+    assert_eq!(
+        manifest_list.manifests.len(),
+        1,
+        "collision must trigger manifest compaction into a single delta manifest"
+    );
+    let manifest = meta
+        .load_current_manifest()
+        .expect("manifest")
+        .expect("some");
+    assert_eq!(manifest.data_files.len(), 2);
+}

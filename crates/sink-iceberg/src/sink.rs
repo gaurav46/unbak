@@ -213,14 +213,19 @@ struct StageMeta {
     arrow_schema: Arc<Schema>,
     iceberg_schema: IcebergSchema,
     base_metadata_location: String,
-    committed_paths: BTreeSet<String>,
 }
 
 #[derive(Debug, Default)]
 struct StageMutable {
     staged_files: BTreeMap<PartitionId, Arc<[DataFileEntry]>>,
     created_paths: BTreeSet<PathBuf>,
+    collision_candidates: BTreeSet<PathBuf>,
     finalized: bool,
+}
+
+struct CommitStageSnapshot {
+    staged_files: BTreeMap<PartitionId, Arc<[DataFileEntry]>>,
+    has_collision_candidates: bool,
 }
 
 #[derive(Debug)]
@@ -397,7 +402,12 @@ impl IcebergSink {
         })
     }
 
-    fn record_created_file(&self, stage_id: &str, file_path: &Path) -> Result<()> {
+    fn record_written_file(
+        &self,
+        stage_id: &str,
+        file_path: &Path,
+        existed_before_write: bool,
+    ) -> Result<()> {
         let stage = {
             let guard = self
                 .stages
@@ -406,13 +416,16 @@ impl IcebergSink {
             guard.get(stage_id).cloned()
         };
         if let Some(stage) = stage {
-            let path_str = file_path.to_str().unwrap_or_default();
-            if !stage.meta.committed_paths.contains(path_str) {
-                let mut mutable = stage
-                    .mutable
-                    .lock()
-                    .map_err(|_| Error::bug("IcebergSink stage mutable lock poisoned"))?;
-                if !mutable.finalized {
+            let mut mutable = stage
+                .mutable
+                .lock()
+                .map_err(|_| Error::bug("IcebergSink stage mutable lock poisoned"))?;
+            if !mutable.finalized {
+                if existed_before_write {
+                    if !mutable.created_paths.contains(file_path) {
+                        mutable.collision_candidates.insert(file_path.to_path_buf());
+                    }
+                } else if !mutable.collision_candidates.contains(file_path) {
                     mutable.created_paths.insert(file_path.to_path_buf());
                 }
             }
@@ -451,15 +464,28 @@ impl IcebergSink {
                 format!("stage handle `{stage_id}` was aborted or finalized during write"),
             ));
         }
-        for entry in entries.iter() {
-            if !stage.meta.committed_paths.contains(&entry.file_path) {
-                mutable
-                    .created_paths
-                    .insert(PathBuf::from(&entry.file_path));
-            }
-        }
         mutable.staged_files.insert(partition_id, entries);
         Ok(())
+    }
+
+    fn snapshot_stage_for_commit(
+        stage: &StageEntry,
+        stage_id: &str,
+    ) -> Result<CommitStageSnapshot> {
+        let mutable = stage
+            .mutable
+            .lock()
+            .map_err(|_| Error::bug("IcebergSink stage mutable lock poisoned"))?;
+        if mutable.finalized {
+            return Err(Error::data(
+                "IcebergSink",
+                format!("unknown or already finalized stage handle `{stage_id}`"),
+            ));
+        }
+        Ok(CommitStageSnapshot {
+            staged_files: mutable.staged_files.clone(),
+            has_collision_candidates: !mutable.collision_candidates.is_empty(),
+        })
     }
 
     fn remove_stage(&self, stage_id: &str) -> Result<Option<Arc<StageEntry>>> {
@@ -591,20 +617,6 @@ impl Sink for IcebergSink {
             )
             .await?;
 
-        let base_meta_path = PathBuf::from(&base_metadata_location);
-        let committed_paths = tokio::task::spawn_blocking(move || -> Result<BTreeSet<String>> {
-            let meta = TableMetadataV2::load_from_file(&base_meta_path)?;
-            let mut paths = BTreeSet::new();
-            if let Some(manifest) = meta.load_current_manifest()? {
-                for entry in manifest.data_files {
-                    paths.insert(entry.file_path);
-                }
-            }
-            Ok(paths)
-        })
-        .await
-        .map_err(|_| Error::transient("IcebergSink::prepare", "metadata load task aborted"))??;
-
         let stage_id = format!("iceberg:{namespace}.{table}:{run_segment}");
         let entry = Arc::new(StageEntry {
             meta: Arc::new(StageMeta {
@@ -615,7 +627,6 @@ impl Sink for IcebergSink {
                 arrow_schema: Arc::clone(&schema.arrow_schema),
                 iceberg_schema,
                 base_metadata_location,
-                committed_paths,
             }),
             mutable: Mutex::new(StageMutable::default()),
         });
@@ -708,8 +719,13 @@ impl Sink for IcebergSink {
                 continue;
             }
 
-            if let Some(entry) = writer.write_batch(ctx, &batch).await? {
-                self.record_created_file(&handle.stage_id, Path::new(&entry.file_path))?;
+            if let Some(written) = writer.write_batch_tracked(ctx, &batch).await? {
+                let entry = written.entry;
+                self.record_written_file(
+                    &handle.stage_id,
+                    Path::new(&entry.file_path),
+                    written.existed_before_write,
+                )?;
 
                 rows_written = rows_written
                     .checked_add(entry.record_count)
@@ -723,8 +739,13 @@ impl Sink for IcebergSink {
             }
         }
 
-        if let Some(entry) = writer.finish(ctx).await? {
-            self.record_created_file(&handle.stage_id, Path::new(&entry.file_path))?;
+        if let Some(written) = writer.finish_tracked(ctx).await? {
+            let entry = written.entry;
+            self.record_written_file(
+                &handle.stage_id,
+                Path::new(&entry.file_path),
+                written.existed_before_write,
+            )?;
 
             rows_written = rows_written
                 .checked_add(entry.record_count)
@@ -772,30 +793,17 @@ impl Sink for IcebergSink {
 
         let stage = self.get_stage(&handle.stage_id)?;
         let meta = Arc::clone(&stage.meta);
-        let staged_files: BTreeMap<PartitionId, Arc<[DataFileEntry]>> = {
-            let mutable = stage
-                .mutable
-                .lock()
-                .map_err(|_| Error::bug("IcebergSink stage mutable lock poisoned"))?;
-            if mutable.finalized {
-                return Err(Error::data(
-                    "IcebergSink",
-                    format!(
-                        "unknown or already finalized stage handle `{}`",
-                        handle.stage_id
-                    ),
-                ));
-            }
-            mutable.staged_files.clone()
-        };
+        let CommitStageSnapshot {
+            staged_files,
+            has_collision_candidates,
+        } = Self::snapshot_stage_for_commit(&stage, &handle.stage_id)?;
         let run_segment = sanitize_run_id_segment(ctx.run_id().as_str())?;
         let data_dir = meta.table_location.join("data");
-        let metadata_dir = meta.table_location.join("metadata");
-        let base_meta_path = PathBuf::from(&meta.base_metadata_location);
 
         let (mut resolved_entries, uncached_tasks) =
             partition_commit_artifacts(&writes, &staged_files);
-        if !uncached_tasks.is_empty() {
+        let has_uncached_artifacts = !uncached_tasks.is_empty();
+        if has_uncached_artifacts {
             let inspected = inspect_uncached_artifacts(
                 ctx,
                 uncached_tasks,
@@ -822,6 +830,7 @@ impl Sink for IcebergSink {
         let run_for_build = run_segment;
         let partitions_committed = writes.len();
         let max_delta_manifests = self.config.max_delta_manifests;
+        let needs_collision_scan = has_collision_candidates || has_uncached_artifacts;
 
         let committed = tokio::task::spawn_blocking(move || {
             write_snapshot_files_blocking(
@@ -829,9 +838,8 @@ impl Sink for IcebergSink {
                 &added_files,
                 partitions_committed,
                 &run_for_build,
-                &metadata_dir,
-                &base_meta_path,
                 max_delta_manifests,
+                needs_collision_scan,
             )
         })
         .await
@@ -886,18 +894,46 @@ impl Sink for IcebergSink {
             return Ok(());
         };
 
-        let created_paths: Vec<PathBuf> = {
+        let (created_paths, collision_candidates): (Vec<PathBuf>, Vec<PathBuf>) = {
             let mut mutable = stage
                 .mutable
                 .lock()
                 .map_err(|_| Error::bug("IcebergSink stage mutable lock poisoned"))?;
-            std::mem::take(&mut mutable.created_paths)
-                .into_iter()
-                .collect()
+            (
+                std::mem::take(&mut mutable.created_paths)
+                    .into_iter()
+                    .collect(),
+                std::mem::take(&mut mutable.collision_candidates)
+                    .into_iter()
+                    .collect(),
+            )
         };
 
+        let mut paths_to_remove = created_paths;
+        if !collision_candidates.is_empty() {
+            let base_meta_path = PathBuf::from(&stage.meta.base_metadata_location);
+            let committed_paths =
+                tokio::task::spawn_blocking(move || -> Result<BTreeSet<String>> {
+                    let meta = TableMetadataV2::load_from_file(&base_meta_path)?;
+                    meta.load_current_manifest_paths()
+                })
+                .await
+                .map_err(|_| {
+                    Error::transient("IcebergSink::abort", "metadata load task aborted")
+                })??;
+
+            for candidate in collision_candidates {
+                let is_committed = candidate
+                    .to_str()
+                    .is_some_and(|s| committed_paths.contains(s));
+                if !is_committed {
+                    paths_to_remove.push(candidate);
+                }
+            }
+        }
+
         let mut removed: usize = 0;
-        for path in &created_paths {
+        for path in &paths_to_remove {
             match tokio::fs::remove_file(path).await {
                 Ok(()) => {
                     removed = removed.saturating_add(1);
@@ -1245,16 +1281,22 @@ fn write_snapshot_files_blocking(
     added_files: &[DataFileEntry],
     partitions_committed: usize,
     run_id: &str,
-    metadata_dir: &Path,
-    base_meta_path: &Path,
     max_delta_manifests: usize,
+    needs_collision_scan: bool,
 ) -> Result<CommittedSnapshotFiles> {
+    let metadata_dir = meta.table_location.join("metadata");
+    let base_meta_path = Path::new(&meta.base_metadata_location);
     let base_meta = TableMetadataV2::load_from_file(base_meta_path)?;
     let parent_manifest_list = base_meta.load_current_manifest_list()?;
 
-    let overwrites_existing = added_files
-        .iter()
-        .any(|f| meta.committed_paths.contains(&f.file_path));
+    let overwrites_existing = if parent_manifest_list.is_some() && needs_collision_scan {
+        let committed_paths = base_meta.load_current_manifest_paths()?;
+        added_files
+            .iter()
+            .any(|f| committed_paths.contains(&f.file_path))
+    } else {
+        false
+    };
     let parent_is_legacy = parent_manifest_list
         .as_ref()
         .is_some_and(|m| m.manifests.is_empty() && !m.data_files.is_empty());
@@ -1276,7 +1318,7 @@ fn write_snapshot_files_blocking(
                 overwrites_existing,
                 snap_id,
                 next_seq,
-                metadata_dir,
+                &metadata_dir,
             )?
         } else {
             write_incremental_delta_manifest(
@@ -1285,7 +1327,7 @@ fn write_snapshot_files_blocking(
                 base_meta.current_schema_id,
                 snap_id,
                 next_seq,
-                metadata_dir,
+                &metadata_dir,
             )?
         };
 
@@ -1297,7 +1339,7 @@ fn write_snapshot_files_blocking(
         data_files: Vec::new(),
         manifests: manifest_refs,
     };
-    let manifest_path = match manifest.write_atomic(metadata_dir) {
+    let manifest_path = match manifest.write_atomic(&metadata_dir) {
         Ok(path) => path,
         Err(err) => {
             let _ = std::fs::remove_file(&delta_manifest_path);
@@ -1326,7 +1368,7 @@ fn write_snapshot_files_blocking(
         }
     };
 
-    let new_meta_path = match next_meta.write_atomic(metadata_dir) {
+    let new_meta_path = match next_meta.write_atomic(&metadata_dir) {
         Ok(path) => path,
         Err(err) => {
             let _ = std::fs::remove_file(&manifest_path);

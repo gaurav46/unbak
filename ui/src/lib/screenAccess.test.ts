@@ -39,7 +39,7 @@ describe('screenAccess registry', () => {
     expect(canAccessScreen('presets', auditorPerms)).toBe(false);
     expect(canAccessScreen('approvals', auditorPerms)).toBe(false);
     expect(canAccessScreen('pipelines', auditorPerms)).toBe(false);
-    expect(canAccessScreen('keys', auditorPerms)).toBe(false);
+    expect(canAccessScreen('keys', auditorPerms)).toBe(true);
     expect(canAccessScreen('users', auditorPerms)).toBe(false);
     expect(canAccessScreen('alerts', auditorPerms)).toBe(false);
     expect(canAccessScreen('security', auditorPerms)).toBe(true);
@@ -48,6 +48,8 @@ describe('screenAccess registry', () => {
 
     expect(canAccessScreen('keys', ['keys:read'])).toBe(true);
     expect(canAccessScreen('keys', ['keys:manage'])).toBe(true);
+    expect(canAccessScreen('keys', ['catalog:read'])).toBe(false);
+    expect(canAccessScreen('keys', [])).toBe(false);
     expect(canAccessScreen('presets', ['catalog:read'])).toBe(true);
     expect(canAccessScreen('users', ['roles:manage'])).toBe(true);
     expect(canAccessScreen('alerts', ['notifications:manage'])).toBe(true);

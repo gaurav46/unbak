@@ -37,10 +37,7 @@ use crate::composite_string::{
 };
 #[cfg(test)]
 use crate::date_shift::DateShiftRef;
-use crate::date_shift::{
-    DateOffsetCacheKey, DateShiftPrefixes, civil_from_days, days_from_civil,
-    is_age_over_89_with_ref,
-};
+use crate::date_shift::{DateOffsetCacheKey, DateShiftPrefixes, civil_from_days, days_from_civil};
 use crate::entity::{
     DOMAIN_CHAR_SCRAMBLE, DOMAIN_CUSTOM_CATEGORICAL, DOMAIN_FAKE, DOMAIN_FAKE_LINKED, DOMAIN_FPE,
     DOMAIN_NOISE, DOMAIN_TOKENIZE, ENTITY_KEY_ABSENT_TAG, ENTITY_KEY_PRESENT_TAG, EntityLinkMap,
@@ -772,16 +769,15 @@ fn shift_iso_date_into<'a>(
         return Ok(LeafActionResult::ReplaceOutBuf);
     };
     let days = days_from_civil(year, month, day);
-    let shifted_days =
-        if generalize_over_89 && is_age_over_89_with_ref(days, ctx.date_ref.ref_civil) {
-            ctx.date_ref.top_code_days
-        } else {
-            let offset = resolve_cached_date_offset(prefixes, entity_type, key_ref, max_days, ctx);
-            days.checked_add(offset)
-                .ok_or_else(|| DeidError::DateOverflow {
-                    column: ctx.column.to_owned(),
-                })?
-        };
+    let shifted_days = if generalize_over_89 && ctx.date_ref.is_age_over_89(days) {
+        ctx.date_ref.top_code_days
+    } else {
+        let offset = resolve_cached_date_offset(prefixes, entity_type, key_ref, max_days, ctx);
+        days.checked_add(offset)
+            .ok_or_else(|| DeidError::DateOverflow {
+                column: ctx.column.to_owned(),
+            })?
+    };
     let (sy, sm, sd) = civil_from_days(shifted_days);
     ctx.scratch.out_buf.clear();
     ctx.scratch.out_buf.reserve(10 + suffix.len());

@@ -2725,4 +2725,163 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
       within(resourceSelect).queryByRole('option', { name: 'retention_policy' }),
     ).not.toBeInTheDocument();
   });
+
+  it('keeps keyboard focus on Server verify, Export CSV, and Export JSON while pending and suppresses duplicate activations', async () => {
+    const user = userEvent.setup();
+    const createObjectUrlSpy = vi
+      .spyOn(URL, 'createObjectURL')
+      .mockReturnValue('blob:mock-audit-export');
+    const revokeObjectUrlSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+    const anchorClickSpy = vi
+      .spyOn(HTMLAnchorElement.prototype, 'click')
+      .mockImplementation(() => {});
+
+    let verifyCalls = 0;
+    const verifyGate: { finish: (() => void) | null } = { finish: null };
+    let exportCalls = 0;
+    const exportGate: { finish: (() => void) | null } = { finish: null };
+
+    server.use(
+      http.get(`${API_BASE}/audit/verify`, () => {
+        verifyCalls += 1;
+        return new Promise<Response>((resolve) => {
+          verifyGate.finish = () => {
+            resolve(
+              HttpResponse.json({
+                chain_valid: true,
+                pqc_signatures_valid: true,
+                entries_checked: 4,
+                signed_entries: 4,
+                algorithm: 'ML-DSA-65',
+                error: null,
+              }),
+            );
+          };
+        });
+      }),
+      http.get(`${API_BASE}/audit/export`, ({ request }) => {
+        exportCalls += 1;
+        const format = new URL(request.url).searchParams.get('format') ?? 'csv';
+        return new Promise<Response>((resolve) => {
+          exportGate.finish = () => {
+            if (format === 'json') {
+              resolve(
+                new HttpResponse('[]', {
+                  status: 200,
+                  headers: {
+                    'Content-Type': 'application/json',
+                    'Content-Disposition': 'attachment; filename="unbak-audit-log.json"',
+                  },
+                }),
+              );
+              return;
+            }
+            resolve(
+              new HttpResponse('seq,action\r\n1,policy.update\r\n', {
+                status: 200,
+                headers: {
+                  'Content-Type': 'text/csv; charset=utf-8',
+                  'Content-Disposition': 'attachment; filename="unbak-audit-log.csv"',
+                },
+              }),
+            );
+          };
+        });
+      }),
+    );
+
+    try {
+      renderAppAs('casey.admin', 'security');
+      const auditSection = await screen.findByRole('region', {
+        name: /post-quantum signed audit log/i,
+      });
+      await within(auditSection).findByText(/intact & pqc-signed/i);
+
+      // 1. Server verify keeps focus with aria-disabled + aria-busy and ignores duplicate activations.
+      const serverVerifyBtn = within(auditSection).getByRole('button', { name: /server verify/i });
+      serverVerifyBtn.focus();
+      await user.keyboard('{Enter}');
+
+      await waitFor(() => {
+        expect(serverVerifyBtn).toHaveAttribute('aria-busy', 'true');
+      });
+      expect(serverVerifyBtn).toHaveTextContent('Verifying…');
+      expect(serverVerifyBtn).not.toBeDisabled();
+      expect(serverVerifyBtn).toHaveAttribute('aria-disabled', 'true');
+      expect(serverVerifyBtn).toHaveFocus();
+
+      await user.click(serverVerifyBtn);
+      await user.keyboard('{Enter}');
+      expect(verifyCalls).toBe(1);
+      expect(serverVerifyBtn).toHaveFocus();
+
+      verifyGate.finish?.();
+      await waitFor(() => {
+        expect(serverVerifyBtn).toHaveTextContent('Server verify');
+      });
+      expect(serverVerifyBtn).not.toHaveAttribute('aria-disabled');
+      expect(serverVerifyBtn).not.toHaveAttribute('aria-busy');
+      expect(serverVerifyBtn).toHaveFocus();
+
+      // 2. Export CSV keeps focus while pending, natively disables sibling Export JSON, and blocks duplicates.
+      const exportCsvBtn = within(auditSection).getByRole('button', { name: /export csv/i });
+      const exportJsonBtn = within(auditSection).getByRole('button', { name: /export json/i });
+      exportCsvBtn.focus();
+      await user.keyboard('{Enter}');
+
+      await waitFor(() => {
+        expect(exportCsvBtn).toHaveAttribute('aria-busy', 'true');
+      });
+      expect(exportCsvBtn).toHaveTextContent('Exporting…');
+      expect(exportCsvBtn).not.toBeDisabled();
+      expect(exportCsvBtn).toHaveAttribute('aria-disabled', 'true');
+      expect(exportCsvBtn).toHaveFocus();
+      expect(exportJsonBtn).toBeDisabled();
+
+      await user.click(exportCsvBtn);
+      await user.keyboard('{Enter}');
+      expect(exportCalls).toBe(1);
+      expect(exportCsvBtn).toHaveFocus();
+
+      exportGate.finish?.();
+      await waitFor(() => {
+        expect(exportCsvBtn).toHaveTextContent('Export CSV');
+      });
+      expect(exportCsvBtn).not.toHaveAttribute('aria-disabled');
+      expect(exportCsvBtn).not.toHaveAttribute('aria-busy');
+      expect(exportJsonBtn).toBeEnabled();
+      expect(exportCsvBtn).toHaveFocus();
+
+      // 3. Export JSON keeps focus while pending, natively disables sibling Export CSV, and blocks duplicates.
+      exportJsonBtn.focus();
+      await user.keyboard('{Enter}');
+
+      await waitFor(() => {
+        expect(exportJsonBtn).toHaveAttribute('aria-busy', 'true');
+      });
+      expect(exportJsonBtn).toHaveTextContent('Exporting…');
+      expect(exportJsonBtn).not.toBeDisabled();
+      expect(exportJsonBtn).toHaveAttribute('aria-disabled', 'true');
+      expect(exportJsonBtn).toHaveFocus();
+      expect(exportCsvBtn).toBeDisabled();
+
+      await user.click(exportJsonBtn);
+      await user.keyboard('{Enter}');
+      expect(exportCalls).toBe(2);
+      expect(exportJsonBtn).toHaveFocus();
+
+      exportGate.finish?.();
+      await waitFor(() => {
+        expect(exportJsonBtn).toHaveTextContent('Export JSON');
+      });
+      expect(exportJsonBtn).not.toHaveAttribute('aria-disabled');
+      expect(exportJsonBtn).not.toHaveAttribute('aria-busy');
+      expect(exportCsvBtn).toBeEnabled();
+      expect(exportJsonBtn).toHaveFocus();
+    } finally {
+      createObjectUrlSpy.mockRestore();
+      revokeObjectUrlSpy.mockRestore();
+      anchorClickSpy.mockRestore();
+    }
+  });
 });

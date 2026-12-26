@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { CheckCircle2, KeyRound } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import { useConfirmPasswordReset, useValidatePasswordReset } from '../api/publicAuthHooks';
-import { ActionButton } from '../components/FormControls';
+import { ActionButton, Heading } from '../components/FormControls';
 import {
   TokenPasswordSetupScreen,
   type BackToSignInOptions,
@@ -76,13 +76,14 @@ export function PasswordResetScreen({ token, onBackToSignIn }: PasswordResetScre
                 aria-hidden="true"
               />
               <div className="space-y-1">
-                <h2
+                <Heading
+                  level="card"
                   ref={completedHeadingRef}
                   tabIndex={-1}
-                  className="focus-ring-visible text-sm font-semibold rounded-sm"
+                  className="focus-ring-visible rounded-sm"
                 >
                   Password updated
-                </h2>
+                </Heading>
                 <p className="text-xs text-slate-600 leading-relaxed">
                   Password reset succeeded for{' '}
                   <span className="font-mono">@{completedUsername}</span>. Existing sessions have
@@ -94,7 +95,8 @@ export function PasswordResetScreen({ token, onBackToSignIn }: PasswordResetScre
               type="button"
               tone="primary"
               onClick={() => onBackToSignIn()}
-              className="w-full rounded-full px-4 py-2 text-sm font-semibold"
+              size="lg"
+              className="w-full"
             >
               Sign in with new password
             </ActionButton>

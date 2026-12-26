@@ -1037,6 +1037,7 @@ async fn server_abort_run_revokes_lease_and_stops_active_worker_source_reads() {
                 target_mode: TargetMode::Raw,
                 schedule_cron: None,
                 schedule_timezone: None,
+                schedules: None,
                 drift_policy: None,
                 pre_run_freshness_check_enabled: None,
                 pre_run_freshness_limit_secs: None,

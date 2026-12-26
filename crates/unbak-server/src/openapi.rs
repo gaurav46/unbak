@@ -775,6 +775,23 @@ fn build_paths() -> Value {
         }),
     );
     add(
+        "/api/schema-changes/summary",
+        json!({
+            "get": op(
+                "getSchemaChangesSummary",
+                "catalog",
+                "Get lightweight counts of unresolved schema drift records, optionally scoped to a connection (catalog:read)",
+                true,
+                json!([
+                    { "name": "connection_id", "in": "query", "required": false, "schema": { "type": "string", "format": "uuid" } }
+                ]),
+                None,
+                "200",
+                ref_schema("SchemaChangesSummary")
+            )
+        }),
+    );
+    add(
         "/api/schema-changes/preview-draft",
         json!({
             "post": with_400_response(
@@ -2427,6 +2444,14 @@ fn insert_pipeline_retry_properties(props: &mut serde_json::Map<String, Value>) 
 fn pipeline_mutation_properties() -> Value {
     let mut props = serde_json::Map::new();
     insert_pipeline_core_properties(&mut props);
+    props.insert(
+        "schedules".to_owned(),
+        json!({
+            "type": "array",
+            "items": ref_schema("PipelineScheduleEntryInput"),
+            "maxItems": 10
+        }),
+    );
     props.insert(
         "post_job_scripts".to_owned(),
         json!({ "type": "array", "items": ref_schema("PostJobScriptInput") }),
@@ -5355,6 +5380,17 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "SchemaChangesSummary",
+        json!({
+            "type": "object",
+            "required": ["unresolved_count", "unresolved_breaking_count"],
+            "properties": {
+                "unresolved_count": { "type": "integer", "minimum": 0 },
+                "unresolved_breaking_count": { "type": "integer", "minimum": 0 }
+            }
+        }),
+    );
+    add(
         "ResolveSchemaChangeRequest",
         json!({
             "type": "object",
@@ -5770,23 +5806,11 @@ fn build_schemas() -> Value {
             "properties": pipeline_mutation_properties()
         }),
     );
-    let mut update_pipeline_props = match pipeline_mutation_properties() {
-        Value::Object(map) => map,
-        _ => serde_json::Map::new(),
-    };
-    update_pipeline_props.insert(
-        "schedules".to_owned(),
-        json!({
-            "type": "array",
-            "items": ref_schema("PipelineScheduleEntryInput"),
-            "maxItems": 10
-        }),
-    );
     add(
         "UpdatePipelineRequest",
         json!({
             "type": "object",
-            "properties": Value::Object(update_pipeline_props)
+            "properties": pipeline_mutation_properties()
         }),
     );
     add(

@@ -52,11 +52,7 @@ export function NoApproverCallout({
         </div>
       </div>
       {canManageUsers && onOpenUsers && (
-        <OutlinedButton
-          tone="primary"
-          onClick={onOpenUsers}
-          className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-white px-3 py-1.5 text-xs font-semibold"
-        >
+        <OutlinedButton tone="primary" onClick={onOpenUsers} className="shrink-0 bg-white">
           <UserPlus className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
           Open Users &amp; Access
         </OutlinedButton>

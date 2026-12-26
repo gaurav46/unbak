@@ -101,14 +101,10 @@ const UnmaskReasonForm = memo(function UnmaskReasonForm({
         )}
       </FormField>
       <div className="flex items-center justify-end gap-2">
-        <OutlinedButton type="button" onClick={onCancel} className="rounded-md px-2.5 py-1 text-xs">
+        <OutlinedButton type="button" onClick={onCancel} size="sm">
           Cancel
         </OutlinedButton>
-        <ActionButton
-          type="submit"
-          data-testid="table-preview-unmask-submit"
-          className="rounded-md px-3 py-1 text-xs font-semibold"
-        >
+        <ActionButton type="submit" data-testid="table-preview-unmask-submit" size="sm">
           Unmask &amp; audit
         </ActionButton>
       </div>
@@ -441,7 +437,6 @@ export function TablePreviewPanel({
                 onClick={() => {
                   setShowUnmaskForm((prev) => !prev);
                 }}
-                className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium"
               >
                 <Eye className="h-3.5 w-3.5" aria-hidden="true" />
                 Unmask samples
@@ -701,7 +696,7 @@ export function TablePreviewPanel({
                   data-testid="table-preview-window-prev"
                   disabled={!columnWindow.hasPrevious}
                   onClick={() => setWindowIndex(Math.max(0, columnWindow.windowIndex - 1))}
-                  className="rounded-md px-2.5 py-1 text-xs font-medium"
+                  size="sm"
                 >
                   Previous
                 </OutlinedButton>
@@ -714,7 +709,7 @@ export function TablePreviewPanel({
                       Math.min(columnWindow.windowCount - 1, columnWindow.windowIndex + 1),
                     )
                   }
-                  className="rounded-md px-2.5 py-1 text-xs font-medium"
+                  size="sm"
                 >
                   Next
                 </OutlinedButton>

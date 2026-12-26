@@ -385,8 +385,10 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     const menuForDeleteConfirm = await openMoreMenu(user, alexCard);
     await user.click(within(menuForDeleteConfirm).getByRole('menuitem', { name: /^delete$/i }));
     await user.click(within(alexCard).getByRole('button', { name: /confirm delete/i }));
-    const userDeletedStatus = await within(screen.getByRole('main')).findByRole('status');
-    expect(userDeletedStatus).toHaveTextContent(/deleted user alex\.steward/i);
+    const userDeletedStatus = await within(screen.getByRole('main')).findByText(
+      /deleted user alex\.steward/i,
+    );
+    expect(userDeletedStatus).toHaveAttribute('role', 'status');
     await waitFor(() => expect(userDeletedStatus).toHaveFocus());
     expect(document.activeElement).not.toBe(document.body);
 
@@ -436,8 +438,10 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
 
     await user.click(within(roleEditor).getByRole('button', { name: /delete role/i }));
     await user.click(within(roleEditor).getByRole('button', { name: /confirm delete/i }));
-    const roleDeletedStatus = await within(screen.getByRole('main')).findByRole('status');
-    expect(roleDeletedStatus).toHaveTextContent(/deleted custom role "keyboard auditor"/i);
+    const roleDeletedStatus = await within(screen.getByRole('main')).findByText(
+      /deleted custom role "keyboard auditor"/i,
+    );
+    expect(roleDeletedStatus).toHaveAttribute('role', 'status');
     await waitFor(() => expect(roleDeletedStatus).toHaveFocus());
     expect(document.activeElement).not.toBe(document.body);
   });
@@ -2468,6 +2472,7 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
   it('requires inline revoke confirmation and isolates per-row busy locks during concurrent invitation actions', async () => {
     const user = userEvent.setup();
 
+    let resendElenaCalls = 0;
     let resolveResendElena!: () => void;
     let resolveRevokeMarcus!: () => void;
 
@@ -2502,6 +2507,7 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
         }),
       ),
       http.post(`${API_BASE}/users/invitations/${elenaId}/resend`, async () => {
+        resendElenaCalls += 1;
         await new Promise<void>((resolve) => {
           resolveResendElena = resolve;
         });
@@ -2535,9 +2541,21 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     expect(within(section).getByText('Marcus Chen')).toBeInTheDocument();
 
     // Start resending Elena (stays in flight) while confirming revoke on Marcus concurrently.
-    await user.click(within(elenaRow).getByRole('button', { name: /resend/i }));
-    expect(within(elenaRow).getByRole('button', { name: /resending/i })).toBeDisabled();
+    const elenaResendBtn = within(elenaRow).getByRole('button', { name: /resend/i });
+    elenaResendBtn.focus();
+    await user.keyboard('{Enter}');
+    expect(elenaResendBtn).toHaveTextContent('Resending…');
+    expect(elenaResendBtn).not.toBeDisabled();
+    expect(elenaResendBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(elenaResendBtn).toHaveAttribute('aria-busy', 'true');
+    expect(elenaResendBtn).toHaveFocus();
     expect(within(elenaRow).getByRole('button', { name: /^revoke$/i })).toBeDisabled();
+
+    // Duplicate activations while resending must be suppressed without losing focus.
+    await user.click(elenaResendBtn);
+    await user.keyboard('{Enter}');
+    expect(resendElenaCalls).toBe(1);
+    expect(elenaResendBtn).toHaveFocus();
 
     // Marcus row remains independently interactive while Elena is resending.
     await user.click(within(marcusRow).getByRole('button', { name: /^revoke$/i }));
@@ -2549,13 +2567,18 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     await waitFor(() => {
       expect(within(section).queryByText('Marcus Chen')).not.toBeInTheDocument();
     });
-    expect(within(elenaRow).getByRole('button', { name: /resending/i })).toBeDisabled();
+    expect(elenaResendBtn).toHaveTextContent('Resending…');
+    expect(elenaResendBtn).not.toBeDisabled();
+    expect(elenaResendBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(elenaResendBtn).toHaveAttribute('aria-busy', 'true');
 
     // Complete Elena's resend; Elena's controls re-enable.
     resolveResendElena();
     await waitFor(() => {
       expect(within(elenaRow).getByRole('button', { name: /^resend$/i })).toBeEnabled();
     });
+    expect(elenaResendBtn).not.toHaveAttribute('aria-disabled');
+    expect(elenaResendBtn).not.toHaveAttribute('aria-busy');
   });
 
   it('restores focus on PendingOverridePrompt Clear draft and Apply & save, preserves focus when pending, and wires submit buttons across user forms', async () => {

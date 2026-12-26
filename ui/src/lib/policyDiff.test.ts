@@ -169,13 +169,96 @@ describe('diffPolicyDefinitions', () => {
       ...base,
       subsetting: {
         ...v1.subsetting!,
+        lookup_mode: 'referenced_only',
         out_of_subset_mode: 'truncate',
       },
     };
     const oosDiff = diffPolicyDefinitions(v1, v3);
     expect(oosDiff).toHaveLength(1);
-    expect(oosDiff[0]?.before).toContain('out_of_subset=full');
-    expect(oosDiff[0]?.after).toContain('out_of_subset=truncate');
+    expect(oosDiff[0]?.before).toContain('Upstream lookup: Full copy');
+    expect(oosDiff[0]?.after).toContain('Upstream lookup: Referenced rows only');
+    expect(oosDiff[0]?.before).toContain('Out-of-subset: Full copy');
+    expect(oosDiff[0]?.after).toContain('Out-of-subset: Truncate (0 rows)');
+    expect(oosDiff[0]?.after).not.toContain('lookup=');
+    expect(oosDiff[0]?.after).not.toContain('out_of_subset=');
+  });
+
+  it('reports a changed subsetting diff entry when swapping one cycle_break_edge for another of the same length', () => {
+    const withEdgeA: PolicyDefinition = {
+      ...base,
+      subsetting: {
+        targets: [{ target_schema: 'public', target_table: 'patients', sample_percent: 10 }],
+        seed_ref: 'seed-1',
+        lookup_mode: 'referenced_only',
+        out_of_subset_mode: 'truncate',
+        cycle_break_edges: [
+          {
+            from_schema: 'public',
+            from_table: 'encounters',
+            constraint_name: 'fk_encounters_patient',
+          },
+        ],
+        virtual_foreign_keys: [],
+      },
+    };
+    const withEdgeB: PolicyDefinition = {
+      ...base,
+      subsetting: {
+        ...withEdgeA.subsetting!,
+        cycle_break_edges: [
+          {
+            from_schema: 'public',
+            from_table: 'claims',
+            constraint_name: 'fk_claims_encounter',
+          },
+        ],
+      },
+    };
+
+    const diff = diffPolicyDefinitions(withEdgeA, withEdgeB);
+    expect(diff).toHaveLength(1);
+    expect(diff[0]).toMatchObject({
+      changeType: 'changed',
+      table: '(policy)',
+      target: 'subsetting',
+    });
+    expect(diff[0]?.before).toContain('Cycle-break edges: public.encounters:fk_encounters_patient');
+    expect(diff[0]?.after).toContain('Cycle-break edges: public.claims:fk_claims_encounter');
+    expect(diff[0]?.before).toContain('Upstream lookup: Referenced rows only');
+    expect(diff[0]?.after).toContain('Out-of-subset: Truncate (0 rows)');
+  });
+
+  it('produces zero diff entries when identical cycle_break_edges are only reordered', () => {
+    const edgeA = {
+      from_schema: 'public',
+      from_table: 'encounters',
+      constraint_name: 'fk_encounters_patient',
+    };
+    const edgeB = {
+      from_schema: 'public',
+      from_table: 'claims',
+      constraint_name: 'fk_claims_encounter',
+    };
+    const firstOrder: PolicyDefinition = {
+      ...base,
+      subsetting: {
+        targets: [{ target_schema: 'public', target_table: 'patients', sample_percent: 10 }],
+        seed_ref: 'seed-1',
+        lookup_mode: 'full',
+        out_of_subset_mode: 'full',
+        cycle_break_edges: [edgeA, edgeB],
+        virtual_foreign_keys: [],
+      },
+    };
+    const reversedOrder: PolicyDefinition = {
+      ...base,
+      subsetting: {
+        ...firstOrder.subsetting!,
+        cycle_break_edges: [edgeB, edgeA],
+      },
+    };
+
+    expect(diffPolicyDefinitions(firstOrder, reversedOrder)).toEqual([]);
   });
 
   it('emits structured per-path diff entries for every nested path rule parameter and key edit', () => {

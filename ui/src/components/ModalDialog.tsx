@@ -55,6 +55,8 @@ export interface ModalDialogProps {
    * Defaults to `aria-labelledby={labelledBy}`.
    */
   bodyAriaLabel?: string;
+  /** Optional `id` applied directly to the `role="dialog"` container (e.g. for `aria-controls`). */
+  dialogId?: string;
   /** Optional `data-testid` applied directly to the `role="dialog"` container. */
   dialogTestId?: string;
   /**
@@ -102,6 +104,7 @@ export function ModalDialog({
   footer,
   bodyClassName,
   bodyAriaLabel,
+  dialogId,
   dialogTestId,
   formProps,
   children,
@@ -157,9 +160,9 @@ export function ModalDialog({
   useEffect(() => {
     if (!open) return;
 
-    const dialogId = Symbol('ModalDialog');
-    dialogIdRef.current = dialogId;
-    openDialogStack.push(dialogId);
+    const dialogInstanceId = Symbol('ModalDialog');
+    dialogIdRef.current = dialogInstanceId;
+    openDialogStack.push(dialogInstanceId);
 
     const active = document.activeElement;
     previousFocusRef.current =
@@ -171,7 +174,7 @@ export function ModalDialog({
     restoreModalFocus();
 
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (!isTopmostDialog(dialogId)) {
+      if (!isTopmostDialog(dialogInstanceId)) {
         return;
       }
 
@@ -201,11 +204,11 @@ export function ModalDialog({
     document.addEventListener('keydown', handleKeyDown);
     return () => {
       document.removeEventListener('keydown', handleKeyDown);
-      const stackIdx = openDialogStack.lastIndexOf(dialogId);
+      const stackIdx = openDialogStack.lastIndexOf(dialogInstanceId);
       if (stackIdx !== -1) {
         openDialogStack.splice(stackIdx, 1);
       }
-      if (dialogIdRef.current === dialogId) {
+      if (dialogIdRef.current === dialogInstanceId) {
         dialogIdRef.current = null;
       }
       const shouldRestore = restoreFocusRefRef.current ? restoreFocusRefRef.current.current : true;
@@ -290,6 +293,7 @@ export function ModalDialog({
     >
       <div
         ref={dialogRef}
+        id={dialogId}
         data-testid={dialogTestId}
         tabIndex={-1}
         role="dialog"

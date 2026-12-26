@@ -303,7 +303,7 @@ export function PermissionOverridesEditor({
           tone="primary"
           disabled={!canApplyOverride}
           onClick={upsertOverride}
-          className="sm:col-span-2 rounded-lg px-3 py-1.5 text-xs font-semibold disabled:opacity-40"
+          className="sm:col-span-2 disabled:opacity-40"
         >
           {actionLabel}
         </OutlinedButton>
@@ -409,15 +409,11 @@ export function PendingOverridePrompt({
           disabled={!canApply}
           preserveFocusWhenPending
           onClick={handleApplyAndSave}
-          className="rounded-full px-3 py-1 text-xs font-semibold"
+          size="sm"
         >
           Apply &amp; save
         </ActionButton>
-        <OutlinedButton
-          disabled={pending}
-          onClick={handleClearDraft}
-          className="rounded-full px-3 py-1 text-xs font-medium"
-        >
+        <OutlinedButton disabled={pending} onClick={handleClearDraft} size="sm">
           Clear draft
         </OutlinedButton>
       </div>
@@ -660,7 +656,8 @@ export function ConcurrentUpdateBanner({
         <OutlinedButton
           disabled={disabled}
           onClick={handleKeepEdits}
-          className="min-h-8 rounded-full border-amber-400! bg-white! px-3.5 py-1 text-xs font-semibold text-amber-950! hover:bg-amber-100!"
+          size="sm"
+          className="border-amber-400! bg-white! text-amber-950! hover:bg-amber-100!"
         >
           Keep my edits
         </OutlinedButton>

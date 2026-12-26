@@ -534,7 +534,7 @@ describe('App screen-level ErrorBoundary and retryable lazy loaders', () => {
     expect(hasBearerToken()).toBe(true);
   });
 
-  it('recovers when the ActiveSessionConflictDialog lazy chunk fails and resets when publicRoute clears', async () => {
+  it('isolates ActiveSessionConflictDialog chunk failures in a recovery modal, supports Stay signed in and Escape dismissal with URL restoration, and recovers on Try again', async () => {
     vi.spyOn(console, 'error').mockImplementation(() => undefined);
     const user = userEvent.setup();
 
@@ -557,32 +557,68 @@ describe('App screen-level ErrorBoundary and retryable lazy loaders', () => {
     window.history.replaceState(null, '', '/invite/test-conflict-token');
     renderAppAs('casey.admin', 'connections');
     const initialToken = getBearerToken();
+    expect(initialToken).not.toBeNull();
 
-    const alert = await screen.findByRole('alert');
+    const recoveryDialog = await screen.findByRole('dialog', {
+      name: /unable to load session confirmation dialog/i,
+    });
+    const alert = within(recoveryDialog).getByRole('alert');
     expect(attempts).toBe(MAX_LAZY_RETRIES + 1);
-    expect(alert).toHaveTextContent('Unable to load session confirmation dialog.');
+    expect(alert).toHaveTextContent(
+      'This dialog could not be loaded after a brief network interruption. Your current session is still active.',
+    );
+    expect(alert).not.toHaveTextContent('ActiveSessionConflictDialog-def456.js');
+    expect(
+      screen.queryByRole('button', { name: /reload & sign in again/i }),
+    ).not.toBeInTheDocument();
     expect(hasBearerToken()).toBe(true);
 
-    // Clearing publicRoute via popstate resets the failed conflict-dialog loader via resetIfFailed().
-    act(() => {
-      window.history.replaceState(null, '', '/connections');
-      window.dispatchEvent(new PopStateEvent('popstate'));
+    // Stay signed in closes the recovery modal, restores the workspace URL, and resets the failed loader.
+    const staySignedInButton = within(recoveryDialog).getByRole('button', {
+      name: 'Stay signed in',
     });
+    expect(staySignedInButton).toHaveFocus();
+    await user.click(staySignedInButton);
     expect(
-      screen.queryByText('Unable to load session confirmation dialog.'),
+      screen.queryByRole('dialog', { name: /unable to load session confirmation dialog/i }),
     ).not.toBeInTheDocument();
+    expect(window.location.pathname).toBe('/connections');
+    expect(getBearerToken()).toBe(initialToken);
+    expect(hasBearerToken()).toBe(true);
 
-    // Re-entering a public auth route retries from a fresh loader; failing again can recover via Try again.
+    // Re-entering a public auth route retries from a fresh loader; Escape also dismisses and restores the URL.
     act(() => {
       window.history.replaceState(null, '', '/invite/test-conflict-token');
       window.dispatchEvent(new PopStateEvent('popstate'));
     });
-    expect(await screen.findByRole('alert')).toHaveTextContent(
-      'Unable to load session confirmation dialog.',
+    const escapeDialog = await screen.findByRole('dialog', {
+      name: /unable to load session confirmation dialog/i,
+    });
+    expect(within(escapeDialog).getByRole('alert')).toHaveTextContent(
+      'This dialog could not be loaded after a brief network interruption. Your current session is still active.',
     );
+    expect(attempts).toBe((MAX_LAZY_RETRIES + 1) * 2);
+
+    await user.keyboard('{Escape}');
+    expect(
+      screen.queryByRole('dialog', { name: /unable to load session confirmation dialog/i }),
+    ).not.toBeInTheDocument();
+    expect(window.location.pathname).toBe('/connections');
+    expect(getBearerToken()).toBe(initialToken);
+    expect(hasBearerToken()).toBe(true);
+
+    // Re-entering a public auth route again can recover via Try again once connectivity returns.
+    act(() => {
+      window.history.replaceState(null, '', '/invite/test-conflict-token');
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    const retryDialog = await screen.findByRole('dialog', {
+      name: /unable to load session confirmation dialog/i,
+    });
+    expect(attempts).toBe((MAX_LAZY_RETRIES + 1) * 3);
 
     shouldFailChunk = false;
-    await user.click(screen.getByRole('button', { name: 'Try again' }));
+    await user.click(within(retryDialog).getByRole('button', { name: 'Try again' }));
     expect(
       await screen.findByRole('dialog', { name: /you are already signed in/i }),
     ).toBeInTheDocument();

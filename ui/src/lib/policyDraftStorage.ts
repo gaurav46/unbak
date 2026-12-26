@@ -93,6 +93,31 @@ export function clearPolicyDraft(userId: string, policyId: string): void {
 }
 
 /**
+ * Transfer an unsaved draft from `sourcePolicyId` to a newly cloned policy (`targetPolicyId`)
+ * so the clone opens with the local edits ready to review and save as v1, while leaving
+ * the source policy clean.
+ */
+export function transferPolicyDraft(
+  userId: string,
+  sourcePolicyId: string,
+  targetPolicyId: string,
+  targetPolicyName: string,
+  draft: PolicyDefinition,
+): PolicyDraftState {
+  const transferred: PolicyDraftState = {
+    policyId: targetPolicyId,
+    policyName: targetPolicyName,
+    baseVersionId: null,
+    baseVersionNumber: 0,
+    draft: structuredClone(draft),
+    updatedAt: new Date().toISOString(),
+  };
+  savePolicyDraft(userId, transferred);
+  clearPolicyDraft(userId, sourcePolicyId);
+  return transferred;
+}
+
+/**
  * Remove all persisted policy drafts from `sessionStorage`, optionally scoped to a single `userId`.
  */
 export function clearAllPolicyDrafts(userId?: string): void {

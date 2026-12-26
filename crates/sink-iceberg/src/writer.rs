@@ -97,6 +97,13 @@ pub struct PartitionParquetWriterOptions {
     pub max_row_group_bytes: usize,
 }
 
+/// Completed Parquet data file returned by [`PartitionParquetWriter`] together with whether its
+/// deterministic target path already existed on disk immediately before atomic replacement.
+pub(crate) struct WrittenDataFile {
+    pub(crate) entry: DataFileEntry,
+    pub(crate) existed_before_write: bool,
+}
+
 struct ActiveParquetFile {
     tmp_path: PathBuf,
     target_path: PathBuf,
@@ -223,7 +230,7 @@ impl ActiveParquetFile {
         Ok((encoded_bytes, memory_bytes))
     }
 
-    fn finish_and_rename(mut self, iceberg_schema: &IcebergSchema) -> Result<DataFileEntry> {
+    fn finish_and_rename(mut self, iceberg_schema: &IcebergSchema) -> Result<WrittenDataFile> {
         let mut writer = self.writer.take().ok_or_else(|| {
             Error::bug("PartitionParquetWriter active file missing ArrowWriter on finish")
         })?;
@@ -239,6 +246,11 @@ impl ActiveParquetFile {
         let file_size = file.metadata()?.len();
         drop(writer);
 
+        let existed_before_write = match fs::symlink_metadata(&self.target_path) {
+            Ok(_) => true,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => return Err(Error::Io(err)),
+        };
         fs::rename(&self.tmp_path, &self.target_path)?;
         self.finalized = true;
 
@@ -259,13 +271,16 @@ impl ActiveParquetFile {
             })?
             .to_owned();
 
-        Ok(DataFileEntry {
-            file_path,
-            file_format: "PARQUET".to_owned(),
-            record_count: self.record_count,
-            file_size_in_bytes: file_size,
-            partition: BTreeMap::new(),
-            column_metrics,
+        Ok(WrittenDataFile {
+            entry: DataFileEntry {
+                file_path,
+                file_format: "PARQUET".to_owned(),
+                record_count: self.record_count,
+                file_size_in_bytes: file_size,
+                partition: BTreeMap::new(),
+                column_metrics,
+            },
+            existed_before_write,
         })
     }
 }
@@ -289,7 +304,7 @@ enum WorkerWriteOutcome {
         writer_memory_bytes: usize,
         held_permit_bytes: usize,
     },
-    Rolled(DataFileEntry),
+    Rolled(WrittenDataFile),
 }
 
 enum WorkerCommand {
@@ -300,7 +315,7 @@ enum WorkerCommand {
         reply_tx: oneshot::Sender<Result<WorkerWriteOutcome>>,
     },
     Finish {
-        reply_tx: oneshot::Sender<Result<Option<DataFileEntry>>>,
+        reply_tx: oneshot::Sender<Result<Option<WrittenDataFile>>>,
     },
     #[cfg(test)]
     PanicForTest,
@@ -722,6 +737,16 @@ impl PartitionParquetWriter {
         ctx: &Ctx,
         batch: &RecordBatch,
     ) -> Result<Option<DataFileEntry>> {
+        self.write_batch_tracked(ctx, batch)
+            .await
+            .map(|opt| opt.map(|written| written.entry))
+    }
+
+    pub(crate) async fn write_batch_tracked(
+        &mut self,
+        ctx: &Ctx,
+        batch: &RecordBatch,
+    ) -> Result<Option<WrittenDataFile>> {
         let res = self.write_batch_inner(ctx, batch).await;
         if res.is_err() {
             self.shutdown_worker_async().await;
@@ -733,7 +758,7 @@ impl PartitionParquetWriter {
         &mut self,
         ctx: &Ctx,
         batch: &RecordBatch,
-    ) -> Result<Option<DataFileEntry>> {
+    ) -> Result<Option<WrittenDataFile>> {
         if ctx.is_cancelled() {
             return Err(Error::Cancelled);
         }
@@ -927,7 +952,13 @@ impl PartitionParquetWriter {
     /// # Errors
     /// Returns [`Error::Cancelled`] if cancelled, [`Error::InvalidInput`] on footer/path errors,
     /// or [`Error::Io`] on disk errors.
-    pub async fn finish(mut self, ctx: &Ctx) -> Result<Option<DataFileEntry>> {
+    pub async fn finish(self, ctx: &Ctx) -> Result<Option<DataFileEntry>> {
+        self.finish_tracked(ctx)
+            .await
+            .map(|opt| opt.map(|written| written.entry))
+    }
+
+    pub(crate) async fn finish_tracked(mut self, ctx: &Ctx) -> Result<Option<WrittenDataFile>> {
         if ctx.is_cancelled() {
             self.shutdown_worker_async().await;
             return Err(Error::Cancelled);
@@ -1197,7 +1228,9 @@ fn encode_and_write_parquet_blocking(
     )?;
     let _ = active.write_batch(&batch, max_row_group_bytes)?;
     drop(batch);
-    active.finish_and_rename(iceberg_schema)
+    active
+        .finish_and_rename(iceberg_schema)
+        .map(|written| written.entry)
 }
 
 fn extract_column_metrics_from_parquet(

@@ -14,7 +14,9 @@ import {
   TextArea,
   TextInput,
   focusFieldById,
+  Heading,
 } from './FormControls';
+import { KekMetadataStatus } from './KekMetadataStatus';
 import { ModalDialog } from './ModalDialog';
 import {
   ConnectionCredentialFields,
@@ -333,9 +335,9 @@ export function CreateSecretDialog({
         <div className="flex items-center justify-between border-b border-slate-200 px-5 py-3.5">
           <div className="flex items-center gap-2">
             <KeyRound className="h-4 w-4 text-indigo-600" aria-hidden="true" />
-            <h2 id="create-secret-dialog-title" className="text-sm font-semibold text-slate-900">
+            <Heading level="dialog" id="create-secret-dialog-title">
               {title}
-            </h2>
+            </Heading>
           </div>
           <button
             type="button"
@@ -359,7 +361,7 @@ export function CreateSecretDialog({
           <OutlinedButton
             disabled={isSubmitting}
             onClick={handleClose}
-            className="rounded-full px-3.5 py-1.5 text-xs font-medium hover:bg-slate-100"
+            className="hover:bg-slate-100"
           >
             Cancel
           </OutlinedButton>
@@ -448,16 +450,15 @@ export function CreateSecretDialog({
           placeholder={activeKekId || 'Server active KEK'}
           className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
         />
-        <p className="mt-1 text-[11px] text-slate-500">
-          {activeKekId ? (
-            <>
-              Server active KEK: <span className="font-mono">{activeKekId}</span>. Leave blank to
-              use the active KEK.
-            </>
-          ) : (
-            'Leave blank to use the server active KEK.'
-          )}
-        </p>
+        <KekMetadataStatus
+          variant="create"
+          activeKekId={activeKekId}
+          isLoading={keyMetadata.isLoading}
+          isError={keyMetadata.isError}
+          isFetching={keyMetadata.isFetching}
+          error={keyMetadata.error}
+          onRetry={() => void keyMetadata.refetch()}
+        />
       </div>
 
       {isServerGenerated ? (
