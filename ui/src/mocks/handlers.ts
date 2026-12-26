@@ -650,6 +650,10 @@ export function setMockWorkers(workers: WorkerStatus[]): void {
   mockWorkers = workers.map((w) => ({ ...w }));
 }
 
+/**
+ * Reset all in-memory mock state, timers, workers, and event counters between unit tests.
+ * @testOnly
+ */
 export function resetMockState(): void {
   for (const timer of pendingMockTimers) {
     clearTimeout(timer);
@@ -688,7 +692,10 @@ function registerMockInteractiveSession(
   });
 }
 
-/** Issue a mock bearer token without going through the login form (tests only). */
+/**
+ * Issue a mock bearer token without going through the login form (tests only).
+ * @testOnly
+ */
 export function issueMockSession(
   username: string,
   options?: {
