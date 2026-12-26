@@ -787,6 +787,12 @@ impl AllocationIndexBuilder {
         }
     }
 
+    /// Return the total [`ByteBudget`] bytes currently held by this builder's permit.
+    #[must_use]
+    pub(crate) fn permit_bytes(&self) -> usize {
+        self.permit.as_ref().map_or(0, BudgetPermit::bytes)
+    }
+
     /// Compute the exact additional [`ByteBudget`] bytes required to pre-reserve capacity for
     /// `additional_pages` upcoming page observations.
     #[must_use]
