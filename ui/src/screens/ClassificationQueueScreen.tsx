@@ -2708,7 +2708,7 @@ const VirtualizedSuggestionList = memo(function VirtualizedSuggestionList({
   const totalHeight = rowVirtualizer.getTotalSize();
   const virtualRangeKey =
     virtualItems.length > 0
-      ? `${virtualItems[0]?.index ?? -1}:${virtualItems[virtualItems.length - 1]?.index ?? -1}:${virtualItems.length}`
+      ? `${virtualItems[0]?.index ?? -1}:${virtualItems.at(-1)?.index ?? -1}:${virtualItems.length}`
       : 'empty';
 
   const scrollToCardIndex = useCallback(

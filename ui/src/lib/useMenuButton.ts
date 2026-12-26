@@ -69,7 +69,7 @@ export function useMenuButton(options: UseMenuButtonOptions = {}): UseMenuButton
     onOpenFocus: () => {
       const items = getEnabledItems();
       if (items.length > 0) {
-        const target = focusTargetOnOpenRef.current === 'last' ? items[items.length - 1] : items[0];
+        const target = focusTargetOnOpenRef.current === 'last' ? items.at(-1) : items[0];
         target?.focus();
       } else {
         menuRef.current?.focus();
@@ -103,7 +103,7 @@ export function useMenuButton(options: UseMenuButtonOptions = {}): UseMenuButton
         if (open) {
           const items = getEnabledItems();
           if (items.length > 0) {
-            items[items.length - 1]?.focus();
+            items.at(-1)?.focus();
           } else {
             menuRef.current?.focus();
           }
@@ -142,14 +142,14 @@ export function useMenuButton(options: UseMenuButtonOptions = {}): UseMenuButton
         next?.focus();
       } else if (event.key === 'ArrowUp') {
         event.preventDefault();
-        const prev = currentIndex <= 0 ? items[items.length - 1] : items[currentIndex - 1];
+        const prev = currentIndex <= 0 ? items.at(-1) : items[currentIndex - 1];
         prev?.focus();
       } else if (event.key === 'Home') {
         event.preventDefault();
         items[0]?.focus();
       } else if (event.key === 'End') {
         event.preventDefault();
-        items[items.length - 1]?.focus();
+        items.at(-1)?.focus();
       } else if (event.key === ' ') {
         if (
           event.defaultPrevented ||
