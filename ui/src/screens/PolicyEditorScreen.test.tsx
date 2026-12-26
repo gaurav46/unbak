@@ -15,7 +15,11 @@ import * as policyDiff from '../lib/policyDiff';
 import * as policyDraftStorage from '../lib/policyDraftStorage';
 import { loadPolicyDraft, savePolicyDraft } from '../lib/policyDraftStorage';
 import * as privacySummaryLib from '../lib/privacySummary';
-import { POLICY_DRAFT_SAVE_DEBOUNCE_MS, PolicyTableSidebarList } from './PolicyEditorScreen';
+import {
+  BulkColumnActionBar,
+  POLICY_DRAFT_SAVE_DEBOUNCE_MS,
+  PolicyTableSidebarList,
+} from './PolicyEditorScreen';
 import { emitSimulatedRemotePacket } from '../lib/realtime/mockRealtimeBus';
 import {
   CONN_CLAIMS,
@@ -5481,5 +5485,130 @@ describe('PolicyEditorScreen', () => {
     const consistentSelect = within(drawer).getByLabelText(/^consistent with$/i);
     expect(consistentSelect).toHaveValue('');
     expect(within(drawer).queryByText(/foreign_col/i)).not.toBeInTheDocument();
+  });
+});
+
+describe('BulkColumnActionBar', () => {
+  const noop = () => {};
+
+  function getResolvedDescribedByIds(element: HTMLElement): string[] {
+    const raw = element.getAttribute('aria-describedby');
+    if (!raw) return [];
+    const ids = raw.trim().split(/\s+/).filter(Boolean);
+    for (const id of ids) {
+      expect(document.getElementById(id)).not.toBeNull();
+    }
+    return ids;
+  }
+
+  function renderBulkBar(
+    overrides: Partial<Parameters<typeof BulkColumnActionBar>[0]> = {},
+  ): ReturnType<typeof render> {
+    return render(
+      <BulkColumnActionBar
+        editable
+        selectedCount={2}
+        bulkClassification="__unchanged__"
+        onChangeBulkClassification={noop}
+        bulkAction="tokenize"
+        onChangeBulkAction={noop}
+        bulkKeyName=""
+        onChangeBulkKeyName={noop}
+        canApplyBulkAttributes
+        forbiddenActions={['keep', 'generalize']}
+        bulkAlertMessage={null}
+        onBulkAllow={noop}
+        onBulkDeny={noop}
+        onBulkApply={noop}
+        {...overrides}
+      />,
+    );
+  }
+
+  it('links only the informational guardrail hint when action is allowed and no bulk alert is present', () => {
+    renderBulkBar({
+      bulkAction: 'tokenize',
+      forbiddenActions: ['keep', 'generalize'],
+      bulkAlertMessage: null,
+    });
+
+    const bulkBar = screen.getByRole('region', { name: /bulk column actions/i });
+    const bulkActionSelect = within(bulkBar).getByLabelText(/bulk action/i);
+    const hint = within(bulkBar).getByText(/blocked in lower-env: keep, generalize/i);
+
+    expect(bulkActionSelect).not.toHaveAttribute('aria-invalid');
+    expect(within(bulkBar).queryByRole('alert')).not.toBeInTheDocument();
+    expect(hint.id).not.toBe('');
+    expect(getResolvedDescribedByIds(bulkActionSelect)).toEqual([hint.id]);
+  });
+
+  it('omits aria-describedby when no guardrail notice or bulk alert is rendered', () => {
+    renderBulkBar({
+      bulkAction: 'tokenize',
+      forbiddenActions: [],
+      bulkAlertMessage: null,
+    });
+
+    const bulkBar = screen.getByRole('region', { name: /bulk column actions/i });
+    const bulkActionSelect = within(bulkBar).getByLabelText(/bulk action/i);
+
+    expect(bulkActionSelect).not.toHaveAttribute('aria-invalid');
+    expect(bulkActionSelect).not.toHaveAttribute('aria-describedby');
+    expect(within(bulkBar).queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('links both the bulk alert and informational guardrail hint when action is allowed and bulkAlertMessage is set', () => {
+    renderBulkBar({
+      bulkAction: 'tokenize',
+      forbiddenActions: ['keep', 'generalize'],
+      bulkAlertMessage: 'Preset is blocked in lower-env.',
+    });
+
+    const bulkBar = screen.getByRole('region', { name: /bulk column actions/i });
+    const bulkActionSelect = within(bulkBar).getByLabelText(/bulk action/i);
+    const alert = within(bulkBar).getByRole('alert');
+    const hint = within(bulkBar).getByText(/blocked in lower-env: keep, generalize/i);
+
+    expect(bulkActionSelect).not.toHaveAttribute('aria-invalid');
+    expect(alert).toHaveTextContent('Preset is blocked in lower-env.');
+    expect(alert.id).not.toBe('');
+    expect(hint.id).not.toBe('');
+    expect(getResolvedDescribedByIds(bulkActionSelect)).toEqual([alert.id, hint.id]);
+  });
+
+  it('links the guardrail alert and marks select invalid when action is forbidden and no bulk alert is present', () => {
+    renderBulkBar({
+      bulkAction: 'keep',
+      forbiddenActions: ['keep', 'generalize'],
+      bulkAlertMessage: null,
+    });
+
+    const bulkBar = screen.getByRole('region', { name: /bulk column actions/i });
+    const bulkActionSelect = within(bulkBar).getByLabelText(/bulk action/i);
+    const alert = within(bulkBar).getByRole('alert');
+
+    expect(bulkActionSelect).toHaveAttribute('aria-invalid', 'true');
+    expect(alert).toHaveTextContent(/blocked in lower-env: keep, generalize/i);
+    expect(alert.id).not.toBe('');
+    expect(getResolvedDescribedByIds(bulkActionSelect)).toEqual([alert.id]);
+  });
+
+  it('links only bulkAlertMessage and preserves aria-invalid without dangling IDs when action is forbidden and bulkAlertMessage is set', () => {
+    renderBulkBar({
+      bulkAction: 'keep',
+      forbiddenActions: ['keep', 'generalize'],
+      bulkAlertMessage: 'Preset is blocked in lower-env.',
+    });
+
+    const bulkBar = screen.getByRole('region', { name: /bulk column actions/i });
+    const bulkActionSelect = within(bulkBar).getByLabelText(/bulk action/i);
+    const alert = within(bulkBar).getByRole('alert');
+    expect(alert).toHaveTextContent('Preset is blocked in lower-env.');
+    expect(alert.id).not.toBe('');
+    expect(
+      within(bulkBar).queryByText(/blocked in lower-env: keep, generalize/i),
+    ).not.toBeInTheDocument();
+    expect(bulkActionSelect).toHaveAttribute('aria-invalid', 'true');
+    expect(getResolvedDescribedByIds(bulkActionSelect)).toEqual([alert.id]);
   });
 });
