@@ -762,4 +762,346 @@ describe('TransformPresetsScreen', () => {
       server.events.removeListener('request:start', onRequestStart);
     }
   });
+
+  it('preserves focus with aria-disabled and aria-busy while Export, Create, Propagate, Delete, and Import mutations are pending', async () => {
+    const user = userEvent.setup();
+    const createObjectUrlSpy = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:mock-export');
+    const revokeObjectUrlSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+
+    let resolveExport!: () => void;
+    let exportCalls = 0;
+    let resolveCreate!: () => void;
+    let createCalls = 0;
+    let resolvePropagate!: () => void;
+    let propagateCalls = 0;
+    let resolveDelete!: () => void;
+    let deleteCalls = 0;
+    let resolveImport!: () => void;
+    let importCalls = 0;
+
+    server.use(
+      http.get(`${API_BASE}/transform-presets/export`, async () => {
+        exportCalls += 1;
+        await new Promise<void>((resolve) => {
+          resolveExport = resolve;
+        });
+        return HttpResponse.json({
+          schema_version: 1,
+          exported_at: '2026-04-01T00:00:00Z',
+          presets: [],
+        });
+      }),
+      http.post(`${API_BASE}/transform-presets`, async () => {
+        createCalls += 1;
+        await new Promise<void>((resolve) => {
+          resolveCreate = resolve;
+        });
+        return HttpResponse.json(
+          {
+            id: '00000000-0000-0000-0000-000000000971',
+            name: 'Pending Focus Preset',
+            description: '',
+            action: 'tokenize',
+            key_name: null,
+            transform_params: { format_preserving: false },
+            built_in: false,
+            created_by: 'alex.steward',
+            updated_by: 'alex.steward',
+            created_at: '2026-04-01T00:00:00Z',
+            updated_at: '2026-04-01T00:00:00Z',
+          },
+          { status: 201 },
+        );
+      }),
+      http.post(`${API_BASE}/transform-presets/:id/propagate`, async ({ params }) => {
+        propagateCalls += 1;
+        await new Promise<void>((resolve) => {
+          resolvePropagate = resolve;
+        });
+        return HttpResponse.json({
+          preset_id: String(params.id),
+          preset_name: 'Clinical Patient Token',
+          drafts_created: 1,
+          drafts_updated: 0,
+          total_columns_updated: 2,
+          policies: [
+            {
+              policy_id: 'pol-1',
+              policy_name: 'Clinical Policy',
+              outcome: 'created_draft',
+              version: 2,
+              version_id: 'ver-2',
+              updated_columns: 2,
+            },
+          ],
+        });
+      }),
+      http.delete(`${API_BASE}/transform-presets/:id`, async ({ params }) => {
+        deleteCalls += 1;
+        await new Promise<void>((resolve) => {
+          resolveDelete = resolve;
+        });
+        return HttpResponse.json({ id: String(params.id), deleted: true });
+      }),
+      http.post(`${API_BASE}/transform-presets/import`, async () => {
+        importCalls += 1;
+        await new Promise<void>((resolve) => {
+          resolveImport = resolve;
+        });
+        return HttpResponse.json({
+          created_count: 1,
+          renamed_count: 0,
+          skipped_count: 0,
+          error_count: 0,
+          results: [],
+        });
+      }),
+    );
+
+    try {
+      renderAppAs('alex.steward', 'presets');
+      await screen.findByRole('button', { name: /Clinical Patient Token/i });
+
+      // 1. Export JSON button
+      const exportBtn = screen.getByRole('button', { name: /export json/i });
+      exportBtn.focus();
+      await user.click(exportBtn);
+      await waitFor(() => {
+        expect(exportBtn).toHaveAttribute('aria-disabled', 'true');
+        expect(exportBtn).toHaveAttribute('aria-busy', 'true');
+      });
+      expect(exportBtn).not.toBeDisabled();
+      expect(exportBtn).toHaveTextContent(/exporting…/i);
+      expect(document.activeElement).toBe(exportBtn);
+      await user.click(exportBtn);
+      expect(exportCalls).toBe(1);
+      resolveExport();
+      await waitFor(() => {
+        expect(exportBtn).not.toHaveAttribute('aria-busy');
+      });
+
+      // 2. Editor modal submit button
+      await user.click(screen.getByRole('button', { name: /new preset/i }));
+      const createDialog = await screen.findByRole('dialog');
+      const nameInput = within(createDialog).getByLabelText(/preset name/i);
+      await user.click(nameInput);
+      await user.paste('Pending Focus Preset');
+      const createSubmitBtn = within(createDialog).getByRole('button', { name: /create preset/i });
+      createSubmitBtn.focus();
+      await user.click(createSubmitBtn);
+      await waitFor(() => {
+        expect(createSubmitBtn).toHaveAttribute('aria-disabled', 'true');
+        expect(createSubmitBtn).toHaveAttribute('aria-busy', 'true');
+      });
+      expect(createSubmitBtn).not.toBeDisabled();
+      expect(createSubmitBtn).toHaveTextContent(/saving…/i);
+      expect(document.activeElement).toBe(createSubmitBtn);
+      const createForm = createDialog.querySelector('form');
+      expect(createForm).not.toBeNull();
+      fireEvent.submit(createForm!);
+      expect(createCalls).toBe(1);
+      resolveCreate();
+      await waitFor(() => {
+        expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      });
+
+      // 3. Propagate button
+      await user.click(screen.getByRole('button', { name: /Clinical Patient Token/i }));
+      const inspector = screen.getByRole('complementary', {
+        name: /preset details and usage audit/i,
+      });
+      const propagateBtn = await within(inspector).findByRole('button', {
+        name: /propagate to \d+ policy draft/i,
+      });
+      propagateBtn.focus();
+      await user.click(propagateBtn);
+      await waitFor(() => {
+        expect(propagateBtn).toHaveAttribute('aria-disabled', 'true');
+        expect(propagateBtn).toHaveAttribute('aria-busy', 'true');
+      });
+      expect(propagateBtn).not.toBeDisabled();
+      expect(propagateBtn).toHaveTextContent(/propagating…/i);
+      expect(document.activeElement).toBe(propagateBtn);
+      await user.click(propagateBtn);
+      expect(propagateCalls).toBe(1);
+      resolvePropagate();
+      await waitFor(() => {
+        expect(propagateBtn).not.toHaveAttribute('aria-busy');
+      });
+
+      // 4. Delete preset button
+      await user.click(within(inspector).getByRole('button', { name: /^delete$/i }));
+      const deleteDialog = await screen.findByRole('dialog');
+      const deleteSubmitBtn = within(deleteDialog).getByRole('button', { name: /delete preset/i });
+      deleteSubmitBtn.focus();
+      await user.click(deleteSubmitBtn);
+      await waitFor(() => {
+        expect(deleteSubmitBtn).toHaveAttribute('aria-disabled', 'true');
+        expect(deleteSubmitBtn).toHaveAttribute('aria-busy', 'true');
+      });
+      expect(deleteSubmitBtn).not.toBeDisabled();
+      expect(deleteSubmitBtn).toHaveTextContent(/deleting…/i);
+      expect(document.activeElement).toBe(deleteSubmitBtn);
+      await user.click(deleteSubmitBtn);
+      expect(deleteCalls).toBe(1);
+      resolveDelete();
+      await waitFor(() => {
+        expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      });
+
+      // 5. Import presets button
+      await user.click(screen.getByRole('button', { name: /import json/i }));
+      const importDialog = await screen.findByRole('dialog');
+      const textarea = within(importDialog).getByLabelText(/preset bundle json/i);
+      fireEvent.change(textarea, {
+        target: {
+          value: JSON.stringify({
+            schema_version: 1,
+            presets: [{ name: 'Imported Preset', action: 'redact', description: '' }],
+          }),
+        },
+      });
+      const importSubmitBtn = within(importDialog).getByRole('button', { name: /import presets/i });
+      importSubmitBtn.focus();
+      await user.click(importSubmitBtn);
+      await waitFor(() => {
+        expect(importSubmitBtn).toHaveAttribute('aria-disabled', 'true');
+        expect(importSubmitBtn).toHaveAttribute('aria-busy', 'true');
+      });
+      expect(importSubmitBtn).not.toBeDisabled();
+      expect(importSubmitBtn).toHaveTextContent(/importing…/i);
+      expect(document.activeElement).toBe(importSubmitBtn);
+      const importForm = importDialog.querySelector('form');
+      expect(importForm).not.toBeNull();
+      fireEvent.submit(importForm!);
+      expect(importCalls).toBe(1);
+      resolveImport();
+      await waitFor(() => {
+        expect(importSubmitBtn).not.toHaveAttribute('aria-busy');
+      });
+    } finally {
+      createObjectUrlSpy.mockRestore();
+      revokeObjectUrlSpy.mockRestore();
+    }
+  });
+
+  it('uses persistent live regions for edit and propagation status and role="note" for legacy notices', async () => {
+    const user = userEvent.setup();
+
+    let propagationCallCount = 0;
+    server.use(
+      http.post(`${API_BASE}/transform-presets/:id/propagate`, ({ params }) => {
+        propagationCallCount += 1;
+        if (propagationCallCount === 1) {
+          return HttpResponse.json({
+            preset_id: String(params.id),
+            preset_name: 'Clinical Patient Token',
+            drafts_created: 1,
+            drafts_updated: 0,
+            total_columns_updated: 2,
+            policies: [
+              {
+                policy_id: 'pol-1',
+                policy_name: 'Clinical Policy',
+                outcome: 'created_draft',
+                version: 2,
+                version_id: 'ver-2',
+                updated_columns: 2,
+              },
+            ],
+          });
+        }
+        return HttpResponse.json({
+          preset_id: String(params.id),
+          preset_name: 'Clinical Patient Token',
+          drafts_created: 0,
+          drafts_updated: 0,
+          total_columns_updated: 0,
+          policies: [
+            {
+              policy_id: 'pol-1',
+              policy_name: 'Clinical Policy',
+              outcome: 'skipped',
+              version: null,
+              version_id: null,
+              updated_columns: 0,
+            },
+          ],
+        });
+      }),
+    );
+
+    renderAppAs('alex.steward', 'presets');
+    await user.click(await screen.findByRole('button', { name: /Clinical Patient Token/i }));
+
+    const inspector = screen.getByRole('complementary', {
+      name: /preset details and usage audit/i,
+    });
+
+    // Persistent LiveStatusRegion is mounted in the DOM before editing occurs.
+    const persistentEditStatus = within(inspector).getByTestId('recent-edit-propagation-status');
+    expect(persistentEditStatus).toHaveAttribute('role', 'status');
+    expect(persistentEditStatus).toHaveAttribute('aria-live', 'polite');
+    expect(persistentEditStatus).toHaveAttribute('aria-atomic', 'true');
+    expect(persistentEditStatus).toHaveTextContent('');
+
+    // Edit and save preset -> populates the same persistent status region node.
+    await user.click(within(inspector).getByRole('button', { name: /^edit$/i }));
+    const editDialog = await screen.findByRole('dialog');
+    await user.click(within(editDialog).getByRole('button', { name: /save changes/i }));
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+    expect(persistentEditStatus).toHaveTextContent(
+      /preset updated\. use the propagation bar below to roll this change into policy drafts/i,
+    );
+
+    // Propagate with updated drafts -> renders role="region" (not role="status") and announces via live-announcer.
+    const propagateBtn = within(inspector).getByRole('button', {
+      name: /propagate to \d+ policy draft/i,
+    });
+    await user.click(propagateBtn);
+    const resultsRegion = await within(inspector).findByRole('region', {
+      name: 'Propagation results',
+    });
+    expect(resultsRegion).toHaveTextContent(/propagated to 1 policy draft \(2 columns updated\)/i);
+    expect(resultsRegion).not.toHaveAttribute('role', 'status');
+    expect(screen.getByTestId('live-announcer')).toHaveTextContent(
+      /propagated clinical patient token to 1 policy draft \(2 columns updated\)\./i,
+    );
+
+    // Propagate with zero drafts updated -> announces zero-drafts summary via live-announcer.
+    await user.click(propagateBtn);
+    await waitFor(() => {
+      expect(screen.getByTestId('live-announcer')).toHaveTextContent(
+        /no policy drafts needed updates for clinical patient token \(all selected columns already match\)\./i,
+      );
+    });
+  });
+
+  it('marks legacy-preset-consistent-with-banner with role="note" instead of role="status"', async () => {
+    const legacyPreset: TransformPresetRecord = {
+      id: '00000000-0000-0000-0000-000000000972',
+      name: 'Legacy Note Role Preset',
+      description: 'Legacy preset with table-scoped binding',
+      action: 'date_shift',
+      key_name: null,
+      transform_params: { max_days: 30, consistent_with: 'patient_id' },
+      built_in: false,
+      created_by: 'alex.steward',
+      updated_by: 'alex.steward',
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:00:00Z',
+    };
+    server.use(
+      http.get(`${API_BASE}/transform-presets`, () => HttpResponse.json([legacyPreset])),
+      http.get(`${API_BASE}/transform-presets/usage`, () => HttpResponse.json([])),
+    );
+
+    renderAppAs('alex.steward', 'presets');
+
+    const banner = await screen.findByTestId('legacy-preset-consistent-with-banner');
+    expect(banner).toHaveAttribute('role', 'note');
+    expect(banner).not.toHaveAttribute('role', 'status');
+  });
 });

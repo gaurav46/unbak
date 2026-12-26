@@ -613,6 +613,7 @@ export function TransformPresetsScreen({
 
   const handleSubmitEditor = async (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (createPreset.isPending || updatePreset.isPending) return;
     setEditorNameError(null);
     setEditorSubmitError(null);
     const trimmedName = draftName.trim();
@@ -665,7 +666,7 @@ export function TransformPresetsScreen({
   };
 
   const handleConfirmDelete = async () => {
-    if (!deleteTarget) return;
+    if (!deleteTarget || deletePreset.isPending) return;
     setDeleteError(null);
     try {
       await deletePreset.mutateAsync(deleteTarget.id);
@@ -681,6 +682,7 @@ export function TransformPresetsScreen({
   };
 
   const handleExportJson = async () => {
+    if (exportPresets.isPending) return;
     setExportError(null);
     setExportStatus(null);
     try {
@@ -723,6 +725,7 @@ export function TransformPresetsScreen({
 
   const handleRunImport = async (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (importPresets.isPending) return;
     setImportError(null);
     setImportResult(null);
     if (parsedImport.error || parsedImport.presets.length === 0) {
@@ -748,7 +751,8 @@ export function TransformPresetsScreen({
   };
 
   const handlePropagate = async () => {
-    if (!selectedPreset || activeSelectedPolicyIds.length === 0) return;
+    if (!selectedPreset || activeSelectedPolicyIds.length === 0 || propagatePreset.isPending)
+      return;
     const targetPresetId = selectedPreset.id;
     setPropagationState({
       presetId: targetPresetId,
@@ -773,7 +777,11 @@ export function TransformPresetsScreen({
       }));
       setRecentEditPresetId(null);
       const totalDrafts = response.drafts_created + response.drafts_updated;
-      announce(`Propagated ${response.preset_name} to ${totalDrafts} policy draft(s).`);
+      announce(
+        totalDrafts === 0
+          ? `No policy drafts needed updates for ${response.preset_name} (all selected columns already match).`
+          : `Propagated ${response.preset_name} to ${totalDrafts} policy draft${totalDrafts === 1 ? '' : 's'} (${response.total_columns_updated} column${response.total_columns_updated === 1 ? '' : 's'} updated).`,
+      );
     } catch (err) {
       setPropagationState((prev) => ({
         ...prev,
@@ -888,16 +896,19 @@ export function TransformPresetsScreen({
                 Import JSON
               </OutlinedButton>
             )}
-            <OutlinedButton
+            <ActionButton
               ref={exportButtonRef}
+              tone="outlined"
               type="button"
-              disabled={exportPresets.isPending}
+              pending={exportPresets.isPending}
+              pendingLabel="Exporting…"
+              preserveFocusWhenPending
+              icon={<Download className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />}
               onClick={() => void handleExportJson()}
-              className="inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-medium transition-colors"
+              className="rounded-lg px-3 py-2 text-xs font-medium"
             >
-              <Download className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-              {exportPresets.isPending ? 'Exporting…' : 'Export JSON'}
-            </OutlinedButton>
+              Export JSON
+            </ActionButton>
             {canAuthor && (
               <ActionButton
                 type="button"
@@ -1175,7 +1186,7 @@ export function TransformPresetsScreen({
           ) : (
             <div className="flex flex-col">
               {/* Inspector Header */}
-              <div className="border-b border-slate-200 p-5 space-y-3">
+              <div className="border-b border-slate-200 p-5">
                 <div className="flex items-start justify-between gap-3">
                   <div className="min-w-0 space-y-1">
                     <div className="flex flex-wrap items-center gap-2">
@@ -1230,23 +1241,24 @@ export function TransformPresetsScreen({
                   )}
                 </div>
 
-                {recentEditPresetId === selectedPreset.id &&
-                  !usageUnavailable &&
-                  affectedPolicies.length > 0 && (
-                    <div
-                      role="status"
-                      className="rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-2 text-xs text-indigo-900"
-                    >
-                      Preset updated. Use the propagation bar below to roll this change into policy
-                      drafts for four-eyes approval.
-                    </div>
-                  )}
+                <LiveStatusRegion
+                  tone="info"
+                  testId="recent-edit-propagation-status"
+                  message={
+                    recentEditPresetId === selectedPreset.id &&
+                    !usageUnavailable &&
+                    affectedPolicies.length > 0
+                      ? 'Preset updated. Use the propagation bar below to roll this change into policy drafts for four-eyes approval.'
+                      : null
+                  }
+                  className="mt-3 rounded-lg px-3 py-2 text-xs"
+                />
 
                 {selectedLegacyConsistentWith && (
                   <div
-                    role="status"
+                    role="note"
                     data-testid="legacy-preset-consistent-with-banner"
-                    className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900"
+                    className="mt-3 flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900"
                   >
                     <AlertTriangle
                       className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700"
@@ -1491,7 +1503,8 @@ export function TransformPresetsScreen({
 
                   {propagateResult && (
                     <div
-                      role="status"
+                      role="region"
+                      aria-label="Propagation results"
                       className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2.5 text-xs text-emerald-950 space-y-1.5"
                     >
                       <div className="font-semibold flex items-center gap-1.5">
@@ -1545,6 +1558,7 @@ export function TransformPresetsScreen({
                       disabled={activeSelectedPolicyIds.length === 0}
                       pending={propagatePreset.isPending}
                       pendingLabel="Propagating…"
+                      preserveFocusWhenPending
                       icon={<Send className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />}
                       onClick={() => void handlePropagate()}
                       className="w-full rounded-lg px-4 py-2 text-xs font-semibold"
@@ -1604,6 +1618,7 @@ export function TransformPresetsScreen({
               type="submit"
               pending={editorPending}
               pendingLabel="Saving…"
+              preserveFocusWhenPending
               className="rounded-lg px-3.5 py-1.5 text-xs font-semibold"
             >
               {editorMode === 'create' ? 'Create preset' : 'Save changes'}
@@ -1800,14 +1815,17 @@ export function TransformPresetsScreen({
             >
               Cancel
             </OutlinedButton>
-            <button
+            <ActionButton
+              tone="danger"
               type="button"
-              disabled={deletePreset.isPending}
+              pending={deletePreset.isPending}
+              pendingLabel="Deleting…"
+              preserveFocusWhenPending
               onClick={() => void handleConfirmDelete()}
-              className="inline-flex items-center rounded-lg bg-rose-600 px-3.5 py-2 text-sm font-semibold text-white hover:bg-rose-700 disabled:opacity-50"
+              className="rounded-lg px-3.5 py-2 text-sm font-semibold"
             >
-              {deletePreset.isPending ? 'Deleting…' : 'Delete preset'}
-            </button>
+              Delete preset
+            </ActionButton>
           </div>
         </div>
       </ModalDialog>
@@ -1858,6 +1876,7 @@ export function TransformPresetsScreen({
               disabled={Boolean(parsedImport.error) || parsedImport.presets.length === 0}
               pending={importPresets.isPending}
               pendingLabel="Importing…"
+              preserveFocusWhenPending
               className="rounded-lg px-3.5 py-1.5 text-xs font-semibold"
             >
               Import presets
