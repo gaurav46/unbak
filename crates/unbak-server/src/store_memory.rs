@@ -150,17 +150,18 @@ use crate::store::{
     RunLogListParams, SESSION_LAST_SEEN_THROTTLE_SECS, SchemaChangeListParams, SecretTargetBinding,
     SessionClientMetadata, WORKER_EVICTION_TTL_SECS, WORKER_ONLINE_THRESHOLD_SECS,
     WORKER_STALE_THRESHOLD_SECS, allowed_credential_secret_purposes_for_target,
-    builtin_classification_rule_packs, builtin_transform_presets, compute_schema_drift,
-    connector_supports_ssh_tunnel, extract_secret_target_binding, extract_tls_client_secret_id,
-    forbidden_actions_for_column, format_schema_drift_warning, has_full_admin_permissions,
-    hash_policy_definition, is_allowed_credential_secret_purpose_for_target,
-    is_allowed_smtp_secret_purpose, is_allowed_ssh_tunnel_secret_purpose,
-    is_allowed_tls_client_secret_purpose, is_allowed_webhook_secret_purpose,
-    is_builtin_rule_pack_id, is_builtin_transform_preset_id, is_builtin_transform_preset_name,
-    is_selectable_connector_secret_purpose, is_server_generated_secret_purpose,
-    parse_ssh_tunnel_config, policy_definition_references_change, reject_credential_keys_in_config,
-    render_duckdb_views_sql, sanitize_client_ip, sanitize_error_detail,
-    sanitize_text_bounded_bytes, summarize_user_agent, target_endpoint_changed,
+    apply_preset_params_preserving_consistent_with, builtin_classification_rule_packs,
+    builtin_transform_presets, compute_schema_drift, connector_supports_ssh_tunnel,
+    extract_secret_target_binding, extract_tls_client_secret_id, forbidden_actions_for_column,
+    format_schema_drift_warning, has_full_admin_permissions, hash_policy_definition,
+    is_allowed_credential_secret_purpose_for_target, is_allowed_smtp_secret_purpose,
+    is_allowed_ssh_tunnel_secret_purpose, is_allowed_tls_client_secret_purpose,
+    is_allowed_webhook_secret_purpose, is_builtin_rule_pack_id, is_builtin_transform_preset_id,
+    is_builtin_transform_preset_name, is_selectable_connector_secret_purpose,
+    is_server_generated_secret_purpose, parse_ssh_tunnel_config,
+    policy_definition_references_change, reject_credential_keys_in_config, render_duckdb_views_sql,
+    sanitize_client_ip, sanitize_error_detail, sanitize_text_bounded_bytes,
+    strip_consistent_with_from_params, summarize_user_agent, target_endpoint_changed,
     transform_preset_config_matches, validate_api_token_request, validate_api_token_scopes,
     validate_connection_config, validate_custom_rule_pack, validate_custom_transform_preset,
     validate_email_address, validate_notification_channel_name,
@@ -9049,14 +9050,25 @@ fn rewrite_definition_for_preset_propagation(
             if col.preset_id != Some(preset.id) {
                 continue;
             }
-            let already_matches = transform_preset_config_matches(
-                col.action,
-                col.key_name.as_deref(),
-                col.transform_params.as_ref(),
+            let next_params = apply_preset_params_preserving_consistent_with(
                 preset.action,
-                preset.key_name.as_deref(),
                 preset.transform_params.as_ref(),
+                col.transform_params.as_ref(),
             );
+            let normalized_col_key = col
+                .key_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let normalized_preset_key = preset
+                .key_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let normalized_col_params = col.transform_params.as_ref().filter(|p| !p.is_empty());
+            let already_matches = col.action == preset.action
+                && normalized_col_key == normalized_preset_key
+                && normalized_col_params == next_params.as_ref();
             if already_matches {
                 continue;
             }
@@ -9069,7 +9081,7 @@ fn rewrite_definition_for_preset_propagation(
             {
                 col.action = preset.action;
                 col.key_name.clone_from(&preset.key_name);
-                col.transform_params.clone_from(&preset.transform_params);
+                col.transform_params = next_params;
                 updated_columns += 1;
             }
         }
@@ -9081,14 +9093,26 @@ fn rewrite_definition_for_preset_propagation(
                 if spec.preset_id != Some(preset.id) {
                     continue;
                 }
-                let already_matches = transform_preset_config_matches(
-                    spec.action,
-                    spec.key_name.as_deref(),
-                    spec.transform_params.as_ref(),
+                let next_params = apply_preset_params_preserving_consistent_with(
                     preset.action,
-                    preset.key_name.as_deref(),
                     preset.transform_params.as_ref(),
+                    spec.transform_params.as_ref(),
                 );
+                let normalized_spec_key = spec
+                    .key_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let normalized_preset_key = preset
+                    .key_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let normalized_spec_params =
+                    spec.transform_params.as_ref().filter(|p| !p.is_empty());
+                let already_matches = spec.action == preset.action
+                    && normalized_spec_key == normalized_preset_key
+                    && normalized_spec_params == next_params.as_ref();
                 if already_matches {
                     continue;
                 }
@@ -9101,7 +9125,7 @@ fn rewrite_definition_for_preset_propagation(
                 {
                     spec.action = preset.action;
                     spec.key_name.clone_from(&preset.key_name);
-                    spec.transform_params.clone_from(&preset.transform_params);
+                    spec.transform_params = next_params;
                     updated_columns += 1;
                 }
             }
@@ -14058,7 +14082,7 @@ impl MetadataStore for InMemoryStore {
             let next_params = match req.transform_params {
                 Some(p) if p.is_empty() => None,
                 Some(p) => Some(p),
-                None => existing.transform_params,
+                None => strip_consistent_with_from_params(existing.transform_params.as_ref()),
             };
 
             validate_custom_transform_preset(

@@ -858,6 +858,121 @@ export function sanitizeTransformParamsForAction(
   return Object.keys(clean).length > 0 ? clean : null;
 }
 
+/**
+ * Returns `true` when `action` (with `params`) supports a table-scoped `consistent_with`
+ * column binding.
+ */
+export function actionSupportsConsistentWith(
+  action: ColumnAction,
+  params?: TransformParams | null,
+): boolean {
+  switch (action) {
+    case 'date_shift':
+    case 'fake':
+      return true;
+    case 'character_scramble':
+    case 'noise':
+    case 'categorical':
+    case 'custom_categorical':
+      return params?.consistent === true;
+    default:
+      return false;
+  }
+}
+
+/**
+ * Extract the trimmed non-empty `consistent_with` column name from `params` (or nested rules),
+ * or `null` if none is set.
+ */
+export function getConsistentWithFromParams(
+  params: TransformParams | null | undefined,
+): string | null {
+  if (!params) return null;
+  const direct = params.consistent_with?.trim();
+  if (direct) return direct;
+  if (Array.isArray(params.path_rules)) {
+    for (const rule of params.path_rules) {
+      const nested = getConsistentWithFromParams(rule.transform_params);
+      if (nested) return nested;
+    }
+  }
+  if (Array.isArray(params.regex_rules)) {
+    for (const rule of params.regex_rules) {
+      for (const group of rule.groups) {
+        const nested = getConsistentWithFromParams(group.transform_params);
+        if (nested) return nested;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Deep-clone `params` with any top-level or nested `consistent_with` column bindings removed,
+ * returning `null` if no parameters remain.
+ */
+export function stripConsistentWithFromParams(
+  params: TransformParams | null | undefined,
+): TransformParams | null {
+  if (!params) return null;
+  const cloned = JSON.parse(JSON.stringify(params)) as TransformParams;
+  delete cloned.consistent_with;
+  if (Array.isArray(cloned.path_rules)) {
+    cloned.path_rules = cloned.path_rules.map((rule) => {
+      if (!rule.transform_params) return rule;
+      const stripped = stripConsistentWithFromParams(rule.transform_params);
+      const nextRule = { ...rule };
+      if (stripped) {
+        nextRule.transform_params = stripped;
+      } else {
+        delete nextRule.transform_params;
+      }
+      return nextRule;
+    });
+  }
+  if (Array.isArray(cloned.regex_rules)) {
+    cloned.regex_rules = cloned.regex_rules.map((rule) => ({
+      ...rule,
+      groups: rule.groups.map((group) => {
+        if (!group.transform_params) return group;
+        const stripped = stripConsistentWithFromParams(group.transform_params);
+        const nextGroup = { ...group };
+        if (stripped) {
+          nextGroup.transform_params = stripped;
+        } else {
+          delete nextGroup.transform_params;
+        }
+        return nextGroup;
+      }),
+    }));
+  }
+  const hasRemainingKeys = Object.entries(cloned).some(
+    ([, value]) => value !== undefined && value !== null,
+  );
+  return hasRemainingKeys ? cloned : null;
+}
+
+/**
+ * Apply a workspace preset's `transform_params` onto a target column rule without ever copying
+ * a legacy `consistent_with` value from the preset, while preserving the target column's
+ * existing `consistent_with` binding when `action` and the preset parameters support it.
+ */
+export function applyPresetTransformParams(
+  action: ColumnAction,
+  presetParams: TransformParams | null | undefined,
+  existingParams?: TransformParams | null,
+): TransformParams | null {
+  const stripped = stripConsistentWithFromParams(presetParams);
+  const existingBinding = existingParams?.consistent_with?.trim() || null;
+  if (existingBinding && actionSupportsConsistentWith(action, stripped)) {
+    return {
+      ...(stripped ?? {}),
+      consistent_with: existingBinding,
+    };
+  }
+  return stripped;
+}
+
 interface ApplyRuleActionChangeOptions extends PolicyColumnContext {
   /**
    * Explicit key override. When omitted (`undefined`), any existing `key_name` is preserved

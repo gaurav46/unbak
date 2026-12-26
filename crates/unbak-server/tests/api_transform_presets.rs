@@ -1232,3 +1232,297 @@ async fn transform_presets_usage_audit_propagation_and_import_export() {
             .any(|e| e.action == "transform_preset.import")
     );
 }
+
+#[tokio::test]
+async fn transform_presets_reject_consistent_with_and_preserve_target_bindings_on_propagation() {
+    let store = Arc::new(InMemoryStore::new());
+    let app = build_router(AppState::new(store.clone()));
+
+    let steward_pw = format!("pw-{}!Aa1", Uuid::new_v4());
+    let admin_pw = format!("pw-{}!Aa1", Uuid::new_v4());
+    let steward_tok = create_and_login(
+        &app,
+        &store,
+        "cw-steward",
+        &steward_pw,
+        vec![Role::DataSteward],
+    )
+    .await;
+    let admin_tok = create_and_login(&app, &store, "cw-admin", &admin_pw, vec![Role::Admin]).await;
+
+    // 1. Create preset with consistent_with is rejected with 422 / 400 validation error.
+    let (status, body) = send_json(
+        &app,
+        Method::POST,
+        "/api/transform-presets",
+        Some(&steward_tok),
+        Some(json!({
+            "name": "DOB Shift With Binding",
+            "description": "Should be rejected",
+            "action": "date_shift",
+            "transform_params": { "max_days": 60, "consistent_with": "account_id" }
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "expected 422, got: {body}"
+    );
+    assert!(
+        body.to_string().contains("consistent_with"),
+        "expected consistent_with error, got: {body}"
+    );
+
+    // 2. Create a valid table-agnostic date_shift preset.
+    let (status, body) = send_json(
+        &app,
+        Method::POST,
+        "/api/transform-presets",
+        Some(&steward_tok),
+        Some(json!({
+            "name": "Clinical DOB Shift",
+            "description": "60-day shift",
+            "action": "date_shift",
+            "transform_params": { "max_days": 60 }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create preset failed: {body}");
+    let preset: TransformPresetRecord = serde_json::from_value(body).expect("preset");
+
+    // 3. Updating preset to add consistent_with is rejected.
+    let (status, body) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/transform-presets/{}", preset.id),
+        Some(&steward_tok),
+        Some(json!({
+            "transform_params": { "max_days": 90, "consistent_with": "account_id" }
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "expected 422, got: {body}"
+    );
+    assert!(body.to_string().contains("consistent_with"));
+
+    // 4. Importing a preset with consistent_with records an item error.
+    let (status, body) = send_json(
+        &app,
+        Method::POST,
+        "/api/transform-presets/import",
+        Some(&steward_tok),
+        Some(json!({
+            "schema_version": 1,
+            "on_conflict": "skip",
+            "presets": [{
+                "name": "Imported With Binding",
+                "description": "Invalid",
+                "action": "date_shift",
+                "transform_params": { "max_days": 30, "consistent_with": "account_id" }
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "import failed: {body}");
+    let import_resp: ImportTransformPresetsResponse =
+        serde_json::from_value(body).expect("import resp");
+    assert_eq!(import_resp.created_count, 0);
+    assert_eq!(import_resp.error_count, 1);
+    assert_eq!(
+        import_resp.results[0].status,
+        ImportTransformPresetStatus::Error
+    );
+    assert!(
+        import_resp.results[0]
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("consistent_with")
+    );
+
+    // 5. Propagating preset updates preserves compatible target consistent_with bindings
+    //    and clears them when the preset switches to an incompatible action.
+    let (status, body) = send_json(
+        &app,
+        Method::POST,
+        "/api/connections",
+        Some(&admin_tok),
+        Some(json!({
+            "name": "CwSource",
+            "kind": "postgres",
+            "config": { "host": "db.example.com", "port": 5432, "database": "clinical" }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let conn: Connection = serde_json::from_value(body).expect("connection");
+
+    let (status, body) = send_json(
+        &app,
+        Method::POST,
+        "/api/sinks",
+        Some(&admin_tok),
+        Some(json!({
+            "name": "CwSink",
+            "kind": "clickhouse",
+            "config": { "url": "https://ch.example.com:8443", "database": "analytics" }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let sink: SinkRecord = serde_json::from_value(body).expect("sink");
+
+    let (status, body) = send_json(
+        &app,
+        Method::POST,
+        "/api/policies",
+        Some(&steward_tok),
+        Some(json!({
+            "name": "Clinical Policy",
+            "description": "Uses preset with local consistent_with",
+            "connection_id": conn.id,
+            "sink_id": sink.id,
+            "environment": "lower-env",
+            "target_mode": "lake"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let policy: Policy = serde_json::from_value(body).expect("policy");
+
+    let (status, body) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/policies/{}/versions", policy.id),
+        Some(&steward_tok),
+        Some(json!({
+            "definition": {
+                "tables": [{
+                    "schema_name": "clinical",
+                    "table_name": "patients",
+                    "columns": [{
+                        "column": "birth_date",
+                        "action": "date_shift",
+                        "classification": "phi.direct",
+                        "preset_id": preset.id,
+                        "transform_params": {
+                            "max_days": 60,
+                            "consistent_with": "account_id"
+                        }
+                    }],
+                    "rows": []
+                }]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create version failed: {body}");
+
+    // Update preset max_days from 60 -> 90 and propagate.
+    let (status, body) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/transform-presets/{}", preset.id),
+        Some(&steward_tok),
+        Some(json!({
+            "transform_params": { "max_days": 90 }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "update preset failed: {body}");
+
+    let (status, body) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/transform-presets/{}/propagate", preset.id),
+        Some(&steward_tok),
+        Some(json!({
+            "policy_ids": [policy.id],
+            "include_overrides": false
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "propagate failed: {body}");
+    let prop_resp: PropagateTransformPresetResponse =
+        serde_json::from_value(body).expect("propagate resp");
+    assert_eq!(prop_resp.total_columns_updated, 1);
+
+    let (status, body) = send_json(
+        &app,
+        Method::GET,
+        &format!(
+            "/api/policies/{}/versions?include_definition=true",
+            policy.id
+        ),
+        Some(&steward_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let versions = body.as_array().expect("versions array");
+    let birth_date = &versions[0]["definition"]["tables"][0]["columns"][0];
+    assert_eq!(birth_date["action"], "date_shift");
+    assert_eq!(birth_date["transform_params"]["max_days"], 90);
+    assert_eq!(
+        birth_date["transform_params"]["consistent_with"], "account_id",
+        "compatible consistent_with binding must be preserved during propagation"
+    );
+
+    // Update preset to an incompatible action (redact) and propagate: consistent_with must be cleared.
+    let (status, body) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/transform-presets/{}", preset.id),
+        Some(&steward_tok),
+        Some(json!({
+            "action": "redact",
+            "transform_params": { "mask_char": "*", "keep_last": 4 }
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "update preset to redact failed: {body}"
+    );
+
+    let (status, body) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/transform-presets/{}/propagate", preset.id),
+        Some(&steward_tok),
+        Some(json!({
+            "policy_ids": [policy.id],
+            "include_overrides": false
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "propagate redact failed: {body}");
+
+    let (status, body) = send_json(
+        &app,
+        Method::GET,
+        &format!(
+            "/api/policies/{}/versions?include_definition=true",
+            policy.id
+        ),
+        Some(&steward_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let versions = body.as_array().expect("versions array");
+    let birth_date = &versions[0]["definition"]["tables"][0]["columns"][0];
+    assert_eq!(birth_date["action"], "redact");
+    assert!(
+        birth_date["transform_params"]
+            .get("consistent_with")
+            .is_none()
+            || birth_date["transform_params"]["consistent_with"].is_null(),
+        "incompatible consistent_with must be cleared when propagating redact"
+    );
+}

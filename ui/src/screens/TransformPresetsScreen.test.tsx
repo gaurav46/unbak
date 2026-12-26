@@ -4,6 +4,7 @@ import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { describe, expect, it, vi } from 'vitest';
 import { API_BASE } from '../api/client';
+import type { TransformPresetRecord } from '../api/types';
 import { LiveAnnouncerProvider } from '../context/LiveAnnouncerContext';
 import { SessionProvider } from '../context/SessionContext';
 import { issueMockSession } from '../mocks/handlers';
@@ -625,5 +626,74 @@ describe('TransformPresetsScreen', () => {
     expect(
       await within(deleteDialog).findByText(/this preset is currently referenced by/i),
     ).toBeInTheDocument();
+  });
+
+  it('surfaces legacy consistent_with warning in detail panel and edit modal and strips it on save', async () => {
+    const user = userEvent.setup();
+    let legacyPreset: TransformPresetRecord = {
+      id: '00000000-0000-0000-0000-000000000994',
+      name: 'Legacy Clinical Shift',
+      description: 'Older custom preset with consistent_with',
+      action: 'date_shift',
+      key_name: null,
+      transform_params: { max_days: 60, consistent_with: 'account_id' },
+      built_in: false,
+      created_by: 'u-steward',
+      updated_by: 'u-steward',
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:00:00Z',
+    };
+    const capturedPatchBodies: Record<string, unknown>[] = [];
+
+    server.use(
+      http.get(`${API_BASE}/transform-presets`, () => HttpResponse.json([legacyPreset])),
+      http.get(`${API_BASE}/transform-presets/usage`, () => HttpResponse.json([])),
+      http.patch(`${API_BASE}/transform-presets/:id`, async ({ request }) => {
+        const patchBody = (await request.json()) as Record<string, unknown>;
+        capturedPatchBodies.push(patchBody);
+        legacyPreset = {
+          ...legacyPreset,
+          name: (patchBody.name as string | undefined) ?? legacyPreset.name,
+          description: (patchBody.description as string | undefined) ?? legacyPreset.description,
+          transform_params:
+            (patchBody.transform_params as TransformPresetRecord['transform_params']) ?? null,
+          updated_at: '2026-01-02T00:00:00Z',
+        };
+        return HttpResponse.json(legacyPreset);
+      }),
+    );
+
+    renderAppAs('alex.steward', 'presets');
+
+    // Detail panel surfaces legacy warning naming account_id.
+    const detailBanner = await screen.findByTestId('legacy-preset-consistent-with-banner');
+    expect(detailBanner).toHaveTextContent(/account_id/i);
+    expect(detailBanner).toHaveTextContent(/removed when you edit and save/i);
+
+    // Edit modal surfaces warning naming account_id and strips it when saved.
+    const inspector = screen.getByRole('complementary', {
+      name: /preset details and usage audit/i,
+    });
+    await user.click(within(inspector).getByRole('button', { name: /^edit$/i }));
+    const editDialog = await screen.findByRole('dialog');
+    const editWarning = within(editDialog).getByTestId('legacy-preset-edit-warning');
+    expect(editWarning).toHaveTextContent(/account_id/i);
+    expect(editWarning).toHaveTextContent(/removed automatically when you save/i);
+
+    await user.click(within(editDialog).getByRole('button', { name: /save changes/i }));
+
+    await waitFor(() => {
+      expect(capturedPatchBodies.length).toBeGreaterThan(0);
+    });
+    const lastPatchBody = capturedPatchBodies[capturedPatchBodies.length - 1];
+    expect(lastPatchBody).toBeDefined();
+    expect(lastPatchBody?.transform_params).toEqual({ max_days: 60 });
+    expect(
+      (lastPatchBody?.transform_params as Record<string, unknown> | undefined)?.consistent_with,
+    ).toBeUndefined();
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('legacy-preset-consistent-with-banner')).not.toBeInTheDocument();
+    });
   });
 });

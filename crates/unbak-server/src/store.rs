@@ -6783,8 +6783,104 @@ pub fn builtin_transform_presets() -> Vec<TransformPresetRecord> {
     ]
 }
 
+/// Returns `true` if `params` (or any nested semi-structured / regex sub-rule) specifies
+/// a table-scoped `consistent_with` column binding.
+#[must_use]
+pub fn transform_params_has_consistent_with(params: &TransformParams) -> bool {
+    if params.consistent_with.is_some() {
+        return true;
+    }
+    if params.path_rules.as_ref().is_some_and(|rules| {
+        rules.iter().any(|rule| {
+            rule.transform_params
+                .as_deref()
+                .is_some_and(transform_params_has_consistent_with)
+        })
+    }) {
+        return true;
+    }
+    params.regex_rules.as_ref().is_some_and(|rules| {
+        rules.iter().any(|rule| {
+            rule.groups.iter().any(|group| {
+                group
+                    .transform_params
+                    .as_deref()
+                    .is_some_and(transform_params_has_consistent_with)
+            })
+        })
+    })
+}
+
+/// Returns `true` if `action` (together with `params`) supports a table-scoped `consistent_with`
+/// column binding.
+#[must_use]
+pub fn action_supports_consistent_with(
+    action: ColumnAction,
+    params: Option<&TransformParams>,
+) -> bool {
+    match action {
+        ColumnAction::DateShift | ColumnAction::Fake => true,
+        ColumnAction::CharacterScramble
+        | ColumnAction::Noise
+        | ColumnAction::Categorical
+        | ColumnAction::CustomCategorical => params.is_some_and(|p| p.consistent == Some(true)),
+        _ => false,
+    }
+}
+
+/// Clone `params` with any top-level or nested `consistent_with` column bindings removed,
+/// returning `None` if the resulting [`TransformParams`] is empty.
+#[must_use]
+pub fn strip_consistent_with_from_params(
+    params: Option<&TransformParams>,
+) -> Option<TransformParams> {
+    let params = params?;
+    let mut cleaned = params.clone();
+    cleaned.consistent_with = None;
+    if let Some(rules) = cleaned.path_rules.as_mut() {
+        for rule in rules {
+            rule.transform_params =
+                strip_consistent_with_from_params(rule.transform_params.as_deref()).map(Box::new);
+        }
+    }
+    if let Some(rules) = cleaned.regex_rules.as_mut() {
+        for rule in rules {
+            for group in &mut rule.groups {
+                group.transform_params =
+                    strip_consistent_with_from_params(group.transform_params.as_deref())
+                        .map(Box::new);
+            }
+        }
+    }
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+/// Apply a workspace preset's `transform_params` onto a target column rule without ever copying
+/// a legacy `consistent_with` value from the preset, while preserving the target column's
+/// existing `consistent_with` binding when `action` and the preset parameters support it.
+#[must_use]
+pub fn apply_preset_params_preserving_consistent_with(
+    action: ColumnAction,
+    preset_params: Option<&TransformParams>,
+    existing_params: Option<&TransformParams>,
+) -> Option<TransformParams> {
+    let mut next = strip_consistent_with_from_params(preset_params);
+    let existing_binding = existing_params
+        .and_then(|p| p.consistent_with.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(binding) = existing_binding
+        && action_supports_consistent_with(action, next.as_ref())
+    {
+        let target = next.get_or_insert_with(TransformParams::default);
+        target.consistent_with = Some(binding.to_owned());
+    }
+    next.filter(|p| !p.is_empty())
+}
+
 /// Compare two transform preset configurations for baseline equality, normalizing empty
-/// `key_name` strings and empty [`TransformParams`] structs to `None`.
+/// `key_name` strings, empty [`TransformParams`] structs, and table-scoped `consistent_with`
+/// bindings.
 #[must_use]
 pub fn transform_preset_config_matches(
     lhs_action: ColumnAction,
@@ -6796,8 +6892,8 @@ pub fn transform_preset_config_matches(
 ) -> bool {
     let lhs_key = lhs_key_name.map(str::trim).filter(|s| !s.is_empty());
     let rhs_key = rhs_key_name.map(str::trim).filter(|s| !s.is_empty());
-    let lhs_p = lhs_params.filter(|params| !params.is_empty());
-    let rhs_p = rhs_params.filter(|params| !params.is_empty());
+    let lhs_p = strip_consistent_with_from_params(lhs_params);
+    let rhs_p = strip_consistent_with_from_params(rhs_params);
     lhs_action == rhs_action && lhs_key == rhs_key && lhs_p == rhs_p
 }
 
@@ -6841,6 +6937,12 @@ pub fn validate_custom_transform_preset(
         }
     }
     if let Some(params) = transform_params {
+        if transform_params_has_consistent_with(params) {
+            return Err(ServerError::Validation(
+                "workspace transform presets cannot store table-scoped `consistent_with` column bindings"
+                    .to_owned(),
+            ));
+        }
         validate_transform_params(action, params, None, None, "transform preset")?;
     } else if matches!(action, ColumnAction::JsonMask | ColumnAction::XmlMask) {
         return Err(ServerError::Validation(format!(
@@ -10498,5 +10600,152 @@ mod tests {
                 assert!(matches!(err, ServerError::Validation(_)));
             }
         }
+    }
+
+    #[test]
+    fn validate_custom_transform_preset_rejects_consistent_with() {
+        use crate::models::TransformParams;
+        use unbak_policy::FakeKind;
+
+        let err = validate_custom_transform_preset(
+            "Clinical DOB Shift",
+            "60-day shift",
+            ColumnAction::DateShift,
+            None,
+            Some(&TransformParams {
+                max_days: Some(60),
+                consistent_with: Some("account_id".to_owned()),
+                ..Default::default()
+            }),
+        )
+        .expect_err("workspace preset must reject consistent_with");
+        assert!(
+            err.to_string().contains("consistent_with") && err.to_string().contains("table-scoped"),
+            "unexpected error: {err}"
+        );
+
+        let err = validate_custom_transform_preset(
+            "Consistent Fake Name",
+            "",
+            ColumnAction::Fake,
+            None,
+            Some(&TransformParams {
+                kind: Some(FakeKind::FullName),
+                consistent_with: Some("patient_id".to_owned()),
+                ..Default::default()
+            }),
+        )
+        .expect_err("workspace preset must reject consistent_with on fake");
+        assert!(err.to_string().contains("consistent_with"));
+
+        // Table-agnostic preset params still validate cleanly.
+        assert!(
+            validate_custom_transform_preset(
+                "Clinical DOB Shift",
+                "60-day shift",
+                ColumnAction::DateShift,
+                None,
+                Some(&TransformParams {
+                    max_days: Some(60),
+                    ..Default::default()
+                }),
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn apply_preset_params_strips_legacy_consistent_with_and_preserves_target_when_compatible() {
+        use crate::models::TransformParams;
+        use unbak_policy::{FiniteF64, NoiseMode};
+
+        // Never copies legacy consistent_with from preset onto a target without one.
+        let legacy_preset = TransformParams {
+            max_days: Some(60),
+            consistent_with: Some("account_id".to_owned()),
+            ..Default::default()
+        };
+        let applied = apply_preset_params_preserving_consistent_with(
+            ColumnAction::DateShift,
+            Some(&legacy_preset),
+            None,
+        );
+        assert_eq!(
+            applied,
+            Some(TransformParams {
+                max_days: Some(60),
+                consistent_with: None,
+                ..Default::default()
+            })
+        );
+
+        // Preserves target column's consistent_with when new action supports it.
+        let target_existing = TransformParams {
+            max_days: Some(30),
+            consistent_with: Some("member_id".to_owned()),
+            ..Default::default()
+        };
+        let applied_preserved = apply_preset_params_preserving_consistent_with(
+            ColumnAction::DateShift,
+            Some(&legacy_preset),
+            Some(&target_existing),
+        );
+        assert_eq!(
+            applied_preserved,
+            Some(TransformParams {
+                max_days: Some(60),
+                consistent_with: Some("member_id".to_owned()),
+                ..Default::default()
+            })
+        );
+
+        // Preserves target consistent_with on toggleable action only when consistent == true.
+        let noise_consistent = TransformParams {
+            noise_mode: Some(NoiseMode::Additive),
+            scale: Some(FiniteF64::new(5.0).unwrap()),
+            consistent: Some(true),
+            ..Default::default()
+        };
+        let applied_noise_consistent = apply_preset_params_preserving_consistent_with(
+            ColumnAction::Noise,
+            Some(&noise_consistent),
+            Some(&target_existing),
+        );
+        assert_eq!(
+            applied_noise_consistent
+                .as_ref()
+                .and_then(|p| p.consistent_with.as_deref()),
+            Some("member_id")
+        );
+
+        let noise_non_consistent = TransformParams {
+            noise_mode: Some(NoiseMode::Additive),
+            scale: Some(FiniteF64::new(5.0).unwrap()),
+            consistent: Some(false),
+            ..Default::default()
+        };
+        let applied_noise_non_consistent = apply_preset_params_preserving_consistent_with(
+            ColumnAction::Noise,
+            Some(&noise_non_consistent),
+            Some(&target_existing),
+        );
+        assert_eq!(
+            applied_noise_non_consistent
+                .as_ref()
+                .and_then(|p| p.consistent_with.as_deref()),
+            None
+        );
+
+        // Drops target consistent_with when switching to an unsupported action (e.g. redact).
+        let redact_preset = TransformParams {
+            keep_last: Some(4),
+            ..Default::default()
+        };
+        let applied_redact = apply_preset_params_preserving_consistent_with(
+            ColumnAction::Redact,
+            Some(&redact_preset),
+            Some(&target_existing),
+        );
+        assert_eq!(applied_redact, Some(redact_preset));
     }
 }
