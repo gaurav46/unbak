@@ -103,14 +103,6 @@ pub struct ResolvedDestination {
     pub table: String,
 }
 
-impl ResolvedDestination {
-    /// Convert this resolved destination into a [`TableId`].
-    #[must_use]
-    pub fn to_table_id(&self) -> TableId {
-        TableId::new(self.namespace.clone(), self.table.clone())
-    }
-}
-
 /// Maximum permitted byte length for a sanitized run identifier segment.
 pub const MAX_RUN_ID_SEGMENT_LEN: usize = 128;
 

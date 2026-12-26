@@ -1405,7 +1405,7 @@ async fn store_personal_token_mutations_reject_personal_token_actor_directly() {
     assert_eq!(authenticated.expires_at, created.token.expires_at);
 
     let pat_actor = AuthUser::from_authenticated_token(authenticated);
-    assert!(pat_actor.is_personal_api_token());
+    assert!(pat_actor.personal_token_id.is_some());
     assert!(matches!(
         pat_actor.require_interactive_session(),
         Err(ServerError::Forbidden(_))

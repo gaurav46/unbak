@@ -4297,7 +4297,7 @@ impl StoreInner {
         self.indexed_presets_by_policy.insert(policy_id, preset_ids);
     }
 
-    #[cfg_attr(not(test), expect(dead_code))]
+    #[cfg(test)]
     fn rebuild_transform_preset_usage_index(&mut self) {
         self.active_policies_by_preset.clear();
         self.indexed_presets_by_policy.clear();
