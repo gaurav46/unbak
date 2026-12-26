@@ -505,21 +505,25 @@ describe('TransformPresetsScreen', () => {
     renderAppAs('alex.steward', 'presets');
     await screen.findByRole('button', { name: /Clinical Patient Token/i });
 
-    // Catalog filter retains composite actions
+    // Catalog filter retains composite actions with formatted labels
     const filterActionSelect = screen.getByLabelText(/filter by action/i);
-    for (const composite of ['json_mask', 'xml_mask', 'regex_mask']) {
-      expect(
-        within(filterActionSelect).getByRole('option', { name: composite }),
-      ).toBeInTheDocument();
+    for (const [value, label] of [
+      ['json_mask', 'JSON mask'],
+      ['xml_mask', 'XML mask'],
+      ['regex_mask', 'Regex mask'],
+    ] as const) {
+      const option = within(filterActionSelect).getByRole('option', { name: label });
+      expect(option).toBeInTheDocument();
+      expect(option).toHaveAttribute('value', value);
     }
 
     // Create modal hides composite actions and displays guidance
     await user.click(screen.getByRole('button', { name: /new preset/i }));
     const createDialog = await screen.findByRole('dialog');
     const modalActionSelect = within(createDialog).getByLabelText(/transform action/i);
-    for (const composite of ['json_mask', 'xml_mask', 'regex_mask']) {
+    for (const label of ['JSON mask', 'XML mask', 'Regex mask']) {
       expect(
-        within(modalActionSelect).queryByRole('option', { name: new RegExp(`^${composite}\\b`) }),
+        within(modalActionSelect).queryByRole('option', { name: label }),
       ).not.toBeInTheDocument();
     }
     expect(
@@ -760,6 +764,240 @@ describe('TransformPresetsScreen', () => {
       expect(within(deleteDialog).getByText(/2 policies/i)).toBeInTheDocument();
     } finally {
       server.events.removeListener('request:start', onRequestStart);
+    }
+  });
+
+  it('keeps Policy Usage Audit and Propagation Bar usable when summary usageQuery fails but detail query succeeds', async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.get(`${API_BASE}/transform-presets/usage`, ({ request }) => {
+        const url = new URL(request.url);
+        if (url.searchParams.get('include_occurrences') === 'false') {
+          return HttpResponse.json(
+            { code: 'internal', message: 'Summary counts backend unavailable' },
+            { status: 500 },
+          );
+        }
+        return undefined;
+      }),
+    );
+
+    renderAppAs('alex.steward', 'presets');
+
+    const clinicalBtn = await screen.findByRole('button', { name: /Clinical Patient Token/i });
+    const row = clinicalBtn.closest('tr');
+    expect(row).not.toBeNull();
+
+    // Catalog shows compact summary warning and dash placeholders for counts
+    expect(await screen.findByText(/summary counts unavailable/i)).toBeInTheDocument();
+    await waitFor(() => {
+      expect(within(row!).getAllByLabelText(/usage unavailable/i)).toHaveLength(2);
+    });
+
+    // Right-hand Policy Usage Audit and Propagation Bar still render from detail query and allow propagation
+    await user.click(clinicalBtn);
+    const inspector = screen.getByRole('complementary', {
+      name: /preset details and usage audit/i,
+    });
+    expect(await within(inspector).findByText(/Baseline matches \(2\)/i)).toBeInTheDocument();
+    expect(within(inspector).getByText(/Overrides \(1\)/i)).toBeInTheDocument();
+    expect(within(inspector).queryByText(/usage audit unavailable/i)).not.toBeInTheDocument();
+
+    const propagateBtn = within(inspector).getByRole('button', {
+      name: /propagate to \d+ policy draft/i,
+    });
+    expect(propagateBtn).toBeEnabled();
+    await user.click(propagateBtn);
+    expect(
+      await within(inspector).findByText(/no policy drafts needed updates|propagated to \d+/i),
+    ).toBeInTheDocument();
+  });
+
+  it('shows inline error with retry and hides Propagation Bar when detail query fails while catalog summary counts remain visible', async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.get(`${API_BASE}/transform-presets/usage`, ({ request }) => {
+        const url = new URL(request.url);
+        if (url.searchParams.get('include_occurrences') === 'true') {
+          return HttpResponse.json(
+            { code: 'internal', message: 'Detail audit backend unavailable' },
+            { status: 500 },
+          );
+        }
+        return undefined;
+      }),
+    );
+
+    renderAppAs('alex.steward', 'presets');
+
+    const clinicalBtn = await screen.findByRole('button', { name: /Clinical Patient Token/i });
+    const row = clinicalBtn.closest('tr');
+    expect(row).not.toBeNull();
+
+    // Catalog counts remain visible and no summary warning banner appears
+    await waitFor(() => {
+      expect(within(row!).getByText('2')).toBeInTheDocument();
+      expect(within(row!).getByText('1')).toBeInTheDocument();
+    });
+    expect(screen.queryByText(/summary counts unavailable/i)).not.toBeInTheDocument();
+
+    // Select preset -> inspector shows targeted retry banner and hides Propagation Bar
+    await user.click(clinicalBtn);
+    const inspector = screen.getByRole('complementary', {
+      name: /preset details and usage audit/i,
+    });
+    expect(await within(inspector).findByText(/usage audit unavailable/i)).toBeInTheDocument();
+    expect(
+      within(inspector).queryByRole('button', { name: /propagate to \d+ policy draft/i }),
+    ).not.toBeInTheDocument();
+
+    // Retrying detail query recovers occurrences and Propagation Bar
+    server.resetHandlers();
+    await user.click(within(inspector).getByRole('button', { name: /retry/i }));
+    expect(await within(inspector).findByText(/Baseline matches \(2\)/i)).toBeInTheDocument();
+    expect(
+      within(inspector).getByRole('button', { name: /propagate to \d+ policy draft/i }),
+    ).toBeInTheDocument();
+  });
+
+  it('supports viewing, setting, validating, suggesting, and clearing link_group on fake presets in modal', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'presets');
+
+    await screen.findByRole('button', { name: /Clinical Patient Token/i });
+
+    // 1. Create a fake preset with invalid link_group -> blocks submit and focuses Link group input
+    await user.click(screen.getByRole('button', { name: /new preset/i }));
+    const createDialog = await screen.findByRole('dialog');
+    await user.type(within(createDialog).getByLabelText(/preset name/i), 'Patient Identity Fake');
+    await user.selectOptions(within(createDialog).getByLabelText(/transform action/i), 'fake');
+
+    const linkGroupInput = within(createDialog).getByLabelText(/link group/i);
+    await user.type(linkGroupInput, 'bad group!');
+    expect(linkGroupInput).toHaveAttribute('aria-invalid', 'true');
+    expect(
+      within(createDialog).getByText(/ascii letters, numbers, underscores, and hyphens/i),
+    ).toBeInTheDocument();
+
+    await user.click(within(createDialog).getByRole('button', { name: /create preset/i }));
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    expect(linkGroupInput).toHaveFocus();
+
+    // Clear invalid input, enter valid link_group, and save
+    await user.click(within(createDialog).getByRole('button', { name: /clear link group/i }));
+    expect(linkGroupInput).toHaveValue('');
+    expect(linkGroupInput).not.toHaveAttribute('aria-invalid', 'true');
+
+    await user.type(linkGroupInput, 'patient_identity');
+    await user.click(within(createDialog).getByRole('button', { name: /create preset/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+
+    const inspector = screen.getByRole('complementary', {
+      name: /preset details and usage audit/i,
+    });
+    expect(within(inspector).getByText(/link_group=patient_identity/i)).toBeInTheDocument();
+
+    // 2. Edit the fake preset -> sees existing value, datalist suggestion, and can clear it
+    await user.click(within(inspector).getByRole('button', { name: /^edit$/i }));
+    const editDialog = await screen.findByRole('dialog');
+    const editLinkGroupInput = within(editDialog).getByLabelText(/^link group$/i);
+    expect(editLinkGroupInput).toHaveValue('patient_identity');
+
+    const datalistId = editLinkGroupInput.getAttribute('list');
+    expect(datalistId).toBeTruthy();
+    const datalist = document.getElementById(datalistId!);
+    expect(datalist).not.toBeNull();
+    expect(
+      Array.from(datalist!.querySelectorAll('option')).map((opt) => opt.getAttribute('value')),
+    ).toContain('patient_identity');
+
+    await user.click(within(editDialog).getByRole('button', { name: /clear link group/i }));
+    expect(editLinkGroupInput).toHaveValue('');
+    await user.click(within(editDialog).getByRole('button', { name: /save changes/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+    expect(within(inspector).queryByText(/link_group=patient_identity/i)).not.toBeInTheDocument();
+  });
+
+  it('displays formatted action labels without raw snake-case keys in modal picker, audit overrides, config card, and catalog', async () => {
+    const user = userEvent.setup();
+    const customDatePreset: TransformPresetRecord = {
+      id: '00000000-0000-0000-0000-000000000995',
+      name: 'Clinical Encounter Shift',
+      description: 'Date shift preset with override audit',
+      action: 'date_shift',
+      key_name: null,
+      transform_params: { max_days: 45 },
+      built_in: false,
+      created_by: 'u-steward',
+      updated_by: 'u-steward',
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:00:00Z',
+    };
+
+    server.use(
+      http.get(`${API_BASE}/transform-presets`, () => HttpResponse.json([customDatePreset])),
+      http.get(`${API_BASE}/transform-presets/usage`, () =>
+        HttpResponse.json([
+          {
+            preset_id: customDatePreset.id,
+            baseline_count: 0,
+            override_count: 1,
+            affected_policy_count: 1,
+            occurrences: [
+              {
+                policy_id: 'pol-1',
+                policy_name: 'Clinical Policy',
+                policy_version: 2,
+                policy_version_state: 'approved',
+                schema: 'ehr',
+                table: 'encounters',
+                column: 'admit_date',
+                is_override: true,
+                action: 'custom_categorical',
+                key_name: null,
+                transform_params: { values: [{ value: 'Q1' }] },
+              },
+            ],
+          },
+        ]),
+      ),
+    );
+
+    renderAppAs('alex.steward', 'presets');
+
+    const presetBtn = await screen.findByRole('button', { name: /Clinical Encounter Shift/i });
+    const row = presetBtn.closest('tr');
+    expect(row).not.toBeNull();
+    expect(within(row!).getByText('Date shift')).toBeInTheDocument();
+    expect(within(row!).queryByText('date_shift')).not.toBeInTheDocument();
+
+    // Configuration Card and Policy Usage Audit override row display formatted action labels
+    const inspector = screen.getByRole('complementary', {
+      name: /preset details and usage audit/i,
+    });
+    expect(await within(inspector).findByText('Custom categorical')).toBeInTheDocument();
+    expect(within(inspector).queryByText(/custom_categorical/i)).not.toBeInTheDocument();
+    expect(within(inspector).getByText('Date shift')).toBeInTheDocument();
+    expect(within(inspector).queryByText('date_shift')).not.toBeInTheDocument();
+
+    // Modal action picker displays clean labels without raw snake-case keys
+    await user.click(within(inspector).getByRole('button', { name: /^edit$/i }));
+    const editDialog = await screen.findByRole('dialog');
+    const actionSelect = within(editDialog).getByLabelText(/transform action/i);
+    const optionTexts = Array.from(actionSelect.querySelectorAll('option')).map(
+      (opt) => opt.textContent ?? '',
+    );
+    expect(optionTexts).toContain('Custom categorical');
+    expect(optionTexts).toContain('Date shift');
+    expect(optionTexts).toContain('Character scramble');
+    for (const text of optionTexts) {
+      expect(text).not.toContain('_');
     }
   });
 });
