@@ -138,6 +138,66 @@ class CheckWorkflowPinsTest(unittest.TestCase):
             _, errors = check_workflow_pins.check_workflow_file(wf)
             self.assertTrue(any("failed to parse YAML" in e for e in errors))
 
+    def test_composite_action_valid_passes_via_actions_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            action_dir = Path(tmpdir) / "my-action"
+            action_dir.mkdir()
+            action = action_dir / "action.yml"
+            action.write_text(
+                "name: My composite action\n"
+                "description: Test action\n"
+                "runs:\n"
+                "  using: composite\n"
+                "  steps:\n"
+                f"    - uses: actions/download-artifact@{VALID_SHA} # v8.0.2\n"
+                "    - uses: ./other-local-action\n"
+                "    - shell: bash\n"
+                "      run: echo ok\n",
+                encoding="utf-8",
+            )
+            # Non-action YAML in a subdirectory should be ignored.
+            (action_dir / "fixture.yml").write_text("not_a_workflow: true\n", encoding="utf-8")
+            file_count, uses_count, errors = check_workflow_pins.check_paths([Path(tmpdir)])
+            self.assertEqual(file_count, 1)
+            self.assertEqual(uses_count, 2)
+            self.assertEqual(errors, [])
+
+    def test_composite_action_unpinned_step_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            action_dir = Path(tmpdir) / "bad-action"
+            action_dir.mkdir()
+            action = action_dir / "action.yml"
+            action.write_text(
+                "name: Bad composite action\n"
+                "runs:\n"
+                "  using: composite\n"
+                "  steps:\n"
+                "    - uses: actions/download-artifact@v8\n",
+                encoding="utf-8",
+            )
+            _, _, errors = check_workflow_pins.check_paths([Path(tmpdir)])
+            self.assertTrue(
+                any("not pinned to a 40-character lowercase hex commit SHA" in e for e in errors),
+                msg=f"unexpected errors: {errors}",
+            )
+
+    def test_composite_action_missing_version_comment_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            action = Path(tmpdir) / "action.yml"
+            action.write_text(
+                "name: Missing comment action\n"
+                "runs:\n"
+                "  using: composite\n"
+                "  steps:\n"
+                f"    - uses: actions/download-artifact@{VALID_SHA}\n",
+                encoding="utf-8",
+            )
+            _, errors = check_workflow_pins.check_workflow_file(action)
+            self.assertTrue(
+                any("missing a trailing version comment" in e for e in errors),
+                msg=f"unexpected errors: {errors}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

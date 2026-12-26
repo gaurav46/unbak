@@ -162,14 +162,64 @@ class ReleaseSbomWorkflowTest(unittest.TestCase):
         action = _load_stage_release_dist_action()
         self.assertEqual(action.get("runs", {}).get("using"), "composite")
         action_steps = action["runs"]["steps"]
-        checksum_step = next(
-            (s for s in action_steps if s.get("name") == "Generate SHA256SUMS"),
+
+        download_steps = [
+            (i, s)
+            for i, s in enumerate(action_steps)
+            if s.get("uses", "").startswith("actions/download-artifact@")
+        ]
+        self.assertEqual(
+            len(download_steps),
+            3,
+            msg=f"Expected 3 actions/download-artifact steps in stage-release-dist action, found {len(download_steps)}",
+        )
+        self.assertEqual(
+            [(s.get("name"), s.get("with")) for _, s in download_steps],
+            [
+                (
+                    "Download binary archives",
+                    {
+                        "pattern": "binary-*",
+                        "path": "dist",
+                        "merge-multiple": True,
+                    },
+                ),
+                (
+                    "Download Helm chart archive",
+                    {
+                        "name": "helm-chart-unbak",
+                        "path": "dist",
+                    },
+                ),
+                (
+                    "Download SBOMs",
+                    {
+                        "pattern": "sbom-*",
+                        "path": "dist",
+                        "merge-multiple": True,
+                    },
+                ),
+            ],
+        )
+
+        checksum_idx = next(
+            (
+                i
+                for i, s in enumerate(action_steps)
+                if s.get("name") == "Generate SHA256SUMS"
+            ),
             None,
         )
         self.assertIsNotNone(
-            checksum_step,
+            checksum_idx,
             msg="Generate SHA256SUMS missing in stage-release-dist action",
         )
+        self.assertGreater(
+            checksum_idx,
+            max(i for i, _ in download_steps),
+            msg="All actions/download-artifact steps must precede Generate SHA256SUMS",
+        )
+        checksum_step = action_steps[checksum_idx]
         self.assertEqual(
             checksum_step.get("shell"),
             "bash",
