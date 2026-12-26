@@ -3789,15 +3789,39 @@ pub struct PolicyExport {
     pub approvals: Vec<ApprovalRecord>,
 }
 
+/// Export bundle embedded in [`ApprovalQueueEntry`] returned by `GET /api/approvals/queue`.
+///
+/// When `include_definitions=true` (the default), `version.definition` is populated and
+/// `table_count` is omitted so the serialized JSON matches [`PolicyExport`] byte-for-byte.
+/// When `include_definitions=false`, `version.definition` is `None` (omitted from JSON) and
+/// `table_count` reports the number of tables in the version's definition for compact UI headers.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PolicyExportSummary {
+    /// Schema version of the export envelope (`"1"`).
+    pub export_version: String,
+    /// Policy metadata (populated when `include_definitions=true`; omitted in summary mode since
+    /// the parent [`ApprovalQueueEntry::policy`] already carries the same metadata).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<Policy>,
+    /// Exported policy version metadata (and full definition when `include_definitions=true`).
+    pub version: PolicyVersionSummary,
+    /// Associated approval records.
+    pub approvals: Vec<ApprovalRecord>,
+    /// Number of allowed tables in this policy version's definition (populated when
+    /// `include_definitions=false`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table_count: Option<usize>,
+}
+
 /// Aggregated approval queue entry returned by `GET /api/approvals/queue`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ApprovalQueueEntry {
     /// Policy metadata.
     pub policy: Policy,
     /// Export bundle for the policy version under review (or requested version).
-    pub current: PolicyExport,
-    /// Export bundle for the immediately preceding version (`current.version.version - 1`), if any.
-    pub previous: Option<PolicyExport>,
+    pub current: PolicyExportSummary,
+    /// Export bundle for the latest approved baseline (or immediately preceding version), if any.
+    pub previous: Option<PolicyExportSummary>,
 }
 
 /// Maximum number of sample values evaluated per column in `POST /api/policies/{id}/preview`.

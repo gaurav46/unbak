@@ -6316,18 +6316,77 @@ export const handlers: HttpHandler[] = [
       versionId = candidate;
     }
 
+    const rawIncludeDefs = url.searchParams.getAll('include_definitions');
+    if (rawIncludeDefs.length > 1) {
+      throw validation('invalid query parameter format');
+    }
+    let includeDefinitions = true;
+    if (rawIncludeDefs.length === 1) {
+      if (rawIncludeDefs[0] === 'true') includeDefinitions = true;
+      else if (rawIncludeDefs[0] === 'false') includeDefinitions = false;
+      else throw validation('invalid query parameter format');
+    }
+
+    const rawLimit = url.searchParams.getAll('limit');
+    if (rawLimit.length > 1) {
+      throw validation('invalid query parameter format');
+    }
+    let limit: number | null = null;
+    if (rawLimit.length === 1) {
+      const parsed = Number(rawLimit[0]);
+      if (!Number.isInteger(parsed) || parsed < 1 || !/^\d+$/.test(rawLimit[0] ?? '')) {
+        throw validation('invalid query parameter format');
+      }
+      limit = parsed;
+    }
+
+    const rawOffset = url.searchParams.getAll('offset');
+    if (rawOffset.length > 1) {
+      throw validation('invalid query parameter format');
+    }
+    let offset = 0;
+    if (rawOffset.length === 1) {
+      const parsed = Number(rawOffset[0]);
+      if (!Number.isInteger(parsed) || parsed < 0 || !/^\d+$/.test(rawOffset[0] ?? '')) {
+        throw validation('invalid query parameter format');
+      }
+      offset = parsed;
+    }
+
     const buildMockExport = (policy: (typeof state.policies)[number], version: number) => {
       const pv = state.policyVersions.find(
         (x) => x.policy_id === policy.id && x.version === version,
       );
       if (!pv) return null;
+      const enriched = enrichMockPolicyVersion(pv);
+      const approvals = state.approvals
+        .filter((a) => a.policy_version_id === pv.id)
+        .map(enrichMockApprovalRecord);
+      if (includeDefinitions) {
+        return {
+          export_version: '1',
+          policy,
+          version: enriched,
+          approvals,
+        };
+      }
       return {
         export_version: '1',
-        policy,
-        version: enrichMockPolicyVersion(pv),
-        approvals: state.approvals
-          .filter((a) => a.policy_version_id === pv.id)
-          .map(enrichMockApprovalRecord),
+        version: {
+          id: enriched.id,
+          policy_id: enriched.policy_id,
+          version: enriched.version,
+          state: enriched.state,
+          author_id: enriched.author_id,
+          author_display_name: enriched.author_display_name,
+          author_username: enriched.author_username,
+          definition_hash: enriched.definition_hash,
+          created_at: enriched.created_at,
+          submitted_at: enriched.submitted_at,
+          finalized_at: enriched.finalized_at,
+        },
+        approvals,
+        table_count: pv.definition.tables.length,
       };
     };
 
@@ -6341,7 +6400,8 @@ export const handlers: HttpHandler[] = [
       previous: ReturnType<typeof buildMockExport>;
     }[] = [];
 
-    for (const rawPolicy of state.policies) {
+    const orderedPolicies = [...state.policies].sort((a, b) => a.id.localeCompare(b.id));
+    for (const rawPolicy of orderedPolicies) {
       if (rawPolicy.latest_version === 0) continue;
       const matchedVerForPolicy =
         matchedVersion && matchedVersion.policy_id === rawPolicy.id ? matchedVersion.version : null;
@@ -6387,7 +6447,9 @@ export const handlers: HttpHandler[] = [
       }
     }
 
-    return entries;
+    const start = Math.min(offset, entries.length);
+    const end = limit !== null ? Math.min(start + limit, entries.length) : entries.length;
+    return entries.slice(start, end);
   }),
   route('get', '/policies', ({ url, caller }) => {
     requirePermission(caller, 'catalog:read');
