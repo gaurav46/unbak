@@ -5,6 +5,7 @@ import {
   formatNumber,
   formatPercent,
   formatQualifiedTableName,
+  formatRelativeTime,
   formatShortHash,
 } from './format';
 
@@ -96,6 +97,70 @@ describe('format utilities', () => {
       expect(formatQualifiedTableName('dbo', 'Patients')).toBe('dbo.Patients');
       expect(formatQualifiedTableName('public', 'orders')).toBe('public.orders');
       expect(formatQualifiedTableName('', 'users')).toBe('users');
+    });
+  });
+
+  describe('formatRelativeTime', () => {
+    const baseMs = Date.parse('2026-06-15T12:00:00.000Z');
+    const baseIso = '2026-06-15T12:00:00.000Z';
+
+    it('formats sub-second and future timestamps using subSecondLabel', () => {
+      expect(formatRelativeTime(baseIso, { nowMs: baseMs })).toBe('just now');
+      expect(formatRelativeTime(baseIso, { nowMs: baseMs + 999 })).toBe('just now');
+      expect(formatRelativeTime(baseIso, { nowMs: baseMs - 5_000 })).toBe('just now');
+      expect(formatRelativeTime(baseIso, { nowMs: baseMs + 500, subSecondLabel: 'Just now' })).toBe(
+        'Just now',
+      );
+      expect(formatRelativeTime(baseIso, { nowMs: baseMs + 500, subSecondLabel: '0s ago' })).toBe(
+        '0s ago',
+      );
+    });
+
+    it('formats seconds, minutes, hours, and days buckets', () => {
+      expect(formatRelativeTime(baseIso, { nowMs: baseMs + 1_000 })).toBe('1s ago');
+      expect(formatRelativeTime(baseIso, { nowMs: baseMs + 59_999 })).toBe('59s ago');
+      expect(formatRelativeTime(baseIso, { nowMs: baseMs + 60_000 })).toBe('1m ago');
+      expect(formatRelativeTime(baseIso, { nowMs: baseMs + 3_599_000 })).toBe('59m ago');
+      expect(formatRelativeTime(baseIso, { nowMs: baseMs + 3_600_000 })).toBe('1h ago');
+      expect(formatRelativeTime(baseIso, { nowMs: baseMs + 86_399_000 })).toBe('23h ago');
+      expect(formatRelativeTime(baseIso, { nowMs: baseMs + 86_400_000 })).toBe('1d ago');
+      expect(formatRelativeTime(baseIso, { nowMs: baseMs + 3 * 86_400_000 })).toBe('3d ago');
+    });
+
+    it('returns subSecondLabel when nowMs is null', () => {
+      expect(formatRelativeTime(baseIso, { nowMs: null })).toBe('just now');
+      expect(formatRelativeTime(baseIso, { nowMs: null, subSecondLabel: 'Just now' })).toBe(
+        'Just now',
+      );
+    });
+
+    it('defaults nowMs to Date.now() when omitted', () => {
+      const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(baseMs + 42_000);
+      try {
+        expect(formatRelativeTime(baseIso)).toBe('42s ago');
+      } finally {
+        nowSpy.mockRestore();
+      }
+    });
+
+    it('handles invalid ISO timestamps with default or explicit fallback', () => {
+      expect(formatRelativeTime('not-a-date', { nowMs: baseMs })).toBe('just now');
+      expect(formatRelativeTime('not-a-date', { nowMs: baseMs, subSecondLabel: 'Just now' })).toBe(
+        'Just now',
+      );
+      expect(
+        formatRelativeTime('not-a-date', {
+          nowMs: baseMs,
+          subSecondLabel: '0s ago',
+          invalidFallback: 'not-a-date',
+        }),
+      ).toBe('not-a-date');
+      expect(
+        formatRelativeTime('not-a-date', {
+          nowMs: null,
+          invalidFallback: 'raw-fallback',
+        }),
+      ).toBe('raw-fallback');
     });
   });
 });
