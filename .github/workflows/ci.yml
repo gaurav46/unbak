@@ -40,21 +40,7 @@ jobs:
           persist-credentials: false
       - id: d
         run: |
-          echo "rust=$([ -f Cargo.toml ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
-          echo "fuzz=$([ -f fuzz/Cargo.toml ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
-          fuzz_targets=$(python3 - <<'PY'
-          import json, pathlib, tomllib
-          p = pathlib.Path("fuzz/Cargo.toml")
-          if p.is_file():
-              with p.open("rb") as f:
-                  data = tomllib.load(f)
-              targets = [b["name"] for b in data.get("bin", []) if isinstance(b, dict) and b.get("name")]
-          else:
-              targets = []
-          print(json.dumps(targets, separators=(",", ":")))
-          PY
-          )
-          echo "fuzz_targets=$fuzz_targets" >> "$GITHUB_OUTPUT"
+          python3 .github/scripts/detect_fuzz_targets.py
           echo "ui=$([ -f ui/package.json ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
       - name: Select CI runner
         id: runner
@@ -168,27 +154,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+      - uses: ./.github/actions/run-fuzz-target
         with:
-          toolchain: nightly-2026-12-24
-      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
-        with:
-          tool: cargo-fuzz
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: fuzz
-          shared-key: fuzz
-          key: ${{ matrix.target }}
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-      - name: Run fuzz target
-        env:
-          FUZZ_TARGET: ${{ matrix.target }}
-        run: cargo +nightly-2026-12-24 fuzz run --target x86_64-unknown-linux-gnu "$FUZZ_TARGET" -- -max_total_time=60 -rss_limit_mb=2048
-      - if: failure()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: fuzz-artifacts-${{ matrix.target }}
-          path: fuzz/artifacts/${{ matrix.target }}/
+          target: ${{ matrix.target }}
+          max-total-time: 60
+          cache-save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          artifact-name: fuzz-artifacts-${{ matrix.target }}
           retention-days: 14
 
   fuzz-smoke:
