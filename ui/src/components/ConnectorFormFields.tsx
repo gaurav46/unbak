@@ -1660,14 +1660,16 @@ function PostgresTlsPanel({
                     </span>
                   </p>
                 )}
-                {hasValidSelectedTlsKey && !tlsClientSecretIdError && (
-                  <p className="mt-1.5 flex items-center gap-1.5 text-[11px] font-medium text-emerald-700">
-                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                    <span>
-                      Valid tls_client_cert secret — preserved on save for sslmode={sslMode}
-                    </span>
-                  </p>
-                )}
+                <div role="status" aria-live="polite" aria-atomic="true">
+                  {hasValidSelectedTlsKey && !tlsClientSecretIdError && (
+                    <p className="mt-1.5 flex items-center gap-1.5 text-[11px] font-medium text-emerald-700">
+                      <CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                      <span>
+                        Valid tls_client_cert secret — preserved on save for sslmode={sslMode}
+                      </span>
+                    </p>
+                  )}
+                </div>
               </div>
             ) : (
               <FormField
@@ -1931,13 +1933,15 @@ export function ConnectionStructuredFields({
                     />
                   )}
                 </FormField>
-                {azureUri.account && (
-                  <p className="mt-1.5 text-xs text-emerald-700">
-                    Detected Azure storage account:{' '}
-                    <code className="font-mono font-semibold">{azureUri.account}</code> (from URI
-                    authority).
-                  </p>
-                )}
+                <div role="status" aria-live="polite" aria-atomic="true">
+                  {azureUri.account && (
+                    <p className="mt-1.5 text-xs text-emerald-700">
+                      Detected Azure storage account:{' '}
+                      <code className="font-mono font-semibold">{azureUri.account}</code> (from URI
+                      authority).
+                    </p>
+                  )}
+                </div>
               </div>
               {azureUri.isAzure && (
                 <FormField
@@ -2355,13 +2359,15 @@ export function SinkStructuredFields({
                     />
                   )}
                 </FormField>
-                {azureUri.account && (
-                  <p className="mt-1.5 text-xs text-emerald-700">
-                    Detected Azure storage account:{' '}
-                    <code className="font-mono font-semibold">{azureUri.account}</code> (from URI
-                    authority).
-                  </p>
-                )}
+                <div role="status" aria-live="polite" aria-atomic="true">
+                  {azureUri.account && (
+                    <p className="mt-1.5 text-xs text-emerald-700">
+                      Detected Azure storage account:{' '}
+                      <code className="font-mono font-semibold">{azureUri.account}</code> (from URI
+                      authority).
+                    </p>
+                  )}
+                </div>
               </div>
               <FormField
                 id={`${idPrefix}-namespace`}
