@@ -24,7 +24,6 @@ import type {
   UserProfile,
 } from '../api/types';
 import { clearAllPolicyDrafts, clearOtherUserPolicyDrafts } from '../lib/policyDraftStorage';
-import { sealChallengedPassword, sealChallengedPasswords } from '../lib/pqcChallenge';
 
 const ROLE_LABELS: Record<Role, string> = {
   viewer: 'Viewer',
@@ -164,6 +163,7 @@ export function SessionProvider({ initialSession, children }: SessionProviderPro
 
   const login = useCallback(
     async (username: string, password: string) => {
+      const { sealChallengedPassword } = await import('../lib/pqcChallenge');
       const pqcEncryptedPassword = await sealChallengedPassword({
         aadPrefix: `auth.login:${username}`,
         plaintext: password,
@@ -188,6 +188,7 @@ export function SessionProvider({ initialSession, children }: SessionProviderPro
       if (!user) {
         throw new Error('You must be signed in to change your password.');
       }
+      const { sealChallengedPasswords } = await import('../lib/pqcChallenge');
       const [pqcEncryptedCurrentPassword, pqcEncryptedNewPassword] = await sealChallengedPasswords([
         { aadPrefix: `auth.change-password.current:${user.id}`, plaintext: currentPassword },
         { aadPrefix: `auth.change-password.new:${user.id}`, plaintext: newPassword },
