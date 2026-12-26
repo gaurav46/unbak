@@ -1,5 +1,5 @@
 import { useEffect, useRef, type ReactNode, type SubmitEvent } from 'react';
-import { AlertTriangle, ArrowLeft, Loader2, RefreshCw, Shield } from 'lucide-react';
+import { ArrowLeft, LoaderCircle, RefreshCw, Shield, TriangleExclamationPoint } from 'lucide-react';
 import type { PqcKeySummary } from '../api/types';
 import {
   ActionButton,
@@ -210,7 +210,7 @@ export function TokenPasswordSetupScreen({
             className="rounded-xl border border-outline bg-white p-6"
           >
             <LoadingStatus className="flex items-center gap-3 text-sm text-slate-700">
-              <Loader2
+              <LoaderCircle
                 className="h-4 w-4 animate-spin text-indigo-600 shrink-0"
                 aria-hidden="true"
               />
@@ -224,7 +224,7 @@ export function TokenPasswordSetupScreen({
             className="rounded-xl border border-amber-300 bg-white p-6 space-y-5"
           >
             <div className="flex items-start gap-2.5 text-slate-900">
-              <AlertTriangle
+              <TriangleExclamationPoint
                 className="mt-0.5 h-5 w-5 shrink-0 text-amber-600"
                 aria-hidden="true"
               />
@@ -271,7 +271,10 @@ export function TokenPasswordSetupScreen({
             className="rounded-xl border border-rose-200 bg-white p-6 space-y-4"
           >
             <div className="flex items-start gap-2.5 text-rose-900">
-              <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-rose-700" aria-hidden="true" />
+              <TriangleExclamationPoint
+                className="mt-0.5 h-5 w-5 shrink-0 text-rose-700"
+                aria-hidden="true"
+              />
               <div className="space-y-1">
                 <Heading
                   level="card"

@@ -1,13 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
 import {
-  AlertCircle,
-  AlertTriangle,
-  CheckCircle2,
   ChevronDown,
   ChevronUp,
-  Loader2,
+  CircleCheck,
+  CircleExclamationPoint,
+  LoaderCircle,
   Server,
   Terminal,
+  TriangleExclamationPoint,
 } from 'lucide-react';
 import { useSystemStatus, useSystemWorkers } from '../api/hooks';
 import type { WorkerHealthStatus, WorkerStatus } from '../api/types';
@@ -186,16 +186,19 @@ export function WorkerFleetHeaderControl({ onNavigate }: WorkerFleetHeaderContro
         }`}
       >
         {display.pill.icon === 'healthy' ? (
-          <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-700" aria-hidden="true" />
+          <CircleCheck className="h-3.5 w-3.5 shrink-0 text-emerald-700" aria-hidden="true" />
         ) : display.pill.icon === 'error' ? (
-          <AlertCircle className="h-3.5 w-3.5 shrink-0 text-rose-700" aria-hidden="true" />
+          <CircleExclamationPoint
+            className="h-3.5 w-3.5 shrink-0 text-rose-700"
+            aria-hidden="true"
+          />
         ) : display.pill.icon === 'loading' ? (
-          <Loader2
+          <LoaderCircle
             className="h-3.5 w-3.5 shrink-0 animate-spin text-on-surface-variant"
             aria-hidden="true"
           />
         ) : (
-          <AlertTriangle
+          <TriangleExclamationPoint
             className={`h-3.5 w-3.5 shrink-0 ${
               display.pill.tone === 'error' ? 'text-rose-700' : 'text-amber-700'
             }`}
@@ -398,7 +401,10 @@ export function WorkerOfflineBanner({
       className="flex flex-wrap items-start justify-between gap-3 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-950 print:hidden"
     >
       <div className="flex items-start gap-2.5">
-        <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
+        <TriangleExclamationPoint
+          className="mt-0.5 h-4 w-4 shrink-0 text-amber-700"
+          aria-hidden="true"
+        />
         <div className="space-y-0.5">
           <p className="font-semibold">No active unbak-worker instances online</p>
           <p className="text-amber-900">
