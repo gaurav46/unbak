@@ -1,3 +1,4 @@
+import type { RefObject } from 'react';
 import { CheckCircle2, Download, Lightbulb, Loader2, ShieldAlert } from 'lucide-react';
 import type { PolicyPrivacySummaryResponse } from '../api/types';
 import { ActionButton, OutlinedButton } from './FormControls';
@@ -14,6 +15,7 @@ export interface PrivacyHubSummaryStripProps {
   atRiskOnly: boolean;
   onToggleAtRiskOnly: () => void;
   onOpenRecommendations: () => void;
+  recommendationsButtonRef?: RefObject<HTMLButtonElement | null>;
   onExportCsv: () => void;
   onExportJson: () => void;
   canAuthor: boolean;
@@ -29,6 +31,7 @@ export function PrivacyHubSummaryStrip({
   atRiskOnly,
   onToggleAtRiskOnly,
   onOpenRecommendations,
+  recommendationsButtonRef,
   onExportCsv,
   onExportJson,
   canAuthor,
@@ -216,6 +219,7 @@ export function PrivacyHubSummaryStrip({
             </span>
           </div>
           <ActionButton
+            ref={recommendationsButtonRef}
             onClick={onOpenRecommendations}
             disabled={isSyncing}
             disabledReason={isSyncing ? syncingDisabledReason : undefined}

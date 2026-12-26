@@ -1748,6 +1748,18 @@ function PolicyVersionEditor({
   const transformPresets = useMemo(() => presetsQuery.data ?? [], [presetsQuery.data]);
 
   const dirty = editState !== null && editState.policyId === policy.id;
+  const submitButtonRef = useRef<HTMLButtonElement | null>(null);
+  const undoButtonRef = useRef<HTMLButtonElement | null>(null);
+  const recommendationsTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const armDiscardFocusRestore = useDismissFocusRestore({
+    isVisible: dirty,
+    returnFocusRef: undoButtonRef,
+    fallbackRef: submitButtonRef,
+  });
+  const armSaveFocusRestore = useDismissFocusRestore({
+    isVisible: dirty || latest?.state !== 'draft',
+    returnFocusRef: submitButtonRef,
+  });
   const draft: PolicyDefinition = useMemo(
     () => (dirty ? editState.draft : (latest?.definition ?? { tables: [] })),
     [dirty, editState, latest],
@@ -2643,31 +2655,45 @@ function PolicyVersionEditor({
     cancelPendingDraftSave,
   ]);
 
-  const saveVersionAsync = useCallback(async (): Promise<void> => {
-    const normalizedDraft = draft.subsetting
-      ? {
-          ...draft,
-          subsetting: {
-            ...draft.subsetting,
-            targets: draft.subsetting.targets.map((target) => ({
-              ...target,
-              root_predicate: target.root_predicate?.trim() || null,
-            })),
-          },
-        }
-      : draft;
-    const created = await createVersion.mutateAsync(normalizedDraft);
-    cancelPendingDraftSave();
-    lastPersistedDraftRef.current = null;
-    clearPolicyDraft(user.id, policy.id);
-    setEditState(null);
-    setPendingUndo(null);
-    setShowConflictDiff(false);
-    setMessage({ tone: 'ok', text: `Saved as draft v${created.version}.` });
-  }, [createVersion, draft, user.id, policy.id, setMessage, cancelPendingDraftSave]);
+  const saveVersionAsync = useCallback(
+    async (options?: { restoreFocusOnSuccess?: boolean }): Promise<void> => {
+      const normalizedDraft = draft.subsetting
+        ? {
+            ...draft,
+            subsetting: {
+              ...draft.subsetting,
+              targets: draft.subsetting.targets.map((target) => ({
+                ...target,
+                root_predicate: target.root_predicate?.trim() || null,
+              })),
+            },
+          }
+        : draft;
+      const created = await createVersion.mutateAsync(normalizedDraft);
+      if (options?.restoreFocusOnSuccess) {
+        armSaveFocusRestore();
+      }
+      cancelPendingDraftSave();
+      lastPersistedDraftRef.current = null;
+      clearPolicyDraft(user.id, policy.id);
+      setEditState(null);
+      setPendingUndo(null);
+      setShowConflictDiff(false);
+      setMessage({ tone: 'ok', text: `Saved as draft v${created.version}.` });
+    },
+    [
+      createVersion,
+      draft,
+      armSaveFocusRestore,
+      user.id,
+      policy.id,
+      setMessage,
+      cancelPendingDraftSave,
+    ],
+  );
 
   const saveVersion = () => {
-    void saveVersionAsync().catch((err: unknown) => {
+    void saveVersionAsync({ restoreFocusOnSuccess: true }).catch((err: unknown) => {
       setMessage({ tone: 'error', text: errorMessage(err) });
     });
   };
@@ -3283,7 +3309,10 @@ function PolicyVersionEditor({
                   {dirty && (
                     <OutlinedButton
                       disabled={!editable || createVersion.isPending}
-                      onClick={discardDraft}
+                      onClick={() => {
+                        armDiscardFocusRestore();
+                        discardDraft();
+                      }}
                       className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold"
                     >
                       <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
@@ -3292,6 +3321,7 @@ function PolicyVersionEditor({
                   )}
                   {latest && (
                     <ActionButton
+                      ref={submitButtonRef}
                       tone="outlined"
                       disabled={!editable || dirty || latest?.state !== 'draft'}
                       disabledReason={submitDisabledReason}
@@ -3388,6 +3418,7 @@ function PolicyVersionEditor({
               </div>
               <div className="flex items-center gap-2 shrink-0">
                 <button
+                  ref={undoButtonRef}
                   type="button"
                   onClick={handleUndo}
                   className="inline-flex min-h-8 items-center gap-1.5 rounded-full bg-amber-700 px-3 py-1 text-xs font-semibold text-white hover:bg-amber-800 transition-colors"
@@ -3957,6 +3988,7 @@ function PolicyVersionEditor({
         atRiskOnly={atRiskOnly}
         onToggleAtRiskOnly={() => setAtRiskOnly((v) => !v)}
         onOpenRecommendations={openRecommendationsDrawer}
+        recommendationsButtonRef={recommendationsTriggerRef}
         onExportCsv={() => {
           if (!resolvedPrivacySummary) return;
           const { summary, versionLabel, isDraft } = resolvedPrivacySummary;
@@ -4383,6 +4415,7 @@ function PolicyVersionEditor({
           isSyncing={isSyncingCoverage}
           onClose={closeRecommendationsDrawer}
           onApplyRules={handleApplyRecommendedRules}
+          returnFocusRef={recommendationsTriggerRef}
         />
       )}
 

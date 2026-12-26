@@ -5486,6 +5486,156 @@ describe('PolicyEditorScreen', () => {
     expect(consistentSelect).toHaveValue('');
     expect(within(drawer).queryByText(/foreign_col/i)).not.toBeInTheDocument();
   });
+
+  it('restores focus to Undo on Discard draft, to Submit on Save draft success, and keeps focus on Save draft when save fails', async () => {
+    const user = userEvent.setup();
+    let failNextSave = true;
+
+    server.use(
+      http.post(`${API_BASE}/policies/${POLICY_CLINICAL}/versions`, () => {
+        if (failNextSave) {
+          failNextSave = false;
+          return HttpResponse.json(
+            { error: { code: 'internal', message: 'Temporary save failure.' } },
+            { status: 500 },
+          );
+        }
+        return undefined;
+      }),
+    );
+
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+
+    const actionSelect = await screen.findByLabelText('Action for mrn');
+    await user.selectOptions(actionSelect, 'redact');
+
+    // 1. Discard draft unmounts itself and hands focus to the Undo button in the undo banner.
+    const discardBtn = screen.getByRole('button', { name: /discard draft/i });
+    discardBtn.focus();
+    expect(discardBtn).toHaveFocus();
+    await user.click(discardBtn);
+
+    const undoBanner = await screen.findByTestId('policy-undo-banner');
+    const undoBtn = within(undoBanner).getByRole('button', { name: /^undo$/i });
+    expect(undoBtn).toHaveFocus();
+
+    // Restore the draft so dirty is true again.
+    await user.click(undoBtn);
+    const saveBtn = await screen.findByRole('button', { name: /save as v\d+ \(draft\)/i });
+    expect(saveBtn).toBeEnabled();
+
+    // 2. Failed save keeps dirty=true and keeps focus on the Save button (no stale focus restore).
+    saveBtn.focus();
+    expect(saveBtn).toHaveFocus();
+    await user.click(saveBtn);
+    await screen.findByText(/temporary save failure\./i);
+    expect(saveBtn).toBeEnabled();
+    expect(saveBtn).toHaveFocus();
+
+    // 3. Successful save disables the Save button and hands focus to Submit v{N} for Approval.
+    await user.click(saveBtn);
+    await waitFor(() => {
+      expect(saveBtn).toBeDisabled();
+    });
+    const submitBtn = screen.getByRole('button', { name: /submit v\d+ for approval/i });
+    await waitFor(() => {
+      expect(submitBtn).toHaveFocus();
+    });
+  });
+
+  it('restores focus to Review & Apply when auto-opened RecommendedRulesDrawer closes and falls back to #main-content when recommendations clear', async () => {
+    const user = userEvent.setup();
+    let remainingRecommendations = 1;
+
+    server.use(
+      http.post(`${API_BASE}/policies/${POLICY_CLINICAL}/privacy-summary`, () =>
+        HttpResponse.json({
+          policy_id: POLICY_CLINICAL,
+          snapshot_id: SNAP_CLINICAL_FULL,
+          environment: 'lower-env',
+          total_columns: 1,
+          at_risk_columns: remainingRecommendations,
+          protected_columns: remainingRecommendations === 0 ? 1 : 0,
+          not_sensitive_columns: 0,
+          at_risk_pct: remainingRecommendations === 0 ? 0 : 100,
+          protected_pct: remainingRecommendations === 0 ? 100 : 0,
+          not_sensitive_pct: 0,
+          total_recommendations: remainingRecommendations,
+          tables: [
+            {
+              schema_name: 'dbo',
+              table_name: 'Patients',
+              table_ref: 'dbo.Patients',
+              total_columns: 1,
+              at_risk_columns: remainingRecommendations,
+              protected_columns: remainingRecommendations === 0 ? 1 : 0,
+              at_risk_column_names: remainingRecommendations === 0 ? [] : ['mrn'],
+            },
+          ],
+          recommendation_groups:
+            remainingRecommendations === 0
+              ? []
+              : [
+                  {
+                    label: 'phi.direct',
+                    column_count: 1,
+                    recommended_action: 'redact',
+                    v1_action: 'redact',
+                    items: [
+                      {
+                        schema_name: 'dbo',
+                        table_name: 'Patients',
+                        table_ref: 'dbo.Patients',
+                        column_name: 'mrn',
+                        logical_type: 'utf8',
+                        label: 'phi.direct',
+                        label_source: 'approved',
+                        current_action: 'tokenize',
+                        recommended_action: 'redact',
+                        v1_action: 'redact',
+                        rationale: 'Direct PHI identifier.',
+                        confidence_score: 0.99,
+                        detector: 'mrn_pattern',
+                      },
+                    ],
+                  },
+                ],
+        }),
+      ),
+    );
+
+    window.history.replaceState(null, '', '/policies?panel=recommendations');
+    try {
+      renderAppAs('alex.steward', 'policies');
+      await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+
+      // Drawer auto-opens from initialPanel === 'recommendations' with no connected prior trigger.
+      await screen.findByTestId('recommended-rules-drawer');
+
+      // Pressing Escape restores focus to the PrivacyHubSummaryStrip Review & Apply button.
+      await user.keyboard('{Escape}');
+      await waitFor(() => {
+        expect(screen.queryByTestId('recommended-rules-drawer')).not.toBeInTheDocument();
+      });
+      const reviewApplyBtn = screen.getByTestId('privacy-hub-review-apply-btn');
+      expect(reviewApplyBtn).toHaveFocus();
+
+      // Re-open, apply all recommendations so the trigger button unmounts, and verify fallback to #main-content.
+      await user.click(reviewApplyBtn);
+      await screen.findByTestId('recommended-rules-drawer');
+      remainingRecommendations = 0;
+      await user.click(screen.getByTestId('recommended-rules-apply-btn'));
+      await waitFor(() => {
+        expect(screen.queryByTestId('recommended-rules-drawer')).not.toBeInTheDocument();
+      });
+      await waitFor(() => {
+        expect(document.getElementById('main-content')).toHaveFocus();
+      });
+    } finally {
+      window.history.replaceState(null, '', '/');
+    }
+  });
 });
 
 describe('BulkColumnActionBar', () => {
