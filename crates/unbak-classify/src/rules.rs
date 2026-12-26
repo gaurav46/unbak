@@ -1,6 +1,6 @@
 //! Configurable classification rule packs (`HIPAA-18` and `Secrets`) with bounded regex compilation.
 
-use regex::{Regex, RegexBuilder};
+use regex::{Regex, RegexBuilder, RegexSet, RegexSetBuilder};
 use serde::{Deserialize, Serialize};
 use unbak_core::ColumnMeta;
 use unbak_types::LogicalType;
@@ -410,10 +410,23 @@ impl RulePack {
             });
         }
 
+        let regex_set = if compiled.is_empty() {
+            None
+        } else {
+            let scale = compiled.len().min(16);
+            RegexSetBuilder::new(self.rules.iter().map(|r| r.name_pattern.as_str()))
+                .case_insensitive(true)
+                .size_limit(MAX_RULE_REGEX_SIZE_BYTES.saturating_mul(scale))
+                .dfa_size_limit(MAX_RULE_DFA_SIZE_BYTES.saturating_mul(scale))
+                .build()
+                .ok()
+        };
+
         Ok(CompiledRulePack {
             name: self.name.clone(),
             version: self.version.clone(),
             rules: compiled,
+            regex_set,
         })
     }
 }
@@ -449,6 +462,7 @@ pub struct CompiledRulePack {
     name: String,
     version: String,
     rules: Vec<CompiledColumnRule>,
+    regex_set: Option<RegexSet>,
 }
 
 impl CompiledRulePack {
@@ -480,42 +494,67 @@ impl CompiledRulePack {
     #[must_use]
     pub fn evaluate_column(&self, column: &ColumnMeta) -> Vec<RuleMatch> {
         let normalized = normalize_column_name(&column.name);
+        self.evaluate_normalized_column(&normalized, &column.logical_type)
+    }
+
+    /// Evaluate all rules in this pack against a pre-normalized column name and [`LogicalType`].
+    #[must_use]
+    pub(crate) fn evaluate_normalized_column(
+        &self,
+        normalized_name: &str,
+        logical_type: &LogicalType,
+    ) -> Vec<RuleMatch> {
         let mut matches = Vec::new();
 
-        for rule in &self.rules {
-            if !rule.required_types.is_empty()
-                && !rule
-                    .required_types
-                    .iter()
-                    .any(|tc| tc.matches(&column.logical_type))
-            {
-                continue;
+        if let Some(regex_set) = &self.regex_set {
+            for rule_idx in regex_set.matches(normalized_name) {
+                let rule = &self.rules[rule_idx];
+                if !rule_matches_required_types(rule, logical_type) {
+                    continue;
+                }
+                matches.push(build_rule_match(rule, logical_type));
             }
-
-            if !rule.regex.is_match(&normalized) {
-                continue;
+        } else {
+            for rule in &self.rules {
+                if !rule_matches_required_types(rule, logical_type) {
+                    continue;
+                }
+                if !rule.regex.is_match(normalized_name) {
+                    continue;
+                }
+                matches.push(build_rule_match(rule, logical_type));
             }
-
-            let type_bonus = if rule
-                .preferred_types
-                .iter()
-                .any(|tc| tc.matches(&column.logical_type))
-            {
-                rule.type_match_bonus
-            } else {
-                0.0
-            };
-
-            let score = (rule.base_score + type_bonus).clamp(0.0, 0.96);
-            matches.push(RuleMatch {
-                rule_id: rule.id.clone(),
-                description: rule.description.clone(),
-                label: rule.label,
-                score,
-            });
         }
 
         matches
+    }
+}
+
+fn rule_matches_required_types(rule: &CompiledColumnRule, logical_type: &LogicalType) -> bool {
+    rule.required_types.is_empty()
+        || rule
+            .required_types
+            .iter()
+            .any(|tc| tc.matches(logical_type))
+}
+
+fn build_rule_match(rule: &CompiledColumnRule, logical_type: &LogicalType) -> RuleMatch {
+    let type_bonus = if rule
+        .preferred_types
+        .iter()
+        .any(|tc| tc.matches(logical_type))
+    {
+        rule.type_match_bonus
+    } else {
+        0.0
+    };
+
+    let score = (rule.base_score + type_bonus).clamp(0.0, 0.96);
+    RuleMatch {
+        rule_id: rule.id.clone(),
+        description: rule.description.clone(),
+        label: rule.label,
+        score,
     }
 }
 
@@ -523,22 +562,23 @@ impl CompiledRulePack {
 /// into canonical lowercase `snake_case` for consistent word-boundary rule matching.
 #[must_use]
 pub fn normalize_column_name(name: &str) -> String {
-    let chars: Vec<char> = name.chars().collect();
     let mut out = String::with_capacity(name.len().saturating_add(4));
     let mut prev_was_sep = true;
+    let mut prev: Option<char> = None;
+    let mut chars = name.chars().peekable();
 
-    for (idx, &ch) in chars.iter().enumerate() {
+    while let Some(ch) = chars.next() {
         if !ch.is_alphanumeric() {
             if !prev_was_sep && !out.is_empty() {
                 out.push('_');
                 prev_was_sep = true;
             }
+            prev = Some(ch);
             continue;
         }
 
         if ch.is_uppercase() {
-            let prev = idx.checked_sub(1).and_then(|p| chars.get(p)).copied();
-            let next = chars.get(idx + 1).copied();
+            let next = chars.peek().copied();
 
             let boundary_from_lower_or_digit =
                 prev.is_some_and(|p| p.is_lowercase() || p.is_ascii_digit());
@@ -555,6 +595,7 @@ pub fn normalize_column_name(name: &str) -> String {
             out.push(ch);
         }
         prev_was_sep = false;
+        prev = Some(ch);
     }
 
     while out.ends_with('_') {
@@ -769,5 +810,195 @@ mod tests {
             bound.recommended_preset_id.as_deref(),
             Some("11111111-2222-3333-4444-555555555555")
         );
+    }
+
+    fn evaluate_linear_reference(pack: &CompiledRulePack, column: &ColumnMeta) -> Vec<RuleMatch> {
+        let normalized = normalize_column_name(&column.name);
+        let mut matches = Vec::new();
+        for rule in &pack.rules {
+            if !rule_matches_required_types(rule, &column.logical_type) {
+                continue;
+            }
+            if !rule.regex.is_match(&normalized) {
+                continue;
+            }
+            matches.push(build_rule_match(rule, &column.logical_type));
+        }
+        matches
+    }
+
+    fn build_custom_and_oversized_packs() -> (CompiledRulePack, CompiledRulePack) {
+        let custom = RulePack {
+            name: "custom".to_owned(),
+            version: "1.0.0".to_owned(),
+            description: "custom pack with required and preferred types".to_owned(),
+            rules: vec![
+                ColumnRule {
+                    id: "custom.vault_bin".to_owned(),
+                    description: "binary vault blob".to_owned(),
+                    label: SensitivityLabel::Secret,
+                    name_pattern: r"(?:^|_)vault(?:_?blob)?(?:$|_)".to_owned(),
+                    preferred_types: vec![ColumnTypeClass::Binary],
+                    required_types: vec![ColumnTypeClass::Binary],
+                    base_score: 0.80,
+                    type_match_bonus: 0.10,
+                    recommended_preset_id: None,
+                },
+                ColumnRule {
+                    id: "custom.vault_any".to_owned(),
+                    description: "any vault column".to_owned(),
+                    label: SensitivityLabel::Pii,
+                    name_pattern: r"(?:^|_)vault(?:_?blob)?(?:$|_)".to_owned(),
+                    preferred_types: vec![ColumnTypeClass::String],
+                    required_types: Vec::new(),
+                    base_score: 0.65,
+                    type_match_bonus: 0.05,
+                    recommended_preset_id: None,
+                },
+            ],
+        }
+        .compile()
+        .expect("compile custom");
+
+        let oversized_rules = (0..300)
+            .map(|idx| ColumnRule {
+                id: format!("bulk.rule_{idx:03}"),
+                description: format!("bulk rule {idx}"),
+                label: SensitivityLabel::Pii,
+                name_pattern: format!(
+                    r"(?:^|_)bulk_col_{idx:03}_(?:alpha|beta|gamma|delta|epsilon|zeta|eta|theta|iota|kappa|lambda|mu)(?:$|_)"
+                ),
+                preferred_types: vec![ColumnTypeClass::String],
+                required_types: Vec::new(),
+                base_score: 0.70,
+                type_match_bonus: 0.05,
+                recommended_preset_id: None,
+            })
+            .collect();
+        let oversized = RulePack {
+            name: "oversized".to_owned(),
+            version: "1.0.0".to_owned(),
+            description: "large custom pack".to_owned(),
+            rules: oversized_rules,
+        }
+        .compile()
+        .expect("compile oversized");
+
+        (custom, oversized)
+    }
+
+    #[test]
+    fn regex_set_evaluation_matches_linear_regex_for_builtin_custom_and_fallback_packs() {
+        let hipaa = RulePack::hipaa_18().compile().expect("compile hipaa18");
+        let builtin_pack_b = RulePack::secrets().compile().expect("compile secrets");
+        let (custom, oversized) = build_custom_and_oversized_packs();
+        assert!(
+            hipaa.regex_set.is_some(),
+            "built-in HIPAA-18 pack must compile into a RegexSet"
+        );
+        assert!(
+            builtin_pack_b.regex_set.is_some(),
+            "built-in Secrets pack must compile into a RegexSet"
+        );
+        assert!(custom.regex_set.is_some());
+        assert!(
+            oversized.regex_set.is_none(),
+            "oversized custom pack should gracefully fall back to per-rule regex evaluation"
+        );
+
+        let sample_names = [
+            "ssn",
+            "PatientFirstName",
+            "member_id",
+            "patient_id",
+            "dob",
+            "zip_code",
+            "provider_npi",
+            "client_ip",
+            "password_hash",
+            "rsa_private_key",
+            "apiKey",
+            "connection_string",
+            "tls_cert",
+            "vault_blob",
+            "bulk_col_000_alpha",
+            "bulk_col_079_theta",
+            "status_code",
+            "hotel_code",
+        ];
+        let sample_types = [
+            LogicalType::Utf8,
+            LogicalType::Int64,
+            LogicalType::Date32,
+            LogicalType::Binary,
+            LogicalType::Uuid,
+        ];
+
+        for pack in [&hipaa, &builtin_pack_b, &custom, &oversized] {
+            for name in sample_names {
+                for lt in &sample_types {
+                    let meta = col(name, lt.clone());
+                    let actual = pack.evaluate_column(&meta);
+                    let expected = evaluate_linear_reference(pack, &meta);
+                    assert_eq!(
+                        actual,
+                        expected,
+                        "RegexSet mismatch for pack={} col={name} type={lt:?}",
+                        pack.name()
+                    );
+                }
+            }
+        }
+    }
+
+    fn reference_normalize_column_name(name: &str) -> String {
+        let chars: Vec<char> = name.chars().collect();
+        let mut out = String::with_capacity(name.len().saturating_add(4));
+        let mut prev_was_sep = true;
+
+        for (idx, &ch) in chars.iter().enumerate() {
+            if !ch.is_alphanumeric() {
+                if !prev_was_sep && !out.is_empty() {
+                    out.push('_');
+                    prev_was_sep = true;
+                }
+                continue;
+            }
+
+            if ch.is_uppercase() {
+                let prev = idx.checked_sub(1).and_then(|p| chars.get(p)).copied();
+                let next = chars.get(idx + 1).copied();
+
+                let boundary_from_lower_or_digit =
+                    prev.is_some_and(|p| p.is_lowercase() || p.is_ascii_digit());
+                let acronym_end =
+                    prev.is_some_and(char::is_uppercase) && next.is_some_and(char::is_lowercase);
+
+                if !prev_was_sep && (boundary_from_lower_or_digit || acronym_end) {
+                    out.push('_');
+                }
+                for lower in ch.to_lowercase() {
+                    out.push(lower);
+                }
+            } else {
+                out.push(ch);
+            }
+            prev_was_sep = false;
+        }
+
+        while out.ends_with('_') {
+            out.pop();
+        }
+        out
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_streaming_normalize_column_name_matches_reference(name in ".{0,64}") {
+            proptest::prop_assert_eq!(
+                normalize_column_name(&name),
+                reference_normalize_column_name(&name)
+            );
+        }
     }
 }

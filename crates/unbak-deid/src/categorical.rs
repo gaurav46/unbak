@@ -19,12 +19,10 @@ use std::sync::Arc;
 use arrow_array::builder::GenericStringBuilder;
 use arrow_array::{Array, ArrayRef, GenericStringArray, OffsetSizeTrait};
 use arrow_schema::DataType;
-use hmac::{Hmac, KeyInit, Mac};
-use sha2::Sha256;
 use unbak_core::SecretBytes;
 use unbak_policy::{CustomCategoryValue, EntityType, validate_custom_categories};
-use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
+use crate::csprng::CsprngStream;
 use crate::downcast;
 use crate::entity::{
     DOMAIN_CATEGORICAL, DOMAIN_CATEGORICAL_REF, DOMAIN_CUSTOM_CATEGORICAL,
@@ -245,128 +243,20 @@ impl WeightedCategoryTable {
     }
 }
 
-/// Lazily seeded, automatically zeroized counter-mode `HMAC-SHA256` CSPRNG stream for unkeyed
-/// categorical sampling.
-pub(crate) struct CategoricalCsprngStream {
-    mac: Option<Hmac<Sha256>>,
-    counter: u64,
-    rng_buf: [u8; 32],
-    rng_pos: usize,
-    #[cfg(test)]
-    seed_count: usize,
-}
-
-impl Default for CategoricalCsprngStream {
-    fn default() -> Self {
-        Self {
-            mac: None,
-            counter: 0,
-            rng_buf: [0_u8; 32],
-            rng_pos: 32,
-            #[cfg(test)]
-            seed_count: 0,
-        }
+fn sample_uniform_u64(
+    rng: &mut CsprngStream,
+    total_weight: u64,
+    column: &str,
+    operation: &'static str,
+) -> Result<u64> {
+    if total_weight <= 1 {
+        return Ok(0);
     }
-}
-
-impl fmt::Debug for CategoricalCsprngStream {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("CategoricalCsprngStream(<redacted>)")
-    }
-}
-
-impl Zeroize for CategoricalCsprngStream {
-    fn zeroize(&mut self) {
-        self.mac = None;
-        self.counter.zeroize();
-        self.rng_buf.zeroize();
-        self.rng_pos = self.rng_buf.len();
-    }
-}
-
-impl Drop for CategoricalCsprngStream {
-    fn drop(&mut self) {
-        self.zeroize();
-    }
-}
-
-impl ZeroizeOnDrop for CategoricalCsprngStream {}
-
-impl CategoricalCsprngStream {
-    #[cfg(test)]
-    pub(crate) const fn seed_count(&self) -> usize {
-        self.seed_count
-    }
-
-    fn seed_mac(column: &str, operation: &'static str) -> Result<Hmac<Sha256>> {
-        let mut seed = Zeroizing::new([0_u8; 32]);
-        getrandom::fill(&mut seed[..]).map_err(|_| DeidError::RngFailed {
-            column: column.to_owned(),
-            operation,
-        })?;
-        // HMAC-SHA256 accepts keys of any length (RFC 2104); `new_from_slice` is infallible for HMAC.
-        #[expect(clippy::expect_used)]
-        Ok(Hmac::<Sha256>::new_from_slice(&seed[..]).expect("HMAC-SHA256 accepts any key size"))
-    }
-
-    fn refill(&mut self, column: &str, operation: &'static str) -> Result<()> {
-        if self.counter == u64::MAX {
-            self.mac = None;
-            self.counter = 0;
-        }
-        let base_mac = if let Some(mac) = self.mac.as_ref() {
-            mac
-        } else {
-            let mac = Self::seed_mac(column, operation)?;
-            #[cfg(test)]
-            {
-                self.seed_count += 1;
-            }
-            self.counter = 0;
-            self.mac.insert(mac)
-        };
-        let mut block_mac = base_mac.clone();
-        block_mac.update(&self.counter.to_be_bytes());
-        let digest = block_mac.finalize().into_bytes();
-        self.rng_buf.copy_from_slice(&digest);
-        self.counter += 1;
-        self.rng_pos = 0;
-        Ok(())
-    }
-
-    fn next_u64(&mut self, column: &str, operation: &'static str) -> Result<u64> {
-        if self.rng_pos + 8 > self.rng_buf.len() {
-            self.refill(column, operation)?;
-        }
-        let chunk: [u8; 8] = [
-            self.rng_buf[self.rng_pos],
-            self.rng_buf[self.rng_pos + 1],
-            self.rng_buf[self.rng_pos + 2],
-            self.rng_buf[self.rng_pos + 3],
-            self.rng_buf[self.rng_pos + 4],
-            self.rng_buf[self.rng_pos + 5],
-            self.rng_buf[self.rng_pos + 6],
-            self.rng_buf[self.rng_pos + 7],
-        ];
-        self.rng_pos += 8;
-        Ok(u64::from_be_bytes(chunk))
-    }
-
-    fn sample_uniform_u64(
-        &mut self,
-        total_weight: u64,
-        column: &str,
-        operation: &'static str,
-    ) -> Result<u64> {
-        if total_weight <= 1 {
-            return Ok(0);
-        }
-        let limit = u64::MAX - (u64::MAX % total_weight);
-        loop {
-            let v = self.next_u64(column, operation)?;
-            if v < limit {
-                return Ok(v % total_weight);
-            }
+    let limit = u64::MAX - (u64::MAX % total_weight);
+    loop {
+        let v = rng.next_u64(column, operation)?;
+        if v < limit {
+            return Ok(v % total_weight);
         }
     }
 }
@@ -406,7 +296,7 @@ pub(crate) fn categorical_array_with_profile(
     entity_keys: Option<&EntityKeyColumn<'_>>,
     row_indices: Option<&[usize]>,
     key: Option<&SecretBytes>,
-    rng: &mut CategoricalCsprngStream,
+    rng: &mut CsprngStream,
     use_ref_domain: bool,
 ) -> Result<ArrayRef> {
     if let Some(keys) = entity_keys {
@@ -483,7 +373,7 @@ pub(crate) fn custom_categorical_array_with_table(
     entity_keys: Option<&EntityKeyColumn<'_>>,
     row_indices: Option<&[usize]>,
     key: Option<&SecretBytes>,
-    rng: &mut CategoricalCsprngStream,
+    rng: &mut CsprngStream,
     use_ref_domain: bool,
 ) -> Result<ArrayRef> {
     if let Some(keys) = entity_keys {
@@ -557,7 +447,7 @@ pub fn categorical_array(
     key: Option<&SecretBytes>,
 ) -> Result<ArrayRef> {
     let ek_col = entity_keys.map(EntityKeyColumn::from_slice);
-    let mut rng = CategoricalCsprngStream::default();
+    let mut rng = CsprngStream::default();
     categorical_array_with_profile(
         column,
         array,
@@ -586,7 +476,7 @@ pub fn custom_categorical_array(
 ) -> Result<ArrayRef> {
     let table = WeightedCategoryTable::from_entries("<standalone>", column, entries)?;
     let ek_col = entity_keys.map(EntityKeyColumn::from_slice);
-    let mut rng = CategoricalCsprngStream::default();
+    let mut rng = CsprngStream::default();
     custom_categorical_array_with_table(
         column,
         array,
@@ -612,7 +502,7 @@ fn resample_string_array<'a, O, F>(
     entity_keys: Option<&EntityKeyColumn<'_>>,
     row_indices: Option<&[usize]>,
     key: Option<&SecretBytes>,
-    rng: &mut CategoricalCsprngStream,
+    rng: &mut CsprngStream,
 ) -> Result<GenericStringArray<O>>
 where
     O: OffsetSizeTrait,
@@ -658,7 +548,7 @@ where
                 builder.append_null();
                 continue;
             }
-            let draw = rng.sample_uniform_u64(total_weight, column, operation)?;
+            let draw = sample_uniform_u64(rng, total_weight, column, operation)?;
             builder.append_value(pick_fn(draw));
         }
     }
@@ -678,7 +568,7 @@ pub(crate) fn sample_custom_categorical_leaf<'a>(
     consistent_prefix: Option<&FramedHmacPrefix>,
     entity_key: Option<&str>,
     scope_bytes: &[u8],
-    rng: &mut CategoricalCsprngStream,
+    rng: &mut CsprngStream,
 ) -> Result<&'a str> {
     let draw = if let Some(prefix) = consistent_prefix {
         let seed = match entity_key {
@@ -691,7 +581,7 @@ pub(crate) fn sample_custom_categorical_leaf<'a>(
         };
         uniform_u64_from_seed(&seed, table.total_weight())
     } else {
-        rng.sample_uniform_u64(table.total_weight(), column, "custom_categorical")?
+        sample_uniform_u64(rng, table.total_weight(), column, "custom_categorical")?
     };
     Ok(table.pick(draw))
 }
@@ -943,7 +833,7 @@ mod tests {
             .map(|i| Some(Sensitive::new(format!("E{}", i % 250))))
             .collect();
 
-        let mut rng = CategoricalCsprngStream::default();
+        let mut rng = CsprngStream::default();
         let out = custom_categorical_array_with_table(
             "plan_tier",
             &arr,
@@ -1026,61 +916,44 @@ mod tests {
     }
 
     #[test]
-    fn categorical_csprng_stream_lazy_seeding_single_seed_reseed_and_zeroize() {
-        let mut stream = CategoricalCsprngStream::default();
-        assert!(stream.mac.is_none());
+    fn sample_uniform_u64_lazy_seeding_single_seed_and_zeroize() {
+        use zeroize::Zeroize;
+
+        let mut stream = CsprngStream::default();
+        assert!(!stream.is_seeded());
         assert_eq!(stream.seed_count(), 0);
 
         // `total_weight <= 1` skips OS RNG seeding.
         assert_eq!(
-            stream
-                .sample_uniform_u64(0, "tier", "categorical")
-                .expect("weight 0"),
+            sample_uniform_u64(&mut stream, 0, "tier", "categorical").expect("weight 0"),
             0
         );
         assert_eq!(
-            stream
-                .sample_uniform_u64(1, "tier", "categorical")
-                .expect("weight 1"),
+            sample_uniform_u64(&mut stream, 1, "tier", "categorical").expect("weight 1"),
             0
         );
-        assert!(stream.mac.is_none());
+        assert!(!stream.is_seeded());
         assert_eq!(stream.seed_count(), 0);
 
         // 500 draws should seed once and advance counter across many 32-byte blocks.
         for _ in 0..500 {
-            let draw = stream
-                .sample_uniform_u64(100, "tier", "categorical")
-                .expect("draw");
+            let draw = sample_uniform_u64(&mut stream, 100, "tier", "categorical").expect("draw");
             assert!(draw < 100);
         }
-        assert!(stream.mac.is_some());
+        assert!(stream.is_seeded());
         assert_eq!(stream.seed_count(), 1);
-        assert!(stream.counter >= 125);
-
-        // Force counter to u64::MAX and exhaust current block; next draw must reseed and reset counter.
-        stream.counter = u64::MAX;
-        stream.rng_pos = stream.rng_buf.len();
-        let _ = stream
-            .sample_uniform_u64(100, "tier", "categorical")
-            .expect("reseed at u64::MAX");
-        assert!(stream.mac.is_some());
-        assert_eq!(stream.seed_count(), 2);
-        assert_eq!(stream.counter, 1);
+        assert!(stream.counter() >= 125);
 
         // Zeroize clears HMAC state and buffer; subsequent draw lazily reseeds.
         stream.zeroize();
-        assert!(stream.mac.is_none());
-        assert_eq!(stream.counter, 0);
-        assert_eq!(stream.rng_buf, [0_u8; 32]);
-        assert_eq!(stream.rng_pos, 32);
+        assert!(!stream.is_seeded());
+        assert_eq!(stream.counter(), 0);
 
-        let _ = stream
-            .sample_uniform_u64(10, "tier", "categorical")
+        let _ = sample_uniform_u64(&mut stream, 10, "tier", "categorical")
             .expect("reseed after zeroize");
-        assert!(stream.mac.is_some());
-        assert_eq!(stream.seed_count(), 3);
-        assert_eq!(stream.counter, 1);
+        assert!(stream.is_seeded());
+        assert_eq!(stream.seed_count(), 2);
+        assert_eq!(stream.counter(), 1);
     }
 
     #[test]
@@ -1115,7 +988,7 @@ mod tests {
         )
         .expect("table");
 
-        let mut rng = CategoricalCsprngStream::default();
+        let mut rng = CsprngStream::default();
         let _ = categorical_array_with_profile(
             "tier",
             &arr,

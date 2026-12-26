@@ -16,12 +16,11 @@ use std::sync::Arc;
 use arrow_array::builder::GenericStringBuilder;
 use arrow_array::{Array, ArrayRef, GenericStringArray, OffsetSizeTrait};
 use arrow_schema::DataType;
-use hmac::{Hmac, KeyInit, Mac};
-use sha2::Sha256;
 use unbak_core::{SecretBytes, Sensitive};
 use unbak_policy::EntityType;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
+use crate::csprng::CsprngStream;
 use crate::downcast;
 use crate::entity::{
     DOMAIN_CHAR_SCRAMBLE, DOMAIN_CHAR_SCRAMBLE_REF, ENTITY_KEY_ABSENT_TAG, ENTITY_KEY_PRESENT_TAG,
@@ -33,110 +32,6 @@ const UPPER_ALPHABET: &[u8; 26] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ";
 const LOWER_ALPHABET: &[u8; 26] = b"abcdefghijklmnopqrstuvwxyz";
 const MIXED_ALPHABET: &[u8; 52] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 const DIGIT_ALPHABET: &[u8; 10] = b"0123456789";
-
-pub(crate) struct CsprngStream {
-    mac: Option<Hmac<Sha256>>,
-    counter: u64,
-    rng_buf: [u8; 32],
-    rng_pos: usize,
-}
-
-impl Default for CsprngStream {
-    fn default() -> Self {
-        Self {
-            mac: None,
-            counter: 0,
-            rng_buf: [0_u8; 32],
-            rng_pos: 32,
-        }
-    }
-}
-
-impl CsprngStream {
-    fn seed_mac(column: &str, operation: &'static str) -> Result<Hmac<Sha256>> {
-        let mut seed = Zeroizing::new([0_u8; 32]);
-        getrandom::fill(&mut seed[..]).map_err(|_| DeidError::RngFailed {
-            column: column.to_owned(),
-            operation,
-        })?;
-        // HMAC-SHA256 accepts keys of any length (RFC 2104); `new_from_slice` is infallible for HMAC.
-        #[expect(clippy::expect_used)]
-        Ok(Hmac::<Sha256>::new_from_slice(&seed[..]).expect("HMAC-SHA256 accepts any key size"))
-    }
-
-    fn refill(&mut self, column: &str, operation: &'static str) -> Result<()> {
-        if self.counter == u64::MAX {
-            self.mac = None;
-            self.counter = 0;
-        }
-        let base_mac = if let Some(mac) = self.mac.as_ref() {
-            mac
-        } else {
-            let mac = Self::seed_mac(column, operation)?;
-            self.counter = 0;
-            self.mac.insert(mac)
-        };
-        let mut block_mac = base_mac.clone();
-        block_mac.update(&self.counter.to_be_bytes());
-        let digest = block_mac.finalize().into_bytes();
-        self.rng_buf.copy_from_slice(&digest);
-        self.counter += 1;
-        self.rng_pos = 0;
-        Ok(())
-    }
-
-    fn next_byte(&mut self, column: &str, operation: &'static str) -> Result<u8> {
-        if self.rng_pos >= self.rng_buf.len() {
-            self.refill(column, operation)?;
-        }
-        let b = self.rng_buf[self.rng_pos];
-        self.rng_pos += 1;
-        Ok(b)
-    }
-
-    pub(crate) fn next_u64(&mut self, column: &str, operation: &'static str) -> Result<u64> {
-        let mut bytes = Zeroizing::new([0_u8; 8]);
-        let remaining = self.rng_buf.len().saturating_sub(self.rng_pos);
-        if remaining >= 8 {
-            if let Some(chunk) = self.rng_buf.get(self.rng_pos..self.rng_pos + 8) {
-                bytes.copy_from_slice(chunk);
-            }
-            self.rng_pos += 8;
-        } else {
-            if remaining > 0
-                && let Some(tail) = self.rng_buf.get(self.rng_pos..)
-            {
-                bytes[..remaining].copy_from_slice(tail);
-            }
-            self.refill(column, operation)?;
-            let needed = 8 - remaining;
-            if let Some(head) = self.rng_buf.get(..needed) {
-                bytes[remaining..].copy_from_slice(head);
-            }
-            self.rng_pos = needed;
-        }
-        Ok(u64::from_be_bytes(*bytes))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn is_seeded(&self) -> bool {
-        self.mac.is_some()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn counter(&self) -> u64 {
-        self.counter
-    }
-}
-
-impl Zeroize for CsprngStream {
-    fn zeroize(&mut self) {
-        self.mac = None;
-        self.counter.zeroize();
-        self.rng_buf.zeroize();
-        self.rng_pos = self.rng_buf.len();
-    }
-}
 
 /// Redacted, automatically zeroized per-batch scratch buffer for character scrambling.
 pub(crate) struct ScrambleScratch {
@@ -742,7 +637,7 @@ mod tests {
 
         for input in &inputs {
             for preserve_case in [true, false] {
-                let prev_counter = scratch.stream.counter;
+                let prev_counter = scratch.stream.counter();
                 character_scramble_str_into("col", input, preserve_case, None, &mut scratch)
                     .expect("unkeyed multiblock scramble");
                 let out = scratch.as_str();
@@ -764,9 +659,9 @@ mod tests {
                         assert_eq!(orig, masked);
                     }
                 }
-                assert!(scratch.stream.mac.is_some());
+                assert!(scratch.stream.is_seeded());
                 assert!(
-                    scratch.stream.counter > prev_counter,
+                    scratch.stream.counter() > prev_counter,
                     "multi-block input len {} must advance stream counter",
                     input.len()
                 );
@@ -806,9 +701,9 @@ mod tests {
     #[test]
     fn unkeyed_scramble_scratch_is_lazily_seeded_on_empty_and_punctuation_inputs() {
         let mut scratch = ScrambleScratch::default();
-        assert!(scratch.stream.mac.is_none());
-        assert_eq!(scratch.stream.counter, 0);
-        assert_eq!(scratch.stream.rng_pos, 32);
+        assert!(!scratch.stream.is_seeded());
+        assert_eq!(scratch.stream.counter(), 0);
+        assert_eq!(scratch.stream.seed_count(), 0);
 
         let non_alnum_inputs = ["", "--- !!! ... \t\n @#$%^&*()_+={}[]|;:',.<>?/", "🎉🚀✨"];
         for input in non_alnum_inputs {
@@ -816,11 +711,11 @@ mod tests {
                 .expect("non-alnum scramble");
             assert_eq!(scratch.as_str(), input);
             assert!(
-                scratch.stream.mac.is_none(),
+                !scratch.stream.is_seeded(),
                 "stream must remain unseeded for non-alphanumeric input {input:?}"
             );
-            assert_eq!(scratch.stream.counter, 0);
-            assert_eq!(scratch.stream.rng_pos, 32);
+            assert_eq!(scratch.stream.counter(), 0);
+            assert_eq!(scratch.stream.seed_count(), 0);
             scratch.clear_output_and_zeroize();
         }
     }
@@ -830,78 +725,29 @@ mod tests {
         let mut scratch = ScrambleScratch::with_capacity(64);
         character_scramble_str_into("col", &make_ascii_string(128), true, None, &mut scratch)
             .expect("scramble");
-        assert!(scratch.stream.mac.is_some());
-        let counter_after_first = scratch.stream.counter;
+        assert!(scratch.stream.is_seeded());
+        let counter_after_first = scratch.stream.counter();
         assert!(counter_after_first >= 4);
 
         // `clear_output_and_zeroize` must clear `out` while keeping the seeded stream active.
         scratch.clear_output_and_zeroize();
         assert_eq!(scratch.as_str(), "");
-        assert!(scratch.stream.mac.is_some());
-        assert_eq!(scratch.stream.counter, counter_after_first);
+        assert!(scratch.stream.is_seeded());
+        assert_eq!(scratch.stream.counter(), counter_after_first);
 
         // `zeroize` must drop the HMAC state, zero `rng_buf`, and reset `counter` and `rng_pos`.
         scratch.zeroize();
         assert_eq!(scratch.as_str(), "");
-        assert!(scratch.stream.mac.is_none());
-        assert_eq!(scratch.stream.counter, 0);
-        assert_eq!(scratch.stream.rng_buf, [0_u8; 32]);
-        assert_eq!(scratch.stream.rng_pos, 32);
+        assert!(!scratch.stream.is_seeded());
+        assert_eq!(scratch.stream.counter(), 0);
 
         // Reusing after `zeroize` lazily reseeds and produces valid scrambled output.
         character_scramble_str_into("col", "AbCd-1234", true, None, &mut scratch)
             .expect("scramble after zeroize");
-        assert!(scratch.stream.mac.is_some());
-        assert_eq!(scratch.stream.counter, 1);
+        assert!(scratch.stream.is_seeded());
+        assert_eq!(scratch.stream.counter(), 1);
+        assert_eq!(scratch.stream.seed_count(), 2);
         assert_eq!(scratch.as_str().len(), 9);
-    }
-
-    #[test]
-    fn csprng_stream_reseeds_and_resets_counter_at_u64_max() {
-        let mut scratch = ScrambleScratch::default();
-        let _ = scratch.next_csprng_byte("col").expect("initial seed");
-        assert!(scratch.stream.mac.is_some());
-        assert_eq!(scratch.stream.counter, 1);
-
-        // Force counter to u64::MAX and exhaust current buffer; next byte must reseed and reset counter.
-        scratch.stream.counter = u64::MAX;
-        scratch.stream.rng_pos = scratch.stream.rng_buf.len();
-        let _ = scratch.next_csprng_byte("col").expect("reseed at u64::MAX");
-        assert!(scratch.stream.mac.is_some());
-        assert_eq!(scratch.stream.counter, 1);
-        assert_eq!(scratch.stream.rng_pos, 1);
-    }
-
-    #[test]
-    fn csprng_stream_next_u64_refills_every_four_draws_and_handles_unaligned_reads() {
-        let mut stream = CsprngStream::default();
-        assert!(!stream.is_seeded());
-        assert_eq!(stream.counter(), 0);
-
-        let mut seen = Vec::with_capacity(5);
-        for i in 0..4 {
-            let v = stream.next_u64("col", "noise").expect("aligned draw");
-            seen.push(v);
-            assert!(stream.is_seeded());
-            assert_eq!(stream.counter(), 1);
-            assert_eq!(stream.rng_pos, (i + 1) * 8);
-        }
-
-        // Fifth draw must refill a second 32-byte block.
-        let fifth = stream.next_u64("col", "noise").expect("second block draw");
-        seen.push(fifth);
-        assert_eq!(stream.counter(), 2);
-        assert_eq!(stream.rng_pos, 8);
-        assert!(seen.windows(2).any(|w| w[0] != w[1]));
-
-        // Advance to an unaligned position near the end of the buffer (3 bytes remaining)
-        // and verify next_u64 spans across the refill boundary cleanly.
-        stream.rng_pos = 29;
-        let _ = stream
-            .next_u64("col", "noise")
-            .expect("unaligned boundary draw");
-        assert_eq!(stream.counter(), 3);
-        assert_eq!(stream.rng_pos, 5);
     }
 
     proptest! {

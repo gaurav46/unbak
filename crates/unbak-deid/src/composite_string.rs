@@ -14,8 +14,8 @@ use arrow_schema::DataType;
 use unbak_core::Sensitive;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use crate::categorical::CategoricalCsprngStream;
 use crate::character_scramble::ScrambleScratch;
+use crate::csprng::CsprngStream;
 #[cfg(test)]
 use crate::date_shift::DateShiftLookupStats;
 use crate::date_shift::{DateOffsetCacheKey, DateShiftRef};
@@ -36,7 +36,7 @@ pub(crate) struct SemiStructuredScratch {
     pub(crate) fpe: FpeScratch,
     pub(crate) scramble: ScrambleScratch,
     pub(crate) noise: NoiseScratch,
-    pub(crate) categorical_rng: CategoricalCsprngStream,
+    pub(crate) categorical_rng: CsprngStream,
     pub(crate) out_buf: String,
     pub(crate) serialize_buf: String,
     pub(crate) path_automaton: PathAutomatonScratch,

@@ -577,8 +577,11 @@ impl BakContainer {
     }
 
     /// Range-read and decompress a contiguous slice of chunks `[start_chunk..end_chunk)` from
-    /// `reader` into `out`, reusing caller-provided `ByteBudget`-accounted `comp_scratch` and
-    /// `uncomp_scratch` buffers.
+    /// `reader` into `out`, reusing a caller-provided `ByteBudget`-accounted `comp_scratch`
+    /// buffer.
+    ///
+    /// Compressed chunks are decoded directly into `out`; `_uncomp_scratch` is retained for
+    /// backwards-compatible API signatures and is not allocated or written to.
     ///
     /// Coalesces adjacent chunks separated by at most [`MAX_CHUNK_COALESCE_GAP_BYTES`] (28-byte
     /// chunk headers) into bounded range reads capped at `comp_scratch.capacity()` (when pre-sized)
@@ -598,7 +601,7 @@ impl BakContainer {
         xpress_decoder: &mut XpressHuffmanDecoder,
         zstd_decoder: &mut Option<ZstdChunkDecoder>,
         comp_scratch: &mut Vec<u8>,
-        uncomp_scratch: &mut Vec<u8>,
+        _uncomp_scratch: &mut Vec<u8>,
         out: &mut Vec<u8>,
         cancel: Option<&CancellationToken>,
     ) -> BakResult<()> {
@@ -618,14 +621,14 @@ impl BakContainer {
             xpress_decoder,
             zstd_decoder,
             comp_scratch,
-            uncomp_scratch,
             out,
             cancel,
         )
     }
 
     /// Internal range-read and decompress helper with an explicit `ByteBudget`-planned
-    /// `max_span_bytes` cap for coalesced chunk payload reads.
+    /// `max_span_bytes` cap for coalesced chunk payload reads. Decodes every chunk directly into
+    /// `out` without an intermediate uncompressed staging buffer.
     #[expect(clippy::too_many_arguments)]
     pub(crate) fn decompress_chunk_range_from_reader_with_cap<R: BakReadAt + ?Sized>(
         &self,
@@ -637,7 +640,6 @@ impl BakContainer {
         xpress_decoder: &mut XpressHuffmanDecoder,
         zstd_decoder: &mut Option<ZstdChunkDecoder>,
         comp_scratch: &mut Vec<u8>,
-        uncomp_scratch: &mut Vec<u8>,
         out: &mut Vec<u8>,
         cancel: Option<&CancellationToken>,
     ) -> BakResult<()> {
@@ -730,7 +732,7 @@ impl BakContainer {
                             needed: chunk.payload_len,
                         })?;
 
-                decode_chunk_payload(chunk, payload, &mut decoders, uncomp_scratch, out)?;
+                decode_chunk_payload(chunk, payload, &mut decoders, out)?;
             }
 
             idx = span.end_item;
@@ -829,32 +831,26 @@ struct ChunkDecoders<'a> {
     zstd: &'a mut Option<ZstdChunkDecoder>,
 }
 
-/// Decode one chunk's payload bytes into `out`, using `chunk_scratch` for compressed chunks.
+/// Decode one chunk's payload bytes directly into `out`.
 fn decode_chunk_payload(
     chunk: &CompressedChunkDesc,
     payload: &[u8],
     decoders: &mut ChunkDecoders<'_>,
-    chunk_scratch: &mut Vec<u8>,
     out: &mut Vec<u8>,
 ) -> BakResult<()> {
     match chunk.kind {
-        ChunkKind::Compressed => {
-            match decoders.algorithm {
-                CompressionAlgorithm::Xpress => {
-                    decoders.xpress.decompress_into(
-                        payload,
-                        chunk.uncompressed_len,
-                        chunk_scratch,
-                    )?;
-                }
-                CompressionAlgorithm::Zstd => {
-                    if let Some(zstd) = decoders.zstd.as_mut() {
-                        zstd.decompress_into(payload, chunk.uncompressed_len, chunk_scratch)?;
-                    }
+        ChunkKind::Compressed => match decoders.algorithm {
+            CompressionAlgorithm::Xpress => {
+                decoders
+                    .xpress
+                    .decompress_append_into(payload, chunk.uncompressed_len, out)?;
+            }
+            CompressionAlgorithm::Zstd => {
+                if let Some(zstd) = decoders.zstd.as_mut() {
+                    zstd.decompress_append_into(payload, chunk.uncompressed_len, out)?;
                 }
             }
-            out.extend_from_slice(chunk_scratch.as_slice());
-        }
+        },
         ChunkKind::Uncompressed | ChunkKind::Sfmb => {
             out.extend_from_slice(payload);
         }
@@ -1943,7 +1939,6 @@ mod tests {
         let mut xpress = XpressHuffmanDecoder::new();
         let mut zstd = None;
         let mut comp_scratch = Vec::with_capacity(128);
-        let mut uncomp_scratch = Vec::new();
         let mut out = Vec::new();
 
         let max_out = usize::try_from(container.total_uncompressed_bytes).expect("usize");
@@ -1956,7 +1951,6 @@ mod tests {
             &mut xpress,
             &mut zstd,
             &mut comp_scratch,
-            &mut uncomp_scratch,
             &mut out,
             Some(&cancel),
         );

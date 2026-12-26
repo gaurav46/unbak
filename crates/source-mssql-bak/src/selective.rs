@@ -6,9 +6,11 @@
 //! verification against synthetic SQL Server 2022 factory backups (`p0_none.bak`, `p0_xpress.bak`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ops::Range;
+use std::sync::Arc;
 
 use tokio_util::sync::CancellationToken;
-use unbak_core::{BudgetPermit, Error as CoreError};
+use unbak_core::{BudgetPermit, ByteBudget, Error as CoreError};
 
 use crate::container::{
     BakContainer, ChunkKind, DEFAULT_COALESCED_CHUNK_SPAN_BYTES, coalesced_chunk_scratch_bytes,
@@ -436,6 +438,79 @@ impl PfsMap {
             .get(&(pid.file_id, interval))
             .is_none_or(|pfs| pfs.is_allocated(pid.page_id).unwrap_or(false))
     }
+
+    /// Check whether at least one of the 8 pages in uniform extent `extent_id` of `file_id` is
+    /// marked allocated in its covering [`PfsPage`].
+    ///
+    /// Because [`PFS_INTERVAL_PAGES`] (`8088`) is an exact multiple of [`PAGES_PER_EXTENT`] (`8`),
+    /// all 8 pages of a uniform extent always reside in a single PFS interval, requiring at most
+    /// one hash lookup per extent. If no PFS page covers that interval, returns `true` (preserving
+    /// [`Self::is_allocated`] fallback semantics).
+    #[must_use]
+    pub fn extent_has_allocated_page(&self, file_id: i16, extent_id: u64) -> bool {
+        let Ok(ext_i32) = i32::try_from(extent_id) else {
+            return false;
+        };
+        let Some(first_pid) = ext_i32.checked_mul(PAGES_PER_EXTENT) else {
+            return false;
+        };
+        let interval = first_pid / PFS_INTERVAL_PAGES;
+        let Some(pfs) = self.intervals.get(&(file_id, interval)) else {
+            return true;
+        };
+        if let Some(delta) = first_pid.checked_sub(pfs.start_page_id)
+            && let Ok(start_idx) = usize::try_from(delta)
+            && let Some(slice) = pfs.status_bytes.get(start_idx..start_idx + 8)
+        {
+            return slice.iter().any(|&b| (b & PFS_FLAG_ALLOCATED) != 0);
+        }
+        (0..PAGES_PER_EXTENT).any(|delta| {
+            first_pid
+                .checked_add(delta)
+                .is_some_and(|pid| pfs.is_allocated(pid).unwrap_or(false))
+        })
+    }
+
+    /// Return an 8-bit allocation mask for the 8 pages of uniform extent `extent_id` in `file_id`
+    /// (bit `d` corresponds to `extent_id * 8 + d`).
+    ///
+    /// Preserves [`Self::is_allocated`] fallback semantics: if no PFS page covers the interval,
+    /// returns `0xFF` (all 8 pages treated as allocated).
+    #[must_use]
+    pub(crate) fn extent_allocated_mask(&self, file_id: i16, extent_id: u64) -> u8 {
+        let Ok(ext_i32) = i32::try_from(extent_id) else {
+            return 0;
+        };
+        let Some(first_pid) = ext_i32.checked_mul(PAGES_PER_EXTENT) else {
+            return 0;
+        };
+        let interval = first_pid / PFS_INTERVAL_PAGES;
+        let Some(pfs) = self.intervals.get(&(file_id, interval)) else {
+            return u8::MAX;
+        };
+        if let Some(delta) = first_pid.checked_sub(pfs.start_page_id)
+            && let Ok(start_idx) = usize::try_from(delta)
+            && let Some(slice) = pfs.status_bytes.get(start_idx..start_idx + 8)
+        {
+            let mut mask = 0u8;
+            for (i, &b) in slice.iter().enumerate() {
+                if (b & PFS_FLAG_ALLOCATED) != 0 {
+                    mask |= 1u8 << i;
+                }
+            }
+            return mask;
+        }
+        let mut mask = 0u8;
+        for delta in 0..PAGES_PER_EXTENT {
+            let Some(pid) = first_pid.checked_add(delta) else {
+                break;
+            };
+            if pfs.is_allocated(pid).unwrap_or(false) {
+                mask |= 1u8 << delta;
+            }
+        }
+        mask
+    }
 }
 
 /// Contiguous half-open extent range `[start_extent, end_extent)` within a single database file,
@@ -582,6 +657,88 @@ impl PageSet {
     }
 }
 
+/// Sort `(PageId, u64)` entries stably by [`PageId`] and deduplicate in place while preserving
+/// last-writer-wins semantics for duplicate [`PageId`] entries.
+fn sort_and_dedup_last_writer_wins(entries: &mut Vec<(PageId, u64)>) {
+    entries.sort_by_key(|&(pid, _)| pid);
+    if entries.len() <= 1 {
+        return;
+    }
+    let mut write = 0usize;
+    let len = entries.len();
+    for read in 0..len {
+        let is_last_of_group = read + 1 == len || entries[read].0 != entries[read + 1].0;
+        if is_last_of_group {
+            entries[write] = entries[read];
+            write += 1;
+        }
+    }
+    entries.truncate(write);
+}
+
+/// Reserve additional capacity for `vec` against an optional [`ByteBudget`], recording acquired
+/// bytes into `permit` and `tracked_bytes` before allocating.
+fn reserve_budgeted<T>(
+    vec: &mut Vec<T>,
+    budget: Option<&ByteBudget>,
+    permit: &mut Option<BudgetPermit>,
+    tracked_bytes: &mut usize,
+) -> BakResult<()> {
+    const INITIAL_CAPACITY: usize = 16;
+
+    if vec.len() < vec.capacity() {
+        return Ok(());
+    }
+    let elem_size = std::mem::size_of::<T>();
+    let cur_cap = vec.capacity();
+    let desired_add = if cur_cap == 0 {
+        INITIAL_CAPACITY
+    } else {
+        cur_cap
+    };
+
+    let Some(budget) = budget else {
+        vec.reserve(desired_add);
+        return Ok(());
+    };
+
+    let acquire_add = |add: usize| -> BakResult<Option<BudgetPermit>> {
+        let delta_bytes = add.checked_mul(elem_size).ok_or(BakError::Overflow {
+            context: "alloc_index_budget_mul",
+        })?;
+        match budget.try_acquire(delta_bytes) {
+            Ok(Some(extra)) => Ok(Some(extra)),
+            Ok(None) | Err(CoreError::BudgetExceeded { .. }) => Ok(None),
+            Err(err) => Err(BakError::Core(err)),
+        }
+    };
+
+    let (actual_add, extra_permit) = if let Some(extra) = acquire_add(desired_add)? {
+        (desired_add, extra)
+    } else if let Some(extra) = acquire_add(1)? {
+        (1, extra)
+    } else {
+        let requested = permit
+            .as_ref()
+            .map_or(0, BudgetPermit::bytes)
+            .saturating_add(elem_size);
+        return Err(BakError::Core(CoreError::BudgetExceeded {
+            requested,
+            capacity: budget.capacity(),
+        }));
+    };
+
+    let acquired_bytes = extra_permit.bytes();
+    if let Some(active) = permit.as_mut() {
+        active.merge(extra_permit).map_err(BakError::Core)?;
+    } else {
+        *permit = Some(extra_permit);
+    }
+    *tracked_bytes = tracked_bytes.saturating_add(acquired_bytes);
+    vec.reserve_exact(actual_add);
+    Ok(())
+}
+
 /// Extracted allocation metadata and page-to-MTF-offset mapping collected during backup inspection.
 #[derive(Debug, Default, Clone)]
 pub struct AllocationIndex {
@@ -589,44 +746,168 @@ pub struct AllocationIndex {
     pub iam_pages: Vec<IamPage>,
     /// All parsed `PFS` pages (`m_type == 11`).
     pub pfs_map: PfsMap,
-    /// Mapping from `(file_id, page_id)` to its byte offset inside the uncompressed MTF stream.
-    pub page_mtf_offsets: BTreeMap<PageId, u64>,
+    /// Sorted, deduplicated mapping from `(file_id, page_id)` to its byte offset inside the
+    /// uncompressed MTF stream.
+    page_mtf_offsets: Vec<(PageId, u64)>,
 }
 
 /// Streaming builder for [`AllocationIndex`] that parses `IAM`/`PFS` pages on the fly and
-/// records lightweight `(au_id, PageId, mtf_offset)` entries without retaining raw 8 KiB page
-/// buffers in memory.
+/// records compact `(PageId, mtf_offset)` entries under optional [`ByteBudget`] accounting
+/// without retaining raw 8 KiB page buffers in memory.
 #[derive(Debug, Default)]
 pub struct AllocationIndexBuilder {
     iam_pages: Vec<IamPage>,
     pfs_map: PfsMap,
-    pending_offsets: Vec<(Option<u64>, PageId, u64)>,
+    page_offsets: Vec<(PageId, u64)>,
+    data_or_lob_aus: Vec<u64>,
+    is_data_or_lob_bits: Vec<u8>,
+    page_offsets_budgeted_bytes: usize,
+    aux_budgeted_bytes: usize,
+    budget: Option<Arc<ByteBudget>>,
+    // Declared last so all owned vectors drop before the permit releases bytes to `ByteBudget`.
+    permit: Option<BudgetPermit>,
 }
 
 impl AllocationIndexBuilder {
-    /// Construct an empty [`AllocationIndexBuilder`].
+    /// Construct an empty, unbudgeted [`AllocationIndexBuilder`].
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Construct an empty [`AllocationIndexBuilder`] that accounts for its internal page-offset
+    /// buffer growth against `budget`.
+    #[must_use]
+    pub fn with_budget(budget: Arc<ByteBudget>) -> Self {
+        Self {
+            budget: Some(budget),
+            ..Self::default()
+        }
+    }
+
+    /// Compute the exact additional [`ByteBudget`] bytes required to pre-reserve capacity for
+    /// `additional_pages` upcoming page observations.
+    #[must_use]
+    pub(crate) fn additional_budget_bytes_for_pages(&self, additional_pages: usize) -> usize {
+        if self.budget.is_none() || additional_pages == 0 {
+            return 0;
+        }
+        let target_pages = self.page_offsets.len().saturating_add(additional_pages);
+        let offsets_add = target_pages.saturating_sub(self.page_offsets.capacity());
+        let aus_add = self
+            .data_or_lob_aus
+            .len()
+            .saturating_add(additional_pages)
+            .saturating_sub(self.data_or_lob_aus.capacity());
+        let bits_add = target_pages
+            .div_ceil(8)
+            .saturating_sub(self.is_data_or_lob_bits.capacity());
+
+        offsets_add
+            .saturating_mul(std::mem::size_of::<(PageId, u64)>())
+            .saturating_add(aus_add.saturating_mul(std::mem::size_of::<u64>()))
+            .saturating_add(bits_add)
+    }
+
+    /// Pre-reserve internal buffer capacity for up to `additional_pages` upcoming observations
+    /// using a caller-supplied [`BudgetPermit`], avoiding nested `ByteBudget` acquisitions while
+    /// a scan window permit is held.
+    pub(crate) fn reserve_with_permit(
+        &mut self,
+        additional_pages: usize,
+        permit: BudgetPermit,
+    ) -> BakResult<()> {
+        let target_pages = self.page_offsets.len().saturating_add(additional_pages);
+        let offsets_add = target_pages.saturating_sub(self.page_offsets.capacity());
+        let aus_add = self
+            .data_or_lob_aus
+            .len()
+            .saturating_add(additional_pages)
+            .saturating_sub(self.data_or_lob_aus.capacity());
+        let bits_add = target_pages
+            .div_ceil(8)
+            .saturating_sub(self.is_data_or_lob_bits.capacity());
+
+        let offsets_bytes = offsets_add.saturating_mul(std::mem::size_of::<(PageId, u64)>());
+        let aux_bytes = aus_add
+            .saturating_mul(std::mem::size_of::<u64>())
+            .saturating_add(bits_add);
+
+        if let Some(active) = self.permit.as_mut() {
+            active.merge(permit).map_err(BakError::Core)?;
+        } else {
+            self.permit = Some(permit);
+        }
+        self.page_offsets_budgeted_bytes = self
+            .page_offsets_budgeted_bytes
+            .saturating_add(offsets_bytes);
+        self.aux_budgeted_bytes = self.aux_budgeted_bytes.saturating_add(aux_bytes);
+
+        if offsets_add > 0 {
+            self.page_offsets.reserve_exact(offsets_add);
+        }
+        if aus_add > 0 {
+            self.data_or_lob_aus.reserve_exact(aus_add);
+        }
+        if bits_add > 0 {
+            self.is_data_or_lob_bits.reserve_exact(bits_add);
+        }
+        Ok(())
+    }
+
     /// Observe a single parsed non-zero 8 KiB SQL Server [`Page`] at logical MTF offset `mtf_off`.
     ///
     /// # Errors
-    /// Returns [`BakError::InvalidPage`] if an `IAM` or `PFS` page is malformed.
+    /// Returns [`BakError::InvalidPage`] if an `IAM` or `PFS` page is malformed, or
+    /// [`BakError::Core`] with [`CoreError::BudgetExceeded`] if internal buffer growth exceeds
+    /// the configured [`ByteBudget`].
     pub fn observe_page(&mut self, mtf_off: u64, page: &Page<'_>) -> BakResult<()> {
         let hdr = page.header();
         if hdr.file_id > 0 && hdr.page_id >= 0 {
-            let data_or_lob_au = matches!(
+            let is_data_or_lob = matches!(
                 hdr.page_type,
                 PageType::Data | PageType::TextMix | PageType::TextTree
-            )
-            .then(|| hdr.allocation_unit_id());
-            self.pending_offsets.push((
-                data_or_lob_au,
-                PageId::new(hdr.file_id, hdr.page_id),
-                mtf_off,
-            ));
+            );
+            let idx = self.page_offsets.len();
+            let byte_idx = idx / 8;
+            let bit_idx = idx % 8;
+            let needs_bit_byte = byte_idx == self.is_data_or_lob_bits.len();
+
+            // Reserve all required capacities before mutating any vector so a budget failure
+            // leaves internal buffers consistent and allocates no unbudgeted memory.
+            let budget_ref = self.budget.as_deref();
+            reserve_budgeted(
+                &mut self.page_offsets,
+                budget_ref,
+                &mut self.permit,
+                &mut self.page_offsets_budgeted_bytes,
+            )?;
+            if needs_bit_byte {
+                reserve_budgeted(
+                    &mut self.is_data_or_lob_bits,
+                    budget_ref,
+                    &mut self.permit,
+                    &mut self.aux_budgeted_bytes,
+                )?;
+            }
+            if is_data_or_lob {
+                reserve_budgeted(
+                    &mut self.data_or_lob_aus,
+                    budget_ref,
+                    &mut self.permit,
+                    &mut self.aux_budgeted_bytes,
+                )?;
+            }
+
+            if needs_bit_byte {
+                self.is_data_or_lob_bits.push(0);
+            }
+            if is_data_or_lob {
+                self.is_data_or_lob_bits[byte_idx] |= 1u8 << bit_idx;
+                self.data_or_lob_aus.push(hdr.allocation_unit_id());
+            }
+            self.page_offsets
+                .push((PageId::new(hdr.file_id, hdr.page_id), mtf_off));
         }
         match hdr.page_type {
             PageType::Iam if hdr.file_id > 0 && hdr.page_id >= 0 => {
@@ -643,29 +924,230 @@ impl AllocationIndexBuilder {
     /// Consume this builder and produce the final [`AllocationIndex`], retaining `page_mtf_offsets`
     /// only for `Data`/`TextMix`/`TextTree` pages whose allocation unit belongs to `relevant_aus`
     /// (or all valid pages when `relevant_aus` is `None`).
+    ///
+    /// Duplicate [`PageId`] entries are deduplicated with last-writer-wins semantics.
     #[must_use]
-    pub fn finish(self, relevant_aus: Option<&HashSet<u64>>) -> AllocationIndex {
-        let mut page_mtf_offsets = BTreeMap::new();
-        for (data_or_lob_au, pid, mtf_off) in self.pending_offsets {
-            let keep =
-                relevant_aus.is_none_or(|aus| data_or_lob_au.is_some_and(|au| aus.contains(&au)));
-            if keep {
-                page_mtf_offsets.insert(pid, mtf_off);
+    pub fn finish(mut self, relevant_aus: Option<&HashSet<u64>>) -> AllocationIndex {
+        if let Some(aus) = relevant_aus {
+            let mut write = 0usize;
+            let mut au_cursor = 0usize;
+            let len = self.page_offsets.len();
+            for read in 0..len {
+                let is_data_or_lob =
+                    (self.is_data_or_lob_bits[read / 8] & (1u8 << (read % 8))) != 0;
+                let keep = if is_data_or_lob {
+                    let au = self.data_or_lob_aus[au_cursor];
+                    au_cursor += 1;
+                    aus.contains(&au)
+                } else {
+                    false
+                };
+                if keep {
+                    self.page_offsets[write] = self.page_offsets[read];
+                    write += 1;
+                }
             }
+            self.page_offsets.truncate(write);
         }
+
+        // Release auxiliary AU metadata buffers before sorting to minimize peak heap usage.
+        self.data_or_lob_aus = Vec::new();
+        self.is_data_or_lob_bits = Vec::new();
+        if let Some(active) = self.permit.as_mut()
+            && self.aux_budgeted_bytes > 0
+        {
+            let release = self.aux_budgeted_bytes.min(active.bytes());
+            let _ = active.release(release);
+            self.aux_budgeted_bytes = 0;
+        }
+
+        sort_and_dedup_last_writer_wins(&mut self.page_offsets);
+        self.page_offsets.shrink_to_fit();
+
         AllocationIndex {
             iam_pages: self.iam_pages,
             pfs_map: self.pfs_map,
-            page_mtf_offsets,
+            page_mtf_offsets: self.page_offsets,
         }
     }
 }
 
 impl AllocationIndex {
+    /// Construct an [`AllocationIndex`] from pre-built components, sorting and deduplicating
+    /// `page_mtf_offsets` with last-writer-wins semantics.
+    #[must_use]
+    pub fn from_parts(
+        iam_pages: Vec<IamPage>,
+        pfs_map: PfsMap,
+        mut page_mtf_offsets: Vec<(PageId, u64)>,
+    ) -> Self {
+        sort_and_dedup_last_writer_wins(&mut page_mtf_offsets);
+        Self {
+            iam_pages,
+            pfs_map,
+            page_mtf_offsets,
+        }
+    }
+
+    /// Look up the uncompressed MTF byte offset for `pid` via binary search.
+    #[must_use]
+    pub fn page_mtf_offset(&self, pid: PageId) -> Option<u64> {
+        self.page_mtf_offsets
+            .binary_search_by_key(&pid, |&(p, _)| p)
+            .ok()
+            .map(|idx| self.page_mtf_offsets[idx].1)
+    }
+
+    /// Return the sorted slice of `(PageId, mtf_offset)` entries with `lower <= pid < upper`.
+    #[must_use]
+    pub fn page_mtf_offsets_in_range(&self, lower: PageId, upper: PageId) -> &[(PageId, u64)] {
+        if lower >= upper {
+            return &[];
+        }
+        let start = self.page_mtf_offsets.partition_point(|&(p, _)| p < lower);
+        let end = start + self.page_mtf_offsets[start..].partition_point(|&(p, _)| p < upper);
+        &self.page_mtf_offsets[start..end]
+    }
+
+    /// Return all indexed `(PageId, mtf_offset)` pairs in ascending [`PageId`] order.
+    #[must_use]
+    pub fn page_mtf_offsets(&self) -> &[(PageId, u64)] {
+        &self.page_mtf_offsets
+    }
+
     /// Build the target [`PageSet`] for `target_aus` using this index's IAM and PFS maps.
     #[must_use]
     pub fn page_set_for_aus(&self, target_aus: &HashSet<u64>) -> PageSet {
         PageSet::from_iam_and_pfs(&self.iam_pages, &self.pfs_map, target_aus)
+    }
+
+    /// Coalesce allocated extents for `target_aus` directly from `iam_pages` and `pfs_map` into
+    /// deterministic contiguous [`ExtentRange`]s per database file, splitting any range exceeding
+    /// `max_extents_per_partition` extents, without materializing a [`PageSet`].
+    #[must_use]
+    pub fn extent_ranges_for_aus(
+        &self,
+        target_aus: &HashSet<u64>,
+        max_extents_per_partition: u64,
+    ) -> Vec<ExtentRange> {
+        let cap = max_extents_per_partition.max(1);
+        let mut extents: Vec<(u16, u64)> = Vec::new();
+
+        for iam in &self.iam_pages {
+            if !target_aus.contains(&iam.allocation_unit_id) {
+                continue;
+            }
+            for &single in &iam.single_page_slots {
+                if self.pfs_map.is_allocated(single)
+                    && let Ok(fid_u16) = u16::try_from(single.file_id)
+                    && let Some(ext) = single.extent_id()
+                {
+                    extents.push((fid_u16, ext));
+                }
+            }
+            let fid = iam.start_page.file_id;
+            if fid <= 0 {
+                continue;
+            }
+            let Ok(fid_u16) = u16::try_from(fid) else {
+                continue;
+            };
+            extents.reserve(iam.allocated_extents.len());
+            for &ext in &iam.allocated_extents {
+                if self.pfs_map.extent_has_allocated_page(fid, ext) {
+                    extents.push((fid_u16, ext));
+                }
+            }
+        }
+
+        extents.sort_unstable();
+        extents.dedup();
+
+        let mut ranges = Vec::new();
+        let mut cur: Option<ExtentRange> = None;
+        for (file_id, ext) in extents {
+            match &mut cur {
+                Some(r)
+                    if r.file_id == file_id
+                        && ext == r.end_extent
+                        && r.end_extent.saturating_sub(r.start_extent) < cap =>
+                {
+                    r.end_extent = ext.saturating_add(1);
+                }
+                Some(r) => {
+                    ranges.push(*r);
+                    *r = ExtentRange {
+                        file_id,
+                        start_extent: ext,
+                        end_extent: ext.saturating_add(1),
+                    };
+                }
+                None => {
+                    cur = Some(ExtentRange {
+                        file_id,
+                        start_extent: ext,
+                        end_extent: ext.saturating_add(1),
+                    });
+                }
+            }
+        }
+        if let Some(r) = cur {
+            ranges.push(r);
+        }
+        ranges
+    }
+
+    /// Count the exact number of distinct PFS-allocated pages owned by `target_aus` without
+    /// materializing a [`PageSet`].
+    #[must_use]
+    pub(crate) fn allocated_page_count_for_aus(&self, target_aus: &HashSet<u64>) -> usize {
+        let mut masks: Vec<(i16, u64, u8)> = Vec::new();
+
+        for iam in &self.iam_pages {
+            if !target_aus.contains(&iam.allocation_unit_id) {
+                continue;
+            }
+            for &single in &iam.single_page_slots {
+                if self.pfs_map.is_allocated(single)
+                    && let Some(ext) = single.extent_id()
+                {
+                    let bit = single.page_id % PAGES_PER_EXTENT;
+                    masks.push((single.file_id, ext, 1u8 << bit));
+                }
+            }
+            let fid = iam.start_page.file_id;
+            if fid <= 0 {
+                continue;
+            }
+            masks.reserve(iam.allocated_extents.len());
+            for &ext in &iam.allocated_extents {
+                let mask = self.pfs_map.extent_allocated_mask(fid, ext);
+                if mask != 0 {
+                    masks.push((fid, ext, mask));
+                }
+            }
+        }
+
+        if masks.is_empty() {
+            return 0;
+        }
+        masks.sort_unstable_by_key(|&(fid, ext, _)| (fid, ext));
+
+        let mut total = 0usize;
+        let mut cur_fid = masks[0].0;
+        let mut cur_ext = masks[0].1;
+        let mut cur_mask = masks[0].2;
+        for &(fid, ext, mask) in &masks[1..] {
+            if fid == cur_fid && ext == cur_ext {
+                cur_mask |= mask;
+            } else {
+                total = total.saturating_add(usize::try_from(cur_mask.count_ones()).unwrap_or(0));
+                cur_fid = fid;
+                cur_ext = ext;
+                cur_mask = mask;
+            }
+        }
+        total.saturating_add(usize::try_from(cur_mask.count_ones()).unwrap_or(0))
     }
 
     /// Resolve the sorted, deduplicated list of compressed container chunk indices overlapping
@@ -691,23 +1173,48 @@ impl AllocationIndex {
         };
         let end_pid = i32::try_from(range.end_extent.saturating_mul(8)).unwrap_or(i32::MAX);
 
-        let mut chunk_set = BTreeSet::new();
         let lower = PageId::new(fid_i16, start_pid);
         let upper = PageId::new(fid_i16, end_pid);
+        let slice = self.page_mtf_offsets_in_range(lower, upper);
 
-        for (&pid, &mtf_off) in self.page_mtf_offsets.range(lower..upper) {
+        let mut chunks: Vec<usize> = Vec::new();
+        let mut is_sorted_and_unique = true;
+        let mut last_chunk_idx: Option<usize> = None;
+
+        for &(pid, mtf_off) in slice {
             if cancel.is_some_and(CancellationToken::is_cancelled) {
                 return Err(CoreError::Cancelled);
             }
             if pid.file_id != fid_i16 {
                 break;
             }
-            for c_idx in chunks_overlapping_page(container, mtf_off) {
-                chunk_set.insert(c_idx);
+
+            let overlapping =
+                chunk_range_overlapping_page_with_hint(container, mtf_off, last_chunk_idx);
+            let Some(chunk_range) = overlapping else {
+                continue;
+            };
+            last_chunk_idx = Some(chunk_range.end - 1);
+
+            for c_idx in chunk_range {
+                if let Some(&prev) = chunks.last() {
+                    if prev == c_idx {
+                        continue;
+                    }
+                    if prev > c_idx {
+                        is_sorted_and_unique = false;
+                    }
+                }
+                chunks.push(c_idx);
             }
         }
 
-        Ok(chunk_set.into_iter().collect())
+        if !is_sorted_and_unique {
+            chunks.sort_unstable();
+            chunks.dedup();
+        }
+
+        Ok(chunks)
     }
 }
 
@@ -777,24 +1284,79 @@ pub fn locate_chunk_via_seek_index(
     }
 }
 
+/// Check whether `offset` lies within `container.chunks[idx]` and, if so, return the contiguous
+/// half-open chunk index range overlapping `[offset .. offset + PAGE_SIZE)`.
+#[inline]
+fn try_chunk_range_at(
+    container: &BakContainer,
+    idx: usize,
+    page_mtf_offset: u64,
+) -> Option<Range<usize>> {
+    let chunk = container.chunks.get(idx)?;
+    let chunk_end = chunk
+        .uncompressed_offset
+        .saturating_add(u64::try_from(chunk.uncompressed_len).unwrap_or(0));
+    if page_mtf_offset < chunk.uncompressed_offset || page_mtf_offset >= chunk_end {
+        return None;
+    }
+    let page_end = page_mtf_offset.saturating_add(PAGE_SIZE as u64);
+    if page_end <= chunk_end {
+        return Some(idx..idx + 1);
+    }
+    let mut end = idx + 1;
+    while let Some(next_chunk) = container.chunks.get(end) {
+        if next_chunk.uncompressed_offset >= page_end {
+            break;
+        }
+        end += 1;
+    }
+    Some(idx..end)
+}
+
+/// Resolve the overlapping chunk range using `hint_idx` (and `hint_idx + 1`) as an O(1) fast path
+/// before falling back to binary search via [`chunk_range_overlapping_page`].
+#[inline]
+fn chunk_range_overlapping_page_with_hint(
+    container: &BakContainer,
+    page_mtf_offset: u64,
+    hint_idx: Option<usize>,
+) -> Option<Range<usize>> {
+    if let Some(idx) = hint_idx {
+        if let Some(range) = try_chunk_range_at(container, idx, page_mtf_offset) {
+            return Some(range);
+        }
+        if let Some(range) = try_chunk_range_at(container, idx + 1, page_mtf_offset) {
+            return Some(range);
+        }
+    }
+    chunk_range_overlapping_page(container, page_mtf_offset)
+}
+
+/// Return the contiguous half-open range of compressed chunk indices overlapping the 8 KiB page
+/// at `[page_mtf_offset .. page_mtf_offset + PAGE_SIZE)`, or `None` if no chunk covers
+/// `page_mtf_offset`.
+#[must_use]
+pub fn chunk_range_overlapping_page(
+    container: &BakContainer,
+    page_mtf_offset: u64,
+) -> Option<Range<usize>> {
+    let first = locate_chunk_via_seek_index(container, page_mtf_offset)?;
+    let page_end = page_mtf_offset.saturating_add(PAGE_SIZE as u64);
+    let mut end = first + 1;
+    while let Some(chunk) = container.chunks.get(end) {
+        if chunk.uncompressed_offset >= page_end {
+            break;
+        }
+        end += 1;
+    }
+    Some(first..end)
+}
+
 /// Return all compressed chunk indices overlapping the 8 KiB page at
 /// `[page_mtf_offset .. page_mtf_offset + PAGE_SIZE)`.
 #[must_use]
 pub fn chunks_overlapping_page(container: &BakContainer, page_mtf_offset: u64) -> Vec<usize> {
-    let Some(first) = locate_chunk_via_seek_index(container, page_mtf_offset) else {
-        return Vec::new();
-    };
-    let page_end = page_mtf_offset.saturating_add(PAGE_SIZE as u64);
-    let mut out = vec![first];
-    let mut idx = first + 1;
-    while let Some(chunk) = container.chunks.get(idx) {
-        if chunk.uncompressed_offset >= page_end {
-            break;
-        }
-        out.push(idx);
-        idx += 1;
-    }
-    out
+    chunk_range_overlapping_page(container, page_mtf_offset).map_or_default(Iterator::collect)
 }
 
 /// A contiguous run of selectively decompressed MTF bytes starting at `uncompressed_offset`.
@@ -823,7 +1385,6 @@ pub(crate) struct SelectedChunksPlan {
     pub(crate) unique_count: usize,
     pub(crate) total_uncomp: usize,
     pub(crate) comp_scratch_bytes: usize,
-    pub(crate) max_chunk_uncomp: usize,
     pub(crate) scratch_bytes: usize,
     pub(crate) total_compressed_bytes: u64,
 }
@@ -839,14 +1400,13 @@ impl SelectedChunksPlan {
     }
 }
 
-/// Reusable decoders and `ByteBudget`-accounted scratch buffers for selective `MSSQLBAK` v2
-/// chunk decompression across streaming windows.
+/// Reusable decoders and `ByteBudget`-accounted compressed-read scratch buffer for selective
+/// `MSSQLBAK` v2 chunk decompression across streaming windows.
 ///
-/// Fields are ordered so `comp_scratch` and `uncomp_scratch` drop before `scratch_permit` is
-/// released back to `ByteBudget`.
+/// Fields are ordered so `comp_scratch` drops before `scratch_permit` is released back to
+/// `ByteBudget`.
 pub(crate) struct SelectiveDecompressScratch {
     comp_scratch: Vec<u8>,
-    uncomp_scratch: Vec<u8>,
     xpress_decoder: XpressHuffmanDecoder,
     zstd_decoder: Option<ZstdChunkDecoder>,
     scratch_permit: Option<BudgetPermit>,
@@ -856,31 +1416,25 @@ impl SelectiveDecompressScratch {
     pub(crate) fn new() -> Self {
         Self {
             comp_scratch: Vec::new(),
-            uncomp_scratch: Vec::new(),
             xpress_decoder: XpressHuffmanDecoder::new(),
             zstd_decoder: None,
             scratch_permit: None,
         }
     }
 
-    /// Release both scratch buffers and any retained `ByteBudget` scratch permit while keeping
+    /// Release the scratch buffer and any retained `ByteBudget` scratch permit while keeping
     /// the XPRESS and ZSTD decoders warm for subsequent windows.
     pub(crate) fn release_scratch_buffers(&mut self) {
         self.comp_scratch = Vec::new();
-        self.uncomp_scratch = Vec::new();
         self.scratch_permit = None;
     }
 
-    /// Ensure both scratch buffers have at least the requested capacities without shrinking
-    /// existing heap allocations, clearing any prior window bytes.
-    pub(crate) fn ensure_capacity(&mut self, comp_bytes: usize, uncomp_bytes: usize) {
+    /// Ensure the compressed-read scratch buffer has at least `comp_bytes` capacity without
+    /// shrinking existing heap allocations, clearing any prior window bytes.
+    pub(crate) fn ensure_capacity(&mut self, comp_bytes: usize) {
         self.comp_scratch.clear();
         if self.comp_scratch.capacity() < comp_bytes {
             self.comp_scratch.reserve_exact(comp_bytes);
-        }
-        self.uncomp_scratch.clear();
-        if self.uncomp_scratch.capacity() < uncomp_bytes {
-            self.uncomp_scratch.reserve_exact(uncomp_bytes);
         }
     }
 
@@ -890,15 +1444,8 @@ impl SelectiveDecompressScratch {
     }
 
     #[must_use]
-    pub(crate) fn uncomp_scratch_capacity(&self) -> usize {
-        self.uncomp_scratch.capacity()
-    }
-
-    #[must_use]
     pub(crate) fn scratch_capacity_bytes(&self) -> usize {
-        self.comp_scratch
-            .capacity()
-            .saturating_add(self.uncomp_scratch.capacity())
+        self.comp_scratch.capacity()
     }
 
     #[must_use]
@@ -917,11 +1464,6 @@ impl SelectiveDecompressScratch {
     #[cfg(test)]
     pub(crate) fn comp_scratch_ptr(&self) -> *const u8 {
         self.comp_scratch.as_ptr()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn uncomp_scratch_ptr(&self) -> *const u8 {
-        self.uncomp_scratch.as_ptr()
     }
 
     #[cfg(test)]
@@ -949,7 +1491,6 @@ pub(crate) fn plan_selected_chunks(
             unique_count: 0,
             total_uncomp: 0,
             comp_scratch_bytes: 0,
-            max_chunk_uncomp: 0,
             scratch_bytes: 0,
             total_compressed_bytes,
         });
@@ -957,7 +1498,6 @@ pub(crate) fn plan_selected_chunks(
 
     let runs = merge_contiguous_chunk_runs(&unique)?;
     let mut total_uncomp = 0usize;
-    let mut max_chunk_uncomp = 0usize;
 
     for &(start, end) in &runs {
         let slice = container
@@ -981,16 +1521,12 @@ pub(crate) fn plan_selected_chunks(
                     limit: max_output_bytes,
                 });
             }
-            if c.kind == ChunkKind::Compressed {
-                max_chunk_uncomp = max_chunk_uncomp.max(c.uncompressed_len);
-            }
         }
     }
 
-    let min_peak = total_uncomp.saturating_add(max_chunk_uncomp);
     let span_cap = match budget_capacity {
         Some(cap) => cap
-            .saturating_sub(min_peak)
+            .saturating_sub(total_uncomp)
             .min(DEFAULT_COALESCED_CHUNK_SPAN_BYTES),
         None => DEFAULT_COALESCED_CHUNK_SPAN_BYTES,
     };
@@ -1007,20 +1543,12 @@ pub(crate) fn plan_selected_chunks(
         comp_scratch_bytes = comp_scratch_bytes.max(run_comp_scratch);
     }
 
-    let scratch_bytes =
-        comp_scratch_bytes
-            .checked_add(max_chunk_uncomp)
-            .ok_or(BakError::Overflow {
-                context: "selective_scratch_bytes",
-            })?;
-
     Ok(SelectedChunksPlan {
         runs,
         unique_count: unique.len(),
         total_uncomp,
         comp_scratch_bytes,
-        max_chunk_uncomp,
-        scratch_bytes,
+        scratch_bytes: comp_scratch_bytes,
         total_compressed_bytes,
     })
 }
@@ -1047,7 +1575,7 @@ pub(crate) fn decompress_selected_chunks_with_permit<R: BakReadAt + ?Sized>(
         ));
     }
 
-    scratch.ensure_capacity(plan.comp_scratch_bytes, plan.max_chunk_uncomp);
+    scratch.ensure_capacity(plan.comp_scratch_bytes);
     let mut out_runs = Vec::with_capacity(plan.runs.len());
     let mut compressed_bytes_read = 0u64;
 
@@ -1093,7 +1621,6 @@ pub(crate) fn decompress_selected_chunks_with_permit<R: BakReadAt + ?Sized>(
             &mut scratch.xpress_decoder,
             &mut scratch.zstd_decoder,
             &mut scratch.comp_scratch,
-            &mut scratch.uncomp_scratch,
             &mut buf,
             cancel,
         )?;
@@ -1107,7 +1634,6 @@ pub(crate) fn decompress_selected_chunks_with_permit<R: BakReadAt + ?Sized>(
 
     // Clear logical contents while retaining heap capacity for subsequent windows.
     scratch.comp_scratch.clear();
-    scratch.uncomp_scratch.clear();
 
     let stats = SelectiveReadStats {
         total_chunks: container.chunks.len(),
@@ -1157,7 +1683,6 @@ pub fn bench_plan_and_decompress_windows<R: BakReadAt + ?Sized>(
 
     let mut scratch = SelectiveDecompressScratch::new();
     let mut prev_comp: Option<(*const u8, usize)> = None;
-    let mut prev_uncomp: Option<(*const u8, usize)> = None;
     let mut chunks_decompressed = 0usize;
     let mut compressed_bytes_read = 0u64;
     let mut total_compressed_bytes = 0u64;
@@ -1203,14 +1728,6 @@ pub fn bench_plan_and_decompress_windows<R: BakReadAt + ?Sized>(
         if comp_state.1 > 0 && prev_comp != Some(comp_state) {
             scratch_allocations += 1;
             prev_comp = Some(comp_state);
-        }
-        let uncomp_state = (
-            scratch.uncomp_scratch.as_ptr(),
-            scratch.uncomp_scratch.capacity(),
-        );
-        if uncomp_state.1 > 0 && prev_uncomp != Some(uncomp_state) {
-            scratch_allocations += 1;
-            prev_uncomp = Some(uncomp_state);
         }
     }
 
@@ -1788,12 +2305,12 @@ mod tests {
         .expect("w0");
         assert_eq!(runs0[0].bytes, raw0);
         assert_eq!(stats0.total_compressed_bytes, expected_total_comp);
+        assert_eq!(win_plan_0.scratch_bytes, win_plan_0.comp_scratch_bytes);
         assert!(scratch.has_zstd_decoder());
         let comp_ptr_0 = scratch.comp_scratch_ptr();
-        let uncomp_ptr_0 = scratch.uncomp_scratch_ptr();
         drop((runs0, permit0));
 
-        // Window 2: chunk 1 (same uncompressed size) reuses scratch pointers without stale bytes.
+        // Window 2: chunk 1 reuses comp_scratch pointer when capacity suffices without stale bytes.
         let win_plan_1 =
             plan_selected_chunks(&container, &[1], 65536, None, expected_total_comp).expect("p1");
         let (runs1, stats1) = decompress_selected_chunks_with_permit(
@@ -1807,7 +2324,7 @@ mod tests {
         .expect("w1");
         assert_eq!(runs1[0].bytes, raw1);
         assert_eq!(stats1.total_compressed_bytes, expected_total_comp);
-        assert_eq!(scratch.uncomp_scratch_ptr(), uncomp_ptr_0);
+        assert_eq!(win_plan_1.scratch_bytes, win_plan_1.comp_scratch_bytes);
         if win_plan_1.comp_scratch_bytes <= win_plan_0.comp_scratch_bytes {
             assert_eq!(scratch.comp_scratch_ptr(), comp_ptr_0);
         }
@@ -1828,11 +2345,12 @@ mod tests {
         assert!(empty_runs.is_empty());
         assert_eq!(empty_stats.chunks_decompressed, 0);
         assert_eq!(empty_stats.total_compressed_bytes, expected_total_comp);
-        assert_eq!(scratch.uncomp_scratch_ptr(), uncomp_ptr_0);
+        assert!(scratch.comp_scratch_capacity() >= win_plan_0.comp_scratch_bytes);
 
-        // Window 3: larger chunk (8192 bytes) grows uncomp_scratch cleanly.
+        // Window 3: larger chunk (8192 bytes) decodes directly into run buffer without uncomp_scratch.
         let win_plan_2 =
             plan_selected_chunks(&container, &[2], 65536, None, expected_total_comp).expect("p2");
+        assert_eq!(win_plan_2.scratch_bytes, win_plan_2.comp_scratch_bytes);
         let (runs2, _) = decompress_selected_chunks_with_permit(
             &reader,
             &container,
@@ -1843,10 +2361,9 @@ mod tests {
         )
         .expect("w2");
         assert_eq!(runs2[0].bytes, raw2);
-        assert!(scratch.uncomp_scratch_capacity() >= 8192);
         drop(runs2);
 
-        // release_scratch_buffers drops buffers + permit while keeping decoders warm.
+        // release_scratch_buffers drops buffer + permit while keeping decoders warm.
         let scratch_cap = scratch.scratch_capacity_bytes();
         let sp = budget
             .try_acquire(scratch_cap)
@@ -1856,7 +2373,6 @@ mod tests {
         assert_eq!(budget.stats().in_use, scratch_cap);
         scratch.release_scratch_buffers();
         assert_eq!(scratch.comp_scratch_capacity(), 0);
-        assert_eq!(scratch.uncomp_scratch_capacity(), 0);
         assert_eq!(scratch.permit_bytes(), 0);
         assert_eq!(budget.stats().in_use, 0);
         assert!(scratch.has_zstd_decoder());
@@ -1868,7 +2384,7 @@ mod tests {
         use crate::reader::SliceReader;
 
         let mut scratch = SelectiveDecompressScratch::new();
-        scratch.ensure_capacity(1024, 4096);
+        scratch.ensure_capacity(1024);
         scratch.release_scratch_buffers();
         assert_eq!(scratch.scratch_capacity_bytes(), 0);
 
@@ -1908,5 +2424,332 @@ mod tests {
         )
         .expect("xpress decomp");
         assert_eq!(xruns[0].bytes, vec![0u8; 4096]);
+    }
+
+    fn craft_data_page(file_id: i16, page_id: i32, obj_id: i32, index_id: u16) -> [u8; PAGE_SIZE] {
+        let mut raw = [0u8; PAGE_SIZE];
+        raw[0] = 1;
+        raw[1] = 1; // PageType::Data
+        raw[6..8].copy_from_slice(&index_id.to_le_bytes());
+        raw[24..28].copy_from_slice(&obj_id.to_le_bytes());
+        raw[32..36].copy_from_slice(&page_id.to_le_bytes());
+        raw[36..38].copy_from_slice(&file_id.to_le_bytes());
+        raw
+    }
+
+    #[test]
+    fn extent_ranges_for_aus_matches_page_set_across_uniform_mixed_partial_pfs_and_multifile() {
+        // File 1: IAM with uniform extents (some allocated, some completely unallocated in PFS,
+        // some beyond the PFS interval so fallback treats them as allocated) + mixed-extent
+        // single-page slots (some allocated, some unallocated, one overlapping a uniform extent).
+        let iam_file1_raw = craft_iam_page(
+            1,
+            239,
+            222,
+            1,
+            PageId::new(1, 0),
+            &[
+                PageId::new(1, 17),   // extent 2 (allocated in PFS)
+                PageId::new(1, 18),   // extent 2 (unallocated in PFS)
+                PageId::new(1, 25),   // extent 3 (unallocated in PFS -> excluded)
+                PageId::new(1, 8100), // beyond PFS interval 0 -> fallback allocated (extent 1012)
+            ],
+            &[10, 11, 12, 13, 20, 1020, 1021],
+        );
+        // File 2: IAM for the same AU on a secondary file with NO PFS page at all (partial PFS map).
+        let iam_file2_raw = craft_iam_page(
+            2,
+            100,
+            222,
+            1,
+            PageId::new(2, 0),
+            &[PageId::new(2, 9)], // extent 1
+            &[1, 2, 3, 7],
+        );
+        // Unrelated AU that must be ignored.
+        let iam_other_raw = craft_iam_page(
+            1,
+            240,
+            999,
+            1,
+            PageId::new(1, 0),
+            &[PageId::new(1, 40)],
+            &[5, 6],
+        );
+
+        // PFS for file 1 interval 0 only:
+        // - single-page slot 17 allocated, 18 & 25 unallocated
+        // - extent 10: page 80 allocated; extent 11: NONE allocated (filtered out);
+        // - extent 12: page 99 allocated; extent 13: pages 104, 111 allocated;
+        // - extent 20: NONE allocated (filtered out).
+        // Extents 1020 & 1021 are in interval 1 (pages 8160..8176), which has no PFS page -> fallback allocated.
+        let pfs_file1_raw = craft_pfs_page(1, &[17, 80, 99, 104, 111]);
+
+        let iam1 = IamPage::parse(&Page::parse(&iam_file1_raw).expect("iam1")).expect("parse iam1");
+        let iam2 = IamPage::parse(&Page::parse(&iam_file2_raw).expect("iam2")).expect("parse iam2");
+        let iam_other =
+            IamPage::parse(&Page::parse(&iam_other_raw).expect("iam_other")).expect("parse other");
+        let pfs1 = PfsPage::parse(&Page::parse(&pfs_file1_raw).expect("pfs1")).expect("parse pfs1");
+
+        let mut pfs_map = PfsMap::default();
+        pfs_map.insert(pfs1);
+
+        assert!(pfs_map.extent_has_allocated_page(1, 10));
+        assert!(!pfs_map.extent_has_allocated_page(1, 11));
+        assert!(pfs_map.extent_has_allocated_page(1, 12));
+        assert!(pfs_map.extent_has_allocated_page(1, 13));
+        assert!(!pfs_map.extent_has_allocated_page(1, 20));
+        // No PFS interval covering file 1 interval 1 or file 2 -> fallback true.
+        assert!(pfs_map.extent_has_allocated_page(1, 1020));
+        assert!(pfs_map.extent_has_allocated_page(2, 1));
+
+        let target_aus = HashSet::from([iam1.allocation_unit_id]);
+        let index = AllocationIndex::from_parts(vec![iam2, iam_other, iam1], pfs_map, Vec::new());
+
+        let page_set = index.page_set_for_aus(&target_aus);
+        assert_eq!(
+            index.allocated_page_count_for_aus(&target_aus),
+            page_set.len()
+        );
+
+        for cap in [1u64, 2, 3, 64] {
+            assert_eq!(
+                index.extent_ranges_for_aus(&target_aus, cap),
+                page_set.extent_ranges(cap),
+                "mismatch for max_extents_per_partition={cap}"
+            );
+        }
+    }
+
+    #[test]
+    fn allocation_index_builder_deduplicates_last_writer_wins_and_filters_aus() {
+        let p1_raw = craft_data_page(1, 10, 500, 1);
+        let p2_raw = craft_data_page(1, 20, 500, 1);
+        let p3_raw = craft_data_page(1, 30, 501, 1); // different AU
+        let target_au = Page::parse(&p1_raw)
+            .expect("p1")
+            .header()
+            .allocation_unit_id();
+
+        // Non-monotonic offsets for duplicate PageId (1, 20): last observed (offset 512) must win
+        // over earlier observed (offset 99_000).
+        let mut builder_all = AllocationIndexBuilder::new();
+        builder_all
+            .observe_page(99_000, &Page::parse(&p2_raw).expect("p2"))
+            .expect("obs");
+        builder_all
+            .observe_page(8_192, &Page::parse(&p1_raw).expect("p1"))
+            .expect("obs");
+        builder_all
+            .observe_page(16_384, &Page::parse(&p3_raw).expect("p3"))
+            .expect("obs");
+        builder_all
+            .observe_page(512, &Page::parse(&p2_raw).expect("p2 dup"))
+            .expect("obs");
+        builder_all
+            .observe_page(24_576, &Page::parse(&p1_raw).expect("p1 dup"))
+            .expect("obs");
+
+        let idx_all = builder_all.finish(None);
+        assert_eq!(
+            idx_all.page_mtf_offsets(),
+            &[
+                (PageId::new(1, 10), 24_576),
+                (PageId::new(1, 20), 512),
+                (PageId::new(1, 30), 16_384),
+            ]
+        );
+        assert_eq!(idx_all.page_mtf_offset(PageId::new(1, 10)), Some(24_576));
+        assert_eq!(idx_all.page_mtf_offset(PageId::new(1, 20)), Some(512));
+        assert_eq!(idx_all.page_mtf_offset(PageId::new(1, 99)), None);
+        assert_eq!(
+            idx_all.page_mtf_offsets_in_range(PageId::new(1, 10), PageId::new(1, 25)),
+            &[(PageId::new(1, 10), 24_576), (PageId::new(1, 20), 512)]
+        );
+        assert_eq!(
+            idx_all.page_mtf_offsets_in_range(PageId::new(1, 25), PageId::new(1, 10)),
+            &[]
+        );
+
+        // Filtered by relevant_aus: page 30 (AU 501) is dropped, last-writer-wins still holds.
+        let mut builder_filtered = AllocationIndexBuilder::new();
+        builder_filtered
+            .observe_page(99_000, &Page::parse(&p2_raw).expect("p2"))
+            .expect("obs");
+        builder_filtered
+            .observe_page(16_384, &Page::parse(&p3_raw).expect("p3"))
+            .expect("obs");
+        builder_filtered
+            .observe_page(512, &Page::parse(&p2_raw).expect("p2 dup"))
+            .expect("obs");
+        let relevant = HashSet::from([target_au]);
+        let idx_filtered = builder_filtered.finish(Some(&relevant));
+        assert_eq!(
+            idx_filtered.page_mtf_offsets(),
+            &[(PageId::new(1, 20), 512)]
+        );
+    }
+
+    #[test]
+    fn allocation_index_builder_enforces_byte_budget_and_releases_permits() {
+        // 200 bytes allows a handful of 25-byte page entries (16B offset + 8B AU + 1B bit),
+        // then must fail with BudgetExceeded and release all permits on drop.
+        let budget = Arc::new(ByteBudget::new(200).expect("200B budget"));
+        let mut builder = AllocationIndexBuilder::with_budget(Arc::clone(&budget));
+
+        let mut observed = 0usize;
+        let mut hit_budget_exceeded = false;
+        for i in 0..64i32 {
+            let raw = craft_data_page(1, i, 500, 1);
+            let page = Page::parse(&raw).expect("page");
+            match builder.observe_page(u64::try_from(i).expect("u64") * PAGE_SIZE as u64, &page) {
+                Ok(()) => {
+                    observed += 1;
+                    assert!(budget.stats().in_use > 0);
+                    assert!(budget.stats().in_use <= budget.capacity());
+                }
+                Err(BakError::Core(CoreError::BudgetExceeded { .. })) => {
+                    hit_budget_exceeded = true;
+                    break;
+                }
+                Err(other) => panic!("unexpected error: {other:?}"),
+            }
+        }
+        assert!(observed > 0, "at least one page should fit in 200B budget");
+        assert!(
+            hit_budget_exceeded,
+            "expected BudgetExceeded when exhausted"
+        );
+        drop(builder);
+        assert_eq!(
+            budget.stats().in_use,
+            0,
+            "dropping builder after BudgetExceeded must release all permits"
+        );
+
+        // With sufficient budget, finish() must release all builder permits back to 0.
+        let ok_budget = Arc::new(ByteBudget::new(16 * 1024).expect("16 KiB budget"));
+        let mut ok_builder = AllocationIndexBuilder::with_budget(Arc::clone(&ok_budget));
+        for i in 0..32i32 {
+            let raw = craft_data_page(1, i, 500, 1);
+            ok_builder
+                .observe_page(
+                    u64::try_from(i).expect("u64") * PAGE_SIZE as u64,
+                    &Page::parse(&raw).expect("page"),
+                )
+                .expect("observe");
+        }
+        assert!(ok_budget.stats().in_use > 0);
+        let idx = ok_builder.finish(None);
+        assert_eq!(idx.page_mtf_offsets().len(), 32);
+        assert_eq!(
+            ok_budget.stats().in_use,
+            0,
+            "finish() must release all builder permits"
+        );
+    }
+
+    #[test]
+    fn chunk_range_overlapping_page_matches_chunks_overlapping_page() {
+        use crate::container::{CompressedChunkDesc, CompressionAlgorithm, ContainerFormat};
+
+        let empty_container = BakContainer {
+            format: ContainerFormat::MssqlBakV2 {
+                version: 2,
+                algorithm: CompressionAlgorithm::Xpress,
+            },
+            chunks: Vec::new(),
+            seek_index: Vec::new(),
+            total_uncompressed_bytes: 0,
+        };
+        assert_eq!(chunk_range_overlapping_page(&empty_container, 0), None);
+        assert_eq!(
+            chunks_overlapping_page(&empty_container, 0),
+            Vec::<usize>::new()
+        );
+
+        // 4 contiguous 4096-byte chunks covering [0..16384) and 1 16384-byte chunk covering
+        // [16384..32768) so we exercise single-chunk, 2-chunk, 3-chunk, and out-of-bounds offsets.
+        let chunk_specs: &[(u64, usize)] = &[
+            (0, 4096),
+            (4096, 4096),
+            (8192, 4096),
+            (12288, 4096),
+            (16384, 16384),
+        ];
+        let chunks = chunk_specs
+            .iter()
+            .enumerate()
+            .map(|(i, &(uncomp_off, uncomp_len))| CompressedChunkDesc {
+                index: i,
+                kind: ChunkKind::Compressed,
+                payload_offset: i * 1024,
+                payload_len: 512,
+                uncompressed_offset: uncomp_off,
+                uncompressed_len: uncomp_len,
+            })
+            .collect();
+        let container = BakContainer {
+            format: ContainerFormat::MssqlBakV2 {
+                version: 2,
+                algorithm: CompressionAlgorithm::Xpress,
+            },
+            chunks,
+            seek_index: Vec::new(),
+            total_uncompressed_bytes: 32768,
+        };
+
+        let test_offsets = [
+            0u64,   // spans chunks 0..2
+            1,      // spans chunks 0..3
+            4096,   // spans chunks 1..3
+            8192,   // spans chunks 2..4
+            12288,  // spans chunks 3..5
+            16384,  // single chunk 4..5
+            24576,  // single chunk 4..5 (ends exactly at 32768)
+            28672,  // starts in chunk 4, extends past container end -> 4..5
+            32768,  // out of bounds -> None
+            99_999, // far out of bounds -> None
+        ];
+
+        for off in test_offsets {
+            let expected = chunks_overlapping_page(&container, off);
+            let actual: Vec<usize> =
+                chunk_range_overlapping_page(&container, off).map_or_default(Iterator::collect);
+            assert_eq!(actual, expected, "mismatch at offset {off}");
+        }
+        assert_eq!(chunk_range_overlapping_page(&container, 0), Some(0..2));
+        assert_eq!(chunk_range_overlapping_page(&container, 1), Some(0..3));
+        assert_eq!(chunk_range_overlapping_page(&container, 16384), Some(4..5));
+        assert_eq!(chunk_range_overlapping_page(&container, 32768), None);
+
+        // Also exercise out-of-order page offsets and cancellation in chunks_for_extent_range_cancellable.
+        let index = AllocationIndex::from_parts(
+            Vec::new(),
+            PfsMap::default(),
+            vec![
+                (PageId::new(1, 0), 16384), // chunk 4
+                (PageId::new(1, 1), 24576), // chunk 4 (same-chunk fast path)
+                (PageId::new(1, 2), 0),     // chunks 0, 1 (out-of-order jump)
+                (PageId::new(1, 3), 8192),  // chunks 2, 3 (adjacent jump)
+                (PageId::new(1, 4), 32768), // out-of-bounds
+            ],
+        );
+        let range = ExtentRange {
+            file_id: 1,
+            start_extent: 0,
+            end_extent: 1,
+        };
+        let resolved = index
+            .chunks_for_extent_range_cancellable(&container, range, None)
+            .expect("resolve");
+        assert_eq!(resolved, vec![0, 1, 2, 3, 4]);
+
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        assert!(matches!(
+            index.chunks_for_extent_range_cancellable(&container, range, Some(&cancel)),
+            Err(CoreError::Cancelled)
+        ));
     }
 }
