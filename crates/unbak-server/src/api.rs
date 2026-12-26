@@ -591,6 +591,9 @@ pub fn build_router(mut state: AppState) -> Router {
             "/api/transform-presets/import",
             post(import_transform_presets),
         )
+        .route_layer(axum::middleware::from_fn(
+            validate_transform_preset_import_depth,
+        ))
         .layer(DefaultBodyLimit::max(
             TRANSFORM_PRESET_IMPORT_MAX_BODY_BYTES,
         ))
@@ -3309,25 +3312,29 @@ fn validate_json_nesting_depth(bytes: &[u8], max_depth: usize) -> Result<()> {
     Ok(())
 }
 
-fn parse_import_transform_presets_bytes(bytes: &[u8]) -> Result<ImportTransformPresetsRequest> {
-    if bytes.len() > TRANSFORM_PRESET_IMPORT_MAX_BODY_BYTES {
-        return Err(ServerError::BadRequest(
-            "transform preset import payload exceeds the 1 MiB limit".to_owned(),
-        ));
-    }
-    validate_json_nesting_depth(bytes, MAX_TRANSFORM_PRESET_IMPORT_JSON_DEPTH)?;
-    serde_json::from_slice::<ImportTransformPresetsRequest>(bytes).map_err(|err| {
-        ServerError::Validation(sanitize_import_deser_error(&err, "transform preset"))
-    })
+async fn validate_transform_preset_import_depth(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Result<axum::response::Response> {
+    let (parts, body) = request.into_parts();
+    let bytes = axum::body::to_bytes(body, TRANSFORM_PRESET_IMPORT_MAX_BODY_BYTES)
+        .await
+        .map_err(|_| {
+            ServerError::BadRequest(
+                "transform preset import payload exceeds the 1 MiB limit".to_owned(),
+            )
+        })?;
+    validate_json_nesting_depth(&bytes, MAX_TRANSFORM_PRESET_IMPORT_JSON_DEPTH)?;
+    let rebuilt = axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes));
+    Ok(next.run(rebuilt).await)
 }
 
 async fn import_transform_presets(
     user: AuthUser,
     State(state): State<AppState>,
-    body: axum::body::Bytes,
+    ApiJson(req): ApiJson<ImportTransformPresetsRequest>,
 ) -> Result<Json<ImportTransformPresetsResponse>> {
     user.require_permission(Permission::PoliciesAuthor)?;
-    let req = parse_import_transform_presets_bytes(&body)?;
     let response = state.store.import_transform_presets(&user, req).await?;
     let total_imported = response.created_count + response.renamed_count;
     if total_imported > 0 {
