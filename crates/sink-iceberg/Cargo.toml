@@ -38,3 +38,7 @@ harness = false
 [[bench]]
 name = "distributed_commit_throughput"
 harness = false
+
+[[bench]]
+name = "sequential_commit_throughput"
+harness = false
