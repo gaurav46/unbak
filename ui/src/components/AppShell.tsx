@@ -21,7 +21,7 @@ import {
   X,
 } from 'lucide-react';
 import { Suspense, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
-import { useSchemaChanges, useSystemStatus } from '../api/hooks';
+import { useSchemaChangesSummary, useSystemStatus } from '../api/hooks';
 import { CountBadge } from './CountBadge';
 import { DialogErrorBoundary } from './DialogErrorBoundary';
 import { RealtimeHeaderControls, RealtimeToastStack } from './RealtimeNotifications';
@@ -135,11 +135,10 @@ export function AppShell({
   const { logout, hasPermission } = useSession();
   const handleSignOut = onSignOut ?? logout;
   const canReadCatalog = hasPermission('catalog:read');
-  const unresolvedDriftQuery = useSchemaChanges({
-    status: 'unresolved',
+  const unresolvedDriftQuery = useSchemaChangesSummary({
     enabled: canReadCatalog,
   });
-  const unresolvedDriftCount = unresolvedDriftQuery.data?.length ?? 0;
+  const unresolvedDriftCount = unresolvedDriftQuery.data?.unresolved_count ?? 0;
   const systemStatusQuery = useSystemStatus();
   const isEphemeralStorage = systemStatusQuery.data?.ephemeral === true;
   const activeWorkersCount = systemStatusQuery.data?.active_workers_count ?? 0;

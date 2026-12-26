@@ -1,8 +1,10 @@
-import { act, fireEvent, screen, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { App } from '../App';
 import { API_BASE } from '../api/client';
+import { issueMockSession } from '../mocks/handlers';
 import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
 
@@ -339,6 +341,115 @@ describe('AppShell', () => {
     const catalogLink = screen.getByRole('link', { name: /catalog explorer/i });
     expect(catalogLink).not.toHaveAttribute('aria-label');
     expect(catalogLink).toHaveAccessibleName('Catalog Explorer 3 unresolved schema changes');
+  });
+
+  it('fetches GET /api/schema-changes/summary instead of GET /api/schema-changes on mount', async () => {
+    let summaryCalls = 0;
+    let listCalls = 0;
+
+    server.use(
+      http.get(`${API_BASE}/schema-changes/summary`, () => {
+        summaryCalls += 1;
+        return HttpResponse.json({
+          unresolved_count: 4,
+          unresolved_breaking_count: 1,
+        });
+      }),
+      http.get(`${API_BASE}/schema-changes`, () => {
+        listCalls += 1;
+        return HttpResponse.json([]);
+      }),
+    );
+
+    renderAppAs('alex.steward', 'connections');
+    const badge = await screen.findByTestId('catalog-drift-badge');
+    expect(badge).toHaveTextContent('4');
+    expect(summaryCalls).toBeGreaterThanOrEqual(1);
+    expect(listCalls).toBe(0);
+  });
+
+  it('formats singular count, caps counts above 99 at 99+, and hides badge at zero', async () => {
+    server.use(
+      http.get(`${API_BASE}/schema-changes/summary`, () =>
+        HttpResponse.json({
+          unresolved_count: 1,
+          unresolved_breaking_count: 0,
+        }),
+      ),
+    );
+
+    const first = renderAppAs('alex.steward', 'connections');
+    const singularBadge = await screen.findByTestId('catalog-drift-badge');
+    expect(singularBadge).toHaveTextContent('1');
+    expect(screen.getByRole('link', { name: /catalog explorer/i })).toHaveAccessibleName(
+      'Catalog Explorer 1 unresolved schema change',
+    );
+    first.unmount();
+
+    server.use(
+      http.get(`${API_BASE}/schema-changes/summary`, () =>
+        HttpResponse.json({
+          unresolved_count: 125,
+          unresolved_breaking_count: 12,
+        }),
+      ),
+    );
+
+    const second = renderAppAs('alex.steward', 'connections');
+    const cappedBadge = await screen.findByTestId('catalog-drift-badge');
+    expect(cappedBadge).toHaveTextContent('99+');
+    expect(screen.getByRole('link', { name: /catalog explorer/i })).toHaveAccessibleName(
+      'Catalog Explorer 99+ unresolved schema changes',
+    );
+    second.unmount();
+
+    server.use(
+      http.get(`${API_BASE}/schema-changes/summary`, () =>
+        HttpResponse.json({
+          unresolved_count: 0,
+          unresolved_breaking_count: 0,
+        }),
+      ),
+    );
+
+    renderAppAs('alex.steward', 'connections');
+    await screen.findByRole('heading', { name: /connections/i, level: 2 });
+    expect(screen.queryByTestId('catalog-drift-badge')).not.toBeInTheDocument();
+  });
+
+  it('skips schema-changes summary request and hides drift badge when user lacks catalog:read', async () => {
+    let summaryCalls = 0;
+    let listCalls = 0;
+
+    const baseSession = issueMockSession('pat.viewer');
+    const sessionWithoutCatalogRead = {
+      ...baseSession,
+      user: {
+        ...baseSession.user,
+        permissions: ['audit:read' as const],
+      },
+    };
+
+    server.use(
+      http.get(`${API_BASE}/auth/me`, () => HttpResponse.json(sessionWithoutCatalogRead.user)),
+      http.get(`${API_BASE}/schema-changes/summary`, () => {
+        summaryCalls += 1;
+        return HttpResponse.json({
+          unresolved_count: 7,
+          unresolved_breaking_count: 2,
+        });
+      }),
+      http.get(`${API_BASE}/schema-changes`, () => {
+        listCalls += 1;
+        return HttpResponse.json([]);
+      }),
+    );
+
+    render(<App initialScreen="security" initialSession={sessionWithoutCatalogRead} />);
+    await screen.findByRole('heading', { name: 'Audit Log', level: 1 });
+    expect(screen.queryByTestId('catalog-drift-badge')).not.toBeInTheDocument();
+    expect(summaryCalls).toBe(0);
+    expect(listCalls).toBe(0);
   });
 });
 

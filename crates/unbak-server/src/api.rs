@@ -74,19 +74,19 @@ use crate::models::{
     RevokeApiTokenResponse, RevokeSessionResponse, RevokeSessionsResponse,
     RevokeUserInvitationResponse, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, Run,
     RunListResponse, RunLogEntry, RunLogLevel, RunLogsResponse, RunPartition, RunStatus,
-    SchemaChange, SchemaChangeSeverity, SchemaChangeStatus, SecretRef, SeedSampleDatasetResponse,
-    SinkPolicyTablesEntry, SinkRecord, SourceSnapshot, StartPostJobRequest, StartRunRequest,
-    SystemStatusResponse, TestConnectionRequest, TestNotificationChannelDraftRequest,
-    TestNotificationChannelDraftResponse, TestSinkRequest, TestWorkspaceSmtpSettingsRequest,
-    TestWorkspaceSmtpSettingsResponse, TransformPresetExportBundle, TransformPresetRecord,
-    TransformPresetUsage, UnmaskSampleRequest, UnmaskSampleResponse,
-    UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
-    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePipelineTagRequest,
-    UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest, UpdateSinkRequest,
-    UpdateTransformPresetRequest, UpdateUserRequest, UpdateWorkspaceSmtpSettingsRequest,
-    UpsertDocRequest, UserProfile, ValidateInvitationResponse, ValidatePasswordResetResponse,
-    WorkerActivityKind, WorkerStatus, WorkspacePipelineHealthSummaryResponse,
-    WorkspaceSmtpSettings,
+    SchemaChange, SchemaChangeSeverity, SchemaChangeStatus, SchemaChangesSummary, SecretRef,
+    SeedSampleDatasetResponse, SinkPolicyTablesEntry, SinkRecord, SourceSnapshot,
+    StartPostJobRequest, StartRunRequest, SystemStatusResponse, TestConnectionRequest,
+    TestNotificationChannelDraftRequest, TestNotificationChannelDraftResponse, TestSinkRequest,
+    TestWorkspaceSmtpSettingsRequest, TestWorkspaceSmtpSettingsResponse,
+    TransformPresetExportBundle, TransformPresetRecord, TransformPresetUsage, UnmaskSampleRequest,
+    UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
+    UpdateNotificationChannelRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
+    UpdatePipelineTagRequest, UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest,
+    UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
+    UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UserProfile, ValidateInvitationResponse,
+    ValidatePasswordResetResponse, WorkerActivityKind, WorkerStatus,
+    WorkspacePipelineHealthSummaryResponse, WorkspaceSmtpSettings,
 };
 use crate::notifications::{
     NotificationDispatcherConfig, TransactionalEmailOutcome, build_invitation_email_content,
@@ -106,8 +106,8 @@ use crate::store::{
     AuditListParams, AuditSortOrder, ConnectionsOverviewParams, MAX_AUDIT_EXPORT_BYTES,
     MAX_AUDIT_EXPORT_LIMIT, MAX_RUN_LOG_BYTES_PER_RUN, MetadataStore, PipelineListParams,
     PipelineTimelineParams, RunListParams, RunLogListParams, SchemaChangeListParams,
-    SessionClientMetadata, extract_secret_target_binding, extract_tls_client_secret_id,
-    parse_ssh_tunnel_config, validate_password_strength,
+    SchemaChangesSummaryParams, SessionClientMetadata, extract_secret_target_binding,
+    extract_tls_client_secret_id, parse_ssh_tunnel_config, validate_password_strength,
 };
 
 const SESSION_TTL_HOURS: i64 = 12;
@@ -694,6 +694,10 @@ pub fn build_router(mut state: AppState) -> Router {
         )
         .route("/api/snapshots/{id}/catalog", get(get_catalog))
         .route("/api/schema-changes", get(list_schema_changes))
+        .route(
+            "/api/schema-changes/summary",
+            get(get_schema_changes_summary),
+        )
         .route(
             "/api/schema-changes/preview-draft",
             post(preview_schema_changes_for_draft),
@@ -2146,7 +2150,7 @@ async fn dispatch_and_wait_probe(
 
     let deadline = tokio::time::Instant::now() + state.probe_long_poll_timeout;
     let mut latest_job: Option<ProbeJob> = None;
-    loop {
+    'poll: loop {
         if let Ok(current) = state.store.get_probe_job(job_id).await {
             if matches!(
                 current.status,
@@ -2158,16 +2162,18 @@ async fn dispatch_and_wait_probe(
             latest_job = Some(current);
         }
 
-        let now = tokio::time::Instant::now();
-        if now >= deadline {
-            break;
-        }
-        let remaining = deadline.saturating_duration_since(now);
-        match tokio::time::timeout(remaining, notify_rx.recv()).await {
-            Ok(Ok(notified_id)) if notified_id == job_id => continue,
-            Ok(Ok(_)) => continue,
-            Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
-            Ok(Err(broadcast::error::RecvError::Closed)) | Err(_) => break,
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break 'poll;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            match tokio::time::timeout(remaining, notify_rx.recv()).await {
+                Ok(Ok(notified_id)) if notified_id == job_id => break,
+                Ok(Ok(_)) => continue,
+                Ok(Err(broadcast::error::RecvError::Lagged(_))) => break,
+                Ok(Err(broadcast::error::RecvError::Closed)) | Err(_) => break 'poll,
+            }
         }
     }
 
@@ -2925,6 +2931,27 @@ async fn list_schema_changes(
                 severity: query.severity,
                 limit: query.limit,
                 offset: query.offset,
+            })
+            .await?,
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+struct SchemaChangesSummaryQuery {
+    connection_id: Option<Uuid>,
+}
+
+async fn get_schema_changes_summary(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiQuery(query): ApiQuery<SchemaChangesSummaryQuery>,
+) -> Result<Json<SchemaChangesSummary>> {
+    user.require_permission(Permission::CatalogRead)?;
+    Ok(Json(
+        state
+            .store
+            .get_schema_changes_summary(SchemaChangesSummaryParams {
+                connection_id: query.connection_id,
             })
             .await?,
     ))
