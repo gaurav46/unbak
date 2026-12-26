@@ -4,7 +4,7 @@ import { delay, http, HttpResponse } from 'msw';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { API_BASE } from '../api/client';
 import * as apiHooks from '../api/hooks';
-import type { ClassificationSuggestion } from '../api/types';
+import type { ClassificationListResponse, ClassificationSuggestion } from '../api/types';
 import * as ProgressBarModule from '../components/ProgressBar';
 import * as SnapshotPickerModule from '../components/SnapshotPicker';
 import { emitSimulatedRemotePacket } from '../lib/realtime/mockRealtimeBus';
@@ -12,7 +12,29 @@ import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
 import * as ClassificationQueueScreenModule from './ClassificationQueueScreen';
 import { UNMASK_VISIBLE_MS } from './ClassificationQueueScreen';
-import * as filterModule from './classificationQueueFilters';
+
+function makeClassificationPage(
+  items: ClassificationSuggestion[],
+  overrides: Partial<ClassificationListResponse> = {},
+): ClassificationListResponse {
+  const limit = overrides.limit ?? Math.max(100, items.length);
+  const offset = overrides.offset ?? 0;
+  const total = overrides.total ?? items.length;
+  const snapshot_total = overrides.snapshot_total ?? total;
+  const tables = overrides.tables ?? [...new Set(items.map((item) => item.table_ref))].sort();
+  const has_reviewed = overrides.has_reviewed ?? items.some((item) => item.status !== 'pending');
+  const has_more = overrides.has_more ?? offset + items.length < total;
+  return {
+    items,
+    total,
+    snapshot_total,
+    has_reviewed,
+    tables,
+    limit,
+    offset,
+    has_more,
+  };
+}
 
 function makeSyntheticSuggestions(count: number): ClassificationSuggestion[] {
   return Array.from({ length: count }, (_, i) => ({
@@ -356,7 +378,7 @@ describe('ClassificationQueueScreen', () => {
     server.use(
       http.get(`${API_BASE}/snapshots/:id/classifications`, async () => {
         await new Promise((resolve) => setTimeout(resolve, 60));
-        return HttpResponse.json([]);
+        return HttpResponse.json(makeClassificationPage([]));
       }),
     );
 
@@ -667,23 +689,26 @@ describe('ClassificationQueueScreen', () => {
     // Serve a snapshot whose only suggestion belongs to public.claims (not dbo.Patients).
     server.use(
       http.get(`${API_BASE}/snapshots/${otherSnapshotOption.value}/classifications`, () =>
-        HttpResponse.json([
-          {
-            id: '00000000-0000-4000-8007-000000000099',
-            snapshot_id: otherSnapshotOption.value,
-            column_id: '00000000-0000-4000-8006-000000000099',
-            table_ref: 'public.claims',
-            column_name: 'claim_number',
-            suggested_label: 'pii',
-            recommended_action: 'tokenize_or_fake',
-            score: 0.94,
-            detector: 'regex.claim_id',
-            match_rate: 0.98,
-            status: 'pending',
-            masked_samples: ['CLM-****-12'],
-            approved_classification: null,
-          },
-        ]),
+        HttpResponse.json(
+          makeClassificationPage([
+            {
+              id: '00000000-0000-4000-8007-000000000099',
+              snapshot_id: otherSnapshotOption.value,
+              column_id: '00000000-0000-4000-8006-000000000099',
+              table_ref: 'public.claims',
+              column_name: 'claim_number',
+              suggested_label: 'pii',
+              recommended_action: 'tokenize_or_fake',
+              score: 0.94,
+              detector: 'regex.claim_id',
+              match_rate: 0.98,
+              status: 'pending',
+              masked_samples: ['CLM-****-12'],
+              evidence_hash: 'ev-claim-99',
+              approved_classification: null,
+            },
+          ]),
+        ),
       ),
     );
 
@@ -940,7 +965,9 @@ describe('ClassificationQueueScreen', () => {
     const unmaskSpy = vi.spyOn(apiHooks, 'useUnmaskSample');
     const items = makeSyntheticSuggestions(1000);
     server.use(
-      http.get(`${API_BASE}/snapshots/:id/classifications`, () => HttpResponse.json(items)),
+      http.get(`${API_BASE}/snapshots/:id/classifications`, () =>
+        HttpResponse.json(makeClassificationPage(items)),
+      ),
     );
 
     renderAppAs('alex.steward', 'classifications');
@@ -985,7 +1012,9 @@ describe('ClassificationQueueScreen', () => {
     const snapshotPickerSpy = vi.spyOn(SnapshotPickerModule, 'SnapshotPicker');
     const items = makeSyntheticSuggestions(500);
     server.use(
-      http.get(`${API_BASE}/snapshots/:id/classifications`, () => HttpResponse.json(items)),
+      http.get(`${API_BASE}/snapshots/:id/classifications`, () =>
+        HttpResponse.json(makeClassificationPage(items)),
+      ),
     );
 
     renderAppAs('alex.steward', 'classifications');
@@ -1036,35 +1065,53 @@ describe('ClassificationQueueScreen', () => {
     });
   });
 
-  it('invokes filterSuggestions once per filter change while still pruning hidden selections', async () => {
-    const filterSpy = vi.spyOn(filterModule, 'filterSuggestions');
-    renderAppAs('alex.steward', 'classifications');
+  it('queries the server once per filter change while still pruning hidden selections', async () => {
+    const requestedSearches: string[] = [];
+    const onRequest = ({ request }: { request: Request }) => {
+      const url = new URL(request.url);
+      if (url.pathname.endsWith('/classifications')) {
+        requestedSearches.push(url.searchParams.get('search') ?? '');
+      }
+    };
+    server.events.on('request:start', onRequest);
 
-    await screen.findByRole('article', {
-      name: /classification suggestion for dbo\.Patients\.ssn/i,
-    });
+    try {
+      renderAppAs('alex.steward', 'classifications');
 
-    // Select all 5 cards so applyFilterChange exercises selection pruning.
-    fireEvent.click(screen.getByRole('button', { name: /toggle select all/i }));
-    expect(screen.getByRole('button', { name: /accept selected \(5\)/i })).toBeEnabled();
+      await screen.findByRole('article', {
+        name: /classification suggestion for dbo\.Patients\.ssn/i,
+      });
 
-    filterSpy.mockClear();
-    const searchInput = screen.getByLabelText(/filter suggestions by table or column/i);
-    fireEvent.change(searchInput, { target: { value: 'ssn' } });
+      // Select all 5 cards so applyFilterChange exercises selection pruning.
+      fireEvent.click(screen.getByRole('button', { name: /toggle select all/i }));
+      expect(screen.getByRole('button', { name: /accept selected \(5\)/i })).toBeEnabled();
 
-    expect(filterSpy).toHaveBeenCalledTimes(1);
-    expect(screen.getByRole('button', { name: /accept selected \(1\)/i })).toBeEnabled();
+      requestedSearches.length = 0;
+      const searchInput = screen.getByLabelText(/filter suggestions by table or column/i);
+      fireEvent.change(searchInput, { target: { value: 'ssn' } });
 
-    filterSpy.mockClear();
-    fireEvent.change(searchInput, { target: { value: 'no_match_column' } });
-    expect(filterSpy).toHaveBeenCalledTimes(1);
-    expect(screen.getByRole('button', { name: /accept selected \(0\)/i })).toBeDisabled();
+      await waitFor(() => {
+        expect(requestedSearches).toEqual(['ssn']);
+        expect(screen.getByRole('button', { name: /accept selected \(1\)/i })).toBeEnabled();
+      });
+
+      requestedSearches.length = 0;
+      fireEvent.change(searchInput, { target: { value: 'no_match_column' } });
+      await waitFor(() => {
+        expect(requestedSearches).toEqual(['no_match_column']);
+        expect(screen.getByRole('button', { name: /accept selected \(0\)/i })).toBeDisabled();
+      });
+    } finally {
+      server.events.removeListener('request:start', onRequest);
+    }
   });
 
   it('preserves unmasked samples and auto re-mask timer across scroll virtualization', async () => {
     const items = makeSyntheticSuggestions(100);
     server.use(
-      http.get(`${API_BASE}/snapshots/:id/classifications`, () => HttpResponse.json(items)),
+      http.get(`${API_BASE}/snapshots/:id/classifications`, () =>
+        HttpResponse.json(makeClassificationPage(items)),
+      ),
       http.post(`${API_BASE}/samples/:id/unmask`, () =>
         HttpResponse.json({
           unmasked_samples: ['SYNTH-UNMASKED-0000'],
@@ -1214,7 +1261,9 @@ describe('ClassificationQueueScreen', () => {
     const items = makeSyntheticSuggestions(80);
     const failedTarget = items[60]!;
     server.use(
-      http.get(`${API_BASE}/snapshots/:id/classifications`, () => HttpResponse.json(items)),
+      http.get(`${API_BASE}/snapshots/:id/classifications`, () =>
+        HttpResponse.json(makeClassificationPage(items)),
+      ),
       http.post(`${API_BASE}/classifications/:id/review`, ({ params }) => {
         const id = String(params.id);
         if (id === failedTarget.id) {
@@ -1291,7 +1340,9 @@ describe('ClassificationQueueScreen', () => {
       releaseFirst = resolve;
     });
     server.use(
-      http.get(`${API_BASE}/snapshots/:id/classifications`, () => HttpResponse.json(items)),
+      http.get(`${API_BASE}/snapshots/:id/classifications`, () =>
+        HttpResponse.json(makeClassificationPage(items)),
+      ),
       http.post(`${API_BASE}/samples/:id/unmask`, async ({ params }) => {
         const id = String(params.id);
         if (id === firstId) await firstGate;
@@ -1764,7 +1815,7 @@ describe('ClassificationQueueScreen', () => {
       http.get(`${API_BASE}/snapshots/snap-one-hop/classifications`, async () => {
         classificationsStartedBeforeSnapshotsResolved = !snapshotsResolved;
         await delay(60);
-        return HttpResponse.json(items);
+        return HttpResponse.json(makeClassificationPage(items));
       }),
     );
 
@@ -1795,7 +1846,9 @@ describe('ClassificationQueueScreen', () => {
     }));
 
     server.use(
-      http.get(`${API_BASE}/snapshots/:snapshotId/classifications`, () => HttpResponse.json(items)),
+      http.get(`${API_BASE}/snapshots/:snapshotId/classifications`, () =>
+        HttpResponse.json(makeClassificationPage(items)),
+      ),
       http.post(`${API_BASE}/classifications/:id/review`, () =>
         HttpResponse.json({ error: 'Review service unavailable' }, { status: 503 }),
       ),
@@ -1952,7 +2005,7 @@ describe('ClassificationQueueScreen', () => {
     };
     server.use(
       http.get(`${API_BASE}/snapshots/:snapshotId/classifications`, () =>
-        HttpResponse.json([emptySampleItem]),
+        HttpResponse.json(makeClassificationPage([emptySampleItem])),
       ),
     );
 
@@ -2043,7 +2096,7 @@ describe('ClassificationQueueScreen', () => {
     });
     const announcer = screen.getByTestId('live-announcer');
 
-    vi.useFakeTimers({ shouldAdvanceTime: false });
+    vi.useFakeTimers({ shouldAdvanceTime: false, toFake: ['setTimeout', 'clearTimeout'] });
 
     // Initial mount does not emit an unsolicited filter count announcement.
     act(() => {
@@ -2051,9 +2104,19 @@ describe('ClassificationQueueScreen', () => {
     });
     expect(announcer).toHaveTextContent('');
 
+    const flushServerFilter = async () => {
+      for (let i = 0; i < 5; i += 1) {
+        await act(async () => {
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          await vi.advanceTimersByTimeAsync(0);
+        });
+      }
+    };
+
     // Status filter -> zero-match announcement after 300 ms debounce.
     const statusGroup = screen.getByRole('group', { name: /filter by status/i });
     fireEvent.click(within(statusGroup).getByRole('button', { name: /^rejected$/i }));
+    await flushServerFilter();
     act(() => {
       vi.advanceTimersByTime(200);
     });
@@ -2068,6 +2131,7 @@ describe('ClassificationQueueScreen', () => {
     // Clear filters -> announces restored count.
     const filterRegion = screen.getByRole('region', { name: /filter classification suggestions/i });
     fireEvent.click(within(filterRegion).getByRole('button', { name: /clear filters/i }));
+    await flushServerFilter();
     act(() => {
       vi.advanceTimersByTime(300);
     });
@@ -2076,10 +2140,12 @@ describe('ClassificationQueueScreen', () => {
     // Search filter -> debounced match count.
     const searchInput = screen.getByLabelText(/filter suggestions by table or column/i);
     fireEvent.change(searchInput, { target: { value: 's' } });
+    await flushServerFilter();
     act(() => {
       vi.advanceTimersByTime(150);
     });
     fireEvent.change(searchInput, { target: { value: 'ssn' } });
+    await flushServerFilter();
     act(() => {
       vi.advanceTimersByTime(200);
     });
@@ -2091,9 +2157,10 @@ describe('ClassificationQueueScreen', () => {
     expect(announcer).toHaveTextContent('Showing 1 of 5 suggestions.');
 
     // Clear search, then filter by table, label, and minimum score.
-    fireEvent.change(searchInput, { target: { value: '' } });
     const tableSelect = screen.getByLabelText(/filter by table/i);
+    fireEvent.change(searchInput, { target: { value: '' } });
     fireEvent.change(tableSelect, { target: { value: 'dbo.Patients' } });
+    await flushServerFilter();
     act(() => {
       vi.advanceTimersByTime(300);
     });
@@ -2101,6 +2168,7 @@ describe('ClassificationQueueScreen', () => {
 
     const labelSelect = screen.getByLabelText(/filter by classification label/i);
     fireEvent.change(labelSelect, { target: { value: 'phi.direct' } });
+    await flushServerFilter();
     act(() => {
       vi.advanceTimersByTime(300);
     });
@@ -2108,6 +2176,7 @@ describe('ClassificationQueueScreen', () => {
 
     const minScoreSelect = screen.getByLabelText(/minimum confidence score/i);
     fireEvent.change(minScoreSelect, { target: { value: '95' } });
+    await flushServerFilter();
     act(() => {
       vi.advanceTimersByTime(300);
     });
@@ -2119,6 +2188,7 @@ describe('ClassificationQueueScreen', () => {
     // is not overwritten 300 ms later by a filter announcement.
     fireEvent.click(within(filterRegion).getByRole('button', { name: /clear filters/i }));
     fireEvent.click(within(statusGroup).getByRole('button', { name: /^pending$/i }));
+    await flushServerFilter();
     act(() => {
       vi.advanceTimersByTime(300);
     });
@@ -2301,7 +2371,7 @@ describe('ClassificationQueueScreen', () => {
       }),
       http.get(`${API_BASE}/snapshots/:id/classifications`, () => {
         classificationsFetchCount += 1;
-        return HttpResponse.json(makeSyntheticSuggestions(2));
+        return HttpResponse.json(makeClassificationPage(makeSyntheticSuggestions(2)));
       }),
     );
 
@@ -2615,7 +2685,9 @@ describe('ClassificationQueueScreen', () => {
         return HttpResponse.json(list);
       }),
       http.get(`${API_BASE}/snapshots/:id/classifications`, ({ params }) =>
-        HttpResponse.json(params.id === newSnapId ? newSuggestions : oldSuggestions),
+        HttpResponse.json(
+          makeClassificationPage(params.id === newSnapId ? newSuggestions : oldSuggestions),
+        ),
       ),
       http.get(`${API_BASE}/connections/:id/discovery-jobs`, ({ params }) => {
         if (jobStatus === 'none') return HttpResponse.json([]);
@@ -2778,13 +2850,15 @@ describe('ClassificationQueueScreen', () => {
       }),
       http.get(`${API_BASE}/snapshots/:id/classifications`, ({ params }) =>
         HttpResponse.json(
-          makeSyntheticSuggestions(1).map((item) => ({
-            ...item,
-            id: `sug-${String(params.id)}`,
-            snapshot_id: String(params.id),
-            table_ref: params.id === snap2 ? 'dbo.Claims' : 'dbo.Patients',
-            column_name: params.id === snap2 ? 'claim_code' : 'patient_ssn',
-          })),
+          makeClassificationPage(
+            makeSyntheticSuggestions(1).map((item) => ({
+              ...item,
+              id: `sug-${String(params.id)}`,
+              snapshot_id: String(params.id),
+              table_ref: params.id === snap2 ? 'dbo.Claims' : 'dbo.Patients',
+              column_name: params.id === snap2 ? 'claim_code' : 'patient_ssn',
+            })),
+          ),
         ),
       ),
       http.get(`${API_BASE}/connections/:id/discovery-jobs`, ({ params }) => {
@@ -3310,5 +3384,88 @@ describe('ClassificationQueueScreen', () => {
     });
     expect(rulesHeading).toHaveFocus();
     releaseDiscover();
+  });
+
+  it('patches classification status and filtered counts in place after review with zero follow-up GET /classifications requests', async () => {
+    const user = userEvent.setup();
+    let getClassificationsCount = 0;
+    const onRequest = ({ request }: { request: Request }) => {
+      const url = new URL(request.url);
+      if (request.method === 'GET' && url.pathname.endsWith('/classifications')) {
+        getClassificationsCount += 1;
+      }
+    };
+    server.events.on('request:start', onRequest);
+
+    try {
+      renderAppAs('alex.steward', 'classifications');
+
+      const ssnCard = await screen.findByRole('article', {
+        name: /classification suggestion for dbo\.Patients\.ssn/i,
+      });
+      expect(getClassificationsCount).toBe(1);
+
+      await user.click(within(ssnCard).getByRole('button', { name: /^accept$/i }));
+      expect(await within(ssnCard).findByText('accepted')).toBeInTheDocument();
+      // Zero follow-up GET /api/snapshots/{id}/classifications requests after review.
+      expect(getClassificationsCount).toBe(1);
+    } finally {
+      server.events.removeListener('request:start', onRequest);
+    }
+  });
+
+  it('loads additional classification pages via Load more suggestions without duplicating earlier pages', async () => {
+    const user = userEvent.setup();
+    const allItems = makeSyntheticSuggestions(6);
+    const requestedOffsets: number[] = [];
+
+    server.use(
+      http.get(`${API_BASE}/snapshots/:id/classifications`, ({ request }) => {
+        const url = new URL(request.url);
+        const offset = Number(url.searchParams.get('offset') ?? '0');
+        requestedOffsets.push(offset);
+        const pageSize = 4;
+        const pageItems = allItems.slice(offset, offset + pageSize);
+        return HttpResponse.json(
+          makeClassificationPage(pageItems, {
+            limit: pageSize,
+            offset,
+            total: allItems.length,
+            snapshot_total: allItems.length,
+            tables: [...new Set(allItems.map((i) => i.table_ref))].sort(),
+            has_more: offset + pageItems.length < allItems.length,
+          }),
+        );
+      }),
+    );
+
+    renderAppAs('alex.steward', 'classifications');
+
+    await screen.findByRole('article', {
+      name: /classification suggestion for dbo\.Table_00\.col_0000/i,
+    });
+    expect(screen.getByTestId('classification-match-count')).toHaveTextContent(
+      /showing 4 of 6 suggestions/i,
+    );
+
+    const loadMoreBtn = screen.getByRole('button', {
+      name: /load more suggestions \(2 remaining\)/i,
+    });
+    await user.click(loadMoreBtn);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('classification-match-count')).toHaveTextContent(
+        /showing 6 of 6 suggestions/i,
+      );
+    });
+    expect(requestedOffsets).toEqual([0, 4]);
+    expect(
+      screen.queryByRole('button', { name: /load more suggestions/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByRole('article', {
+        name: /classification suggestion for dbo\.Table_05\.col_0005/i,
+      }),
+    ).toBeInTheDocument();
   });
 });

@@ -503,19 +503,12 @@ const ICON_ONLY_BUTTON_SIZES: Record<ButtonSize, string> = {
   lg: 'h-10 w-10 p-0 text-sm',
 };
 
-type OutlinedButtonTone = 'neutral' | 'primary' | 'warning' | 'danger';
-
-export interface OutlinedButtonProps extends ComponentPropsWithRef<'button'> {
-  tone?: OutlinedButtonTone;
-  /** Standard Material 3 button size token (`'sm'`, `'md'`, `'lg'`). Defaults to `'md'`. */
-  size?: ButtonSize;
-  /** Renders a circular icon-only pill with equal width/height and zero padding. */
-  iconOnly?: boolean;
-  /** True while the mutation or async action triggered by this button is in flight. */
+interface SoftDisableProps {
+  /** True while the mutation or async action triggered by this control is in flight. */
   pending?: boolean;
   /**
-   * When `true` (default), keeps the button focusable while `pending` (using `aria-disabled="true"`
-   * instead of native `disabled`) so activating the button does not drop keyboard focus.
+   * When `true` (default), keeps the control focusable while `pending` (using `aria-disabled="true"`
+   * instead of native `disabled`) so activating the control does not drop keyboard focus.
    * Pass `false` to opt into native `disabled` while pending.
    */
   preserveFocusWhenPending?: boolean;
@@ -523,24 +516,12 @@ export interface OutlinedButtonProps extends ComponentPropsWithRef<'button'> {
   disabledReason?: string;
 }
 
-const OUTLINED_BUTTON_TONES: Record<OutlinedButtonTone, string> = {
-  neutral: 'border border-outline bg-white text-slate-700 hover:bg-slate-50',
-  primary: 'border border-primary bg-white text-indigo-700 hover:bg-indigo-50',
-  warning: 'border border-amber-600 bg-white text-amber-900 hover:bg-amber-100',
-  danger: 'border border-rose-600 bg-white text-rose-700 hover:bg-rose-50',
-};
+const SOFT_DISABLE_CLASSES =
+  'disabled:cursor-not-allowed disabled:opacity-50 aria-disabled:cursor-not-allowed aria-disabled:opacity-50';
 
-/**
- * Shared outlined `<button>` with canonical Material 3 pill (`rounded-full`) shape, typed `size`,
- * `font-medium` weight, and a >= 3:1 contrast border in light and dark themes.
- * Defaults to `type="button"`, preserves keyboard focus while `pending` by default
- * (`aria-disabled="true"` + `aria-busy="true"`), and preserves the global 2px `--md-primary`
- * `:focus-visible` ring.
- */
-export function OutlinedButton({
-  tone = 'neutral',
-  size = 'md',
-  iconOnly = false,
+type SoftDisabledButtonProps = ComponentPropsWithRef<'button'> & SoftDisableProps;
+
+function SoftDisabledButton({
   type = 'button',
   pending = false,
   preserveFocusWhenPending = true,
@@ -553,7 +534,7 @@ export function OutlinedButton({
   onClick,
   className,
   ...props
-}: OutlinedButtonProps) {
+}: SoftDisabledButtonProps) {
   const reasonId = useId();
   const isSoftDisabled = Boolean(preserveFocusWhenPending && pending && !disabled);
   const isNativeDisabled = Boolean(disabled || (pending && !preserveFocusWhenPending));
@@ -581,12 +562,7 @@ export function OutlinedButton({
         onClick={onClick || isSoftDisabled ? handleClick : undefined}
         title={showReason ? (title ?? disabledReason) : title}
         aria-describedby={describedBy}
-        className={cx(
-          'inline-flex items-center justify-center gap-1.5 rounded-full font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 aria-disabled:cursor-not-allowed aria-disabled:opacity-50',
-          OUTLINED_BUTTON_TONES[tone],
-          iconOnly ? ICON_ONLY_BUTTON_SIZES[size] : BUTTON_SIZES[size],
-          className,
-        )}
+        className={cx(SOFT_DISABLE_CLASSES, className)}
       />
       {showReason && (
         <span id={reasonId} className="sr-only">
@@ -594,6 +570,50 @@ export function OutlinedButton({
         </span>
       )}
     </>
+  );
+}
+
+type OutlinedButtonTone = 'neutral' | 'primary' | 'warning' | 'danger';
+
+export interface OutlinedButtonProps extends ComponentPropsWithRef<'button'>, SoftDisableProps {
+  tone?: OutlinedButtonTone;
+  /** Standard Material 3 button size token (`'sm'`, `'md'`, `'lg'`). Defaults to `'md'`. */
+  size?: ButtonSize;
+  /** Renders a circular icon-only pill with equal width/height and zero padding. */
+  iconOnly?: boolean;
+}
+
+const OUTLINED_BUTTON_TONES: Record<OutlinedButtonTone, string> = {
+  neutral: 'border border-outline bg-white text-slate-700 hover:bg-slate-50',
+  primary: 'border border-primary bg-white text-indigo-700 hover:bg-indigo-50',
+  warning: 'border border-amber-600 bg-white text-amber-900 hover:bg-amber-100',
+  danger: 'border border-rose-600 bg-white text-rose-700 hover:bg-rose-50',
+};
+
+/**
+ * Shared outlined `<button>` with canonical Material 3 pill (`rounded-full`) shape, typed `size`,
+ * `font-medium` weight, and a >= 3:1 contrast border in light and dark themes.
+ * Defaults to `type="button"`, preserves keyboard focus while `pending` by default
+ * (`aria-disabled="true"` + `aria-busy="true"`), and preserves the global 2px `--md-primary`
+ * `:focus-visible` ring.
+ */
+export function OutlinedButton({
+  tone = 'neutral',
+  size = 'md',
+  iconOnly = false,
+  className,
+  ...props
+}: OutlinedButtonProps) {
+  return (
+    <SoftDisabledButton
+      {...props}
+      className={cx(
+        'inline-flex items-center justify-center gap-1.5 rounded-full font-medium transition-colors',
+        OUTLINED_BUTTON_TONES[tone],
+        iconOnly ? ICON_ONLY_BUTTON_SIZES[size] : BUTTON_SIZES[size],
+        className,
+      )}
+    />
   );
 }
 
@@ -716,27 +736,17 @@ type ActionButtonTone =
   | 'soft-success'
   | 'soft-danger';
 
-export interface ActionButtonProps extends ComponentPropsWithRef<'button'> {
+export interface ActionButtonProps extends ComponentPropsWithRef<'button'>, SoftDisableProps {
   /** Visual tone for the action button. Defaults to `'primary'`. */
   tone?: ActionButtonTone;
   /** Standard Material 3 button size token (`'sm'`, `'md'`, `'lg'`). Defaults to `'md'`. */
   size?: ButtonSize;
   /** Renders a circular icon-only pill with equal width/height and zero padding. */
   iconOnly?: boolean;
-  /** True while the mutation or async action triggered by this button is in flight. */
-  pending?: boolean;
-  /**
-   * When `true` (default), keeps the button focusable while `pending` (using `aria-disabled="true"`
-   * instead of native `disabled`) so activating the button does not drop keyboard focus.
-   * Pass `false` to opt into native `disabled` while pending.
-   */
-  preserveFocusWhenPending?: boolean;
   /** Replacement label shown alongside the spinner while `pending` is true. */
   pendingLabel?: string;
   /** Optional leading icon rendered when not pending. */
   icon?: ReactNode;
-  /** Plain-language explanation surfaced via `title` and `aria-describedby` when disabled. */
-  disabledReason?: string;
 }
 
 const ACTION_BUTTON_TONES: Record<ActionButtonTone, string> = {
@@ -760,92 +770,44 @@ export function ActionButton({
   tone = 'primary',
   size = 'md',
   iconOnly = false,
-  type = 'button',
   pending = false,
-  preserveFocusWhenPending = true,
   pendingLabel,
   icon,
-  disabled,
-  disabledReason,
-  title,
-  'aria-describedby': ariaDescribedBy,
-  'aria-disabled': ariaDisabledProp,
-  'aria-busy': ariaBusyProp,
-  onClick,
   children,
   className,
   ...props
 }: ActionButtonProps) {
-  const reasonId = useId();
-  const isSoftDisabled = Boolean(preserveFocusWhenPending && pending && !disabled);
-  const isNativeDisabled = Boolean(disabled || (pending && !preserveFocusWhenPending));
-  const showReason = Boolean(disabled && disabledReason);
-  const describedBy = showReason
-    ? [ariaDescribedBy, reasonId].filter(Boolean).join(' ')
-    : ariaDescribedBy;
-
-  const handleClick: ComponentPropsWithRef<'button'>['onClick'] = (event) => {
-    if (isSoftDisabled) {
-      event.preventDefault();
-      return;
-    }
-    onClick?.(event);
-  };
-
   return (
-    <>
-      <button
-        {...props}
-        type={type}
-        disabled={isNativeDisabled}
-        aria-disabled={isSoftDisabled ? true : ariaDisabledProp}
-        aria-busy={pending ? true : ariaBusyProp}
-        onClick={onClick || isSoftDisabled ? handleClick : undefined}
-        title={showReason ? (title ?? disabledReason) : title}
-        aria-describedby={describedBy}
-        className={cx(
-          'inline-flex items-center justify-center gap-1.5 rounded-full font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 aria-disabled:cursor-not-allowed aria-disabled:opacity-50',
-          ACTION_BUTTON_TONES[tone],
-          iconOnly ? ICON_ONLY_BUTTON_SIZES[size] : BUTTON_SIZES[size],
-          className,
-        )}
-      >
-        {pending ? (
-          <LoaderCircle className="h-3.5 w-3.5 animate-spin shrink-0" aria-hidden="true" />
-        ) : (
-          icon
-        )}
-        <span>{pending && pendingLabel ? pendingLabel : children}</span>
-      </button>
-      {showReason && (
-        <span id={reasonId} className="sr-only">
-          {disabledReason}
-        </span>
+    <SoftDisabledButton
+      {...props}
+      pending={pending}
+      className={cx(
+        'inline-flex items-center justify-center gap-1.5 rounded-full font-medium transition-colors',
+        ACTION_BUTTON_TONES[tone],
+        iconOnly ? ICON_ONLY_BUTTON_SIZES[size] : BUTTON_SIZES[size],
+        className,
       )}
-    </>
+    >
+      {pending ? (
+        <LoaderCircle className="h-3.5 w-3.5 animate-spin shrink-0" aria-hidden="true" />
+      ) : (
+        icon
+      )}
+      <span>{pending && pendingLabel ? pendingLabel : children}</span>
+    </SoftDisabledButton>
   );
 }
 
 type SwitchSize = 'sm' | 'md';
 
-export interface SwitchProps extends Omit<
-  ComponentPropsWithRef<'button'>,
-  'type' | 'role' | 'aria-checked' | 'children'
-> {
+export interface SwitchProps
+  extends
+    Omit<ComponentPropsWithRef<'button'>, 'type' | 'role' | 'aria-checked' | 'children'>,
+    SoftDisableProps {
   /** Current toggle state, reflected in `aria-checked` and track/thumb styling. */
   checked: boolean;
   /** Visual size preset: `'sm'` (`h-5 w-9`) or `'md'` (`h-6 w-11`). Defaults to `'md'`. */
   size?: SwitchSize;
-  /** True while the toggle mutation triggered by this switch is in flight. */
-  pending?: boolean;
-  /**
-   * When `true` (default), keeps the switch focusable while `pending` (using `aria-disabled="true"`
-   * instead of native `disabled`) so activating the switch does not drop keyboard focus.
-   * Pass `false` to opt into native `disabled` while pending.
-   */
-  preserveFocusWhenPending?: boolean;
-  /** Plain-language explanation surfaced via `title` and `aria-describedby` when disabled. */
-  disabledReason?: string;
 }
 
 const SWITCH_SIZES: Record<
@@ -871,75 +833,33 @@ const SWITCH_SIZES: Record<
  * non-text contrast for both track boundaries and thumb indicators in light and dark themes
  * (WCAG 2.2 SC 1.4.11, Technique G209). Preserves the global 2px `--md-primary` `:focus-visible` ring.
  */
-export function Switch({
-  checked,
-  size = 'md',
-  pending = false,
-  preserveFocusWhenPending = true,
-  disabled,
-  disabledReason,
-  title,
-  'aria-describedby': ariaDescribedBy,
-  'aria-disabled': ariaDisabledProp,
-  'aria-busy': ariaBusyProp,
-  onClick,
-  className,
-  ...props
-}: SwitchProps) {
-  const reasonId = useId();
-  const isSoftDisabled = Boolean(preserveFocusWhenPending && pending && !disabled);
-  const isNativeDisabled = Boolean(disabled || (pending && !preserveFocusWhenPending));
-  const showReason = Boolean(disabled && disabledReason);
-  const describedBy = showReason
-    ? [ariaDescribedBy, reasonId].filter(Boolean).join(' ')
-    : ariaDescribedBy;
+export function Switch({ checked, size = 'md', className, ...props }: SwitchProps) {
   const sizeStyles = SWITCH_SIZES[size];
 
-  const handleClick: ComponentPropsWithRef<'button'>['onClick'] = (event) => {
-    if (isSoftDisabled) {
-      event.preventDefault();
-      return;
-    }
-    onClick?.(event);
-  };
-
   return (
-    <>
-      <button
-        {...props}
-        type="button"
-        role="switch"
-        aria-checked={checked}
-        disabled={isNativeDisabled}
-        aria-disabled={isSoftDisabled ? true : ariaDisabledProp}
-        aria-busy={pending ? true : ariaBusyProp}
-        onClick={onClick || isSoftDisabled ? handleClick : undefined}
-        title={showReason ? (title ?? disabledReason) : title}
-        aria-describedby={describedBy}
-        className={cx(
-          'relative inline-flex shrink-0 cursor-pointer items-center rounded-full border-2 transition-colors disabled:cursor-not-allowed disabled:opacity-50 aria-disabled:cursor-not-allowed aria-disabled:opacity-50',
-          sizeStyles.track,
-          checked ? 'border-primary bg-primary' : 'border-outline bg-surface-container-high',
-          className,
-        )}
-      >
-        <span
-          aria-hidden="true"
-          className={cx(
-            'pointer-events-none inline-block transform rounded-full transition-transform',
-            sizeStyles.thumb,
-            checked
-              ? cx('bg-on-primary', sizeStyles.thumbChecked)
-              : cx('bg-outline', sizeStyles.thumbUnchecked),
-          )}
-        />
-      </button>
-      {showReason && (
-        <span id={reasonId} className="sr-only">
-          {disabledReason}
-        </span>
+    <SoftDisabledButton
+      {...props}
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      className={cx(
+        'relative inline-flex shrink-0 cursor-pointer items-center rounded-full border-2 transition-colors',
+        sizeStyles.track,
+        checked ? 'border-primary bg-primary' : 'border-outline bg-surface-container-high',
+        className,
       )}
-    </>
+    >
+      <span
+        aria-hidden="true"
+        className={cx(
+          'pointer-events-none inline-block transform rounded-full transition-transform',
+          sizeStyles.thumb,
+          checked
+            ? cx('bg-on-primary', sizeStyles.thumbChecked)
+            : cx('bg-outline', sizeStyles.thumbUnchecked),
+        )}
+      />
+    </SoftDisabledButton>
   );
 }
 

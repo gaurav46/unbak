@@ -59,6 +59,7 @@ export type ClassificationRulePackRecord = Schemas['ClassificationRulePackRecord
 export type CreateClassificationRulePackRequest = Schemas['CreateClassificationRulePackRequest'];
 export type UpdateClassificationRulePackRequest = Schemas['UpdateClassificationRulePackRequest'];
 export type ClassificationSuggestion = Schemas['ClassificationSuggestion'];
+export type ClassificationListResponse = Schemas['ClassificationListResponse'];
 export type SuggestionStatus = Schemas['SuggestionStatus'];
 export type ReviewDecision = Schemas['ReviewDecision'];
 export type ReviewClassificationRequest = Schemas['ReviewClassificationRequest'];

@@ -98,7 +98,6 @@ import { restoreFocusOrFallback, useDismissFocusRestore } from '../lib/useDismis
 import { useLiveClock } from '../lib/useLiveClock';
 import { observeElementRectWithFallback } from '../lib/virtualizer';
 import {
-  filterSuggestions,
   matchesSuggestionFilters,
   type QueueFilters,
   type StatusFilter,
@@ -505,7 +504,6 @@ export function ClassificationQueueScreen({
     trackedScan?.action === 'cancel';
   const showDiscoveryQueryError = Boolean(activeConnectionId) && Boolean(discoveryJobsQuery.error);
 
-  const suggestionsQuery = useClassifications(canReadCatalog ? selection.snapshotId : null);
   // `mutateAsync` settles once per call; per-call `mutate(vars, { onSuccess, onSettled })`
   // callbacks only fire for the latest call on a shared observer and drop earlier results.
   const { mutateAsync: reviewMutateAsync } = useReviewClassifications(selection.snapshotId);
@@ -684,11 +682,22 @@ export function ClassificationQueueScreen({
     failedReviewsById: EMPTY_FAILED_REVIEWS,
   });
 
-  const allSuggestions = useMemo(() => suggestionsQuery.data ?? [], [suggestionsQuery.data]);
-  const hasReviewedClassifications = useMemo(
-    () => allSuggestions.some((s) => s.status !== 'pending'),
-    [allSuggestions],
+  const suggestionsQuery = useClassifications(canReadCatalog ? selection.snapshotId : null, {
+    status: statusFilter === 'all' ? undefined : statusFilter,
+    table_ref: tableFilter || undefined,
+    label: labelFilter || undefined,
+    min_score: minScore > 0 ? minScore : undefined,
+    search: searchText.trim() || undefined,
+  });
+
+  const firstPage = suggestionsQuery.data?.pages[0];
+  const suggestions = useMemo(
+    () => suggestionsQuery.data?.pages.flatMap((page) => page.items) ?? [],
+    [suggestionsQuery.data],
   );
+  const totalMatching = firstPage?.total ?? suggestions.length;
+  const snapshotTotal = firstPage?.snapshot_total ?? suggestions.length;
+  const hasReviewedClassifications = firstPage?.has_reviewed ?? false;
   const governanceReadiness = useGovernanceStageReadiness({
     enabled: canReadCatalog,
     hasReviewedClassifications,
@@ -697,28 +706,13 @@ export function ClassificationQueueScreen({
 
   const suggestionsById = useMemo(() => {
     const map = new Map<string, ClassificationSuggestion>();
-    for (const s of allSuggestions) map.set(s.id, s);
+    for (const s of suggestions) map.set(s.id, s);
     return map;
-  }, [allSuggestions]);
+  }, [suggestions]);
 
-  const tableOptions = useMemo(
-    () => [...new Set(allSuggestions.map((s) => s.table_ref))].sort(),
-    [allSuggestions],
-  );
+  const tableOptions = useMemo(() => firstPage?.tables ?? [], [firstPage?.tables]);
 
   const hasUnmatchedTableFilter = tableFilter !== '' && !tableOptions.includes(tableFilter);
-
-  const suggestions = useMemo(
-    () =>
-      filterSuggestions(allSuggestions, {
-        statusFilter,
-        searchText,
-        tableFilter,
-        labelFilter,
-        minScore,
-      }),
-    [allSuggestions, statusFilter, searchText, tableFilter, labelFilter, minScore],
-  );
 
   const visibleIdSet = useMemo(() => new Set(suggestions.map((s) => s.id)), [suggestions]);
 
@@ -932,12 +926,33 @@ export function ClassificationQueueScreen({
   useEffect(() => {
     const prev = prevFilterAnnounceRef.current;
     const snapshotChanged = prev.snapshotId !== selection.snapshotId;
+    if (snapshotChanged) {
+      prevFilterAnnounceRef.current = {
+        snapshotId: selection.snapshotId,
+        statusFilter,
+        searchText,
+        tableFilter,
+        labelFilter,
+        minScore,
+      };
+      return;
+    }
+
     const filtersChanged =
       prev.statusFilter !== statusFilter ||
       prev.searchText !== searchText ||
       prev.tableFilter !== tableFilter ||
       prev.labelFilter !== labelFilter ||
       prev.minScore !== minScore;
+
+    if (!filtersChanged) return;
+    if (
+      activeTab !== 'queue' ||
+      !suggestionsQuery.isSuccess ||
+      suggestionsQuery.isPlaceholderData
+    ) {
+      return;
+    }
 
     prevFilterAnnounceRef.current = {
       snapshotId: selection.snapshotId,
@@ -948,14 +963,11 @@ export function ClassificationQueueScreen({
       minScore,
     };
 
-    if (snapshotChanged || !filtersChanged) return;
-    if (activeTab !== 'queue' || !suggestionsQuery.isSuccess) return;
-
-    const noun = allSuggestions.length === 1 ? 'suggestion' : 'suggestions';
+    const noun = snapshotTotal === 1 ? 'suggestion' : 'suggestions';
     const message =
-      suggestions.length === 0
-        ? `No suggestions match the current filters. Showing 0 of ${allSuggestions.length} ${noun}.`
-        : `Showing ${suggestions.length} of ${allSuggestions.length} ${noun}.`;
+      totalMatching === 0
+        ? `No suggestions match the current filters. Showing 0 of ${snapshotTotal} ${noun}.`
+        : `Showing ${totalMatching} of ${snapshotTotal} ${noun}.`;
 
     const timer = window.setTimeout(() => {
       announce(message);
@@ -963,16 +975,17 @@ export function ClassificationQueueScreen({
     return () => window.clearTimeout(timer);
   }, [
     activeTab,
-    allSuggestions.length,
     announce,
     labelFilter,
     minScore,
     searchText,
     selection.snapshotId,
+    snapshotTotal,
     statusFilter,
-    suggestions.length,
+    suggestionsQuery.isPlaceholderData,
     suggestionsQuery.isSuccess,
     tableFilter,
+    totalMatching,
   ]);
 
   const applyFilterChange = (nextPatch: Partial<QueueFilters>) => {
@@ -1763,8 +1776,11 @@ export function ClassificationQueueScreen({
                       className="text-xs text-slate-600"
                       data-testid="classification-match-count"
                     >
-                      Showing {suggestions.length} of {allSuggestions.length}{' '}
-                      {allSuggestions.length === 1 ? 'suggestion' : 'suggestions'}
+                      {suggestions.length < totalMatching
+                        ? totalMatching === snapshotTotal
+                          ? `Showing ${suggestions.length} of ${snapshotTotal} ${snapshotTotal === 1 ? 'suggestion' : 'suggestions'}`
+                          : `Showing ${suggestions.length} of ${totalMatching} matching (${snapshotTotal} total)`
+                        : `Showing ${totalMatching} of ${snapshotTotal} ${snapshotTotal === 1 ? 'suggestion' : 'suggestions'}`}
                     </span>
                   </div>
                 </div>
@@ -1902,7 +1918,31 @@ export function ClassificationQueueScreen({
                       onClearUnmaskError={unmaskState.clearUnmaskError}
                       registerHeadingRef={registerFocusTarget}
                       onFocusReady={requestFocus}
+                      hasNextPage={Boolean(suggestionsQuery.hasNextPage)}
+                      isFetchingNextPage={suggestionsQuery.isFetchingNextPage}
+                      onLoadMore={() => void suggestionsQuery.fetchNextPage()}
                     />
+                    {suggestionsQuery.hasNextPage && (
+                      <div className="flex justify-center pt-2">
+                        <OutlinedButton
+                          size="sm"
+                          disabled={suggestionsQuery.isFetchingNextPage}
+                          onClick={() => void suggestionsQuery.fetchNextPage()}
+                        >
+                          {suggestionsQuery.isFetchingNextPage ? (
+                            <>
+                              <LoaderCircle
+                                className="h-3.5 w-3.5 animate-spin"
+                                aria-hidden="true"
+                              />
+                              Loading more suggestions…
+                            </>
+                          ) : (
+                            `Load more suggestions (${totalMatching - suggestions.length} remaining)`
+                          )}
+                        </OutlinedButton>
+                      </div>
+                    )}
                   </AsyncSection>
                 )}
               </div>
@@ -2646,6 +2686,9 @@ interface VirtualizedSuggestionListProps {
     candidates: readonly string[],
     options?: { waitForRemoval?: readonly string[] },
   ) => void;
+  hasNextPage: boolean;
+  isFetchingNextPage: boolean;
+  onLoadMore: () => void;
 }
 
 const VirtualizedSuggestionList = memo(function VirtualizedSuggestionList({
@@ -2669,6 +2712,9 @@ const VirtualizedSuggestionList = memo(function VirtualizedSuggestionList({
   onClearUnmaskError,
   registerHeadingRef,
   onFocusReady,
+  hasNextPage,
+  isFetchingNextPage,
+  onLoadMore,
 }: VirtualizedSuggestionListProps) {
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const pendingScrollFocusRef = useRef<{
@@ -2827,10 +2873,20 @@ const VirtualizedSuggestionList = memo(function VirtualizedSuggestionList({
     };
   }, [onFocusReady]);
 
+  const handleScroll = useCallback(() => {
+    if (!hasNextPage || isFetchingNextPage) return;
+    const el = scrollContainerRef.current;
+    if (!el || el.scrollTop <= 0) return;
+    if (el.scrollTop + el.clientHeight >= el.scrollHeight - ESTIMATED_CARD_HEIGHT * 2) {
+      onLoadMore();
+    }
+  }, [hasNextPage, isFetchingNextPage, onLoadMore]);
+
   return (
     <ScrollableRegion
       ref={scrollContainerRef}
       axis="y"
+      onScroll={handleScroll}
       data-testid="classification-suggestion-list"
       ariaLabel="Classification suggestion queue"
       className="max-h-[65vh] sm:max-h-[720px] rounded-xl px-0.5 py-0.5"
