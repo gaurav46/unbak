@@ -22322,7 +22322,7 @@ fn validate_and_resolve_schedule_entries(
                     None
                 } else if trimmed.len() > MAX_SCHEDULE_LABEL_LEN {
                     return Err(ServerError::Validation(format!(
-                        "schedule #{row_num}: label must be at most {MAX_SCHEDULE_LABEL_LEN} characters"
+                        "schedule #{row_num}: label must be at most {MAX_SCHEDULE_LABEL_LEN} bytes"
                     )));
                 } else {
                     Some(trimmed.to_owned())
