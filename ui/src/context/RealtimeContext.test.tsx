@@ -30,9 +30,10 @@ import {
   RealtimeProvider,
   useRealtimeConnectionState,
   useRealtimeFeed,
+  useRealtimeRefresh,
   useRealtimeToasts,
 } from './RealtimeContext';
-import { SessionProvider } from './SessionContext';
+import { SessionProvider, useSession } from './SessionContext';
 
 function applyResolvedInvalidations(queryClient: QueryClient, event: RealtimeEvent): void {
   for (const target of resolveRealtimeInvalidations(event)) {
@@ -546,6 +547,43 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
     ).toBe(true);
   });
 
+  it('revokes access cleanly on a restricted screen immediately when a live profile update downgrades permissions', async () => {
+    const admin = userByName('casey.admin');
+    renderAppAs('casey.admin', 'users');
+
+    // Wait for mock realtime bus to subscribe and Users & Access screen to mount.
+    expect(await screen.findByLabelText(/live sync status: connected/i)).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: /users & access/i })).toBeInTheDocument();
+
+    // Simulate a live profile downgrade removing users:manage and roles:manage while keeping catalog:read.
+    const downgradedAdmin = {
+      ...admin,
+      active_sessions: 1,
+      roles: ['viewer'],
+      permissions: ['catalog:read' as const],
+    };
+    act(() => {
+      emitSimulatedRemotePacket({
+        event: remoteEvent({
+          kind: 'user_updated',
+          screen: 'users',
+          resource_kind: 'user',
+          resource_id: admin.id,
+          summary: 'Administrator downgraded roles for casey.admin',
+        }),
+        updatedProfiles: [downgradedAdmin],
+      });
+    });
+
+    // Screen immediately revokes access cleanly with PermissionGateNotice and marks nav restricted.
+    expect(
+      await screen.findByRole('heading', { name: /administrator permissions required/i }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole('link', { name: /users & access \(restricted\)/i }),
+    ).toBeInTheDocument();
+  });
+
   it('exposes role="group" on sync status pill and matches visible bell badge text for 1 and 105 unread', async () => {
     renderAppAs('alex.steward', 'connections');
 
@@ -577,6 +615,7 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
           setPersistToasts: vi.fn(),
           clearFeed: vi.fn(),
           retryConnection: vi.fn(),
+          refreshWorkspace: vi.fn().mockResolvedValue(undefined),
         }}
       >
         <RealtimeConnectionContext
@@ -2075,5 +2114,321 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
     expect(consumeClassificationReviewEcho(`cls-cap-${total - 1}`, startMs + total)).toBe(true);
     // Consuming an entry removes it so a duplicate lookup returns false.
     expect(hasClassificationReviewEcho(`cls-cap-${total - 1}`, startMs + total)).toBe(false);
+  });
+
+  it('transitions reconnecting -> syncing -> connected on reconnect, skips resync on initial sign-in, and deduplicates unchanged profiles', async () => {
+    await import('../lib/realtime/workerCore');
+    vi.useFakeTimers();
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    let resolveInvalidate!: () => void;
+    const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries').mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveInvalidate = resolve;
+        }),
+    );
+
+    const operatorSession = issueMockSession('riley.operator');
+    const sockets: Array<{
+      simulateOpen: () => void;
+      simulateFrame: (frame: WsServerFrame) => void;
+      simulateClose: (code?: number, reason?: string) => void;
+    }> = [];
+
+    const createWebSocket = (): WebSocketLike => {
+      const ws: WebSocketLike & {
+        readyState: number;
+        simulateOpen: () => void;
+        simulateFrame: (frame: WsServerFrame) => void;
+        simulateClose: (code?: number, reason?: string) => void;
+      } = {
+        readyState: 0,
+        onopen: null,
+        onmessage: null,
+        onerror: null,
+        onclose: null,
+        send: () => {},
+        close: () => {
+          ws.readyState = 3;
+        },
+        simulateOpen: () => {
+          ws.readyState = WS_READY_STATE_OPEN;
+          ws.onopen?.(new Event('open'));
+        },
+        simulateFrame: (frame) => {
+          ws.onmessage?.({ data: JSON.stringify(frame) } as MessageEvent<unknown>);
+        },
+        simulateClose: (code = 1006, reason = '') => {
+          ws.readyState = 3;
+          ws.onclose?.({ code, reason } as CloseEvent);
+        },
+      };
+      sockets.push(ws);
+      return ws;
+    };
+
+    function Probe() {
+      const state = useRealtimeConnectionState();
+      const { toasts } = useRealtimeToasts();
+      const { user } = useSession();
+      return (
+        <div>
+          <span data-testid="conn-state">{state}</span>
+          <span data-testid="toast-count">{toasts.length}</span>
+          <span data-testid="perm-count">{user?.permissions.length ?? 0}</span>
+        </div>
+      );
+    }
+
+    const { unmount } = render(
+      <QueryClientProvider client={queryClient}>
+        <SessionProvider initialSession={operatorSession}>
+          <RealtimeProvider
+            clientOptions={{
+              useMockBus: false,
+              wsUrl: 'wss://unbak.example/api/events/ws',
+              createSharedWorker: () => {
+                throw new Error('force direct-ws in unit test');
+              },
+              createWebSocket,
+            }}
+          >
+            <Probe />
+          </RealtimeProvider>
+        </SessionProvider>
+      </QueryClientProvider>,
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(sockets).toHaveLength(1);
+
+    // 1. Initial sign-in connects directly to connected without full-cache invalidation or profile toast.
+    act(() => {
+      sockets[0]!.simulateOpen();
+      sockets[0]!.simulateFrame({
+        type: 'authenticated',
+        user_id: operatorSession.user.id,
+        connection_id: 'conn-init',
+        user: operatorSession.user,
+      });
+    });
+    expect(screen.getByTestId('conn-state')).toHaveTextContent('connected');
+    expect(screen.getByTestId('toast-count')).toHaveTextContent('0');
+    expect(invalidateSpy).not.toHaveBeenCalled();
+
+    // 2. Socket drops -> reconnecting -> reconnects with unchanged profile -> syncing -> connected.
+    act(() => {
+      sockets[0]!.simulateClose(1006, 'network drop');
+    });
+    expect(screen.getByTestId('conn-state')).toHaveTextContent('reconnecting');
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_000);
+    });
+    expect(sockets).toHaveLength(2);
+
+    act(() => {
+      sockets[1]!.simulateOpen();
+      sockets[1]!.simulateFrame({
+        type: 'authenticated',
+        user_id: operatorSession.user.id,
+        connection_id: 'conn-reconn-1',
+        user: { ...operatorSession.user },
+      });
+    });
+
+    expect(screen.getByTestId('conn-state')).toHaveTextContent('syncing');
+    expect(screen.getByTestId('toast-count')).toHaveTextContent('0');
+    expect(invalidateSpy).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      resolveInvalidate();
+      await Promise.resolve();
+    });
+    expect(screen.getByTestId('conn-state')).toHaveTextContent('connected');
+
+    // 3. Reconnect with changed permissions updates SessionContext and emits a single permission toast.
+    act(() => {
+      sockets[1]!.simulateClose(1006, 'server restart');
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_000);
+    });
+    expect(sockets).toHaveLength(3);
+
+    const updatedProfile = {
+      ...operatorSession.user,
+      roles: ['operator', 'approver'],
+      permissions: [...operatorSession.user.permissions, 'audit:read' as const],
+    };
+    act(() => {
+      sockets[2]!.simulateOpen();
+      sockets[2]!.simulateFrame({
+        type: 'authenticated',
+        user_id: updatedProfile.id,
+        connection_id: 'conn-reconn-2',
+        user: updatedProfile,
+      });
+    });
+    expect(screen.getByTestId('conn-state')).toHaveTextContent('syncing');
+    expect(screen.getByTestId('perm-count')).toHaveTextContent(
+      String(updatedProfile.permissions.length),
+    );
+    expect(screen.getByTestId('toast-count')).toHaveTextContent('1');
+
+    await act(async () => {
+      resolveInvalidate();
+      await Promise.resolve();
+    });
+    expect(screen.getByTestId('conn-state')).toHaveTextContent('connected');
+
+    unmount();
+    setBearerToken(null);
+  });
+
+  it('transitions to sync_failed when reconnect resync rejects and recovers via refreshWorkspace without signing out', async () => {
+    await import('../lib/realtime/workerCore');
+    vi.useFakeTimers();
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const operatorSession = issueMockSession('riley.operator');
+    const refreshedProfile = {
+      ...operatorSession.user,
+      permissions: [...operatorSession.user.permissions, 'audit:read' as const],
+    };
+
+    server.use(http.get(`${API_BASE}/auth/me`, () => HttpResponse.json(refreshedProfile)));
+
+    const invalidateSpy = vi
+      .spyOn(queryClient, 'invalidateQueries')
+      .mockRejectedValueOnce(new Error('transient 503'))
+      .mockResolvedValueOnce(undefined);
+
+    const sockets: Array<{
+      simulateOpen: () => void;
+      simulateFrame: (frame: WsServerFrame) => void;
+      simulateClose: (code?: number, reason?: string) => void;
+    }> = [];
+
+    const createWebSocket = (): WebSocketLike => {
+      const ws: WebSocketLike & {
+        readyState: number;
+        simulateOpen: () => void;
+        simulateFrame: (frame: WsServerFrame) => void;
+        simulateClose: (code?: number, reason?: string) => void;
+      } = {
+        readyState: 0,
+        onopen: null,
+        onmessage: null,
+        onerror: null,
+        onclose: null,
+        send: () => {},
+        close: () => {
+          ws.readyState = 3;
+        },
+        simulateOpen: () => {
+          ws.readyState = WS_READY_STATE_OPEN;
+          ws.onopen?.(new Event('open'));
+        },
+        simulateFrame: (frame) => {
+          ws.onmessage?.({ data: JSON.stringify(frame) } as MessageEvent<unknown>);
+        },
+        simulateClose: (code = 1006, reason = '') => {
+          ws.readyState = 3;
+          ws.onclose?.({ code, reason } as CloseEvent);
+        },
+      };
+      sockets.push(ws);
+      return ws;
+    };
+
+    let triggerRefresh!: () => Promise<void>;
+    function RecoveryProbe() {
+      const state = useRealtimeConnectionState();
+      const refreshWorkspace = useRealtimeRefresh();
+      const { user } = useSession();
+      triggerRefresh = refreshWorkspace;
+      return (
+        <div>
+          <span data-testid="recovery-state">{state}</span>
+          <span data-testid="recovery-user">{user?.username ?? 'signed-out'}</span>
+          <span data-testid="recovery-perms">{user?.permissions.length ?? 0}</span>
+        </div>
+      );
+    }
+
+    const { unmount } = render(
+      <QueryClientProvider client={queryClient}>
+        <SessionProvider initialSession={operatorSession}>
+          <RealtimeProvider
+            clientOptions={{
+              useMockBus: false,
+              wsUrl: 'wss://unbak.example/api/events/ws',
+              createSharedWorker: () => {
+                throw new Error('force direct-ws in unit test');
+              },
+              createWebSocket,
+            }}
+          >
+            <RecoveryProbe />
+          </RealtimeProvider>
+        </SessionProvider>
+      </QueryClientProvider>,
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    act(() => {
+      sockets[0]!.simulateOpen();
+      sockets[0]!.simulateFrame({
+        type: 'authenticated',
+        user_id: operatorSession.user.id,
+        connection_id: 'conn-1',
+        user: operatorSession.user,
+      });
+    });
+    expect(screen.getByTestId('recovery-state')).toHaveTextContent('connected');
+
+    // Disconnect and reconnect -> resync rejects -> sync_failed while staying signed in.
+    act(() => {
+      sockets[0]!.simulateClose(1006, 'drop');
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_000);
+    });
+    await act(async () => {
+      sockets[1]!.simulateOpen();
+      sockets[1]!.simulateFrame({
+        type: 'authenticated',
+        user_id: operatorSession.user.id,
+        connection_id: 'conn-2',
+        user: operatorSession.user,
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(screen.getByTestId('recovery-state')).toHaveTextContent('sync_failed');
+    expect(screen.getByTestId('recovery-user')).toHaveTextContent('riley.operator');
+
+    // Manual refreshWorkspace fetches /api/auth/me, applies updated permissions, and restores connected.
+    vi.useRealTimers();
+    await act(async () => {
+      await triggerRefresh();
+    });
+    const fullResyncCalls = invalidateSpy.mock.calls.filter(
+      ([filter, opts]) => filter === undefined && opts?.throwOnError === true,
+    );
+    expect(fullResyncCalls).toHaveLength(2);
+    expect(screen.getByTestId('recovery-state')).toHaveTextContent('connected');
+    expect(screen.getByTestId('recovery-user')).toHaveTextContent('riley.operator');
+    expect(screen.getByTestId('recovery-perms')).toHaveTextContent(
+      String(refreshedProfile.permissions.length),
+    );
+
+    unmount();
+    setBearerToken(null);
   });
 });

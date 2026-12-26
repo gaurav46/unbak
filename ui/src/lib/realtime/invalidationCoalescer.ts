@@ -366,6 +366,7 @@ export interface InvalidationCoalescerOptions {
 export class InvalidationCoalescer {
   private readonly queryClient: QueryClient;
   private readonly lanes: Record<CoalesceLane, LaneState>;
+  private inFlightResync: Promise<void> | null = null;
 
   constructor(queryClient: QueryClient, options: InvalidationCoalescerOptions = {}) {
     this.queryClient = queryClient;
@@ -467,10 +468,26 @@ export class InvalidationCoalescer {
     }
   }
 
-  /** Clear all pending queues/timers and immediately invalidate every query on `resync`. */
-  flushResync(): void {
+  /**
+   * Clear all pending queues/timers and immediately invalidate every active query on `resync`.
+   *
+   * Concurrent calls while a resync is already in flight coalesce onto the same promise so rapid
+   * WebSocket flaps do not trigger overlapping refetch storms.
+   */
+  flushResync(): Promise<void> {
     this.clear();
-    void this.queryClient.invalidateQueries();
+    if (this.inFlightResync !== null) {
+      return this.inFlightResync;
+    }
+    const resyncPromise = this.queryClient
+      .invalidateQueries(undefined, { throwOnError: true })
+      .finally(() => {
+        if (this.inFlightResync === resyncPromise) {
+          this.inFlightResync = null;
+        }
+      });
+    this.inFlightResync = resyncPromise;
+    return resyncPromise;
   }
 
   /** Cancel all pending timers and discard queued invalidations (unmount / sign-out / revocation). */

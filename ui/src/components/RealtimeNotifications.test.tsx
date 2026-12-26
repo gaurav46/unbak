@@ -71,6 +71,7 @@ function RealtimeTestProviders({
     setPersistToasts: vi.fn(),
     clearFeed: vi.fn(),
     retryConnection: vi.fn(),
+    refreshWorkspace: vi.fn().mockResolvedValue(undefined),
     ...actionOverrides,
   };
   const feedValue: RealtimeFeedContextValue = {
@@ -128,6 +129,26 @@ describe('RealtimeHeaderControls connection-aware labels and empty states', () =
       tooltipTransport: 'Direct WS',
       expectedCopy: [/Connected and listening for live updates across all screens\./i],
       unexpectedCopy: [/SharedWorker WS/i, /Direct WS/i],
+    },
+    {
+      state: 'syncing',
+      transport: 'shared-worker',
+      badgeLabel: 'Syncing…',
+      subheader: 'Live Sync · Syncing after reconnect',
+      tooltipTransport: 'SharedWorker WS',
+      expectedCopy: [/Refreshing active views and permissions…/i, /Syncing after reconnect…/i],
+      unexpectedCopy: [/Connected and listening for live updates/i, /SharedWorker WS/i],
+    },
+    {
+      state: 'sync_failed',
+      transport: 'shared-worker',
+      badgeLabel: 'Sync incomplete',
+      subheader: 'Live Sync · Sync incomplete',
+      tooltipTransport: 'SharedWorker WS',
+      expectedCopy: [
+        /Live updates are connected, but some views or permissions failed to refresh\./i,
+      ],
+      unexpectedCopy: [/Connected and listening for live updates/i, /SharedWorker WS/i],
     },
     {
       state: 'connecting',
@@ -979,5 +1000,53 @@ describe('RealtimeHeaderControls per-item read tracking and route-based labels',
     completeNavigation?.();
     expect(markReadSpy).toHaveBeenCalledWith(SAMPLE_EVENT.id);
     expect(dismissToastSpy).toHaveBeenCalledWith(SAMPLE_EVENT.id);
+  });
+
+  it('invokes refreshWorkspace when clicking Refresh now in syncing and sync_failed states and restores focus on recovery', async () => {
+    const user = userEvent.setup();
+    const refreshSpy = vi.fn().mockResolvedValue(undefined);
+
+    function StatefulSyncRecoveryHarness() {
+      const [connectionState, setConnectionState] =
+        useState<RealtimeConnectionState>('sync_failed');
+
+      const refreshWorkspace = async () => {
+        await refreshSpy();
+        setConnectionState('connected');
+      };
+
+      return (
+        <RealtimeTestProviders
+          connectionState={connectionState}
+          feedOverrides={{
+            feed: [{ event: SAMPLE_EVENT, read: false }],
+            unreadCount: 1,
+          }}
+          actionOverrides={{ refreshWorkspace }}
+        >
+          <RealtimeHeaderControls onNavigate={vi.fn()} />
+        </RealtimeTestProviders>
+      );
+    }
+
+    render(<StatefulSyncRecoveryHarness />);
+
+    const badge = screen.getByRole('group', { name: 'Live sync status: sync_failed' });
+    expect(badge).toHaveTextContent('Sync incomplete');
+
+    await user.click(screen.getByRole('button', { name: /live notifications \(1 unread\)/i }));
+    const dialog = screen.getByRole('dialog', { name: /live activity notifications/i });
+    const closeButton = within(dialog).getByRole('button', { name: /close notifications/i });
+    const refreshButton = within(dialog).getByRole('button', { name: /refresh now/i });
+
+    refreshButton.focus();
+    await user.keyboard('{Enter}');
+
+    expect(refreshSpy).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('group', { name: 'Live sync status: connected' })).toHaveTextContent(
+      'Live Sync',
+    );
+    expect(within(dialog).queryByRole('button', { name: /refresh now/i })).not.toBeInTheDocument();
+    expect(closeButton).toHaveFocus();
   });
 });

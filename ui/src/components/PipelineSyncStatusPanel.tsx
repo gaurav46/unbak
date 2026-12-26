@@ -240,6 +240,20 @@ function getLiveModeMeta(
       pulse: true,
     };
   }
+  if (connectionState === 'syncing') {
+    return {
+      label: 'Syncing live updates',
+      dotClass: 'bg-indigo-600',
+      pulse: true,
+    };
+  }
+  if (connectionState === 'sync_failed') {
+    return {
+      label: 'Sync incomplete',
+      dotClass: 'bg-amber-500',
+      pulse: false,
+    };
+  }
   if (hasActiveRun) {
     return {
       label: 'Polling active runs',

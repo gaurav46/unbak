@@ -1,4 +1,6 @@
+import type { UserProfile } from '../../api/types';
 import {
+  hasUserProfileChanged,
   WS_CLOSE_UNAUTHORIZED,
   WS_READY_STATE_OPEN,
   type PortLike,
@@ -46,6 +48,8 @@ interface SessionChannel {
   reconnectTimer: ReturnType<typeof setTimeout> | null;
   heartbeatTimer: ReturnType<typeof setInterval> | null;
   closedIntentionally: boolean;
+  hasAuthenticatedOnce: boolean;
+  lastProfile: UserProfile | null;
 }
 
 const DEFAULT_HEARTBEAT_MS = 25_000;
@@ -208,6 +212,8 @@ export class SharedWorkerHub {
         reconnectTimer: null,
         heartbeatTimer: null,
         closedIntentionally: false,
+        hasAuthenticatedOnce: false,
+        lastProfile: null,
       };
       this.channels.set(sessionKey, channel);
     } else {
@@ -464,15 +470,34 @@ export class SharedWorkerHub {
 
   private handleServerFrame(channel: SessionChannel, frame: WsServerFrame): void {
     switch (frame.type) {
-      case 'authenticated':
+      case 'authenticated': {
+        const isReconnect = channel.hasAuthenticatedOnce;
+        channel.hasAuthenticatedOnce = true;
         channel.reconnectAttempt = 0;
+
+        if (frame.user) {
+          const shouldEmitProfileUpdate =
+            !isReconnect ||
+            channel.lastProfile === null ||
+            hasUserProfileChanged(channel.lastProfile, frame.user);
+          channel.lastProfile = frame.user;
+          if (shouldEmitProfileUpdate) {
+            this.broadcastToChannel(channel, { type: 'profile_updated', user: frame.user });
+          }
+        }
+
         this.setChannelState(channel, 'connected');
+        if (isReconnect) {
+          this.broadcastToChannel(channel, { type: 'resync', skipped: 0 });
+        }
         this.startHeartbeat(channel);
         break;
+      }
       case 'event':
         this.broadcastToChannel(channel, { type: 'event', event: frame.event });
         break;
       case 'profile_updated':
+        channel.lastProfile = frame.user;
         this.broadcastToChannel(channel, { type: 'profile_updated', user: frame.user });
         break;
       case 'session_revoked':
