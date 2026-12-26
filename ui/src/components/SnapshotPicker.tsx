@@ -3,7 +3,8 @@ import { AlertCircle, RefreshCw } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import { latestSnapshot, useCatalog, useConnections, useSnapshots } from '../api/hooks';
 import { useOptionalSession } from '../context/SessionContext';
-import { OutlinedButton, Select } from './FormControls';
+import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
+import { ActionButton, OutlinedButton, Select } from './FormControls';
 import { SampleBadge } from './StatusBadge';
 
 export interface SnapshotSelection {
@@ -60,6 +61,7 @@ export function SnapshotPicker({ idPrefix, value, onChange }: SnapshotPickerProp
   const snapshotsQuery = useSnapshots(canReadCatalog ? connectionId : null);
   const snapshots = useMemo(() => snapshotsQuery.data ?? [], [snapshotsQuery.data]);
   const autoSelectedRef = useRef<{ connectionId: string; snapshotId: string } | null>(null);
+  const connectionSelectRef = useRef<HTMLSelectElement>(null);
 
   useEffect(() => {
     if (!canReadCatalog || !hasLoadedConnections) return;
@@ -157,16 +159,6 @@ export function SnapshotPicker({ idPrefix, value, onChange }: SnapshotPickerProp
     onChange,
   ]);
 
-  const handleSwitchToFirstConnection = () => {
-    const firstConnection = connections[0];
-    if (!firstConnection) return;
-    const nextSnapshotId = firstConnection.latest_snapshot_id ?? null;
-    autoSelectedRef.current = nextSnapshotId
-      ? { connectionId: firstConnection.id, snapshotId: nextSnapshotId }
-      : null;
-    onChange({ connectionId: firstConnection.id, snapshotId: nextSnapshotId });
-  };
-
   const pickerError = connectionsQuery.error
     ? {
         label: 'Unable to load connections:',
@@ -199,6 +191,26 @@ export function SnapshotPicker({ idPrefix, value, onChange }: SnapshotPickerProp
           }
         : null;
 
+  const armRetryFocusRestore = useDismissFocusRestore({
+    isVisible: Boolean(pickerError),
+    returnFocusRef: connectionSelectRef,
+  });
+  const armSwitchConnectionFocusRestore = useDismissFocusRestore({
+    isVisible: Boolean(pickerError?.canSwitchConnection),
+    returnFocusRef: connectionSelectRef,
+  });
+
+  const handleSwitchToFirstConnection = () => {
+    const firstConnection = connections[0];
+    if (!firstConnection) return;
+    armSwitchConnectionFocusRestore();
+    const nextSnapshotId = firstConnection.latest_snapshot_id ?? null;
+    autoSelectedRef.current = nextSnapshotId
+      ? { connectionId: firstConnection.id, snapshotId: nextSnapshotId }
+      : null;
+    onChange({ connectionId: firstConnection.id, snapshotId: nextSnapshotId });
+  };
+
   const selectedConnection = connections.find((c) => c.id === connectionId);
   const selectedSnapshot = snapshots.find((s) => s.id === value.snapshotId);
   const isSampleSelection = Boolean(selectedConnection?.is_sample || selectedSnapshot?.is_sample);
@@ -214,6 +226,7 @@ export function SnapshotPicker({ idPrefix, value, onChange }: SnapshotPickerProp
             Connection
           </label>
           <Select
+            ref={connectionSelectRef}
             id={`${idPrefix}-connection`}
             value={connectionId ?? ''}
             disabled={
@@ -310,18 +323,19 @@ export function SnapshotPicker({ idPrefix, value, onChange }: SnapshotPickerProp
             {pickerError.detail}
           </span>
           <div className="flex flex-wrap items-center gap-2 shrink-0">
-            <OutlinedButton
-              tone="danger"
-              disabled={pickerError.isRetrying}
-              onClick={pickerError.onRetry}
-              className="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium shrink-0"
+            <ActionButton
+              tone="outlined-danger"
+              pending={pickerError.isRetrying}
+              pendingLabel="Retrying…"
+              icon={<RefreshCw className="h-3 w-3" aria-hidden="true" />}
+              onClick={() => {
+                armRetryFocusRestore();
+                pickerError.onRetry();
+              }}
+              className="gap-1 rounded-md px-2.5 py-1 text-xs font-medium shrink-0"
             >
-              <RefreshCw
-                className={`h-3 w-3 ${pickerError.isRetrying ? 'animate-spin' : ''}`}
-                aria-hidden="true"
-              />
-              <span>{pickerError.isRetrying ? 'Retrying…' : 'Retry'}</span>
-            </OutlinedButton>
+              Retry
+            </ActionButton>
             {pickerError.canSwitchConnection && (
               <OutlinedButton
                 tone="neutral"
