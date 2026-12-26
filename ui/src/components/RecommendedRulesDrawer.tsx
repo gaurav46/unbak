@@ -514,7 +514,10 @@ function RecommendedRulesDrawerContent({
   const announce = useLiveAnnounce();
   const { hasPermission } = useSession();
   const canReadKeys = hasPermission('keys:read');
-  const { keysQuery, tokenizationKeys } = useTokenizationKeyPicker({ enabled: canReadKeys });
+  const { keysQuery, tokenizationKeys } = useTokenizationKeyPicker({
+    enabled: canReadKeys,
+    includeStatus: false,
+  });
   const keysLoading = canReadKeys && keysQuery.isLoading;
   const keysError = canReadKeys ? keysQuery.error : null;
   const keysFetching = canReadKeys && keysQuery.isFetching;

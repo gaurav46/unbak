@@ -5882,7 +5882,10 @@ function AllColumnsRuleEditor({
   );
   const { hasPermission } = useSession();
   const canReadKeys = hasPermission('keys:read');
-  const { keysQuery, tokenizationKeys } = useTokenizationKeyPicker({ enabled: canReadKeys });
+  const { keysQuery, tokenizationKeys } = useTokenizationKeyPicker({
+    enabled: canReadKeys,
+    includeStatus: false,
+  });
 
   const [filter, setFilter] = useState('');
   const [tableFilter, setTableFilter] = useState('');
