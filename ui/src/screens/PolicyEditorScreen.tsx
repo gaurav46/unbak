@@ -40,7 +40,11 @@ import {
 } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import type { RegisterDirtyGuard, RequestNavigation } from '../lib/dirtyGuard';
-import { useDismissFocusRestore, useListRemovalFocus } from '../lib/useDismissFocusRestore';
+import {
+  restoreFocusOrFallback,
+  useDismissFocusRestore,
+  useListRemovalFocus,
+} from '../lib/useDismissFocusRestore';
 import {
   latestSnapshot,
   useArchivePolicy,
@@ -5626,6 +5630,8 @@ function AllColumnsRuleEditor({
 }: AllColumnsRuleEditorProps) {
   const announce = useLiveAnnounce();
   const filterInputRef = useRef<HTMLInputElement | null>(null);
+  const similarityFilterClearRef = useRef<HTMLButtonElement | null>(null);
+  const lastFocusedPivotVersionRef = useRef(0);
   const presetsById = useMemo(
     () => new Map(transformPresets.map((p) => [p.id, p])),
     [transformPresets],
@@ -5662,6 +5668,23 @@ function AllColumnsRuleEditor({
     setHasCommentOnly(false);
     setSelectedRowKeys(new Set());
   }
+
+  useEffect(() => {
+    if (
+      similarityPivotVersion === 0 ||
+      activeSimilarityFilter === null ||
+      lastFocusedPivotVersionRef.current === similarityPivotVersion
+    ) {
+      return;
+    }
+    lastFocusedPivotVersionRef.current = similarityPivotVersion;
+    const clearBtn = similarityFilterClearRef.current;
+    if (clearBtn && clearBtn.isConnected && !clearBtn.disabled) {
+      clearBtn.focus();
+      if (document.activeElement === clearBtn) return;
+    }
+    restoreFocusOrFallback(filterInputRef);
+  }, [similarityPivotVersion, activeSimilarityFilter]);
   const [bulkClassification, setBulkClassification] = useState<BulkClassificationValue>(UNCHANGED);
   const [bulkAction, setBulkAction] = useState<BulkActionValue>(UNCHANGED);
   const [bulkKeyName, setBulkKeyName] = useState('');
@@ -6334,9 +6357,13 @@ function AllColumnsRuleEditor({
                     ({activeSimilarityFilter.matchCount})
                   </span>
                   <button
+                    ref={similarityFilterClearRef}
                     type="button"
                     aria-label="Clear similar columns filter"
-                    onClick={() => onClearSimilarityFilter?.()}
+                    onClick={() => {
+                      onClearSimilarityFilter?.();
+                      restoreFocusOrFallback(filterInputRef);
+                    }}
                     className="inline-flex h-4 w-4 items-center justify-center rounded-full text-sky-700 hover:bg-sky-200/70 hover:text-sky-950 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-sky-600 cursor-pointer"
                   >
                     <X className="h-3 w-3" aria-hidden="true" />
