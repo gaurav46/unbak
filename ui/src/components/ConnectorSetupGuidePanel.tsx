@@ -175,10 +175,12 @@ function GuideSectionCard({
   section,
   isHighlighted,
   sectionRef,
+  headingRef,
 }: {
   section: GuideSection;
   isHighlighted: boolean;
   sectionRef: (node: HTMLElement | null) => void;
+  headingRef: (node: HTMLHeadingElement | null) => void;
 }) {
   return (
     <section
@@ -194,7 +196,9 @@ function GuideSectionCard({
         <div className="flex items-center gap-1.5 min-w-0">
           <SectionIcon sectionId={section.id} highlighted={isHighlighted} />
           <h4
-            className={`text-xs font-semibold ${
+            ref={headingRef}
+            tabIndex={-1}
+            className={`rounded-sm text-xs font-semibold focus-ring-visible ${
               isHighlighted ? 'text-indigo-900' : 'text-slate-900'
             }`}
           >
@@ -308,6 +312,7 @@ export function ConnectorSetupGuidePanel({
 }: ConnectorSetupGuidePanelProps) {
   const guide = getConnectorSetupGuide(context);
   const sectionRefs = useRef<Partial<Record<GuideSectionId, HTMLElement | null>>>({});
+  const headingRefs = useRef<Partial<Record<GuideSectionId, HTMLHeadingElement | null>>>({});
 
   const effectiveActiveSection: GuideSectionId =
     activeSection !== null && guide.sections.some((section) => section.id === activeSection)
@@ -319,6 +324,10 @@ export function ConnectorSetupGuidePanel({
     const node = sectionRefs.current[sectionId];
     if (node && typeof node.scrollIntoView === 'function') {
       node.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+    const headingNode = headingRefs.current[sectionId];
+    if (headingNode && typeof headingNode.focus === 'function') {
+      headingNode.focus({ preventScroll: true });
     }
   };
 
@@ -343,7 +352,7 @@ export function ConnectorSetupGuidePanel({
               <button
                 key={section.id}
                 type="button"
-                aria-pressed={isSelected}
+                aria-current={isSelected ? 'location' : undefined}
                 onClick={() => handleJump(section.id)}
                 className={`rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors focus-ring-visible ${
                   isSelected
@@ -371,6 +380,9 @@ export function ConnectorSetupGuidePanel({
             isHighlighted={section.id === effectiveActiveSection}
             sectionRef={(node) => {
               sectionRefs.current[section.id] = node;
+            }}
+            headingRef={(node) => {
+              headingRefs.current[section.id] = node;
             }}
           />
         ))}

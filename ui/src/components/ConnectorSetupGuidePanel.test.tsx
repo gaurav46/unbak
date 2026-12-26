@@ -258,7 +258,7 @@ describe('ConnectorSetupGuidePanel', () => {
     await user.click(within(sinkForm).getByLabelText(/object store url/i));
     expect(
       within(icebergGuide).getByRole('button', { name: /storage & catalog/i }),
-    ).toHaveAttribute('aria-pressed', 'true');
+    ).toHaveAttribute('aria-current', 'location');
     await user.click(within(sinkForm).getByRole('button', { name: /^cancel$/i }));
 
     // Opening Edit on an existing sink displays the Setup Guide side by side
@@ -604,5 +604,28 @@ describe('ConnectorSetupGuidePanel', () => {
     expect(screen.getByTestId('live-announcer')).toHaveTextContent(
       /failed to copy azure adls warehouse rbac command/i,
     );
+  });
+
+  it('moves focus to the target section heading when clicking a jump pill and marks aria-current location', async () => {
+    const user = userEvent.setup();
+    render(
+      <LiveAnnouncerProvider>
+        <ConnectorSetupGuidePanel
+          context={{ kind: 'postgres', sslMode: 'verify-full' }}
+          activeSection={null}
+          onSelectSection={vi.fn()}
+        />
+      </LiveAnnouncerProvider>,
+    );
+
+    const nav = screen.getByRole('navigation', { name: /setup guide sections/i });
+    const tlsPill = within(nav).getByRole('button', { name: /^tls & mtls$/i });
+    const permsPill = within(nav).getByRole('button', { name: /^permissions$/i });
+    expect(tlsPill).toHaveAttribute('aria-current', 'location');
+    expect(permsPill).not.toHaveAttribute('aria-current');
+
+    await user.click(permsPill);
+    const permsHeading = screen.getByRole('heading', { name: /^required permissions$/i });
+    expect(permsHeading).toHaveFocus();
   });
 });
