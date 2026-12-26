@@ -2155,11 +2155,11 @@ impl RootSampleTransform {
     #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     fn row_in_sample(&self, key_bytes: &[u8]) -> bool {
         const BUCKETS: u64 = 1_000_000;
-        if self.sample_percent >= 100.0 {
-            return true;
-        }
         if !self.sample_percent.is_finite() || self.sample_percent <= 0.0 {
             return false;
+        }
+        if self.sample_percent >= 100.0 {
+            return true;
         }
         let mut hasher = self.base_hasher.clone();
         hasher.update(key_bytes);
@@ -2211,7 +2211,9 @@ impl Transform for RootSampleTransform {
             }
         }
 
-        if self.sample_percent < 100.0 {
+        if !self.sample_percent.is_finite() || self.sample_percent <= 0.0 {
+            keep.fill(false);
+        } else if self.sample_percent < 100.0 {
             let schema = batch.schema();
             let key_indices = resolve_col_indices(&schema, &self.key_columns)?;
             let encoder = BatchKeyEncoder::try_new(&batch, &key_indices)?;
@@ -4301,6 +4303,54 @@ mod tests {
                 "RootSampleTransform midstate decision diverged at key {i}"
             );
         }
+    }
+
+    #[test]
+    fn root_sample_transform_fails_closed_for_non_finite_and_non_positive_percents() {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(vec![1_i64, 2, 3, 4, 5]))],
+        )
+        .expect("batch");
+
+        for bad_percent in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN, 0.0, -5.0] {
+            let store = Arc::new(KeptKeyStore::in_temp_dir(4096).expect("store"));
+            let transform = RootSampleTransform::new(
+                TableId::new("dbo", "fail_closed_root"),
+                bad_percent,
+                "seed-fail-closed".to_owned(),
+                vec!["id".to_owned()],
+                None,
+                Vec::new(),
+                Vec::new(),
+                store,
+            );
+            assert!(
+                !transform.row_in_sample(b"key-1"),
+                "row_in_sample must fail closed for sample_percent={bad_percent}"
+            );
+            let out = transform.apply(batch.clone()).expect("apply");
+            assert_eq!(
+                out.num_rows(),
+                0,
+                "apply must emit 0 rows for sample_percent={bad_percent}"
+            );
+        }
+
+        let store = Arc::new(KeptKeyStore::in_temp_dir(4096).expect("store"));
+        let full = RootSampleTransform::new(
+            TableId::new("dbo", "fail_closed_root"),
+            100.0,
+            "seed-fail-closed".to_owned(),
+            vec!["id".to_owned()],
+            None,
+            Vec::new(),
+            Vec::new(),
+            store,
+        );
+        assert!(full.row_in_sample(b"key-1"));
+        assert_eq!(full.apply(batch).expect("apply").num_rows(), 5);
     }
 
     #[test]
