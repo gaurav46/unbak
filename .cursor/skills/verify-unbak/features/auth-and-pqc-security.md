@@ -1,21 +1,21 @@
 # Encrypted Auth, RBAC & PQC Security Audit
 
-Users sign in to the `unbak` Governance Console using browser-side NIST FIPS 203 `ML-KEM-768` credential encapsulation so plaintext passwords never leave the browser, receive an `ML-DSA-65`-signed bearer token (`unbak_pqt_...`), manage personal API tokens or RBAC roles, and independently verify the tamper-evident SHA-256 + `ML-DSA-65` audit log both server-side and locally in the browser.
+Users sign in to the `unbak` Governance Console using browser-side NIST FIPS 203 `ML-KEM-768` credential encapsulation so plaintext passwords never leave the browser, receive an `ML-DSA-65`-signed bearer token (`unbak_pqt_...`), manage personal API tokens or RBAC roles, and independently verify the tamper-evident audit log: the server checks the full SHA-256 + `ML-DSA-65` chain, and the browser checks `ML-DSA-65` signatures on the currently loaded audit page.
 
 ## Sub-features
 
 - `pqc-login`: Sign in on `LoginScreen` with `ML-KEM-768` envelope encryption and confirm the signed-in user region renders with effective roles.
 - `pqc-key-posture`: Inspect active `ML-KEM-768` credential KEM and `ML-DSA-65` audit/token signing keys on **Security & Audit**.
-- `audit-verify-browser`: Trigger independent client-side `ML-DSA-65` signature verification on the **Audit Log** tab and confirm zero invalid entries.
-- `audit-verify-api`: Confirm server-side full-chain verification via `GET /api/audit/verify` and export filtered audit entries via `GET /api/audit`.
-- `sign-out`: Sign out via the header button and confirm the session ends and returns to `LoginScreen`.
+- `audit-verify-browser`: Trigger independent client-side `ML-DSA-65` signature verification on the **Audit Log** tab for the loaded page and confirm zero invalid entries.
+- `audit-verify-api`: Confirm server-side full-chain verification via `GET /api/audit/verify`. List a page with `GET /api/audit`; download a full JSON export with `GET /api/audit/export?format=json`.
+- `sign-out`: Open the header account menu, choose **Sign out**, and confirm the session ends and returns to `LoginScreen`.
 
 ## How to get to it (user POV)
 
-- **Web UI Login:** Navigate to `${UI_URL}/` (unauthenticated visitors always land on `LoginScreen`).
+- **Web UI Login:** Navigate to `${UI_URL}/`. Unauthenticated visitors land on `LoginScreen`, except `/invite/:token` and `/reset-password/:token`, which render the public activation and password-reset screens.
 - **Web UI Security & Audit:** Click the navigation rail link **Security & Audit** (`/security`), or open `/security?tab=pqc` for PQC Key Management and `/security?tab=audit` for the Audit Log.
-- **Web UI Users & Access / Account:** Click **Users & Access** (`/users`) or open **Account Settings** (`/account`) from the header account menu.
-- **REST API:** `GET /api/crypto/pqc-keys`, `POST /api/crypto/pqc-challenge`, `POST /api/auth/login`, `GET /api/audit`, `GET /api/audit/verify`, `POST /api/auth/logout`.
+- **Web UI Users & Access / Account:** Click **Users & Access** (`/users`), or open the header account menu and choose **Account & API Tokens** to reach **Account Settings** (`/account`).
+- **REST API:** `GET /api/crypto/pqc-keys`, `POST /api/crypto/pqc-challenge`, `POST /api/auth/login`, `GET /api/audit`, `GET /api/audit/export`, `GET /api/audit/verify`, `POST /api/auth/logout`.
 
 ## Driving it with Playwright and curl
 
@@ -24,7 +24,7 @@ Preconditions: Live instance started with `.cursor/skills/verify-unbak/scripts/l
 - **Verify encrypted login readiness:** Load `${UI_URL}/` in Playwright and assert `await expect(page.getByText(/encrypted sign-in active/i)).toBeVisible()`. Observable result: emerald security status banner confirms `ML-KEM-768` public key was fetched from `unbak-server` via Vite proxy.
 - **Sign in as bootstrap admin:** Fill `page.getByLabel('Username')` with `admin`, fill `page.getByLabel('Password')` with the trimmed contents of `$ADMIN_PW_FILE`, click `page.getByRole('button', { name: /^sign in$/i })`, and assert `await expect(page.getByRole('region', { name: /signed-in user/i })).toContainText('admin')`. Observable result: POST `/api/auth/login` sends `pqc_encrypted_password` (no `password` field), returns an `unbak_pqt_` token, and loads **Connections & Snapshots**.
 - **Inspect PQC keys in UI:** Click `page.getByRole('link', { name: /security & audit/i })`, assert `await expect(page.getByRole('heading', { name: 'Security & Audit', level: 1 })).toBeVisible()`, and click `page.getByRole('tab', { name: /^pqc key management$/i })`. Observable result: `page.getByRole('region', { name: /active post-quantum keys/i })` lists active `ML-KEM-768` and `ML-DSA-65` key IDs matching `GET ${SERVER_URL}/api/crypto/pqc-keys`.
-- **Run client-side ML-DSA-65 audit verification:** Click `page.getByRole('tab', { name: /^audit log$/i })`, click `page.getByRole('button', { name: /verify ml-dsa-65 signatures \(client-side\)/i })`, and assert `await expect(page.getByText(/audit signatures verified locally in browser/i)).toBeVisible()`. Capture `${PROOF_DIR}/security-audit-verified.png`. Observable result: browser verifies every `ML-DSA-65` signature locally via `@noble/post-quantum` Web Worker.
+- **Run client-side ML-DSA-65 audit verification:** Click `page.getByRole('tab', { name: /^audit log$/i })`, click `page.getByRole('button', { name: /verify ml-dsa-65 signatures \(client-side\)/i })`, and assert `await expect(page.getByText(/verified locally in browser/i)).toBeVisible()`. Capture `${PROOF_DIR}/security-audit-verified.png`. Observable result: the browser verifies `ML-DSA-65` signatures for the loaded audit page via `@noble/post-quantum` Web Worker. On a fresh live instance the success copy is `audit signatures verified locally in browser`; a partial or filtered page says `audit signatures on this page verified locally in browser` and points at **Server verify** for the full chain.
 - **Cross-check server-side audit chain via API:** Run:
   ```bash
   ADMIN_TOKEN="$(jq -n --arg p "$(cat "$ADMIN_PW_FILE")" '{username:"admin",password:$p}' \
@@ -33,10 +33,12 @@ Preconditions: Live instance started with `.cursor/skills/verify-unbak/scripts/l
     | tee "${PROOF_DIR}/api-audit-verify.json" | jq -e '.chain_valid == true and .pqc_signatures_valid == true and .entries_checked >= 1'
   ```
   Observable result: JSON reports `"chain_valid": true`, `"pqc_signatures_valid": true`, and `entries_checked >= 1`.
-- **Sign out cleanly:** Click `page.getByRole('button', { name: /sign out/i })` and assert `await expect(page.getByRole('heading', { name: /sign in to unbak/i })).toBeVisible()`. Observable result: server revokes the session (`POST /api/auth/logout`) and UI returns to `LoginScreen`.
+- **Sign out cleanly:** Click `page.getByRole('region', { name: /signed-in user/i }).getByRole('button', { name: /account menu$/i })`, then `page.getByRole('menu', { name: /^account menu$/i }).getByRole('menuitem', { name: /sign out/i })`, and assert `await expect(page.getByRole('heading', { name: /sign in to unbak/i })).toBeVisible()`. Observable result: the UI clears the in-memory token, best-effort calls `POST /api/auth/logout`, and returns to `LoginScreen`.
 
 ## Gotchas
 
 - **Secure context required for browser Web Crypto:** `ML-KEM-768` encapsulation uses `window.crypto.subtle`, which browsers disable on non-loopback plain HTTP origins. Always open `http://127.0.0.1:<UI_PORT>` or `http://localhost:<UI_PORT>`.
 - **Session tokens live in memory only:** A full browser reload (`page.reload()`) clears the in-memory `unbak_pqt_` token and returns to `LoginScreen` by design; do not expect session persistence across hard reloads.
 - **Bootstrap admin vs mock accounts:** In `--mode live`, only `admin` and `approver` (with throwaway passwords in `$ADMIN_PW_FILE` / `$APPROVER_PW_FILE`) exist; mock accounts (`casey.admin` / `demo-password`) only work in `--mode mock`.
+- **Desktop Sign out is a menu item:** `getByRole('button', { name: /sign out/i })` matches nothing until the account menu is open, and even then the control is a `menuitem`.
+- **Wait for lazy screens:** After navigation, wait until `Loading screen…` disappears before asserting screen body content. The shell `h1` appears first.
