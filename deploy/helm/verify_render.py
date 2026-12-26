@@ -444,9 +444,12 @@ def verify_custom_overrides(server_flags: set[str], worker_flags: set[str]) -> N
     assert server_env["UNBAK_LISTEN_ADDR"] == "0.0.0.0:9090"
     assert not (extract_flag_names(server_args) - server_flags)
 
-    # Whitespace-only or malformed server.publicUrl fails at render time.
+    # Whitespace-only, non-string, or malformed server.publicUrl fails at render time.
     for bad_public_url in [
         "   ",
+        "123",
+        "///",
+        "https://",
         "ftp://console.example.com",
         "https://:8080",
         "https://console.example.com:",
@@ -454,6 +457,7 @@ def verify_custom_overrides(server_flags: set[str], worker_flags: set[str]) -> N
         "https://console.example.com:99999",
         "https://console.example.com:0",
         "https://console.example.com/app",
+        "https://console.example.com/app/",
         "https://user:pass@console.example.com",
         "https://console.example.com?a=1",
         "https://console.example.com#frag",
@@ -463,17 +467,21 @@ def verify_custom_overrides(server_flags: set[str], worker_flags: set[str]) -> N
             [f"server.publicUrl={bad_public_url}"],
             "server.publicUrl",
         )
-    # Valid trailing-slash, host:port, and IPv6 origins render cleanly.
-    for valid_public_url in [
-        "https://console.example.com:8443/",
-        "http://[::1]:5173/",
+    # Valid trailing-slash, host:port, IPv6, and multi-slash origins render without trailing slashes.
+    for raw_public_url, expected_public_url in [
+        ("https://console.example.com:8443/", "https://console.example.com:8443"),
+        ("http://[::1]:5173/", "http://[::1]:5173"),
+        ("https://console.example.com///", "https://console.example.com"),
     ]:
-        valid_docs = render_chart([f"server.publicUrl={valid_public_url}"])
+        valid_docs = render_chart([f"server.publicUrl={raw_public_url}"])
         valid_args = find_deployment(valid_docs, "-server")["spec"]["template"]["spec"][
             "containers"
         ][0]["args"]
-        assert f"--public-url={valid_public_url}" in valid_args, (
-            f"unexpected server args: {valid_args}"
+        assert f"--public-url={expected_public_url}" in valid_args, (
+            f"unexpected server args for {raw_public_url!r}: {valid_args}"
+        )
+        assert f"--public-url={raw_public_url}" not in valid_args, (
+            f"expected trailing slashes stripped for {raw_public_url!r}: {valid_args}"
         )
 
     server_mounts = {m["name"]: m for m in server_container["volumeMounts"]}
