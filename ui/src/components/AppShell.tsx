@@ -42,6 +42,7 @@ import {
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 import { useDismissiblePopover } from '../lib/useDismissiblePopover';
 import { useMenuButton } from '../lib/useMenuButton';
+import { Heading } from './FormControls';
 
 const ChangePasswordDialog = lazyWithRetry(
   () => import('./ChangePasswordDialog').then((m) => ({ default: m.ChangePasswordDialog })),
@@ -518,9 +519,9 @@ export function AppShell({
                 <Menu className="h-5 w-5" aria-hidden="true" />
               </button>
               <div className="min-w-0 flex-1 sm:flex-initial">
-                <h1 className="text-base sm:text-[22px] leading-snug sm:leading-7 font-semibold sm:font-medium text-on-surface whitespace-normal wrap-break-word">
+                <Heading as="h1" level="page" className="whitespace-normal wrap-break-word">
                   {activeNav.label}
-                </h1>
+                </Heading>
                 <p className="hidden sm:block text-sm text-on-surface-variant">
                   {activeNav.description}
                 </p>

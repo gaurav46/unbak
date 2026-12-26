@@ -314,7 +314,8 @@ export function SnapshotPicker({ idPrefix, value, onChange }: SnapshotPickerProp
               tone="danger"
               disabled={pickerError.isRetrying}
               onClick={pickerError.onRetry}
-              className="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium shrink-0"
+              size="sm"
+              className="shrink-0"
             >
               <RefreshCw
                 className={`h-3 w-3 ${pickerError.isRetrying ? 'animate-spin' : ''}`}
@@ -326,7 +327,8 @@ export function SnapshotPicker({ idPrefix, value, onChange }: SnapshotPickerProp
               <OutlinedButton
                 tone="neutral"
                 onClick={handleSwitchToFirstConnection}
-                className="inline-flex items-center rounded-md px-2.5 py-1 text-xs font-medium shrink-0"
+                size="sm"
+                className="shrink-0"
               >
                 Switch Connection
               </OutlinedButton>

@@ -46,6 +46,7 @@ import {
   Select,
   TextArea,
   TextInput,
+  Heading,
 } from './FormControls';
 import { ModalDialog, useModalFocusContext } from './ModalDialog';
 import { QueryBackedSelect, type PickerQueryStatus } from './PickerQueryState';
@@ -563,7 +564,7 @@ function ImportPipelineModalBody({
                 ref={uploadTriggerRef}
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
-                className="inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium"
+                size="sm"
               >
                 <Upload className="h-3.5 w-3.5" aria-hidden="true" />
                 Upload JSON file
@@ -575,7 +576,7 @@ function ImportPipelineModalBody({
                     armEditorFocus();
                     onShowPasteEditorChange(true);
                   }}
-                  className="inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium"
+                  size="sm"
                 >
                   <ClipboardPaste className="h-3.5 w-3.5" aria-hidden="true" />
                   Paste JSON
@@ -588,7 +589,7 @@ function ImportPipelineModalBody({
                     armSummaryFocus();
                     onShowPasteEditorChange(false);
                   }}
-                  className="rounded-full px-3 py-1 text-xs font-medium"
+                  size="sm"
                 >
                   Done editing
                 </OutlinedButton>
@@ -1395,9 +1396,9 @@ export function ImportPipelineModal({
       header={
         <div className="flex items-start justify-between gap-3 border-b border-slate-200 px-6 py-4">
           <div className="min-w-0">
-            <h2 id={titleId} className="text-lg font-semibold text-slate-900">
+            <Heading level="dialog" id={titleId}>
               Import Pipeline JSON
-            </h2>
+            </Heading>
             <p className="mt-0.5 text-xs text-slate-600">
               Upload or paste a versioned pipeline configuration file (v1).
             </p>
@@ -1420,12 +1421,7 @@ export function ImportPipelineModal({
       bodyClassName="px-6 py-5 space-y-5 text-xs"
       footer={
         <div className="flex items-center justify-end gap-2.5 border-t border-slate-200 bg-slate-50/70 px-6 py-3.5">
-          <OutlinedButton
-            type="button"
-            disabled={importPipeline.isPending}
-            onClick={onClose}
-            className="rounded-full px-4 py-1.5 text-xs font-semibold"
-          >
+          <OutlinedButton type="button" disabled={importPipeline.isPending} onClick={onClose}>
             Cancel
           </OutlinedButton>
           <ActionButton
@@ -1434,7 +1430,6 @@ export function ImportPipelineModal({
             pending={importPipeline.isPending}
             preserveFocusWhenPending
             pendingLabel={mode === 'create' ? 'Importing…' : 'Updating…'}
-            className="rounded-full px-4 py-1.5 text-xs font-semibold"
           >
             {mode === 'create' ? 'Import & Create Pipeline' : 'Import & Update Pipeline'}
           </ActionButton>

@@ -92,7 +92,7 @@ const CatalogRefreshSchemaButton = memo(function CatalogRefreshSchemaButton({
         tone="outlined"
         disabled
         disabledReason="Scan is queued waiting for an active unbak-worker. Cancel the scan to start a new one."
-        className="rounded-full px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
+        className="whitespace-nowrap shrink-0"
       >
         Queued (no worker)
       </ActionButton>
@@ -118,7 +118,7 @@ const CatalogRefreshSchemaButton = memo(function CatalogRefreshSchemaButton({
       }}
       onClick={onRefresh}
       icon={<RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />}
-      className="rounded-full px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
+      className="whitespace-nowrap shrink-0"
     >
       Refresh Source Schema
     </ActionButton>
@@ -709,7 +709,8 @@ export function CatalogExplorerScreen({
                       handleRefreshSchema();
                     }}
                     icon={<RefreshCw className="h-3 w-3" aria-hidden="true" />}
-                    className="rounded-full px-2.5 py-1 text-xs font-semibold whitespace-nowrap shrink-0"
+                    size="sm"
+                    className="whitespace-nowrap shrink-0"
                   >
                     Retry Scan
                   </ActionButton>
@@ -745,7 +746,8 @@ export function CatalogExplorerScreen({
                     void discoveryJobsQuery.refetch();
                   }}
                   icon={<RefreshCw className="h-3 w-3" aria-hidden="true" />}
-                  className="rounded-full px-2.5 py-1 text-xs font-semibold whitespace-nowrap shrink-0"
+                  size="sm"
+                  className="whitespace-nowrap shrink-0"
                 >
                   Retry
                 </ActionButton>

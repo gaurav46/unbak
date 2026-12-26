@@ -1,6 +1,7 @@
 import { AlertTriangle } from 'lucide-react';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useCopyFeedback } from '../lib/useCopyFeedback';
+import { Heading } from './FormControls';
 
 export const SSH_TUNNEL_COMMAND = 'ssh -L 5173:localhost:5173 <host>';
 
@@ -35,7 +36,9 @@ export function SecureContextBanner({
       <div role="alert" className="flex items-start gap-2.5">
         <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" aria-hidden="true" />
         <div className="min-w-0">
-          <h2 className="text-xs font-bold text-amber-950">Secure connection required</h2>
+          <Heading level="card" className="text-amber-950">
+            Secure connection required
+          </Heading>
           <p className="mt-0.5 text-[11px] leading-relaxed text-amber-900">
             Browser encryption is unavailable on non-localhost HTTP. Open the console using one of
             these options:

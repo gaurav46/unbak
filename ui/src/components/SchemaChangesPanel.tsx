@@ -53,7 +53,7 @@ import { ApplyDriftToDraftDrawer } from './ApplyDriftToDraftDrawer';
 import { AsyncSection } from './AsyncSection';
 import { DetailPopover } from './DetailPopover';
 import { EmptyState } from './EmptyState';
-import { ActionButton, Checkbox, OutlinedButton, Select, TextInput } from './FormControls';
+import { ActionButton, Checkbox, OutlinedButton, Select, TextInput, Heading } from './FormControls';
 import { InlineDisclosure } from './InlineDisclosure';
 import { LoadingStatus, restoreFocusOrFallback } from './LiveStatusRegion';
 import { QueryErrorBanner } from './QueryErrorBanner';
@@ -842,13 +842,14 @@ export function SchemaChangesPanel({
             <>
               <div className="flex flex-wrap items-start justify-between gap-3">
                 <div>
-                  <h2
+                  <Heading
+                    level="section"
                     id="schema-changes-heading"
-                    className="text-base font-semibold text-slate-900 flex items-center gap-2"
+                    className="flex items-center gap-2"
                   >
                     <GitCompareArrows className="h-4 w-4 text-indigo-600" aria-hidden="true" />
                     Schema Changes
-                  </h2>
+                  </Heading>
                   <p className="text-xs text-slate-600 mt-0.5">
                     Tracked structural drift between snapshot revisions with impacted policies and
                     pipeline gate status.
@@ -1077,7 +1078,8 @@ export function SchemaChangesPanel({
             <OutlinedButton
               tone="neutral"
               onClick={handleClearFilters}
-              className="rounded-md px-2.5 py-1.5 text-xs font-medium whitespace-nowrap"
+              size="sm"
+              className="whitespace-nowrap"
             >
               Clear Filters
             </OutlinedButton>
@@ -1149,7 +1151,8 @@ export function SchemaChangesPanel({
                   onClick={() =>
                     onOpenPolicy(stagedDraftBanner.policyId, stagedDraftBanner.tableKey)
                   }
-                  className="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-semibold whitespace-nowrap"
+                  size="sm"
+                  className="whitespace-nowrap"
                 >
                   <ExternalLink className="h-3 w-3" aria-hidden="true" />
                   {`Open Draft v${stagedDraftBanner.draftVersion} in Policy Editor`}
@@ -1259,7 +1262,6 @@ export function SchemaChangesPanel({
                     pendingLabel="Refreshing…"
                     onClick={onRefreshSchema}
                     icon={<RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />}
-                    className="rounded-full px-5 py-2 text-xs font-semibold"
                   >
                     Refresh Source Schema
                   </ActionButton>
@@ -1309,11 +1311,7 @@ export function SchemaChangesPanel({
               <div className="px-5 py-8 flex flex-wrap items-center justify-between gap-3 text-sm text-slate-600">
                 <span>No schema changes match the current filters.</span>
                 {hasActiveFilters && (
-                  <OutlinedButton
-                    tone="neutral"
-                    onClick={handleClearFilters}
-                    className="rounded-md px-3 py-1.5 text-xs font-medium"
-                  >
+                  <OutlinedButton tone="neutral" onClick={handleClearFilters}>
                     Clear Filters
                   </OutlinedButton>
                 )}
@@ -1434,7 +1432,7 @@ function BulkTriageBar({
             disabled={isBulkPending || applyToDraftDisabled}
             disabledReason={applyToDraftDisabledReason}
             onClick={onApplyToDraft}
-            className="rounded-md px-3 py-1.5 text-xs font-semibold whitespace-nowrap"
+            className="whitespace-nowrap"
           >
             {`Apply to Draft Policy (${selectedCount})`}
           </ActionButton>
@@ -1460,7 +1458,7 @@ function BulkTriageBar({
                     : undefined
             }
             onClick={() => void onBulkTriage('acknowledged', bulkNote)}
-            className="rounded-md px-3 py-1.5 text-xs font-semibold whitespace-nowrap"
+            className="whitespace-nowrap"
           >
             {`Acknowledge (${eligibleAcknowledgeCount})`}
           </ActionButton>
@@ -1483,7 +1481,7 @@ function BulkTriageBar({
                   : undefined
             }
             onClick={() => void onBulkTriage('resolved', bulkNote)}
-            className="rounded-md px-3 py-1.5 text-xs font-semibold whitespace-nowrap"
+            className="whitespace-nowrap"
           >
             {`Mark Resolved (${selectedCount})`}
           </ActionButton>
@@ -1491,7 +1489,8 @@ function BulkTriageBar({
             tone="neutral"
             disabled={isBulkPending}
             onClick={onClearSelection}
-            className="rounded-md px-2.5 py-1.5 text-xs font-medium whitespace-nowrap"
+            size="sm"
+            className="whitespace-nowrap"
           >
             Clear
           </OutlinedButton>
@@ -1549,7 +1548,8 @@ function BulkTriageBar({
                 tone="warning"
                 disabled={isPipelineRefetching || isBulkPending}
                 onClick={onRetryPipelineCheck}
-                className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-semibold whitespace-nowrap"
+                size="sm"
+                className="whitespace-nowrap"
               >
                 <RefreshCw
                   className={`h-3 w-3 ${isPipelineRefetching ? 'animate-spin' : ''}`}
@@ -1632,17 +1632,12 @@ function InlineTriageForm({
           tone="primary"
           disabled={isPending}
           onClick={() => onConfirm(change, targetStatus, triageNote)}
-          className="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-semibold"
+          size="sm"
         >
           <Check className="h-3.5 w-3.5" aria-hidden="true" />
           Confirm
         </OutlinedButton>
-        <OutlinedButton
-          tone="neutral"
-          disabled={isPending}
-          onClick={onCancel}
-          className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs"
-        >
+        <OutlinedButton tone="neutral" disabled={isPending} onClick={onCancel} size="sm">
           <X className="h-3.5 w-3.5" aria-hidden="true" />
           Cancel
         </OutlinedButton>
@@ -1851,7 +1846,8 @@ const SchemaChangeRow = memo(function SchemaChangeRow({
                         : undefined
                   }
                   onClick={() => onApplyRowToDraft(change)}
-                  className="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-semibold whitespace-nowrap"
+                  size="sm"
+                  className="whitespace-nowrap"
                 >
                   <FilePlus2 className="h-3 w-3" aria-hidden="true" />
                   Apply to Draft
@@ -1862,7 +1858,8 @@ const SchemaChangeRow = memo(function SchemaChangeRow({
                   ref={(el) => onRegisterActionRef(`${change.id}:open-policy`, el)}
                   tone="primary"
                   onClick={() => onOpenPolicy(primaryPolicy.policy_id, tableKey)}
-                  className="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-semibold whitespace-nowrap"
+                  size="sm"
+                  className="whitespace-nowrap"
                 >
                   <ExternalLink className="h-3 w-3" aria-hidden="true" />
                   Open in Policy
@@ -1877,7 +1874,8 @@ const SchemaChangeRow = memo(function SchemaChangeRow({
                     tone="neutral"
                     disabled={isBulkPending}
                     onClick={() => onStartRowTriage(change.id, 'acknowledged')}
-                    className="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-semibold whitespace-nowrap"
+                    size="sm"
+                    className="whitespace-nowrap"
                   >
                     Acknowledge
                   </OutlinedButton>
@@ -1887,7 +1885,8 @@ const SchemaChangeRow = memo(function SchemaChangeRow({
                   tone="neutral"
                   disabled={isBulkPending}
                   onClick={() => onStartRowTriage(change.id, 'resolved')}
-                  className="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-semibold whitespace-nowrap"
+                  size="sm"
+                  className="whitespace-nowrap"
                 >
                   Mark Resolved
                 </OutlinedButton>

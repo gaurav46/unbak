@@ -39,7 +39,7 @@ import { POLICY_COLUMN_ACTIONS } from '../lib/policyJson';
 import { formatColumnAction } from '../lib/presentation';
 import { formatRbacRequirement } from '../lib/rbacGuidance';
 import { actionSupportsKeyName } from '../lib/transformParams';
-import { ActionButton, Checkbox, OutlinedButton, Select, TextInput } from './FormControls';
+import { ActionButton, Checkbox, OutlinedButton, Select, TextInput, Heading } from './FormControls';
 import { LoadingStatus } from './LiveStatusRegion';
 import { QueryErrorBanner } from './QueryErrorBanner';
 import { SlideOverDrawer } from './SlideOverDrawer';
@@ -997,13 +997,10 @@ function RecommendedRulesDrawerContent({
       <div className="shrink-0">
         <div className="flex items-start justify-between gap-3 border-b border-slate-200 px-5 py-4">
           <div className="min-w-0">
-            <h2
-              id={titleId}
-              className="flex items-center gap-2 text-base font-semibold text-slate-900"
-            >
+            <Heading level="drawer" id={titleId} className="flex items-center gap-2">
               <Sparkles className="h-4 w-4 text-indigo-600 shrink-0" aria-hidden="true" />
               Recommended Rules
-            </h2>
+            </Heading>
             <p className="mt-0.5 text-xs text-slate-600 tabular-nums">
               {totalCount} unprotected sensitive {totalCount === 1 ? 'column' : 'columns'} in{' '}
               <span className="font-mono font-medium text-slate-900">{policy.name}</span>
@@ -1121,12 +1118,7 @@ function RecommendedRulesDrawerContent({
           {selectedCount} of {totalCount} {totalCount === 1 ? 'rule' : 'rules'} selected
         </span>
         <div className="flex items-center gap-2">
-          <OutlinedButton
-            onClick={onClose}
-            className="rounded-lg px-3.5 py-2 text-xs font-semibold"
-          >
-            Cancel
-          </OutlinedButton>
+          <OutlinedButton onClick={onClose}>Cancel</OutlinedButton>
           <ActionButton
             disabled={!canApply}
             disabledReason={
@@ -1138,7 +1130,7 @@ function RecommendedRulesDrawerContent({
             }
             onClick={handleApply}
             data-testid="recommended-rules-apply-btn"
-            className="rounded-lg px-4 py-2 text-xs font-semibold tabular-nums"
+            className="tabular-nums"
           >
             Apply {selectedCount} {selectedCount === 1 ? 'Rule' : 'Rules'} to Draft
           </ActionButton>

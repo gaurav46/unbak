@@ -1,7 +1,7 @@
 import { useId, useRef, type RefObject } from 'react';
 import { AlertTriangle, Loader2, Trash2 } from 'lucide-react';
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
-import { ActionButton, OutlinedButton } from './FormControls';
+import { ActionButton, OutlinedButton, Heading } from './FormControls';
 import { ModalDialog } from './ModalDialog';
 
 export interface DependentPolicySummary {
@@ -150,14 +150,9 @@ export function RemoveSampleDatasetDialog({
           <Trash2 className="h-5 w-5" aria-hidden="true" />
         </span>
         <div className="min-w-0">
-          <h2
-            ref={headingRef}
-            id={titleId}
-            tabIndex={-1}
-            className="text-base font-semibold text-slate-900"
-          >
+          <Heading level="dialog" ref={headingRef} id={titleId} tabIndex={-1}>
             {showCascadeTitle ? 'Remove sample dataset and dependents' : 'Remove sample dataset'}
-          </h2>
+          </Heading>
           <p id={descriptionId} className="mt-1 text-sm leading-relaxed text-slate-600">
             {hasDependents
               ? buildDependentLead(policyCount, pipelineCount)
@@ -240,7 +235,8 @@ export function RemoveSampleDatasetDialog({
                 armDependentsErrorFocusRestore();
                 onRetryDependents();
               }}
-              className="shrink-0 rounded-full px-3 py-1 text-xs font-medium"
+              size="sm"
+              className="shrink-0"
             >
               Retry
             </OutlinedButton>
@@ -275,7 +271,7 @@ export function RemoveSampleDatasetDialog({
                   armConflictFocusRestore();
                   onRetryWithCascade();
                 }}
-                className="rounded-full bg-white px-3.5 py-1.5 text-xs font-semibold"
+                className="bg-white"
               >
                 Retry with Cascade Removal
               </ActionButton>
@@ -308,12 +304,7 @@ export function RemoveSampleDatasetDialog({
       )}
 
       <div className="mt-6 flex flex-wrap items-center justify-end gap-3">
-        <OutlinedButton
-          ref={cancelButtonRef}
-          disabled={deleting}
-          onClick={onCancel}
-          className="rounded-full px-4 py-2 text-sm font-medium"
-        >
+        <OutlinedButton ref={cancelButtonRef} disabled={deleting} onClick={onCancel} size="lg">
           Cancel
         </OutlinedButton>
         <ActionButton
@@ -324,7 +315,7 @@ export function RemoveSampleDatasetDialog({
           disabledReason={confirmDisabledReason}
           icon={<Trash2 className="h-4 w-4" aria-hidden="true" />}
           onClick={onConfirm}
-          className="rounded-full px-4 py-2 text-sm font-medium"
+          size="lg"
         >
           {showCascadeTitle ? 'Remove Sample Data & Dependents' : 'Remove Sample Data'}
         </ActionButton>

@@ -45,6 +45,7 @@ import {
   Select,
   TextInput,
   focusFieldById,
+  Heading,
 } from './FormControls';
 import { KeyReferenceField, LeafTransformParamsEditor } from './LeafTransformParamsEditor';
 import type { PickerQueryStatus } from './PickerQueryState';
@@ -861,9 +862,9 @@ function RulePackEditorDrawerContent({
       header={
         <div className="flex items-start justify-between gap-3 border-b border-slate-200 px-6 py-4">
           <div className="min-w-0">
-            <h2 id={titleId} className="text-base font-bold text-slate-900">
+            <Heading level="drawer" id={titleId}>
               {mode === 'create' ? 'Add Rule Pack' : 'Edit Rule Pack'}
-            </h2>
+            </Heading>
             <p className="mt-0.5 text-xs text-slate-600">
               {mode === 'create'
                 ? 'Define custom column-name regex rules dispatched to discovery workers.'
@@ -902,7 +903,7 @@ function RulePackEditorDrawerContent({
                   ref={keepEditingButtonRef}
                   type="button"
                   onClick={handleKeepEditing}
-                  className="rounded-lg px-3 py-1 text-xs font-medium"
+                  size="sm"
                 >
                   Keep editing
                 </OutlinedButton>
@@ -922,7 +923,7 @@ function RulePackEditorDrawerContent({
                 type="button"
                 onClick={handleRequestClose}
                 disabled={saving}
-                className="rounded-lg px-3.5 py-2 text-sm font-semibold"
+                size="lg"
               >
                 Cancel
               </OutlinedButton>
@@ -932,7 +933,8 @@ function RulePackEditorDrawerContent({
                 disabled={saving}
                 pending={saving && submitIntent === 'save'}
                 pendingLabel="Saving…"
-                className="rounded-lg px-3.5 py-2 text-sm font-semibold shadow-xs"
+                size="lg"
+                className="shadow-xs"
               >
                 {mode === 'create' ? 'Create Rule Pack' : 'Save Rule Pack'}
               </ActionButton>
@@ -945,7 +947,8 @@ function RulePackEditorDrawerContent({
                   pendingLabel="Saving…"
                   onClick={handleSubmitAndRescan}
                   icon={<RefreshCw className="h-4 w-4" aria-hidden="true" />}
-                  className="rounded-lg px-3.5 py-2 text-sm font-semibold shadow-xs"
+                  size="lg"
+                  className="shadow-xs"
                 >
                   Save &amp; Re-scan
                 </ActionButton>
@@ -974,7 +977,8 @@ function RulePackEditorDrawerContent({
               <OutlinedButton
                 type="button"
                 onClick={handleReloadLatest}
-                className="rounded-lg border-amber-300 bg-white px-2.5 py-1 text-xs font-semibold text-amber-900 hover:bg-amber-100/60"
+                size="sm"
+                className="border-amber-300 bg-white text-amber-900 hover:bg-amber-100/60"
               >
                 Reload latest
               </OutlinedButton>
@@ -1091,7 +1095,7 @@ function RulePackEditorDrawerContent({
             type="button"
             onClick={handleAddRule}
             disabled={saving}
-            className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-1.5 text-xs font-semibold"
+            className="shrink-0 whitespace-nowrap"
           >
             <Plus className="h-3.5 w-3.5" aria-hidden="true" />
             Add Rule
@@ -1280,7 +1284,8 @@ function RulePackEditorDrawerContent({
                             aria-controls={
                               isQuickCreateOpen ? `${rulePrefix}-quick-create-panel` : undefined
                             }
-                            className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-xs font-semibold"
+                            size="sm"
+                            className="shrink-0 whitespace-nowrap"
                           >
                             <Plus className="h-3.5 w-3.5" aria-hidden="true" />
                             New Preset
@@ -1311,7 +1316,8 @@ function RulePackEditorDrawerContent({
                               type="button"
                               onClick={onRetryPresets}
                               disabled={saving || presetsFetching}
-                              className="inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold"
+                              size="sm"
+                              className="shrink-0"
                             >
                               <RefreshCw
                                 className={`h-3 w-3 ${presetsFetching ? 'animate-spin' : ''}`}
@@ -1514,7 +1520,7 @@ function RulePackEditorDrawerContent({
                               type="button"
                               onClick={() => handleCancelQuickCreate(rule.key)}
                               disabled={creatingPreset}
-                              className="rounded-lg px-2.5 py-1 text-xs font-medium"
+                              size="sm"
                             >
                               Cancel
                             </OutlinedButton>
@@ -1522,7 +1528,7 @@ function RulePackEditorDrawerContent({
                               type="button"
                               onClick={() => void handleQuickCreateSave(rule.key)}
                               disabled={creatingPreset}
-                              className="rounded-lg px-3 py-1 text-xs font-semibold"
+                              size="sm"
                             >
                               {creatingPreset ? 'Saving…' : 'Save & Bind'}
                             </ActionButton>

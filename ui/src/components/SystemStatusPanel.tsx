@@ -27,7 +27,7 @@ import {
   buildWorkerRemediationCommand,
   validateWorkerPath,
 } from '../lib/workerCommand';
-import { OutlinedButton, Select, TextInput } from './FormControls';
+import { OutlinedButton, Select, TextInput, Heading } from './FormControls';
 import { LoadingStatus } from './LiveStatusRegion';
 import { QueryErrorBanner } from './QueryErrorBanner';
 import { ScrollableRegion } from './ScrollableRegion';
@@ -199,22 +199,15 @@ export function SystemStatusPanel({ onNavigate }: SystemStatusPanelProps = {}) {
       <section aria-labelledby="control-plane-services-heading" className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h2
-              id="control-plane-services-heading"
-              className="text-base font-semibold text-on-surface"
-            >
+            <Heading level="section" id="control-plane-services-heading">
               Control Plane Services
-            </h2>
+            </Heading>
             <p className="text-xs text-on-surface-variant">
               Live status of control-plane API, metadata storage, and passively tracked worker
               fleet.
             </p>
           </div>
-          <OutlinedButton
-            onClick={handleRefresh}
-            disabled={isRetrying}
-            className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs"
-          >
+          <OutlinedButton onClick={handleRefresh} disabled={isRetrying}>
             <RefreshCw
               className={`h-3.5 w-3.5 ${isRetrying ? 'animate-spin' : ''}`}
               aria-hidden="true"
@@ -436,7 +429,8 @@ export function SystemStatusPanel({ onNavigate }: SystemStatusPanelProps = {}) {
                   void copyCommand(remediationCommand);
                 }
               }}
-              className="inline-flex shrink-0 items-center gap-1.5 rounded-full px-3 py-1 text-[11px]"
+              size="sm"
+              className="shrink-0"
             >
               {copyCommandStatus === 'copied' ? (
                 <Check className="h-3.5 w-3.5 text-emerald-700" aria-hidden="true" />
@@ -457,9 +451,9 @@ export function SystemStatusPanel({ onNavigate }: SystemStatusPanelProps = {}) {
       <section aria-labelledby="worker-instances-heading" className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h2 id="worker-instances-heading" className="text-base font-semibold text-on-surface">
+            <Heading level="section" id="worker-instances-heading">
               Worker Instances ({filteredWorkers.length})
-            </h2>
+            </Heading>
             <p className="text-xs text-on-surface-variant">
               Online when seen within 15s, stale between 15s and 60s, offline after 60s.
             </p>

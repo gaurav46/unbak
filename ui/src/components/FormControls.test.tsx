@@ -11,6 +11,7 @@ import {
   FieldError,
   FormErrorSummary,
   FormField,
+  Heading,
   OutlinedButton,
   Select,
   Switch,
@@ -108,9 +109,7 @@ describe('FormControls', () => {
   });
 
   it('renders OutlinedButton with type="button" default and semantic high-contrast tones', () => {
-    const { rerender } = render(
-      <OutlinedButton className="rounded-full px-3 py-1.5 text-xs">Cancel</OutlinedButton>,
-    );
+    const { rerender } = render(<OutlinedButton>Cancel</OutlinedButton>);
     const btn = screen.getByRole('button', { name: 'Cancel' });
     expect(btn).toHaveAttribute('type', 'button');
     expect(btn).toHaveClass(
@@ -121,7 +120,7 @@ describe('FormControls', () => {
     );
 
     rerender(
-      <OutlinedButton tone="primary" type="submit" className="rounded-lg px-3 py-1.5 text-xs">
+      <OutlinedButton tone="primary" type="submit">
         Apply
       </OutlinedButton>,
     );
@@ -129,11 +128,7 @@ describe('FormControls', () => {
     expect(primaryBtn).toHaveAttribute('type', 'submit');
     expect(primaryBtn).toHaveClass('border', 'border-primary');
 
-    rerender(
-      <OutlinedButton tone="danger" className="rounded-full px-3 py-1.5 text-xs">
-        Delete
-      </OutlinedButton>,
-    );
+    rerender(<OutlinedButton tone="danger">Delete</OutlinedButton>);
     expect(screen.getByRole('button', { name: 'Delete' })).toHaveClass('border', 'border-rose-600');
   });
 
@@ -173,7 +168,6 @@ describe('FormControls', () => {
         tone="primary"
         icon={<Play className="h-3.5 w-3.5" data-testid="play-icon" />}
         onClick={onClick}
-        className="rounded-lg px-3 py-1.5 text-xs"
       >
         Start Run
       </ActionButton>,
@@ -196,7 +190,6 @@ describe('FormControls', () => {
         pendingLabel="Starting…"
         icon={<Play className="h-3.5 w-3.5" data-testid="play-icon" />}
         onClick={onClick}
-        className="rounded-lg px-3 py-1.5 text-xs"
       >
         Start Run
       </ActionButton>,
@@ -210,7 +203,7 @@ describe('FormControls', () => {
     expect(pendingBtn.querySelector('.animate-spin')).toBeInTheDocument();
 
     rerender(
-      <ActionButton tone="danger" type="submit" className="rounded-lg px-3 py-1.5 text-xs">
+      <ActionButton tone="danger" type="submit">
         Abort Run
       </ActionButton>,
     );
@@ -218,11 +211,7 @@ describe('FormControls', () => {
     expect(dangerBtn).toHaveAttribute('type', 'submit');
     expect(dangerBtn).toHaveClass('bg-rose-600', 'text-white');
 
-    rerender(
-      <ActionButton tone="outlined" className="rounded-lg px-3 py-1.5 text-xs">
-        Dry Run
-      </ActionButton>,
-    );
+    rerender(<ActionButton tone="outlined">Dry Run</ActionButton>);
     expect(screen.getByRole('button', { name: 'Dry Run' })).toHaveClass('border', 'border-outline');
   });
 
@@ -956,5 +945,89 @@ describe('FormControls', () => {
 
     expect(focusFirstCheckbox(null)).toBe(false);
     expect(focusFirstCheckbox('does-not-exist')).toBe(false);
+  });
+
+  it('applies canonical pill corners, font-medium, and typed size presets to OutlinedButton and ActionButton without caller classes', () => {
+    render(
+      <div>
+        <OutlinedButton>Default outlined</OutlinedButton>
+        <OutlinedButton size="sm">Small outlined</OutlinedButton>
+        <OutlinedButton size="lg">Large outlined</OutlinedButton>
+        <OutlinedButton iconOnly aria-label="Icon outlined">
+          X
+        </OutlinedButton>
+        <ActionButton>Default action</ActionButton>
+        <ActionButton size="sm">Small action</ActionButton>
+        <ActionButton size="lg">Large action</ActionButton>
+      </div>,
+    );
+
+    const defaultOutlined = screen.getByRole('button', { name: 'Default outlined' });
+    expect(defaultOutlined).toHaveClass('rounded-full', 'font-medium', 'min-h-9', 'px-4', 'py-2');
+
+    const smallOutlined = screen.getByRole('button', { name: 'Small outlined' });
+    expect(smallOutlined).toHaveClass('rounded-full', 'font-medium', 'min-h-7', 'px-3', 'py-1');
+
+    const largeOutlined = screen.getByRole('button', { name: 'Large outlined' });
+    expect(largeOutlined).toHaveClass(
+      'rounded-full',
+      'font-medium',
+      'min-h-10',
+      'px-5',
+      'py-2.5',
+      'text-sm',
+    );
+
+    const iconOutlined = screen.getByRole('button', { name: 'Icon outlined' });
+    expect(iconOutlined).toHaveClass('rounded-full', 'h-8', 'w-8', 'p-0');
+
+    const defaultAction = screen.getByRole('button', { name: 'Default action' });
+    expect(defaultAction).toHaveClass('rounded-full', 'font-medium', 'min-h-9', 'px-4', 'py-2');
+
+    const smallAction = screen.getByRole('button', { name: 'Small action' });
+    expect(smallAction).toHaveClass('rounded-full', 'font-medium', 'min-h-7', 'px-3', 'py-1');
+
+    const largeAction = screen.getByRole('button', { name: 'Large action' });
+    expect(largeAction).toHaveClass(
+      'rounded-full',
+      'font-medium',
+      'min-h-10',
+      'px-5',
+      'py-2.5',
+      'text-sm',
+    );
+  });
+
+  it('renders Heading with semantic Material 3 level tokens, default tags, custom tag override, and ref forwarding', () => {
+    const headingRef = createRef<HTMLHeadingElement>();
+    render(
+      <div>
+        <Heading level="page" ref={headingRef} tabIndex={-1}>
+          Transform Presets
+        </Heading>
+        <Heading level="section">Masking Presets</Heading>
+        <Heading level="dialog">Confirm Action</Heading>
+        <Heading level="drawer">Apply Drift to Draft</Heading>
+        <Heading level="card" as="h3">
+          Preset Card
+        </Heading>
+      </div>,
+    );
+
+    const page = screen.getByRole('heading', { level: 1, name: 'Transform Presets' });
+    expect(headingRef.current).toBe(page);
+    expect(page).toHaveClass('sm:text-heading-page', 'font-medium', 'text-on-surface');
+
+    const section = screen.getByRole('heading', { level: 2, name: 'Masking Presets' });
+    expect(section).toHaveClass('text-heading-section', 'font-semibold', 'text-on-surface');
+
+    const dialog = screen.getByRole('heading', { level: 2, name: 'Confirm Action' });
+    expect(dialog).toHaveClass('text-heading-dialog', 'font-semibold', 'text-on-surface');
+
+    const drawer = screen.getByRole('heading', { level: 2, name: 'Apply Drift to Draft' });
+    expect(drawer).toHaveClass('text-heading-drawer', 'font-semibold', 'text-on-surface');
+
+    const card = screen.getByRole('heading', { level: 3, name: 'Preset Card' });
+    expect(card).toHaveClass('text-heading-card', 'font-semibold', 'text-on-surface');
   });
 });

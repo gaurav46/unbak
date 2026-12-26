@@ -93,11 +93,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
             <Heading className="text-base font-semibold text-rose-900">{title}</Heading>
             <p className="text-sm text-rose-700 leading-relaxed">{effectiveDescription}</p>
             <div className="pt-2">
-              <OutlinedButton
-                tone="danger"
-                onClick={this.handleReset}
-                className="inline-flex items-center gap-1.5 rounded-full px-4 py-2 text-xs font-semibold transition-colors"
-              >
+              <OutlinedButton tone="danger" onClick={this.handleReset}>
                 <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>{resetLabel}</span>
               </OutlinedButton>
@@ -110,7 +106,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
             <OutlinedButton
               tone="neutral"
               onClick={() => window.location.reload()}
-              className="shrink-0 inline-flex items-center justify-center rounded-full px-4 py-2 text-xs font-semibold transition-colors"
+              className="shrink-0"
             >
               Reload &amp; sign in again
             </OutlinedButton>

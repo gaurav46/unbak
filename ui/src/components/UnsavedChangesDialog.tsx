@@ -1,6 +1,6 @@
 import { useId, useRef, type ReactNode } from 'react';
 import { AlertTriangle, Save } from 'lucide-react';
-import { OutlinedButton } from './FormControls';
+import { OutlinedButton, Heading } from './FormControls';
 import { ModalDialog } from './ModalDialog';
 
 export interface UnsavedChangesDialogProps {
@@ -69,9 +69,9 @@ export function UnsavedChangesDialog({
           <AlertTriangle className="h-5 w-5" aria-hidden="true" />
         </span>
         <div className="min-w-0 space-y-1">
-          <h2 id={titleId} className="text-base font-semibold text-slate-900">
+          <Heading level="dialog" id={titleId}>
             {title}
-          </h2>
+          </Heading>
           <div id={descriptionId} className="text-sm text-slate-600">
             {description}
           </div>
@@ -94,20 +94,10 @@ export function UnsavedChangesDialog({
       )}
 
       <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
-        <OutlinedButton
-          ref={stayButtonRef}
-          disabled={saving}
-          onClick={handleStay}
-          className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
-        >
+        <OutlinedButton ref={stayButtonRef} disabled={saving} onClick={handleStay}>
           Stay
         </OutlinedButton>
-        <OutlinedButton
-          tone="danger"
-          disabled={saving}
-          onClick={handleDiscard}
-          className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
-        >
+        <OutlinedButton tone="danger" disabled={saving} onClick={handleDiscard}>
           {discardLabel}
         </OutlinedButton>
         <button

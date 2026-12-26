@@ -1006,7 +1006,7 @@ const TableFreshnessSection = memo(function TableFreshnessSection({
                             onClick={() => onClearTable(fullTableName)}
                             aria-label={`Clear ${fullTableName}`}
                             data-testid={`clear-table-btn-${fullTableName}`}
-                            className="inline-flex items-center rounded-full px-2.5 py-0.5 text-[11px] font-medium"
+                            size="sm"
                           >
                             Clear
                           </OutlinedButton>
