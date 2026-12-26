@@ -1356,14 +1356,26 @@ describe('AccountScreen', () => {
     const alert = within(scopesGroup).getByRole('alert');
     expect(alert).toHaveTextContent(/select at least one permission scope/i);
     expect(alert.id).not.toBe('');
+    expect(scopesGroup).not.toHaveAttribute('aria-invalid');
     expect(scopesGroup).toHaveAttribute('aria-describedby', alert.id);
-    expect(runsCheckbox).toHaveAttribute('aria-invalid', 'true');
+
+    const allScopeCheckboxes = within(scopesGroup).getAllByRole('checkbox');
+    expect(allScopeCheckboxes.length).toBeGreaterThan(0);
+    for (const cb of allScopeCheckboxes) {
+      expect(cb).toHaveAttribute('aria-invalid', 'true');
+      expect(cb).toHaveAttribute('aria-describedby', alert.id);
+    }
+    expect(allScopeCheckboxes[0]).toHaveFocus();
+    expect(within(dialog).getByRole('button', { name: /^worker$/i })).not.toHaveFocus();
 
     // Selecting a scope clears the error and invalid state.
     await user.click(within(dialog).getByRole('button', { name: /^worker$/i }));
     expect(within(scopesGroup).queryByRole('alert')).not.toBeInTheDocument();
     expect(scopesGroup).not.toHaveAttribute('aria-describedby');
-    expect(runsCheckbox).not.toHaveAttribute('aria-invalid');
+    for (const cb of allScopeCheckboxes) {
+      expect(cb).not.toHaveAttribute('aria-invalid');
+      expect(cb).not.toHaveAttribute('aria-describedby');
+    }
   });
 
   it('opens and dismisses the multi-scope popover via keyboard and Escape', async () => {
