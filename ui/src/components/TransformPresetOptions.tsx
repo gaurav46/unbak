@@ -23,31 +23,36 @@ export function partitionTransformPresets(
 
 export interface TransformPresetOptionsProps {
   presets: readonly TransformPresetRecord[];
+  disabledPresetReasons?: ReadonlyMap<string, string>;
 }
 
-export function TransformPresetOptions({ presets }: TransformPresetOptionsProps) {
+export function TransformPresetOptions({
+  presets,
+  disabledPresetReasons,
+}: TransformPresetOptionsProps) {
   const { builtIn, custom } = useMemo(() => partitionTransformPresets(presets), [presets]);
+
+  const renderOption = (preset: TransformPresetRecord) => {
+    const disabledReason = disabledPresetReasons?.get(preset.id);
+    const isDisabled = Boolean(disabledReason);
+    return (
+      <option
+        key={preset.id}
+        value={preset.id}
+        disabled={isDisabled}
+        title={disabledReason || undefined}
+      >
+        {isDisabled ? `${preset.name} (Blocked in lower-env)` : preset.name}
+      </option>
+    );
+  };
 
   return (
     <>
       {builtIn.length > 0 && (
-        <optgroup label="Built-in presets">
-          {builtIn.map((p) => (
-            <option key={p.id} value={p.id}>
-              {p.name}
-            </option>
-          ))}
-        </optgroup>
+        <optgroup label="Built-in presets">{builtIn.map(renderOption)}</optgroup>
       )}
-      {custom.length > 0 && (
-        <optgroup label="Custom presets">
-          {custom.map((p) => (
-            <option key={p.id} value={p.id}>
-              {p.name}
-            </option>
-          ))}
-        </optgroup>
-      )}
+      {custom.length > 0 && <optgroup label="Custom presets">{custom.map(renderOption)}</optgroup>}
     </>
   );
 }

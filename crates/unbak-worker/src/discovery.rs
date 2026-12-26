@@ -483,33 +483,12 @@ fn classify_and_mask_table(
     let table_ref = format!("{}.{}", table.id.schema, table.id.name);
     let col_names: Vec<String> = table.columns.iter().map(|c| c.name.clone()).collect();
 
-    let mut table_suggestions = Vec::new();
-    let mut single_col_table = TableMeta {
-        id: table.id,
-        columns: Vec::with_capacity(1),
-        primary_key: Vec::new(),
-        foreign_keys: Vec::new(),
-        estimated_rows: None,
-        estimated_bytes: None,
+    let Some(table_suggestions) =
+        classifier.classify_table_cancellable(&table, &batches, || cancel.is_cancelled())
+    else {
+        drop(batches);
+        return Err(WorkerError::Core(unbak_core::Error::Cancelled));
     };
-
-    for column in table.columns {
-        if cancel.is_cancelled() {
-            drop(batches);
-            return Err(WorkerError::Core(unbak_core::Error::Cancelled));
-        }
-        single_col_table.columns.clear();
-        single_col_table.columns.push(column);
-        table_suggestions.extend(classifier.classify_table(&single_col_table, &batches));
-    }
-
-    table_suggestions.sort_by(|a, b| {
-        a.table
-            .cmp(&b.table)
-            .then_with(|| a.column.cmp(&b.column))
-            .then_with(|| a.suggested_label.cmp(&b.suggested_label))
-            .then_with(|| a.detector.cmp(&b.detector))
-    });
 
     // Track highest-confidence detected label per column so row-aligned table samples mask
     // sensitive columns before leaving the worker.

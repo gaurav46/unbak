@@ -1,116 +1,124 @@
 //! Fixed typed constant literal replacement (`constant`) for Arrow arrays.
 //!
-//! Parses the configured literal once per batch via [`unbak_policy::parse_constant_literal`] and
-//! materializes an Arrow array matching the source column's [`LogicalType`] and `DataType`.
-//! Preserves `NULL` rows when `preserve_nulls == true`, or replaces every row (including `NULL`s)
-//! when `preserve_nulls == false`.
+//! Precompiles constant literals via [`unbak_policy::parse_constant_literal`] and materializes
+//! Arrow arrays in bulk matching the source column's [`LogicalType`] and `DataType`.
+//! Preserves `NULL` rows by reusing the input null bitmap when `preserve_nulls == true`, or
+//! replaces every row (including `NULL`s) when `preserve_nulls == false`.
 
 use std::sync::Arc;
 
-use arrow_array::builder::{
-    BooleanBuilder, Decimal128Builder, FixedSizeBinaryBuilder, GenericBinaryBuilder,
-    GenericStringBuilder, PrimitiveBuilder,
-};
+use arrow_array::builder::BooleanBufferBuilder;
 use arrow_array::types::{
-    Date32Type, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type,
-    Time64NanosecondType, TimestampMicrosecondType, TimestampNanosecondType, UInt8Type,
+    Date32Type, Decimal128Type, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type,
+    Int64Type, Time64NanosecondType, TimestampMicrosecondType, TimestampNanosecondType, UInt8Type,
 };
-use arrow_array::{Array, ArrayRef, ArrowPrimitiveType, OffsetSizeTrait};
-use arrow_schema::DataType;
+use arrow_array::{
+    Array, ArrayRef, ArrowPrimitiveType, BooleanArray, FixedSizeBinaryArray, GenericBinaryArray,
+    GenericStringArray, OffsetSizeTrait, PrimitiveArray,
+};
+use arrow_schema::{ArrowError, DataType};
 use unbak_policy::{ParsedConstant, PolicyError, parse_constant_literal};
 use unbak_types::LogicalType;
 
 use crate::error::{DeidError, Result};
-
-fn fill_rows<B>(
-    builder: &mut B,
-    array: &dyn Array,
-    preserve_nulls: bool,
-    mut append_null: impl FnMut(&mut B),
-    mut append_value: impl FnMut(&mut B),
-) {
-    for i in 0..array.len() {
-        if preserve_nulls && array.is_null(i) {
-            append_null(builder);
-        } else {
-            append_value(builder);
-        }
-    }
-}
 
 fn fill_primitive<T: ArrowPrimitiveType>(
     array: &dyn Array,
     value: T::Native,
     preserve_nulls: bool,
 ) -> ArrayRef {
-    fill_primitive_with_builder(
-        PrimitiveBuilder::<T>::with_capacity(array.len()),
-        array,
-        value,
-        preserve_nulls,
+    let n = array.len();
+    let nulls = if preserve_nulls && array.null_count() > 0 {
+        array.nulls().cloned()
+    } else {
+        None
+    };
+    Arc::new(PrimitiveArray::<T>::new(vec![value; n].into(), nulls))
+}
+
+fn fill_decimal128(
+    array: &dyn Array,
+    value: i128,
+    precision: u8,
+    scale: i8,
+    preserve_nulls: bool,
+) -> ArrayRef {
+    let n = array.len();
+    let nulls = if preserve_nulls && array.null_count() > 0 {
+        array.nulls().cloned()
+    } else {
+        None
+    };
+    Arc::new(
+        PrimitiveArray::<Decimal128Type>::new(vec![value; n].into(), nulls)
+            .with_data_type(DataType::Decimal128(precision, scale)),
     )
 }
 
-fn fill_primitive_with_builder<T: ArrowPrimitiveType>(
-    mut builder: PrimitiveBuilder<T>,
-    array: &dyn Array,
-    value: T::Native,
-    preserve_nulls: bool,
-) -> ArrayRef {
-    fill_rows(
-        &mut builder,
-        array,
-        preserve_nulls,
-        PrimitiveBuilder::append_null,
-        |b| b.append_value(value),
-    );
-    Arc::new(builder.finish())
-}
-
 fn fill_boolean(array: &dyn Array, value: bool, preserve_nulls: bool) -> ArrayRef {
-    let mut builder = BooleanBuilder::with_capacity(array.len());
-    fill_rows(
-        &mut builder,
-        array,
-        preserve_nulls,
-        BooleanBuilder::append_null,
-        |b| b.append_value(value),
-    );
-    Arc::new(builder.finish())
+    let n = array.len();
+    let nulls = if preserve_nulls && array.null_count() > 0 {
+        array.nulls().cloned()
+    } else {
+        None
+    };
+    let mut builder = BooleanBufferBuilder::new(n);
+    builder.append_n(n, value);
+    Arc::new(BooleanArray::new(builder.finish(), nulls))
 }
 
 fn fill_string<O: OffsetSizeTrait>(
     array: &dyn Array,
     value: &str,
     preserve_nulls: bool,
-) -> ArrayRef {
+    op: &'static str,
+) -> Result<ArrayRef> {
     let n = array.len();
-    let mut builder = GenericStringBuilder::<O>::with_capacity(n, n.saturating_mul(value.len()));
-    fill_rows(
-        &mut builder,
-        array,
-        preserve_nulls,
-        GenericStringBuilder::append_null,
-        |b| b.append_value(value),
-    );
-    Arc::new(builder.finish())
+    let nulls = if preserve_nulls && array.null_count() > 0 {
+        if array.null_count() == n {
+            return Ok(Arc::new(GenericStringArray::<O>::new_null(n)));
+        }
+        array.nulls().cloned()
+    } else {
+        None
+    };
+    let repeated = GenericStringArray::<O>::try_new_repeated(value, n)
+        .map_err(|err| DeidError::arrow(op, &err))?;
+    if nulls.is_some() {
+        let (offsets, values, _) = repeated.into_parts();
+        let arr = GenericStringArray::<O>::try_new(offsets, values, nulls)
+            .map_err(|err| DeidError::arrow(op, &err))?;
+        Ok(Arc::new(arr))
+    } else {
+        Ok(Arc::new(repeated))
+    }
 }
 
 fn fill_binary<O: OffsetSizeTrait>(
     array: &dyn Array,
     value: &[u8],
     preserve_nulls: bool,
-) -> ArrayRef {
+    op: &'static str,
+) -> Result<ArrayRef> {
     let n = array.len();
-    let mut builder = GenericBinaryBuilder::<O>::with_capacity(n, n.saturating_mul(value.len()));
-    fill_rows(
-        &mut builder,
-        array,
-        preserve_nulls,
-        GenericBinaryBuilder::append_null,
-        |b| b.append_value(value),
-    );
-    Arc::new(builder.finish())
+    let nulls = if preserve_nulls && array.null_count() > 0 {
+        if array.null_count() == n {
+            return Ok(Arc::new(GenericBinaryArray::<O>::new_null(n)));
+        }
+        array.nulls().cloned()
+    } else {
+        None
+    };
+    let repeated = GenericBinaryArray::<O>::try_new_repeated(value, n)
+        .map_err(|err| DeidError::arrow(op, &err))?;
+    if nulls.is_some() {
+        let (offsets, values, _) = repeated.into_parts();
+        let arr = GenericBinaryArray::<O>::try_new(offsets, values, nulls)
+            .map_err(|err| DeidError::arrow(op, &err))?;
+        Ok(Arc::new(arr))
+    } else {
+        Ok(Arc::new(repeated))
+    }
 }
 
 fn fill_fixed_size_binary(
@@ -120,17 +128,52 @@ fn fill_fixed_size_binary(
     preserve_nulls: bool,
     op: &'static str,
 ) -> Result<ArrayRef> {
-    let mut builder = FixedSizeBinaryBuilder::with_capacity(array.len(), byte_width);
-    for i in 0..array.len() {
-        if preserve_nulls && array.is_null(i) {
-            builder.append_null();
-        } else {
-            builder
-                .append_value(value)
-                .map_err(|err| DeidError::arrow(op, &err))?;
+    let expected_width = usize::try_from(byte_width).map_err(|_| {
+        DeidError::arrow(
+            op,
+            &ArrowError::InvalidArgumentError(format!(
+                "Value length cannot be negative, got {byte_width}"
+            )),
+        )
+    })?;
+    if value.len() != expected_width {
+        return Err(DeidError::arrow(
+            op,
+            &ArrowError::InvalidArgumentError(format!(
+                "FixedSizeBinaryArray requires {expected_width} bytes per value, got {}",
+                value.len()
+            )),
+        ));
+    }
+
+    let n = array.len();
+    let total_bytes = n.checked_mul(expected_width).ok_or_else(|| {
+        DeidError::arrow(
+            op,
+            &ArrowError::MemoryError(format!(
+                "FixedSizeBinaryArray buffer size overflow ({n} * {expected_width})"
+            )),
+        )
+    })?;
+    let mut bytes = Vec::new();
+    if total_bytes > 0 {
+        bytes
+            .try_reserve_exact(total_bytes)
+            .map_err(|err| DeidError::arrow(op, &ArrowError::MemoryError(err.to_string())))?;
+        bytes.extend_from_slice(value);
+        while bytes.len() < total_bytes {
+            let to_copy = bytes.len().min(total_bytes - bytes.len());
+            bytes.extend_from_within(..to_copy);
         }
     }
-    Ok(Arc::new(builder.finish()))
+    let nulls = if preserve_nulls && array.null_count() > 0 {
+        array.nulls().cloned()
+    } else {
+        None
+    };
+    let arr = FixedSizeBinaryArray::try_new_with_len(byte_width, bytes.into(), nulls, n)
+        .map_err(|err| DeidError::arrow(op, &err))?;
+    Ok(Arc::new(arr))
 }
 
 fn materialize_constant(
@@ -172,24 +215,24 @@ fn materialize_constant(
                 precision,
                 scale,
             },
-        ) => Ok(fill_primitive_with_builder(
-            Decimal128Builder::with_capacity(array.len())
-                .with_data_type(DataType::Decimal128(*precision, *scale)),
+        ) => Ok(fill_decimal128(
             array,
             *v,
+            *precision,
+            *scale,
             preserve_nulls,
         )),
         (LogicalType::Utf8, ParsedConstant::Utf8(v)) => {
-            Ok(fill_string::<i32>(array, v, preserve_nulls))
+            fill_string::<i32>(array, v, preserve_nulls, "constant_utf8")
         }
         (LogicalType::LargeUtf8, ParsedConstant::Utf8(v)) => {
-            Ok(fill_string::<i64>(array, v, preserve_nulls))
+            fill_string::<i64>(array, v, preserve_nulls, "constant_large_utf8")
         }
         (LogicalType::Binary, ParsedConstant::Binary(v)) => {
-            Ok(fill_binary::<i32>(array, v, preserve_nulls))
+            fill_binary::<i32>(array, v, preserve_nulls, "constant_binary")
         }
         (LogicalType::LargeBinary, ParsedConstant::Binary(v)) => {
-            Ok(fill_binary::<i64>(array, v, preserve_nulls))
+            fill_binary::<i64>(array, v, preserve_nulls, "constant_large_binary")
         }
         (LogicalType::FixedSizeBinary(len), ParsedConstant::Binary(v)) => {
             fill_fixed_size_binary(array, *len, v, preserve_nulls, "constant_fixed_size_binary")
@@ -217,6 +260,31 @@ fn materialize_constant(
     }
 }
 
+pub(crate) fn parse_constant_for_column(
+    table: &str,
+    column: &str,
+    logical_type: &LogicalType,
+    value: &str,
+) -> Result<ParsedConstant> {
+    parse_constant_literal(logical_type, value).map_err(|reason| {
+        DeidError::Policy(PolicyError::InvalidRule {
+            table: table.to_owned(),
+            column: column.to_owned(),
+            reason: format!("`constant` literal invalid for `{logical_type}`: {reason}"),
+        })
+    })
+}
+
+pub(crate) fn constant_array_parsed(
+    column: &str,
+    array: &dyn Array,
+    logical_type: &LogicalType,
+    parsed: &ParsedConstant,
+    preserve_nulls: bool,
+) -> Result<ArrayRef> {
+    materialize_constant(column, array, logical_type, parsed, preserve_nulls)
+}
+
 /// Replace values in `array` with the parsed constant `value` matching `logical_type`.
 ///
 /// - When `preserve_nulls == true`, `NULL` entries in `array` remain `NULL`.
@@ -224,7 +292,8 @@ fn materialize_constant(
 ///
 /// # Errors
 /// - [`DeidError::Policy`] if `value` does not parse cleanly into `logical_type`.
-/// - [`DeidError::Arrow`] if Arrow builder construction fails (e.g. fixed-size binary mismatch).
+/// - [`DeidError::Arrow`] if Arrow array construction fails (e.g. fixed-size binary width mismatch
+///   or string/binary offset overflow).
 pub fn constant_array(
     column: &str,
     array: &dyn Array,
@@ -232,15 +301,8 @@ pub fn constant_array(
     value: &str,
     preserve_nulls: bool,
 ) -> Result<ArrayRef> {
-    let parsed = parse_constant_literal(logical_type, value).map_err(|reason| {
-        DeidError::Policy(PolicyError::InvalidRule {
-            table: "<runtime>".to_owned(),
-            column: column.to_owned(),
-            reason: format!("`constant` literal invalid for `{logical_type}`: {reason}"),
-        })
-    })?;
-
-    materialize_constant(column, array, logical_type, &parsed, preserve_nulls)
+    let parsed = parse_constant_for_column("<runtime>", column, logical_type, value)?;
+    constant_array_parsed(column, array, logical_type, &parsed, preserve_nulls)
 }
 
 #[cfg(test)]
@@ -553,6 +615,321 @@ mod tests {
                 operation: "constant",
                 ref data_type,
             } if column == "mismatched_col" && data_type == "Int32"
+        ));
+    }
+
+    #[test]
+    fn constant_array_handles_all_remaining_primitive_types() {
+        use arrow_array::{
+            Float32Array, Float64Array, Int8Array, Int16Array, Int64Array, UInt8Array,
+        };
+
+        let i8_in: ArrayRef = Arc::new(Int8Array::from(vec![Some(1), None]));
+        let i8_out = constant_array("c_i8", i8_in.as_ref(), &LogicalType::Int8, "-7", true)
+            .expect("int8 constant");
+        let i8_arr = i8_out.as_any().downcast_ref::<Int8Array>().unwrap();
+        assert_eq!(i8_arr.value(0), -7);
+        assert!(i8_arr.is_null(1));
+
+        let i16_in: ArrayRef = Arc::new(Int16Array::from(vec![Some(1), None]));
+        let i16_out = constant_array("c_i16", i16_in.as_ref(), &LogicalType::Int16, "320", false)
+            .expect("int16 constant");
+        let i16_arr = i16_out.as_any().downcast_ref::<Int16Array>().unwrap();
+        assert_eq!(i16_arr.value(0), 320);
+        assert_eq!(i16_arr.value(1), 320);
+        assert!(i16_arr.nulls().is_none());
+
+        let i64_in: ArrayRef = Arc::new(Int64Array::from(vec![Some(1), None]));
+        let i64_out = constant_array(
+            "c_i64",
+            i64_in.as_ref(),
+            &LogicalType::Int64,
+            "-9000000000",
+            true,
+        )
+        .expect("int64 constant");
+        let i64_arr = i64_out.as_any().downcast_ref::<Int64Array>().unwrap();
+        assert_eq!(i64_arr.value(0), -9_000_000_000);
+        assert!(i64_arr.is_null(1));
+
+        let u8_in: ArrayRef = Arc::new(UInt8Array::from(vec![Some(1), None]));
+        let u8_out = constant_array("c_u8", u8_in.as_ref(), &LogicalType::UInt8, "255", false)
+            .expect("uint8 constant");
+        let u8_arr = u8_out.as_any().downcast_ref::<UInt8Array>().unwrap();
+        assert_eq!(u8_arr.value(0), 255);
+        assert_eq!(u8_arr.value(1), 255);
+
+        let f32_in: ArrayRef = Arc::new(Float32Array::from(vec![Some(1.0), None]));
+        let f32_out = constant_array("c_f32", f32_in.as_ref(), &LogicalType::Float32, "1.5", true)
+            .expect("float32 constant");
+        let f32_arr = f32_out.as_any().downcast_ref::<Float32Array>().unwrap();
+        assert!((f32_arr.value(0) - 1.5_f32).abs() < f32::EPSILON);
+        assert!(f32_arr.is_null(1));
+
+        let f64_in: ArrayRef = Arc::new(Float64Array::from(vec![Some(1.0), None]));
+        let f64_out = constant_array(
+            "c_f64",
+            f64_in.as_ref(),
+            &LogicalType::Float64,
+            "-2.25",
+            false,
+        )
+        .expect("float64 constant");
+        let f64_arr = f64_out.as_any().downcast_ref::<Float64Array>().unwrap();
+        assert!((f64_arr.value(0) + 2.25_f64).abs() < f64::EPSILON);
+        assert!((f64_arr.value(1) + 2.25_f64).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn constant_array_handles_empty_arrays_across_kinds() {
+        let dec_ty = LogicalType::decimal(10, 2).unwrap();
+        let cases: Vec<(ArrayRef, LogicalType, &str)> = vec![
+            (
+                Arc::new(BooleanArray::from(Vec::<Option<bool>>::new())),
+                LogicalType::Boolean,
+                "true",
+            ),
+            (
+                Arc::new(Int32Array::from(Vec::<Option<i32>>::new())),
+                LogicalType::Int32,
+                "42",
+            ),
+            (
+                Arc::new(
+                    Decimal128Array::from(Vec::<Option<i128>>::new())
+                        .with_data_type(DataType::Decimal128(10, 2)),
+                ),
+                dec_ty,
+                "12.34",
+            ),
+            (
+                Arc::new(StringArray::from(Vec::<Option<&str>>::new())),
+                LogicalType::Utf8,
+                "EMPTY",
+            ),
+            (
+                Arc::new(LargeStringArray::from(Vec::<Option<&str>>::new())),
+                LogicalType::LargeUtf8,
+                "EMPTY",
+            ),
+            (
+                Arc::new(BinaryArray::from(Vec::<Option<&[u8]>>::new())),
+                LogicalType::Binary,
+                "0xabcd",
+            ),
+            (
+                Arc::new(LargeBinaryArray::from(Vec::<Option<&[u8]>>::new())),
+                LogicalType::LargeBinary,
+                "0xabcd",
+            ),
+            (
+                Arc::new(
+                    FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+                        std::iter::empty::<Option<[u8; 4]>>(),
+                        4,
+                    )
+                    .unwrap(),
+                ),
+                LogicalType::FixedSizeBinary(4),
+                "0x01020304",
+            ),
+            (
+                Arc::new(
+                    FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+                        std::iter::empty::<Option<[u8; 16]>>(),
+                        16,
+                    )
+                    .unwrap(),
+                ),
+                LogicalType::Uuid,
+                "00112233-4455-6677-8899-aabbccddeeff",
+            ),
+        ];
+
+        for (input, logical_type, literal) in cases {
+            for preserve_nulls in [true, false] {
+                let out = constant_array(
+                    "col",
+                    input.as_ref(),
+                    &logical_type,
+                    literal,
+                    preserve_nulls,
+                )
+                .expect("empty constant array");
+                assert!(out.is_empty());
+                assert_eq!(out.null_count(), 0);
+                assert_eq!(out.data_type(), input.data_type());
+            }
+        }
+    }
+
+    #[test]
+    fn constant_array_preserves_sliced_non_zero_offset_nulls() {
+        let base_i32 = Int32Array::from(vec![Some(1), None, Some(3), None, Some(5)]);
+        let sliced_i32 = base_i32.slice(2, 3); // [Some(3), None, Some(5)]
+        assert_eq!(sliced_i32.nulls().unwrap().offset(), 2);
+        let out_i32 =
+            constant_array("n", &sliced_i32, &LogicalType::Int32, "99", true).expect("sliced i32");
+        let a_i32 = out_i32.as_any().downcast_ref::<Int32Array>().unwrap();
+        assert_eq!(a_i32.len(), 3);
+        assert_eq!(a_i32.value(0), 99);
+        assert!(a_i32.is_null(1));
+        assert_eq!(a_i32.value(2), 99);
+
+        let base_bool = BooleanArray::from(vec![None, Some(false), None, Some(true), None]);
+        let sliced_bool = base_bool.slice(1, 3); // [Some(false), None, Some(true)]
+        assert_eq!(sliced_bool.offset(), 1);
+        assert_eq!(sliced_bool.nulls().unwrap().offset(), 1);
+        let out_bool = constant_array("b", &sliced_bool, &LogicalType::Boolean, "true", true)
+            .expect("sliced bool");
+        let a_bool = out_bool.as_any().downcast_ref::<BooleanArray>().unwrap();
+        assert!(a_bool.value(0));
+        assert!(a_bool.is_null(1));
+        assert!(a_bool.value(2));
+
+        let base_str = StringArray::from(vec![None, Some("a"), None, Some("b")]);
+        let sliced_str = base_str.slice(1, 3); // [Some("a"), None, Some("b")]
+        let out_str = constant_array("s", &sliced_str, &LogicalType::Utf8, "CONST", true)
+            .expect("sliced str");
+        let a_str = out_str.as_any().downcast_ref::<StringArray>().unwrap();
+        assert_eq!(a_str.value(0), "CONST");
+        assert!(a_str.is_null(1));
+        assert_eq!(a_str.value(2), "CONST");
+
+        let base_fsb = FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+            vec![None, Some([1_u8, 2, 3, 4]), None, Some([5, 6, 7, 8])].into_iter(),
+            4,
+        )
+        .unwrap();
+        let sliced_fsb = base_fsb.slice(1, 3);
+        let out_fsb = constant_array(
+            "f",
+            &sliced_fsb,
+            &LogicalType::FixedSizeBinary(4),
+            "0xdeadbeef",
+            true,
+        )
+        .expect("sliced fsb");
+        let a_fsb = out_fsb
+            .as_any()
+            .downcast_ref::<FixedSizeBinaryArray>()
+            .unwrap();
+        assert_eq!(a_fsb.value(0), &[0xde, 0xad, 0xbe, 0xef]);
+        assert!(a_fsb.is_null(1));
+        assert_eq!(a_fsb.value(2), &[0xde, 0xad, 0xbe, 0xef]);
+    }
+
+    #[test]
+    fn constant_array_handles_all_null_and_zero_null_inputs() {
+        let all_null_str: ArrayRef = Arc::new(StringArray::from(vec![None::<&str>, None, None]));
+        let keep_str = constant_array("s", all_null_str.as_ref(), &LogicalType::Utf8, "X", true)
+            .expect("all-null str keep");
+        assert_eq!(keep_str.len(), 3);
+        assert_eq!(keep_str.null_count(), 3);
+
+        let fill_str = constant_array("s", all_null_str.as_ref(), &LogicalType::Utf8, "X", false)
+            .expect("all-null str overwrite");
+        assert_eq!(fill_str.null_count(), 0);
+        assert!(fill_str.nulls().is_none());
+        let s_arr = fill_str.as_any().downcast_ref::<StringArray>().unwrap();
+        assert_eq!(s_arr.value(0), "X");
+        assert_eq!(s_arr.value(2), "X");
+
+        let all_null_bin: ArrayRef = Arc::new(BinaryArray::from(vec![None::<&[u8]>, None]));
+        let keep_bin = constant_array(
+            "b",
+            all_null_bin.as_ref(),
+            &LogicalType::Binary,
+            "0xaa",
+            true,
+        )
+        .expect("all-null bin keep");
+        assert_eq!(keep_bin.null_count(), 2);
+
+        let zero_null_i32: ArrayRef = Arc::new(Int32Array::from(vec![10, 20, 30]));
+        let out_i32 = constant_array("n", zero_null_i32.as_ref(), &LogicalType::Int32, "7", true)
+            .expect("zero-null i32");
+        assert!(out_i32.nulls().is_none());
+        let i_arr = out_i32.as_any().downcast_ref::<Int32Array>().unwrap();
+        assert_eq!(i_arr.values(), &[7, 7, 7]);
+    }
+
+    #[test]
+    fn constant_array_checks_utf8_and_binary_offset_overflow_and_empty_fsb_width() {
+        let big_str = "a".repeat(1_048_576);
+        let rows: ArrayRef = Arc::new(StringArray::from(vec!["x"; 2_049]));
+        let str_err = constant_array("s", rows.as_ref(), &LogicalType::Utf8, &big_str, false)
+            .expect_err("utf8 i32 offset overflow");
+        assert!(matches!(
+            str_err,
+            DeidError::Arrow {
+                context: "constant_utf8",
+                ..
+            }
+        ));
+
+        let bin_rows: ArrayRef = Arc::new(BinaryArray::from(vec![b"x".as_slice(); 2_049]));
+        let bin_err = constant_array_parsed(
+            "b",
+            bin_rows.as_ref(),
+            &LogicalType::Binary,
+            &ParsedConstant::Binary(vec![0xAB; 1_048_576]),
+            false,
+        )
+        .expect_err("binary i32 offset overflow");
+        assert!(matches!(
+            bin_err,
+            DeidError::Arrow {
+                context: "constant_binary",
+                ..
+            }
+        ));
+
+        // Width validation runs even on empty or all-null inputs.
+        let empty_fsb: ArrayRef = Arc::new(
+            FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+                std::iter::empty::<Option<[u8; 4]>>(),
+                4,
+            )
+            .unwrap(),
+        );
+        let fsb_err = constant_array_parsed(
+            "tag",
+            empty_fsb.as_ref(),
+            &LogicalType::FixedSizeBinary(4),
+            &ParsedConstant::Binary(vec![1, 2]),
+            true,
+        )
+        .expect_err("empty fsb width mismatch");
+        assert!(matches!(
+            fsb_err,
+            DeidError::Arrow {
+                context: "constant_fixed_size_binary",
+                ..
+            }
+        ));
+
+        let all_null_uuid: ArrayRef = Arc::new(
+            FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+                vec![None::<[u8; 16]>, None].into_iter(),
+                16,
+            )
+            .unwrap(),
+        );
+        let uuid_err = constant_array_parsed(
+            "ext_id",
+            all_null_uuid.as_ref(),
+            &LogicalType::Uuid,
+            &ParsedConstant::Binary(vec![1, 2]),
+            true,
+        )
+        .expect_err("all-null uuid width mismatch");
+        assert!(matches!(
+            uuid_err,
+            DeidError::Arrow {
+                context: "constant_uuid",
+                ..
+            }
         ));
     }
 }

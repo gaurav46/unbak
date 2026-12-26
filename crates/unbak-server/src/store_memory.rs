@@ -2894,7 +2894,7 @@ struct StoreInner {
     schema_changes: BTreeMap<Uuid, SchemaChange>,
     unresolved_schema_changes_by_connection: BTreeMap<Uuid, BTreeSet<Uuid>>,
     unresolved_breaking_schema_changes_by_connection: BTreeMap<Uuid, BTreeSet<Uuid>>,
-    schema_changes_by_snapshot: BTreeMap<Uuid, BTreeSet<Uuid>>,
+    schema_changes_by_snapshot: BTreeMap<Uuid, BTreeSet<SchemaChangeOrderKey>>,
     schema_changes_ordered: BTreeSet<SchemaChangeOrderKey>,
     schema_changes_by_connection: BTreeMap<Uuid, BTreeSet<SchemaChangeOrderKey>>,
     column_locations: BTreeMap<Uuid, ColumnCatalogLocation>,
@@ -3147,6 +3147,14 @@ enum ScheduledSkipReason {
 enum DiscoveryCompletionValidation {
     Proceed { connection_id: Uuid },
     IdempotentRetry(Box<CompleteDiscoveryJobResponse>),
+}
+
+enum RunCreationMode {
+    Standard {
+        snapshot_id: Option<Uuid>,
+        partition_count: Option<u32>,
+    },
+    ClearOnly,
 }
 
 const fn is_blocking_active_status(status: RunStatus) -> bool {
@@ -4221,10 +4229,18 @@ impl StoreInner {
     }
 
     fn insert_policy_version(&mut self, pv: PolicyVersion) {
+        let target_index = PolicyTargetIndex::from_definition(&pv.definition);
+        self.insert_policy_version_with_target_index(pv, target_index);
+    }
+
+    fn insert_policy_version_with_target_index(
+        &mut self,
+        pv: PolicyVersion,
+        target_index: PolicyTargetIndex,
+    ) {
         let key = (pv.policy_id, pv.version);
         let pv_id = pv.id;
         let policy_id = pv.policy_id;
-        let target_index = PolicyTargetIndex::from_definition(&pv.definition);
         self.index_policy_version_key_names(policy_id, &pv.definition);
         if let Some(prev) = self.policy_versions.insert(key, pv) {
             self.policy_version_key_by_id.remove(&prev.id);
@@ -4285,7 +4301,7 @@ impl StoreInner {
                 }
             }
             if let Some(by_snap) = self.schema_changes_by_snapshot.get_mut(&prev.snapshot_id) {
-                by_snap.remove(&prev.id);
+                by_snap.remove(&prev_key);
                 if by_snap.is_empty() {
                     self.schema_changes_by_snapshot.remove(&prev.snapshot_id);
                 }
@@ -4319,11 +4335,11 @@ impl StoreInner {
         self.schema_changes_by_connection
             .entry(connection_id)
             .or_default()
-            .insert(order_key);
+            .insert(order_key.clone());
         self.schema_changes_by_snapshot
             .entry(snapshot_id)
             .or_default()
-            .insert(id);
+            .insert(order_key);
         if status == SchemaChangeStatus::Unresolved {
             self.unresolved_schema_changes_by_connection
                 .entry(connection_id)
@@ -4409,7 +4425,7 @@ impl StoreInner {
                         .schema_changes_by_snapshot
                         .get_mut(&removed.snapshot_id)
                 {
-                    by_snap.remove(&change_id);
+                    by_snap.remove(&key);
                     if by_snap.is_empty() {
                         self.schema_changes_by_snapshot.remove(&removed.snapshot_id);
                     }
@@ -4581,13 +4597,13 @@ impl StoreInner {
     }
 
     fn count_snapshot_schema_changes(&self, snapshot_id: Uuid) -> (u32, u32) {
-        let Some(ids) = self.schema_changes_by_snapshot.get(&snapshot_id) else {
+        let Some(keys) = self.schema_changes_by_snapshot.get(&snapshot_id) else {
             return (0, 0);
         };
         let mut total = 0u32;
         let mut breaking = 0u32;
-        for id in ids {
-            if let Some(change) = self.schema_changes.get(id) {
+        for key in keys {
+            if let Some(change) = self.schema_changes.get(&key.5) {
                 total = total.saturating_add(1);
                 if change.severity == SchemaChangeSeverity::Breaking {
                     breaking = breaking.saturating_add(1);
@@ -5023,6 +5039,168 @@ impl StoreInner {
             partitions: created_partitions,
             wave_order: Vec::new(),
         })
+    }
+
+    fn create_run_locked(
+        &mut self,
+        actor: &AuthUser,
+        pipeline_id: Uuid,
+        selected_tables: Option<Vec<String>>,
+        mode: RunCreationMode,
+    ) -> Result<(Run, AuditEvent)> {
+        let (pipeline, conn_kind, pv) = {
+            let ctx = self.resolve_pipeline_execution_context(pipeline_id)?;
+            (
+                ctx.pipeline.clone(),
+                ctx.connection.kind.clone(),
+                ctx.policy_version.clone(),
+            )
+        };
+
+        if pv.state != PolicyVersionState::Approved {
+            let msg = match mode {
+                RunCreationMode::Standard { .. } => {
+                    "cannot start a run with an unapproved policy version"
+                }
+                RunCreationMode::ClearOnly => {
+                    "cannot clear destination with an unapproved policy version"
+                }
+            };
+            return Err(ServerError::Validation(msg.to_owned()));
+        }
+
+        if let RunCreationMode::Standard { snapshot_id, .. } = mode {
+            // Enforce configurable pipeline schema-drift gate before planning or leasing partitions.
+            let blocking_ids = self.blocking_schema_change_ids(&pipeline, &pv);
+            if !blocking_ids.is_empty() {
+                let ids: Vec<String> = blocking_ids.iter().map(Uuid::to_string).collect();
+                return Err(ServerError::Conflict(format!(
+                    "pipeline run blocked by drift_policy={} due to {} unresolved schema change(s): {}",
+                    pipeline.drift_policy.as_str(),
+                    ids.len(),
+                    ids.join(", ")
+                )));
+            }
+
+            if let Some(sid) = snapshot_id {
+                self.validate_snapshot_for_connection(
+                    sid,
+                    pipeline.connection_id,
+                    "pipeline connection",
+                )?;
+            }
+        }
+
+        let (selected_tables, selected_table_set) =
+            validate_selected_tables(selected_tables, &pv)?.unzip();
+
+        let run_id = Uuid::new_v4();
+        let clear_only = matches!(mode, RunCreationMode::ClearOnly);
+        let stage_id = format!(
+            "{}_{}",
+            if clear_only { "clear" } else { "stage" },
+            run_id.simple()
+        );
+        let (snapshot_id, planned) = match mode {
+            RunCreationMode::Standard {
+                snapshot_id,
+                partition_count,
+            } => (
+                snapshot_id,
+                self.plan_and_index_run_partitions(
+                    run_id,
+                    pipeline.connection_id,
+                    snapshot_id,
+                    &conn_kind,
+                    &pv,
+                    partition_count.unwrap_or(4),
+                    pipeline.retry_max_attempts,
+                    selected_table_set.as_ref(),
+                )?,
+            ),
+            RunCreationMode::ClearOnly => (
+                None,
+                self.plan_and_index_clear_partitions(
+                    run_id,
+                    &conn_kind,
+                    &pv,
+                    pipeline.retry_max_attempts,
+                    selected_table_set.as_ref(),
+                )?,
+            ),
+        };
+
+        let partitions_total = u32::try_from(planned.partitions.len()).unwrap_or(u32::MAX);
+        let policy_tables_total = u32::try_from(pv.definition.tables.len()).unwrap_or(u32::MAX);
+        let sink = self.sinks.get(&pipeline.sink_id);
+        let destination_targets =
+            resolve_run_destination_targets(sink, &pipeline, &pv, selected_table_set.as_ref())?;
+        let mut run = Run {
+            id: run_id,
+            pipeline_id: Some(pipeline_id),
+            pipeline_name: Some(pipeline.name.clone()),
+            snapshot_id,
+            policy_version_id: pv.id,
+            status: RunStatus::Planned,
+            read_mode: planned.read_mode,
+            stage_id: Some(stage_id),
+            commit_id: None,
+            key_versions: planned.key_versions,
+            rows_in: 0,
+            rows_out: 0,
+            bytes_written: 0,
+            triggered_by: actor.id(),
+            started_at: Timestamp::now(),
+            finished_at: None,
+            commit_started_at: None,
+            commit_finished_at: None,
+            post_job_started_at: None,
+            wave_order: planned.wave_order,
+            partitions_total,
+            partitions_completed: 0,
+            data_committed: false,
+            post_job_results: Vec::new(),
+            destination_namespace_mode: Some(pipeline.destination_namespace_mode),
+            destination_namespace_format: pipeline.destination_namespace_format.clone(),
+            destination_table_prefix: pipeline.destination_table_prefix.clone(),
+            destination_targets: destination_targets.clone(),
+            selected_tables: selected_tables.clone(),
+            policy_tables_total: Some(policy_tables_total),
+            clear_only,
+            partitions: Vec::new(),
+        };
+        self.insert_run(run.clone());
+        run.partitions = planned.partitions;
+
+        let mut metadata = json!({
+            "pipeline_id": pipeline_id,
+            "policy_version_id": pv.id,
+            "partition_count": run.partitions.len(),
+            "destination_namespace_mode": pipeline.destination_namespace_mode.as_str(),
+            "destination_namespace_format": pipeline.destination_namespace_format,
+            "destination_table_prefix": pipeline.destination_table_prefix,
+            "destination_targets": destination_targets,
+            "selected_tables": selected_tables,
+            "policy_tables_total": policy_tables_total,
+        });
+        if clear_only && let Some(obj) = metadata.as_object_mut() {
+            obj.insert("clear_only".to_owned(), serde_json::Value::Bool(true));
+        }
+
+        let audit_event = AuditEvent {
+            actor_id: Some(actor.id()),
+            actor_role: actor.primary_role_label(),
+            action: if clear_only {
+                "pipeline.clear"
+            } else {
+                "run.start"
+            }
+            .to_owned(),
+            resource_kind: "run".to_owned(),
+            resource_id: run_id.to_string(),
+            metadata,
+        };
+        Ok((run, audit_event))
     }
 
     fn skip_scheduled_pipeline(
@@ -6224,6 +6402,100 @@ impl StoreInner {
             .and_then(|entries| entries.last().map(|(_, snap_id)| *snap_id))
     }
 
+    fn get_policy(&self, policy_id: Uuid) -> Result<&Policy> {
+        self.policies
+            .get(&policy_id)
+            .ok_or_else(|| ServerError::NotFound {
+                resource: "policy",
+                id: policy_id.to_string(),
+            })
+    }
+
+    fn validate_snapshot_for_connection(
+        &self,
+        snapshot_id: Uuid,
+        connection_id: Uuid,
+        owner_label: &str,
+    ) -> Result<()> {
+        let Some(snap) = self.snapshots.get(&snapshot_id) else {
+            return Err(ServerError::NotFound {
+                resource: "snapshot",
+                id: snapshot_id.to_string(),
+            });
+        };
+        if snap.connection_id != connection_id {
+            return Err(ServerError::Validation(format!(
+                "snapshot `{snapshot_id}` does not belong to {owner_label} `{connection_id}`"
+            )));
+        }
+        Ok(())
+    }
+
+    fn resolve_snapshot_id_for_connection(
+        &self,
+        requested_snapshot_id: Option<Uuid>,
+        connection_id: Uuid,
+        owner_label: &str,
+    ) -> Result<Option<Uuid>> {
+        match requested_snapshot_id {
+            Some(sid) => {
+                self.validate_snapshot_for_connection(sid, connection_id, owner_label)?;
+                Ok(Some(sid))
+            }
+            None => Ok(self.latest_snapshot_id_for_connection(connection_id)),
+        }
+    }
+
+    fn resolve_policy_definition(
+        &self,
+        policy: &Policy,
+        draft_definition: Option<&PolicyDefinition>,
+        requested_version: Option<u32>,
+    ) -> Result<(u32, PolicyDefinition)> {
+        if let Some(draft) = draft_definition {
+            return Ok((
+                requested_version.unwrap_or(policy.latest_version),
+                draft.clone(),
+            ));
+        }
+        if let Some(ver) = requested_version {
+            let def = self
+                .policy_versions
+                .get(&(policy.id, ver))
+                .map(|pv| pv.definition.clone())
+                .ok_or_else(|| ServerError::NotFound {
+                    resource: "policy_version",
+                    id: format!("{}:v{ver}", policy.id),
+                })?;
+            return Ok((ver, def));
+        }
+        if policy.latest_version > 0 {
+            let def = self
+                .policy_versions
+                .get(&(policy.id, policy.latest_version))
+                .map(|pv| pv.definition.clone())
+                .unwrap_or(PolicyDefinition {
+                    tables: Vec::new(),
+                    subsetting: None,
+                });
+            return Ok((policy.latest_version, def));
+        }
+        Ok((
+            0,
+            PolicyDefinition {
+                tables: Vec::new(),
+                subsetting: None,
+            },
+        ))
+    }
+
+    fn catalog_tables_for_snapshot(&self, snapshot_id: Option<Uuid>) -> Arc<Vec<CatalogTableDto>> {
+        snapshot_id
+            .and_then(|sid| self.catalog_tables.get(&sid))
+            .map(Arc::clone)
+            .unwrap_or_default()
+    }
+
     fn connection_with_latest_snapshot(&self, conn: &Connection) -> Connection {
         let mut hydrated = conn.clone();
         hydrated.latest_snapshot_id = self.latest_snapshot_id_for_connection(conn.id);
@@ -6990,6 +7262,8 @@ pub struct InMemoryStore {
     dry_run_estimate_blocking_gate: Arc<StdMutex<Option<AuditVerifyBlockingGate>>>,
     #[cfg(test)]
     discovery_precompute_blocking_gate: Arc<StdMutex<Option<AuditVerifyBlockingGate>>>,
+    #[cfg(test)]
+    preset_propagate_blocking_gate: Arc<StdMutex<Option<AuditVerifyBlockingGate>>>,
 }
 
 impl Default for InMemoryStore {
@@ -7164,6 +7438,8 @@ impl InMemoryStore {
             dry_run_estimate_blocking_gate: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
             discovery_precompute_blocking_gate: Arc::new(StdMutex::new(None)),
+            #[cfg(test)]
+            preset_propagate_blocking_gate: Arc::new(StdMutex::new(None)),
         };
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             store.spawn_audit_worker_on(&handle);
@@ -7352,6 +7628,20 @@ impl InMemoryStore {
         gate: Option<AuditVerifyBlockingGate>,
     ) {
         if let Ok(mut slot) = self.discovery_precompute_blocking_gate.lock() {
+            *slot = gate;
+        }
+    }
+
+    /// Test helper: install `(entered, release)` barriers executed inside the
+    /// `spawn_blocking` precomputation closure of `propagate_transform_preset_inner` to
+    /// deterministically verify that `StoreInner` locks are not held during policy
+    /// rewriting, validation, hashing, and target-index construction.
+    #[cfg(test)]
+    pub(crate) fn set_preset_propagate_blocking_gate_for_test(
+        &self,
+        gate: Option<AuditVerifyBlockingGate>,
+    ) {
+        if let Ok(mut slot) = self.preset_propagate_blocking_gate.lock() {
             *slot = gate;
         }
     }
@@ -8509,6 +8799,601 @@ fn mask_discovery_table_samples(
     out
 }
 
+const MAX_PRESET_PROPAGATE_PRECOMPUTE_RETRIES: usize = 3;
+
+type LowerEnvClassificationSnapshot = BTreeMap<
+    Uuid,
+    BTreeMap<String, BTreeMap<String, BTreeMap<String, Option<ClassificationLabel>>>>,
+>;
+
+#[derive(Clone)]
+struct PresetPropagationFingerprint {
+    preset_id: Uuid,
+    built_in: bool,
+    preset_name: String,
+    action: ColumnAction,
+    key_name: Option<String>,
+    transform_params: Option<TransformParams>,
+    updated_at: Timestamp,
+    previous_configs: Vec<TransformPresetConfigSnapshot>,
+}
+
+#[derive(Clone)]
+struct LatestPolicyVersionFingerprint {
+    id: Uuid,
+    version: u32,
+    state: PolicyVersionState,
+    definition_hash: String,
+}
+
+#[derive(Clone)]
+struct TargetPolicyFingerprint {
+    policy_id: Uuid,
+    policy_name: String,
+    connection_id: Uuid,
+    environment: PolicyEnvironment,
+    latest_version: u32,
+    latest_pv: Option<LatestPolicyVersionFingerprint>,
+}
+
+struct ExistingPolicyVersionSnapshot {
+    id: Uuid,
+    version: u32,
+    state: PolicyVersionState,
+    created_at: Timestamp,
+    submitted_at: Option<Timestamp>,
+    finalized_at: Option<Timestamp>,
+    definition: PolicyDefinition,
+}
+
+struct TargetPolicySnapshot {
+    policy_id: Uuid,
+    policy_name: String,
+    connection_id: Uuid,
+    environment: PolicyEnvironment,
+    latest_version: u32,
+    latest_pv: Option<ExistingPolicyVersionSnapshot>,
+}
+
+struct PresetPropagationSnapshot {
+    preset: TransformPresetRecord,
+    previous_configs: Vec<TransformPresetConfigSnapshot>,
+    preset_fingerprint: PresetPropagationFingerprint,
+    targets: Vec<TargetPolicySnapshot>,
+    target_fingerprints: Vec<TargetPolicyFingerprint>,
+    lower_env_classifications: LowerEnvClassificationSnapshot,
+}
+
+struct PreparedPolicyUpdate {
+    policy_id: Uuid,
+    policy_name: String,
+    update_existing_draft: bool,
+    next_version: u32,
+    updated_columns: usize,
+    policy_version: PolicyVersion,
+    target_index: PolicyTargetIndex,
+}
+
+struct PrecomputedPresetPropagation {
+    skipped_results: Vec<PropagatePolicyDraftResult>,
+    prepared_updates: Vec<PreparedPolicyUpdate>,
+}
+
+enum PresetPropagateCommitOutcome {
+    Committed(PropagateTransformPresetResponse),
+    Retry,
+}
+
+fn capture_preset_propagation_snapshot(
+    guard: &StoreInner,
+    preset_id: Uuid,
+    deduped_policy_ids: &[Uuid],
+) -> Result<PresetPropagationSnapshot> {
+    let preset = builtin_transform_presets()
+        .into_iter()
+        .find(|p| p.id == preset_id)
+        .or_else(|| guard.custom_transform_presets.get(&preset_id).cloned())
+        .ok_or_else(|| ServerError::NotFound {
+            resource: "transform_preset",
+            id: preset_id.to_string(),
+        })?;
+
+    let previous_configs = guard
+        .previous_transform_preset_configs
+        .get(&preset_id)
+        .cloned()
+        .unwrap_or_default();
+
+    let preset_fingerprint = PresetPropagationFingerprint {
+        preset_id,
+        built_in: preset.built_in,
+        preset_name: preset.name.clone(),
+        action: preset.action,
+        key_name: preset.key_name.clone(),
+        transform_params: preset.transform_params.clone(),
+        updated_at: preset.updated_at,
+        previous_configs: previous_configs.clone(),
+    };
+
+    let mut targets = Vec::with_capacity(deduped_policy_ids.len());
+    let mut target_fingerprints = Vec::with_capacity(deduped_policy_ids.len());
+    let mut lower_env_classifications: LowerEnvClassificationSnapshot = BTreeMap::new();
+
+    for &policy_id in deduped_policy_ids {
+        let policy = guard
+            .policies
+            .get(&policy_id)
+            .ok_or_else(|| ServerError::NotFound {
+                resource: "policy",
+                id: policy_id.to_string(),
+            })?;
+        if policy.archived_at.is_some() {
+            return Err(ServerError::Conflict(format!(
+                "archived policy `{}` cannot be modified",
+                policy.name
+            )));
+        }
+
+        let (latest_pv_snap, latest_pv_fp) = if policy.latest_version == 0 {
+            (None, None)
+        } else {
+            let latest_pv = guard
+                .policy_versions
+                .get(&(policy_id, policy.latest_version))
+                .ok_or_else(|| ServerError::NotFound {
+                    resource: "policy_version",
+                    id: format!("{policy_id}:v{}", policy.latest_version),
+                })?;
+
+            if policy.environment == PolicyEnvironment::LowerEnv {
+                let conn_entry = lower_env_classifications
+                    .entry(policy.connection_id)
+                    .or_default();
+                for table in &latest_pv.definition.tables {
+                    let schema_entry = conn_entry.entry(table.schema_name.clone()).or_default();
+                    let table_entry = schema_entry.entry(table.table_name.clone()).or_default();
+                    for col in &table.columns {
+                        table_entry.entry(col.column.clone()).or_insert_with(|| {
+                            guard.latest_classification_for_column_name(
+                                policy.connection_id,
+                                &table.schema_name,
+                                &table.table_name,
+                                &col.column,
+                            )
+                        });
+                    }
+                }
+            }
+
+            let snap = ExistingPolicyVersionSnapshot {
+                id: latest_pv.id,
+                version: latest_pv.version,
+                state: latest_pv.state,
+                created_at: latest_pv.created_at,
+                submitted_at: latest_pv.submitted_at,
+                finalized_at: latest_pv.finalized_at,
+                definition: latest_pv.definition.clone(),
+            };
+            let fp = LatestPolicyVersionFingerprint {
+                id: latest_pv.id,
+                version: latest_pv.version,
+                state: latest_pv.state,
+                definition_hash: latest_pv.definition_hash.clone(),
+            };
+            (Some(snap), Some(fp))
+        };
+
+        target_fingerprints.push(TargetPolicyFingerprint {
+            policy_id,
+            policy_name: policy.name.clone(),
+            connection_id: policy.connection_id,
+            environment: policy.environment,
+            latest_version: policy.latest_version,
+            latest_pv: latest_pv_fp,
+        });
+        targets.push(TargetPolicySnapshot {
+            policy_id,
+            policy_name: policy.name.clone(),
+            connection_id: policy.connection_id,
+            environment: policy.environment,
+            latest_version: policy.latest_version,
+            latest_pv: latest_pv_snap,
+        });
+    }
+
+    Ok(PresetPropagationSnapshot {
+        preset,
+        previous_configs,
+        preset_fingerprint,
+        targets,
+        target_fingerprints,
+        lower_env_classifications,
+    })
+}
+
+fn rewrite_definition_for_preset_propagation(
+    definition: &mut PolicyDefinition,
+    preset: &TransformPresetRecord,
+    previous_configs: &[TransformPresetConfigSnapshot],
+    include_overrides: bool,
+) -> usize {
+    let is_baseline_for_propagation =
+        |action: ColumnAction, key_name: Option<&str>, params: Option<&TransformParams>| -> bool {
+            if transform_preset_config_matches(
+                action,
+                key_name,
+                params,
+                preset.action,
+                preset.key_name.as_deref(),
+                preset.transform_params.as_ref(),
+            ) {
+                return true;
+            }
+            previous_configs
+                .iter()
+                .any(|(prev_action, prev_key, prev_params)| {
+                    transform_preset_config_matches(
+                        action,
+                        key_name,
+                        params,
+                        *prev_action,
+                        prev_key.as_deref(),
+                        prev_params.as_ref(),
+                    )
+                })
+        };
+
+    let mut updated_columns = 0usize;
+    for table in &mut definition.tables {
+        for col in &mut table.columns {
+            if col.preset_id != Some(preset.id) {
+                continue;
+            }
+            let already_matches = transform_preset_config_matches(
+                col.action,
+                col.key_name.as_deref(),
+                col.transform_params.as_ref(),
+                preset.action,
+                preset.key_name.as_deref(),
+                preset.transform_params.as_ref(),
+            );
+            if already_matches {
+                continue;
+            }
+            if include_overrides
+                || is_baseline_for_propagation(
+                    col.action,
+                    col.key_name.as_deref(),
+                    col.transform_params.as_ref(),
+                )
+            {
+                col.action = preset.action;
+                col.key_name.clone_from(&preset.key_name);
+                col.transform_params.clone_from(&preset.transform_params);
+                updated_columns += 1;
+            }
+        }
+        for row_rule in &mut table.rows {
+            for override_val in row_rule.column_overrides.values_mut() {
+                let RowColumnOverride::Detailed(spec) = override_val else {
+                    continue;
+                };
+                if spec.preset_id != Some(preset.id) {
+                    continue;
+                }
+                let already_matches = transform_preset_config_matches(
+                    spec.action,
+                    spec.key_name.as_deref(),
+                    spec.transform_params.as_ref(),
+                    preset.action,
+                    preset.key_name.as_deref(),
+                    preset.transform_params.as_ref(),
+                );
+                if already_matches {
+                    continue;
+                }
+                if include_overrides
+                    || is_baseline_for_propagation(
+                        spec.action,
+                        spec.key_name.as_deref(),
+                        spec.transform_params.as_ref(),
+                    )
+                {
+                    spec.action = preset.action;
+                    spec.key_name.clone_from(&preset.key_name);
+                    spec.transform_params.clone_from(&preset.transform_params);
+                    updated_columns += 1;
+                }
+            }
+        }
+    }
+    updated_columns
+}
+
+fn precompute_preset_propagation(
+    snapshot: PresetPropagationSnapshot,
+    actor_id: Uuid,
+    include_overrides: bool,
+) -> Result<PrecomputedPresetPropagation> {
+    let mut skipped_results = Vec::new();
+    let mut prepared_updates = Vec::new();
+
+    for target in snapshot.targets {
+        let Some(latest_pv) = target.latest_pv else {
+            skipped_results.push(PropagatePolicyDraftResult {
+                policy_id: target.policy_id,
+                policy_name: target.policy_name,
+                outcome: PropagatePolicyDraftOutcome::Skipped,
+                version: None,
+                version_id: None,
+                updated_columns: 0,
+            });
+            continue;
+        };
+
+        let mut next_def = latest_pv.definition;
+        let updated_columns = rewrite_definition_for_preset_propagation(
+            &mut next_def,
+            &snapshot.preset,
+            &snapshot.previous_configs,
+            include_overrides,
+        );
+
+        if updated_columns == 0 {
+            skipped_results.push(PropagatePolicyDraftResult {
+                policy_id: target.policy_id,
+                policy_name: target.policy_name,
+                outcome: PropagatePolicyDraftOutcome::Skipped,
+                version: None,
+                version_id: None,
+                updated_columns: 0,
+            });
+            continue;
+        }
+
+        match target.environment {
+            PolicyEnvironment::ProdAnalytics => {
+                validate_policy_definition(target.environment, &next_def)?;
+            }
+            PolicyEnvironment::LowerEnv => {
+                let conn_classifications = snapshot
+                    .lower_env_classifications
+                    .get(&target.connection_id);
+                validate_policy_definition_with_lookup(
+                    target.environment,
+                    &next_def,
+                    |schema, table, column| {
+                        conn_classifications
+                            .and_then(|schemas| schemas.get(schema))
+                            .and_then(|tables| tables.get(table))
+                            .and_then(|columns| columns.get(column))
+                            .copied()
+                            .flatten()
+                    },
+                )?;
+            }
+        }
+
+        let definition_hash = hash_policy_definition(&next_def)?;
+        let target_index = PolicyTargetIndex::from_definition(&next_def);
+        let update_existing_draft = latest_pv.state == PolicyVersionState::Draft;
+        let next_version = if update_existing_draft {
+            latest_pv.version
+        } else {
+            target
+                .latest_version
+                .checked_add(1)
+                .ok_or_else(|| ServerError::Internal("policy version overflow".to_owned()))?
+        };
+
+        let policy_version = if update_existing_draft {
+            PolicyVersion {
+                id: latest_pv.id,
+                policy_id: target.policy_id,
+                version: next_version,
+                state: latest_pv.state,
+                author_id: actor_id,
+                author_display_name: None,
+                author_username: None,
+                definition: next_def,
+                definition_hash,
+                created_at: latest_pv.created_at,
+                submitted_at: latest_pv.submitted_at,
+                finalized_at: latest_pv.finalized_at,
+            }
+        } else {
+            PolicyVersion {
+                id: Uuid::new_v4(),
+                policy_id: target.policy_id,
+                version: next_version,
+                state: PolicyVersionState::Draft,
+                author_id: actor_id,
+                author_display_name: None,
+                author_username: None,
+                definition: next_def,
+                definition_hash,
+                created_at: Timestamp::now(),
+                submitted_at: None,
+                finalized_at: None,
+            }
+        };
+
+        prepared_updates.push(PreparedPolicyUpdate {
+            policy_id: target.policy_id,
+            policy_name: target.policy_name,
+            update_existing_draft,
+            next_version,
+            updated_columns,
+            policy_version,
+            target_index,
+        });
+    }
+
+    Ok(PrecomputedPresetPropagation {
+        skipped_results,
+        prepared_updates,
+    })
+}
+
+fn preset_propagation_snapshot_is_fresh(
+    guard: &StoreInner,
+    preset_fp: &PresetPropagationFingerprint,
+    target_fps: &[TargetPolicyFingerprint],
+    lower_env_classifications: &LowerEnvClassificationSnapshot,
+) -> bool {
+    if !preset_fp.built_in {
+        let Some(current) = guard.custom_transform_presets.get(&preset_fp.preset_id) else {
+            return false;
+        };
+        if current.name != preset_fp.preset_name
+            || current.action != preset_fp.action
+            || current.key_name != preset_fp.key_name
+            || current.transform_params != preset_fp.transform_params
+            || current.updated_at != preset_fp.updated_at
+        {
+            return false;
+        }
+    }
+
+    let current_prev = guard
+        .previous_transform_preset_configs
+        .get(&preset_fp.preset_id)
+        .map_or(&[][..], Vec::as_slice);
+    if current_prev != preset_fp.previous_configs.as_slice() {
+        return false;
+    }
+
+    for target in target_fps {
+        let Some(policy) = guard.policies.get(&target.policy_id) else {
+            return false;
+        };
+        if policy.archived_at.is_some()
+            || policy.name != target.policy_name
+            || policy.connection_id != target.connection_id
+            || policy.environment != target.environment
+            || policy.latest_version != target.latest_version
+        {
+            return false;
+        }
+        match (&target.latest_pv, policy.latest_version) {
+            (None, 0) => {}
+            (Some(expected_pv), version) if version > 0 => {
+                let Some(current_pv) = guard.policy_versions.get(&(target.policy_id, version))
+                else {
+                    return false;
+                };
+                if current_pv.id != expected_pv.id
+                    || current_pv.version != expected_pv.version
+                    || current_pv.state != expected_pv.state
+                    || current_pv.definition_hash != expected_pv.definition_hash
+                {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+
+    for (&connection_id, schemas) in lower_env_classifications {
+        for (schema_name, tables) in schemas {
+            for (table_name, columns) in tables {
+                for (column_name, &expected_label) in columns {
+                    if guard.latest_classification_for_column_name(
+                        connection_id,
+                        schema_name,
+                        table_name,
+                        column_name,
+                    ) != expected_label
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+
+    true
+}
+
+fn commit_precomputed_preset_propagation(
+    guard: &mut StoreInner,
+    actor: &AuthUser,
+    precomputed: PrecomputedPresetPropagation,
+    preset_id: Uuid,
+    preset_name: String,
+    include_overrides: bool,
+) -> (PropagateTransformPresetResponse, AuditEvent) {
+    let mut drafts_created = 0usize;
+    let mut drafts_updated = 0usize;
+    let mut total_columns_updated = 0usize;
+    let mut policy_results =
+        Vec::with_capacity(precomputed.skipped_results.len() + precomputed.prepared_updates.len());
+    policy_results.extend(precomputed.skipped_results);
+
+    let commit_ts = Timestamp::now();
+    for mut prepared in precomputed.prepared_updates {
+        let pv_id = prepared.policy_version.id;
+        let outcome = if prepared.update_existing_draft {
+            guard.insert_policy_version_with_target_index(
+                prepared.policy_version,
+                prepared.target_index,
+            );
+            drafts_updated += 1;
+            PropagatePolicyDraftOutcome::UpdatedDraft
+        } else {
+            prepared.policy_version.created_at = commit_ts;
+            guard.insert_policy_version_with_target_index(
+                prepared.policy_version,
+                prepared.target_index,
+            );
+            if let Some(policy) = guard.policies.get_mut(&prepared.policy_id) {
+                policy.latest_version = prepared.next_version;
+                policy.latest_version_state = Some(PolicyVersionState::Draft);
+            }
+            drafts_created += 1;
+            PropagatePolicyDraftOutcome::CreatedDraft
+        };
+
+        total_columns_updated += prepared.updated_columns;
+        policy_results.push(PropagatePolicyDraftResult {
+            policy_id: prepared.policy_id,
+            policy_name: prepared.policy_name,
+            outcome,
+            version: Some(prepared.next_version),
+            version_id: Some(pv_id),
+            updated_columns: prepared.updated_columns,
+        });
+    }
+
+    let response = PropagateTransformPresetResponse {
+        preset_id,
+        preset_name,
+        include_overrides,
+        drafts_created,
+        drafts_updated,
+        total_columns_updated,
+        policies: policy_results,
+    };
+
+    let audit_event = AuditEvent {
+        actor_id: Some(actor.id()),
+        actor_role: actor.primary_role_label(),
+        action: "transform_preset.propagate".to_owned(),
+        resource_kind: "transform_preset".to_owned(),
+        resource_id: preset_id.to_string(),
+        metadata: json!({
+            "preset_name": response.preset_name,
+            "include_overrides": response.include_overrides,
+            "drafts_created": response.drafts_created,
+            "drafts_updated": response.drafts_updated,
+            "total_columns_updated": response.total_columns_updated,
+            "policy_count": response.policies.len(),
+        }),
+    };
+
+    (response, audit_event)
+}
+
 impl InMemoryStore {
     #[expect(clippy::too_many_lines)]
     async fn complete_discovery_job_inner<F, Fut>(
@@ -8959,6 +9844,151 @@ impl InMemoryStore {
                     if let Some(samples) = recomputed_samples {
                         masked_samples = samples;
                     }
+                    attempt += 1;
+                }
+            }
+        }
+    }
+
+    async fn propagate_transform_preset_inner<F, Fut>(
+        &self,
+        actor: &AuthUser,
+        preset_id: Uuid,
+        req: PropagateTransformPresetRequest,
+        after_precompute_hook: F,
+    ) -> Result<PropagateTransformPresetResponse>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        if req.policy_ids.is_empty() {
+            return Err(ServerError::Validation(
+                "policy_ids must contain at least one policy ID".to_owned(),
+            ));
+        }
+
+        let mut deduped_policy_ids = Vec::with_capacity(req.policy_ids.len());
+        let mut seen_policy_ids = BTreeSet::new();
+        for pid in req.policy_ids {
+            if seen_policy_ids.insert(pid) {
+                deduped_policy_ids.push(pid);
+            }
+        }
+
+        let include_overrides = req.include_overrides;
+        let actor_id = actor.id();
+        let mut after_precompute_hook = Some(after_precompute_hook);
+        let mut attempt = 0usize;
+
+        loop {
+            // Phase 1: Under a brief read lock, resolve the preset, previous preset configs,
+            // target policy metadata, latest PolicyVersion definitions, and reviewed LowerEnv
+            // column classifications, capturing concurrency fingerprints for Phase 3 validation.
+            let snapshot = {
+                let guard = self.read()?;
+                capture_preset_propagation_snapshot(&guard, preset_id, &deduped_policy_ids)?
+            };
+
+            let preset_fingerprint = snapshot.preset_fingerprint.clone();
+            let target_fingerprints = snapshot.target_fingerprints.clone();
+            let lower_env_classifications = snapshot.lower_env_classifications.clone();
+            let preset_name = snapshot.preset.name.clone();
+
+            #[cfg(test)]
+            let precompute_gate = self
+                .preset_propagate_blocking_gate
+                .lock()
+                .ok()
+                .and_then(|slot| slot.clone());
+
+            // Phase 2: Release the read lock and run all CPU-heavy work (column/row-override
+            // rewriting, policy validation, SHA-256 JSON hashing, PolicyTargetIndex construction,
+            // and final PolicyVersion assembly) in `spawn_blocking`.
+            let precomputed = tokio::task::spawn_blocking(move || {
+                #[cfg(test)]
+                if let Some((entered, release)) = precompute_gate {
+                    entered.wait();
+                    release.wait();
+                }
+
+                precompute_preset_propagation(snapshot, actor_id, include_overrides)
+            })
+            .await
+            .map_err(|err| {
+                ServerError::Internal(format!("preset propagation precompute task failed: {err}"))
+            })??;
+
+            // Hook point used by unit tests to inject concurrent mutations during the unlocked
+            // window before Phase 3 revalidation.
+            if let Some(hook) = after_precompute_hook.take() {
+                hook().await;
+            }
+
+            // Phase 3: Revalidate all captured fingerprints under a single write lock and commit
+            // all prebuilt PolicyVersions, PolicyTargetIndexes, and the single AuditEvent
+            // atomically. On concurrent mutation, release the write lock and retry Phases 1 & 2
+            // off-lock up to `MAX_PRESET_PROPAGATE_PRECOMPUTE_RETRIES` times before falling back
+            // to locked recomputation so the request still finishes atomically.
+            let mut precomputed_slot = Some(precomputed);
+            let outcome = self
+                .audited_write_optional(|guard| {
+                    let is_fresh = preset_propagation_snapshot_is_fresh(
+                        guard,
+                        &preset_fingerprint,
+                        &target_fingerprints,
+                        &lower_env_classifications,
+                    );
+
+                    if !is_fresh {
+                        if attempt < MAX_PRESET_PROPAGATE_PRECOMPUTE_RETRIES {
+                            return Ok((PresetPropagateCommitOutcome::Retry, None));
+                        }
+                        let fresh_snapshot = capture_preset_propagation_snapshot(
+                            guard,
+                            preset_id,
+                            &deduped_policy_ids,
+                        )?;
+                        let fresh_preset_name = fresh_snapshot.preset.name.clone();
+                        let fresh_precomputed = precompute_preset_propagation(
+                            fresh_snapshot,
+                            actor_id,
+                            include_overrides,
+                        )?;
+                        let (response, audit_event) = commit_precomputed_preset_propagation(
+                            guard,
+                            actor,
+                            fresh_precomputed,
+                            preset_id,
+                            fresh_preset_name,
+                            include_overrides,
+                        );
+                        return Ok((
+                            PresetPropagateCommitOutcome::Committed(response),
+                            Some(audit_event),
+                        ));
+                    }
+
+                    let ready = precomputed_slot.take().ok_or_else(|| {
+                        ServerError::Internal("missing precomputed preset propagation".to_owned())
+                    })?;
+                    let (response, audit_event) = commit_precomputed_preset_propagation(
+                        guard,
+                        actor,
+                        ready,
+                        preset_id,
+                        preset_name.clone(),
+                        include_overrides,
+                    );
+                    Ok((
+                        PresetPropagateCommitOutcome::Committed(response),
+                        Some(audit_event),
+                    ))
+                })
+                .await?;
+
+            match outcome {
+                PresetPropagateCommitOutcome::Committed(resp) => return Ok(resp),
+                PresetPropagateCommitOutcome::Retry => {
                     attempt += 1;
                 }
             }
@@ -10186,10 +11216,10 @@ impl MetadataStore for InMemoryStore {
                     }
                 }
 
-                if let Some(change_ids) = guard.schema_changes_by_snapshot.remove(snap_id) {
-                    for change_id in change_ids {
+                if let Some(keys) = guard.schema_changes_by_snapshot.remove(snap_id) {
+                    for key in keys {
+                        let change_id = key.5;
                         if let Some(change) = guard.schema_changes.remove(&change_id) {
-                            let key = schema_change_order_key(&change);
                             guard.schema_changes_ordered.remove(&key);
                             if let Some(entries) = guard
                                 .schema_changes_by_connection
@@ -11412,12 +12442,12 @@ impl MetadataStore for InMemoryStore {
         let guard = self.read()?;
 
         if let Some(snapshot_id) = params.snapshot_id {
-            let Some(ids) = guard.schema_changes_by_snapshot.get(&snapshot_id) else {
+            let Some(keys) = guard.schema_changes_by_snapshot.get(&snapshot_id) else {
                 return Ok(Vec::new());
             };
-            let mut matches: Vec<&SchemaChange> = ids
+            return Ok(keys
                 .iter()
-                .filter_map(|id| guard.schema_changes.get(id))
+                .filter_map(|key| guard.schema_changes.get(&key.5))
                 .filter(|c| {
                     params
                         .connection_id
@@ -11425,21 +12455,6 @@ impl MetadataStore for InMemoryStore {
                         && params.status.is_none_or(|st| c.status == st)
                         && params.severity.is_none_or(|sev| c.severity == sev)
                 })
-                .collect();
-            matches.sort_by(|a, b| {
-                b.detected_at
-                    .cmp(&a.detected_at)
-                    .then_with(|| {
-                        schema_change_severity_rank(a.severity)
-                            .cmp(&schema_change_severity_rank(b.severity))
-                    })
-                    .then_with(|| a.schema_name.cmp(&b.schema_name))
-                    .then_with(|| a.table_name.cmp(&b.table_name))
-                    .then_with(|| a.column_name.cmp(&b.column_name))
-                    .then_with(|| a.id.cmp(&b.id))
-            });
-            return Ok(matches
-                .into_iter()
                 .skip(offset)
                 .take(limit)
                 .cloned()
@@ -13300,319 +14315,8 @@ impl MetadataStore for InMemoryStore {
         preset_id: Uuid,
         req: PropagateTransformPresetRequest,
     ) -> Result<PropagateTransformPresetResponse> {
-        if req.policy_ids.is_empty() {
-            return Err(ServerError::Validation(
-                "policy_ids must contain at least one policy ID".to_owned(),
-            ));
-        }
-
-        let mut deduped_policy_ids = Vec::with_capacity(req.policy_ids.len());
-        let mut seen_policy_ids = BTreeSet::new();
-        for pid in req.policy_ids {
-            if seen_policy_ids.insert(pid) {
-                deduped_policy_ids.push(pid);
-            }
-        }
-
-        self.audited_write(|guard| {
-            let preset = builtin_transform_presets()
-                .into_iter()
-                .find(|p| p.id == preset_id)
-                .or_else(|| guard.custom_transform_presets.get(&preset_id).cloned())
-                .ok_or_else(|| ServerError::NotFound {
-                    resource: "transform_preset",
-                    id: preset_id.to_string(),
-                })?;
-
-            let previous_configs = guard
-                .previous_transform_preset_configs
-                .get(&preset_id)
-                .cloned()
-                .unwrap_or_default();
-
-            let is_baseline_for_propagation = |action: ColumnAction,
-                                               key_name: Option<&str>,
-                                               params: Option<&TransformParams>|
-             -> bool {
-                if transform_preset_config_matches(
-                    action,
-                    key_name,
-                    params,
-                    preset.action,
-                    preset.key_name.as_deref(),
-                    preset.transform_params.as_ref(),
-                ) {
-                    return true;
-                }
-                previous_configs
-                    .iter()
-                    .any(|(prev_action, prev_key, prev_params)| {
-                        transform_preset_config_matches(
-                            action,
-                            key_name,
-                            params,
-                            *prev_action,
-                            prev_key.as_deref(),
-                            prev_params.as_ref(),
-                        )
-                    })
-            };
-
-            let mut drafts_created = 0usize;
-            let mut drafts_updated = 0usize;
-            let mut total_columns_updated = 0usize;
-            let mut policy_results = Vec::with_capacity(deduped_policy_ids.len());
-
-            // Pre-validate all target policies before mutating state so propagation is atomic.
-            struct PlannedPolicyUpdate {
-                policy_id: Uuid,
-                policy_name: String,
-                update_existing_draft: bool,
-                next_version: u32,
-                existing_draft: Option<PolicyVersion>,
-                next_definition: PolicyDefinition,
-                definition_hash: String,
-                updated_columns: usize,
-            }
-
-            let mut planned_updates: Vec<PlannedPolicyUpdate> = Vec::new();
-
-            for &policy_id in &deduped_policy_ids {
-                let policy =
-                    guard
-                        .policies
-                        .get(&policy_id)
-                        .ok_or_else(|| ServerError::NotFound {
-                            resource: "policy",
-                            id: policy_id.to_string(),
-                        })?;
-                if policy.archived_at.is_some() {
-                    return Err(ServerError::Conflict(format!(
-                        "archived policy `{}` cannot be modified",
-                        policy.name
-                    )));
-                }
-                if policy.latest_version == 0 {
-                    policy_results.push(PropagatePolicyDraftResult {
-                        policy_id,
-                        policy_name: policy.name.clone(),
-                        outcome: PropagatePolicyDraftOutcome::Skipped,
-                        version: None,
-                        version_id: None,
-                        updated_columns: 0,
-                    });
-                    continue;
-                }
-                let latest_pv = guard
-                    .policy_versions
-                    .get(&(policy_id, policy.latest_version))
-                    .ok_or_else(|| ServerError::NotFound {
-                        resource: "policy_version",
-                        id: format!("{policy_id}:v{}", policy.latest_version),
-                    })?;
-
-                let mut next_def = latest_pv.definition.clone();
-                let mut updated_columns = 0usize;
-
-                for table in &mut next_def.tables {
-                    for col in &mut table.columns {
-                        if col.preset_id != Some(preset_id) {
-                            continue;
-                        }
-                        let already_matches = transform_preset_config_matches(
-                            col.action,
-                            col.key_name.as_deref(),
-                            col.transform_params.as_ref(),
-                            preset.action,
-                            preset.key_name.as_deref(),
-                            preset.transform_params.as_ref(),
-                        );
-                        if already_matches {
-                            continue;
-                        }
-                        if req.include_overrides
-                            || is_baseline_for_propagation(
-                                col.action,
-                                col.key_name.as_deref(),
-                                col.transform_params.as_ref(),
-                            )
-                        {
-                            col.action = preset.action;
-                            col.key_name.clone_from(&preset.key_name);
-                            col.transform_params.clone_from(&preset.transform_params);
-                            updated_columns += 1;
-                        }
-                    }
-                    for row_rule in &mut table.rows {
-                        for override_val in row_rule.column_overrides.values_mut() {
-                            let RowColumnOverride::Detailed(spec) = override_val else {
-                                continue;
-                            };
-                            if spec.preset_id != Some(preset_id) {
-                                continue;
-                            }
-                            let already_matches = transform_preset_config_matches(
-                                spec.action,
-                                spec.key_name.as_deref(),
-                                spec.transform_params.as_ref(),
-                                preset.action,
-                                preset.key_name.as_deref(),
-                                preset.transform_params.as_ref(),
-                            );
-                            if already_matches {
-                                continue;
-                            }
-                            if req.include_overrides
-                                || is_baseline_for_propagation(
-                                    spec.action,
-                                    spec.key_name.as_deref(),
-                                    spec.transform_params.as_ref(),
-                                )
-                            {
-                                spec.action = preset.action;
-                                spec.key_name.clone_from(&preset.key_name);
-                                spec.transform_params.clone_from(&preset.transform_params);
-                                updated_columns += 1;
-                            }
-                        }
-                    }
-                }
-
-                if updated_columns == 0 {
-                    policy_results.push(PropagatePolicyDraftResult {
-                        policy_id,
-                        policy_name: policy.name.clone(),
-                        outcome: PropagatePolicyDraftOutcome::Skipped,
-                        version: None,
-                        version_id: None,
-                        updated_columns: 0,
-                    });
-                    continue;
-                }
-
-                match policy.environment {
-                    PolicyEnvironment::ProdAnalytics => {
-                        validate_policy_definition(policy.environment, &next_def)?;
-                    }
-                    PolicyEnvironment::LowerEnv => {
-                        let connection_id = policy.connection_id;
-                        validate_policy_definition_with_lookup(
-                            policy.environment,
-                            &next_def,
-                            |schema, table, column| {
-                                guard.latest_classification_for_column_name(
-                                    connection_id,
-                                    schema,
-                                    table,
-                                    column,
-                                )
-                            },
-                        )?;
-                    }
-                }
-
-                let definition_hash = hash_policy_definition(&next_def)?;
-                let update_existing_draft = latest_pv.state == PolicyVersionState::Draft;
-                let next_version = if update_existing_draft {
-                    latest_pv.version
-                } else {
-                    policy.latest_version.checked_add(1).ok_or_else(|| {
-                        ServerError::Internal("policy version overflow".to_owned())
-                    })?
-                };
-
-                planned_updates.push(PlannedPolicyUpdate {
-                    policy_id,
-                    policy_name: policy.name.clone(),
-                    update_existing_draft,
-                    next_version,
-                    existing_draft: update_existing_draft.then(|| latest_pv.clone()),
-                    next_definition: next_def,
-                    definition_hash,
-                    updated_columns,
-                });
-            }
-
-            // Apply all validated draft creations/updates.
-            for plan in planned_updates {
-                let (outcome, pv_id) = if plan.update_existing_draft {
-                    let mut draft = plan.existing_draft.ok_or_else(|| {
-                        ServerError::Internal("missing existing draft version".to_owned())
-                    })?;
-                    draft.definition = plan.next_definition;
-                    draft.definition_hash = plan.definition_hash;
-                    draft.author_id = actor.id();
-                    draft.author_display_name = None;
-                    draft.author_username = None;
-                    let id = draft.id;
-                    guard.insert_policy_version(draft);
-                    drafts_updated += 1;
-                    (PropagatePolicyDraftOutcome::UpdatedDraft, id)
-                } else {
-                    let pv = PolicyVersion {
-                        id: Uuid::new_v4(),
-                        policy_id: plan.policy_id,
-                        version: plan.next_version,
-                        state: PolicyVersionState::Draft,
-                        author_id: actor.id(),
-                        author_display_name: None,
-                        author_username: None,
-                        definition: plan.next_definition,
-                        definition_hash: plan.definition_hash,
-                        created_at: Timestamp::now(),
-                        submitted_at: None,
-                        finalized_at: None,
-                    };
-                    let id = pv.id;
-                    guard.insert_policy_version(pv);
-                    if let Some(policy) = guard.policies.get_mut(&plan.policy_id) {
-                        policy.latest_version = plan.next_version;
-                        policy.latest_version_state = Some(PolicyVersionState::Draft);
-                    }
-                    drafts_created += 1;
-                    (PropagatePolicyDraftOutcome::CreatedDraft, id)
-                };
-
-                total_columns_updated += plan.updated_columns;
-                policy_results.push(PropagatePolicyDraftResult {
-                    policy_id: plan.policy_id,
-                    policy_name: plan.policy_name,
-                    outcome,
-                    version: Some(plan.next_version),
-                    version_id: Some(pv_id),
-                    updated_columns: plan.updated_columns,
-                });
-            }
-
-            let response = PropagateTransformPresetResponse {
-                preset_id,
-                preset_name: preset.name.clone(),
-                include_overrides: req.include_overrides,
-                drafts_created,
-                drafts_updated,
-                total_columns_updated,
-                policies: policy_results,
-            };
-
-            let audit_event = AuditEvent {
-                actor_id: Some(actor.id()),
-                actor_role: actor.primary_role_label(),
-                action: "transform_preset.propagate".to_owned(),
-                resource_kind: "transform_preset".to_owned(),
-                resource_id: preset_id.to_string(),
-                metadata: json!({
-                    "preset_name": response.preset_name,
-                    "include_overrides": response.include_overrides,
-                    "drafts_created": response.drafts_created,
-                    "drafts_updated": response.drafts_updated,
-                    "total_columns_updated": response.total_columns_updated,
-                    "policy_count": response.policies.len(),
-                }),
-            };
-
-            Ok((response, audit_event))
-        })
-        .await
+        self.propagate_transform_preset_inner(actor, preset_id, req, || async {})
+            .await
     }
 
     async fn export_transform_presets(
@@ -14905,32 +15609,12 @@ impl MetadataStore for InMemoryStore {
             unmasked_access_records,
         ) = {
             let guard = self.read()?;
-            let policy = guard
-                .policies
-                .get(&policy_id)
-                .ok_or(ServerError::NotFound {
-                    resource: "policy",
-                    id: policy_id.to_string(),
-                })?;
-
-            let snapshot_id = match req.snapshot_id {
-                Some(sid) => {
-                    let Some(snap) = guard.snapshots.get(&sid) else {
-                        return Err(ServerError::NotFound {
-                            resource: "snapshot",
-                            id: sid.to_string(),
-                        });
-                    };
-                    if snap.connection_id != policy.connection_id {
-                        return Err(ServerError::Validation(format!(
-                            "snapshot `{sid}` does not belong to policy connection `{}`",
-                            policy.connection_id
-                        )));
-                    }
-                    Some(sid)
-                }
-                None => guard.latest_snapshot_id_for_connection(policy.connection_id),
-            };
+            let policy = guard.get_policy(policy_id)?;
+            let snapshot_id = guard.resolve_snapshot_id_for_connection(
+                req.snapshot_id,
+                policy.connection_id,
+                "policy connection",
+            )?;
 
             let mut catalog_columns = BTreeMap::new();
             let mut catalog_classifications = BTreeMap::new();
@@ -15132,65 +15816,19 @@ impl MetadataStore for InMemoryStore {
         req: &crate::models::PolicyPrivacySummaryRequest,
     ) -> Result<crate::privacy::PolicyPrivacySummaryContext> {
         let guard = self.read()?;
-        let policy = guard
-            .policies
-            .get(&policy_id)
-            .ok_or(ServerError::NotFound {
-                resource: "policy",
-                id: policy_id.to_string(),
-            })?;
+        let policy = guard.get_policy(policy_id)?;
         let environment = policy.environment;
 
-        let snapshot_id = match req.snapshot_id {
-            Some(sid) => {
-                let Some(snap) = guard.snapshots.get(&sid) else {
-                    return Err(ServerError::NotFound {
-                        resource: "snapshot",
-                        id: sid.to_string(),
-                    });
-                };
-                if snap.connection_id != policy.connection_id {
-                    return Err(ServerError::Validation(format!(
-                        "snapshot `{sid}` does not belong to policy connection `{}`",
-                        policy.connection_id
-                    )));
-                }
-                Some(sid)
-            }
-            None => guard.latest_snapshot_id_for_connection(policy.connection_id),
-        };
+        let snapshot_id = guard.resolve_snapshot_id_for_connection(
+            req.snapshot_id,
+            policy.connection_id,
+            "policy connection",
+        )?;
 
-        let resolved_definition = if let Some(ref draft) = req.definition {
-            draft.clone()
-        } else if let Some(ver) = req.version {
-            guard
-                .policy_versions
-                .get(&(policy_id, ver))
-                .map(|pv| pv.definition.clone())
-                .ok_or(ServerError::NotFound {
-                    resource: "policy_version",
-                    id: format!("{policy_id}:v{ver}"),
-                })?
-        } else if policy.latest_version > 0 {
-            guard
-                .policy_versions
-                .get(&(policy_id, policy.latest_version))
-                .map(|pv| pv.definition.clone())
-                .unwrap_or(crate::models::PolicyDefinition {
-                    tables: Vec::new(),
-                    subsetting: None,
-                })
-        } else {
-            crate::models::PolicyDefinition {
-                tables: Vec::new(),
-                subsetting: None,
-            }
-        };
+        let (_, resolved_definition) =
+            guard.resolve_policy_definition(policy, req.definition.as_ref(), req.version)?;
 
-        let catalog_tables: Arc<Vec<CatalogTableDto>> = snapshot_id
-            .and_then(|sid| guard.catalog_tables.get(&sid))
-            .map(Arc::clone)
-            .unwrap_or_default();
+        let catalog_tables = guard.catalog_tables_for_snapshot(snapshot_id);
 
         let mut approved_labels: BTreeMap<Uuid, ClassificationLabel> = BTreeMap::new();
         for table in catalog_tables.iter() {
@@ -15264,74 +15902,24 @@ impl MetadataStore for InMemoryStore {
         req: &crate::models::PolicySubsetEstimateRequest,
     ) -> Result<crate::subset_estimate::PolicySubsetEstimateContext> {
         let guard = self.read()?;
-        let policy = guard
-            .policies
-            .get(&policy_id)
-            .ok_or(ServerError::NotFound {
-                resource: "policy",
-                id: policy_id.to_string(),
-            })?;
+        let policy = guard.get_policy(policy_id)?;
         let environment = policy.environment;
         let connection_id = policy.connection_id;
 
-        let snapshot_id = match req.snapshot_id {
-            Some(sid) => {
-                let Some(snap) = guard.snapshots.get(&sid) else {
-                    return Err(ServerError::NotFound {
-                        resource: "snapshot",
-                        id: sid.to_string(),
-                    });
-                };
-                if snap.connection_id != connection_id {
-                    return Err(ServerError::Validation(format!(
-                        "snapshot `{sid}` does not belong to policy connection `{connection_id}`"
-                    )));
-                }
-                Some(sid)
-            }
-            None => guard.latest_snapshot_id_for_connection(connection_id),
-        };
+        let snapshot_id = guard.resolve_snapshot_id_for_connection(
+            req.snapshot_id,
+            connection_id,
+            "policy connection",
+        )?;
 
-        let (policy_version, mut resolved_definition) = if let Some(ref draft) = req.definition {
-            (req.version.unwrap_or(policy.latest_version), draft.clone())
-        } else if let Some(ver) = req.version {
-            let def = guard
-                .policy_versions
-                .get(&(policy_id, ver))
-                .map(|pv| pv.definition.clone())
-                .ok_or(ServerError::NotFound {
-                    resource: "policy_version",
-                    id: format!("{policy_id}:v{ver}"),
-                })?;
-            (ver, def)
-        } else if policy.latest_version > 0 {
-            let def = guard
-                .policy_versions
-                .get(&(policy_id, policy.latest_version))
-                .map(|pv| pv.definition.clone())
-                .unwrap_or(crate::models::PolicyDefinition {
-                    tables: Vec::new(),
-                    subsetting: None,
-                });
-            (policy.latest_version, def)
-        } else {
-            (
-                0,
-                crate::models::PolicyDefinition {
-                    tables: Vec::new(),
-                    subsetting: None,
-                },
-            )
-        };
+        let (policy_version, mut resolved_definition) =
+            guard.resolve_policy_definition(policy, req.definition.as_ref(), req.version)?;
 
         if let Some(ref subsetting_override) = req.subsetting {
             resolved_definition.subsetting = Some(subsetting_override.clone());
         }
 
-        let catalog_tables: Arc<Vec<CatalogTableDto>> = snapshot_id
-            .and_then(|sid| guard.catalog_tables.get(&sid))
-            .map(Arc::clone)
-            .unwrap_or_default();
+        let catalog_tables = guard.catalog_tables_for_snapshot(snapshot_id);
 
         let run_calibration = latest_completed_run_calibration(&guard, policy_id, connection_id);
 
@@ -16399,6 +16987,17 @@ impl MetadataStore for InMemoryStore {
             })
             .collect();
 
+        let schedules: Vec<PipelineScheduleEntryInput> = effective_schedule_entries(pipeline)
+            .into_iter()
+            .map(|entry| PipelineScheduleEntryInput {
+                id: None,
+                label: entry.label,
+                cron: entry.cron,
+                timezone: entry.timezone,
+                enabled: entry.enabled,
+            })
+            .collect();
+
         Ok(PipelineExport {
             export_version: PIPELINE_EXPORT_VERSION.to_owned(),
             pipeline: PipelineExportConfig {
@@ -16414,6 +17013,7 @@ impl MetadataStore for InMemoryStore {
                 schedule_cron: pipeline.schedule_cron.clone(),
                 schedule_timezone: pipeline.schedule_timezone.clone(),
                 schedule_enabled: pipeline.schedule_enabled,
+                schedules: Some(schedules),
                 failure_warning_count: pipeline.failure_warning_count,
                 failure_warning_window_hours: pipeline.failure_warning_window_hours,
                 failure_auto_disable_count: pipeline.failure_auto_disable_count,
@@ -16526,16 +17126,60 @@ impl MetadataStore for InMemoryStore {
             None,
         )?;
         let now = Timestamp::now();
-        let parsed_incoming_tz = parse_incoming_schedule_timezone(Some(cfg.schedule_timezone))?;
-        let parsed_incoming_cron = parse_incoming_schedule_cron(Some(cfg.schedule_cron))?;
-        let resolved_schedule = resolve_pipeline_schedule(
-            None,
-            parsed_incoming_cron,
-            parsed_incoming_tz,
-            ScheduleEnablePolicy::Force(req.activate_schedule),
-            true,
-            now,
-        )?;
+        let schedule_inputs: Vec<PipelineScheduleEntryInput> = match cfg.schedules {
+            Some(mut inputs) => {
+                // Imported bundles must never dictate persisted schedule UUIDs (exports emit id: None).
+                for entry in &mut inputs {
+                    entry.id = None;
+                }
+                if req.activate_schedule {
+                    if inputs.is_empty() {
+                        return Err(ServerError::BadRequest(
+                            "cannot enable schedule without a cron expression".to_owned(),
+                        ));
+                    }
+                    if inputs.iter().all(|entry| !entry.enabled) {
+                        for entry in &mut inputs {
+                            entry.enabled = true;
+                        }
+                    }
+                }
+                inputs
+            }
+            None => {
+                let parsed_incoming_tz =
+                    parse_incoming_schedule_timezone(Some(cfg.schedule_timezone))?;
+                let parsed_incoming_cron = parse_incoming_schedule_cron(Some(cfg.schedule_cron))?;
+                let resolved_scalar = resolve_pipeline_schedule(
+                    None,
+                    parsed_incoming_cron,
+                    parsed_incoming_tz,
+                    ScheduleEnablePolicy::Force(req.activate_schedule),
+                    true,
+                    now,
+                )?;
+                resolved_scalar
+                    .cron
+                    .map(|cron| {
+                        vec![PipelineScheduleEntryInput {
+                            id: None,
+                            label: None,
+                            cron,
+                            timezone: resolved_scalar.timezone,
+                            enabled: resolved_scalar.enabled,
+                        }]
+                    })
+                    .unwrap_or_default()
+            }
+        };
+        let mut resolved_schedules =
+            validate_and_resolve_schedule_entries(&schedule_inputs, &[], now)?;
+        if !req.activate_schedule {
+            for entry in &mut resolved_schedules {
+                entry.enabled = false;
+                entry.next_run_at = None;
+            }
+        }
 
         let (result_pipeline, script_audit_events) = self
             .audited_write(|guard| {
@@ -16609,19 +17253,14 @@ impl MetadataStore for InMemoryStore {
                 let (assigned_tag_ids, resolved_tags) =
                     validate_and_resolve_pipeline_tags(guard, &next_tag_ids)?;
 
-                let cleared_to_manual = resolved_schedule.cron.is_none();
+                let cleared_to_manual = resolved_schedules.is_empty();
+                let any_schedule_enabled = resolved_schedules.iter().any(|entry| entry.enabled);
                 let clear_pending_freshness = cleared_to_manual
-                    || !resolved_schedule.enabled
+                    || !any_schedule_enabled
                     || !cfg.pre_run_freshness_check_enabled;
 
                 let (pipeline, prev_scripts) = match existing {
                     Some(prev) => {
-                        let next_schedules = apply_scalar_schedule_update(
-                            &prev.schedules,
-                            &resolved_schedule,
-                            cleared_to_manual,
-                            prev.last_scheduled_at,
-                        )?;
                         let mut updated = Pipeline {
                             id: prev.id,
                             name: next_name.clone(),
@@ -16648,21 +17287,21 @@ impl MetadataStore for InMemoryStore {
                             } else {
                                 prev.pending_freshness_snapshot_at
                             },
-                            schedule_cron: resolved_schedule.cron.clone(),
-                            schedule_timezone: resolved_schedule.timezone.clone(),
-                            schedule_enabled: resolved_schedule.enabled,
-                            next_run_at: resolved_schedule.next_run_at,
+                            schedule_cron: None,
+                            schedule_timezone: None,
+                            schedule_enabled: false,
+                            next_run_at: None,
                             last_scheduled_at: prev.last_scheduled_at,
-                            schedules: next_schedules,
+                            schedules: resolved_schedules.clone(),
                             consecutive_failures: prev.consecutive_failures,
                             first_failure_at: prev.first_failure_at,
                             failure_warning_sent_at: prev.failure_warning_sent_at,
-                            auto_disabled_at: if cleared_to_manual || resolved_schedule.enabled {
+                            auto_disabled_at: if cleared_to_manual || any_schedule_enabled {
                                 None
                             } else {
                                 prev.auto_disabled_at
                             },
-                            auto_disable_reason: if cleared_to_manual || resolved_schedule.enabled {
+                            auto_disable_reason: if cleared_to_manual || any_schedule_enabled {
                                 None
                             } else {
                                 prev.auto_disable_reason.clone()
@@ -16696,21 +17335,6 @@ impl MetadataStore for InMemoryStore {
                         (updated, prev.post_job_scripts)
                     }
                     None => {
-                        let schedules =
-                            resolved_schedule
-                                .cron
-                                .as_ref()
-                                .map_or_else(Vec::new, |cron| {
-                                    vec![PipelineScheduleEntry {
-                                        id: Uuid::new_v4(),
-                                        label: None,
-                                        cron: cron.clone(),
-                                        timezone: resolved_schedule.timezone.clone(),
-                                        enabled: resolved_schedule.enabled,
-                                        next_run_at: resolved_schedule.next_run_at,
-                                        last_scheduled_at: None,
-                                    }]
-                                });
                         let mut created = Pipeline {
                             id: Uuid::new_v4(),
                             name: next_name.clone(),
@@ -16725,12 +17349,12 @@ impl MetadataStore for InMemoryStore {
                             pending_freshness_discovery_job_id: None,
                             pending_freshness_scheduled_for: None,
                             pending_freshness_snapshot_at: None,
-                            schedule_cron: resolved_schedule.cron.clone(),
-                            schedule_timezone: resolved_schedule.timezone.clone(),
-                            schedule_enabled: resolved_schedule.enabled,
-                            next_run_at: resolved_schedule.next_run_at,
+                            schedule_cron: None,
+                            schedule_timezone: None,
+                            schedule_enabled: false,
+                            next_run_at: None,
                             last_scheduled_at: None,
-                            schedules,
+                            schedules: resolved_schedules.clone(),
                             consecutive_failures: 0,
                             first_failure_at: None,
                             failure_warning_sent_at: None,
@@ -18933,133 +19557,17 @@ impl MetadataStore for InMemoryStore {
         req: StartRunRequest,
     ) -> Result<Run> {
         self.audited_write(|guard| {
-                let (pipeline, conn_kind, pv) = {
-                    let ctx = guard.resolve_pipeline_execution_context(pipeline_id)?;
-                    (
-                        ctx.pipeline.clone(),
-                        ctx.connection.kind.clone(),
-                        ctx.policy_version.clone(),
-                    )
-                };
-
-                if pv.state != PolicyVersionState::Approved {
-                    return Err(ServerError::Validation(
-                        "cannot start a run with an unapproved policy version".to_owned(),
-                    ));
-                }
-
-                // Enforce configurable pipeline schema-drift gate before planning or leasing partitions.
-                let blocking_ids = guard.blocking_schema_change_ids(&pipeline, &pv);
-                if !blocking_ids.is_empty() {
-                    let ids: Vec<String> = blocking_ids.iter().map(Uuid::to_string).collect();
-                    return Err(ServerError::Conflict(format!(
-                        "pipeline run blocked by drift_policy={} due to {} unresolved schema change(s): {}",
-                        pipeline.drift_policy.as_str(),
-                        ids.len(),
-                        ids.join(", ")
-                    )));
-                }
-
-                if let Some(sid) = req.snapshot_id {
-                    let Some(snap) = guard.snapshots.get(&sid) else {
-                        return Err(ServerError::NotFound {
-                            resource: "snapshot",
-                            id: sid.to_string(),
-                        });
-                    };
-                    if snap.connection_id != pipeline.connection_id {
-                        return Err(ServerError::Validation(format!(
-                            "snapshot `{sid}` does not belong to pipeline connection `{}`",
-                            pipeline.connection_id
-                        )));
-                    }
-                }
-
-                let validated_selection = validate_selected_tables(req.selected_tables, &pv)?;
-                let (selected_tables, selected_table_set) = match validated_selection {
-                    Some((list, set)) => (Some(list), Some(set)),
-                    None => (None, None),
-                };
-
-                let run_id = Uuid::new_v4();
-                let stage_id = format!("stage_{}", run_id.simple());
-                let planned = guard.plan_and_index_run_partitions(
-                    run_id,
-                    pipeline.connection_id,
-                    req.snapshot_id,
-                    &conn_kind,
-                    &pv,
-                    req.partition_count.unwrap_or(4),
-                    pipeline.retry_max_attempts,
-                    selected_table_set.as_ref(),
-                )?;
-
-                let partitions_total = u32::try_from(planned.partitions.len()).unwrap_or(u32::MAX);
-                let policy_tables_total =
-                    u32::try_from(pv.definition.tables.len()).unwrap_or(u32::MAX);
-                let sink = guard.sinks.get(&pipeline.sink_id);
-                let destination_targets = resolve_run_destination_targets(
-                    sink,
-                    &pipeline,
-                    &pv,
-                    selected_table_set.as_ref(),
-                )?;
-                let mut run = Run {
-                    id: run_id,
-                    pipeline_id: Some(pipeline_id),
-                    pipeline_name: Some(pipeline.name.clone()),
+            guard.create_run_locked(
+                actor,
+                pipeline_id,
+                req.selected_tables,
+                RunCreationMode::Standard {
                     snapshot_id: req.snapshot_id,
-                    policy_version_id: pv.id,
-                    status: RunStatus::Planned,
-                    read_mode: planned.read_mode,
-                    stage_id: Some(stage_id),
-                    commit_id: None,
-                    key_versions: planned.key_versions,
-                    rows_in: 0,
-                    rows_out: 0,
-                    bytes_written: 0,
-                    triggered_by: actor.id(),
-                    started_at: Timestamp::now(),
-                    finished_at: None,
-                    commit_started_at: None,
-                    commit_finished_at: None,
-                    post_job_started_at: None,
-                    wave_order: planned.wave_order,
-                    partitions_total,
-                    partitions_completed: 0,
-                    data_committed: false,
-                    post_job_results: Vec::new(),
-                    destination_namespace_mode: Some(pipeline.destination_namespace_mode),
-                    destination_namespace_format: pipeline.destination_namespace_format.clone(),
-                    destination_table_prefix: pipeline.destination_table_prefix.clone(),
-                    destination_targets: destination_targets.clone(),
-                    selected_tables: selected_tables.clone(),
-                    policy_tables_total: Some(policy_tables_total),
-                    clear_only: false,
-                    partitions: Vec::new(),
-                };
-                guard.insert_run(run.clone());
-                run.partitions = planned.partitions;
-                let audit_event = AuditEvent {
-                    actor_id: Some(actor.id()),
-                    actor_role: actor.primary_role_label(),
-                    action: "run.start".to_owned(),
-                    resource_kind: "run".to_owned(),
-                    resource_id: run_id.to_string(),
-                    metadata: json!({
-                        "pipeline_id": pipeline_id,
-                        "policy_version_id": pv.id,
-                        "partition_count": run.partitions.len(),
-                        "destination_namespace_mode": pipeline.destination_namespace_mode.as_str(),
-                        "destination_namespace_format": pipeline.destination_namespace_format,
-                        "destination_table_prefix": pipeline.destination_table_prefix,
-                        "destination_targets": destination_targets,
-                        "selected_tables": selected_tables,
-                        "policy_tables_total": policy_tables_total,
-                    }),
-                };
-                Ok((run, audit_event))
-}).await
+                    partition_count: req.partition_count,
+                },
+            )
+        })
+        .await
     }
 
     async fn clear_pipeline(
@@ -19069,98 +19577,12 @@ impl MetadataStore for InMemoryStore {
         req: ClearPipelineRequest,
     ) -> Result<Run> {
         self.audited_write(|guard| {
-            let (pipeline, conn_kind, pv) = {
-                let ctx = guard.resolve_pipeline_execution_context(pipeline_id)?;
-                (
-                    ctx.pipeline.clone(),
-                    ctx.connection.kind.clone(),
-                    ctx.policy_version.clone(),
-                )
-            };
-
-            if pv.state != PolicyVersionState::Approved {
-                return Err(ServerError::Validation(
-                    "cannot clear destination with an unapproved policy version".to_owned(),
-                ));
-            }
-
-            let validated_selection = validate_selected_tables(req.selected_tables, &pv)?;
-            let (selected_tables, selected_table_set) = match validated_selection {
-                Some((list, set)) => (Some(list), Some(set)),
-                None => (None, None),
-            };
-
-            let run_id = Uuid::new_v4();
-            let stage_id = format!("clear_{}", run_id.simple());
-            let planned = guard.plan_and_index_clear_partitions(
-                run_id,
-                &conn_kind,
-                &pv,
-                pipeline.retry_max_attempts,
-                selected_table_set.as_ref(),
-            )?;
-
-            let partitions_total = u32::try_from(planned.partitions.len()).unwrap_or(u32::MAX);
-            let policy_tables_total = u32::try_from(pv.definition.tables.len()).unwrap_or(u32::MAX);
-            let sink = guard.sinks.get(&pipeline.sink_id);
-            let destination_targets =
-                resolve_run_destination_targets(sink, &pipeline, &pv, selected_table_set.as_ref())?;
-            let mut run = Run {
-                id: run_id,
-                pipeline_id: Some(pipeline_id),
-                pipeline_name: Some(pipeline.name.clone()),
-                snapshot_id: None,
-                policy_version_id: pv.id,
-                status: RunStatus::Planned,
-                read_mode: planned.read_mode,
-                stage_id: Some(stage_id),
-                commit_id: None,
-                key_versions: planned.key_versions,
-                rows_in: 0,
-                rows_out: 0,
-                bytes_written: 0,
-                triggered_by: actor.id(),
-                started_at: Timestamp::now(),
-                finished_at: None,
-                partitions_total,
-                partitions_completed: 0,
-                data_committed: false,
-                post_job_results: Vec::new(),
-                destination_namespace_mode: Some(pipeline.destination_namespace_mode),
-                destination_namespace_format: pipeline.destination_namespace_format.clone(),
-                destination_table_prefix: pipeline.destination_table_prefix.clone(),
-                destination_targets: destination_targets.clone(),
-                selected_tables: selected_tables.clone(),
-                policy_tables_total: Some(policy_tables_total),
-                clear_only: true,
-                commit_started_at: None,
-                commit_finished_at: None,
-                post_job_started_at: None,
-                wave_order: planned.wave_order,
-                partitions: Vec::new(),
-            };
-            guard.insert_run(run.clone());
-            run.partitions = planned.partitions;
-            let audit_event = AuditEvent {
-                actor_id: Some(actor.id()),
-                actor_role: actor.primary_role_label(),
-                action: "pipeline.clear".to_owned(),
-                resource_kind: "run".to_owned(),
-                resource_id: run_id.to_string(),
-                metadata: json!({
-                    "pipeline_id": pipeline_id,
-                    "policy_version_id": pv.id,
-                    "partition_count": run.partitions.len(),
-                    "destination_namespace_mode": pipeline.destination_namespace_mode.as_str(),
-                    "destination_namespace_format": pipeline.destination_namespace_format,
-                    "destination_table_prefix": pipeline.destination_table_prefix,
-                    "destination_targets": destination_targets,
-                    "selected_tables": selected_tables,
-                    "policy_tables_total": policy_tables_total,
-                    "clear_only": true,
-                }),
-            };
-            Ok((run, audit_event))
+            guard.create_run_locked(
+                actor,
+                pipeline_id,
+                req.selected_tables,
+                RunCreationMode::ClearOnly,
+            )
         })
         .await
     }
@@ -26495,7 +26917,12 @@ mod tests {
 
         let exp = Timestamp::now() + SignedDuration::from_hours(1);
         let initial_token = store
-            .mint_pqc_session_token(admin.id(), "initial", exp)
+            .mint_pqc_session_token_with_metadata(
+                admin.id(),
+                "initial",
+                exp,
+                SessionClientMetadata::default(),
+            )
             .await
             .expect("mint initial token");
 
@@ -26561,7 +26988,12 @@ mod tests {
 
         // Fresh token signed with newest key also verifies.
         let fresh_token = store
-            .mint_pqc_session_token(admin.id(), "fresh", exp)
+            .mint_pqc_session_token_with_metadata(
+                admin.id(),
+                "fresh",
+                exp,
+                SessionClientMetadata::default(),
+            )
             .await
             .expect("mint fresh token");
         assert_eq!(
@@ -34646,7 +35078,7 @@ mod tests {
         let guard = store.read().expect("read store");
         let mut expected_ordered: BTreeSet<SchemaChangeOrderKey> = BTreeSet::new();
         let mut expected_by_conn: BTreeMap<Uuid, BTreeSet<SchemaChangeOrderKey>> = BTreeMap::new();
-        let mut expected_by_snap: BTreeMap<Uuid, BTreeSet<Uuid>> = BTreeMap::new();
+        let mut expected_by_snap: BTreeMap<Uuid, BTreeSet<SchemaChangeOrderKey>> = BTreeMap::new();
         let mut expected_unresolved: BTreeMap<Uuid, BTreeSet<Uuid>> = BTreeMap::new();
         let mut expected_unresolved_breaking: BTreeMap<Uuid, BTreeSet<Uuid>> = BTreeMap::new();
 
@@ -34656,11 +35088,11 @@ mod tests {
             expected_by_conn
                 .entry(change.connection_id)
                 .or_default()
-                .insert(key);
+                .insert(key.clone());
             expected_by_snap
                 .entry(change.snapshot_id)
                 .or_default()
-                .insert(change.id);
+                .insert(key);
             if change.status == SchemaChangeStatus::Unresolved {
                 expected_unresolved
                     .entry(change.connection_id)
@@ -36174,6 +36606,451 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn list_schema_changes_snapshot_ordering_clamping_and_combined_filters() {
+        let store = InMemoryStore::new();
+        let conn_a = Uuid::new_v4();
+        let conn_b = Uuid::new_v4();
+        let snap_1 = Uuid::new_v4();
+        let snap_other = Uuid::new_v4();
+        let t_old = Timestamp::from_second(1_700_001_100).expect("ts");
+        let t_new = Timestamp::from_second(1_700_001_200).expect("ts");
+
+        let mk_change = |id_num: u128,
+                         connection_id: Uuid,
+                         snapshot_id: Uuid,
+                         detected_at: Timestamp,
+                         severity: SchemaChangeSeverity,
+                         status: SchemaChangeStatus,
+                         schema_name: &str,
+                         table_name: &str,
+                         column_name: Option<&str>| SchemaChange {
+            id: Uuid::from_u128(id_num),
+            connection_id,
+            previous_snapshot_id: Uuid::from_u128(1),
+            snapshot_id,
+            schema_name: schema_name.to_owned(),
+            table_name: table_name.to_owned(),
+            column_name: column_name.map(str::to_owned),
+            change_kind: SchemaChangeKind::ColumnRemoved,
+            severity,
+            status,
+            previous_native_type: None,
+            new_native_type: None,
+            previous_logical_type: None,
+            new_logical_type: None,
+            previous_nullable: None,
+            new_nullable: None,
+            previous_is_primary_key: None,
+            new_is_primary_key: None,
+            details: "snapshot test".to_owned(),
+            affected_policy_ids: Vec::new(),
+            affected_policies: Vec::new(),
+            detected_at,
+            resolved_by: None,
+            resolved_at: None,
+            resolution_note: None,
+        };
+
+        // Insert out of canonical order covering all 6 SchemaChangeOrderKey tie-breakers.
+        {
+            let mut guard = store.write().expect("write");
+            // Other snapshot record (must be excluded by snapshot_id filter).
+            guard.insert_schema_change(mk_change(
+                99,
+                conn_a,
+                snap_other,
+                t_new,
+                SchemaChangeSeverity::Breaking,
+                SchemaChangeStatus::Unresolved,
+                "aaa",
+                "a_tbl",
+                None,
+            ));
+            // 7. Older detected_at
+            guard.insert_schema_change(mk_change(
+                70,
+                conn_a,
+                snap_1,
+                t_old,
+                SchemaChangeSeverity::Breaking,
+                SchemaChangeStatus::Unresolved,
+                "aaa",
+                "a_tbl",
+                None,
+            ));
+            // 6. NonBreaking at t_new
+            guard.insert_schema_change(mk_change(
+                60,
+                conn_a,
+                snap_1,
+                t_new,
+                SchemaChangeSeverity::NonBreaking,
+                SchemaChangeStatus::Resolved,
+                "aaa",
+                "a_tbl",
+                None,
+            ));
+            // 5. Higher schema_name
+            guard.insert_schema_change(mk_change(
+                50,
+                conn_a,
+                snap_1,
+                t_new,
+                SchemaChangeSeverity::Breaking,
+                SchemaChangeStatus::Unresolved,
+                "dbo",
+                "a_tbl",
+                None,
+            ));
+            // 4. Higher table_name
+            guard.insert_schema_change(mk_change(
+                40,
+                conn_a,
+                snap_1,
+                t_new,
+                SchemaChangeSeverity::Breaking,
+                SchemaChangeStatus::Unresolved,
+                "app",
+                "b_tbl",
+                None,
+            ));
+            // 3. Same schema/table/column, higher id
+            guard.insert_schema_change(mk_change(
+                31,
+                conn_a,
+                snap_1,
+                t_new,
+                SchemaChangeSeverity::Breaking,
+                SchemaChangeStatus::Resolved,
+                "app",
+                "a_tbl",
+                Some("col_a"),
+            ));
+            // 2. Same schema/table/column, lower id
+            guard.insert_schema_change(mk_change(
+                30,
+                conn_a,
+                snap_1,
+                t_new,
+                SchemaChangeSeverity::Breaking,
+                SchemaChangeStatus::Unresolved,
+                "app",
+                "a_tbl",
+                Some("col_a"),
+            ));
+            // 1. column_name = None sorts before Some(...)
+            guard.insert_schema_change(mk_change(
+                20,
+                conn_a,
+                snap_1,
+                t_new,
+                SchemaChangeSeverity::Breaking,
+                SchemaChangeStatus::Unresolved,
+                "app",
+                "a_tbl",
+                None,
+            ));
+        }
+        assert_schema_change_indexes_consistent(&store);
+
+        // Verify count_snapshot_schema_changes matches total=7, breaking=6.
+        {
+            let guard = store.read().expect("read");
+            assert_eq!(guard.count_snapshot_schema_changes(snap_1), (7, 6));
+            assert_eq!(guard.count_snapshot_schema_changes(snap_other), (1, 1));
+            assert_eq!(guard.count_snapshot_schema_changes(Uuid::new_v4()), (0, 0));
+        }
+
+        let expected_ids: Vec<Uuid> = [20u128, 30, 31, 40, 50, 60, 70]
+            .into_iter()
+            .map(Uuid::from_u128)
+            .collect();
+
+        // Snapshot-only query returns exact 6-field canonical order.
+        let all_snap = store
+            .list_schema_changes(SchemaChangeListParams {
+                snapshot_id: Some(snap_1),
+                ..Default::default()
+            })
+            .await
+            .expect("list snap_1");
+        assert_eq!(
+            all_snap.iter().map(|c| c.id).collect::<Vec<_>>(),
+            expected_ids
+        );
+
+        // Combined snapshot_id + matching connection_id returns the same records.
+        let matched_conn = store
+            .list_schema_changes(SchemaChangeListParams {
+                connection_id: Some(conn_a),
+                snapshot_id: Some(snap_1),
+                ..Default::default()
+            })
+            .await
+            .expect("matched conn + snap");
+        assert_eq!(
+            matched_conn.iter().map(|c| c.id).collect::<Vec<_>>(),
+            expected_ids
+        );
+
+        // Combined snapshot_id + mismatched connection_id must return empty.
+        let mismatched_conn = store
+            .list_schema_changes(SchemaChangeListParams {
+                connection_id: Some(conn_b),
+                snapshot_id: Some(snap_1),
+                ..Default::default()
+            })
+            .await
+            .expect("mismatched conn + snap");
+        assert!(mismatched_conn.is_empty());
+
+        // Combined snapshot_id + status + severity + pagination.
+        let filtered_page = store
+            .list_schema_changes(SchemaChangeListParams {
+                connection_id: Some(conn_a),
+                snapshot_id: Some(snap_1),
+                status: Some(SchemaChangeStatus::Unresolved),
+                severity: Some(SchemaChangeSeverity::Breaking),
+                limit: Some(2),
+                offset: Some(1),
+            })
+            .await
+            .expect("filtered snapshot page");
+        assert_eq!(
+            filtered_page.iter().map(|c| c.id).collect::<Vec<_>>(),
+            vec![Uuid::from_u128(30), Uuid::from_u128(40)]
+        );
+
+        // Offset past the end returns empty.
+        let past_end = store
+            .list_schema_changes(SchemaChangeListParams {
+                snapshot_id: Some(snap_1),
+                offset: Some(100),
+                ..Default::default()
+            })
+            .await
+            .expect("past end");
+        assert!(past_end.is_empty());
+
+        // Clamping on snapshot branch: limit=0 clamps to 1.
+        let zero_limit = store
+            .list_schema_changes(SchemaChangeListParams {
+                snapshot_id: Some(snap_1),
+                limit: Some(0),
+                ..Default::default()
+            })
+            .await
+            .expect("snap zero limit");
+        assert_eq!(zero_limit.len(), 1);
+        assert_eq!(zero_limit[0].id, Uuid::from_u128(20));
+
+        // Seed > MAX_SCHEMA_CHANGES_PAGE_LIMIT into snap_1 and verify default and max clamping.
+        {
+            let mut guard = store.write().expect("write bulk snap");
+            for i in 0..600u128 {
+                guard.insert_schema_change(mk_change(
+                    20_000 + i,
+                    conn_a,
+                    snap_1,
+                    t_old,
+                    SchemaChangeSeverity::NonBreaking,
+                    SchemaChangeStatus::Resolved,
+                    "dbo",
+                    "bulk",
+                    Some("c"),
+                ));
+            }
+        }
+        assert_schema_change_indexes_consistent(&store);
+
+        let default_snap_page = store
+            .list_schema_changes(SchemaChangeListParams {
+                snapshot_id: Some(snap_1),
+                ..Default::default()
+            })
+            .await
+            .expect("default snap page");
+        assert_eq!(default_snap_page.len(), DEFAULT_SCHEMA_CHANGES_PAGE_LIMIT);
+
+        let max_clamped_snap = store
+            .list_schema_changes(SchemaChangeListParams {
+                snapshot_id: Some(snap_1),
+                limit: Some(10_000),
+                ..Default::default()
+            })
+            .await
+            .expect("max clamped snap");
+        assert_eq!(max_clamped_snap.len(), MAX_SCHEMA_CHANGES_PAGE_LIMIT);
+    }
+
+    #[tokio::test]
+    async fn schema_changes_by_snapshot_overwrite_status_and_cleanup_consistency() {
+        let store = InMemoryStore::new();
+        let conn_a = Uuid::new_v4();
+        let conn_b = Uuid::new_v4();
+        let snap_1 = Uuid::new_v4();
+        let snap_2 = Uuid::new_v4();
+        let snap_b = Uuid::new_v4();
+        let t1 = Timestamp::from_second(1_700_002_100).expect("ts");
+        let t2 = Timestamp::from_second(1_700_002_200).expect("ts");
+
+        let mk_change = |id: Uuid,
+                         connection_id: Uuid,
+                         snapshot_id: Uuid,
+                         detected_at: Timestamp,
+                         severity: SchemaChangeSeverity| SchemaChange {
+            id,
+            connection_id,
+            previous_snapshot_id: Uuid::from_u128(1),
+            snapshot_id,
+            schema_name: "dbo".to_owned(),
+            table_name: "orders".to_owned(),
+            column_name: Some("total".to_owned()),
+            change_kind: SchemaChangeKind::ColumnRemoved,
+            severity,
+            status: SchemaChangeStatus::Unresolved,
+            previous_native_type: None,
+            new_native_type: None,
+            previous_logical_type: None,
+            new_logical_type: None,
+            previous_nullable: None,
+            new_nullable: None,
+            previous_is_primary_key: None,
+            new_is_primary_key: None,
+            details: "overwrite test".to_owned(),
+            affected_policy_ids: Vec::new(),
+            affected_policies: Vec::new(),
+            detected_at,
+            resolved_by: None,
+            resolved_at: None,
+            resolution_note: None,
+        };
+
+        let id_move = Uuid::from_u128(101);
+        let id_stay = Uuid::from_u128(102);
+        let id_other = Uuid::from_u128(103);
+
+        {
+            let mut guard = store.write().expect("write initial");
+            guard.insert_schema_change(mk_change(
+                id_move,
+                conn_a,
+                snap_1,
+                t1,
+                SchemaChangeSeverity::NonBreaking,
+            ));
+            guard.insert_schema_change(mk_change(
+                id_stay,
+                conn_a,
+                snap_2,
+                t1,
+                SchemaChangeSeverity::Breaking,
+            ));
+            guard.insert_schema_change(mk_change(
+                id_other,
+                conn_b,
+                snap_b,
+                t1,
+                SchemaChangeSeverity::Breaking,
+            ));
+        }
+        assert_schema_change_indexes_consistent(&store);
+
+        // Overwrite id_move: change snapshot_id (snap_1 -> snap_2), detected_at (t1 -> t2),
+        // and severity (NonBreaking -> Breaking). Old empty snap_1 bucket must be pruned.
+        {
+            let mut guard = store.write().expect("overwrite");
+            guard.insert_schema_change(mk_change(
+                id_move,
+                conn_a,
+                snap_2,
+                t2,
+                SchemaChangeSeverity::Breaking,
+            ));
+            assert!(
+                !guard.schema_changes_by_snapshot.contains_key(&snap_1),
+                "empty snapshot bucket must be pruned on overwrite"
+            );
+        }
+        assert_schema_change_indexes_consistent(&store);
+
+        // id_move now has newer detected_at (t2) so it sorts before id_stay (t1) in snap_2.
+        let snap2_list = store
+            .list_schema_changes(SchemaChangeListParams {
+                snapshot_id: Some(snap_2),
+                ..Default::default()
+            })
+            .await
+            .expect("list snap_2");
+        assert_eq!(
+            snap2_list.iter().map(|c| c.id).collect::<Vec<_>>(),
+            vec![id_move, id_stay]
+        );
+
+        // Status mutation must preserve snapshot index ordering and consistency.
+        {
+            let mut guard = store.write().expect("set status");
+            let updated = guard
+                .set_schema_change_status(
+                    id_move,
+                    SchemaChangeStatus::Resolved,
+                    Some(Uuid::new_v4()),
+                    Some(t2),
+                    Some("fixed".to_owned()),
+                )
+                .expect("updated");
+            assert_eq!(updated.status, SchemaChangeStatus::Resolved);
+        }
+        assert_schema_change_indexes_consistent(&store);
+
+        let snap2_unresolved = store
+            .list_schema_changes(SchemaChangeListParams {
+                snapshot_id: Some(snap_2),
+                status: Some(SchemaChangeStatus::Unresolved),
+                ..Default::default()
+            })
+            .await
+            .expect("snap_2 unresolved");
+        assert_eq!(
+            snap2_unresolved.iter().map(|c| c.id).collect::<Vec<_>>(),
+            vec![id_stay]
+        );
+
+        // Removing conn_a's schema changes must prune snap_2 while leaving conn_b / snap_b intact.
+        {
+            let mut guard = store.write().expect("remove conn_a");
+            guard.remove_schema_changes_for_connection(conn_a);
+            assert!(
+                !guard.schema_changes_by_snapshot.contains_key(&snap_2),
+                "empty snapshot bucket must be pruned on connection cleanup"
+            );
+            assert!(guard.schema_changes_by_snapshot.contains_key(&snap_b));
+        }
+        assert_schema_change_indexes_consistent(&store);
+
+        let snap2_after = store
+            .list_schema_changes(SchemaChangeListParams {
+                snapshot_id: Some(snap_2),
+                ..Default::default()
+            })
+            .await
+            .expect("snap_2 after cleanup");
+        assert!(snap2_after.is_empty());
+
+        let snap_b_after = store
+            .list_schema_changes(SchemaChangeListParams {
+                snapshot_id: Some(snap_b),
+                ..Default::default()
+            })
+            .await
+            .expect("snap_b after cleanup");
+        assert_eq!(
+            snap_b_after.iter().map(|c| c.id).collect::<Vec<_>>(),
+            vec![id_other]
+        );
+    }
+
+    #[tokio::test]
     async fn schema_drift_benchmark_10k_history_and_500_col_catalog() {
         let store = Arc::new(InMemoryStore::new());
         let op = mk_fast_user(&store, "op", vec![Role::Operator]).await;
@@ -36399,6 +37276,26 @@ mod tests {
         list_samples.sort();
         let list_p95 = list_samples[47];
 
+        // Benchmark snapshot-filtered paginated list_schema_changes across 50 iterations with 10,000 snapshot records.
+        let mut snap_list_samples = Vec::with_capacity(50);
+        for _ in 0..50 {
+            let start = std::time::Instant::now();
+            let page = store
+                .list_schema_changes(SchemaChangeListParams {
+                    connection_id: Some(conn.id),
+                    snapshot_id: Some(snap1.snapshot.id),
+                    limit: Some(50),
+                    offset: Some(0),
+                    ..Default::default()
+                })
+                .await
+                .expect("list snapshot page");
+            snap_list_samples.push(start.elapsed());
+            assert_eq!(page.len(), 50);
+        }
+        snap_list_samples.sort();
+        let snap_list_p95 = snap_list_samples[47];
+
         // Benchmark approve_policy_version auto-resolution with 10,001 records.
         let pv2 = store
             .create_policy_version(
@@ -36435,11 +37332,17 @@ mod tests {
         let approve_elapsed = t_approve.elapsed();
 
         eprintln!(
-            "[schema_drift_benchmark] 10k_history + 500_cols: blocking_p95={block_p95:?}, list_page_p95={list_p95:?}, approve={approve_elapsed:?}, complete_discovery={disc_elapsed:?}"
+            "[schema_drift_benchmark] 10k_history + 500_cols: blocking_p95={block_p95:?}, list_page_p95={list_p95:?}, snapshot_list_page_p95={snap_list_p95:?}, approve={approve_elapsed:?}, complete_discovery={disc_elapsed:?}"
         );
 
         assert_schema_change_indexes_consistent(&store);
-        let _ = (block_p95, list_p95, approve_elapsed, disc_elapsed);
+        let _ = (
+            block_p95,
+            list_p95,
+            snap_list_p95,
+            approve_elapsed,
+            disc_elapsed,
+        );
     }
 
     #[test]
@@ -51536,5 +52439,1167 @@ mod tests {
                 .await
                 .is_ok()
         );
+    }
+
+    #[tokio::test]
+    async fn clear_pipeline_enforces_approval_skips_drift_and_emits_clear_run_and_audit() {
+        let store = InMemoryStore::new();
+        let (op, pipeline) = setup_lineage_test_pipeline(
+            &store,
+            vec![PolicyTableRule {
+                schema_name: "dbo".to_owned(),
+                table_name: "patients".to_owned(),
+                mode: crate::models::TableMode::DeIdentify,
+                entity_type: None,
+                entity_key_column: None,
+                columns: vec![PolicyColumnRule {
+                    column: "patient_id".to_owned(),
+                    classification: Some(ClassificationLabel::Public),
+                    action: ColumnAction::Keep,
+                    entity_type: None,
+                    key_name: None,
+                    transform_params: None,
+                    preset_id: None,
+                    comment: None,
+                }],
+                rows: vec![],
+            }],
+        )
+        .await;
+
+        // Unapproved policy version is rejected with the exact clear-mode error message.
+        {
+            let mut guard = store.write().expect("lock for draft state");
+            guard
+                .policy_versions
+                .get_mut(&(pipeline.policy_id, pipeline.policy_version))
+                .expect("policy version")
+                .state = PolicyVersionState::Draft;
+        }
+        let err = store
+            .clear_pipeline(&op, pipeline.id, ClearPipelineRequest::default())
+            .await
+            .expect_err("unapproved policy must be rejected");
+        assert!(
+            matches!(&err, ServerError::Validation(msg) if msg == "cannot clear destination with an unapproved policy version"),
+            "unexpected error: {err:?}"
+        );
+
+        // Re-approve and seed an unresolved breaking schema change (with no registered snapshots).
+        {
+            let mut guard = store.write().expect("lock for drift seed");
+            guard
+                .policy_versions
+                .get_mut(&(pipeline.policy_id, pipeline.policy_version))
+                .expect("policy version")
+                .state = PolicyVersionState::Approved;
+            guard.insert_schema_change(mk_synthetic_schema_change(
+                Uuid::new_v4(),
+                pipeline.connection_id,
+                Uuid::new_v4(),
+                ("dbo", "patients", Some("patient_id")),
+                SchemaChangeSeverity::Breaking,
+                SchemaChangeStatus::Unresolved,
+                vec![pipeline.policy_id],
+            ));
+        }
+
+        // Standard start_run is blocked by drift, whereas clear_pipeline skips drift & snapshot checks.
+        assert!(matches!(
+            store
+                .start_run(&op, pipeline.id, StartRunRequest::default())
+                .await,
+            Err(ServerError::Conflict(_))
+        ));
+
+        let run = store
+            .clear_pipeline(&op, pipeline.id, ClearPipelineRequest::default())
+            .await
+            .expect("clear_pipeline should succeed despite drift and absent snapshots");
+        assert!(run.clear_only);
+        assert_eq!(run.snapshot_id, None);
+        assert_eq!(
+            run.stage_id.as_deref(),
+            Some(format!("clear_{}", run.id.simple()).as_str())
+        );
+        assert_eq!(run.partitions.len(), 1);
+        assert_eq!(run.partitions_total, 1);
+
+        let audit = store
+            .list_audit(AuditListParams {
+                action: Some("pipeline.clear".to_owned()),
+                ..AuditListParams::default()
+            })
+            .await
+            .expect("list_audit");
+        let entry = audit
+            .entries
+            .iter()
+            .find(|e| e.resource_id == run.id.to_string())
+            .expect("clear audit entry");
+        let obj = entry.metadata.as_object().expect("metadata object");
+        assert_eq!(obj.len(), 10);
+        assert_eq!(obj.get("clear_only"), Some(&json!(true)));
+        assert_eq!(obj.get("pipeline_id"), Some(&json!(pipeline.id)));
+        assert_eq!(
+            obj.get("policy_version_id"),
+            Some(&json!(run.policy_version_id))
+        );
+        assert_eq!(obj.get("partition_count"), Some(&json!(1)));
+        assert_eq!(obj.get("policy_tables_total"), Some(&json!(1)));
+        for key in [
+            "destination_namespace_mode",
+            "destination_namespace_format",
+            "destination_table_prefix",
+            "destination_targets",
+            "selected_tables",
+        ] {
+            assert!(obj.contains_key(key), "missing audit metadata key {key}");
+        }
+    }
+
+    #[tokio::test]
+    async fn store_inner_policy_and_snapshot_helpers() {
+        let store = InMemoryStore::new();
+        let (_steward, _approver, policy) = setup_lake_policy(&store, "lake-helper-snap").await;
+        let op = mk_user(&store, "op-helper-snap", vec![Role::Operator]).await;
+
+        let missing_policy_id = Uuid::new_v4();
+        let missing_snapshot_id = Uuid::new_v4();
+
+        // Missing policy and no-snapshot fallback.
+        {
+            let guard = store.read().expect("read lock");
+            let found = guard.get_policy(policy.id).expect("existing policy");
+            assert_eq!(found.id, policy.id);
+
+            match guard.get_policy(missing_policy_id) {
+                Err(ServerError::NotFound { resource, id }) => {
+                    assert_eq!(resource, "policy");
+                    assert_eq!(id, missing_policy_id.to_string());
+                }
+                other => panic!("expected NotFound for missing policy, got {other:?}"),
+            }
+
+            assert_eq!(
+                guard
+                    .resolve_snapshot_id_for_connection(
+                        None,
+                        policy.connection_id,
+                        "policy connection",
+                    )
+                    .expect("no snapshots yet"),
+                None
+            );
+
+            match guard.validate_snapshot_for_connection(
+                missing_snapshot_id,
+                policy.connection_id,
+                "policy connection",
+            ) {
+                Err(ServerError::NotFound { resource, id }) => {
+                    assert_eq!(resource, "snapshot");
+                    assert_eq!(id, missing_snapshot_id.to_string());
+                }
+                other => panic!("expected NotFound for missing snapshot, got {other:?}"),
+            }
+        }
+
+        // Register two snapshots on the policy's connection and one on a different connection.
+        let older_snap = store
+            .register_snapshot(
+                policy.connection_id,
+                "snap_older.bak".to_owned(),
+                Some("SyntheticDB".to_owned()),
+                None,
+                vec![],
+            )
+            .await
+            .expect("register older snapshot");
+        let newer_snap = store
+            .register_snapshot(
+                policy.connection_id,
+                "snap_newer.bak".to_owned(),
+                Some("SyntheticDB".to_owned()),
+                None,
+                vec![CatalogTableDto {
+                    id: Uuid::new_v4(),
+                    schema_name: "dbo".to_owned(),
+                    table_name: "accounts".to_owned(),
+                    estimated_rows: Some(10),
+                    estimated_bytes: None,
+                    description: None,
+                    columns: vec![],
+                    primary_key: vec![],
+                    foreign_keys: vec![],
+                }],
+            )
+            .await
+            .expect("register newer snapshot");
+
+        let other_conn = store
+            .create_connection(
+                &op,
+                CreateConnectionRequest {
+                    name: "other-helper-conn".to_owned(),
+                    kind: "postgres".to_owned(),
+                    config: json!({}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                },
+            )
+            .await
+            .expect("create other connection");
+        let other_snap = store
+            .register_snapshot(
+                other_conn.id,
+                "other_snap".to_owned(),
+                Some("OtherDB".to_owned()),
+                None,
+                vec![],
+            )
+            .await
+            .expect("register other snapshot");
+
+        // Verify ownership validation (both owner labels), latest snapshot fallback, and catalog_tables_for_snapshot.
+        {
+            let guard = store.read().expect("read lock");
+
+            guard
+                .validate_snapshot_for_connection(
+                    older_snap.id,
+                    policy.connection_id,
+                    "policy connection",
+                )
+                .expect("valid snapshot accepted");
+
+            assert_eq!(
+                guard
+                    .resolve_snapshot_id_for_connection(
+                        Some(older_snap.id),
+                        policy.connection_id,
+                        "policy connection",
+                    )
+                    .expect("explicit valid snapshot"),
+                Some(older_snap.id)
+            );
+
+            assert_eq!(
+                guard
+                    .resolve_snapshot_id_for_connection(
+                        None,
+                        policy.connection_id,
+                        "policy connection",
+                    )
+                    .expect("latest snapshot fallback"),
+                Some(newer_snap.id)
+            );
+
+            match guard.resolve_snapshot_id_for_connection(
+                Some(other_snap.id),
+                policy.connection_id,
+                "policy connection",
+            ) {
+                Err(ServerError::Validation(msg)) => {
+                    assert_eq!(
+                        msg,
+                        format!(
+                            "snapshot `{}` does not belong to policy connection `{}`",
+                            other_snap.id, policy.connection_id
+                        )
+                    );
+                }
+                other => {
+                    panic!("expected Validation for policy connection mismatch, got {other:?}")
+                }
+            }
+
+            match guard.validate_snapshot_for_connection(
+                other_snap.id,
+                policy.connection_id,
+                "pipeline connection",
+            ) {
+                Err(ServerError::Validation(msg)) => {
+                    assert_eq!(
+                        msg,
+                        format!(
+                            "snapshot `{}` does not belong to pipeline connection `{}`",
+                            other_snap.id, policy.connection_id
+                        )
+                    );
+                }
+                other => {
+                    panic!("expected Validation for pipeline connection mismatch, got {other:?}")
+                }
+            }
+
+            assert!(guard.catalog_tables_for_snapshot(None).is_empty());
+            assert!(
+                guard
+                    .catalog_tables_for_snapshot(Some(missing_snapshot_id))
+                    .is_empty()
+            );
+            let tables_arc = guard.catalog_tables_for_snapshot(Some(newer_snap.id));
+            assert_eq!(tables_arc.len(), 1);
+            assert_eq!(tables_arc[0].table_name, "accounts");
+            let stored_arc = guard
+                .catalog_tables
+                .get(&newer_snap.id)
+                .expect("stored catalog tables");
+            assert!(Arc::ptr_eq(&tables_arc, stored_arc));
+        }
+    }
+
+    #[tokio::test]
+    async fn propagate_transform_preset_offloads_precomputation_without_blocking_store_locks() {
+        let store = Arc::new(InMemoryStore::new());
+        let op = mk_fast_user(&store, "prop-op", vec![Role::Operator]).await;
+        let steward = mk_fast_user(&store, "prop-steward", vec![Role::DataSteward]).await;
+        let approver = mk_fast_user(&store, "prop-approver", vec![Role::Approver]).await;
+
+        let conn = mk_discovery_connection(&store, &op, "prop-offload-conn").await;
+        let sink = store
+            .create_sink(
+                &op,
+                CreateSinkRequest {
+                    name: "prop-offload-sink".to_owned(),
+                    kind: "iceberg".to_owned(),
+                    config: json!({}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                    object_store_url: Some("s3://bucket/prop-offload".to_owned()),
+                },
+            )
+            .await
+            .expect("create sink");
+
+        store
+            .register_snapshot(
+                conn.id,
+                "prop-offload-v1.bak".to_owned(),
+                Some("clinical_synth".to_owned()),
+                None,
+                vec![mk_catalog_table(
+                    "dbo",
+                    "patients",
+                    vec![
+                        (Uuid::new_v4(), "id", Some("public")),
+                        (Uuid::new_v4(), "ssn", Some("phi_direct")),
+                    ],
+                )],
+            )
+            .await
+            .expect("register snapshot");
+
+        let preset = store
+            .create_transform_preset(
+                &steward,
+                CreateTransformPresetRequest {
+                    name: "prop-offload-preset".to_owned(),
+                    description: "preset for offload concurrency test".to_owned(),
+                    action: ColumnAction::Redact,
+                    key_name: None,
+                    transform_params: None,
+                },
+            )
+            .await
+            .expect("create preset");
+
+        let mk_def = |preset_id: Option<Uuid>| PolicyDefinition {
+            tables: vec![PolicyTableRule {
+                schema_name: "dbo".to_owned(),
+                table_name: "patients".to_owned(),
+                mode: TableMode::DeIdentify,
+                entity_type: None,
+                entity_key_column: None,
+                columns: vec![
+                    PolicyColumnRule {
+                        column: "id".to_owned(),
+                        classification: Some(ClassificationLabel::Public),
+                        action: ColumnAction::Keep,
+                        entity_type: None,
+                        key_name: None,
+                        transform_params: None,
+                        preset_id: None,
+                        comment: None,
+                    },
+                    PolicyColumnRule {
+                        column: "ssn".to_owned(),
+                        classification: Some(ClassificationLabel::PhiDirect),
+                        action: ColumnAction::Redact,
+                        entity_type: None,
+                        key_name: None,
+                        transform_params: None,
+                        preset_id,
+                        comment: None,
+                    },
+                ],
+                rows: vec![],
+            }],
+            subsetting: None,
+        };
+
+        // Policy 1 (LowerEnv, approved v1): propagation should create a new v2 draft.
+        let policy_approved = store
+            .create_policy(
+                &steward,
+                CreatePolicyRequest {
+                    name: "prop-offload-approved".to_owned(),
+                    description: "approved policy".to_owned(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    environment: PolicyEnvironment::LowerEnv,
+                    target_mode: TargetMode::Lake,
+                },
+            )
+            .await
+            .expect("create approved policy");
+        let pv1 = store
+            .create_policy_version(
+                &steward,
+                policy_approved.id,
+                CreatePolicyVersionRequest {
+                    definition: mk_def(Some(preset.id)),
+                },
+            )
+            .await
+            .expect("create pv1");
+        store
+            .submit_policy_version(&steward, policy_approved.id, pv1.version)
+            .await
+            .expect("submit pv1");
+        store
+            .approve_policy_version(
+                &approver,
+                policy_approved.id,
+                pv1.version,
+                ApprovalDecisionRequest {
+                    comment: "approved".to_owned(),
+                },
+            )
+            .await
+            .expect("approve pv1");
+
+        // Policy 2 (ProdAnalytics, open v1 draft): propagation should update v1 draft in place.
+        let policy_draft = store
+            .create_policy(
+                &steward,
+                CreatePolicyRequest {
+                    name: "prop-offload-draft".to_owned(),
+                    description: "draft policy".to_owned(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    environment: PolicyEnvironment::ProdAnalytics,
+                    target_mode: TargetMode::Lake,
+                },
+            )
+            .await
+            .expect("create draft policy");
+        let draft_pv = store
+            .create_policy_version(
+                &steward,
+                policy_draft.id,
+                CreatePolicyVersionRequest {
+                    definition: mk_def(Some(preset.id)),
+                },
+            )
+            .await
+            .expect("create draft pv");
+
+        // Policy 3 (no preset reference): propagation should report Skipped.
+        let policy_skipped = store
+            .create_policy(
+                &steward,
+                CreatePolicyRequest {
+                    name: "prop-offload-skipped".to_owned(),
+                    description: "skipped policy".to_owned(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    environment: PolicyEnvironment::ProdAnalytics,
+                    target_mode: TargetMode::Lake,
+                },
+            )
+            .await
+            .expect("create skipped policy");
+        store
+            .create_policy_version(
+                &steward,
+                policy_skipped.id,
+                CreatePolicyVersionRequest {
+                    definition: mk_def(None),
+                },
+            )
+            .await
+            .expect("create skipped pv");
+
+        // Seed a pipeline, run, and leased partition to test concurrent heartbeat_partition.
+        let pipeline = store
+            .create_pipeline(
+                &op,
+                CreatePipelineRequest {
+                    name: "prop-offload-pipe".to_owned(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    policy_id: policy_approved.id,
+                    policy_version: pv1.version,
+                    target_mode: TargetMode::Lake,
+                    drift_policy: None,
+                    pre_run_freshness_check_enabled: None,
+                    pre_run_freshness_limit_secs: None,
+                    schedule_cron: None,
+                    schedule_timezone: None,
+                    post_job_scripts: Vec::new(),
+                    retry_max_attempts: None,
+                    retry_initial_delay_secs: None,
+                    retry_max_delay_secs: None,
+                    retry_backoff_multiplier: None,
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
+                    tag_ids: Vec::new(),
+                },
+            )
+            .await
+            .expect("create pipeline");
+        let run = store
+            .start_run(
+                &op,
+                pipeline.id,
+                StartRunRequest {
+                    snapshot_id: None,
+                    partition_count: Some(1),
+                    selected_tables: None,
+                },
+            )
+            .await
+            .expect("start run");
+        let leased_part = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "prop-hb-worker".to_owned(),
+                    run_id: Some(run.id),
+                    lease_ttl_secs: Some(3600),
+                },
+                Timestamp::now(),
+            )
+            .await
+            .expect("lease partition")
+            .expect("leased partition");
+
+        // Update preset action from Redact -> Null before propagating.
+        store
+            .update_transform_preset(
+                &steward,
+                preset.id,
+                UpdateTransformPresetRequest {
+                    action: Some(ColumnAction::Null),
+                    ..UpdateTransformPresetRequest::default()
+                },
+            )
+            .await
+            .expect("update preset");
+
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new(std::sync::Barrier::new(2));
+        store.set_preset_propagate_blocking_gate_for_test(Some((
+            Arc::clone(&entered),
+            Arc::clone(&release),
+        )));
+
+        let store_for_task = Arc::clone(&store);
+        let steward_for_task = steward.clone();
+        let preset_id = preset.id;
+        let target_ids = vec![policy_approved.id, policy_draft.id, policy_skipped.id];
+        let prop_handle = tokio::spawn(async move {
+            store_for_task
+                .propagate_transform_preset(
+                    &steward_for_task,
+                    preset_id,
+                    PropagateTransformPresetRequest {
+                        policy_ids: target_ids,
+                        include_overrides: false,
+                    },
+                )
+                .await
+        });
+
+        tokio::task::spawn_blocking(move || entered.wait())
+            .await
+            .expect("wait for preset propagation precompute entry");
+
+        // While rewriting, validation, hashing, and target-index construction run in
+        // spawn_blocking, neither read nor write lock on StoreInner may be held.
+        assert!(
+            store.inner.try_write().is_ok(),
+            "StoreInner lock must not be held during preset propagation precomputation"
+        );
+
+        let policies = store
+            .list_policies(false)
+            .await
+            .expect("concurrent list_policies must succeed during preset propagation");
+        assert_eq!(policies.len(), 3);
+
+        let hb = store
+            .heartbeat_partition(
+                leased_part.id,
+                HeartbeatRequest {
+                    worker_id: "prop-hb-worker".to_owned(),
+                    lease_ttl_secs: Some(3600),
+                    checkpoint: None,
+                },
+                Timestamp::now(),
+            )
+            .await
+            .expect("concurrent heartbeat_partition must succeed during preset propagation");
+        assert_eq!(hb.id, leased_part.id);
+
+        store.set_preset_propagate_blocking_gate_for_test(None);
+        tokio::task::spawn_blocking(move || release.wait())
+            .await
+            .expect("release preset propagation precompute gate");
+
+        let resp = prop_handle
+            .await
+            .expect("join propagate_transform_preset")
+            .expect("propagate_transform_preset succeeded");
+        assert_eq!(resp.drafts_created, 1);
+        assert_eq!(resp.drafts_updated, 1);
+        assert_eq!(resp.total_columns_updated, 2);
+        assert_eq!(resp.policies.len(), 3);
+        assert_eq!(resp.policies[0].policy_id, policy_skipped.id);
+        assert_eq!(
+            resp.policies[0].outcome,
+            PropagatePolicyDraftOutcome::Skipped
+        );
+        assert_eq!(resp.policies[1].policy_id, policy_approved.id);
+        assert_eq!(
+            resp.policies[1].outcome,
+            PropagatePolicyDraftOutcome::CreatedDraft
+        );
+        assert_eq!(resp.policies[1].version, Some(2));
+        assert_eq!(resp.policies[2].policy_id, policy_draft.id);
+        assert_eq!(
+            resp.policies[2].outcome,
+            PropagatePolicyDraftOutcome::UpdatedDraft
+        );
+        assert_eq!(resp.policies[2].version, Some(1));
+        assert_eq!(resp.policies[2].version_id, Some(draft_pv.id));
+
+        // Verify precomputed PolicyTargetIndex entries are populated for both committed drafts.
+        {
+            let guard = store.read().expect("read store");
+            for res in &resp.policies[1..] {
+                let pv_id = res.version_id.expect("committed version_id");
+                assert!(
+                    guard.policy_version_targets.contains_key(&pv_id),
+                    "missing PolicyTargetIndex for committed version {pv_id}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn store_inner_resolve_policy_definition_all_four_branches() {
+        let store = InMemoryStore::new();
+        let (steward, _approver, policy) = setup_lake_policy(&store, "lake-helper-def").await;
+
+        let draft_def = mk_table_policy_def(&[("dbo", "draft_tbl")]);
+        let v1_def = mk_table_policy_def(&[("dbo", "v1_tbl")]);
+        let v2_def = mk_table_policy_def(&[("dbo", "v2_tbl")]);
+
+        // Branch 4: latest_version == 0 with no draft and no explicit version returns (0, empty).
+        {
+            let guard = store.read().expect("read lock");
+            let pol = guard.get_policy(policy.id).expect("policy");
+            assert_eq!(pol.latest_version, 0);
+            let (ver, def) = guard
+                .resolve_policy_definition(pol, None, None)
+                .expect("empty fallback");
+            assert_eq!(ver, 0);
+            assert!(def.tables.is_empty());
+            assert!(def.subsetting.is_none());
+        }
+
+        store
+            .create_policy_version(
+                &steward,
+                policy.id,
+                CreatePolicyVersionRequest {
+                    definition: v1_def.clone(),
+                },
+            )
+            .await
+            .expect("create v1");
+        store
+            .create_policy_version(
+                &steward,
+                policy.id,
+                CreatePolicyVersionRequest {
+                    definition: v2_def.clone(),
+                },
+            )
+            .await
+            .expect("create v2");
+
+        {
+            let guard = store.read().expect("read lock");
+            let pol = guard.get_policy(policy.id).expect("policy");
+            assert_eq!(pol.latest_version, 2);
+
+            // Branch 1: draft definition with and without explicit version.
+            let (ver, def) = guard
+                .resolve_policy_definition(pol, Some(&draft_def), None)
+                .expect("draft with latest version fallback");
+            assert_eq!(ver, 2);
+            assert_eq!(def.tables.len(), 1);
+            assert_eq!(def.tables[0].table_name, "draft_tbl");
+
+            let (ver, def) = guard
+                .resolve_policy_definition(pol, Some(&draft_def), Some(1))
+                .expect("draft with explicit version");
+            assert_eq!(ver, 1);
+            assert_eq!(def.tables.len(), 1);
+            assert_eq!(def.tables[0].table_name, "draft_tbl");
+
+            // Branch 2: explicit version (found and missing).
+            let (ver, def) = guard
+                .resolve_policy_definition(pol, None, Some(1))
+                .expect("explicit v1");
+            assert_eq!(ver, 1);
+            assert_eq!(def.tables.len(), 1);
+            assert_eq!(def.tables[0].table_name, "v1_tbl");
+
+            match guard.resolve_policy_definition(pol, None, Some(9)) {
+                Err(ServerError::NotFound { resource, id }) => {
+                    assert_eq!(resource, "policy_version");
+                    assert_eq!(id, format!("{}:v9", policy.id));
+                }
+                other => panic!("expected NotFound for missing policy_version, got {other:?}"),
+            }
+
+            // Branch 3: latest version when latest_version > 0.
+            let (ver, def) = guard
+                .resolve_policy_definition(pol, None, None)
+                .expect("latest version v2");
+            assert_eq!(ver, 2);
+            assert_eq!(def.tables.len(), 1);
+            assert_eq!(def.tables[0].table_name, "v2_tbl");
+        }
+
+        // Branch 3 fallback when latest_version > 0 but the version entry is absent.
+        {
+            let mut guard = store.write().expect("write lock");
+            guard.policy_versions.remove(&(policy.id, 2));
+            let pol = guard.get_policy(policy.id).expect("policy");
+            let (ver, def) = guard
+                .resolve_policy_definition(pol, None, None)
+                .expect("latest version missing entry fallback");
+            assert_eq!(ver, 2);
+            assert!(def.tables.is_empty());
+            assert!(def.subsetting.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn propagate_transform_preset_phase3_revalidates_concurrent_mutations() {
+        let store = InMemoryStore::new();
+        let op = mk_fast_user(&store, "prop-mut-op", vec![Role::Operator]).await;
+        let steward = mk_fast_user(&store, "prop-mut-steward", vec![Role::DataSteward]).await;
+
+        let conn = mk_discovery_connection(&store, &op, "prop-mut-conn").await;
+        let sink = store
+            .create_sink(
+                &op,
+                CreateSinkRequest {
+                    name: "prop-mut-sink".to_owned(),
+                    kind: "iceberg".to_owned(),
+                    config: json!({}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                    object_store_url: Some("s3://bucket/prop-mut".to_owned()),
+                },
+            )
+            .await
+            .expect("create sink");
+
+        let col_id_a = Uuid::new_v4();
+        let col_id_b = Uuid::new_v4();
+        let init_job = store
+            .enqueue_discovery_job(&op, conn.id)
+            .await
+            .expect("enqueue init job");
+        store
+            .lease_next_discovery_job(
+                LeaseDiscoveryJobRequest {
+                    worker_id: "w-prop-mut".to_owned(),
+                    lease_ttl_secs: Some(60),
+                },
+                Timestamp::now(),
+            )
+            .await
+            .expect("lease init job")
+            .expect("leased init job");
+        let completed = store
+            .complete_discovery_job(
+                &op,
+                init_job.id,
+                CompleteDiscoveryJobRequest {
+                    worker_id: "w-prop-mut".to_owned(),
+                    snapshot_key: "prop-mut-v1.bak".to_owned(),
+                    database_name: Some("clinical_synth".to_owned()),
+                    backup_lsn: None,
+                    tables: vec![mk_catalog_table(
+                        "dbo",
+                        "patients",
+                        vec![(col_id_a, "col_a", None), (col_id_b, "col_b", None)],
+                    )],
+                    suggestions: vec![
+                        crate::models::ReportedClassificationSuggestion {
+                            table_ref: "dbo.patients".to_owned(),
+                            column_name: "col_a".to_owned(),
+                            suggested_label: ClassificationLabel::Public,
+                            detector: "pattern".to_owned(),
+                            score: 0.9,
+                            match_rate: Some(1.0),
+                            masked_samples: vec![],
+                        },
+                        crate::models::ReportedClassificationSuggestion {
+                            table_ref: "dbo.patients".to_owned(),
+                            column_name: "col_b".to_owned(),
+                            suggested_label: ClassificationLabel::Public,
+                            detector: "pattern".to_owned(),
+                            score: 0.9,
+                            match_rate: Some(1.0),
+                            masked_samples: vec![],
+                        },
+                    ],
+                    table_samples: Vec::new(),
+                },
+            )
+            .await
+            .expect("complete init discovery");
+
+        let suggestions = store
+            .list_classifications(completed.snapshot.id, false)
+            .await
+            .expect("list classifications");
+        let sug_a = suggestions
+            .iter()
+            .find(|s| s.column_id == col_id_a)
+            .expect("sug_a");
+        let sug_b = suggestions
+            .iter()
+            .find(|s| s.column_id == col_id_b)
+            .expect("sug_b");
+
+        for sug in [sug_a, sug_b] {
+            store
+                .review_classification(
+                    &steward,
+                    sug.id,
+                    ReviewClassificationRequest {
+                        decision: ReviewDecision::Override,
+                        label: Some(ClassificationLabel::Public),
+                        rationale: Some("initial public".to_owned()),
+                    },
+                )
+                .await
+                .expect("approve public");
+        }
+
+        let preset = store
+            .create_transform_preset(
+                &steward,
+                CreateTransformPresetRequest {
+                    name: "prop-mut-preset".to_owned(),
+                    description: "preset for concurrent mutation test".to_owned(),
+                    action: ColumnAction::Redact,
+                    key_name: None,
+                    transform_params: None,
+                },
+            )
+            .await
+            .expect("create preset");
+
+        let mk_policy_def = |preset_id: Uuid, col_b_action: ColumnAction| PolicyDefinition {
+            tables: vec![PolicyTableRule {
+                schema_name: "dbo".to_owned(),
+                table_name: "patients".to_owned(),
+                mode: TableMode::DeIdentify,
+                entity_type: None,
+                entity_key_column: None,
+                columns: vec![
+                    PolicyColumnRule {
+                        column: "col_a".to_owned(),
+                        classification: None,
+                        action: ColumnAction::Redact,
+                        entity_type: None,
+                        key_name: None,
+                        transform_params: None,
+                        preset_id: Some(preset_id),
+                        comment: None,
+                    },
+                    PolicyColumnRule {
+                        column: "col_b".to_owned(),
+                        classification: None,
+                        action: col_b_action,
+                        entity_type: None,
+                        key_name: None,
+                        transform_params: None,
+                        preset_id: None,
+                        comment: None,
+                    },
+                ],
+                rows: vec![],
+            }],
+            subsetting: None,
+        };
+
+        let policy_a = store
+            .create_policy(
+                &steward,
+                CreatePolicyRequest {
+                    name: "prop-mut-policy-a".to_owned(),
+                    description: "policy A".to_owned(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    environment: PolicyEnvironment::LowerEnv,
+                    target_mode: TargetMode::Lake,
+                },
+            )
+            .await
+            .expect("create policy_a");
+        store
+            .create_policy_version(
+                &steward,
+                policy_a.id,
+                CreatePolicyVersionRequest {
+                    definition: mk_policy_def(preset.id, ColumnAction::Keep),
+                },
+            )
+            .await
+            .expect("create policy_a v1");
+
+        let policy_b = store
+            .create_policy(
+                &steward,
+                CreatePolicyRequest {
+                    name: "prop-mut-policy-b".to_owned(),
+                    description: "policy B".to_owned(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    environment: PolicyEnvironment::LowerEnv,
+                    target_mode: TargetMode::Lake,
+                },
+            )
+            .await
+            .expect("create policy_b");
+        store
+            .create_policy_version(
+                &steward,
+                policy_b.id,
+                CreatePolicyVersionRequest {
+                    definition: mk_policy_def(preset.id, ColumnAction::Keep),
+                },
+            )
+            .await
+            .expect("create policy_b v1");
+
+        // 1. Concurrent edit to a target policy's open draft + concurrent preset update during
+        // the unlocked window: Phase 3 detects the mutations, retries off-lock, preserves the
+        // concurrent draft edit, and applies the updated preset action (`Drop`).
+        store
+            .update_transform_preset(
+                &steward,
+                preset.id,
+                UpdateTransformPresetRequest {
+                    action: Some(ColumnAction::Null),
+                    ..UpdateTransformPresetRequest::default()
+                },
+            )
+            .await
+            .expect("update preset to Null");
+
+        let resp = store
+            .propagate_transform_preset_inner(
+                &steward,
+                preset.id,
+                PropagateTransformPresetRequest {
+                    policy_ids: vec![policy_a.id, policy_b.id],
+                    include_overrides: false,
+                },
+                || async {
+                    // Concurrently create a new draft version v2 on policy_a (changing col_b to
+                    // Null) and update the preset from Null -> Drop.
+                    store
+                        .create_policy_version(
+                            &steward,
+                            policy_a.id,
+                            CreatePolicyVersionRequest {
+                                definition: mk_policy_def(preset.id, ColumnAction::Null),
+                            },
+                        )
+                        .await
+                        .expect("concurrently create policy_a v2 draft");
+                    store
+                        .update_transform_preset(
+                            &steward,
+                            preset.id,
+                            UpdateTransformPresetRequest {
+                                action: Some(ColumnAction::Drop),
+                                ..UpdateTransformPresetRequest::default()
+                            },
+                        )
+                        .await
+                        .expect("concurrently update preset to Drop");
+                },
+            )
+            .await
+            .expect("propagation retries and commits updated preset");
+        assert_eq!(resp.drafts_updated, 2);
+        assert_eq!(resp.total_columns_updated, 2);
+
+        {
+            let guard = store.read().expect("read store");
+            let pv_a = guard
+                .policy_versions
+                .get(&(policy_a.id, 2))
+                .expect("policy_a v2");
+            assert_eq!(
+                pv_a.definition.tables[0].columns[0].action,
+                ColumnAction::Drop
+            );
+            assert_eq!(
+                pv_a.definition.tables[0].columns[1].action,
+                ColumnAction::Null,
+                "concurrent draft edit on col_b must be preserved after retry"
+            );
+        }
+
+        // 2. Concurrent LowerEnv classification upgrade (Public -> PhiDirect) when propagating
+        // `Keep`: Phase 3 detects the classification change, retries, returns Validation error,
+        // and commits zero drafts / zero audit events.
+        store
+            .update_transform_preset(
+                &steward,
+                preset.id,
+                UpdateTransformPresetRequest {
+                    action: Some(ColumnAction::Keep),
+                    ..UpdateTransformPresetRequest::default()
+                },
+            )
+            .await
+            .expect("update preset to Keep");
+
+        let count_propagate_audits = || {
+            let store_ref = &store;
+            async move {
+                store_ref
+                    .list_audit(AuditListParams {
+                        limit: Some(1000),
+                        ..AuditListParams::default()
+                    })
+                    .await
+                    .expect("list_audit")
+                    .entries
+                    .into_iter()
+                    .filter(|e| e.action == "transform_preset.propagate")
+                    .count()
+            }
+        };
+        let audit_before_val_err = count_propagate_audits().await;
+
+        let err = store
+            .propagate_transform_preset_inner(
+                &steward,
+                preset.id,
+                PropagateTransformPresetRequest {
+                    policy_ids: vec![policy_a.id, policy_b.id],
+                    include_overrides: false,
+                },
+                || async {
+                    store
+                        .review_classification(
+                            &steward,
+                            sug_a.id,
+                            ReviewClassificationRequest {
+                                decision: ReviewDecision::Override,
+                                label: Some(ClassificationLabel::PhiDirect),
+                                rationale: Some("upgraded to PhiDirect".to_owned()),
+                            },
+                        )
+                        .await
+                        .expect("upgrade col_a to PhiDirect");
+                },
+            )
+            .await
+            .expect_err("LowerEnv validation must reject Keep on PhiDirect after retry");
+        assert!(matches!(err, ServerError::Validation(_)));
+
+        let audit_after_val_err = count_propagate_audits().await;
+        assert_eq!(
+            audit_before_val_err, audit_after_val_err,
+            "failed propagation must emit no audit event"
+        );
+        // Both policies must remain at Drop (atomic all-or-nothing).
+        {
+            let guard = store.read().expect("read store");
+            for (pid, ver) in [(policy_a.id, 2), (policy_b.id, 1)] {
+                let pv = guard.policy_versions.get(&(pid, ver)).expect("get pv");
+                assert_eq!(
+                    pv.definition.tables[0].columns[0].action,
+                    ColumnAction::Drop
+                );
+            }
+        }
+
+        // 3. Concurrent archive of a target policy during the unlocked window: Phase 3 detects
+        // `archived_at` change, retries, returns Conflict, and commits zero drafts / zero audits.
+        store
+            .update_transform_preset(
+                &steward,
+                preset.id,
+                UpdateTransformPresetRequest {
+                    action: Some(ColumnAction::Redact),
+                    ..UpdateTransformPresetRequest::default()
+                },
+            )
+            .await
+            .expect("update preset to Redact");
+
+        let err = store
+            .propagate_transform_preset_inner(
+                &steward,
+                preset.id,
+                PropagateTransformPresetRequest {
+                    policy_ids: vec![policy_a.id, policy_b.id],
+                    include_overrides: false,
+                },
+                || async {
+                    store
+                        .archive_policy(&steward, policy_b.id)
+                        .await
+                        .expect("concurrently archive policy_b");
+                },
+            )
+            .await
+            .expect_err("concurrent archive must return Conflict after retry");
+        assert!(matches!(err, ServerError::Conflict(_)));
+
+        let audit_after_archive_err = count_propagate_audits().await;
+        assert_eq!(audit_before_val_err, audit_after_archive_err);
+        {
+            let guard = store.read().expect("read store");
+            let pv_a_after = guard
+                .policy_versions
+                .get(&(policy_a.id, 2))
+                .expect("get policy_a v2 after conflict");
+            assert_eq!(
+                pv_a_after.definition.tables[0].columns[0].action,
+                ColumnAction::Drop,
+                "policy_a must remain untouched when policy_b was archived concurrently"
+            );
+        }
     }
 }

@@ -1,7 +1,7 @@
 //! Reproducible before-and-after benchmark for the subsetting hot paths:
 //! 1. `RootSampleTransform::apply` (1 and 4 worker threads)
 //! 2. Multi-FK `ForeignKeyFilterTransform::apply` under `All` and `Any` (1 and 4 worker threads)
-//! 3. Spilled `KeptKeyStore::insert_batch` under tight `ByteBudget` pressure (1 and 4 worker threads)
+//! 3. Spilled `KeptKeyStore::insert_digests` under tight `ByteBudget` pressure (1 and 4 worker threads)
 //!
 //! Run with:
 //! `cargo bench -p unbak-worker --bench subset_hot_path`
@@ -18,7 +18,7 @@ use arrow_schema::{DataType, Field, Schema};
 use unbak_core::{TableId, Transform};
 use unbak_policy::{ForeignKeyFilter, KeySetExport, KeySetId};
 use unbak_worker::{
-    FilterCombineMode, ForeignKeyFilterTransform, KeptKeyStore, RootSampleTransform,
+    FilterCombineMode, ForeignKeyFilterTransform, KeptKeyStore, KeyDigest, RootSampleTransform,
 };
 
 const ROOT_BATCHES: usize = 32;
@@ -306,21 +306,23 @@ fn bench_fk_filter(
     (start.elapsed().as_secs_f64() * 1_000.0, total_kept)
 }
 
-fn build_spill_insert_batches() -> Vec<Vec<Vec<u8>>> {
+fn build_spill_insert_batches(store: &KeptKeyStore) -> Vec<Vec<KeyDigest>> {
     let mut batches = Vec::with_capacity(SPILL_INSERT_BATCHES);
     for b in 0..SPILL_INSERT_BATCHES {
-        let mut keys = Vec::with_capacity(SPILL_INSERT_BATCH_SIZE);
+        let mut digests = Vec::with_capacity(SPILL_INSERT_BATCH_SIZE);
         for i in 0..SPILL_INSERT_BATCH_SIZE {
             let idx = b * SPILL_INSERT_BATCH_SIZE + i;
-            keys.push(format!("SPILL-PK-{idx:08}").into_bytes());
+            let key = format!("SPILL-PK-{idx:08}");
+            digests.push(store.hash_key(key.as_bytes()));
         }
-        batches.push(keys);
+        batches.push(digests);
     }
     batches
 }
 
-fn bench_spilled_insert(batches: &Arc<Vec<Vec<Vec<u8>>>>, worker_count: usize) -> (f64, u64) {
+fn bench_spilled_insert(worker_count: usize) -> (f64, u64) {
     let store = Arc::new(KeptKeyStore::in_temp_dir(SPILL_BUDGET_BYTES).expect("store"));
+    let batches = Arc::new(build_spill_insert_batches(&store));
     let key_sets: Vec<KeySetId> = (0..worker_count)
         .map(|w| KeySetId {
             source_table: TableId::new("dbo", format!("spill_table_{w}")),
@@ -333,7 +335,7 @@ fn bench_spilled_insert(batches: &Arc<Vec<Vec<Vec<u8>>>>, worker_count: usize) -
     let mut handles = Vec::with_capacity(worker_count);
     for (worker_idx, key_set) in key_sets.into_iter().enumerate() {
         let store = Arc::clone(&store);
-        let batches = Arc::clone(batches);
+        let batches = Arc::clone(&batches);
         let barrier = Arc::clone(&barrier);
         handles.push(thread::spawn(move || {
             barrier.wait();
@@ -342,8 +344,8 @@ fn bench_spilled_insert(batches: &Arc<Vec<Vec<Vec<u8>>>>, worker_count: usize) -
                     continue;
                 }
                 store
-                    .insert_batch(&key_set, batch.clone())
-                    .expect("insert_batch");
+                    .insert_digests(&key_set, batch.clone())
+                    .expect("insert_digests");
             }
         }));
     }
@@ -397,10 +399,9 @@ fn main() {
     );
     assert_eq!(fk_any_kept_1w, fk_any_kept_4w);
 
-    let spill_batches = Arc::new(build_spill_insert_batches());
     let spill_keys = SPILL_INSERT_BATCHES * SPILL_INSERT_BATCH_SIZE;
-    let (spill_1w, spills_1w) = bench_spilled_insert(&spill_batches, 1);
-    let (spill_4w, spills_4w) = bench_spilled_insert(&spill_batches, 4);
+    let (spill_1w, spills_1w) = bench_spilled_insert(1);
+    let (spill_4w, spills_4w) = bench_spilled_insert(4);
 
     println!(
         "root_sample          (rows={root_rows}, kept={root_kept_1w}): \
@@ -424,7 +425,7 @@ fn main() {
         fk_any_1w / fk_any_4w,
     );
     println!(
-        "spilled_insert_batch (keys={spill_keys}, spills_1w={spills_1w}, spills_4w={spills_4w}): \
+        "spilled_insert_digests (keys={spill_keys}, spills_1w={spills_1w}, spills_4w={spills_4w}): \
          1w={spill_1w:.2}ms ({:.0} keys/s), 4w={spill_4w:.2}ms ({:.0} keys/s), speedup={:.2}x",
         spill_keys as f64 / (spill_1w / 1_000.0),
         spill_keys as f64 / (spill_4w / 1_000.0),

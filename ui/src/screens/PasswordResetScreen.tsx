@@ -3,14 +3,18 @@ import { CheckCircle2, KeyRound } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import { useConfirmPasswordReset, useValidatePasswordReset } from '../api/publicAuthHooks';
 import { ActionButton } from '../components/FormControls';
-import { TokenPasswordSetupScreen } from '../components/TokenPasswordSetupScreen';
+import {
+  TokenPasswordSetupScreen,
+  type BackToSignInOptions,
+} from '../components/TokenPasswordSetupScreen';
 import { useTokenPasswordSetup } from '../components/useTokenPasswordSetup';
 import { formatTimestamp } from '../lib/format';
+import { isTransientQueryError } from '../lib/queryRetry';
 import { useDocumentTitle } from '../lib/useDocumentTitle';
 
 export interface PasswordResetScreenProps {
   token: string;
-  onBackToSignIn: () => void;
+  onBackToSignIn: (options?: BackToSignInOptions) => void;
 }
 
 export function PasswordResetScreen({ token, onBackToSignIn }: PasswordResetScreenProps) {
@@ -28,11 +32,15 @@ export function PasswordResetScreen({ token, onBackToSignIn }: PasswordResetScre
   }, [completedUsername]);
 
   const resetInfo = resetQuery.data;
+  const isTransientError = resetQuery.isError && isTransientQueryError(resetQuery.error);
+  const isInvalid = !isTransientError && (resetQuery.isError || !resetInfo);
 
   const setup = useTokenPasswordSetup({
     passwordFieldId: 'reset-password',
     confirmPasswordFieldId: 'reset-confirm-password',
     isTokenReady: Boolean(resetInfo),
+    hasTransientTokenError: isTransientError,
+    onRefetchToken: () => resetQuery.refetch(),
     getAadPrefix: () => (resetInfo ? `auth.password-reset.confirm:${resetInfo.reset_id}` : null),
     onSubmitSealedPassword: async (pqcEncryptedPassword) => {
       const result = await confirmMutation.mutateAsync({
@@ -83,7 +91,7 @@ export function PasswordResetScreen({ token, onBackToSignIn }: PasswordResetScre
             <ActionButton
               type="button"
               tone="primary"
-              onClick={onBackToSignIn}
+              onClick={() => onBackToSignIn()}
               className="w-full rounded-full px-4 py-2 text-sm font-semibold"
             >
               Sign in with new password
@@ -94,7 +102,13 @@ export function PasswordResetScreen({ token, onBackToSignIn }: PasswordResetScre
       isLoading={resetQuery.isLoading}
       loadingAriaLabel="Validating password reset link"
       loadingMessage="Verifying reset link…"
-      isInvalid={resetQuery.isError || !resetInfo}
+      isTransientError={isTransientError}
+      transientErrorAriaLabel="Password reset verification temporarily unavailable"
+      transientErrorHeading="Unable to verify reset link"
+      transientErrorMessage="We could not reach unbak-server to check your link. Your password reset link may still be valid. Try again once the server is available."
+      isRetryingValidation={setup.isRetryingToken || resetQuery.isFetching}
+      onRetryValidation={() => void setup.onRetryValidation()}
+      isInvalid={isInvalid}
       invalidAriaLabel="Password reset unavailable"
       invalidHeading="Reset link is no longer valid"
       invalidMessage={errorMessage(

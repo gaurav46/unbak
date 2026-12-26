@@ -444,4 +444,96 @@ describe('Self-service password change & server-side logout', () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it('announces loading and ready states via PqcKeyStatusBanner, exposes Security details, and restores focus to Current password after offline Retry recovers inside ModalDialog', async () => {
+    const user = userEvent.setup();
+    let releaseInitialFetch!: () => void;
+    const initialFetchGate = new Promise<void>((resolve) => {
+      releaseInitialFetch = resolve;
+    });
+    let phase: 'initial-offline' | 'ready' = 'initial-offline';
+
+    server.use(
+      http.get(`${API_BASE}/crypto/pqc-keys`, async () => {
+        if (phase === 'initial-offline') {
+          await initialFetchGate;
+          return new HttpResponse('Bad Gateway', {
+            status: 502,
+            headers: { 'Content-Type': 'text/plain' },
+          });
+        }
+        return HttpResponse.json({
+          credential_kem: {
+            algorithm: 'ML-KEM-768',
+            key_id: 'kem-modal-recovered',
+            public_key_b64: 'AAAA',
+            fingerprint_sha256: '0123456789abcdef0123456789abcdef',
+          },
+          audit_signature: {
+            algorithm: 'ML-DSA-65',
+            key_id: 'dsa-modal-recovered',
+            public_key_b64: 'BBBB',
+            fingerprint_sha256: 'fedcba9876543210fedcba9876543210',
+          },
+        });
+      }),
+    );
+
+    renderAppAs('morgan.approver', 'connections');
+    await screen.findByRole('heading', { name: /connections/i, level: 2 });
+
+    const signedInRegion = screen.getByRole('region', { name: 'Signed-in user' });
+    await user.click(
+      within(signedInRegion).getByRole('button', { name: /^morgan\.approver account menu$/i }),
+    );
+    await user.click(
+      within(screen.getByRole('menu', { name: /^account menu$/i })).getByRole('menuitem', {
+        name: /change password/i,
+      }),
+    );
+
+    const modal = await screen.findByRole('dialog', { name: /^change password$/i });
+    const statusRegion = within(modal).getByRole('region', {
+      name: /post-quantum transport status/i,
+    });
+
+    // Loading state renders inside the persistent polite live region.
+    const politeStatus = within(statusRegion).getByRole('status');
+    expect(politeStatus).toHaveAttribute('aria-live', 'polite');
+    expect(politeStatus).toHaveAttribute('aria-atomic', 'true');
+    expect(politeStatus).toHaveTextContent(/connecting to unbak-server…/i);
+    expect(politeStatus).toHaveTextContent(/fetching nist fips 203 public key…/i);
+
+    // Offline error renders role="alert" while keeping the polite status node mounted and empty.
+    releaseInitialFetch();
+    await waitFor(() => {
+      expect(within(statusRegion).getByRole('alert')).toHaveTextContent(/server unreachable/i);
+    });
+    expect(within(statusRegion).getByRole('status')).toBe(politeStatus);
+    expect(politeStatus).toHaveTextContent('');
+    expect(within(modal).getByRole('button', { name: /update password/i })).toBeDisabled();
+
+    // Retry recovery announces readiness in the same polite live region and moves focus to Current password.
+    phase = 'ready';
+    await user.click(within(statusRegion).getByRole('button', { name: /^retry$/i }));
+
+    await waitFor(() => {
+      expect(politeStatus).toHaveTextContent(/ml-kem-768 post-quantum encryption active/i);
+    });
+    expect(within(statusRegion).queryByRole('alert')).not.toBeInTheDocument();
+
+    const currentInput = within(modal).getByLabelText(/^current password$/i);
+    expect(currentInput).toHaveFocus();
+    expect(modal.contains(document.activeElement)).toBe(true);
+    expect(within(modal).getByRole('button', { name: /update password/i })).toBeEnabled();
+
+    // Security details disclosure reveals key ID and fingerprint on demand.
+    expect(statusRegion).not.toHaveTextContent(/kem-modal-recovered/);
+    const detailsToggle = within(statusRegion).getByRole('button', { name: /security details/i });
+    expect(detailsToggle).toHaveAttribute('aria-expanded', 'false');
+    await user.click(detailsToggle);
+    expect(detailsToggle).toHaveAttribute('aria-expanded', 'true');
+    expect(detailsToggle).toHaveAttribute('aria-controls', 'change-password-security-details');
+    expect(statusRegion).toHaveTextContent(/kem-modal-recovered/);
+  });
 });

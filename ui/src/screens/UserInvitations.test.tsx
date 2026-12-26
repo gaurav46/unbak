@@ -1176,3 +1176,240 @@ it('recovers PQC key fetch on window focus on PasswordResetScreen', async () => 
   });
   expect(await screen.findByRole('button', { name: /update password/i })).toBeEnabled();
 });
+
+describe('transient token validation error handling and coordinated retry', () => {
+  it('retries 503 on InviteActivationScreen up to two times, shows amber recovery card, and recovers via Try again', async () => {
+    const user = userEvent.setup();
+    let inviteCalls = 0;
+    let pqcCalls = 0;
+    let serverDown = true;
+
+    server.use(
+      http.get(`${API_BASE}/invitations/unbak_inv_seed_elena_demo`, () => {
+        inviteCalls += 1;
+        if (serverDown) {
+          return new HttpResponse('Service Unavailable', {
+            status: 503,
+            headers: { 'Content-Type': 'text/plain' },
+          });
+        }
+        return HttpResponse.json({
+          invitation_id: '00000000-0000-4000-8fff-000000000020',
+          email: 'elena.rostova@acme.io',
+          username: 'elena.rostova',
+          display_name: 'Elena Rostova',
+          roles: ['data_steward'],
+          expires_at: '2026-12-30T00:00:00Z',
+        });
+      }),
+      http.get(PQC_KEYS_URL, () => {
+        pqcCalls += 1;
+        if (serverDown) {
+          return new HttpResponse('Service Unavailable', {
+            status: 503,
+            headers: { 'Content-Type': 'text/plain' },
+          });
+        }
+        return HttpResponse.json(SAMPLE_PQC_KEYS);
+      }),
+    );
+
+    window.history.pushState({}, '', '/invite/unbak_inv_seed_elena_demo');
+    render(<App />);
+
+    const errorHeading = await screen.findByRole('heading', {
+      name: /unable to verify invitation link/i,
+    });
+    expect(inviteCalls).toBe(3); // initial attempt + 2 automatic retries
+    expect(errorHeading).toHaveFocus();
+    expect(errorHeading.closest('[role="alert"]')).toHaveClass('border-amber-300');
+    expect(screen.getByText(/your invitation may still be valid/i)).toBeInTheDocument();
+    expect(screen.queryByText(/no longer valid/i)).not.toBeInTheDocument();
+
+    serverDown = false;
+    await user.click(screen.getByRole('button', { name: /try again/i }));
+
+    expect(await screen.findByRole('form', { name: /activate account/i })).toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /activate account & sign in/i })).toBeEnabled();
+    });
+    expect(pqcCalls).toBeGreaterThanOrEqual(2);
+    expect(inviteCalls).toBe(4);
+  });
+
+  it('recovers both PQC keys and password reset form when clicking Retry on PqcKeyStatusBanner', async () => {
+    const user = userEvent.setup();
+    let resetCalls = 0;
+    let serverDown = true;
+
+    server.use(
+      http.get(`${API_BASE}/auth/password-reset/unbak_rst_seed_casey_demo`, () => {
+        resetCalls += 1;
+        if (serverDown) {
+          return HttpResponse.error();
+        }
+        return HttpResponse.json({
+          reset_id: '00000000-0000-4000-8fff-000000000010',
+          username: 'casey.admin',
+          display_name: 'Casey Morales',
+          expires_at: '2026-12-30T00:00:00Z',
+        });
+      }),
+      http.get(PQC_KEYS_URL, () => {
+        if (serverDown) {
+          return HttpResponse.error();
+        }
+        return HttpResponse.json(SAMPLE_PQC_KEYS);
+      }),
+    );
+
+    window.history.pushState({}, '', '/reset-password/unbak_rst_seed_casey_demo');
+    render(<App />);
+
+    await screen.findByRole('heading', { name: /unable to verify reset link/i });
+    expect(resetCalls).toBe(3); // initial attempt + 2 automatic retries
+    expect(screen.getByText(/your password reset link may still be valid/i)).toBeInTheDocument();
+
+    const statusRegion = screen.getByRole('region', { name: /password reset security status/i });
+    await waitFor(() => {
+      expect(within(statusRegion).getByRole('alert')).toHaveTextContent(/server unreachable/i);
+    });
+
+    serverDown = false;
+    await user.click(within(statusRegion).getByRole('button', { name: /^retry$/i }));
+
+    expect(
+      await screen.findByRole('form', { name: /confirm password reset/i }),
+    ).toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /update password/i })).toBeEnabled();
+    });
+    expect(resetCalls).toBe(4);
+  });
+
+  it('re-validates a transiently failed invite link when PqcKeyStatusBanner recovers on window focus', async () => {
+    let inviteCalls = 0;
+    let serverDown = true;
+
+    server.use(
+      http.get(`${API_BASE}/invitations/unbak_inv_seed_elena_demo`, () => {
+        inviteCalls += 1;
+        if (serverDown) {
+          return new HttpResponse('Service Unavailable', { status: 503 });
+        }
+        return HttpResponse.json({
+          invitation_id: '00000000-0000-4000-8fff-000000000020',
+          email: 'elena.rostova@acme.io',
+          username: 'elena.rostova',
+          display_name: 'Elena Rostova',
+          roles: ['data_steward'],
+          expires_at: '2026-12-30T00:00:00Z',
+        });
+      }),
+      http.get(PQC_KEYS_URL, () => {
+        if (serverDown) {
+          return new HttpResponse('Service Unavailable', { status: 503 });
+        }
+        return HttpResponse.json(SAMPLE_PQC_KEYS);
+      }),
+    );
+
+    window.history.pushState({}, '', '/invite/unbak_inv_seed_elena_demo');
+    render(<App />);
+
+    await screen.findByRole('heading', { name: /unable to verify invitation link/i });
+    expect(inviteCalls).toBe(3);
+
+    serverDown = false;
+    focusManager.setFocused(false);
+    focusManager.setFocused(true);
+
+    expect(await screen.findByRole('form', { name: /activate account/i })).toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /activate account & sign in/i })).toBeEnabled();
+    });
+    expect(inviteCalls).toBe(4);
+  });
+
+  it('skips retries and immediately shows the rose invalid-link alert on HTTP 404 and HTTP 409', async () => {
+    let invite404Calls = 0;
+    let reset409Calls = 0;
+
+    server.use(
+      http.get(`${API_BASE}/invitations/unbak_inv_expired_404`, () => {
+        invite404Calls += 1;
+        return HttpResponse.json(
+          { error: { code: 'NOT_FOUND', message: 'Invitation not found.' } },
+          { status: 404 },
+        );
+      }),
+      http.get(`${API_BASE}/auth/password-reset/unbak_rst_used_409`, () => {
+        reset409Calls += 1;
+        return HttpResponse.json(
+          { error: { code: 'CONFLICT', message: 'Reset link has already been used.' } },
+          { status: 409 },
+        );
+      }),
+    );
+
+    window.history.pushState({}, '', '/invite/unbak_inv_expired_404');
+    const inviteRender = render(<App />);
+
+    const invalidInviteHeading = await screen.findByRole('heading', {
+      name: /invitation link is no longer valid/i,
+    });
+    expect(invalidInviteHeading.closest('[role="alert"]')).toHaveClass('border-rose-200');
+    expect(screen.queryByRole('button', { name: /try again/i })).not.toBeInTheDocument();
+    expect(invite404Calls).toBe(1);
+    inviteRender.unmount();
+
+    window.history.pushState({}, '', '/reset-password/unbak_rst_used_409');
+    render(<App />);
+
+    const invalidResetHeading = await screen.findByRole('heading', {
+      name: /reset link is no longer valid/i,
+    });
+    expect(invalidResetHeading.closest('[role="alert"]')).toHaveClass('border-rose-200');
+    expect(screen.queryByRole('button', { name: /try again/i })).not.toBeInTheDocument();
+    expect(reset409Calls).toBe(1);
+  });
+
+  it('preserves the token URL in browser history when clicking Return to sign in from a transient error', async () => {
+    const user = userEvent.setup();
+    const pushStateSpy = vi.spyOn(window.history, 'pushState');
+    const replaceStateSpy = vi.spyOn(window.history, 'replaceState');
+
+    server.use(
+      http.get(`${API_BASE}/invitations/unbak_inv_transient_history`, () => {
+        return new HttpResponse('Service Unavailable', { status: 503 });
+      }),
+    );
+
+    window.history.pushState({}, '', '/invite/unbak_inv_transient_history');
+    pushStateSpy.mockClear();
+    replaceStateSpy.mockClear();
+
+    render(<App />);
+
+    await screen.findByRole('heading', { name: /unable to verify invitation link/i });
+    await user.click(screen.getByRole('button', { name: /return to sign in/i }));
+
+    expect(await screen.findByRole('heading', { name: /sign in to unbak/i })).toBeInTheDocument();
+    expect(window.location.pathname).toBe('/');
+    expect(pushStateSpy).toHaveBeenCalledWith(null, '', '/');
+    expect(replaceStateSpy).not.toHaveBeenCalledWith(null, '', '/');
+
+    // Simulating browser Back restores the preserved invite route via popstate.
+    act(() => {
+      window.history.replaceState(null, '', '/invite/unbak_inv_transient_history');
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+
+    expect(
+      await screen.findByRole('heading', { name: /activate your unbak account/i }),
+    ).toBeInTheDocument();
+
+    pushStateSpy.mockRestore();
+    replaceStateSpy.mockRestore();
+  });
+});

@@ -1321,10 +1321,11 @@ async fn unknown_forged_pqc_token_matches_opaque_401_and_preserves_pqc_token_out
     assert_eq!(tampered_body, body_tok);
 
     let expired_tok = store
-        .mint_pqc_session_token(
+        .mint_pqc_session_token_with_metadata(
             admin.id,
             "expired-session",
             Timestamp::now() - SignedDuration::from_secs(5),
+            unbak_server::store::SessionClientMetadata::default(),
         )
         .await
         .expect("mint expired");

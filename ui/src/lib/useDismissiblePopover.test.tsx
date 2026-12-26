@@ -231,4 +231,48 @@ describe('useDismissiblePopover', () => {
     expect(firstDismiss).not.toHaveBeenCalled();
     expect(secondDismiss).toHaveBeenCalledTimes(1);
   });
+
+  it('falls back to #main-content on Escape when triggerRef is detached', async () => {
+    const user = userEvent.setup();
+    function DetachedTriggerHarness() {
+      const [open, setOpen] = useState(true);
+      const [showTrigger, setShowTrigger] = useState(true);
+      const containerRef = useRef<HTMLDivElement | null>(null);
+      const triggerRef = useRef<HTMLButtonElement | null>(null);
+
+      useDismissiblePopover({
+        open,
+        onDismiss: () => setOpen(false),
+        containerRef,
+        triggerRef,
+      });
+
+      return (
+        <main id="main-content" tabIndex={-1}>
+          {showTrigger && (
+            <button ref={triggerRef} type="button">
+              Detached trigger
+            </button>
+          )}
+          <div ref={containerRef}>
+            {open && (
+              <div role="dialog" aria-label="Detached popover">
+                <button type="button" onClick={() => setShowTrigger(false)}>
+                  Remove trigger
+                </button>
+              </div>
+            )}
+          </div>
+        </main>
+      );
+    }
+
+    render(<DetachedTriggerHarness />);
+    await user.click(screen.getByRole('button', { name: 'Remove trigger' }));
+    expect(screen.queryByRole('button', { name: 'Detached trigger' })).not.toBeInTheDocument();
+
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('dialog', { name: 'Detached popover' })).not.toBeInTheDocument();
+    expect(document.getElementById('main-content')).toHaveFocus();
+  });
 });
