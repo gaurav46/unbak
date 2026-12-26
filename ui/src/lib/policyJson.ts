@@ -1268,6 +1268,18 @@ export function parsePolicyImportJson(raw: string): ParsePolicyImportResult {
         error: 'Invalid subsetting: lookup_mode must be "full" or "referenced_only".',
       };
     }
+    const outOfSubsetMode =
+      rawSub.out_of_subset_mode === undefined
+        ? 'full'
+        : rawSub.out_of_subset_mode === 'full' || rawSub.out_of_subset_mode === 'truncate'
+          ? rawSub.out_of_subset_mode
+          : null;
+    if (outOfSubsetMode === null) {
+      return {
+        ok: false,
+        error: 'Invalid subsetting: out_of_subset_mode must be "full" or "truncate".',
+      };
+    }
     const cycleBreakEdges: NonNullable<
       NonNullable<PolicyDefinition['subsetting']>['cycle_break_edges']
     > = [];
@@ -1353,6 +1365,7 @@ export function parsePolicyImportJson(raw: string): ParsePolicyImportResult {
       targets,
       seed_ref: rawSub.seed_ref.trim(),
       lookup_mode: lookupMode,
+      out_of_subset_mode: outOfSubsetMode,
       cycle_break_edges: cycleBreakEdges,
       ...(rawSub.virtual_foreign_keys !== undefined
         ? { virtual_foreign_keys: virtualForeignKeys }

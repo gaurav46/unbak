@@ -12,7 +12,7 @@ for unbak ([ADR 0006](../../docs/adr/0006-deny-by-default.md),
   `ColumnRule::JsonMask`, `ColumnRule::XmlMask`, and `ColumnRule::RegexMask`, `PathMaskRule`,
   `ParseErrorFallback`, `RegexMaskRule`, `NoMatchFallback`, `RowRule`, `EntityBinding`,
   `EnvironmentTag`, `EntityType`, `PolicyState`, `SubsettingConfig`, `LookupTableMode` (`full`,
-  `referenced_only`), `CycleBreakEdge`, and `VirtualForeignKey`) and re-exports
+  `referenced_only`), `OutOfSubsetTableMode` (`full`, `truncate`), `CycleBreakEdge`, and `VirtualForeignKey`) and re-exports
   `ClassificationLabel` from `unbak-core`, with deterministic JSON and YAML serialization.
 - Implements bounded semi-structured path parsing (`path.rs`: `JsonPath` and `XPath`, capping
   recursive descent at `MAX_RECURSIVE_DESCENT_SEGMENTS` (`3`) and rejecting consecutive recursive

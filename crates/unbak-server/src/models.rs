@@ -3111,6 +3111,17 @@ pub enum LookupTableMode {
     ReferencedOnly,
 }
 
+/// Strategy for active `DeIdentify` tables outside the subsetting graph.
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OutOfSubsetTableMode {
+    /// Copy all rows from unconnected active tables (default, preserving legacy behavior).
+    #[default]
+    Full,
+    /// Emit zero rows while preserving destination table schemas for unconnected active tables.
+    Truncate,
+}
+
 /// Steward-confirmed foreign-key edge ignored to break a cycle during subsetting.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PolicyCycleBreakEdge {
@@ -3166,6 +3177,9 @@ pub struct PolicySubsettingConfig {
     /// Strategy for upstream lookup tables referenced by subsetted tables.
     #[serde(default)]
     pub lookup_mode: LookupTableMode,
+    /// Strategy for active `DeIdentify` tables outside the subset graph.
+    #[serde(default)]
+    pub out_of_subset_mode: OutOfSubsetTableMode,
     /// Steward-confirmed foreign-key edges excluded to break cyclic foreign-key references.
     #[serde(default)]
     pub cycle_break_edges: Vec<PolicyCycleBreakEdge>,
@@ -3191,6 +3205,8 @@ impl<'de> Deserialize<'de> for PolicySubsettingConfig {
             seed_ref: String,
             #[serde(default)]
             lookup_mode: LookupTableMode,
+            #[serde(default)]
+            out_of_subset_mode: OutOfSubsetTableMode,
             #[serde(default)]
             cycle_break_edges: Vec<PolicyCycleBreakEdge>,
             #[serde(default)]
@@ -3231,6 +3247,7 @@ impl<'de> Deserialize<'de> for PolicySubsettingConfig {
             targets,
             seed_ref: wire.seed_ref,
             lookup_mode: wire.lookup_mode,
+            out_of_subset_mode: wire.out_of_subset_mode,
             cycle_break_edges: wire.cycle_break_edges,
             virtual_foreign_keys: wire.virtual_foreign_keys,
         })

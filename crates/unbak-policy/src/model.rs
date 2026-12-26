@@ -777,6 +777,29 @@ impl fmt::Display for LookupTableMode {
     }
 }
 
+/// Strategy for active `DeIdentify` tables outside the subsetting graph (neither targets,
+/// downstream dependents, nor upstream lookup tables).
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum OutOfSubsetTableMode {
+    /// Copy all rows from unconnected active tables (default, preserving legacy behavior).
+    #[default]
+    Full,
+    /// Emit zero rows while preserving destination table schemas for unconnected active tables.
+    Truncate,
+}
+
+impl fmt::Display for OutOfSubsetTableMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Full => f.write_str("full"),
+            Self::Truncate => f.write_str("truncate"),
+        }
+    }
+}
+
 /// Steward-confirmed foreign-key edge ignored during cycle detection and subsetting cascade.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct CycleBreakEdge {
@@ -828,6 +851,9 @@ pub struct SubsettingConfig {
     /// Strategy for upstream lookup tables referenced by subsetted tables.
     #[serde(default)]
     pub lookup_mode: LookupTableMode,
+    /// Strategy for active `DeIdentify` tables outside the subset graph.
+    #[serde(default)]
+    pub out_of_subset_mode: OutOfSubsetTableMode,
     /// Steward-confirmed foreign-key edges excluded to break cyclic foreign-key references.
     #[serde(default)]
     pub cycle_break_edges: Vec<CycleBreakEdge>,
@@ -856,6 +882,8 @@ impl<'de> Deserialize<'de> for SubsettingConfig {
             seed_ref: String,
             #[serde(default)]
             lookup_mode: LookupTableMode,
+            #[serde(default)]
+            out_of_subset_mode: OutOfSubsetTableMode,
             #[serde(default)]
             cycle_break_edges: Vec<CycleBreakEdge>,
             #[serde(default)]
@@ -892,6 +920,7 @@ impl<'de> Deserialize<'de> for SubsettingConfig {
             targets,
             seed_ref: wire.seed_ref,
             lookup_mode: wire.lookup_mode,
+            out_of_subset_mode: wire.out_of_subset_mode,
             cycle_break_edges: wire.cycle_break_edges,
             virtual_foreign_keys: wire.virtual_foreign_keys,
         })

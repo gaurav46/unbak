@@ -1176,6 +1176,7 @@ describe('ApprovalsScreen', () => {
         ],
         seed_ref: 'clinical-subset-seed',
         lookup_mode: 'full',
+        out_of_subset_mode: 'truncate',
         cycle_break_edges: [],
         virtual_foreign_keys: [
           {
@@ -1275,6 +1276,7 @@ describe('ApprovalsScreen', () => {
     const subsettingSection = within(fullPanel).getByTestId('full-policy-subsetting');
     expect(subsettingSection).toHaveTextContent('dbo.ClinicalNotes @ 15%');
     expect(subsettingSection).toHaveTextContent('seed=clinical-subset-seed');
+    expect(subsettingSection).toHaveTextContent('out_of_subset=truncate');
     expect(subsettingSection).toHaveTextContent("where status = 'active'");
     expect(subsettingSection).toHaveTextContent(
       'vfk_notes_patients: dbo.ClinicalNotes(patient_id) → dbo.Patients(patient_id)',

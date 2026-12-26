@@ -23,6 +23,7 @@ import { usePolicySubsetEstimate } from '../api/hooks';
 import type {
   CatalogTable,
   LookupTableMode,
+  OutOfSubsetTableMode,
   PolicyCycleBreakEdge,
   PolicySubsetEstimateRequest,
   PolicySubsetEstimateResponse,
@@ -1536,6 +1537,7 @@ export const SubsettingPanel = memo(function SubsettingPanel({
       ],
       seed_ref: 'lower-env-seed-v1',
       lookup_mode: 'full',
+      out_of_subset_mode: 'full',
       cycle_break_edges: [],
       virtual_foreign_keys: [],
     });
@@ -2177,7 +2179,7 @@ export const SubsettingPanel = memo(function SubsettingPanel({
             </ul>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs pt-1 border-t border-slate-100">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs pt-1 border-t border-slate-100">
             <label className="block space-y-1">
               <span className="font-medium text-slate-700">Deterministic seed ref</span>
               <TextInput
@@ -2200,6 +2202,31 @@ export const SubsettingPanel = memo(function SubsettingPanel({
                 <option value="full">Full copy (default)</option>
                 <option value="referenced_only">Referenced rows only</option>
               </Select>
+            </label>
+
+            <label className="block space-y-1">
+              <span className="font-medium text-slate-700">Out-of-subset tables</span>
+              <Select
+                disabled={!editable}
+                value={subsetting.out_of_subset_mode ?? 'full'}
+                onChange={(e) =>
+                  patch({ out_of_subset_mode: e.target.value as OutOfSubsetTableMode })
+                }
+                className="w-full rounded-md px-2 py-1.5 text-xs"
+              >
+                <option value="full">Full copy (default)</option>
+                <option value="truncate">Truncate (0 rows)</option>
+              </Select>
+              {preview.valid && (
+                <p
+                  data-testid="out-of-subset-count"
+                  className="text-[11px] leading-snug text-slate-500"
+                >
+                  {(subsetting.out_of_subset_mode ?? 'full') === 'truncate'
+                    ? `${preview.outOfSubsetCount ?? 0} unconnected ${(preview.outOfSubsetCount ?? 0) === 1 ? 'table' : 'tables'} will emit 0 rows (schemas preserved). Upstream lookups remain protected.`
+                    : `${preview.outOfSubsetCount ?? 0} unconnected ${(preview.outOfSubsetCount ?? 0) === 1 ? 'table' : 'tables'} will copy all rows.`}
+                </p>
+              )}
             </label>
           </div>
 

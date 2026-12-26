@@ -2493,7 +2493,8 @@ fn validate_wave_steps(
             destination_naming: destination_naming.cloned(),
         };
 
-        if clear_only || step.mode == TableMode::Truncate {
+        if clear_only || step.mode == TableMode::Truncate || step.role == SubsetTableRole::Truncate
+        {
             validated.push(ValidatedWaveStep::Truncate {
                 table: step.table.clone(),
                 target_schema,

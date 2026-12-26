@@ -127,6 +127,7 @@ function describeSubsetting(s: PolicySubsettingConfig | null | undefined): strin
     targetDescriptions.join(', '),
     `seed=${s.seed_ref}`,
     `lookup=${s.lookup_mode ?? 'full'}`,
+    `out_of_subset=${s.out_of_subset_mode ?? 'full'}`,
   ];
   if ((s.cycle_break_edges ?? []).length > 0) {
     parts.push(`breaks=${(s.cycle_break_edges ?? []).length}`);

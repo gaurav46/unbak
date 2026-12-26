@@ -750,4 +750,105 @@ describe('buildSubsetGraphPreview', () => {
     expect(dup.valid).toBe(false);
     expect(dup.error).toContain('Duplicate target table "dbo.customers"');
   });
+
+  it('truncates unconnected de_identify tables when out_of_subset_mode is truncate while protecting transitive upstream lookups and preserve_destination', () => {
+    const extendedCatalog: CatalogTable[] = [
+      ...catalog.map((t) =>
+        t.table_name === 'products'
+          ? {
+              ...t,
+              foreign_keys: [
+                ...(t.foreign_keys ?? []),
+                {
+                  constraint_name: 'fk_products_categories',
+                  columns: ['category_id'],
+                  referenced_schema: 'dbo',
+                  referenced_table: 'categories',
+                  referenced_columns: ['category_id'],
+                },
+              ],
+            }
+          : t,
+      ),
+      {
+        id: 'cat-categories',
+        schema_name: 'dbo',
+        table_name: 'categories',
+        primary_key: ['category_id'],
+        columns: [],
+        foreign_keys: [],
+      },
+      {
+        id: 'cat-unrelated',
+        schema_name: 'dbo',
+        table_name: 'unrelated_events',
+        primary_key: ['event_id'],
+        columns: [],
+        foreign_keys: [],
+      },
+      {
+        id: 'cat-preserved',
+        schema_name: 'dbo',
+        table_name: 'preserved_notes',
+        primary_key: ['note_id'],
+        columns: [],
+        foreign_keys: [],
+      },
+    ];
+    const extendedTables: PolicyTableRule[] = [
+      ...tables,
+      { schema_name: 'dbo', table_name: 'categories', mode: 'de_identify', columns: [], rows: [] },
+      {
+        schema_name: 'dbo',
+        table_name: 'unrelated_events',
+        mode: 'de_identify',
+        columns: [],
+        rows: [],
+      },
+      {
+        schema_name: 'dbo',
+        table_name: 'preserved_notes',
+        mode: 'preserve_destination',
+        columns: [],
+        rows: [],
+      },
+    ];
+
+    const previewFullLookup = buildSubsetGraphPreview(extendedTables, extendedCatalog, {
+      targets: [{ target_schema: 'dbo', target_table: 'customers', sample_percent: 10 }],
+      seed_ref: 'seed-oos',
+      lookup_mode: 'full',
+      out_of_subset_mode: 'truncate',
+      cycle_break_edges: [],
+    });
+    expect(previewFullLookup.valid).toBe(true);
+    expect(previewFullLookup.outOfSubsetCount).toBe(1);
+    const rolesFull = new Map(
+      previewFullLookup.waves.flatMap((w) => w.steps.map((s) => [s.table, s.role])),
+    );
+    expect(rolesFull.get('dbo.customers')).toBe('root');
+    expect(rolesFull.get('dbo.orders')).toBe('downstream');
+    expect(rolesFull.get('dbo.order_items')).toBe('downstream');
+    expect(rolesFull.get('dbo.products')).toBe('full');
+    expect(rolesFull.get('dbo.categories')).toBe('full');
+    expect(rolesFull.get('dbo.unrelated_events')).toBe('truncate');
+    expect(rolesFull.get('dbo.preserved_notes')).toBe('preserve_destination');
+    expect(rolesFull.get('dbo.audit_logs')).toBe('truncate');
+
+    const previewRefLookup = buildSubsetGraphPreview(extendedTables, extendedCatalog, {
+      targets: [{ target_schema: 'dbo', target_table: 'customers', sample_percent: 10 }],
+      seed_ref: 'seed-oos',
+      lookup_mode: 'referenced_only',
+      out_of_subset_mode: 'truncate',
+      cycle_break_edges: [],
+    });
+    expect(previewRefLookup.valid).toBe(true);
+    expect(previewRefLookup.outOfSubsetCount).toBe(1);
+    const rolesRef = new Map(
+      previewRefLookup.waves.flatMap((w) => w.steps.map((s) => [s.table, s.role])),
+    );
+    expect(rolesRef.get('dbo.products')).toBe('upstream_lookup');
+    expect(rolesRef.get('dbo.categories')).toBe('upstream_lookup');
+    expect(rolesRef.get('dbo.unrelated_events')).toBe('truncate');
+  });
 });

@@ -3210,6 +3210,8 @@ export interface components {
         /** @enum {string} */
         NotificationDeliveryStatus: "delivered" | "failed" | "blocked";
         /** @enum {string} */
+        OutOfSubsetTableMode: "full" | "truncate";
+        /** @enum {string} */
         ParseErrorFallback: "null" | "redact" | "fail_run" | "keep";
         PartitionAttemptInterval: {
             attempt: number;
@@ -3538,6 +3540,7 @@ export interface components {
         PolicySubsettingConfig: {
             cycle_break_edges?: components["schemas"]["PolicyCycleBreakEdge"][];
             lookup_mode?: components["schemas"]["LookupTableMode"];
+            out_of_subset_mode?: components["schemas"]["OutOfSubsetTableMode"];
             seed_ref: string;
             targets: components["schemas"]["PolicySubsetTarget"][];
             virtual_foreign_keys?: components["schemas"]["PolicyVirtualForeignKey"][];

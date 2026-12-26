@@ -164,6 +164,18 @@ describe('diffPolicyDefinitions', () => {
     expect(diff[0]?.after).toContain('dbo.Patients @ 10%');
     expect(diff[0]?.after).toContain("dbo.Encounters @ 25% where status = 'open'");
     expect(diff[0]?.after).toContain('virtual_fks=[vfk_encounters_patients:');
+
+    const v3: PolicyDefinition = {
+      ...base,
+      subsetting: {
+        ...v1.subsetting!,
+        out_of_subset_mode: 'truncate',
+      },
+    };
+    const oosDiff = diffPolicyDefinitions(v1, v3);
+    expect(oosDiff).toHaveLength(1);
+    expect(oosDiff[0]?.before).toContain('out_of_subset=full');
+    expect(oosDiff[0]?.after).toContain('out_of_subset=truncate');
   });
 
   it('emits structured per-path diff entries for every nested path rule parameter and key edit', () => {

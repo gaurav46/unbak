@@ -584,6 +584,7 @@ fn build_policy_and_cls(
             }],
             seed_ref: "deterministic-seed-v1".to_owned(),
             lookup_mode,
+            out_of_subset_mode: unbak_policy::OutOfSubsetTableMode::Full,
             cycle_break_edges: vec![],
             virtual_foreign_keys: vec![],
         }),
@@ -1636,6 +1637,7 @@ async fn related_parent_and_child_targets_retain_union_and_cascade_to_grandchild
             ],
             seed_ref: "union-e2e-seed".to_owned(),
             lookup_mode: LookupTableMode::ReferencedOnly,
+            out_of_subset_mode: unbak_policy::OutOfSubsetTableMode::Full,
             cycle_break_edges: vec![],
             virtual_foreign_keys: vec![],
         }),
@@ -1956,4 +1958,76 @@ async fn clear_only_run_truncates_without_source_reads_or_post_job_scripts() {
         assert!(committed.contains_key(&TableId::new("dbo", "orders")));
         assert!(!committed.contains_key(&TableId::new("dbo", "customers")));
     }
+}
+
+#[tokio::test]
+async fn out_of_subset_mode_truncate_skips_source_scan_and_preserves_schema() {
+    use unbak_policy::OutOfSubsetTableMode;
+
+    let source = Arc::new(MultiTableSyntheticSource::new(4));
+    let sink = Arc::new(MemoryMultiTableSink::new());
+    let (mut policy, cls) = build_policy_and_cls(LookupTableMode::Full);
+
+    // Switch unconnected `dbo.audit_logs` from explicit Truncate to DeIdentify so truncation is
+    // driven solely by `out_of_subset_mode: OutOfSubsetTableMode::Truncate`.
+    let audit_id = TableId::new("dbo", "audit_logs");
+    let audit_policy = policy
+        .tables
+        .iter_mut()
+        .find(|t| t.table == audit_id)
+        .expect("audit_logs table policy");
+    audit_policy.mode = TableMode::DeIdentify;
+    policy.subsetting.as_mut().unwrap().out_of_subset_mode = OutOfSubsetTableMode::Truncate;
+
+    let plan = PolicyCompiler::compile_policy(&policy, &source.catalog, &cls).expect("compile");
+    let kp = NoopKeyProvider;
+    let mut table_transforms: BTreeMap<TableId, Vec<Arc<dyn Transform>>> = BTreeMap::new();
+    for (tid, tplan) in &plan.tables {
+        let deid = DeidTransform::from_plan(tplan.clone(), &kp)
+            .await
+            .expect("deid");
+        table_transforms.insert(tid.clone(), vec![Arc::new(deid)]);
+    }
+
+    let ctx = Ctx::new(
+        RunId::new("run-out-of-subset-truncate"),
+        Arc::new(ByteBudget::new(16 * 1024 * 1024).unwrap()),
+        CancellationToken::new(),
+    );
+
+    let report = WorkerRunner::run_policy_plan(
+        &ctx,
+        2,
+        8 * 1024 * 1024,
+        DEFAULT_KEPT_KEY_MEMORY_BUDGET,
+        Arc::clone(&source) as Arc<dyn Source>,
+        Arc::clone(&sink) as Arc<dyn Sink>,
+        &plan,
+        WriteMode::Raw,
+        &table_transforms,
+    )
+    .await
+    .expect("run_policy_plan");
+
+    // Unconnected DeIdentify table `dbo.audit_logs` performed 0 source plan/read calls.
+    assert_eq!(source.audit_plan_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(source.audit_read_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(report.table_reports[&audit_id].mode, TableMode::Truncate);
+    assert_eq!(report.table_reports[&audit_id].commit_info.total_rows, 0);
+
+    // Sink received intact schema for `dbo.audit_logs` with 0 rows.
+    let schemas = sink.schemas.lock().unwrap();
+    let committed = sink.committed.lock().unwrap();
+    let audit_schema = schemas.get(&audit_id).expect("audit_logs schema prepared");
+    assert_eq!(audit_schema.fields().len(), 2);
+    assert_eq!(audit_schema.field(0).name(), "log_id");
+    assert_eq!(audit_schema.field(1).name(), "message");
+    assert!(committed[&audit_id].is_empty());
+
+    // Upstream lookup table `dbo.products` remains protected and retains all 50 rows under LookupTableMode::Full.
+    let product_rows: usize = committed[&TableId::new("dbo", "products")]
+        .iter()
+        .map(RecordBatch::num_rows)
+        .sum();
+    assert_eq!(product_rows, 50);
 }

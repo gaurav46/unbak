@@ -42261,6 +42261,7 @@ mod tests {
                 }],
                 seed_ref: "seed-calib".to_owned(),
                 lookup_mode: LookupTableMode::Full,
+                out_of_subset_mode: crate::models::OutOfSubsetTableMode::Full,
                 cycle_break_edges: Vec::new(),
                 virtual_foreign_keys: Vec::new(),
             });
@@ -42818,6 +42819,7 @@ mod tests {
             }],
             seed_ref: "seed-dry".to_owned(),
             lookup_mode: LookupTableMode::Full,
+            out_of_subset_mode: crate::models::OutOfSubsetTableMode::Full,
             cycle_break_edges: Vec::new(),
             virtual_foreign_keys: Vec::new(),
         });
@@ -46475,6 +46477,7 @@ mod tests {
                             }],
                             seed_ref: "timeline-seed-v1".to_owned(),
                             lookup_mode: LookupTableMode::Full,
+                            out_of_subset_mode: crate::models::OutOfSubsetTableMode::Full,
                             cycle_break_edges: Vec::new(),
                             virtual_foreign_keys: Vec::new(),
                         }),
