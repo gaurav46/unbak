@@ -38,7 +38,7 @@ libc.workspace = true
 [dev-dependencies]
 arrow-ipc.workspace = true
 source-mssql-bak = { path = ".", features = ["test-support"] }
-unbak-keys.workspace = true
+unbak-keys = { workspace = true, features = ["test-support"] }
 
 [[bench]]
 name = "decode_throughput"

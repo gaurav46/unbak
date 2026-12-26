@@ -3578,6 +3578,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "unbak-core",
+ "unbak-keys",
  "zeroize",
 ]
 
