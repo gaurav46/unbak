@@ -1,8 +1,19 @@
-import { useEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type RefObject,
+} from 'react';
+import { createPortal } from 'react-dom';
 import { flexRender, useTable, type HeaderGroup, type Row } from '@tanstack/react-table';
 import { useVirtualizer } from '@tanstack/react-virtual';
-import { AlertCircle, RefreshCw, Search } from 'lucide-react';
+import { AlertCircle, ListFilter, RefreshCw, Search, X } from 'lucide-react';
 import type { CatalogTable } from '../api/types';
+import { CountBadge } from '../components/CountBadge';
 import { Checkbox, OutlinedButton, TextInput } from '../components/FormControls';
 import { LoadingStatus } from '../components/LiveStatusRegion';
 import type { CatalogEmptyContext } from '../components/SchemaChangesPanel';
@@ -10,8 +21,7 @@ import { ScrollableRegion } from '../components/ScrollableRegion';
 import type { SnapshotSelection } from '../components/SnapshotPicker';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { formatNumber } from '../lib/format';
-import { formatClassificationLabel } from '../lib/presentation';
-import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
+import { useDismissFocusRestore, useListRemovalFocus } from '../lib/useDismissFocusRestore';
 import { observeElementRectWithFallback } from '../lib/virtualizer';
 import {
   buildCatalogTableColumns,
@@ -21,6 +31,23 @@ import {
   type CatalogColumnRow,
   type CatalogTableFeatures,
 } from './catalogColumnDefs';
+import {
+  buildCatalogFacetGroups,
+  countActiveCatalogFacets,
+  EMPTY_CATALOG_FACET_FILTERS,
+  filterCatalogColumns,
+  getActiveCatalogFacetChips,
+  isUnsupportedOnlyFacet,
+  removeCatalogFacetValue,
+  serializeCatalogFacetFilters,
+  setUnsupportedOnlyFacet,
+  toggleCatalogFacetValue,
+  type CatalogColumnFacetFilters,
+  type CatalogFacetGroupKey,
+} from './catalogColumnFilters';
+
+const FILTERS_POPOVER_VIEWPORT_MARGIN = 8;
+const FILTERS_POPOVER_GAP = 8;
 
 /** Track width of the sticky `name` column (`210px` in `grid-cols-[56px_210px_...]`). */
 const STICKY_NAME_COLUMN_WIDTH_PX = 210;
@@ -347,11 +374,27 @@ export function CatalogColumnPanel({
   onInspectClassification,
 }: CatalogColumnPanelProps) {
   const announce = useLiveAnnounce();
+  const filtersPopoverId = useId();
   const [columnFilter, setColumnFilter] = useState('');
-  const [unsupportedOnly, setUnsupportedOnly] = useState(false);
+  const [facetFilters, setFacetFilters] = useState<CatalogColumnFacetFilters>(
+    EMPTY_CATALOG_FACET_FILTERS,
+  );
+  const [isFiltersOpen, setIsFiltersOpen] = useState(false);
+  const [facetSearch, setFacetSearch] = useState('');
   const hasFilteredRef = useRef(false);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const columnFilterInputRef = useRef<HTMLInputElement | null>(null);
+  const filtersButtonRef = useRef<HTMLButtonElement | null>(null);
+  const filtersPopoverRef = useRef<HTMLDivElement | null>(null);
+  const facetSearchInputRef = useRef<HTMLInputElement | null>(null);
+
+  const unsupportedOnly = isUnsupportedOnlyFacet(facetFilters);
+  const activeFacetCount = countActiveCatalogFacets(facetFilters);
+  const activeChips = useMemo(() => getActiveCatalogFacetChips(facetFilters), [facetFilters]);
+  const serializedFacetFilters = useMemo(
+    () => serializeCatalogFacetFilters(facetFilters),
+    [facetFilters],
+  );
 
   const activeColumns = useMemo<CatalogColumnRow[]>(() => {
     if (allTablesMode) {
@@ -373,26 +416,37 @@ export function CatalogColumnPanel({
     }));
   }, [allTablesMode, tables, activeTable]);
 
-  const filteredColumns = useMemo(() => {
-    const term = columnFilter.trim().toLowerCase();
-    return activeColumns.filter((col) => {
-      if (unsupportedOnly && !col.unsupported_reason) return false;
-      if (!term) return true;
-      return [
-        allTablesMode ? col.tableRef : null,
-        col.name,
-        col.logical_type,
-        col.native_type,
-        col.classification_label,
-        formatClassificationLabel(col.classification_label),
-        col.description,
-      ]
-        .filter((v): v is string => typeof v === 'string')
-        .some((v) => v.toLowerCase().includes(term));
-    });
-  }, [activeColumns, allTablesMode, columnFilter, unsupportedOnly]);
+  const filteredColumns = useMemo(
+    () => filterCatalogColumns(activeColumns, columnFilter, facetFilters, allTablesMode),
+    [activeColumns, columnFilter, facetFilters, allTablesMode],
+  );
 
-  const popoverResetKey = `${allTablesMode ? 'all' : (activeTable?.id ?? '')}:${columnFilter}:${String(unsupportedOnly)}`;
+  const facetGroups = useMemo(
+    () =>
+      isFiltersOpen
+        ? buildCatalogFacetGroups(activeColumns, columnFilter, facetFilters, allTablesMode)
+        : [],
+    [isFiltersOpen, activeColumns, columnFilter, facetFilters, allTablesMode],
+  );
+
+  const visibleFacetGroups = useMemo(() => {
+    const query = facetSearch.trim().toLowerCase();
+    return facetGroups
+      .map((group) => {
+        if (!query) return group;
+        if (group.label.toLowerCase().includes(query)) return group;
+        return {
+          ...group,
+          options: group.options.filter(
+            (opt) =>
+              opt.label.toLowerCase().includes(query) || opt.value.toLowerCase().includes(query),
+          ),
+        };
+      })
+      .filter((group) => group.options.length > 0);
+  }, [facetGroups, facetSearch]);
+
+  const popoverResetKey = `${allTablesMode ? 'all' : (activeTable?.id ?? '')}:${columnFilter}:${serializedFacetFilters}`;
 
   useEffect(() => {
     if (!hasFilteredRef.current) return;
@@ -408,7 +462,7 @@ export function CatalogColumnPanel({
     filteredColumns.length,
     activeColumns.length,
     columnFilter,
-    unsupportedOnly,
+    serializedFacetFilters,
   ]);
 
   const tableColumns = useMemo(
@@ -437,7 +491,7 @@ export function CatalogColumnPanel({
 
   const rows = reactTable.getRowModel().rows;
   const headerGroup = reactTable.getHeaderGroups()[0];
-  const hasActiveFilter = columnFilter.trim().length > 0 || unsupportedOnly;
+  const hasActiveFilter = columnFilter.trim().length > 0 || activeFacetCount > 0;
   const isUnavailable = Boolean(error) || (!selection.snapshotId && emptyContext.kind === 'error');
   const showColumnCount =
     Boolean(selection.snapshotId) &&
@@ -463,12 +517,142 @@ export function CatalogColumnPanel({
     returnFocusRef: columnFilterInputRef,
     restoreOnUnmount: true,
   });
+  const armFiltersPopoverFocusRestore = useDismissFocusRestore({
+    isVisible: isFiltersOpen,
+    returnFocusRef: filtersButtonRef,
+  });
+  const armClearChipsFocusRestore = useDismissFocusRestore({
+    isVisible: activeChips.length > 0,
+    returnFocusRef: filtersButtonRef,
+  });
+  const { armRemovalFocus: armChipRemovalFocus, getItemRef: getChipRemoveRef } =
+    useListRemovalFocus({
+      itemCount: activeChips.length,
+      fallbackRef: filtersButtonRef,
+    });
+
+  const closeFiltersPopover = useCallback(
+    (restoreFocus: boolean) => {
+      if (restoreFocus) {
+        armFiltersPopoverFocusRestore();
+      }
+      setIsFiltersOpen(false);
+      setFacetSearch('');
+    },
+    [armFiltersPopoverFocusRestore],
+  );
+
+  const positionFiltersPopover = useCallback(() => {
+    const triggerEl = filtersButtonRef.current;
+    const popoverEl = filtersPopoverRef.current;
+    if (!triggerEl || !popoverEl) return;
+
+    const triggerRect = triggerEl.getBoundingClientRect();
+    const popoverRect = popoverEl.getBoundingClientRect();
+    const popoverWidth = popoverRect.width > 0 ? popoverRect.width : 320;
+    const popoverHeight = popoverRect.height > 0 ? popoverRect.height : 420;
+
+    const preferredLeft =
+      triggerRect.left + popoverWidth <= window.innerWidth - FILTERS_POPOVER_VIEWPORT_MARGIN
+        ? triggerRect.left
+        : triggerRect.right - popoverWidth;
+    const maxLeft = Math.max(
+      FILTERS_POPOVER_VIEWPORT_MARGIN,
+      window.innerWidth - popoverWidth - FILTERS_POPOVER_VIEWPORT_MARGIN,
+    );
+    const left = Math.min(Math.max(FILTERS_POPOVER_VIEWPORT_MARGIN, preferredLeft), maxLeft);
+
+    const belowTop = triggerRect.bottom + FILTERS_POPOVER_GAP;
+    const aboveTop = triggerRect.top - popoverHeight - FILTERS_POPOVER_GAP;
+    const maxTop = Math.max(
+      FILTERS_POPOVER_VIEWPORT_MARGIN,
+      window.innerHeight - popoverHeight - FILTERS_POPOVER_VIEWPORT_MARGIN,
+    );
+    const top =
+      belowTop + popoverHeight <= window.innerHeight - FILTERS_POPOVER_VIEWPORT_MARGIN
+        ? belowTop
+        : aboveTop >= FILTERS_POPOVER_VIEWPORT_MARGIN
+          ? aboveTop
+          : Math.min(belowTop, maxTop);
+
+    popoverEl.style.left = `${left}px`;
+    popoverEl.style.top = `${top}px`;
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!isFiltersOpen) return;
+    positionFiltersPopover();
+  }, [isFiltersOpen, visibleFacetGroups.length, activeChips.length, positionFiltersPopover]);
+
+  useEffect(() => {
+    if (!isFiltersOpen) return;
+    facetSearchInputRef.current?.focus();
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        closeFiltersPopover(true);
+      }
+    };
+
+    const handlePointerDown = (event: PointerEvent) => {
+      const target = event.target;
+      if (!(target instanceof Node)) return;
+      if (
+        filtersButtonRef.current?.contains(target) ||
+        filtersPopoverRef.current?.contains(target)
+      ) {
+        return;
+      }
+      closeFiltersPopover(false);
+    };
+
+    const handleReposition = () => {
+      positionFiltersPopover();
+    };
+
+    document.addEventListener('keydown', handleKeyDown);
+    document.addEventListener('pointerdown', handlePointerDown);
+    window.addEventListener('resize', handleReposition, { passive: true });
+    window.addEventListener('scroll', handleReposition, { passive: true });
+
+    return () => {
+      document.removeEventListener('keydown', handleKeyDown);
+      document.removeEventListener('pointerdown', handlePointerDown);
+      window.removeEventListener('resize', handleReposition);
+      window.removeEventListener('scroll', handleReposition);
+    };
+  }, [isFiltersOpen, closeFiltersPopover, positionFiltersPopover]);
+
+  const handleToggleFacet = (group: CatalogFacetGroupKey, value: string) => {
+    hasFilteredRef.current = true;
+    setFacetFilters((prev) => toggleCatalogFacetValue(prev, group, value));
+  };
+
+  const handleRemoveChip = (index: number, group: CatalogFacetGroupKey, value: string) => {
+    armChipRemovalFocus(index);
+    hasFilteredRef.current = true;
+    setFacetFilters((prev) => removeCatalogFacetValue(prev, group, value));
+  };
+
+  const handleClearFacetsOnly = () => {
+    hasFilteredRef.current = true;
+    setFacetFilters(EMPTY_CATALOG_FACET_FILTERS);
+  };
+
+  const handleClearAllFromChips = () => {
+    armClearChipsFocusRestore();
+    hasFilteredRef.current = true;
+    setColumnFilter('');
+    setFacetFilters(EMPTY_CATALOG_FACET_FILTERS);
+  };
 
   const handleClearFilter = () => {
     armClearFilterFocusRestore();
     hasFilteredRef.current = true;
     setColumnFilter('');
-    setUnsupportedOnly(false);
+    setFacetFilters(EMPTY_CATALOG_FACET_FILTERS);
   };
 
   const handleRetry = onRetry
@@ -538,7 +722,7 @@ export function CatalogColumnPanel({
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
-          <div className="relative flex-1 min-w-0 w-full sm:w-auto sm:min-w-[220px]">
+          <div className="relative flex-1 min-w-0 w-full sm:w-auto sm:min-w-[220px] sm:max-w-md">
             <Search
               className="pointer-events-none absolute left-2.5 top-2.5 h-4 w-4 text-slate-400"
               aria-hidden="true"
@@ -557,18 +741,179 @@ export function CatalogColumnPanel({
             />
           </div>
 
-          <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
+          <OutlinedButton
+            ref={filtersButtonRef}
+            tone={activeFacetCount > 0 || isFiltersOpen ? 'primary' : 'neutral'}
+            aria-expanded={isFiltersOpen}
+            aria-controls={isFiltersOpen ? filtersPopoverId : undefined}
+            aria-haspopup="dialog"
+            onClick={() => {
+              if (isFiltersOpen) {
+                closeFiltersPopover(false);
+              } else {
+                setIsFiltersOpen(true);
+              }
+            }}
+            className="inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-sm font-medium shrink-0 transition-colors cursor-pointer"
+          >
+            <ListFilter className="h-4 w-4 shrink-0" aria-hidden="true" />
+            <span>Filters</span>
+            {activeFacetCount > 0 && (
+              <CountBadge
+                count={activeFacetCount}
+                tone="indigo"
+                srSuffix={activeFacetCount === 1 ? 'active filter' : 'active filters'}
+                className="tabular-nums"
+              />
+            )}
+          </OutlinedButton>
+
+          <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer sm:ml-auto">
             <Checkbox
               checked={unsupportedOnly}
               onChange={(e) => {
                 hasFilteredRef.current = true;
-                setUnsupportedOnly(e.target.checked);
+                setFacetFilters((prev) => setUnsupportedOnlyFacet(prev, e.target.checked));
               }}
             />
             Unsupported types only
           </label>
         </div>
+
+        {activeChips.length > 0 && (
+          <div
+            role="region"
+            aria-label="Active column filters"
+            className="flex flex-wrap items-center gap-2"
+          >
+            {activeChips.map((chip, index) => (
+              <span
+                key={`${chip.group}:${chip.value}`}
+                className="inline-flex items-center gap-1.5 rounded-full border border-indigo-200 bg-indigo-50 px-2.5 py-1 text-xs font-medium text-indigo-800"
+              >
+                <span>
+                  {chip.groupLabel}: {chip.label}
+                </span>
+                <button
+                  ref={getChipRemoveRef(index)}
+                  type="button"
+                  aria-label={`Remove ${chip.groupLabel}: ${chip.label} filter`}
+                  onClick={() => handleRemoveChip(index, chip.group, chip.value)}
+                  className="inline-flex h-4 w-4 items-center justify-center rounded-full text-indigo-700 hover:bg-indigo-100 hover:text-indigo-900 transition-colors cursor-pointer"
+                >
+                  <X className="h-3 w-3" aria-hidden="true" />
+                </button>
+              </span>
+            ))}
+            <button
+              type="button"
+              onClick={handleClearAllFromChips}
+              className="rounded-md px-2 py-1 text-xs font-medium text-slate-600 hover:bg-slate-100 hover:text-indigo-700 transition-colors cursor-pointer"
+            >
+              Clear all filters
+            </button>
+          </div>
+        )}
       </div>
+
+      {isFiltersOpen &&
+        createPortal(
+          <div
+            ref={filtersPopoverRef}
+            id={filtersPopoverId}
+            role="dialog"
+            aria-label="Filter columns"
+            style={{
+              position: 'fixed',
+              top: FILTERS_POPOVER_VIEWPORT_MARGIN,
+              left: FILTERS_POPOVER_VIEWPORT_MARGIN,
+            }}
+            className="z-50 flex w-80 max-w-[calc(100vw-16px)] flex-col overflow-hidden rounded-xl border border-slate-200 bg-white shadow-lg"
+          >
+            <div className="border-b border-slate-200 bg-slate-50 p-3">
+              <div className="relative">
+                <Search
+                  className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-400"
+                  aria-hidden="true"
+                />
+                <TextInput
+                  ref={facetSearchInputRef}
+                  type="search"
+                  aria-label="Search filters"
+                  value={facetSearch}
+                  onChange={(e) => setFacetSearch(e.target.value)}
+                  placeholder="Search filters…"
+                  className="w-full rounded-md pl-8 pr-3 py-1 text-xs"
+                />
+              </div>
+            </div>
+
+            <div className="max-h-[380px] space-y-4 overflow-y-auto p-3">
+              {visibleFacetGroups.length === 0 ? (
+                <p className="px-1.5 py-4 text-center text-xs text-slate-500">
+                  {facetSearch.trim()
+                    ? `No filters match “${facetSearch.trim()}”.`
+                    : 'No filters available.'}
+                </p>
+              ) : (
+                visibleFacetGroups.map((group) => (
+                  <fieldset key={group.key} className="space-y-1">
+                    <legend className="mb-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                      {group.label}
+                    </legend>
+                    {group.options.map((option, optionIndex) => {
+                      const countId = `${filtersPopoverId}-${group.key}-${String(optionIndex)}-count`;
+                      return (
+                        <div
+                          key={`${group.key}:${option.value}`}
+                          className="flex items-center justify-between gap-2 rounded px-1.5 py-1 hover:bg-slate-50"
+                        >
+                          <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-2">
+                            <Checkbox
+                              checked={option.selected}
+                              aria-describedby={countId}
+                              onChange={() => handleToggleFacet(group.key, option.value)}
+                            />
+                            <span
+                              className={`truncate text-xs text-slate-900 ${group.monospace ? 'font-mono' : ''}`}
+                            >
+                              {option.label}
+                            </span>
+                          </label>
+                          <span
+                            id={countId}
+                            className="shrink-0 text-[11px] font-medium text-slate-500 tabular-nums"
+                          >
+                            {formatNumber(option.count)}
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </fieldset>
+                ))
+              )}
+            </div>
+
+            <div className="flex items-center justify-between border-t border-slate-200 bg-slate-50 px-3 py-2.5">
+              <button
+                type="button"
+                disabled={activeFacetCount === 0}
+                onClick={handleClearFacetsOnly}
+                className="rounded-md px-2 py-1 text-xs font-medium text-slate-600 hover:text-slate-900 disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
+              >
+                Clear all
+              </button>
+              <button
+                type="button"
+                onClick={() => closeFiltersPopover(true)}
+                className="rounded-md bg-indigo-600 px-3 py-1 text-xs font-medium text-white hover:bg-indigo-700 transition-colors cursor-pointer"
+              >
+                Done
+              </button>
+            </div>
+          </div>,
+          document.body,
+        )}
 
       <ScrollContainerRefContext value={scrollContainerRef}>
         <PopoverResetKeyContext value={popoverResetKey}>
