@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { createElement, useState } from 'react';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { http, HttpResponse } from 'msw';
 import { describe, expect, it, vi } from 'vitest';
@@ -427,6 +427,17 @@ describe('PolicyEditorScreen performance benchmark (50 tables, 500 columns)', ()
       );
 
     const filterBarSpy = vi.spyOn(policyColumnGrid, 'PolicyColumnFilterBar');
+    const OriginalPolicyColumnGrid = policyColumnGrid.PolicyColumnGrid;
+    let gridGetRowCalls = 0;
+    const gridSpy = vi.spyOn(policyColumnGrid, 'PolicyColumnGrid').mockImplementation((props) =>
+      createElement(OriginalPolicyColumnGrid, {
+        ...props,
+        getRow: (index: number) => {
+          gridGetRowCalls += 1;
+          return props.getRow(index);
+        },
+      }),
+    );
 
     renderAppAs('alex.steward', 'policies');
     await screen.findByRole('heading', { name: 'Synthetic Enterprise 50x500 Policy' });
@@ -437,6 +448,7 @@ describe('PolicyEditorScreen performance benchmark (50 tables, 500 columns)', ()
 
     // 1. Single-table view scroll sequence across 108 columns.
     filterBarSpy.mockClear();
+    gridGetRowCalls = 0;
     const tableScrollOffsets = [240, 480, 960, 1440, 1920, 2400, 2880, 3360, 3840, 4320];
     const tTableStart = performance.now();
     for (const offset of tableScrollOffsets) {
@@ -445,6 +457,8 @@ describe('PolicyEditorScreen performance benchmark (50 tables, 500 columns)', ()
     }
     const tableScrollMs = performance.now() - tTableStart;
     const tableParentControlRenders = filterBarSpy.mock.calls.length;
+    const tableGetRowCalls = gridGetRowCalls;
+    const tableGetRowCallsPerTick = tableGetRowCalls / tableScrollOffsets.length;
     const scrolledTableIndices = getRenderedIndices(tableGrid);
 
     expect(scrolledTableIndices.length).toBeGreaterThan(0);
@@ -459,6 +473,7 @@ describe('PolicyEditorScreen performance benchmark (50 tables, 500 columns)', ()
     expect(initialAllIndices[0]).toBe(0);
 
     filterBarSpy.mockClear();
+    gridGetRowCalls = 0;
     const allColumnsScrollOffsets = [500, 1000, 2000, 4000, 6000, 8000, 10000, 12000, 16000, 20000];
     const tAllStart = performance.now();
     for (const offset of allColumnsScrollOffsets) {
@@ -467,6 +482,8 @@ describe('PolicyEditorScreen performance benchmark (50 tables, 500 columns)', ()
     }
     const allColumnsScrollMs = performance.now() - tAllStart;
     const allColumnsParentControlRenders = filterBarSpy.mock.calls.length;
+    const allColumnsGetRowCalls = gridGetRowCalls;
+    const allColumnsGetRowCallsPerTick = allColumnsGetRowCalls / allColumnsScrollOffsets.length;
     const scrolledAllIndices = getRenderedIndices(allColumnsGrid);
 
     expect(scrolledAllIndices.length).toBeGreaterThan(0);
@@ -481,6 +498,8 @@ describe('PolicyEditorScreen performance benchmark (50 tables, 500 columns)', ()
           totalMs: Number(tableScrollMs.toFixed(2)),
           msPerTick: Number((tableScrollMs / tableScrollOffsets.length).toFixed(2)),
           parentControlRenders: tableParentControlRenders,
+          getRowCalls: tableGetRowCalls,
+          getRowCallsPerTick: Number(tableGetRowCallsPerTick.toFixed(2)),
           renderedRange: [Math.min(...scrolledTableIndices), Math.max(...scrolledTableIndices)],
         },
         allColumnsGridScroll: {
@@ -488,6 +507,8 @@ describe('PolicyEditorScreen performance benchmark (50 tables, 500 columns)', ()
           totalMs: Number(allColumnsScrollMs.toFixed(2)),
           msPerTick: Number((allColumnsScrollMs / allColumnsScrollOffsets.length).toFixed(2)),
           parentControlRenders: allColumnsParentControlRenders,
+          getRowCalls: allColumnsGetRowCalls,
+          getRowCallsPerTick: Number(allColumnsGetRowCallsPerTick.toFixed(2)),
           renderedRange: [Math.min(...scrolledAllIndices), Math.max(...scrolledAllIndices)],
         },
       }),
@@ -495,7 +516,11 @@ describe('PolicyEditorScreen performance benchmark (50 tables, 500 columns)', ()
 
     expect(tableParentControlRenders).toBe(0);
     expect(allColumnsParentControlRenders).toBe(0);
+    // Per-scroll getRow work stays bounded by rendered viewport + overscan rather than scaling with rowCount.
+    expect(tableGetRowCallsPerTick).toBeLessThanOrEqual(40);
+    expect(allColumnsGetRowCallsPerTick).toBeLessThanOrEqual(40);
 
+    gridSpy.mockRestore();
     filterBarSpy.mockRestore();
   });
 });

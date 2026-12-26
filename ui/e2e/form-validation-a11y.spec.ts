@@ -121,8 +121,13 @@ test.describe('Form validation accessibility (WCAG 2.2)', () => {
     await createForm.getByRole('tab', { name: /^cron$/i }).click();
     const cronInput = createForm.getByLabel(/cron expression/i);
 
+    const cronInputId = await cronInput.getAttribute('id');
+    expect(cronInputId).toBeTruthy();
+    const cronErrorId = `${cronInputId}-error`;
     // Polite live region is stably mounted before error text appears.
-    const politeRegion = createForm.locator('[aria-live="polite"][aria-atomic="true"]');
+    const politeRegion = createForm.locator(
+      `[id="${cronErrorId}"][aria-live="polite"][aria-atomic="true"]`,
+    );
     await expect(politeRegion).toHaveCount(1);
     await expect(politeRegion).toBeEmpty();
 
@@ -130,6 +135,7 @@ test.describe('Form validation accessibility (WCAG 2.2)', () => {
     await expect(cronInput).toHaveAttribute('aria-invalid', 'true');
     const describedBy = await cronInput.getAttribute('aria-describedby');
     expect(describedBy).toBeTruthy();
+    expect(describedBy?.split(/\s+/)).toContain(cronErrorId);
     await expect(politeRegion).not.toBeEmpty();
 
     await expectZeroAxeViolations(page, 'main#main-content');

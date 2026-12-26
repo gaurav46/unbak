@@ -1,5 +1,5 @@
 import { useEffect, useRef, type ReactNode, type SubmitEvent } from 'react';
-import { AlertTriangle, ArrowLeft, Loader2, Shield } from 'lucide-react';
+import { AlertTriangle, ArrowLeft, Loader2, RefreshCw, Shield } from 'lucide-react';
 import type { PqcKeySummary } from '../api/types';
 import {
   ActionButton,
@@ -13,6 +13,10 @@ import { PqcKeyStatusBanner } from './PqcKeyStatusBanner';
 import { ThemeSwitcher } from './ThemeSwitcher';
 import type { TokenPasswordFieldErrors } from './useTokenPasswordSetup';
 
+export interface BackToSignInOptions {
+  preserveHistory?: boolean;
+}
+
 export interface TokenPasswordSetupScreenProps {
   title: string;
   subtitle: string;
@@ -23,6 +27,12 @@ export interface TokenPasswordSetupScreenProps {
   isLoading: boolean;
   loadingAriaLabel: string;
   loadingMessage: string;
+  isTransientError?: boolean;
+  transientErrorAriaLabel?: string;
+  transientErrorHeading?: string;
+  transientErrorMessage?: string;
+  isRetryingValidation?: boolean;
+  onRetryValidation?: () => void;
   isInvalid: boolean;
   invalidAriaLabel: string;
   invalidHeading: string;
@@ -52,7 +62,7 @@ export interface TokenPasswordSetupScreenProps {
   onPasswordChange: (value: string) => void;
   onConfirmPasswordChange: (value: string) => void;
   onSubmit: (event: SubmitEvent<HTMLFormElement>) => Promise<void> | void;
-  onBackToSignIn: () => void;
+  onBackToSignIn: (options?: BackToSignInOptions) => void;
 }
 
 export function TokenPasswordSetupScreen({
@@ -65,6 +75,12 @@ export function TokenPasswordSetupScreen({
   isLoading,
   loadingAriaLabel,
   loadingMessage,
+  isTransientError = false,
+  transientErrorAriaLabel = 'Link verification temporarily unavailable',
+  transientErrorHeading = 'Unable to verify link',
+  transientErrorMessage = 'We could not reach unbak-server to check your link. Your link may still be valid. Try again once the server is available.',
+  isRetryingValidation = false,
+  onRetryValidation,
   isInvalid,
   invalidAriaLabel,
   invalidHeading,
@@ -96,15 +112,33 @@ export function TokenPasswordSetupScreen({
   onSubmit,
   onBackToSignIn,
 }: TokenPasswordSetupScreenProps) {
+  const mainRef = useRef<HTMLElement | null>(null);
+  const newPasswordInputRef = useRef<HTMLInputElement | null>(null);
   const invalidHeadingRef = useRef<HTMLHeadingElement | null>(null);
-  const wasValidatingRef = useRef(isLoading);
+  const transientErrorHeadingRef = useRef<HTMLHeadingElement | null>(null);
+  const viewState = isLoading
+    ? 'loading'
+    : isTransientError
+      ? 'transient'
+      : isInvalid
+        ? 'invalid'
+        : 'ready';
+  const prevViewStateRef = useRef(viewState);
 
   useEffect(() => {
-    if (wasValidatingRef.current && isInvalid) {
-      invalidHeadingRef.current?.focus();
+    const prevState = prevViewStateRef.current;
+    if (prevState !== viewState) {
+      if (viewState === 'transient' && prevState === 'loading') {
+        transientErrorHeadingRef.current?.focus();
+      } else if (
+        viewState === 'invalid' &&
+        (prevState === 'loading' || prevState === 'transient')
+      ) {
+        invalidHeadingRef.current?.focus();
+      }
+      prevViewStateRef.current = viewState;
     }
-    wasValidatingRef.current = isLoading;
-  }, [isInvalid, isLoading]);
+  }, [viewState]);
 
   const bannerKemKey: PqcKeySummary | undefined =
     kemKey ??
@@ -122,7 +156,11 @@ export function TokenPasswordSetupScreen({
       : undefined);
 
   return (
-    <main className="relative min-h-screen bg-surface flex items-center justify-center px-4 py-16">
+    <main
+      ref={mainRef}
+      tabIndex={-1}
+      className="focus-ring-visible relative min-h-screen bg-surface flex items-center justify-center px-4 py-16"
+    >
       <div className="absolute right-4 top-4">
         <ThemeSwitcher />
       </div>
@@ -150,6 +188,8 @@ export function TokenPasswordSetupScreen({
             loadingLabel={pqcLoadingText}
             showSecurityDetails={Boolean(kemKey)}
             detailsId={pqcDetailsId}
+            retryReturnFocusRef={newPasswordInputRef}
+            retryFallbackRef={mainRef}
           />
         )}
 
@@ -167,6 +207,50 @@ export function TokenPasswordSetupScreen({
               />
               <span>{loadingMessage}</span>
             </LoadingStatus>
+          </section>
+        ) : isTransientError ? (
+          <section
+            role="alert"
+            aria-label={transientErrorAriaLabel}
+            className="rounded-xl border border-amber-300 bg-white p-6 space-y-5"
+          >
+            <div className="flex items-start gap-2.5 text-slate-900">
+              <AlertTriangle
+                className="mt-0.5 h-5 w-5 shrink-0 text-amber-600"
+                aria-hidden="true"
+              />
+              <div className="space-y-1">
+                <h2
+                  ref={transientErrorHeadingRef}
+                  tabIndex={-1}
+                  className="focus-ring-visible text-sm font-semibold text-slate-900 rounded-sm"
+                >
+                  {transientErrorHeading}
+                </h2>
+                <p className="text-xs text-slate-600 leading-relaxed">{transientErrorMessage}</p>
+              </div>
+            </div>
+            <div className="flex flex-col items-center gap-2.5 pt-1">
+              <ActionButton
+                type="button"
+                tone="primary"
+                pending={isRetryingValidation}
+                pendingLabel="Retrying…"
+                onClick={() => onRetryValidation?.()}
+                icon={<RefreshCw className="h-4 w-4" aria-hidden="true" />}
+                className="w-full rounded-full px-4 py-2.5 text-sm font-semibold"
+              >
+                Try again
+              </ActionButton>
+              <button
+                type="button"
+                onClick={() => onBackToSignIn({ preserveHistory: true })}
+                className="focus-ring-visible inline-flex items-center justify-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50 hover:text-slate-900"
+              >
+                <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Return to sign in</span>
+              </button>
+            </div>
           </section>
         ) : isInvalid ? (
           <section
@@ -189,7 +273,7 @@ export function TokenPasswordSetupScreen({
             </div>
             <OutlinedButton
               type="button"
-              onClick={onBackToSignIn}
+              onClick={() => onBackToSignIn()}
               className="inline-flex items-center gap-1.5 rounded-full px-4 py-2 text-xs font-semibold"
             >
               <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
@@ -214,6 +298,7 @@ export function TokenPasswordSetupScreen({
               {(controlProps) => (
                 <TextInput
                   {...controlProps}
+                  ref={newPasswordInputRef}
                   type="password"
                   autoComplete="new-password"
                   required
@@ -258,7 +343,7 @@ export function TokenPasswordSetupScreen({
               </ActionButton>
               <button
                 type="button"
-                onClick={onBackToSignIn}
+                onClick={() => onBackToSignIn()}
                 className="focus-ring-visible self-center rounded-md px-2 py-1 text-xs font-medium text-slate-600 hover:text-slate-900"
               >
                 Return to sign in

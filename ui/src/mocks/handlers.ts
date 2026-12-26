@@ -8397,7 +8397,7 @@ export const handlers: HttpHandler[] = [
             ch.new_logical_type ?? ch.new_native_type ?? 'utf8',
             ch.column_name,
           ),
-          forbidden_actions: getLowerEnvForbiddenActions(policy.environment, classification),
+          forbidden_actions: [...getLowerEnvForbiddenActions(policy.environment, classification)],
           existing_rule: existingRuleFor(ch.schema_name, ch.table_name, ch.column_name),
           editable: true,
         });
@@ -8426,7 +8426,9 @@ export const handlers: HttpHandler[] = [
               change_kind: ch.change_kind,
               classification,
               default_action: defaultAction,
-              forbidden_actions: getLowerEnvForbiddenActions(policy.environment, classification),
+              forbidden_actions: [
+                ...getLowerEnvForbiddenActions(policy.environment, classification),
+              ],
               existing_rule: existing,
               editable: true,
             });
@@ -8497,7 +8499,7 @@ export const handlers: HttpHandler[] = [
           change_kind: ch.change_kind,
           classification,
           default_action: existing?.action ?? null,
-          forbidden_actions: getLowerEnvForbiddenActions(policy.environment, classification),
+          forbidden_actions: [...getLowerEnvForbiddenActions(policy.environment, classification)],
           existing_rule: existing,
           editable: existing !== null,
         });

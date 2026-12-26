@@ -5,6 +5,7 @@ import {
   getLowerEnvForbiddenActionReason,
   getLowerEnvForbiddenActions,
   getLowerEnvRecommendedSafeAction,
+  getPresetLowerEnvBlockReason,
   getUnionLowerEnvForbiddenActions,
   isLowerEnvActionForbidden,
 } from './lowerEnvGuardrails';
@@ -146,5 +147,134 @@ describe('lowerEnvGuardrails', () => {
     expect(getLowerEnvForbiddenActionReason('categorical', 'secret')).toBe(
       'Blocked in lower-env: resampling can leak real secrets',
     );
+  });
+
+  it('blocks presets with forbidden top-level actions, fallbacks, keep_last, or nested leaf actions in lower-env', () => {
+    expect(
+      getPresetLowerEnvBlockReason('lower-env', 'phi.direct', {
+        action: 'noise',
+        transform_params: { noise_mode: 'additive', scale: 2 },
+      }),
+    ).toBe('Blocked in lower-env: `noise` is not allowed for phi.direct');
+
+    expect(
+      getPresetLowerEnvBlockReason('lower-env', 'phi.direct', {
+        action: 'redact',
+        transform_params: { mask_char: '*', keep_last: 6 },
+      }),
+    ).toBe('Blocked in lower-env: `redact` with `keep_last > 4` is not allowed for phi.direct');
+
+    expect(
+      getPresetLowerEnvBlockReason('lower-env', 'phi.direct', {
+        action: 'redact',
+        transform_params: { mask_char: '*', keep_last: 4 },
+      }),
+    ).toBeNull();
+
+    // Nested json_mask / xml_mask path_rules leaf checks (including noise and secret redact)
+    expect(
+      getPresetLowerEnvBlockReason('lower-env', 'phi.direct', {
+        action: 'json_mask',
+        transform_params: {
+          path_rules: [{ path: '$.patient.age', action: 'noise' }],
+          on_parse_error: 'null',
+        },
+      }),
+    ).toBe('Blocked in lower-env: path rule action `noise` is not allowed for phi.direct');
+
+    expect(
+      getPresetLowerEnvBlockReason('lower-env', 'secret', {
+        action: 'xml_mask',
+        transform_params: {
+          path_rules: [{ path: '/record/token', action: 'redact' }],
+          on_parse_error: 'null',
+        },
+      }),
+    ).toBe('Blocked in lower-env: path rule action `redact` is not allowed for secret');
+
+    expect(
+      getPresetLowerEnvBlockReason('lower-env', 'free_text_possible_phi', {
+        action: 'json_mask',
+        transform_params: {
+          path_rules: [{ path: '$.note', action: 'tokenize' }],
+          on_parse_error: 'keep',
+        },
+      }),
+    ).toBe(
+      'Blocked in lower-env: `on_parse_error: keep` is not allowed for free_text_possible_phi',
+    );
+
+    // Nested regex_mask capture-group leaf checks (including noise and on_no_match)
+    expect(
+      getPresetLowerEnvBlockReason('lower-env', 'free_text_possible_phi', {
+        action: 'regex_mask',
+        transform_params: {
+          regex_rules: [{ pattern: '(\\d+)', groups: [{ action: 'noise' }] }],
+          on_no_match: 'null',
+        },
+      }),
+    ).toBe(
+      'Blocked in lower-env: regex group action `noise` is not allowed for free_text_possible_phi',
+    );
+
+    expect(
+      getPresetLowerEnvBlockReason('lower-env', 'secret', {
+        action: 'regex_mask',
+        transform_params: {
+          regex_rules: [{ pattern: '([a-z]+)', groups: [{ action: 'tokenize' }] }],
+          on_no_match: 'redact',
+        },
+      }),
+    ).toBe('Blocked in lower-env: `on_no_match: redact` is not allowed for secret');
+
+    // Multi-label union evaluation blocks if any selected label forbids the preset
+    expect(
+      getPresetLowerEnvBlockReason('lower-env', ['public', 'secret'], {
+        action: 'redact',
+        transform_params: { mask_char: '*', keep_last: 2 },
+      }),
+    ).toBe('Blocked in lower-env: `redact` is not allowed for secret');
+
+    // Allowed presets return null in lower-env and prod-analytics
+    expect(
+      getPresetLowerEnvBlockReason('lower-env', ['public', 'phi.direct'], {
+        action: 'json_mask',
+        transform_params: {
+          path_rules: [{ path: '$.patient.ssn', action: 'tokenize' }],
+          on_parse_error: 'null',
+        },
+      }),
+    ).toBeNull();
+
+    expect(
+      getPresetLowerEnvBlockReason('prod-analytics', ['phi.direct', 'secret'], {
+        action: 'noise',
+        transform_params: { noise_mode: 'additive', scale: 2 },
+      }),
+    ).toBeNull();
+  });
+
+  it('returns frozen, referentially cached arrays without per-call allocations', () => {
+    const phiFirst = getLowerEnvForbiddenActions('lower-env', 'phi.direct');
+    const phiSecond = getLowerEnvForbiddenActions('lower-env', 'phi.direct');
+    expect(phiFirst).toBe(phiSecond);
+    expect(Object.isFrozen(phiFirst)).toBe(true);
+
+    const secretFirst = getLowerEnvForbiddenActions('lower-env', 'secret');
+    const secretSecond = getLowerEnvForbiddenActions('lower-env', 'secret');
+    expect(secretFirst).toBe(secretSecond);
+    expect(Object.isFrozen(secretFirst)).toBe(true);
+
+    const freeTextFirst = getLowerEnvForbiddenActions('lower-env', 'free_text_possible_phi');
+    const freeTextSecond = getLowerEnvForbiddenActions('lower-env', 'free_text_possible_phi');
+    expect(freeTextFirst).toBe(freeTextSecond);
+    expect(Object.isFrozen(freeTextFirst)).toBe(true);
+
+    const publicFirst = getLowerEnvForbiddenActions('lower-env', 'public');
+    const prodFirst = getLowerEnvForbiddenActions('prod-analytics', 'phi.direct');
+    const nullFirst = getLowerEnvForbiddenActions('lower-env', null);
+    expect(publicFirst).toBe(prodFirst);
+    expect(publicFirst).toBe(nullFirst);
+    expect(Object.isFrozen(publicFirst)).toBe(true);
   });
 });

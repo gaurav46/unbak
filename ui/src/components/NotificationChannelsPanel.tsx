@@ -86,6 +86,7 @@ import { useSession } from '../context/SessionContext';
 import { sameStringSet, type RegisterDirtyGuard, type RequestNavigation } from '../lib/dirtyGuard';
 import { formatTimestamp } from '../lib/format';
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
+import { useFocusHandoff } from '../lib/useFocusHandoff';
 
 interface EventOption {
   kind: RealtimeEventKind;
@@ -355,63 +356,83 @@ function serializePayloadPropertiesForCompare(
   );
 }
 
+type CustomHeaderErrorField = 'name' | 'value' | 'secret' | 'prefix';
+
+interface CustomHeaderRowError {
+  field: CustomHeaderErrorField;
+  message: string;
+}
+
+function customHeaderFieldId(rowId: string, field: CustomHeaderErrorField): string {
+  return `notif-header-${field}-${rowId}`;
+}
+
 function validateCustomHeadersDraft(rows: readonly CustomHeaderDraft[]): {
-  rowErrors: Record<string, string>;
+  rowErrors: Record<string, CustomHeaderRowError>;
   firstError: string | null;
-  firstErrorRowId: string | null;
+  firstErrorFieldId: string | null;
   serialized: WebhookCustomHeader[];
 } {
-  const rowErrors: Record<string, string> = {};
+  const rowErrors: Record<string, CustomHeaderRowError> = {};
   let firstError: string | null = null;
-  let firstErrorRowId: string | null = null;
+  let firstErrorFieldId: string | null = null;
   const serialized: WebhookCustomHeader[] = [];
   const seen = new Set<string>();
 
-  const recordError = (rowId: string, msg: string) => {
+  const recordError = (rowId: string, field: CustomHeaderErrorField, message: string) => {
     if (!rowErrors[rowId]) {
-      rowErrors[rowId] = msg;
+      rowErrors[rowId] = { field, message };
     }
     if (!firstError) {
-      firstError = msg;
-      firstErrorRowId = rowId;
+      firstError = message;
+      firstErrorFieldId = customHeaderFieldId(rowId, field);
     }
   };
 
   for (const row of rows) {
     const trimmedName = row.name.trim();
     if (!trimmedName) {
-      recordError(row.id, 'Header name is required.');
+      recordError(row.id, 'name', 'Header name is required.');
       continue;
     }
     if (trimmedName.length > 128) {
-      recordError(row.id, 'Header name must be at most 128 characters.');
+      recordError(row.id, 'name', 'Header name must be at most 128 characters.');
       continue;
     }
     if (!HEADER_NAME_RE.test(trimmedName)) {
-      recordError(row.id, `Header name "${trimmedName}" contains invalid HTTP token characters.`);
+      recordError(
+        row.id,
+        'name',
+        `Header name "${trimmedName}" contains invalid HTTP token characters.`,
+      );
       continue;
     }
     if (isReservedHeaderName(trimmedName)) {
       recordError(
         row.id,
+        'name',
         `Header "${trimmedName}" is reserved (Host, Content-Length, Content-Type, and X-Unbak-* cannot be overridden).`,
       );
       continue;
     }
     const lower = trimmedName.toLowerCase();
     if (seen.has(lower)) {
-      recordError(row.id, `Duplicate header name "${trimmedName}".`);
+      recordError(row.id, 'name', `Duplicate header name "${trimmedName}".`);
       continue;
     }
     seen.add(lower);
 
     if (row.mode === 'plain') {
       if (!row.value.trim()) {
-        recordError(row.id, `Enter a value for header "${trimmedName}".`);
+        recordError(row.id, 'value', `Enter a value for header "${trimmedName}".`);
         continue;
       }
       if (hasControlChars(row.value)) {
-        recordError(row.id, `Header "${trimmedName}" value must not contain control characters.`);
+        recordError(
+          row.id,
+          'value',
+          `Header "${trimmedName}" value must not contain control characters.`,
+        );
         continue;
       }
       serialized.push({
@@ -423,11 +444,19 @@ function validateCustomHeadersDraft(rows: readonly CustomHeaderDraft[]): {
     } else {
       const trimmedSecret = row.secretId.trim();
       if (!trimmedSecret) {
-        recordError(row.id, `Select a webhook_signing secret for header "${trimmedName}".`);
+        recordError(
+          row.id,
+          'secret',
+          `Select a webhook_signing secret for header "${trimmedName}".`,
+        );
         continue;
       }
       if (hasControlChars(row.valuePrefix)) {
-        recordError(row.id, `Header "${trimmedName}" prefix must not contain control characters.`);
+        recordError(
+          row.id,
+          'prefix',
+          `Header "${trimmedName}" prefix must not contain control characters.`,
+        );
         continue;
       }
       serialized.push({
@@ -439,7 +468,7 @@ function validateCustomHeadersDraft(rows: readonly CustomHeaderDraft[]): {
     }
   }
 
-  return { rowErrors, firstError, firstErrorRowId, serialized };
+  return { rowErrors, firstError, firstErrorFieldId, serialized };
 }
 
 function validatePayloadPropertiesDraft(
@@ -453,6 +482,14 @@ function validatePayloadPropertiesDraft(
 } {
   if (mode === 'default') {
     return { rowErrors: {}, firstError: null, firstErrorRowId: null, serialized: [] };
+  }
+  if (rows.length === 0) {
+    return {
+      rowErrors: {},
+      firstError: 'Add at least one custom JSON property, or switch back to Default payload.',
+      firstErrorRowId: null,
+      serialized: [],
+    };
   }
   const rowErrors: Record<string, string> = {};
   let firstError: string | null = null;
@@ -567,12 +604,62 @@ interface ChannelFormSnapshot {
   url: string;
   recipients: readonly string[];
   secretId: string;
+  hasBoundHeaderSecrets: boolean;
   customHeadersSerialized: string;
   payloadPropertiesSerialized: string;
   enabled: boolean;
   events: readonly RealtimeEventKind[];
   environments: readonly PolicyEnvironment[];
   pipelineIds: readonly string[];
+}
+
+interface ChannelFieldErrors {
+  name?: string;
+  url?: string;
+  recipients?: string;
+  events?: string;
+}
+
+interface SmtpFieldErrors {
+  host?: string;
+  port?: string;
+  fromAddress?: string;
+  testRecipient?: string;
+}
+
+interface ValidatedSmtpBasePayload {
+  host: string;
+  port: number;
+  tls_mode: SmtpTlsMode;
+  from_address: string;
+  username: string | null;
+  secret_id: string | null;
+}
+
+interface OptionCheckboxItemProps {
+  id: string;
+  label: string;
+  description: string;
+  checked: boolean;
+  onChange: () => void;
+}
+
+function OptionCheckboxItem({
+  id,
+  label,
+  description,
+  checked,
+  onChange,
+}: OptionCheckboxItemProps) {
+  return (
+    <div className="flex items-start gap-2.5 select-none">
+      <Checkbox id={id} checked={checked} onChange={onChange} className="mt-0.5" />
+      <label htmlFor={id} className="min-w-0 cursor-pointer">
+        <span className="block text-xs font-medium text-slate-900">{label}</span>
+        <span className="block text-[11px] text-slate-500">{description}</span>
+      </label>
+    </div>
+  );
 }
 
 export interface NotificationChannelsPanelProps {
@@ -649,19 +736,56 @@ export function NotificationChannelsPanel({
   const [payloadProperties, setPayloadProperties] = useState<PayloadPropertyDraft[]>([]);
   const [showMoreVariables, setShowMoreVariables] = useState(false);
   const [showLiveJsonPreview, setShowLiveJsonPreview] = useState(true);
-  const [headerRowErrors, setHeaderRowErrors] = useState<Record<string, string>>({});
+  const [headerRowErrors, setHeaderRowErrors] = useState<Record<string, CustomHeaderRowError>>({});
   const [propertyRowErrors, setPropertyRowErrors] = useState<Record<string, string>>({});
+  const [variableChipStatus, setVariableChipStatus] = useState('');
   const lastFocusedPropInputRef = useRef<{ rowId: string; input: HTMLInputElement | null }>({
     rowId: '',
     input: null,
   });
+  const pendingFocusFieldRef = useRef<{
+    fieldId: string;
+    tab: GenericWebhookEditorTab | null;
+  } | null>(null);
+  const [focusRequestSeq, setFocusRequestSeq] = useState(0);
+  const webhookRowFocusHandoff = useFocusHandoff([
+    customHeaders.length,
+    payloadProperties.length,
+    webhookEditorTab,
+  ]);
 
-  const [fieldErrors, setFieldErrors] = useState<{
-    name?: string;
-    url?: string;
-    recipients?: string;
-    events?: string;
-  }>({});
+  const requestFieldFocus = useCallback((fieldId: string, targetTab?: GenericWebhookEditorTab) => {
+    if (targetTab) {
+      setWebhookEditorTab(targetTab);
+    }
+    pendingFocusFieldRef.current = { fieldId, tab: targetTab ?? null };
+    setFocusRequestSeq((seq) => seq + 1);
+  }, []);
+
+  const cancelPendingFieldFocus = useCallback(() => {
+    pendingFocusFieldRef.current = null;
+  }, []);
+
+  const handleWebhookTabChange = useCallback(
+    (nextTab: GenericWebhookEditorTab) => {
+      cancelPendingFieldFocus();
+      webhookRowFocusHandoff.cancelFocus();
+      setWebhookEditorTab(nextTab);
+    },
+    [cancelPendingFieldFocus, webhookRowFocusHandoff],
+  );
+
+  useEffect(() => {
+    const pending = pendingFocusFieldRef.current;
+    if (!pending) return;
+    if (pending.tab && webhookEditorTab !== pending.tab) {
+      return;
+    }
+    focusFieldById(pending.fieldId);
+    pendingFocusFieldRef.current = null;
+  }, [focusRequestSeq, webhookEditorTab]);
+
+  const [fieldErrors, setFieldErrors] = useState<ChannelFieldErrors>({});
   const [formFeedback, setFormFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(
     null,
   );
@@ -695,12 +819,7 @@ export function NotificationChannelsPanel({
   const [smtpUsername, setSmtpUsername] = useState('');
   const [smtpSecretId, setSmtpSecretId] = useState('');
   const [smtpTestRecipient, setSmtpTestRecipient] = useState('');
-  const [smtpFieldErrors, setSmtpFieldErrors] = useState<{
-    host?: string;
-    port?: string;
-    fromAddress?: string;
-    testRecipient?: string;
-  }>({});
+  const [smtpFieldErrors, setSmtpFieldErrors] = useState<SmtpFieldErrors>({});
   const [smtpDialogFeedback, setSmtpDialogFeedback] = useState<{
     kind: 'ok' | 'err';
     text: string;
@@ -768,8 +887,9 @@ export function NotificationChannelsPanel({
     !canManageKeys &&
     editingId !== null &&
     editBaseline?.kind === 'generic_webhook' &&
-    Boolean(editBaseline?.secretId);
+    (Boolean(editBaseline?.secretId) || Boolean(editBaseline?.hasBoundHeaderSecrets));
   const isWebhookSecretLocked = !canManageKeys;
+
   const isSmtpQuerySuccess = smtpQuery.isSuccess;
 
   const openSmtpDialog = useCallback(() => {
@@ -852,18 +972,17 @@ export function NotificationChannelsPanel({
     }
   };
 
-  const handleTestDraftSmtp = async () => {
-    setSmtpDialogFeedback(null);
+  const validateSmtpDraft = (options?: {
+    includeTestRecipient?: boolean;
+  }): {
+    payload: ValidatedSmtpBasePayload;
+    trimmedRecipient: string;
+  } | null => {
     const trimmedHost = smtpHost.trim();
     const parsedPort = Number.parseInt(smtpPort.trim(), 10);
     const trimmedFrom = smtpFromAddress.trim();
-    const trimmedRecipient = smtpTestRecipient.trim();
-    const nextErrors: {
-      host?: string;
-      port?: string;
-      fromAddress?: string;
-      testRecipient?: string;
-    } = {};
+    const trimmedRecipient = options?.includeTestRecipient ? smtpTestRecipient.trim() : '';
+    const nextErrors: SmtpFieldErrors = {};
     if (!trimmedHost) {
       nextErrors.host = 'SMTP relay host is required.';
     }
@@ -873,7 +992,11 @@ export function NotificationChannelsPanel({
     if (!isValidEmailAddress(trimmedFrom)) {
       nextErrors.fromAddress = 'Enter a valid RFC 5322 sender email address.';
     }
-    if (trimmedRecipient && !isValidEmailAddress(trimmedRecipient)) {
+    if (
+      options?.includeTestRecipient &&
+      trimmedRecipient &&
+      !isValidEmailAddress(trimmedRecipient)
+    ) {
       nextErrors.testRecipient = 'Enter a valid RFC 5322 test recipient email address.';
     }
     if (nextErrors.host || nextErrors.port || nextErrors.fromAddress || nextErrors.testRecipient) {
@@ -882,20 +1005,32 @@ export function NotificationChannelsPanel({
       else if (nextErrors.port) focusFieldById('smtp-relay-port');
       else if (nextErrors.fromAddress) focusFieldById('smtp-relay-from');
       else focusFieldById('smtp-relay-test-recipient');
-      return;
+      return null;
     }
     setSmtpFieldErrors({});
-    try {
-      const res = await testSmtpSettings.mutateAsync({
+    return {
+      payload: {
         host: trimmedHost,
         port: parsedPort,
         tls_mode: smtpTlsMode,
         from_address: trimmedFrom,
         username: smtpUsername.trim() ? smtpUsername.trim() : null,
         secret_id: trimmedSmtpSecretId ? trimmedSmtpSecretId : null,
-        test_recipient: trimmedRecipient ? trimmedRecipient : null,
+      },
+      trimmedRecipient,
+    };
+  };
+
+  const handleTestDraftSmtp = async () => {
+    setSmtpDialogFeedback(null);
+    const validated = validateSmtpDraft({ includeTestRecipient: true });
+    if (!validated) return;
+    try {
+      const res = await testSmtpSettings.mutateAsync({
+        ...validated.payload,
+        test_recipient: validated.trimmedRecipient ? validated.trimmedRecipient : null,
       });
-      setSmtpDialogFeedback(formatSmtpTestFeedback(res, trimmedRecipient || undefined));
+      setSmtpDialogFeedback(formatSmtpTestFeedback(res, validated.trimmedRecipient || undefined));
     } catch (err) {
       setSmtpDialogFeedback({ kind: 'err', text: errorMessage(err) });
     }
@@ -904,41 +1039,10 @@ export function NotificationChannelsPanel({
   const handleSaveSmtpSettings = async (ev: SubmitEvent<HTMLFormElement>) => {
     ev.preventDefault();
     setSmtpDialogFeedback(null);
-    const trimmedHost = smtpHost.trim();
-    const parsedPort = Number.parseInt(smtpPort.trim(), 10);
-    const trimmedFrom = smtpFromAddress.trim();
-    const nextErrors: {
-      host?: string;
-      port?: string;
-      fromAddress?: string;
-      testRecipient?: string;
-    } = {};
-    if (!trimmedHost) {
-      nextErrors.host = 'SMTP relay host is required.';
-    }
-    if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
-      nextErrors.port = 'Port must be an integer between 1 and 65535.';
-    }
-    if (!isValidEmailAddress(trimmedFrom)) {
-      nextErrors.fromAddress = 'Enter a valid RFC 5322 sender email address.';
-    }
-    if (nextErrors.host || nextErrors.port || nextErrors.fromAddress) {
-      setSmtpFieldErrors(nextErrors);
-      if (nextErrors.host) focusFieldById('smtp-relay-host');
-      else if (nextErrors.port) focusFieldById('smtp-relay-port');
-      else focusFieldById('smtp-relay-from');
-      return;
-    }
-    setSmtpFieldErrors({});
+    const validated = validateSmtpDraft();
+    if (!validated) return;
     try {
-      const saved = await updateSmtpSettings.mutateAsync({
-        host: trimmedHost,
-        port: parsedPort,
-        tls_mode: smtpTlsMode,
-        from_address: trimmedFrom,
-        username: smtpUsername.trim() ? smtpUsername.trim() : null,
-        secret_id: trimmedSmtpSecretId ? trimmedSmtpSecretId : null,
-      });
+      const saved = await updateSmtpSettings.mutateAsync(validated.payload);
       armInlineSmtpBannerFocusRestore();
       setSmtpDialogOpen(false);
       setSmtpFeedback({
@@ -1040,6 +1144,9 @@ export function NotificationChannelsPanel({
   };
 
   const resetFormFields = useCallback(() => {
+    cancelPendingFieldFocus();
+    webhookRowFocusHandoff.cancelFocus();
+    lastFocusedPropInputRef.current = { rowId: '', input: null };
     setEditingId(null);
     setEditBaseline(null);
     setKind('slack_webhook');
@@ -1054,12 +1161,13 @@ export function NotificationChannelsPanel({
     setPayloadProperties([]);
     setHeaderRowErrors({});
     setPropertyRowErrors({});
+    setVariableChipStatus('');
     setEnabled(true);
     setSelectedEvents([...DEFAULT_CHANNEL_EVENTS]);
     setSelectedEnvironments([]);
     setSelectedPipelineIds([]);
     setFieldErrors({});
-  }, []);
+  }, [cancelPendingFieldFocus, webhookRowFocusHandoff]);
 
   const resetFormToNewRaw = useCallback(() => {
     resetFormFields();
@@ -1067,51 +1175,61 @@ export function NotificationChannelsPanel({
     nameInputRef.current?.focus();
   }, [resetFormFields]);
 
-  const loadChannelForEditRaw = useCallback((channel: NotificationChannel) => {
-    const loadedHeaders = toCustomHeaderDrafts(channel.custom_headers);
-    const loadedProps = toPayloadPropertyDrafts(channel.payload_properties);
-    const loadedPayloadMode: 'default' | 'custom' = loadedProps.length > 0 ? 'custom' : 'default';
-    const baseline: ChannelFormSnapshot = {
-      kind: channel.kind,
-      name: channel.name,
-      url: channel.url,
-      recipients: [...(channel.recipients ?? [])],
-      secretId: channel.secret_id ?? '',
-      customHeadersSerialized: serializeCustomHeadersForCompare(loadedHeaders),
-      payloadPropertiesSerialized: serializePayloadPropertiesForCompare(
-        loadedPayloadMode,
-        loadedProps,
-      ),
-      enabled: channel.enabled,
-      events: [...channel.events],
-      environments: [...(channel.environments ?? [])],
-      pipelineIds: [...(channel.pipeline_ids ?? [])],
-    };
-    setEditingId(channel.id);
-    setEditBaseline(baseline);
-    setKind(baseline.kind);
-    setName(baseline.name);
-    setUrl(baseline.url);
-    setRecipients([...baseline.recipients]);
-    setRecipientDraft('');
-    setSecretId(baseline.secretId);
-    setWebhookEditorTab('settings');
-    setCustomHeaders(loadedHeaders);
-    setPayloadMode(loadedPayloadMode);
-    setPayloadProperties(loadedProps);
-    setHeaderRowErrors({});
-    setPropertyRowErrors({});
-    setEnabled(baseline.enabled);
-    setSelectedEvents([...baseline.events]);
-    setSelectedEnvironments([...baseline.environments]);
-    setSelectedPipelineIds([...baseline.pipelineIds]);
-    if (channel.events.some((ev) => ADDITIONAL_EVENT_OPTIONS.some((opt) => opt.kind === ev))) {
-      setShowMoreEvents(true);
-    }
-    setFieldErrors({});
-    setFormFeedback(null);
-    nameInputRef.current?.focus();
-  }, []);
+  const loadChannelForEditRaw = useCallback(
+    (channel: NotificationChannel) => {
+      cancelPendingFieldFocus();
+      webhookRowFocusHandoff.cancelFocus();
+      lastFocusedPropInputRef.current = { rowId: '', input: null };
+      const loadedHeaders = toCustomHeaderDrafts(channel.custom_headers);
+      const loadedProps = toPayloadPropertyDrafts(channel.payload_properties);
+      const loadedPayloadMode: 'default' | 'custom' = loadedProps.length > 0 ? 'custom' : 'default';
+      const baseline: ChannelFormSnapshot = {
+        kind: channel.kind,
+        name: channel.name,
+        url: channel.url,
+        recipients: [...(channel.recipients ?? [])],
+        secretId: channel.secret_id ?? '',
+        hasBoundHeaderSecrets: loadedHeaders.some(
+          (header) => header.mode === 'secret' && header.secretId.trim().length > 0,
+        ),
+        customHeadersSerialized: serializeCustomHeadersForCompare(loadedHeaders),
+        payloadPropertiesSerialized: serializePayloadPropertiesForCompare(
+          loadedPayloadMode,
+          loadedProps,
+        ),
+        enabled: channel.enabled,
+        events: [...channel.events],
+        environments: [...(channel.environments ?? [])],
+        pipelineIds: [...(channel.pipeline_ids ?? [])],
+      };
+      setEditingId(channel.id);
+      setEditBaseline(baseline);
+      setKind(baseline.kind);
+      setName(baseline.name);
+      setUrl(baseline.url);
+      setRecipients([...baseline.recipients]);
+      setRecipientDraft('');
+      setSecretId(baseline.secretId);
+      setWebhookEditorTab('settings');
+      setCustomHeaders(loadedHeaders);
+      setPayloadMode(loadedPayloadMode);
+      setPayloadProperties(loadedProps);
+      setHeaderRowErrors({});
+      setPropertyRowErrors({});
+      setVariableChipStatus('');
+      setEnabled(baseline.enabled);
+      setSelectedEvents([...baseline.events]);
+      setSelectedEnvironments([...baseline.environments]);
+      setSelectedPipelineIds([...baseline.pipelineIds]);
+      if (channel.events.some((ev) => ADDITIONAL_EVENT_OPTIONS.some((opt) => opt.kind === ev))) {
+        setShowMoreEvents(true);
+      }
+      setFieldErrors({});
+      setFormFeedback(null);
+      nameInputRef.current?.focus();
+    },
+    [cancelPendingFieldFocus, webhookRowFocusHandoff],
+  );
 
   const guardAction = (action: () => void) => {
     if (onRequestNavigation) {
@@ -1140,6 +1258,7 @@ export function NotificationChannelsPanel({
       url: '',
       recipients: [],
       secretId: '',
+      hasBoundHeaderSecrets: false,
       customHeadersSerialized: '[]',
       payloadPropertiesSerialized: 'default',
       enabled: true,
@@ -1210,148 +1329,185 @@ export function NotificationChannelsPanel({
   ]);
   const canSave = saveDisabledReason === undefined;
 
-  const validateChannelFields = useCallback((): {
-    error: string | null;
-    effectiveRecipients: string[];
-    serializedHeaders: WebhookCustomHeader[];
-    serializedProperties: WebhookPayloadProperty[];
-  } => {
-    const trimmedName = name.trim();
-    const trimmedUrl = url.trim();
-    const nextFieldErrors: {
-      name?: string;
-      url?: string;
-      recipients?: string;
-      events?: string;
-    } = {};
-    let effectiveRecipients = recipients;
-    if (!trimmedName) {
-      nextFieldErrors.name = 'Channel name is required.';
-    }
-    if (kind === 'email') {
-      const committed = commitRecipientDraft(recipientDraft);
-      effectiveRecipients = committed.next;
-      if (committed.next.length !== recipients.length) {
-        setRecipients(committed.next);
+  const validateChannelFields = useCallback(
+    (
+      mode: 'save' | 'draft_test' = 'save',
+    ): {
+      error: string | null;
+      effectiveRecipients: string[];
+      serializedHeaders: WebhookCustomHeader[];
+      serializedProperties: WebhookPayloadProperty[];
+    } => {
+      const trimmedName = name.trim();
+      const trimmedUrl = url.trim();
+      const nextFieldErrors: ChannelFieldErrors = {};
+      let effectiveRecipients = recipients;
+      if (mode === 'save' && !trimmedName) {
+        nextFieldErrors.name = 'Channel name is required.';
       }
-      if (committed.remainingDraft !== recipientDraft) {
-        setRecipientDraft(committed.remainingDraft);
-      }
-      if (committed.error) {
-        nextFieldErrors.recipients = committed.error;
-      } else if (effectiveRecipients.length === 0) {
-        nextFieldErrors.recipients = 'Add at least one valid recipient email address.';
-      }
-    } else if (!trimmedUrl.startsWith('https://')) {
-      nextFieldErrors.url =
-        'Endpoint URL must start with https:// (plain HTTP is blocked in production).';
-    }
-    if (selectedEvents.length === 0) {
-      nextFieldErrors.events = 'Select at least one subscribed event.';
-    }
-
-    const headerValidation =
-      kind === 'generic_webhook'
-        ? validateCustomHeadersDraft(customHeaders)
-        : { rowErrors: {}, firstError: null, firstErrorRowId: null, serialized: [] };
-    const propValidation =
-      kind === 'generic_webhook'
-        ? validatePayloadPropertiesDraft(payloadMode, payloadProperties)
-        : { rowErrors: {}, firstError: null, firstErrorRowId: null, serialized: [] };
-
-    if (
-      nextFieldErrors.name ||
-      nextFieldErrors.url ||
-      nextFieldErrors.recipients ||
-      nextFieldErrors.events ||
-      headerValidation.firstError ||
-      propValidation.firstError
-    ) {
-      setFieldErrors(nextFieldErrors);
-      setHeaderRowErrors(headerValidation.rowErrors);
-      setPropertyRowErrors(propValidation.rowErrors);
-      if (nextFieldErrors.name) {
-        focusFieldById('notif-channel-name');
-        return {
-          error: nextFieldErrors.name,
-          effectiveRecipients,
-          serializedHeaders: [],
-          serializedProperties: [],
-        };
-      }
-      if (nextFieldErrors.url) {
-        if (kind === 'generic_webhook') setWebhookEditorTab('settings');
-        focusFieldById('notif-channel-url');
-        return {
-          error: nextFieldErrors.url,
-          effectiveRecipients,
-          serializedHeaders: [],
-          serializedProperties: [],
-        };
-      }
-      if (nextFieldErrors.recipients) {
-        focusFieldById('notif-channel-recipients');
-        return {
-          error: nextFieldErrors.recipients,
-          effectiveRecipients,
-          serializedHeaders: [],
-          serializedProperties: [],
-        };
-      }
-      if (headerValidation.firstError) {
-        setWebhookEditorTab('settings');
-        if (headerValidation.firstErrorRowId) {
-          focusFieldById(`notif-header-name-${headerValidation.firstErrorRowId}`);
+      if (kind === 'email') {
+        const committed = commitRecipientDraft(recipientDraft);
+        effectiveRecipients = committed.next;
+        if (committed.next.length !== recipients.length) {
+          setRecipients(committed.next);
         }
+        if (committed.remainingDraft !== recipientDraft) {
+          setRecipientDraft(committed.remainingDraft);
+        }
+        if (committed.error) {
+          nextFieldErrors.recipients = committed.error;
+        } else if (effectiveRecipients.length === 0) {
+          nextFieldErrors.recipients = 'Add at least one valid recipient email address.';
+        }
+      } else if (!trimmedUrl.startsWith('https://')) {
+        nextFieldErrors.url =
+          'Endpoint URL must start with https:// (plain HTTP is blocked in production).';
+      }
+      if (mode === 'save' && selectedEvents.length === 0) {
+        nextFieldErrors.events = 'Select at least one subscribed event.';
+      }
+
+      const headerValidation =
+        kind === 'generic_webhook'
+          ? validateCustomHeadersDraft(customHeaders)
+          : { rowErrors: {}, firstError: null, firstErrorFieldId: null, serialized: [] };
+      const propValidation =
+        kind === 'generic_webhook'
+          ? validatePayloadPropertiesDraft(payloadMode, payloadProperties)
+          : { rowErrors: {}, firstError: null, firstErrorRowId: null, serialized: [] };
+
+      if (propValidation.firstError && !propValidation.firstErrorRowId) {
+        nextFieldErrors.payloadProperties = propValidation.firstError;
+      }
+
+      if (
+        nextFieldErrors.name ||
+        nextFieldErrors.url ||
+        nextFieldErrors.recipients ||
+        nextFieldErrors.events ||
+        headerValidation.firstError ||
+        propValidation.firstError
+      ) {
+        if (mode === 'save') {
+          setFieldErrors(nextFieldErrors);
+        } else {
+          setFieldErrors((prev) => ({
+            ...prev,
+            ...nextFieldErrors,
+            payloadProperties: nextFieldErrors.payloadProperties,
+          }));
+        }
+        setHeaderRowErrors(headerValidation.rowErrors);
+        setPropertyRowErrors(propValidation.rowErrors);
+        if (nextFieldErrors.name) {
+          cancelPendingFieldFocus();
+          focusFieldById('notif-channel-name');
+          return {
+            error: nextFieldErrors.name,
+            effectiveRecipients,
+            serializedHeaders: [],
+            serializedProperties: [],
+          };
+        }
+        if (nextFieldErrors.url) {
+          if (kind === 'generic_webhook') {
+            requestFieldFocus('notif-channel-url', 'settings');
+          } else {
+            cancelPendingFieldFocus();
+            focusFieldById('notif-channel-url');
+          }
+          return {
+            error: nextFieldErrors.url,
+            effectiveRecipients,
+            serializedHeaders: [],
+            serializedProperties: [],
+          };
+        }
+        if (nextFieldErrors.recipients) {
+          cancelPendingFieldFocus();
+          focusFieldById('notif-channel-recipients');
+          return {
+            error: nextFieldErrors.recipients,
+            effectiveRecipients,
+            serializedHeaders: [],
+            serializedProperties: [],
+          };
+        }
+        if (headerValidation.firstError) {
+          if (headerValidation.firstErrorFieldId) {
+            requestFieldFocus(headerValidation.firstErrorFieldId, 'settings');
+          } else if (kind === 'generic_webhook') {
+            setWebhookEditorTab('settings');
+          }
+          return {
+            error: headerValidation.firstError,
+            effectiveRecipients,
+            serializedHeaders: [],
+            serializedProperties: [],
+          };
+        }
+        if (nextFieldErrors.events) {
+          const firstEventId = `notif-event-${PRIMARY_EVENT_OPTIONS[0]!.kind}`;
+          if (kind === 'generic_webhook') {
+            requestFieldFocus(firstEventId, 'settings');
+          } else {
+            cancelPendingFieldFocus();
+            focusFieldById(firstEventId);
+          }
+          return {
+            error: nextFieldErrors.events,
+            effectiveRecipients,
+            serializedHeaders: [],
+            serializedProperties: [],
+          };
+        }
+        requestFieldFocus(
+          propValidation.firstErrorRowId
+            ? `notif-prop-key-${propValidation.firstErrorRowId}`
+            : 'notif-add-payload-property',
+          'body',
+        );
         return {
-          error: headerValidation.firstError,
+          error: propValidation.firstError!,
           effectiveRecipients,
           serializedHeaders: [],
           serializedProperties: [],
         };
       }
-      if (nextFieldErrors.events) {
-        if (kind === 'generic_webhook') setWebhookEditorTab('settings');
-        focusFieldById(`notif-event-${PRIMARY_EVENT_OPTIONS[0]!.kind}`);
-        return {
-          error: nextFieldErrors.events,
-          effectiveRecipients,
-          serializedHeaders: [],
-          serializedProperties: [],
-        };
+      if (mode === 'save') {
+        setFieldErrors({});
+      } else {
+        setFieldErrors((prev) => ({
+          ...prev,
+          url: undefined,
+          recipients: undefined,
+          payloadProperties: undefined,
+        }));
       }
-      setWebhookEditorTab('body');
-      if (propValidation.firstErrorRowId) {
-        focusFieldById(`notif-prop-key-${propValidation.firstErrorRowId}`);
-      }
+      setHeaderRowErrors({});
+      setPropertyRowErrors({});
       return {
-        error: propValidation.firstError!,
+        error: null,
         effectiveRecipients,
-        serializedHeaders: [],
-        serializedProperties: [],
+        serializedHeaders: headerValidation.serialized,
+        serializedProperties: propValidation.serialized,
       };
-    }
-    setFieldErrors({});
-    setHeaderRowErrors({});
-    setPropertyRowErrors({});
-    return {
-      error: null,
-      effectiveRecipients,
-      serializedHeaders: headerValidation.serialized,
-      serializedProperties: propValidation.serialized,
-    };
-  }, [
-    kind,
-    name,
-    url,
-    recipients,
-    recipientDraft,
-    commitRecipientDraft,
-    customHeaders,
-    payloadMode,
-    payloadProperties,
-    selectedEvents.length,
-  ]);
+    },
+    [
+      kind,
+      name,
+      url,
+      recipients,
+      recipientDraft,
+      commitRecipientDraft,
+      customHeaders,
+      payloadMode,
+      payloadProperties,
+      selectedEvents.length,
+      requestFieldFocus,
+      cancelPendingFieldFocus,
+    ],
+  );
 
   const saveChannelAsync = useCallback(async () => {
     setFormFeedback(null);
@@ -1497,69 +1653,16 @@ export function NotificationChannelsPanel({
 
   const handleSendDraftTest = async () => {
     setFormFeedback(null);
-    const trimmedUrl = url.trim();
-    const nextFieldErrors: {
-      url?: string;
-      recipients?: string;
-    } = {};
-    let effectiveRecipients = recipients;
-    if (kind === 'email') {
-      const committed = commitRecipientDraft(recipientDraft);
-      effectiveRecipients = committed.next;
-      if (committed.next.length !== recipients.length) {
-        setRecipients(committed.next);
-      }
-      if (committed.remainingDraft !== recipientDraft) {
-        setRecipientDraft(committed.remainingDraft);
-      }
-      if (committed.error) {
-        nextFieldErrors.recipients = committed.error;
-      } else if (effectiveRecipients.length === 0) {
-        nextFieldErrors.recipients = 'Add at least one valid recipient email address.';
-      }
-    } else if (!trimmedUrl.startsWith('https://')) {
-      nextFieldErrors.url =
-        'Endpoint URL must start with https:// (plain HTTP is blocked in production).';
-    }
-    const headerValidation =
-      kind === 'generic_webhook'
-        ? validateCustomHeadersDraft(customHeaders)
-        : { rowErrors: {}, firstError: null, firstErrorRowId: null, serialized: [] };
-    const propValidation =
-      kind === 'generic_webhook'
-        ? validatePayloadPropertiesDraft(payloadMode, payloadProperties)
-        : { rowErrors: {}, firstError: null, firstErrorRowId: null, serialized: [] };
-
-    if (
-      nextFieldErrors.url ||
-      nextFieldErrors.recipients ||
-      headerValidation.firstError ||
-      propValidation.firstError
-    ) {
-      setFieldErrors((prev) => ({ ...prev, ...nextFieldErrors }));
-      setHeaderRowErrors(headerValidation.rowErrors);
-      setPropertyRowErrors(propValidation.rowErrors);
-      if (nextFieldErrors.url) {
-        if (kind === 'generic_webhook') setWebhookEditorTab('settings');
-        focusFieldById('notif-channel-url');
-      } else if (nextFieldErrors.recipients) {
-        focusFieldById('notif-channel-recipients');
-      } else if (headerValidation.firstError) {
-        setWebhookEditorTab('settings');
-        if (headerValidation.firstErrorRowId) {
-          focusFieldById(`notif-header-name-${headerValidation.firstErrorRowId}`);
-        }
-      } else if (propValidation.firstError) {
-        setWebhookEditorTab('body');
-        if (propValidation.firstErrorRowId) {
-          focusFieldById(`notif-prop-key-${propValidation.firstErrorRowId}`);
-        }
-      }
+    const {
+      error: validationError,
+      effectiveRecipients,
+      serializedHeaders,
+      serializedProperties,
+    } = validateChannelFields('draft_test');
+    if (validationError) {
       return;
     }
-    setFieldErrors((prev) => ({ ...prev, url: undefined, recipients: undefined }));
-    setHeaderRowErrors({});
-    setPropertyRowErrors({});
+    const trimmedUrl = url.trim();
     try {
       const res = await testChannelDraft.mutateAsync({
         name: name.trim(),
@@ -1569,8 +1672,8 @@ export function NotificationChannelsPanel({
         events: selectedEvents,
         secret_id: kind === 'generic_webhook' && trimmedSecretId ? trimmedSecretId : null,
         channel_id: editingId ?? null,
-        custom_headers: kind === 'generic_webhook' ? headerValidation.serialized : [],
-        payload_properties: kind === 'generic_webhook' ? propValidation.serialized : [],
+        custom_headers: kind === 'generic_webhook' ? serializedHeaders : [],
+        payload_properties: kind === 'generic_webhook' ? serializedProperties : [],
       });
       setFormFeedback(formatDraftChannelTestFeedback(res));
     } catch (err) {
@@ -1598,6 +1701,15 @@ export function NotificationChannelsPanel({
   };
 
   const removeCustomHeaderRow = (rowId: string) => {
+    const idx = customHeaders.findIndex((row) => row.id === rowId);
+    const nextRow = idx >= 0 ? customHeaders[idx + 1] : undefined;
+    const prevRow = idx > 0 ? customHeaders[idx - 1] : undefined;
+    const candidates: string[] = [];
+    if (nextRow) candidates.push(`hdr:${nextRow.id}`);
+    if (prevRow) candidates.push(`hdr:${prevRow.id}`);
+    candidates.push('hdr:add');
+    webhookRowFocusHandoff.requestFocus(candidates, { waitForRemoval: [`hdr:${rowId}`] });
+
     setCustomHeaders((prev) => prev.filter((row) => row.id !== rowId));
     setHeaderRowErrors((prev) => {
       if (!prev[rowId]) return prev;
@@ -1611,6 +1723,9 @@ export function NotificationChannelsPanel({
     if (payloadProperties.length >= MAX_PAYLOAD_PROPERTIES) return;
     const id = `prop-${nextDraftRowIdRef.current++}`;
     setPayloadProperties((prev) => [...prev, { id, key: initialKey, valueTemplate: initialValue }]);
+    setFieldErrors((prev) =>
+      prev.payloadProperties ? { ...prev, payloadProperties: undefined } : prev,
+    );
     return id;
   };
 
@@ -1630,6 +1745,18 @@ export function NotificationChannelsPanel({
   };
 
   const removePayloadPropertyRow = (rowId: string) => {
+    const idx = payloadProperties.findIndex((row) => row.id === rowId);
+    const nextRow = idx >= 0 ? payloadProperties[idx + 1] : undefined;
+    const prevRow = idx > 0 ? payloadProperties[idx - 1] : undefined;
+    const candidates: string[] = [];
+    if (nextRow) candidates.push(`prop:${nextRow.id}`);
+    if (prevRow) candidates.push(`prop:${prevRow.id}`);
+    candidates.push('prop:add');
+    webhookRowFocusHandoff.requestFocus(candidates, { waitForRemoval: [`prop:${rowId}`] });
+
+    if (lastFocusedPropInputRef.current.rowId === rowId) {
+      lastFocusedPropInputRef.current = { rowId: '', input: null };
+    }
     setPayloadProperties((prev) => prev.filter((row) => row.id !== rowId));
     setPropertyRowErrors((prev) => {
       if (!prev[rowId]) return prev;
@@ -1642,12 +1769,19 @@ export function NotificationChannelsPanel({
   const handleInsertVariableChip = (variableName: string) => {
     const token = `{${variableName}}`;
     const target = lastFocusedPropInputRef.current;
-    const targetRow = payloadProperties.find((p) => p.id === target.rowId) ?? payloadProperties[0];
+    const targetRowIndex = payloadProperties.findIndex((p) => p.id === target.rowId);
+    const resolvedIndex = targetRowIndex >= 0 ? targetRowIndex : 0;
+    const targetRow = payloadProperties[resolvedIndex];
     if (!targetRow) {
-      addPayloadPropertyRow(variableName, token);
+      const createdId = addPayloadPropertyRow(variableName, token);
+      if (createdId) {
+        requestFieldFocus(`notif-prop-val-${createdId}`, 'body');
+        setVariableChipStatus(`Added property "${variableName}" with ${token}.`);
+      }
       return;
     }
-    const input = target.rowId === targetRow.id ? target.input : null;
+    const rowLabel = targetRow.key.trim() || `property ${resolvedIndex + 1}`;
+    const input = target.rowId === targetRow.id && target.input?.isConnected ? target.input : null;
     if (
       input &&
       typeof input.selectionStart === 'number' &&
@@ -1658,7 +1792,9 @@ export function NotificationChannelsPanel({
       const nextVal =
         targetRow.valueTemplate.slice(0, start) + token + targetRow.valueTemplate.slice(end);
       updatePayloadPropertyRow(targetRow.id, { valueTemplate: nextVal });
+      setVariableChipStatus(`Inserted ${token} into ${rowLabel}.`);
       requestAnimationFrame(() => {
+        if (!input.isConnected) return;
         input.focus();
         const cursor = start + token.length;
         input.setSelectionRange(cursor, cursor);
@@ -1667,6 +1803,8 @@ export function NotificationChannelsPanel({
       updatePayloadPropertyRow(targetRow.id, {
         valueTemplate: `${targetRow.valueTemplate}${token}`,
       });
+      requestFieldFocus(`notif-prop-val-${targetRow.id}`, 'body');
+      setVariableChipStatus(`Inserted ${token} into ${rowLabel}.`);
     }
   };
 
@@ -1799,6 +1937,57 @@ export function NotificationChannelsPanel({
   };
 
   const isSaving = createChannel.isPending || updateChannel.isPending;
+
+  const renderWebhookEndpointUrlField = (placeholder: string) => (
+    <FormField
+      id="notif-channel-url"
+      label="Endpoint URL"
+      labelClassName="block text-xs font-semibold text-slate-700"
+      hint={
+        isWebhookEndpointLocked ? (
+          <>
+            Endpoint URL requires <code className="font-mono">keys:manage</code> (Admin role) while
+            a signing or header secret is bound.
+          </>
+        ) : (
+          <>
+            Must use <code className="font-mono">https://</code>. Loopback, link-local, metadata,
+            and private IPs are blocked by server policy.
+          </>
+        )
+      }
+      error={fieldErrors.url}
+      className="space-y-1.5"
+    >
+      {(controlProps) => (
+        <div className="relative">
+          <TextInput
+            {...controlProps}
+            type="url"
+            disabled={isWebhookEndpointLocked}
+            value={url}
+            onChange={(ev) => {
+              setUrl(ev.target.value);
+              if (fieldErrors.url) {
+                setFieldErrors((prev) => ({ ...prev, url: undefined }));
+              }
+            }}
+            className={`w-full rounded-lg px-3 py-2 text-xs ${
+              isWebhookEndpointLocked ? 'pr-8 bg-slate-100 text-slate-500 cursor-not-allowed' : ''
+            }`}
+            placeholder={placeholder}
+            required
+          />
+          {isWebhookEndpointLocked && (
+            <Lock
+              className="pointer-events-none absolute right-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500"
+              aria-hidden="true"
+            />
+          )}
+        </div>
+      )}
+    </FormField>
+  );
 
   return (
     <div className="space-y-5">
@@ -2173,7 +2362,7 @@ export function NotificationChannelsPanel({
                   aria-pressed={kind === 'slack_webhook'}
                   title={
                     isWebhookEndpointLocked
-                      ? 'Changing target type requires keys:manage (Admin role) while a signing secret is bound'
+                      ? 'Changing target type requires keys:manage (Admin role) while a signing or header secret is bound'
                       : undefined
                   }
                   onClick={() => {
@@ -2195,7 +2384,7 @@ export function NotificationChannelsPanel({
                   aria-pressed={kind === 'generic_webhook'}
                   title={
                     isWebhookEndpointLocked
-                      ? 'Changing target type requires keys:manage (Admin role) while a signing secret is bound'
+                      ? 'Changing target type requires keys:manage (Admin role) while a signing or header secret is bound'
                       : undefined
                   }
                   onClick={() => {
@@ -2217,7 +2406,7 @@ export function NotificationChannelsPanel({
                   aria-pressed={kind === 'email'}
                   title={
                     isWebhookEndpointLocked
-                      ? 'Changing target type requires keys:manage (Admin role) while a signing secret is bound'
+                      ? 'Changing target type requires keys:manage (Admin role) while a signing or header secret is bound'
                       : undefined
                   }
                   onClick={() => {
@@ -2237,7 +2426,7 @@ export function NotificationChannelsPanel({
               {isWebhookEndpointLocked && (
                 <p className="text-[11px] text-slate-500">
                   Target type requires <code className="font-mono">keys:manage</code> (Admin role)
-                  while a signing secret is bound.
+                  while a signing or header secret is bound.
                 </p>
               )}
             </fieldset>
@@ -2284,7 +2473,7 @@ export function NotificationChannelsPanel({
                     —{' '}
                     <button
                       type="button"
-                      onClick={() => setWebhookEditorTab('settings')}
+                      onClick={() => handleWebhookTabChange('settings')}
                       className="font-semibold text-indigo-700 hover:underline focus-ring-visible rounded-xs"
                     >
                       Settings &amp; Headers
@@ -2296,63 +2485,14 @@ export function NotificationChannelsPanel({
                   variant="segmented"
                   tabs={GENERIC_WEBHOOK_TABS}
                   activeTab={webhookEditorTab}
-                  onTabChange={setWebhookEditorTab}
+                  onTabChange={handleWebhookTabChange}
                   ariaLabel="Generic HTTPS webhook configuration"
                   tabListClassName="grid w-full grid-cols-2 rounded-xl border border-slate-200 bg-slate-100/90 p-1"
                   panelClassName="space-y-4 pt-1"
                   renderPanel={(activeTab) =>
                     activeTab === 'settings' ? (
                       <>
-                        <FormField
-                          id="notif-channel-url"
-                          label="Endpoint URL"
-                          labelClassName="block text-xs font-semibold text-slate-700"
-                          hint={
-                            isWebhookEndpointLocked ? (
-                              <>
-                                Endpoint URL requires <code className="font-mono">keys:manage</code>{' '}
-                                (Admin role) while a signing secret is bound.
-                              </>
-                            ) : (
-                              <>
-                                Must use <code className="font-mono">https://</code>. Loopback,
-                                link-local, metadata, and private IPs are blocked by server policy.
-                              </>
-                            )
-                          }
-                          error={fieldErrors.url}
-                          className="space-y-1.5"
-                        >
-                          {(controlProps) => (
-                            <div className="relative">
-                              <TextInput
-                                {...controlProps}
-                                type="url"
-                                disabled={isWebhookEndpointLocked}
-                                value={url}
-                                onChange={(ev) => {
-                                  setUrl(ev.target.value);
-                                  if (fieldErrors.url) {
-                                    setFieldErrors((prev) => ({ ...prev, url: undefined }));
-                                  }
-                                }}
-                                className={`w-full rounded-lg px-3 py-2 text-xs ${
-                                  isWebhookEndpointLocked
-                                    ? 'pr-8 bg-slate-100 text-slate-500 cursor-not-allowed'
-                                    : ''
-                                }`}
-                                placeholder="https://hooks.example.com/unbak-alerts"
-                                required
-                              />
-                              {isWebhookEndpointLocked && (
-                                <Lock
-                                  className="pointer-events-none absolute right-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500"
-                                  aria-hidden="true"
-                                />
-                              )}
-                            </div>
-                          )}
-                        </FormField>
+                        {renderWebhookEndpointUrlField('https://hooks.example.com/unbak-alerts')}
 
                         {canReadKeys ? (
                           <div className="space-y-1.5">
@@ -2507,23 +2647,37 @@ export function NotificationChannelsPanel({
                             <div className="space-y-2">
                               {customHeaders.map((headerRow, idx) => {
                                 const rowErr = headerRowErrors[headerRow.id];
+                                const rowErrorId = `notif-header-error-${headerRow.id}`;
                                 const trimmedRowSecret = headerRow.secretId.trim();
                                 const rowSecretInList =
                                   trimmedRowSecret === '' ||
                                   webhookSigningSecrets.some((sec) => sec.id === trimmedRowSecret);
+                                const legacyRowSecret = !rowSecretInList
+                                  ? secrets.find((sec) => sec.id === trimmedRowSecret)
+                                  : undefined;
+                                const isHeaderRowSecretLocked =
+                                  isWebhookSecretLocked && headerRow.mode === 'secret';
                                 return (
                                   <div
                                     key={headerRow.id}
                                     className={`rounded-xl border p-2.5 space-y-2 ${
                                       rowErr
                                         ? 'border-rose-300 bg-rose-50/40'
-                                        : 'border-slate-200 bg-slate-50/60'
+                                        : isHeaderRowSecretLocked
+                                          ? 'border-slate-200 bg-slate-100/70'
+                                          : 'border-slate-200 bg-slate-50/60'
                                     }`}
                                   >
                                     <div className="flex items-center gap-2">
                                       <TextInput
-                                        id={`notif-header-name-${headerRow.id}`}
+                                        ref={webhookRowFocusHandoff.register(`hdr:${headerRow.id}`)}
+                                        id={customHeaderFieldId(headerRow.id, 'name')}
                                         aria-label={`Custom header ${idx + 1} name`}
+                                        disabled={isHeaderRowSecretLocked}
+                                        invalid={rowErr?.field === 'name'}
+                                        aria-describedby={
+                                          rowErr?.field === 'name' ? rowErrorId : undefined
+                                        }
                                         value={headerRow.name}
                                         onChange={(ev) =>
                                           updateCustomHeaderRow(headerRow.id, {
@@ -2531,26 +2685,44 @@ export function NotificationChannelsPanel({
                                           })
                                         }
                                         placeholder="Header name (e.g. Authorization)"
-                                        className="min-w-0 flex-1 rounded-lg px-2.5 py-1.5 text-xs font-mono"
+                                        className={`min-w-0 flex-1 rounded-lg px-2.5 py-1.5 text-xs font-mono ${
+                                          isHeaderRowSecretLocked ? 'cursor-not-allowed' : ''
+                                        }`}
                                       />
                                       <Select
                                         aria-label={`Custom header ${idx + 1} value source`}
+                                        disabled={isHeaderRowSecretLocked}
                                         value={headerRow.mode}
-                                        onChange={(ev) =>
+                                        onChange={(ev) => {
+                                          const nextMode =
+                                            ev.target.value === 'secret' ? 'secret' : 'plain';
+                                          if (isWebhookSecretLocked && nextMode === 'secret') {
+                                            return;
+                                          }
                                           updateCustomHeaderRow(headerRow.id, {
-                                            mode: ev.target.value as 'plain' | 'secret',
-                                          })
-                                        }
-                                        className="w-24 shrink-0 rounded-lg px-2 py-1.5 text-xs"
+                                            mode: nextMode,
+                                          });
+                                        }}
+                                        className={`w-24 shrink-0 rounded-lg px-2 py-1.5 text-xs ${
+                                          isHeaderRowSecretLocked ? 'cursor-not-allowed' : ''
+                                        }`}
                                       >
                                         <option value="plain">Plain</option>
-                                        <option value="secret">Secret</option>
+                                        <option value="secret" disabled={isWebhookSecretLocked}>
+                                          Secret
+                                        </option>
                                       </Select>
                                       <button
                                         type="button"
+                                        disabled={isHeaderRowSecretLocked}
                                         aria-label={`Remove header ${headerRow.name.trim() || idx + 1}`}
+                                        title={
+                                          isHeaderRowSecretLocked
+                                            ? 'Modifying secret-backed headers requires keys:manage (Admin role)'
+                                            : undefined
+                                        }
                                         onClick={() => removeCustomHeaderRow(headerRow.id)}
-                                        className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-outline bg-white text-slate-600 hover:bg-slate-100 hover:text-rose-700 focus-ring-visible"
+                                        className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-outline bg-white text-slate-600 hover:bg-slate-100 hover:text-rose-700 disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-white disabled:hover:text-slate-600 focus-ring-visible"
                                       >
                                         <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                                       </button>
@@ -2558,7 +2730,12 @@ export function NotificationChannelsPanel({
 
                                     {headerRow.mode === 'plain' ? (
                                       <TextInput
+                                        id={customHeaderFieldId(headerRow.id, 'value')}
                                         aria-label={`Custom header ${idx + 1} value`}
+                                        invalid={rowErr?.field === 'value'}
+                                        aria-describedby={
+                                          rowErr?.field === 'value' ? rowErrorId : undefined
+                                        }
                                         value={headerRow.value}
                                         onChange={(ev) =>
                                           updateCustomHeaderRow(headerRow.id, {
@@ -2570,9 +2747,15 @@ export function NotificationChannelsPanel({
                                       />
                                     ) : (
                                       <div className="space-y-1.5">
-                                        <div className="flex flex-wrap items-center gap-2">
+                                        <div className="flex flex-wrap items-start gap-2">
                                           <TextInput
+                                            id={customHeaderFieldId(headerRow.id, 'prefix')}
                                             aria-label={`Custom header ${idx + 1} value prefix`}
+                                            disabled={isHeaderRowSecretLocked}
+                                            invalid={rowErr?.field === 'prefix'}
+                                            aria-describedby={
+                                              rowErr?.field === 'prefix' ? rowErrorId : undefined
+                                            }
                                             value={headerRow.valuePrefix}
                                             onChange={(ev) =>
                                               updateCustomHeaderRow(headerRow.id, {
@@ -2580,36 +2763,92 @@ export function NotificationChannelsPanel({
                                               })
                                             }
                                             placeholder="Prefix (e.g. Bearer )"
-                                            className="w-36 shrink-0 rounded-lg px-2.5 py-1.5 text-xs font-mono"
+                                            className={`w-36 shrink-0 rounded-lg px-2.5 py-1.5 text-xs font-mono ${
+                                              isHeaderRowSecretLocked ? 'cursor-not-allowed' : ''
+                                            }`}
                                           />
                                           {canReadKeys ? (
-                                            <Select
-                                              aria-label={`Custom header ${idx + 1} secret`}
-                                              value={headerRow.secretId}
-                                              onChange={(ev) =>
-                                                updateCustomHeaderRow(headerRow.id, {
-                                                  secretId: ev.target.value,
-                                                })
-                                              }
-                                              className="min-w-0 flex-1 rounded-lg px-2.5 py-1.5 text-xs"
-                                            >
-                                              <option value="">
-                                                Select webhook_signing secret…
-                                              </option>
-                                              {webhookSigningSecrets.map((sec) => (
-                                                <option key={sec.id} value={sec.id}>
-                                                  {sec.name} (v{sec.version})
+                                            <div className="min-w-0 flex-1">
+                                              <QueryBackedSelect
+                                                id={customHeaderFieldId(headerRow.id, 'secret')}
+                                                aria-label={`Custom header ${idx + 1} secret`}
+                                                isLoading={keysQuery.isLoading}
+                                                error={keysQuery.error}
+                                                isFetching={keysQuery.isFetching}
+                                                onRetry={() => void keysQuery.refetch()}
+                                                loadingLabel="Loading webhook secrets…"
+                                                errorTitle="Could not load webhook secrets"
+                                                disabled={isHeaderRowSecretLocked}
+                                                invalid={rowErr?.field === 'secret'}
+                                                aria-describedby={
+                                                  rowErr?.field === 'secret' ? rowErrorId : undefined
+                                                }
+                                                fallbackContent={
+                                                  trimmedRowSecret !== '' ? (
+                                                    <TextInput
+                                                      id={customHeaderFieldId(headerRow.id, 'secret')}
+                                                      aria-label={`Custom header ${idx + 1} secret`}
+                                                      type="text"
+                                                      disabled={isHeaderRowSecretLocked}
+                                                      invalid={rowErr?.field === 'secret'}
+                                                      aria-describedby={
+                                                        rowErr?.field === 'secret'
+                                                          ? rowErrorId
+                                                          : undefined
+                                                      }
+                                                      value={headerRow.secretId}
+                                                      onChange={(ev) =>
+                                                        updateCustomHeaderRow(headerRow.id, {
+                                                          secretId: ev.target.value,
+                                                        })
+                                                      }
+                                                      placeholder="webhook_signing secret UUID"
+                                                      className={`w-full rounded-lg px-2.5 py-1.5 text-xs font-mono ${
+                                                        isHeaderRowSecretLocked
+                                                          ? 'bg-slate-100 text-slate-500 cursor-not-allowed'
+                                                          : ''
+                                                      }`}
+                                                    />
+                                                  ) : undefined
+                                                }
+                                                value={headerRow.secretId}
+                                                onChange={(ev) =>
+                                                  updateCustomHeaderRow(headerRow.id, {
+                                                    secretId: ev.target.value,
+                                                  })
+                                                }
+                                                className={`w-full rounded-lg px-2.5 py-1.5 text-xs ${
+                                                  isHeaderRowSecretLocked
+                                                    ? 'bg-slate-100 text-slate-500 cursor-not-allowed'
+                                                    : ''
+                                                }`}
+                                              >
+                                                <option value="">
+                                                  Select webhook_signing secret…
                                                 </option>
-                                              ))}
-                                              {!rowSecretInList && (
-                                                <option value={trimmedRowSecret}>
-                                                  {trimmedRowSecret}
-                                                </option>
-                                              )}
-                                            </Select>
+                                                {webhookSigningSecrets.map((sec) => (
+                                                  <option key={sec.id} value={sec.id}>
+                                                    {sec.name} (v{sec.version})
+                                                  </option>
+                                                ))}
+                                                {!rowSecretInList && (
+                                                  <option value={trimmedRowSecret}>
+                                                    {legacyRowSecret
+                                                      ? `${legacyRowSecret.name} (${legacyRowSecret.purpose})`
+                                                      : trimmedRowSecret}
+                                                  </option>
+                                                )}
+                                              </QueryBackedSelect>
+                                            </div>
                                           ) : (
                                             <TextInput
+                                              id={customHeaderFieldId(headerRow.id, 'secret')}
                                               aria-label={`Custom header ${idx + 1} secret ID`}
+                                              disabled={isHeaderRowSecretLocked}
+                                              invalid={rowErr?.field === 'secret'}
+                                              aria-describedby={
+                                                rowErr?.field === 'secret' ? rowErrorId : undefined
+                                              }
                                               value={headerRow.secretId}
                                               onChange={(ev) =>
                                                 updateCustomHeaderRow(headerRow.id, {
@@ -2617,10 +2856,21 @@ export function NotificationChannelsPanel({
                                                 })
                                               }
                                               placeholder="webhook_signing secret UUID"
-                                              className="min-w-0 flex-1 rounded-lg px-2.5 py-1.5 text-xs font-mono"
+                                              className={`min-w-0 flex-1 rounded-lg px-2.5 py-1.5 text-xs font-mono ${
+                                                isHeaderRowSecretLocked
+                                                  ? 'bg-slate-100 text-slate-500 cursor-not-allowed'
+                                                  : ''
+                                              }`}
                                             />
                                           )}
                                         </div>
+                                        {isHeaderRowSecretLocked && (
+                                          <p className="text-[11px] text-slate-500">
+                                            Modifying secret-backed headers requires{' '}
+                                            <code className="font-mono">keys:manage</code> (Admin
+                                            role).
+                                          </p>
+                                        )}
                                         {canManageKeys && (
                                           <div className="flex justify-end">
                                             <button
@@ -2640,14 +2890,11 @@ export function NotificationChannelsPanel({
                                       </div>
                                     )}
 
-                                    {rowErr && (
-                                      <p
-                                        role="alert"
-                                        className="text-[11px] font-medium text-rose-700"
-                                      >
-                                        {rowErr}
-                                      </p>
-                                    )}
+                                    <FieldError
+                                      id={rowErrorId}
+                                      error={rowErr?.message}
+                                      className="mt-0 text-[11px]"
+                                    />
                                   </div>
                                 );
                               })}
@@ -2655,6 +2902,7 @@ export function NotificationChannelsPanel({
                           )}
 
                           <OutlinedButton
+                            ref={webhookRowFocusHandoff.register('hdr:add')}
                             onClick={addCustomHeaderRow}
                             disabled={customHeaders.length >= MAX_CUSTOM_HEADERS}
                             className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold disabled:cursor-not-allowed"
@@ -2686,7 +2934,14 @@ export function NotificationChannelsPanel({
                             <button
                               type="button"
                               aria-pressed={payloadMode === 'default'}
-                              onClick={() => setPayloadMode('default')}
+                              onClick={() => {
+                                setPayloadMode('default');
+                                setFieldErrors((prev) =>
+                                  prev.payloadProperties
+                                    ? { ...prev, payloadProperties: undefined }
+                                    : prev,
+                                );
+                              }}
                               className={`rounded-md px-3 py-1 text-xs font-semibold transition-colors focus-ring-visible ${
                                 payloadMode === 'default'
                                   ? 'bg-white text-slate-900 shadow-xs ring-1 ring-slate-200/80'
@@ -2745,12 +3000,16 @@ export function NotificationChannelsPanel({
                             <div className="space-y-2">
                               {payloadProperties.map((propRow, idx) => {
                                 const rowErr = propertyRowErrors[propRow.id];
+                                const rowErrorId = `notif-prop-error-${propRow.id}`;
                                 return (
                                   <div key={propRow.id} className="space-y-1">
                                     <div className="flex items-center gap-2">
                                       <TextInput
+                                        ref={webhookRowFocusHandoff.register(`prop:${propRow.id}`)}
                                         id={`notif-prop-key-${propRow.id}`}
                                         aria-label={`Property ${idx + 1} JSON key`}
+                                        invalid={Boolean(rowErr)}
+                                        aria-describedby={rowErr ? rowErrorId : undefined}
                                         value={propRow.key}
                                         onChange={(ev) =>
                                           updatePayloadPropertyRow(propRow.id, {
@@ -2787,20 +3046,19 @@ export function NotificationChannelsPanel({
                                         <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                                       </button>
                                     </div>
-                                    {rowErr && (
-                                      <p
-                                        role="alert"
-                                        className="text-[11px] font-medium text-rose-700"
-                                      >
-                                        {rowErr}
-                                      </p>
-                                    )}
+                                    <FieldError
+                                      id={rowErrorId}
+                                      error={rowErr}
+                                      className="mt-0 text-[11px]"
+                                    />
                                   </div>
                                 );
                               })}
                             </div>
 
                             <OutlinedButton
+                              ref={webhookRowFocusHandoff.register('prop:add')}
+                              id="notif-add-payload-property"
                               onClick={() => addPayloadPropertyRow()}
                               disabled={payloadProperties.length >= MAX_PAYLOAD_PROPERTIES}
                               className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold disabled:cursor-not-allowed"
@@ -2808,6 +3066,11 @@ export function NotificationChannelsPanel({
                               <Plus className="h-3.5 w-3.5" aria-hidden="true" />
                               Add property
                             </OutlinedButton>
+                            {fieldErrors.payloadProperties && (
+                              <p role="alert" className="text-[11px] font-medium text-rose-700">
+                                {fieldErrors.payloadProperties}
+                              </p>
+                            )}
 
                             {/* Available event variables */}
                             <div className="space-y-2 pt-1">
@@ -2862,47 +3125,74 @@ export function NotificationChannelsPanel({
                                   </div>
                                 )}
                               </InlineDisclosure>
+                              <div
+                                role="status"
+                                aria-live="polite"
+                                aria-atomic="true"
+                                data-testid="webhook-variable-chip-status"
+                                className={
+                                  variableChipStatus
+                                    ? 'text-[11px] font-medium text-slate-700'
+                                    : 'sr-only'
+                                }
+                              >
+                                {variableChipStatus}
+                              </div>
                             </div>
                           </div>
                         )}
 
                         {/* Collapsible Live JSON preview */}
-                        <div className="rounded-xl border border-slate-200 bg-slate-50/70 overflow-hidden">
-                          <button
-                            type="button"
-                            aria-expanded={showLiveJsonPreview}
-                            onClick={() => setShowLiveJsonPreview((prev) => !prev)}
-                            className="flex w-full items-center justify-between gap-2 px-3 py-2.5 text-left text-xs font-semibold text-slate-800 hover:bg-slate-100/80 focus-ring-visible"
-                          >
-                            <span className="inline-flex items-center gap-1.5">
-                              <Code2 className="h-3.5 w-3.5 text-slate-600" aria-hidden="true" />
-                              Live JSON preview
-                            </span>
-                            {showLiveJsonPreview ? (
-                              <ChevronDown
-                                className="h-3.5 w-3.5 text-slate-500"
-                                aria-hidden="true"
-                              />
-                            ) : (
-                              <ChevronRight
-                                className="h-3.5 w-3.5 text-slate-500"
-                                aria-hidden="true"
-                              />
-                            )}
-                          </button>
-                          {showLiveJsonPreview && (
-                            <div className="border-t border-slate-200 bg-white">
-                              <ScrollableRegion axis="x" ariaLabel="Live JSON payload preview">
-                                <pre
-                                  data-testid="webhook-live-json-preview"
-                                  className="p-3 font-mono text-[11px] leading-relaxed text-slate-800"
+                        <InlineDisclosure
+                          open={showLiveJsonPreview}
+                          onOpenChange={setShowLiveJsonPreview}
+                          focusFirstOnOpen={false}
+                        >
+                          {(disclosure) => (
+                            <div className="rounded-xl border border-slate-200 bg-slate-50/70 overflow-hidden">
+                              <button
+                                {...disclosure.triggerProps}
+                                type="button"
+                                onClick={disclosure.toggle}
+                                className="flex w-full items-center justify-between gap-2 px-3 py-2.5 text-left text-xs font-semibold text-slate-800 hover:bg-slate-100/80 focus-ring-visible"
+                              >
+                                <span className="inline-flex items-center gap-1.5">
+                                  <Code2
+                                    className="h-3.5 w-3.5 text-slate-600"
+                                    aria-hidden="true"
+                                  />
+                                  Live JSON preview
+                                </span>
+                                {disclosure.open ? (
+                                  <ChevronDown
+                                    className="h-3.5 w-3.5 text-slate-500"
+                                    aria-hidden="true"
+                                  />
+                                ) : (
+                                  <ChevronRight
+                                    className="h-3.5 w-3.5 text-slate-500"
+                                    aria-hidden="true"
+                                  />
+                                )}
+                              </button>
+                              {disclosure.open && (
+                                <div
+                                  {...disclosure.panelProps}
+                                  className="border-t border-slate-200 bg-white"
                                 >
-                                  {liveJsonPreview}
-                                </pre>
-                              </ScrollableRegion>
+                                  <ScrollableRegion axis="x" ariaLabel="Live JSON payload preview">
+                                    <pre
+                                      data-testid="webhook-live-json-preview"
+                                      className="p-3 font-mono text-[11px] leading-relaxed text-slate-800"
+                                    >
+                                      {liveJsonPreview}
+                                    </pre>
+                                  </ScrollableRegion>
+                                </div>
+                              )}
                             </div>
                           )}
-                        </div>
+                        </InlineDisclosure>
                       </div>
                     )
                   }
@@ -2990,60 +3280,11 @@ export function NotificationChannelsPanel({
                 )}
               </div>
             ) : (
-              <FormField
-                id="notif-channel-url"
-                label="Endpoint URL"
-                labelClassName="block text-xs font-semibold text-slate-700"
-                hint={
-                  isWebhookEndpointLocked ? (
-                    <>
-                      Endpoint URL requires <code className="font-mono">keys:manage</code> (Admin
-                      role) while a signing secret is bound.
-                    </>
-                  ) : (
-                    <>
-                      Must use <code className="font-mono">https://</code>. Loopback, link-local,
-                      metadata, and private IPs are blocked by server policy.
-                    </>
-                  )
-                }
-                error={fieldErrors.url}
-                className="space-y-1.5"
-              >
-                {(controlProps) => (
-                  <div className="relative">
-                    <TextInput
-                      {...controlProps}
-                      type="url"
-                      disabled={isWebhookEndpointLocked}
-                      value={url}
-                      onChange={(ev) => {
-                        setUrl(ev.target.value);
-                        if (fieldErrors.url) {
-                          setFieldErrors((prev) => ({ ...prev, url: undefined }));
-                        }
-                      }}
-                      className={`w-full rounded-lg px-3 py-2 text-xs ${
-                        isWebhookEndpointLocked
-                          ? 'pr-8 bg-slate-100 text-slate-500 cursor-not-allowed'
-                          : ''
-                      }`}
-                      placeholder={
-                        kind === 'slack_webhook'
-                          ? 'https://hooks.slack.com/services/T000/B000/XXX'
-                          : 'https://hooks.example.com/unbak-alerts'
-                      }
-                      required
-                    />
-                    {isWebhookEndpointLocked && (
-                      <Lock
-                        className="pointer-events-none absolute right-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500"
-                        aria-hidden="true"
-                      />
-                    )}
-                  </div>
-                )}
-              </FormField>
+              renderWebhookEndpointUrlField(
+                kind === 'slack_webhook'
+                  ? 'https://hooks.slack.com/services/T000/B000/XXX'
+                  : 'https://hooks.example.com/unbak-alerts',
+              )
             )}
 
             {(kind !== 'generic_webhook' || webhookEditorTab === 'settings') && (
@@ -3061,57 +3302,32 @@ export function NotificationChannelsPanel({
                         : 'border-slate-200'
                     }`}
                   >
-                    {PRIMARY_EVENT_OPTIONS.map((opt) => {
-                      const inputId = `notif-event-${opt.kind}`;
-                      return (
-                        <div key={opt.kind} className="flex items-start gap-2.5 select-none">
-                          <Checkbox
-                            id={inputId}
-                            checked={selectedEvents.includes(opt.kind)}
-                            onChange={() => toggleEvent(opt.kind)}
-                            className="mt-0.5"
-                          />
-                          <label htmlFor={inputId} className="min-w-0 cursor-pointer">
-                            <span className="block text-xs font-medium text-slate-900">
-                              {opt.label}
-                            </span>
-                            <span className="block text-[11px] text-slate-500">
-                              {opt.description}
-                            </span>
-                          </label>
-                        </div>
-                      );
-                    })}
+                    {PRIMARY_EVENT_OPTIONS.map((opt) => (
+                      <OptionCheckboxItem
+                        key={opt.kind}
+                        id={`notif-event-${opt.kind}`}
+                        label={opt.label}
+                        description={opt.description}
+                        checked={selectedEvents.includes(opt.kind)}
+                        onChange={() => toggleEvent(opt.kind)}
+                      />
+                    ))}
 
                     <InlineDisclosure open={showMoreEvents} onOpenChange={setShowMoreEvents}>
                       {(disclosure) => (
                         <>
                           {disclosure.open && (
                             <div {...disclosure.panelProps} className="space-y-2">
-                              {ADDITIONAL_EVENT_OPTIONS.map((opt) => {
-                                const inputId = `notif-event-${opt.kind}`;
-                                return (
-                                  <div
-                                    key={opt.kind}
-                                    className="flex items-start gap-2.5 select-none"
-                                  >
-                                    <Checkbox
-                                      id={inputId}
-                                      checked={selectedEvents.includes(opt.kind)}
-                                      onChange={() => toggleEvent(opt.kind)}
-                                      className="mt-0.5"
-                                    />
-                                    <label htmlFor={inputId} className="min-w-0 cursor-pointer">
-                                      <span className="block text-xs font-medium text-slate-900">
-                                        {opt.label}
-                                      </span>
-                                      <span className="block text-[11px] text-slate-500">
-                                        {opt.description}
-                                      </span>
-                                    </label>
-                                  </div>
-                                );
-                              })}
+                              {ADDITIONAL_EVENT_OPTIONS.map((opt) => (
+                                <OptionCheckboxItem
+                                  key={opt.kind}
+                                  id={`notif-event-${opt.kind}`}
+                                  label={opt.label}
+                                  description={opt.description}
+                                  checked={selectedEvents.includes(opt.kind)}
+                                  onChange={() => toggleEvent(opt.kind)}
+                                />
+                              ))}
                             </div>
                           )}
 
@@ -3135,27 +3351,16 @@ export function NotificationChannelsPanel({
                     Environments (optional)
                   </legend>
                   <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50/60 p-3">
-                    {ENVIRONMENT_OPTIONS.map((opt) => {
-                      const inputId = `notif-env-${opt.value}`;
-                      return (
-                        <div key={opt.value} className="flex items-start gap-2.5 select-none">
-                          <Checkbox
-                            id={inputId}
-                            checked={selectedEnvironments.includes(opt.value)}
-                            onChange={() => toggleEnvironment(opt.value)}
-                            className="mt-0.5"
-                          />
-                          <label htmlFor={inputId} className="min-w-0 cursor-pointer">
-                            <span className="block text-xs font-medium text-slate-900">
-                              {opt.label}
-                            </span>
-                            <span className="block text-[11px] text-slate-500">
-                              {opt.description}
-                            </span>
-                          </label>
-                        </div>
-                      );
-                    })}
+                    {ENVIRONMENT_OPTIONS.map((opt) => (
+                      <OptionCheckboxItem
+                        key={opt.value}
+                        id={`notif-env-${opt.value}`}
+                        label={opt.label}
+                        description={opt.description}
+                        checked={selectedEnvironments.includes(opt.value)}
+                        onChange={() => toggleEnvironment(opt.value)}
+                      />
+                    ))}
                   </div>
                   <p className="text-[11px] text-slate-500">
                     Leave unchecked to deliver matching events across all environments.
@@ -3992,7 +4197,7 @@ export function NotificationChannelsPanel({
         allowedPurposes={
           createSecretTarget === 'smtp'
             ? ['smtp_credential']
-            : createSecretTarget === 'webhook'
+            : createSecretTarget !== null
               ? ['webhook_signing']
               : undefined
         }

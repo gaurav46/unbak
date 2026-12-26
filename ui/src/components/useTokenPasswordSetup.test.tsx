@@ -4,7 +4,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { PqcChallengedEnvelope } from '../lib/pqcCommon';
 
 const mockUsePqcKeys = vi.fn<
-  (options?: { retry?: boolean | number }) => {
+  (options?: { retry?: boolean | number; refetchOnWindowFocus?: boolean }) => {
     data?: {
       credential_kem?: {
         key_id: string;
@@ -12,6 +12,20 @@ const mockUsePqcKeys = vi.fn<
         public_key_b64: string;
       };
     };
+    isError?: boolean;
+    error?: unknown;
+    isFetching?: boolean;
+    dataUpdatedAt?: number;
+    refetch?: () => Promise<{
+      isError?: boolean;
+      data?: {
+        credential_kem?: {
+          key_id: string;
+          algorithm: string;
+          public_key_b64: string;
+        };
+      };
+    }>;
   }
 >();
 const mockIsWebCryptoAvailable = vi.fn<() => boolean>();
@@ -321,5 +335,99 @@ describe('useTokenPasswordSetup', () => {
 
     expect(result.current.submitError).toBe('Unable to activate account.');
     expect(result.current.pending).toBe(false);
+  });
+
+  it('refetches both PQC keys and failed token validation from onRetryValidation and onRetryPqcKeys', async () => {
+    const pqcRefetch = vi.fn().mockResolvedValue({
+      isError: false,
+      data: {
+        credential_kem: {
+          key_id: 'kem-key-1',
+          algorithm: 'ML-KEM-768',
+          public_key_b64: 'cHVi',
+        },
+      },
+    });
+    const onRefetchToken = vi.fn().mockResolvedValue(undefined);
+    mockUsePqcKeys.mockReturnValue({
+      data: undefined,
+      isError: true,
+      error: new Error('offline'),
+      isFetching: false,
+      dataUpdatedAt: 0,
+      refetch: pqcRefetch,
+    });
+
+    const { result } = renderHook(() =>
+      useTokenPasswordSetup(
+        defaultOptions({
+          isTokenReady: false,
+          hasTransientTokenError: true,
+          onRefetchToken,
+        }),
+      ),
+    );
+
+    await act(async () => {
+      await result.current.onRetryValidation();
+    });
+    expect(pqcRefetch).toHaveBeenCalledTimes(1);
+    expect(onRefetchToken).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      await result.current.onRetryPqcKeys();
+    });
+    expect(pqcRefetch).toHaveBeenCalledTimes(2);
+    expect(onRefetchToken).toHaveBeenCalledTimes(2);
+  });
+
+  it('re-validates a transiently failed token query when PQC keys recover on window focus', () => {
+    const onRefetchToken = vi.fn().mockResolvedValue(undefined);
+    mockUsePqcKeys.mockReturnValue({
+      data: undefined,
+      isError: true,
+      error: new Error('offline'),
+      isFetching: false,
+      dataUpdatedAt: 0,
+      refetch: vi.fn(),
+    });
+
+    const { rerender } = renderHook(
+      (props: UseTokenPasswordSetupOptions) => useTokenPasswordSetup(props),
+      {
+        initialProps: defaultOptions({
+          isTokenReady: false,
+          hasTransientTokenError: true,
+          onRefetchToken,
+        }),
+      },
+    );
+
+    expect(onRefetchToken).not.toHaveBeenCalled();
+
+    mockUsePqcKeys.mockReturnValue({
+      data: {
+        credential_kem: {
+          key_id: 'kem-key-1',
+          algorithm: 'ML-KEM-768',
+          public_key_b64: 'cHVi',
+        },
+      },
+      isError: false,
+      error: null,
+      isFetching: false,
+      dataUpdatedAt: 1000,
+      refetch: vi.fn(),
+    });
+
+    rerender(
+      defaultOptions({
+        isTokenReady: false,
+        hasTransientTokenError: true,
+        onRefetchToken,
+      }),
+    );
+
+    expect(onRefetchToken).toHaveBeenCalledTimes(1);
   });
 });

@@ -1,4 +1,4 @@
-import { render, screen } from '@testing-library/react';
+import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { CheckCircle2 } from 'lucide-react';
 import { describe, expect, it, vi } from 'vitest';
@@ -158,5 +158,150 @@ describe('TokenPasswordSetupScreen', () => {
 
     await user.click(screen.getByRole('button', { name: 'Activate account & sign in' }));
     expect(onSubmit).toHaveBeenCalledTimes(1);
+  });
+
+  it('restores focus to the New password input and announces readiness when offline Retry recovers', async () => {
+    const user = userEvent.setup();
+    const onRetryPqcKeys = vi.fn();
+    const { props, rerender } = renderScreen({
+      hasKemKey: false,
+      isOffline: true,
+      offlineError: new Error('Cannot reach unbak-server to fetch the encryption key.'),
+      onRetryPqcKeys,
+      canSubmit: false,
+    });
+
+    const securityRegion = screen.getByRole('region', { name: 'Activation security status' });
+    expect(within(securityRegion).getByRole('alert')).toHaveTextContent(/server unreachable/i);
+
+    await user.click(within(securityRegion).getByRole('button', { name: /^retry$/i }));
+    expect(onRetryPqcKeys).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <ThemeProvider>
+        <TokenPasswordSetupScreen
+          {...props}
+          hasKemKey={true}
+          isOffline={false}
+          offlineError={null}
+          canSubmit={true}
+        />
+      </ThemeProvider>,
+    );
+
+    const status = within(securityRegion).getByRole('status');
+    expect(status).toHaveAttribute('aria-live', 'polite');
+    expect(status).toHaveAttribute('aria-atomic', 'true');
+    expect(status).toHaveTextContent(
+      'Password encrypted with ML-KEM-768 before leaving your browser.',
+    );
+    expect(document.activeElement).not.toBe(document.body);
+    expect(screen.getByLabelText('New password')).toHaveFocus();
+  });
+
+  it('falls back focus to main when offline Retry recovers while the password form is not rendered', async () => {
+    const user = userEvent.setup();
+    const onRetryPqcKeys = vi.fn();
+    const { props, rerender } = renderScreen({
+      isInvalid: true,
+      hasKemKey: false,
+      isOffline: true,
+      offlineError: new Error('Cannot reach unbak-server to fetch the encryption key.'),
+      onRetryPqcKeys,
+      canSubmit: false,
+    });
+
+    const main = screen.getByRole('main');
+    expect(main).toHaveAttribute('tabindex', '-1');
+
+    const securityRegion = screen.getByRole('region', { name: 'Activation security status' });
+    await user.click(within(securityRegion).getByRole('button', { name: /^retry$/i }));
+    expect(onRetryPqcKeys).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <ThemeProvider>
+        <TokenPasswordSetupScreen
+          {...props}
+          isInvalid={true}
+          hasKemKey={true}
+          isOffline={false}
+          offlineError={null}
+          canSubmit={false}
+        />
+      </ThemeProvider>,
+    );
+
+    expect(document.activeElement).not.toBe(document.body);
+    expect(main).toHaveFocus();
+  });
+
+  it('renders the amber transient-error recovery card with Try again and preserves history on Return to sign in', async () => {
+    const user = userEvent.setup();
+    const onRetryValidation = vi.fn();
+    const onBackToSignIn = vi.fn();
+
+    const { rerender, props } = renderScreen({
+      isTransientError: true,
+      transientErrorAriaLabel: 'Invitation verification temporarily unavailable',
+      transientErrorHeading: 'Unable to verify invitation link',
+      transientErrorMessage:
+        'We could not reach unbak-server to check your link. Your invitation may still be valid. Try again once the server is available.',
+      isRetryingValidation: false,
+      onRetryValidation,
+      onBackToSignIn,
+    });
+
+    const alert = screen.getByRole('alert', {
+      name: 'Invitation verification temporarily unavailable',
+    });
+    expect(alert).toHaveClass('border-amber-300');
+    expect(
+      screen.getByRole('heading', { name: 'Unable to verify invitation link' }),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/your invitation may still be valid/i)).toBeInTheDocument();
+    expect(screen.queryByText(/no longer valid/i)).toBeNull();
+
+    await user.click(screen.getByRole('button', { name: 'Try again' }));
+    expect(onRetryValidation).toHaveBeenCalledTimes(1);
+
+    await user.click(screen.getByRole('button', { name: 'Return to sign in' }));
+    expect(onBackToSignIn).toHaveBeenCalledWith({ preserveHistory: true });
+
+    rerender(
+      <ThemeProvider>
+        <TokenPasswordSetupScreen {...props} isRetryingValidation={true} />
+      </ThemeProvider>,
+    );
+    expect(screen.getByRole('button', { name: /retrying…/i })).toBeDisabled();
+  });
+
+  it('focuses the transient-error heading when transitioning from loading and the invalid heading when transitioning to invalid', () => {
+    const { rerender, props } = renderScreen({ isLoading: true });
+
+    rerender(
+      <ThemeProvider>
+        <TokenPasswordSetupScreen
+          {...props}
+          isLoading={false}
+          isTransientError={true}
+          transientErrorHeading="Unable to verify invitation link"
+        />
+      </ThemeProvider>,
+    );
+    expect(screen.getByRole('heading', { name: 'Unable to verify invitation link' })).toHaveFocus();
+
+    rerender(
+      <ThemeProvider>
+        <TokenPasswordSetupScreen
+          {...props}
+          isLoading={false}
+          isTransientError={false}
+          isInvalid={true}
+        />
+      </ThemeProvider>,
+    );
+    expect(
+      screen.getByRole('heading', { name: 'Invitation link is no longer valid' }),
+    ).toHaveFocus();
   });
 });

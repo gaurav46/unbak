@@ -1,10 +1,8 @@
 import { useId, useRef, useState, type RefObject, type SubmitEvent } from 'react';
-import { AlertTriangle, KeyRound, Loader2, RefreshCw, X } from 'lucide-react';
+import { KeyRound, X } from 'lucide-react';
 import { ApiClientError, errorMessage } from '../api/client';
 import { useApiTokens } from '../api/hooks';
-import { usePqcKeys } from '../api/pqcKeys';
 import { useSession } from '../context/SessionContext';
-import { isWebCryptoAvailable, shortFingerprint } from '../lib/pqcCommon';
 import {
   ActionButton,
   Checkbox,
@@ -15,7 +13,7 @@ import {
   focusFieldById,
 } from './FormControls';
 import { ModalDialog } from './ModalDialog';
-import { SecureContextBanner } from './SecureContextBanner';
+import { PqcKeyStatusBanner, isServerDisconnectError, usePqcKeyStatus } from './PqcKeyStatusBanner';
 
 interface ChangePasswordSuccess {
   revokedSessions: number;
@@ -33,7 +31,6 @@ export interface ChangePasswordDialogProps {
 
 const MIN_PASSWORD_LEN = 8;
 const MAX_PASSWORD_LEN = 256;
-const OFFLINE_KEY_FETCH_MESSAGE = 'Cannot reach unbak-server to fetch the encryption key.';
 
 export function ChangePasswordDialog({
   open,
@@ -57,7 +54,6 @@ function ChangePasswordDialogContent({
   returnFocusRef,
 }: Omit<ChangePasswordDialogProps, 'open'>) {
   const { user, changePassword } = useSession();
-  const pqcKeysQuery = usePqcKeys({ refetchOnWindowFocus: true });
   const apiTokensQuery = useApiTokens();
   const titleId = useId();
   const currentInputRef = useRef<HTMLInputElement | null>(null);
@@ -69,12 +65,10 @@ function ChangePasswordDialogContent({
   const [submitted, setSubmitted] = useState(false);
   const [pending, setPending] = useState(false);
   const [serverError, setServerError] = useState<string | null>(null);
-  const [retrying, setRetrying] = useState(false);
 
-  const webCryptoAvailable = isWebCryptoAvailable();
-  const kemKey = pqcKeysQuery.data?.credential_kem;
-  const isOffline = pqcKeysQuery.isError;
-  const canSubmit = webCryptoAvailable && Boolean(kemKey) && !isOffline && !pending;
+  const pqcStatus = usePqcKeyStatus({ onRecovered: () => setServerError(null) });
+  const canSubmit =
+    pqcStatus.webCryptoAvailable && Boolean(pqcStatus.kemKey) && !pqcStatus.isOffline && !pending;
   const activeApiTokenCount = apiTokensQuery.data
     ? apiTokensQuery.data.filter((tok) => tok.status === 'active').length
     : undefined;
@@ -101,15 +95,6 @@ function ChangePasswordDialogContent({
   }
 
   const hasValidationErrors = Boolean(currentError || newPasswordError || confirmError);
-
-  const handleRetryKeys = async () => {
-    setRetrying(true);
-    try {
-      await pqcKeysQuery.refetch();
-    } finally {
-      setRetrying(false);
-    }
-  };
 
   const handleSubmit = async (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -155,11 +140,8 @@ function ChangePasswordDialogContent({
       } else {
         setServerError(errorMessage(err, 'Failed to update password.'));
       }
-      if (
-        err instanceof ApiClientError &&
-        (err.code === 'SERVER_UNREACHABLE' || err.code === 'NETWORK_ERROR')
-      ) {
-        void pqcKeysQuery.refetch();
+      if (isServerDisconnectError(err)) {
+        void pqcStatus.refetchAfterDisconnect(err);
       }
     }
   };
@@ -228,59 +210,21 @@ function ChangePasswordDialogContent({
         </div>
       }
     >
-      {!webCryptoAvailable ? (
-        <SecureContextBanner ariaLabel="Post-quantum transport status" />
-      ) : isOffline ? (
-        <section
-          aria-label="Post-quantum transport status"
-          className="flex items-center justify-between gap-3 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-900"
-        >
-          <div role="alert" className="flex items-start gap-2 min-w-0">
-            <AlertTriangle
-              className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-700"
-              aria-hidden="true"
-            />
-            <div className="min-w-0">
-              <div className="font-semibold text-rose-900">Server unreachable</div>
-              <div className="text-[11px] text-rose-700">{OFFLINE_KEY_FETCH_MESSAGE}</div>
-            </div>
-          </div>
-          <OutlinedButton
-            tone="danger"
-            disabled={retrying}
-            onClick={() => void handleRetryKeys()}
-            className="inline-flex shrink-0 items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium"
-          >
-            <RefreshCw className={`h-3 w-3 ${retrying ? 'animate-spin' : ''}`} aria-hidden="true" />
-            <span>{retrying ? 'Retrying…' : 'Retry'}</span>
-          </OutlinedButton>
-        </section>
-      ) : kemKey ? (
-        <section
-          aria-label="Post-quantum transport status"
-          className="flex items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-medium text-emerald-900"
-          title={`${kemKey.key_id} · ${shortFingerprint(kemKey.fingerprint_sha256)}`}
-        >
-          <KeyRound className="h-3.5 w-3.5 text-emerald-700 shrink-0" aria-hidden="true" />
-          <div className="min-w-0">
-            <div>ML-KEM-768 post-quantum encryption active</div>
-            <div className="truncate font-mono text-[11px] font-normal opacity-80">
-              {`${kemKey.key_id} · ${shortFingerprint(kemKey.fingerprint_sha256)}`}
-            </div>
-          </div>
-        </section>
-      ) : (
-        <section
-          aria-label="Post-quantum transport status"
-          className="flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-700"
-        >
-          <Loader2
-            className="h-3.5 w-3.5 animate-spin shrink-0 text-slate-500"
-            aria-hidden="true"
-          />
-          <span>Fetching NIST FIPS 203 public key…</span>
-        </section>
-      )}
+      <PqcKeyStatusBanner
+        ariaLabel="Post-quantum transport status"
+        webCryptoAvailable={pqcStatus.webCryptoAvailable}
+        isError={pqcStatus.isOffline}
+        error={pqcStatus.offlineError}
+        isRetrying={pqcStatus.isRetrying}
+        onRetry={() => void pqcStatus.handleRetry()}
+        kemKey={pqcStatus.kemKey}
+        readyLabel="ML-KEM-768 post-quantum encryption active"
+        loadingLabel="Fetching NIST FIPS 203 public key…"
+        showSecurityDetails
+        detailsId="change-password-security-details"
+        retryReturnFocusRef={currentInputRef}
+        fallbackToMainContent={false}
+      />
 
       <FormField
         id="change-password-current"
