@@ -9,6 +9,7 @@ import type {
   RoleRecord,
 } from '../../api/types';
 import {
+  ActionButton,
   Checkbox,
   FieldError,
   FormErrorSummary,
@@ -344,6 +345,8 @@ export interface PendingOverridePromptProps {
   pending: boolean;
   onApplyAndSave: () => void;
   onClearDraft: () => void;
+  /** Optional element to focus when the prompt unmounts after applying or clearing the draft; falls back to `#main-content`. */
+  restoreFocusTo?: RefObject<HTMLElement | null>;
 }
 
 export function PendingOverridePrompt({
@@ -352,7 +355,23 @@ export function PendingOverridePrompt({
   pending,
   onApplyAndSave,
   onClearDraft,
+  restoreFocusTo,
 }: PendingOverridePromptProps) {
+  const armFocusRestore = useDismissFocusRestore({
+    restoreOnUnmount: true,
+    returnFocusRef: restoreFocusTo,
+  });
+
+  const handleApplyAndSave = () => {
+    armFocusRestore();
+    onApplyAndSave();
+  };
+
+  const handleClearDraft = () => {
+    armFocusRestore();
+    onClearDraft();
+  };
+
   const symbol = draft.effect === 'grant' ? '+' : '−';
   const trimmedReason = draft.reason.trim();
   return (
@@ -383,17 +402,20 @@ export function PendingOverridePrompt({
         </div>
       </div>
       <div className="flex flex-wrap items-center gap-2 pl-6">
-        <button
+        <ActionButton
           type="button"
-          disabled={!canApply || pending}
-          onClick={onApplyAndSave}
-          className="inline-flex items-center rounded-full bg-indigo-600 px-3 py-1 text-xs font-semibold text-white hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50"
+          tone="primary"
+          pending={pending}
+          disabled={!canApply}
+          preserveFocusWhenPending
+          onClick={handleApplyAndSave}
+          className="rounded-full px-3 py-1 text-xs font-semibold"
         >
           Apply &amp; save
-        </button>
+        </ActionButton>
         <OutlinedButton
           disabled={pending}
-          onClick={onClearDraft}
+          onClick={handleClearDraft}
           className="rounded-full px-3 py-1 text-xs font-medium"
         >
           Clear draft
