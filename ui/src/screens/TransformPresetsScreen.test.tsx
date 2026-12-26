@@ -4,7 +4,11 @@ import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { describe, expect, it, vi } from 'vitest';
 import { API_BASE } from '../api/client';
-import type { TransformPresetRecord } from '../api/types';
+import type {
+  TransformPresetOccurrence,
+  TransformPresetRecord,
+  TransformPresetUsage,
+} from '../api/types';
 import { LiveAnnouncerProvider } from '../context/LiveAnnouncerContext';
 import { SessionProvider } from '../context/SessionContext';
 import { issueMockSession } from '../mocks/handlers';
@@ -761,5 +765,204 @@ describe('TransformPresetsScreen', () => {
     } finally {
       server.events.removeListener('request:start', onRequestStart);
     }
+  });
+
+  it('virtualizes large preset catalog and usage lists while preserving aria metadata, policy toggling, propagation, and navigation', async () => {
+    const user = userEvent.setup();
+    const totalPresets = 300;
+    const totalBaseline = 1000;
+    const totalOverrides = 500;
+    const totalPolicies = 200;
+
+    const presets: TransformPresetRecord[] = Array.from({ length: totalPresets }, (_, i) => ({
+      id: `00000000-0000-0000-0000-${String(i + 1).padStart(12, '0')}`,
+      name: `Synthetic Preset ${String(i + 1).padStart(3, '0')}`,
+      description: `Synthetic description for preset ${i + 1}`,
+      action: 'tokenize',
+      key_name: 'patient-token-key',
+      transform_params: { format_preserving: false },
+      built_in: false,
+      created_by: 'u-steward',
+      updated_by: 'u-steward',
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:00:00Z',
+    }));
+
+    const occurrences: TransformPresetOccurrence[] = [];
+    for (let i = 0; i < totalBaseline; i += 1) {
+      const polIdx = i % totalPolicies;
+      occurrences.push({
+        policy_id: `pol-${polIdx}`,
+        policy_name: `Synthetic Policy ${String(polIdx + 1).padStart(3, '0')}`,
+        policy_version: 2,
+        policy_version_state: 'approved',
+        schema: 'dbo',
+        table: `table_${i % 25}`,
+        column: `base_col_${i}`,
+        is_row_override: false,
+        row_rule_when: null,
+        is_override: false,
+        action: 'tokenize',
+        key_name: 'patient-token-key',
+        transform_params: { format_preserving: false },
+      });
+    }
+    for (let i = 0; i < totalOverrides; i += 1) {
+      const polIdx = i % totalPolicies;
+      occurrences.push({
+        policy_id: `pol-${polIdx}`,
+        policy_name: `Synthetic Policy ${String(polIdx + 1).padStart(3, '0')}`,
+        policy_version: 2,
+        policy_version_state: 'approved',
+        schema: 'dbo',
+        table: `table_${i % 25}`,
+        column: `ovr_col_${i}`,
+        is_row_override: false,
+        row_rule_when: null,
+        is_override: true,
+        action: 'json_mask',
+        key_name: null,
+        transform_params: {
+          path_rules: [{ path: `$.field_${i}`, action: 'redact' }],
+          on_parse_error: 'null',
+        },
+      });
+    }
+
+    const targetPreset = presets[1]!;
+    const summaryUsage: TransformPresetUsage[] = presets.map((p) => ({
+      preset_id: p.id,
+      baseline_count: p.id === targetPreset.id ? totalBaseline : 0,
+      override_count: p.id === targetPreset.id ? totalOverrides : 0,
+      affected_policy_count: p.id === targetPreset.id ? totalPolicies : 0,
+      occurrences: [],
+    }));
+    const detailUsage: TransformPresetUsage = {
+      preset_id: targetPreset.id,
+      baseline_count: totalBaseline,
+      override_count: totalOverrides,
+      affected_policy_count: totalPolicies,
+      occurrences,
+    };
+
+    const capturedPropagateBodies: Array<{ policy_ids: string[]; include_overrides: boolean }> = [];
+
+    server.use(
+      http.get(`${API_BASE}/transform-presets`, () => HttpResponse.json(presets)),
+      http.get(`${API_BASE}/transform-presets/usage`, ({ request }) => {
+        const url = new URL(request.url);
+        const includeOccurrences = url.searchParams.get('include_occurrences') === 'true';
+        const presetId = url.searchParams.get('preset_id');
+        if (includeOccurrences && presetId === targetPreset.id) {
+          return HttpResponse.json([detailUsage]);
+        }
+        if (includeOccurrences && presetId) {
+          return HttpResponse.json([
+            {
+              preset_id: presetId,
+              baseline_count: 0,
+              override_count: 0,
+              affected_policy_count: 0,
+              occurrences: [],
+            },
+          ]);
+        }
+        return HttpResponse.json(summaryUsage);
+      }),
+      http.post(`${API_BASE}/transform-presets/:id/propagate`, async ({ request }) => {
+        const body = (await request.json()) as {
+          policy_ids: string[];
+          include_overrides: boolean;
+        };
+        capturedPropagateBodies.push(body);
+        return HttpResponse.json({
+          preset_id: targetPreset.id,
+          preset_name: targetPreset.name,
+          drafts_created: body.policy_ids.length,
+          drafts_updated: 0,
+          total_columns_updated: body.policy_ids.length,
+          policies: [
+            {
+              policy_id: body.policy_ids[0] ?? 'pol-1',
+              policy_name: 'Synthetic Policy 002',
+              version_id: 'ver-new',
+              version: 3,
+              outcome: 'created_draft',
+              updated_columns: 1,
+            },
+          ],
+        });
+      }),
+    );
+
+    const { container } = renderAppAs('alex.steward', 'presets');
+
+    // Catalog table is virtualized with accurate aria-rowcount and bounded <tr> nodes
+    const secondPresetBtn = await screen.findByRole('button', { name: /Synthetic Preset 002/i });
+    const catalogTable = secondPresetBtn.closest('table');
+    expect(catalogTable).not.toBeNull();
+    expect(catalogTable).toHaveAttribute('aria-rowcount', String(totalPresets + 1));
+    const mountedCatalogRows = container.querySelectorAll('tbody tr');
+    expect(mountedCatalogRows.length).toBeGreaterThan(0);
+    expect(mountedCatalogRows.length).toBeLessThan(40);
+
+    // Select preset with 1,000 baseline + 500 overrides + 200 affected policies
+    await user.click(secondPresetBtn);
+    const inspector = screen.getByRole('complementary', {
+      name: /preset details and usage audit/i,
+    });
+    await waitFor(() => {
+      expect(within(inspector).getByText(/Baseline matches \(1000\)/i)).toBeInTheDocument();
+      expect(within(inspector).getByText(/Overrides \(500\)/i)).toBeInTheDocument();
+      expect(within(inspector).getByText(/Target policies \(200 of 200\)/i)).toBeInTheDocument();
+    });
+
+    // Verify bounded <li> counts and accurate aria-setsize / aria-posinset across all 3 lists
+    const baselineRegion = within(inspector).getByTestId('preset-baseline-occurrences-list');
+    const baselineItems = baselineRegion.querySelectorAll('li');
+    expect(baselineItems.length).toBeGreaterThan(0);
+    expect(baselineItems.length).toBeLessThan(40);
+    expect(baselineItems[0]).toHaveAttribute('aria-setsize', String(totalBaseline));
+    expect(baselineItems[0]).toHaveAttribute('aria-posinset', '1');
+
+    const overrideRegion = within(inspector).getByTestId('preset-override-occurrences-list');
+    const overrideItems = overrideRegion.querySelectorAll('li');
+    expect(overrideItems.length).toBeGreaterThan(0);
+    expect(overrideItems.length).toBeLessThan(40);
+    expect(overrideItems[0]).toHaveAttribute('aria-setsize', String(totalOverrides));
+    expect(overrideItems[0]).toHaveAttribute('aria-posinset', '1');
+
+    const policiesRegion = within(inspector).getByTestId('preset-target-policies-list');
+    const policyItems = policiesRegion.querySelectorAll('li');
+    expect(policyItems.length).toBeGreaterThan(0);
+    expect(policyItems.length).toBeLessThan(40);
+    expect(policyItems[0]).toHaveAttribute('aria-setsize', String(totalPolicies));
+    expect(policyItems[0]).toHaveAttribute('aria-posinset', '1');
+
+    // Toggle first policy checkbox off and propagate the remaining 199 policies
+    const firstPolicyCheckbox = within(policiesRegion).getAllByRole('checkbox')[0]!;
+    expect(firstPolicyCheckbox).toBeChecked();
+    await user.click(firstPolicyCheckbox);
+    expect(firstPolicyCheckbox).not.toBeChecked();
+    expect(within(inspector).getByText(/Target policies \(199 of 200\)/i)).toBeInTheDocument();
+
+    const propagateBtn = within(inspector).getByRole('button', {
+      name: /propagate to 199 policy drafts/i,
+    });
+    await user.click(propagateBtn);
+    await waitFor(() => {
+      expect(capturedPropagateBodies).toHaveLength(1);
+    });
+    expect(capturedPropagateBodies[0]?.policy_ids).toHaveLength(199);
+    expect(capturedPropagateBodies[0]?.policy_ids).not.toContain('pol-0');
+    expect(
+      await within(inspector).findByText(/propagated to 199 policy drafts/i),
+    ).toBeInTheDocument();
+
+    // Verify occurrence Open link navigates to Policy Editor
+    const firstOpenLink = within(baselineRegion).getAllByRole('link', { name: /open/i })[0]!;
+    await user.click(firstOpenLink);
+    expect(window.location.pathname).toBe('/policies');
+    expect(window.location.search).toContain('policyId=pol-0');
   });
 });
