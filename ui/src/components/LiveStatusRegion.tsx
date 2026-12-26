@@ -16,6 +16,8 @@ export interface LiveStatusRegionProps {
   message: string | null;
   /** Visual and semantic tone. `'error'` uses `role="alert"`; others use `role="status"`. */
   tone?: LiveStatusTone;
+  /** Visual presentation. `'banner'` renders a full-width alert/status banner; `'inline'` renders a bare persistent live region. */
+  variant?: 'banner' | 'inline';
   /** Optional inline next-step action button rendered beside Dismiss. */
   action?: LiveStatusAction;
   /** Optional callback to render a Dismiss button inside the inline banner. */
@@ -82,6 +84,7 @@ function ToneIcon({ tone }: { tone: LiveStatusTone }) {
 export function LiveStatusRegion({
   message,
   tone = 'success',
+  variant = 'banner',
   action,
   onDismiss,
   dismissLabel = 'Dismiss',
@@ -130,6 +133,29 @@ export function LiveStatusRegion({
     armAlertActionFocusRestore();
     action?.onClick();
   };
+
+  if (variant === 'inline') {
+    return (
+      <>
+        <div
+          ref={statusRef}
+          tabIndex={statusRef ? -1 : undefined}
+          role="status"
+          aria-live="polite"
+          aria-atomic="true"
+          data-testid={testId}
+          className={politeMessage ? className : 'sr-only'}
+        >
+          {politeMessage}
+        </div>
+        {alertMessage && (
+          <div role="alert" data-testid={alertTestId} className={className}>
+            {alertMessage}
+          </div>
+        )}
+      </>
+    );
+  }
 
   return (
     <>
