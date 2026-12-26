@@ -39,7 +39,7 @@ cargo install --locked cargo-deny
 ```
 
 ```bash
-rustup toolchain install nightly && cargo install cargo-fuzz   # optional, for fuzzing
+rustup toolchain install nightly-2026-12-24 && cargo install cargo-fuzz   # optional, for fuzzing (keep in sync with ci.yml/nightly.yml)
 ```
 
 ## 2. Check out
@@ -183,7 +183,10 @@ from the file so it never appears in shell history):
 jq -n --arg p "$(cat .dev-secrets/admin-password)" '{username:"admin",password:$p}' | curl -fsS -H 'content-type: application/json' -d @- http://127.0.0.1:8080/api/auth/login
 ```
 
-Server flags (18): `--bind` (default `127.0.0.1:8080`), `--cors-origin` (repeatable),
+Server flags (19): `--bind` (default `127.0.0.1:8080`), `--cors-origin` (repeatable),
+`--public-url` (optional public console origin such as `https://console.example.com` used to build
+absolute links in invitation and password-reset emails; falls back to `UNBAK_PUBLIC_URL` when
+omitted, treats blank env values as unset, and fails closed on malformed origins),
 `--bootstrap-admin-user` + `--bootstrap-admin-password-file` (paired; provisions an `admin` +
 `operator` + `data_steward` account), `--bootstrap-approver-user` +
 `--bootstrap-approver-password-file` (paired; provisions an initial `approver` account with
@@ -199,12 +202,15 @@ independently by `unbak-worker --allow-private-probe-networks`), `--probe-allow-
 (dev-only: allows control-plane pre-flight checks and outbound notification webhooks to target
 `127.0.0.0/8`, `::1`, and `localhost` when running natively against local services; pair with
 `unbak-worker --allow-loopback-probes` and never enable in production), `--smtp-host` +
-`--smtp-from` (paired; optional workspace SMTP relay hostname and verified `From:` address for
-outbound `email` notification channels), `--smtp-port` (default `587` for STARTTLS; use `465` for
-implicit TLS), `--smtp-tls-mode` (`starttls` default or `tls`), `--smtp-username` (optional SMTP
-auth username; requires `--smtp-host`), `--smtp-password-file` (optional path to SMTP relay
-password file, encrypted at rest in `unbak-keys` under purpose `smtp_credential`; requires
-`--smtp-host`), and `--seed-sample-dataset` (default `false`; seeds the built-in synthetic
+`--smtp-from` (paired; optional workspace SMTP relay hostname and verified `From:` address
+powering both outbound `email` notification channels and transactional user invitation and password
+reset emails — when unconfigured, `POST /api/auth/password-reset/request` returns `accepted: false`
+while user invitations fall back to manual link delivery), `--smtp-port` (default `587` for
+STARTTLS; use `465` for implicit TLS), `--smtp-tls-mode` (`starttls` default or `tls`),
+`--smtp-username` (optional SMTP auth username; requires `--smtp-host`), `--smtp-password-file`
+(optional path to SMTP relay password file, encrypted at rest in `unbak-keys` under purpose
+`smtp_credential`; requires `--smtp-host`), and `--seed-sample-dataset` (default `false`; seeds the
+built-in synthetic
 healthcare sample dataset — source connection, target sink, discovered snapshot, 4 catalog tables,
 and 5 masked classification suggestions — at startup). Passing only one flag from any bootstrap
 pair or the `--smtp-host` / `--smtp-from` pair (or passing `--smtp-username` or
@@ -455,14 +461,20 @@ cargo test --workspace --all-features --locked -- --ignored   # everything, like
 
 ### 6.4 Fuzzing (optional)
 
-`fuzz/` is its own workspace and needs nightly:
+`fuzz/` is its own workspace and runs on a shared dated nightly toolchain (`nightly-2026-12-24`)
+pinned in `.github/workflows/ci.yml` and `.github/workflows/nightly.yml` (enforced by
+`python3 .github/scripts/check_toolchain_sync.py`). Pass `+nightly-2026-12-24` explicitly because
+the root `rust-toolchain.toml` pins stable `1.100.1` (and we intentionally do not add a
+`fuzz/rust-toolchain.toml` so `fmt` and `clippy` on `fuzz/` continue to run on `1.100.1`). When
+bumping the fuzz nightly date in a PR, update both workflows together; `cache-prune.yml` bounds
+`v0-rust-fuzz-*` caches on `refs/heads/main` to the newest two entries after merge:
 
 ```bash
-cd fuzz && cargo +nightly fuzz list
+cd fuzz && cargo +nightly-2026-12-24 fuzz list
 ```
 
 ```bash
-cd fuzz && cargo +nightly fuzz run --target x86_64-unknown-linux-gnu mssql_xpress -- -max_total_time=60
+cd fuzz && cargo +nightly-2026-12-24 fuzz run --target x86_64-unknown-linux-gnu mssql_xpress -- -max_total_time=60
 ```
 
 ### 6.5 Benchmarks (optional)
@@ -557,7 +569,7 @@ git config core.hooksPath .githooks
 The hooks run automatically during normal Git workflows:
 - `pre-commit`: checks staged Rust formatting (`cargo fmt --all --check` for workspace and `fuzz/`), `ui/` formatting and lint (`npm run format:check && npm run lint`), `docs/deck/unbak-plan.html` freshness when `docs/deck/source/` is staged, `deploy/dev` Python unit tests (`python3 -m unittest discover -s deploy/dev -p 'test_*.py' -v`) when `deploy/dev/*.py` files are staged, doc-sync contracts (`python3 .github/scripts/check_doc_sync.py`) when watched code, docs, or `.github/CODEOWNERS` are staged, and offline Markdown links (`lychee --offline --no-progress`, required) when `.md` files are staged.
 - `commit-msg`: verifies non-merge commits include a DCO `Signed-off-by:` trailer (`git commit -s`).
-- `pre-push`: runs path-scoped static checks before pushing — `python3 .github/scripts/check_ignored_tests.py` when Rust or workflow/script files change (requires only `python3`, without PyYAML, for Rust-only pushes); workspace `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`, `cargo deny --all-features --locked check`, and `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked`; `fuzz/` `cargo clippy` and `cargo deny` (including when root `Cargo.toml`/`Cargo.lock`, `rust-toolchain.toml`, `clippy.toml`, `crates/*/Cargo.toml`, or fuzz path-dependent crates change); non-mutating UI OpenAPI schema verification against `ui/src/api/generated/schema.ts` when `ui/src/api/openapi.json`, `ui/src/api/generated/schema.ts`, `ui/package.json`, or `ui/package-lock.json` change (remediate with `(cd ui && npm run gen:api)`), `(cd ui && npm run check:unused)`, and `(cd ui && npm run typecheck)`; `python3 .github/scripts/check_release_version.py` when `Cargo.toml`, `deploy/helm/unbak/Chart.yaml`, `ui/package.json`, `ui/package-lock.json`, `.github/scripts/check_release_version.py`, or workflow files change (requires only `python3` for manifest-only changes); `.github/scripts/` workflow and container-pin policy checks and unit tests (requires `python3` and PyYAML); `python3 .github/scripts/check_toolchain_sync.py` when `rust-toolchain.toml`, `Cargo.toml`, `Dockerfile`, `deploy/docker-compose.yml`, `migrations/*`, `.github/workflows/*`, or `.github/scripts/*` change (requires `python3` and PyYAML); `docker compose -f deploy/docker-compose.yml --profile app --profile ui config --quiet` when `deploy/docker-compose.yml` changes (requires Docker with the Compose v2 plugin); and `python3 deploy/helm/verify_render.py` when `deploy/helm/*`, `crates/unbak-server/src/main.rs`, or `crates/unbak-worker/src/main.rs` change (requires `python3`, PyYAML, and `helm`/`HELM_BIN`).
+- `pre-push`: runs path-scoped static checks before pushing — `python3 .github/scripts/check_ignored_tests.py` when Rust or workflow/script files change (requires only `python3`, without PyYAML, for Rust-only pushes); workspace `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`, `cargo deny --all-features --locked check`, and `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked`; `fuzz/` `cargo clippy` and `cargo deny` (including when root `Cargo.toml`/`Cargo.lock`, `rust-toolchain.toml`, `clippy.toml`, `crates/*/Cargo.toml`, or fuzz path-dependent crates change); non-mutating UI OpenAPI schema verification against `ui/src/api/generated/schema.ts` when `ui/src/api/openapi.json`, `ui/src/api/generated/schema.ts`, `ui/package.json`, or `ui/package-lock.json` change (remediate with `(cd ui && npm run gen:api)`), `(cd ui && npm run check:unused)`, and `(cd ui && npm run typecheck)`; `python3 .github/scripts/check_release_version.py` when `Cargo.toml`, `deploy/helm/unbak/Chart.yaml`, `ui/package.json`, `ui/package-lock.json`, `.github/scripts/check_release_version.py`, or workflow files change (requires only `python3` for manifest-only changes); `.github/scripts/` workflow and container-pin policy checks and unit tests when `.github/workflows/*`, `.github/scripts/*`, `Dockerfile`, `Dockerfile.release`, or `deploy/docker-compose.yml` change (requires `python3` and PyYAML); `python3 .github/scripts/check_toolchain_sync.py` when `rust-toolchain.toml`, `Cargo.toml`, `Dockerfile`, `deploy/docker-compose.yml`, `migrations/*`, `.github/workflows/*`, or `.github/scripts/*` change (requires `python3` and PyYAML); `docker compose -f deploy/docker-compose.yml --profile app --profile ui config --quiet` when `deploy/docker-compose.yml` changes (requires Docker with the Compose v2 plugin); and `python3 deploy/helm/verify_render.py` when `deploy/helm/*`, `crates/unbak-server/src/main.rs`, or `crates/unbak-worker/src/main.rs` change (requires `python3`, PyYAML, and `helm`/`HELM_BIN`).
 
 Run the canonical CI-enforced checks in [AGENTS.md](../AGENTS.md#checks-before-every-pr) and
 [ci.md#pre-pr-verification-commands](ci.md#pre-pr-verification-commands) (Rust fmt/clippy/test/doc,

@@ -169,6 +169,25 @@ Enforce server runtime guards while InMemoryStore is the active backend:
 {{- if and .Values.server.bootstrap.worker.existingSecretName (not .Values.server.bootstrap.worker.user) -}}
 {{- fail "server.bootstrap.worker.user must not be empty when server.bootstrap.worker.existingSecretName is set" -}}
 {{- end -}}
+{{- if .Values.server.publicUrl -}}
+{{- if not (kindIs "string" .Values.server.publicUrl) -}}
+{{- fail "server.publicUrl must be a string" -}}
+{{- end -}}
+{{- if not (trim .Values.server.publicUrl) -}}
+{{- fail "server.publicUrl must not be whitespace-only (leave empty to unset)" -}}
+{{- end -}}
+{{- $publicUrl := regexReplaceAll "/+$" .Values.server.publicUrl "" -}}
+{{- if not (regexMatch "^https?://(\\[[0-9A-Fa-f:.]+\\]|[A-Za-z0-9.-]+)(:[0-9]{1,5})?$" $publicUrl) -}}
+{{- fail (printf "Invalid server.publicUrl %q: expected an http:// or https:// origin (host or [ipv6] with optional :port) without path, query, fragment, userinfo, whitespace, or backslash (e.g. https://console.example.com)" .Values.server.publicUrl) -}}
+{{- end -}}
+{{- $authority := regexReplaceAll "^https?://" $publicUrl "" -}}
+{{- if regexMatch ":[0-9]{1,5}$" $authority -}}
+{{- $port := int64 (trimPrefix ":" (regexFind ":[0-9]{1,5}$" $authority)) -}}
+{{- if or (lt $port (int64 1)) (gt $port (int64 65535)) -}}
+{{- fail (printf "Invalid server.publicUrl %q: port must be between 1 and 65535" .Values.server.publicUrl) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
 {{- end }}
 
 {{/*

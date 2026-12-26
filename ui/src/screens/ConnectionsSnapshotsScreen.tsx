@@ -1231,6 +1231,9 @@ export function ConnectionsSnapshotsScreen({
               id={id}
               context={{
                 kind: resolveConnectorGuideKind(value.kind, 'mssql-bak'),
+                uri: value.uri,
+                accountName: value.accountName,
+                secretId: value.secretId,
                 host: value.host,
                 database: value.database,
                 sslMode: value.sslMode,
@@ -1326,7 +1329,10 @@ export function ConnectionsSnapshotsScreen({
                 database: value.database,
                 endpoint: value.endpoint,
                 objectStoreUrl: value.objectStoreUrl,
+                accountName: value.accountName,
                 namespace: value.namespace,
+                catalogUri: value.catalogUri,
+                secretId: value.secretId,
                 sshTunnelMethod: value.sshTunnelMethod,
                 sshTunnelHost: value.sshTunnelHost,
                 sshTunnelPort: value.sshTunnelPort,

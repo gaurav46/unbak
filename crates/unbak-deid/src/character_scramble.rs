@@ -31,7 +31,7 @@ const LOWER_ALPHABET: &[u8; 26] = b"abcdefghijklmnopqrstuvwxyz";
 const MIXED_ALPHABET: &[u8; 52] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 const DIGIT_ALPHABET: &[u8; 10] = b"0123456789";
 
-struct CsprngStream {
+pub(crate) struct CsprngStream {
     mac: Option<Hmac<Sha256>>,
     counter: u64,
     rng_buf: [u8; 32],
@@ -50,18 +50,18 @@ impl Default for CsprngStream {
 }
 
 impl CsprngStream {
-    fn seed_mac(column: &str) -> Result<Hmac<Sha256>> {
+    fn seed_mac(column: &str, operation: &'static str) -> Result<Hmac<Sha256>> {
         let mut seed = Zeroizing::new([0_u8; 32]);
         getrandom::fill(&mut seed[..]).map_err(|_| DeidError::RngFailed {
             column: column.to_owned(),
-            operation: "character_scramble",
+            operation,
         })?;
         // HMAC-SHA256 accepts keys of any length (RFC 2104); `new_from_slice` is infallible for HMAC.
         #[expect(clippy::expect_used)]
         Ok(Hmac::<Sha256>::new_from_slice(&seed[..]).expect("HMAC-SHA256 accepts any key size"))
     }
 
-    fn refill(&mut self, column: &str) -> Result<()> {
+    fn refill(&mut self, column: &str, operation: &'static str) -> Result<()> {
         if self.counter == u64::MAX {
             self.mac = None;
             self.counter = 0;
@@ -69,7 +69,7 @@ impl CsprngStream {
         let base_mac = if let Some(mac) = self.mac.as_ref() {
             mac
         } else {
-            let mac = Self::seed_mac(column)?;
+            let mac = Self::seed_mac(column, operation)?;
             self.counter = 0;
             self.mac.insert(mac)
         };
@@ -82,13 +82,47 @@ impl CsprngStream {
         Ok(())
     }
 
-    fn next_byte(&mut self, column: &str) -> Result<u8> {
+    fn next_byte(&mut self, column: &str, operation: &'static str) -> Result<u8> {
         if self.rng_pos >= self.rng_buf.len() {
-            self.refill(column)?;
+            self.refill(column, operation)?;
         }
         let b = self.rng_buf[self.rng_pos];
         self.rng_pos += 1;
         Ok(b)
+    }
+
+    pub(crate) fn next_u64(&mut self, column: &str, operation: &'static str) -> Result<u64> {
+        let mut bytes = Zeroizing::new([0_u8; 8]);
+        let remaining = self.rng_buf.len().saturating_sub(self.rng_pos);
+        if remaining >= 8 {
+            if let Some(chunk) = self.rng_buf.get(self.rng_pos..self.rng_pos + 8) {
+                bytes.copy_from_slice(chunk);
+            }
+            self.rng_pos += 8;
+        } else {
+            if remaining > 0
+                && let Some(tail) = self.rng_buf.get(self.rng_pos..)
+            {
+                bytes[..remaining].copy_from_slice(tail);
+            }
+            self.refill(column, operation)?;
+            let needed = 8 - remaining;
+            if let Some(head) = self.rng_buf.get(..needed) {
+                bytes[remaining..].copy_from_slice(head);
+            }
+            self.rng_pos = needed;
+        }
+        Ok(u64::from_be_bytes(*bytes))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_seeded(&self) -> bool {
+        self.mac.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn counter(&self) -> u64 {
+        self.counter
     }
 }
 
@@ -148,7 +182,7 @@ impl ScrambleScratch {
     }
 
     fn next_csprng_byte(&mut self, column: &str) -> Result<u8> {
-        self.stream.next_byte(column)
+        self.stream.next_byte(column, "character_scramble")
     }
 }
 
@@ -710,6 +744,38 @@ mod tests {
         assert!(scratch.stream.mac.is_some());
         assert_eq!(scratch.stream.counter, 1);
         assert_eq!(scratch.stream.rng_pos, 1);
+    }
+
+    #[test]
+    fn csprng_stream_next_u64_refills_every_four_draws_and_handles_unaligned_reads() {
+        let mut stream = CsprngStream::default();
+        assert!(!stream.is_seeded());
+        assert_eq!(stream.counter(), 0);
+
+        let mut seen = Vec::with_capacity(5);
+        for i in 0..4 {
+            let v = stream.next_u64("col", "noise").expect("aligned draw");
+            seen.push(v);
+            assert!(stream.is_seeded());
+            assert_eq!(stream.counter(), 1);
+            assert_eq!(stream.rng_pos, (i + 1) * 8);
+        }
+
+        // Fifth draw must refill a second 32-byte block.
+        let fifth = stream.next_u64("col", "noise").expect("second block draw");
+        seen.push(fifth);
+        assert_eq!(stream.counter(), 2);
+        assert_eq!(stream.rng_pos, 8);
+        assert!(seen.windows(2).any(|w| w[0] != w[1]));
+
+        // Advance to an unaligned position near the end of the buffer (3 bytes remaining)
+        // and verify next_u64 spans across the refill boundary cleanly.
+        stream.rng_pos = 29;
+        let _ = stream
+            .next_u64("col", "noise")
+            .expect("unaligned boundary draw");
+        assert_eq!(stream.counter(), 3);
+        assert_eq!(stream.rng_pos, 5);
     }
 
     proptest! {
