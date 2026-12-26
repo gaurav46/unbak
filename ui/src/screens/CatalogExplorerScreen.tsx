@@ -95,7 +95,7 @@ export function CatalogExplorerScreen({
     [connectionsQuery.data, selection.connectionId],
   );
   const discoveryConnectionId =
-    canReadCatalog && snapshotsQuery.isSuccess ? selection.connectionId : null;
+    canReadCatalog && !snapshotsQuery.isLoading ? selection.connectionId : null;
   const discoveryJobsQuery = useDiscoveryJobs(discoveryConnectionId);
   const triggerDiscovery = useTriggerDiscovery(selection.connectionId ?? '');
   const cancelDiscovery = useCancelDiscovery(selection.connectionId ?? '');
@@ -126,6 +126,49 @@ export function CatalogExplorerScreen({
       pendingAutoLoadRef.current = null;
     }
   }, [selection.connectionId]);
+
+  useEffect(() => {
+    const connId = selection.connectionId;
+    if (
+      !connId ||
+      !latestJob ||
+      latestJob.connection_id !== connId ||
+      (latestJob.status !== 'pending' && latestJob.status !== 'leased') ||
+      loadedJobIdsRef.current.has(latestJob.id)
+    ) {
+      return;
+    }
+
+    const isCancellingJob =
+      trackedScan?.connectionId === connId &&
+      trackedScan.jobId === latestJob.id &&
+      trackedScan.action === 'cancel';
+
+    if (
+      !isCancellingJob &&
+      (!pendingAutoLoadRef.current ||
+        pendingAutoLoadRef.current.connectionId !== connId ||
+        pendingAutoLoadRef.current.jobId !== latestJob.id)
+    ) {
+      pendingAutoLoadRef.current = {
+        connectionId: connId,
+        jobId: latestJob.id,
+        previousJobId: null,
+      };
+    }
+
+    setTrackedScan((prev) => {
+      if (prev && prev.connectionId === connId && prev.jobId === latestJob.id) {
+        return prev;
+      }
+      return {
+        connectionId: connId,
+        jobId: latestJob.id,
+        previousJobId: null,
+        action: 'refresh',
+      };
+    });
+  }, [selection.connectionId, latestJob, trackedScan]);
 
   const isTrackedLatestJob = Boolean(
     latestJob &&
@@ -691,7 +734,7 @@ export function CatalogExplorerScreen({
 
               {/* Virtualized Column Grid */}
               <CatalogColumnPanel
-                key={`${selection.snapshotId ?? ''}:${activeTable?.id ?? ''}:${String(allTablesMode)}`}
+                key={selection.connectionId ?? ''}
                 selection={selection}
                 tables={tables}
                 activeTable={activeTable}
