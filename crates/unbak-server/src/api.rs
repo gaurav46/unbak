@@ -104,6 +104,12 @@ pub const SUBSET_ESTIMATE_MAX_BODY_BYTES: usize = 1024 * 1024;
 /// Maximum JSON request body size accepted by `POST /api/pipelines/import` (1 MiB).
 pub const PIPELINE_IMPORT_MAX_BODY_BYTES: usize = 1024 * 1024;
 
+/// Maximum JSON request body size accepted by `POST /api/transform-presets/import` (1 MiB).
+pub const TRANSFORM_PRESET_IMPORT_MAX_BODY_BYTES: usize = 1024 * 1024;
+
+/// Maximum JSON nesting depth accepted by `POST /api/transform-presets/import`.
+const MAX_TRANSFORM_PRESET_IMPORT_JSON_DEPTH: usize = 32;
+
 /// Maximum request body size accepted by `POST /api/crypto/pqc-challenge` (1 KiB).
 ///
 /// The endpoint takes no request body; this cap prevents unauthenticated callers from sending
@@ -553,6 +559,22 @@ pub fn build_router(mut state: AppState) -> Router {
             state.request_timeout,
         ));
 
+    let transform_preset_import_route = Router::new()
+        .route(
+            "/api/transform-presets/import",
+            post(import_transform_presets),
+        )
+        .layer(DefaultBodyLimit::max(
+            TRANSFORM_PRESET_IMPORT_MAX_BODY_BYTES,
+        ))
+        .layer(RequestBodyLimitLayer::new(
+            TRANSFORM_PRESET_IMPORT_MAX_BODY_BYTES,
+        ))
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            state.request_timeout,
+        ));
+
     let pqc_challenge_route = Router::new()
         .route("/api/crypto/pqc-challenge", post(issue_pqc_challenge))
         .layer(DefaultBodyLimit::max(PQC_CHALLENGE_MAX_BODY_BYTES))
@@ -682,10 +704,6 @@ pub fn build_router(mut state: AppState) -> Router {
         .route(
             "/api/transform-presets/export",
             get(export_transform_presets),
-        )
-        .route(
-            "/api/transform-presets/import",
-            post(import_transform_presets),
         )
         .route(
             "/api/transform-presets/{id}",
@@ -859,6 +877,7 @@ pub fn build_router(mut state: AppState) -> Router {
         .merge(privacy_summary_route)
         .merge(subset_estimate_route)
         .merge(pipeline_import_route)
+        .merge(transform_preset_import_route)
         .merge(pqc_challenge_route)
         .merge(http_routes)
         .merge(ws_routes)
@@ -3227,12 +3246,47 @@ async fn export_transform_presets(
     ))
 }
 
+fn validate_json_nesting_depth(bytes: &[u8], max_depth: usize) -> Result<()> {
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for &b in bytes {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' | b'[' => {
+                depth = depth.saturating_add(1);
+                if depth > max_depth {
+                    return Err(ServerError::Validation(format!(
+                        "import JSON nesting exceeds maximum depth of {max_depth}"
+                    )));
+                }
+            }
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 async fn import_transform_presets(
     user: AuthUser,
     State(state): State<AppState>,
-    ApiJson(req): ApiJson<ImportTransformPresetsRequest>,
+    body: axum::body::Bytes,
 ) -> Result<Json<ImportTransformPresetsResponse>> {
     user.require_permission(Permission::PoliciesAuthor)?;
+    validate_json_nesting_depth(&body, MAX_TRANSFORM_PRESET_IMPORT_JSON_DEPTH)?;
+    let req: ImportTransformPresetsRequest = serde_json::from_slice(&body)
+        .map_err(|err| ServerError::Validation(format!("invalid import JSON payload: {err}")))?;
     let response = state.store.import_transform_presets(&user, req).await?;
     let total_imported = response.created_count + response.renamed_count;
     if total_imported > 0 {

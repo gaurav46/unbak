@@ -132,6 +132,39 @@ function formatPolicyStateLabel(state: string): string {
   }
 }
 
+const MAX_IMPORT_BYTES = 1024 * 1024;
+const MAX_IMPORT_JSON_DEPTH = 32;
+
+function exceedsJsonNestingDepth(raw: string, maxDepth: number): boolean {
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === '{' || ch === '[') {
+      depth += 1;
+      if (depth > maxDepth) {
+        return true;
+      }
+    } else if (ch === '}' || ch === ']') {
+      depth = Math.max(0, depth - 1);
+    }
+  }
+  return false;
+}
+
 interface ParsedImportPreview {
   presets: ExportedTransformPreset[];
   error: string | null;
@@ -141,6 +174,18 @@ function parseImportJson(raw: string): ParsedImportPreview {
   const trimmed = raw.trim();
   if (!trimmed) {
     return { presets: [], error: null };
+  }
+  if (new TextEncoder().encode(trimmed).byteLength > MAX_IMPORT_BYTES) {
+    return {
+      presets: [],
+      error: 'Import payload exceeds the 1 MiB maximum size.',
+    };
+  }
+  if (exceedsJsonNestingDepth(trimmed, MAX_IMPORT_JSON_DEPTH)) {
+    return {
+      presets: [],
+      error: `Import JSON nesting exceeds maximum depth of ${MAX_IMPORT_JSON_DEPTH}.`,
+    };
   }
   let parsed: unknown;
   try {
@@ -550,6 +595,12 @@ export function TransformPresetsScreen({
   const handleFileUpload = (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     if (!file) return;
+    if (file.size > MAX_IMPORT_BYTES) {
+      setImportResult(null);
+      setImportError('Import file exceeds the 1 MiB maximum size.');
+      event.target.value = '';
+      return;
+    }
     const reader = new FileReader();
     reader.onload = () => {
       setImportJsonText(typeof reader.result === 'string' ? reader.result : '');
@@ -1578,7 +1629,7 @@ export function TransformPresetsScreen({
                     setImportError(null);
                   }}
                   placeholder='{"schema_version": 1, "presets": [{"name": "Email Token", "action": "tokenize", "key_name": "pii-key"}]}'
-                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900 focus:border-indigo-600 focus:outline-none focus:ring-2 focus:ring-indigo-600/20"
+                  className="w-full rounded-lg border border-outline bg-white px-3 py-2 font-mono text-xs text-slate-900 focus:border-indigo-600 focus:outline-none focus:ring-2 focus:ring-indigo-600/20"
                 />
               )}
             </FormField>
