@@ -1,15 +1,19 @@
 import { CheckCircle2, Mail } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import { useAcceptInvitation, useValidateInvitation } from '../api/publicAuthHooks';
-import { TokenPasswordSetupScreen } from '../components/TokenPasswordSetupScreen';
+import {
+  TokenPasswordSetupScreen,
+  type BackToSignInOptions,
+} from '../components/TokenPasswordSetupScreen';
 import { useTokenPasswordSetup } from '../components/useTokenPasswordSetup';
 import { formatRoleLabel, useSession } from '../context/SessionContext';
 import { formatTimestamp } from '../lib/format';
+import { isTransientQueryError } from '../lib/queryRetry';
 import { useDocumentTitle } from '../lib/useDocumentTitle';
 
 export interface InviteActivationScreenProps {
   token: string;
-  onBackToSignIn: () => void;
+  onBackToSignIn: (options?: BackToSignInOptions) => void;
   onActivated?: () => void;
 }
 
@@ -24,11 +28,15 @@ export function InviteActivationScreen({
   const acceptMutation = useAcceptInvitation();
 
   const invite = inviteQuery.data;
+  const isTransientError = inviteQuery.isError && isTransientQueryError(inviteQuery.error);
+  const isInvalid = !isTransientError && (inviteQuery.isError || !invite);
 
   const setup = useTokenPasswordSetup({
     passwordFieldId: 'invite-password',
     confirmPasswordFieldId: 'invite-confirm-password',
     isTokenReady: Boolean(invite),
+    hasTransientTokenError: isTransientError,
+    onRefetchToken: () => inviteQuery.refetch(),
     getAadPrefix: () => (invite ? `auth.invite.accept:${invite.invitation_id}` : null),
     onSubmitSealedPassword: async (pqcEncryptedPassword) => {
       const loginResponse = await acceptMutation.mutateAsync({
@@ -52,7 +60,13 @@ export function InviteActivationScreen({
       isLoading={inviteQuery.isLoading}
       loadingAriaLabel="Validating invitation"
       loadingMessage="Verifying invitation link…"
-      isInvalid={inviteQuery.isError || !invite}
+      isTransientError={isTransientError}
+      transientErrorAriaLabel="Invitation verification temporarily unavailable"
+      transientErrorHeading="Unable to verify invitation link"
+      transientErrorMessage="We could not reach unbak-server to check your link. Your invitation may still be valid. Try again once the server is available."
+      isRetryingValidation={setup.isRetryingToken || inviteQuery.isFetching}
+      onRetryValidation={() => void setup.onRetryValidation()}
+      isInvalid={isInvalid}
       invalidAriaLabel="Invitation unavailable"
       invalidHeading="Invitation link is no longer valid"
       invalidMessage={errorMessage(

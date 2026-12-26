@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { ApiClientError } from '../api/client';
 import {
   DEFAULT_QUERY_RETRY_BASE_DELAY_MS,
+  isTransientQueryError,
   MAX_QUERY_RETRIES,
   queryRetryDelay,
   setQueryRetryBaseDelayMs,
@@ -11,6 +12,26 @@ import {
 describe('queryRetry', () => {
   afterEach(() => {
     setQueryRetryBaseDelayMs(10);
+  });
+
+  it('classifies network, HTTP 429, and HTTP 5xx errors as transient and 4xx/aborts/nullish as non-transient', () => {
+    for (const status of [0, 429, 500, 502, 503, 504]) {
+      expect(
+        isTransientQueryError(new ApiClientError(status, 'HTTP_ERROR', `status ${status}`)),
+      ).toBe(true);
+    }
+    expect(isTransientQueryError(new TypeError('Failed to fetch'))).toBe(true);
+
+    for (const status of [400, 401, 403, 404, 409, 422]) {
+      expect(
+        isTransientQueryError(new ApiClientError(status, 'client_error', `status ${status}`)),
+      ).toBe(false);
+    }
+    expect(
+      isTransientQueryError(new DOMException('The operation was aborted.', 'AbortError')),
+    ).toBe(false);
+    expect(isTransientQueryError(null)).toBe(false);
+    expect(isTransientQueryError(undefined)).toBe(false);
   });
 
   it('retries transient HTTP 429 and 5xx errors up to MAX_QUERY_RETRIES times', () => {

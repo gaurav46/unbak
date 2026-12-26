@@ -80,6 +80,13 @@ export function usePqcKeyStatus(options?: UsePqcKeyStatusOptions) {
     }
   };
 
+  const refetchKeys = async () => {
+    const result = await pqcKeysQuery.refetch();
+    if (!result.isError && result.data?.credential_kem) {
+      onRecoveredRef.current?.();
+    }
+  };
+
   return {
     webCryptoAvailable,
     kemKey,
@@ -87,6 +94,7 @@ export function usePqcKeyStatus(options?: UsePqcKeyStatusOptions) {
     isRetrying,
     offlineError,
     handleRetry,
+    refetchKeys,
     refetchAfterDisconnect,
   };
 }
