@@ -134,14 +134,17 @@ describe('SimilarColumnsPopover', () => {
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
   });
 
-  it('focuses the dialog container when no filter action button is rendered', async () => {
+  it('focuses the dialog container when no filter action button is rendered and traps Tab / Shift+Tab inside', async () => {
     const user = userEvent.setup();
 
     render(
-      <SimilarColumnsPopover
-        similarity={SAMPLE_SIMILARITY}
-        ariaLabelName="public.patients.email"
-      />,
+      <div>
+        <SimilarColumnsPopover
+          similarity={SAMPLE_SIMILARITY}
+          ariaLabelName="public.patients.email"
+        />
+        <button type="button">Outside control</button>
+      </div>,
     );
 
     const badge = screen.getByRole('button', {
@@ -150,8 +153,91 @@ describe('SimilarColumnsPopover', () => {
     await user.click(badge);
 
     const dialog = screen.getByRole('dialog');
+    const scrollRegion = within(dialog).getByRole('region', {
+      name: /2 similar columns across 2 tables/i,
+    });
+    const closeBtn = within(dialog).getByRole('button', { name: 'Close' });
+
     expect(dialog).toHaveAttribute('tabindex', '-1');
     expect(dialog).toHaveFocus();
+
+    await user.tab();
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    expect(scrollRegion).toHaveFocus();
+
+    await user.tab();
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    expect(closeBtn).toHaveFocus();
+
+    await user.tab();
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    expect(scrollRegion).toHaveFocus();
+
+    await user.tab({ shift: true });
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    expect(closeBtn).toHaveFocus();
+
+    await user.click(closeBtn);
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(badge).toHaveFocus();
+  });
+
+  it('cycles Tab and Shift+Tab across the scrollable list, filter button, and Close button without dismissing', async () => {
+    const user = userEvent.setup();
+
+    render(
+      <div>
+        <SimilarColumnsPopover
+          similarity={SAMPLE_SIMILARITY}
+          ariaLabelName="public.patients.email"
+          onFilterSimilarColumns={vi.fn()}
+        />
+        <button type="button">Outside control</button>
+      </div>,
+    );
+
+    const badge = screen.getByRole('button', {
+      name: /2 similar columns for public\.patients\.email/i,
+    });
+    badge.focus();
+    await user.keyboard('{Enter}');
+
+    const dialog = screen.getByRole('dialog');
+    const scrollRegion = within(dialog).getByRole('region', {
+      name: /2 similar columns across 2 tables/i,
+    });
+    const filterBtn = within(dialog).getByRole('button', { name: 'Filter similar columns' });
+    const closeBtn = within(dialog).getByRole('button', { name: 'Close' });
+
+    expect(filterBtn).toHaveFocus();
+
+    await user.tab();
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    expect(closeBtn).toHaveFocus();
+
+    await user.tab();
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    expect(scrollRegion).toHaveFocus();
+
+    await user.tab();
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    expect(filterBtn).toHaveFocus();
+
+    await user.tab({ shift: true });
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    expect(scrollRegion).toHaveFocus();
+
+    await user.tab({ shift: true });
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    expect(closeBtn).toHaveFocus();
+
+    await user.tab({ shift: true });
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    expect(filterBtn).toHaveFocus();
+
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(badge).toHaveFocus();
   });
 
   it('renders nothing when similarColumns is empty', () => {

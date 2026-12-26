@@ -25,6 +25,34 @@ export interface SimilarColumnsPopoverProps {
 
 const VIEWPORT_MARGIN = 8;
 const POPOVER_GAP = 8;
+const FOCUSABLE_SELECTOR =
+  'a[href], area[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), iframe, [contenteditable]:not([contenteditable="false"]), [tabindex]:not([tabindex="-1"])';
+
+function isElementFocusable(el: HTMLElement, boundary: HTMLElement): boolean {
+  if (el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true') {
+    return false;
+  }
+  if (el.hidden || el.closest('[hidden], [inert]')) {
+    return false;
+  }
+
+  let current: HTMLElement | null = el;
+  while (current && current !== boundary) {
+    const style = window.getComputedStyle(current);
+    if (style.display === 'none' || style.visibility === 'hidden') {
+      return false;
+    }
+    current = current.parentElement;
+  }
+
+  return true;
+}
+
+function getFocusableElements(container: HTMLElement): HTMLElement[] {
+  return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter((el) =>
+    isElementFocusable(el, container),
+  );
+}
 
 function formatMemberAction(member: SimilarColumnMember): {
   label: string;
@@ -122,12 +150,47 @@ export function SimilarColumnsPopover({
 
   useEffect(() => {
     if (!isOpen) return;
+    if (primaryActionRef.current) {
+      primaryActionRef.current.focus();
+    } else {
+      popoverRef.current?.focus();
+    }
+  }, [isOpen]);
+
+  useEffect(() => {
+    if (!isOpen) return;
 
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         event.preventDefault();
         event.stopPropagation();
         close(true);
+        return;
+      }
+
+      if (event.key === 'Tab') {
+        const popoverEl = popoverRef.current;
+        if (!popoverEl) return;
+        const focusable = getFocusableElements(popoverEl);
+        if (focusable.length === 0) {
+          event.preventDefault();
+          popoverEl.focus();
+          return;
+        }
+        const first = focusable[0]!;
+        const last = focusable[focusable.length - 1]!;
+        const active = document.activeElement;
+        const activeIndex = active instanceof HTMLElement ? focusable.indexOf(active) : -1;
+
+        if (event.shiftKey) {
+          if (activeIndex <= 0) {
+            event.preventDefault();
+            last.focus();
+          }
+        } else if (activeIndex === -1 || activeIndex === focusable.length - 1) {
+          event.preventDefault();
+          first.focus();
+        }
       }
     };
 
@@ -189,12 +252,6 @@ export function SimilarColumnsPopover({
     window.addEventListener('resize', handleResize, { passive: true });
     window.addEventListener('scroll', handleWindowScroll, { capture: true, passive: true });
     scrollEl?.addEventListener('scroll', handleContainerScroll, { passive: true });
-
-    if (primaryActionRef.current) {
-      primaryActionRef.current.focus();
-    } else {
-      popoverRef.current?.focus();
-    }
 
     return () => {
       document.removeEventListener('keydown', handleKeyDown);
