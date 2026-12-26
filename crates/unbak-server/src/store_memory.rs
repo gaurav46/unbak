@@ -2355,6 +2355,62 @@ fn schema_change_order_key(change: &SchemaChange) -> SchemaChangeOrderKey {
     )
 }
 
+fn dedupe_schema_change_ids(schema_change_ids: &[Uuid]) -> Result<Vec<Uuid>> {
+    if schema_change_ids.is_empty() {
+        return Err(ServerError::Validation(
+            "schema_change_ids must contain at least one schema change ID".to_owned(),
+        ));
+    }
+
+    let mut deduped_ids = Vec::with_capacity(schema_change_ids.len());
+    let mut seen_ids = BTreeSet::new();
+    for &change_id in schema_change_ids {
+        if seen_ids.insert(change_id) {
+            deduped_ids.push(change_id);
+        }
+    }
+    Ok(deduped_ids)
+}
+
+fn resolve_added_column_default_action(
+    label: Option<ClassificationLabel>,
+    logical_type: &str,
+    col_name: &str,
+    environment: PolicyEnvironment,
+) -> ColumnAction {
+    match label {
+        Some(label) if is_sensitive_label(label) => {
+            resolve_recommended_action(label, logical_type, col_name, environment)
+        }
+        Some(_) => ColumnAction::Keep,
+        // Deny-by-default: unclassified added columns default to explicit exclusion
+        // (`drop`) rather than raw pass-through (`keep`).
+        None => ColumnAction::Drop,
+    }
+}
+
+fn extract_added_column_spec(change: &SchemaChange) -> Result<(&str, &str)> {
+    let Some(col_name) = change.column_name.as_deref() else {
+        return Err(ServerError::Validation(format!(
+            "column_added schema change `{}` is missing column_name",
+            change.id
+        )));
+    };
+    let logical_type = change
+        .new_logical_type
+        .as_deref()
+        .or(change.new_native_type.as_deref())
+        .unwrap_or("utf8");
+    Ok((col_name, logical_type))
+}
+
+struct DraftTargetPolicy {
+    policy_name: String,
+    connection_id: Uuid,
+    environment: PolicyEnvironment,
+    base_version: Option<u32>,
+}
+
 struct RunLogBuffer {
     next_seq: u64,
     entries: VecDeque<RunLogEntry>,
@@ -6112,6 +6168,97 @@ impl StoreInner {
             .and_then(|tables| tables.get(table_name))
             .and_then(|columns| columns.get(column_name))
             .map(|(_, label)| *label)
+    }
+
+    fn resolve_draft_target_policy(&self, policy_id: Uuid) -> Result<DraftTargetPolicy> {
+        let policy = self.policies.get(&policy_id).ok_or(ServerError::NotFound {
+            resource: "policy",
+            id: policy_id.to_string(),
+        })?;
+        if policy.archived_at.is_some() {
+            return Err(ServerError::Conflict(format!(
+                "archived policy `{}` cannot be modified",
+                policy.name
+            )));
+        }
+        let base_version = policy
+            .latest_approved_version
+            .or_else(|| (policy.latest_version > 0).then_some(policy.latest_version));
+        Ok(DraftTargetPolicy {
+            policy_name: policy.name.clone(),
+            connection_id: policy.connection_id,
+            environment: policy.environment,
+            base_version,
+        })
+    }
+
+    fn load_validated_draft_schema_changes(
+        &self,
+        deduped_ids: &[Uuid],
+        policy_connection_id: Uuid,
+        policy_name: &str,
+    ) -> Result<Vec<SchemaChange>> {
+        let mut changes: Vec<SchemaChange> = Vec::with_capacity(deduped_ids.len());
+        let mut first_connection_id: Option<Uuid> = None;
+        for &change_id in deduped_ids {
+            let change =
+                self.schema_changes
+                    .get(&change_id)
+                    .cloned()
+                    .ok_or(ServerError::NotFound {
+                        resource: "schema_change",
+                        id: change_id.to_string(),
+                    })?;
+            if change.status == SchemaChangeStatus::Resolved {
+                return Err(ServerError::Validation(format!(
+                    "schema change `{change_id}` is already resolved"
+                )));
+            }
+            if let Some(prev_conn) = first_connection_id {
+                if change.connection_id != prev_conn {
+                    return Err(ServerError::Validation(
+                        "schema_change_ids cannot mix schema changes from different source connections"
+                            .to_owned(),
+                    ));
+                }
+            } else {
+                first_connection_id = Some(change.connection_id);
+            }
+            if change.connection_id != policy_connection_id {
+                return Err(ServerError::Validation(format!(
+                    "schema change `{change_id}` belongs to a different source connection than target policy `{policy_name}`"
+                )));
+            }
+            changes.push(change);
+        }
+        Ok(changes)
+    }
+
+    fn resolve_schema_drift_column_label(
+        &self,
+        connection_id: Uuid,
+        snapshot_id: Uuid,
+        schema_name: &str,
+        table_name: &str,
+        column_name: &str,
+    ) -> Option<ClassificationLabel> {
+        self.latest_classification_for_column_name(
+            connection_id,
+            schema_name,
+            table_name,
+            column_name,
+        )
+        .or_else(|| {
+            let entries = self.suggestions_by_snapshot.get(&snapshot_id)?;
+            let table_ref = format!("{schema_name}.{table_name}");
+            let start = (table_ref.clone(), column_name.to_owned(), Uuid::nil());
+            let end = (table_ref, column_name.to_owned(), Uuid::max());
+            entries
+                .range(start..=end)
+                .filter_map(|(_, _, sug_id)| self.suggestions.get(sug_id))
+                .max_by(|a, b| a.score.total_cmp(&b.score))
+                .map(|sug| sug.suggested_label)
+        })
     }
 }
 
@@ -11250,79 +11397,24 @@ impl MetadataStore for InMemoryStore {
         &self,
         req: PreviewSchemaChangesForDraftRequest,
     ) -> Result<PreviewSchemaChangesForDraftResponse> {
-        if req.schema_change_ids.is_empty() {
-            return Err(ServerError::Validation(
-                "schema_change_ids must contain at least one schema change ID".to_owned(),
-            ));
-        }
-
-        let mut deduped_ids = Vec::with_capacity(req.schema_change_ids.len());
-        let mut seen_ids = BTreeSet::new();
-        for change_id in req.schema_change_ids {
-            if seen_ids.insert(change_id) {
-                deduped_ids.push(change_id);
-            }
-        }
+        let deduped_ids = dedupe_schema_change_ids(&req.schema_change_ids)?;
 
         let guard = self.read()?;
-        let policy = guard
-            .policies
-            .get(&req.policy_id)
-            .ok_or(ServerError::NotFound {
-                resource: "policy",
-                id: req.policy_id.to_string(),
-            })?;
-        if policy.archived_at.is_some() {
-            return Err(ServerError::Conflict(format!(
-                "archived policy `{}` cannot be modified",
-                policy.name
-            )));
-        }
-
-        let policy_name = policy.name.clone();
-        let policy_connection_id = policy.connection_id;
-        let environment = policy.environment;
-        let base_version = policy
-            .latest_approved_version
-            .or_else(|| (policy.latest_version > 0).then_some(policy.latest_version));
+        let DraftTargetPolicy {
+            policy_name,
+            connection_id: policy_connection_id,
+            environment,
+            base_version,
+        } = guard.resolve_draft_target_policy(req.policy_id)?;
         let base_definition = base_version
             .and_then(|v| guard.policy_versions.get(&(req.policy_id, v)))
             .map(|pv| &pv.definition);
 
-        let mut changes: Vec<SchemaChange> = Vec::with_capacity(deduped_ids.len());
-        let mut first_connection_id: Option<Uuid> = None;
-        for &change_id in &deduped_ids {
-            let change =
-                guard
-                    .schema_changes
-                    .get(&change_id)
-                    .cloned()
-                    .ok_or(ServerError::NotFound {
-                        resource: "schema_change",
-                        id: change_id.to_string(),
-                    })?;
-            if change.status == SchemaChangeStatus::Resolved {
-                return Err(ServerError::Validation(format!(
-                    "schema change `{change_id}` is already resolved"
-                )));
-            }
-            if let Some(prev_conn) = first_connection_id {
-                if change.connection_id != prev_conn {
-                    return Err(ServerError::Validation(
-                        "schema_change_ids cannot mix schema changes from different source connections"
-                            .to_owned(),
-                    ));
-                }
-            } else {
-                first_connection_id = Some(change.connection_id);
-            }
-            if change.connection_id != policy_connection_id {
-                return Err(ServerError::Validation(format!(
-                    "schema change `{change_id}` belongs to a different source connection than target policy `{policy_name}`"
-                )));
-            }
-            changes.push(change);
-        }
+        let changes = guard.load_validated_draft_schema_changes(
+            &deduped_ids,
+            policy_connection_id,
+            &policy_name,
+        )?;
 
         let existing_rules: HashMap<(&str, &str, &str), &PolicyColumnRule> = if let Some(def) =
             base_definition
@@ -11364,48 +11456,6 @@ impl MetadataStore for InMemoryStore {
                     .cloned()
             };
 
-        let suggest_label_for_column =
-            |snapshot_id: Uuid, table_ref: &str, col_name: &str| -> Option<ClassificationLabel> {
-                let entries = guard.suggestions_by_snapshot.get(&snapshot_id)?;
-                let start = (table_ref.to_owned(), col_name.to_owned(), Uuid::nil());
-                let end = (table_ref.to_owned(), col_name.to_owned(), Uuid::max());
-                entries
-                    .range(start..=end)
-                    .filter_map(|(_, _, sug_id)| guard.suggestions.get(sug_id))
-                    .max_by(|a, b| a.score.total_cmp(&b.score))
-                    .map(|sug| sug.suggested_label)
-            };
-
-        let resolve_column_label = |snapshot_id: Uuid,
-                                    schema_name: &str,
-                                    table_name: &str,
-                                    col_name: &str|
-         -> Option<ClassificationLabel> {
-            let catalog_label = guard.latest_classification_for_column_name(
-                policy_connection_id,
-                schema_name,
-                table_name,
-                col_name,
-            );
-            catalog_label.or_else(|| {
-                let table_ref = format!("{schema_name}.{table_name}");
-                suggest_label_for_column(snapshot_id, &table_ref, col_name)
-            })
-        };
-
-        let resolve_added_default = |label: Option<ClassificationLabel>,
-                                     logical_type: &str,
-                                     col_name: &str|
-         -> ColumnAction {
-            match label {
-                Some(label) if is_sensitive_label(label) => {
-                    resolve_recommended_action(label, logical_type, col_name, environment)
-                }
-                Some(_) => ColumnAction::Keep,
-                None => ColumnAction::Drop,
-            }
-        };
-
         let mut catalog_tables_by_key: HashMap<(Uuid, &str, &str), &CatalogTableDto> =
             HashMap::new();
         let mut indexed_snapshots: HashSet<Uuid> = HashSet::new();
@@ -11431,25 +11481,20 @@ impl MetadataStore for InMemoryStore {
         for change in &changes {
             match change.change_kind {
                 SchemaChangeKind::ColumnAdded => {
-                    let Some(col_name) = change.column_name.as_deref() else {
-                        return Err(ServerError::Validation(format!(
-                            "column_added schema change `{}` is missing column_name",
-                            change.id
-                        )));
-                    };
-                    let logical_type = change
-                        .new_logical_type
-                        .as_deref()
-                        .or(change.new_native_type.as_deref())
-                        .unwrap_or("utf8");
-                    let classification = resolve_column_label(
+                    let (col_name, logical_type) = extract_added_column_spec(change)?;
+                    let classification = guard.resolve_schema_drift_column_label(
+                        policy_connection_id,
                         change.snapshot_id,
                         &change.schema_name,
                         &change.table_name,
                         col_name,
                     );
-                    let default_action =
-                        resolve_added_default(classification, logical_type, col_name);
+                    let default_action = resolve_added_column_default_action(
+                        classification,
+                        logical_type,
+                        col_name,
+                        environment,
+                    );
                     let existing_rule =
                         existing_rule_for(&change.schema_name, &change.table_name, col_name);
                     rows.push(DriftPreviewRow {
@@ -11489,7 +11534,8 @@ impl MetadataStore for InMemoryStore {
                                 &change.table_name,
                                 &col.name,
                             );
-                            let detected_label = resolve_column_label(
+                            let detected_label = guard.resolve_schema_drift_column_label(
+                                policy_connection_id,
                                 change.snapshot_id,
                                 &change.schema_name,
                                 &change.table_name,
@@ -11501,10 +11547,11 @@ impl MetadataStore for InMemoryStore {
                                 } else {
                                     (
                                         detected_label,
-                                        resolve_added_default(
+                                        resolve_added_column_default_action(
                                             detected_label,
                                             &col.logical_type,
                                             &col.name,
+                                            environment,
                                         ),
                                     )
                                 };
@@ -11554,7 +11601,8 @@ impl MetadataStore for InMemoryStore {
                             .as_ref()
                             .and_then(|r| r.classification)
                             .or_else(|| {
-                                resolve_column_label(
+                                guard.resolve_schema_drift_column_label(
+                                    policy_connection_id,
                                     change.snapshot_id,
                                     &change.schema_name,
                                     &change.table_name,
@@ -11604,7 +11652,8 @@ impl MetadataStore for InMemoryStore {
                             .as_ref()
                             .and_then(|r| r.classification)
                             .or_else(|| {
-                                resolve_column_label(
+                                guard.resolve_schema_drift_column_label(
+                                    policy_connection_id,
                                     change.snapshot_id,
                                     &change.schema_name,
                                     &change.table_name,
@@ -11653,19 +11702,7 @@ impl MetadataStore for InMemoryStore {
         actor: &AuthUser,
         req: ApplySchemaChangesToDraftRequest,
     ) -> Result<ApplySchemaChangesToDraftResponse> {
-        if req.schema_change_ids.is_empty() {
-            return Err(ServerError::Validation(
-                "schema_change_ids must contain at least one schema change ID".to_owned(),
-            ));
-        }
-
-        let mut deduped_ids = Vec::with_capacity(req.schema_change_ids.len());
-        let mut seen_ids = BTreeSet::new();
-        for change_id in req.schema_change_ids {
-            if seen_ids.insert(change_id) {
-                deduped_ids.push(change_id);
-            }
-        }
+        let deduped_ids = dedupe_schema_change_ids(&req.schema_change_ids)?;
 
         let mut overrides_by_col: BTreeMap<(String, String, String), ApplyDriftColumnOverride> =
             BTreeMap::new();
@@ -11690,30 +11727,12 @@ impl MetadataStore for InMemoryStore {
         }
 
         self.audited_write(|guard| {
-            let (policy_name, policy_connection_id, environment, base_version) = {
-                let policy = guard
-                    .policies
-                    .get(&req.policy_id)
-                    .ok_or(ServerError::NotFound {
-                        resource: "policy",
-                        id: req.policy_id.to_string(),
-                    })?;
-                if policy.archived_at.is_some() {
-                    return Err(ServerError::Conflict(format!(
-                        "archived policy `{}` cannot be modified",
-                        policy.name
-                    )));
-                }
-                let base_ver = policy.latest_approved_version.or_else(|| {
-                    (policy.latest_version > 0).then_some(policy.latest_version)
-                });
-                (
-                    policy.name.clone(),
-                    policy.connection_id,
-                    policy.environment,
-                    base_ver,
-                )
-            };
+            let DraftTargetPolicy {
+                policy_name,
+                connection_id: policy_connection_id,
+                environment,
+                base_version,
+            } = guard.resolve_draft_target_policy(req.policy_id)?;
 
             let base_ver = base_version.ok_or_else(|| {
                 ServerError::Conflict(format!(
@@ -11730,51 +11749,11 @@ impl MetadataStore for InMemoryStore {
                 .definition
                 .clone();
 
-            let mut changes: Vec<SchemaChange> = Vec::with_capacity(deduped_ids.len());
-            let mut first_connection_id: Option<Uuid> = None;
-            for &change_id in &deduped_ids {
-                let change = guard
-                    .schema_changes
-                    .get(&change_id)
-                    .cloned()
-                    .ok_or(ServerError::NotFound {
-                        resource: "schema_change",
-                        id: change_id.to_string(),
-                    })?;
-                if change.status == SchemaChangeStatus::Resolved {
-                    return Err(ServerError::Validation(format!(
-                        "schema change `{change_id}` is already resolved"
-                    )));
-                }
-                if let Some(prev_conn) = first_connection_id {
-                    if change.connection_id != prev_conn {
-                        return Err(ServerError::Validation(
-                            "schema_change_ids cannot mix schema changes from different source connections"
-                                .to_owned(),
-                        ));
-                    }
-                } else {
-                    first_connection_id = Some(change.connection_id);
-                }
-                if change.connection_id != policy_connection_id {
-                    return Err(ServerError::Validation(format!(
-                        "schema change `{change_id}` belongs to a different source connection than target policy `{policy_name}`"
-                    )));
-                }
-                changes.push(change);
-            }
-
-            let suggest_label_for_column =
-                |snapshot_id: Uuid, table_ref: &str, col_name: &str| -> Option<ClassificationLabel> {
-                    let entries = guard.suggestions_by_snapshot.get(&snapshot_id)?;
-                    let start = (table_ref.to_owned(), col_name.to_owned(), Uuid::nil());
-                    let end = (table_ref.to_owned(), col_name.to_owned(), Uuid::max());
-                    entries
-                        .range(start..=end)
-                        .filter_map(|(_, _, sug_id)| guard.suggestions.get(sug_id))
-                        .max_by(|a, b| a.score.total_cmp(&b.score))
-                        .map(|sug| sug.suggested_label)
-                };
+            let changes = guard.load_validated_draft_schema_changes(
+                &deduped_ids,
+                policy_connection_id,
+                &policy_name,
+            )?;
 
             let build_added_column_rule =
                 |snapshot_id: Uuid,
@@ -11783,17 +11762,13 @@ impl MetadataStore for InMemoryStore {
                  col_name: &str,
                  logical_type: &str|
                  -> PolicyColumnRule {
-                    let catalog_label = guard.latest_classification_for_column_name(
+                    let resolved_label = guard.resolve_schema_drift_column_label(
                         policy_connection_id,
+                        snapshot_id,
                         schema_name,
                         table_name,
                         col_name,
                     );
-                    let table_ref = format!("{schema_name}.{table_name}");
-                    let suggested_label = catalog_label
-                        .is_none()
-                        .then(|| suggest_label_for_column(snapshot_id, &table_ref, col_name))
-                        .flatten();
 
                     let key = (
                         schema_name.to_owned(),
@@ -11803,8 +11778,7 @@ impl MetadataStore for InMemoryStore {
                     if let Some(override_spec) = overrides_by_col.get(&key) {
                         let classification = override_spec
                             .classification
-                            .or(catalog_label)
-                            .or(suggested_label)
+                            .or(resolved_label)
                             .or_else(|| {
                                 (environment == PolicyEnvironment::LowerEnv)
                                     .then_some(ClassificationLabel::Confidential)
@@ -11819,30 +11793,21 @@ impl MetadataStore for InMemoryStore {
                             preset_id: None,
                             comment: None,
                         }
-                    } else if let Some(label) = catalog_label.or(suggested_label) {
-                        let action = if is_sensitive_label(label) {
-                            resolve_recommended_action(label, logical_type, col_name, environment)
-                        } else {
-                            ColumnAction::Keep
-                        };
-                        PolicyColumnRule {
-                            column: col_name.to_owned(),
-                            classification: Some(label),
-                            action,
-                            entity_type: None,
-                            key_name: None,
-                            transform_params: None,
-                            preset_id: None,
-                            comment: None,
-                        }
                     } else {
-                        // Deny-by-default: unclassified added columns default to explicit exclusion
-                        // (`drop`) rather than raw pass-through (`keep`).
+                        let action = resolve_added_column_default_action(
+                            resolved_label,
+                            logical_type,
+                            col_name,
+                            environment,
+                        );
+                        let classification = resolved_label.or_else(|| {
+                            (environment == PolicyEnvironment::LowerEnv)
+                                .then_some(ClassificationLabel::Confidential)
+                        });
                         PolicyColumnRule {
                             column: col_name.to_owned(),
-                            classification: (environment == PolicyEnvironment::LowerEnv)
-                                .then_some(ClassificationLabel::Confidential),
-                            action: ColumnAction::Drop,
+                            classification,
+                            action,
                             entity_type: None,
                             key_name: None,
                             transform_params: None,
@@ -11990,17 +11955,7 @@ impl MetadataStore for InMemoryStore {
             for change in &changes {
                 match change.change_kind {
                     SchemaChangeKind::ColumnAdded => {
-                        let Some(col_name) = change.column_name.as_deref() else {
-                            return Err(ServerError::Validation(format!(
-                                "column_added schema change `{}` is missing column_name",
-                                change.id
-                            )));
-                        };
-                        let logical_type = change
-                            .new_logical_type
-                            .as_deref()
-                            .or(change.new_native_type.as_deref())
-                            .unwrap_or("utf8");
+                        let (col_name, logical_type) = extract_added_column_spec(change)?;
                         let new_rule = build_added_column_rule(
                             change.snapshot_id,
                             &change.schema_name,
