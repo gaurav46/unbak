@@ -10,7 +10,10 @@ import {
 import { useRealtimeConnectionState } from '../context/RealtimeContext';
 import { isActiveRunStatus } from '../lib/runMetrics';
 import type { SourceTableRef } from '../lib/destinationNaming';
-import { hashPolicyPrivacySummaryRequest } from '../lib/privacySummary';
+import {
+  createPrivacySummaryQueryPredicate,
+  hashPolicyPrivacySummaryRequest,
+} from '../lib/privacySummary';
 import { hashPolicySubsetEstimateRequest } from '../lib/subsetEstimate';
 import { queryRetryDelay, shouldRetryQuery } from '../lib/queryRetry';
 import { recordClassificationReviewEcho } from '../lib/realtime/classificationReviewEchoRegistry';
@@ -792,11 +795,18 @@ export function useReviewClassifications(snapshotId: string | null) {
       };
     },
     onSettled: (data) => {
-      if (snapshotId && data && data.reviewed > 0) {
+      if (!data || data.reviewed <= 0) {
+        return;
+      }
+      if (snapshotId) {
         void queryClient.invalidateQueries({
           queryKey: ['snapshots', snapshotId, 'classifications'],
         });
       }
+      void queryClient.invalidateQueries({
+        queryKey: ['policies'],
+        predicate: createPrivacySummaryQueryPredicate(snapshotId),
+      });
     },
   });
 }
