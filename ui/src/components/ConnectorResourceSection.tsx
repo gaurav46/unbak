@@ -1,4 +1,5 @@
 import {
+  useMemo,
   useRef,
   useState,
   type ComponentType,
@@ -6,7 +7,7 @@ import {
   type ReactNode,
   type RefObject,
 } from 'react';
-import { BookOpen, Plus, Trash2 } from 'lucide-react';
+import { BookOpen, Plus, Search, Trash2 } from 'lucide-react';
 import type { SecretRef } from '../api/types';
 import { isGuideSectionId, type GuideSectionId } from '../lib/connectorSetupGuides';
 import { formatRbacRequirement } from '../lib/rbacGuidance';
@@ -14,7 +15,13 @@ import { AsyncSection } from './AsyncSection';
 import { TestResultBox } from './ConnectorFormFields';
 import { useSetupGuideVisibility } from './ConnectorSetupGuidePanel';
 import { EmptyState, type EmptyStateIconComponent } from './EmptyState';
-import { ActionButton, FormErrorSummary, OutlinedButton, Heading } from './FormControls';
+import {
+  ActionButton,
+  ClearableTextInput,
+  FormErrorSummary,
+  Heading,
+  OutlinedButton,
+} from './FormControls';
 import { InlineDisclosure } from './InlineDisclosure';
 import { SampleBadge } from './StatusBadge';
 import type {
@@ -105,6 +112,9 @@ export interface ConnectorResourceSectionProps<
   renderSetupGuide?: (props: ConnectorSetupGuideRenderProps<TForm>) => ReactNode;
   getAutoHighlightSection?: (prev: TForm, next: TForm) => GuideSectionId | null;
   renderRowExtra?: (item: TItem) => ReactNode;
+  searchPlaceholder?: string;
+  getPipelineUsageCount?: (item: TItem) => number | null | undefined;
+  onOpenPipelines?: (item: TItem) => void;
   onRequestDelete: (item: TItem) => void;
   onCreateSecret: (mode: 'add' | 'edit') => void;
   onCreateSshTunnelSecret?: (mode: 'add' | 'edit') => void;
@@ -178,6 +188,8 @@ function ConnectorResourceRow<
   renderSetupGuide,
   getAutoHighlightSection,
   renderRowExtra,
+  pipelineUsageCount,
+  onOpenPipelines,
   isGuideVisible,
   onRequestDelete,
   onCreateSecret,
@@ -200,6 +212,8 @@ function ConnectorResourceRow<
   renderSetupGuide?: (props: ConnectorSetupGuideRenderProps<TForm>) => ReactNode;
   getAutoHighlightSection?: (prev: TForm, next: TForm) => GuideSectionId | null;
   renderRowExtra?: (item: TItem) => ReactNode;
+  pipelineUsageCount?: number | null;
+  onOpenPipelines?: (item: TItem) => void;
   isGuideVisible: boolean;
   onRequestDelete: (item: TItem) => void;
   onCreateSecret: (mode: 'add' | 'edit') => void;
@@ -260,6 +274,28 @@ function ConnectorResourceRow<
                 >
                   {item.kind}
                 </span>
+                {pipelineUsageCount !== null &&
+                  pipelineUsageCount !== undefined &&
+                  (pipelineUsageCount > 0 ? (
+                    onOpenPipelines ? (
+                      <button
+                        type="button"
+                        onClick={() => onOpenPipelines(item)}
+                        aria-label={`View ${pipelineUsageCount} ${pipelineUsageCount === 1 ? 'pipeline' : 'pipelines'} using ${item.name}`}
+                        className="rounded bg-indigo-50 px-2 py-0.5 text-[11px] font-medium text-indigo-700 transition-colors hover:bg-indigo-100 focus-ring-visible cursor-pointer"
+                      >
+                        {pipelineUsageCount} {pipelineUsageCount === 1 ? 'pipeline' : 'pipelines'}
+                      </button>
+                    ) : (
+                      <span className="rounded bg-indigo-50 px-2 py-0.5 text-[11px] font-medium text-indigo-700">
+                        {pipelineUsageCount} {pipelineUsageCount === 1 ? 'pipeline' : 'pipelines'}
+                      </span>
+                    )
+                  ) : (
+                    <span className="rounded bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-600">
+                      Unused
+                    </span>
+                  ))}
               </div>
               {renderRowExtra?.(item)}
               <div
@@ -497,13 +533,19 @@ export function ConnectorResourceSection<
   renderSetupGuide,
   getAutoHighlightSection,
   renderRowExtra,
+  searchPlaceholder,
+  getPipelineUsageCount,
+  onOpenPipelines,
   onRequestDelete,
   onCreateSecret,
   onCreateSshTunnelSecret,
 }: ConnectorResourceSectionProps<TItem, TForm>) {
   const addTestButtonRef = useRef<HTMLButtonElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
   const { isGuideVisible, toggleGuideVisibility } = useSetupGuideVisibility();
   const [addActiveSection, setAddActiveSection] = useState<GuideSectionId | null>(null);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [selectedKind, setSelectedKind] = useState<string | null>(null);
   const addGuideId = `add-${idPrefix}-setup-guide`;
   const isAnyFormOpen = crud.showForm || crud.editingId !== null;
   const controlledGuideId = crud.showForm
@@ -511,6 +553,56 @@ export function ConnectorResourceSection<
     : crud.editingId !== null
       ? `edit-${idPrefix}-${crud.editingId}-setup-guide`
       : undefined;
+
+  const availableKinds = useMemo(() => {
+    const seen = new Set<string>();
+    const kinds: string[] = [];
+    for (const item of items) {
+      if (!seen.has(item.kind)) {
+        seen.add(item.kind);
+        kinds.push(item.kind);
+      }
+    }
+    return kinds;
+  }, [items]);
+
+  const effectiveSelectedKind =
+    selectedKind !== null && availableKinds.includes(selectedKind) ? selectedKind : null;
+  const normalizedQuery = searchQuery.trim().toLowerCase();
+  const hasActiveFilter = normalizedQuery.length > 0 || effectiveSelectedKind !== null;
+
+  const filteredItems = useMemo(() => {
+    if (!hasActiveFilter) return items;
+    return items.filter((item) => {
+      if (
+        (selectedItemId != null && item.id === selectedItemId) ||
+        (crud.editingId !== null && item.id === crud.editingId)
+      ) {
+        return true;
+      }
+      if (effectiveSelectedKind !== null && item.kind !== effectiveSelectedKind) {
+        return false;
+      }
+      if (normalizedQuery.length === 0) {
+        return true;
+      }
+      const haystack = `${item.name} ${item.kind} ${configSummary(item.config)}`.toLowerCase();
+      return haystack.includes(normalizedQuery);
+    });
+  }, [
+    items,
+    hasActiveFilter,
+    selectedItemId,
+    crud.editingId,
+    effectiveSelectedKind,
+    normalizedQuery,
+  ]);
+
+  const handleClearFilters = () => {
+    setSearchQuery('');
+    setSelectedKind(null);
+    searchInputRef.current?.focus();
+  };
 
   const handleAddFormChange = (next: TForm) => {
     const autoSection = getAutoHighlightSection?.(crud.addForm, next) ?? null;
@@ -668,6 +760,62 @@ export function ConnectorResourceSection<
         )}
       </InlineDisclosure>
 
+      {!isLoading && !error && items.length > 0 && (
+        <div className="flex flex-wrap items-center gap-2.5 border-b border-slate-200 px-4 sm:px-5 py-3">
+          <ClearableTextInput
+            ref={searchInputRef}
+            type="search"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            onClear={() => setSearchQuery('')}
+            placeholder={searchPlaceholder ?? `Search ${resourcePluralLabel}…`}
+            aria-label={`Search ${resourcePluralLabel}`}
+            clearLabel={`Clear ${resourcePluralLabel} search`}
+            leadingIcon={<Search className="h-3.5 w-3.5" aria-hidden="true" />}
+            containerClassName="flex-1 min-w-[180px]"
+            className="w-full rounded-lg py-1.5 text-xs"
+          />
+          {availableKinds.length > 1 && (
+            <div
+              role="group"
+              aria-label={`Filter ${resourcePluralLabel} by kind`}
+              className="flex flex-wrap items-center gap-1.5"
+            >
+              <button
+                type="button"
+                aria-pressed={effectiveSelectedKind === null}
+                onClick={() => setSelectedKind(null)}
+                className={`rounded px-2.5 py-1 text-xs font-medium transition-colors focus-ring-visible cursor-pointer ${
+                  effectiveSelectedKind === null
+                    ? 'bg-indigo-600 text-white'
+                    : 'bg-slate-100 text-slate-600 hover:bg-slate-200/70 hover:text-slate-900'
+                }`}
+              >
+                All
+              </button>
+              {availableKinds.map((kind) => {
+                const isActive = effectiveSelectedKind === kind;
+                return (
+                  <button
+                    key={kind}
+                    type="button"
+                    aria-pressed={isActive}
+                    onClick={() => setSelectedKind(isActive ? null : kind)}
+                    className={`rounded px-2.5 py-1 text-xs font-mono transition-colors focus-ring-visible cursor-pointer ${
+                      isActive
+                        ? 'bg-indigo-600 text-white font-medium'
+                        : 'bg-slate-100 text-slate-600 hover:bg-slate-200/70 hover:text-slate-900'
+                    }`}
+                  >
+                    {kind}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
       <div className="divide-y divide-slate-100">
         <AsyncSection
           isLoading={isLoading}
@@ -705,32 +853,43 @@ export function ConnectorResourceSection<
             />
           }
         >
-          {items.map((item) => (
-            <ConnectorResourceRow
-              key={item.id}
-              item={item}
-              isSelected={selectedItemId != null && selectedItemId === item.id}
-              hasSelectionSupport={selectedItemId !== undefined}
-              rowIcon={rowIcon}
-              kindBadgeClassName={kindBadgeClassName}
-              configSummaryClassName={configSummaryClassName}
-              resourcePluralLabel={resourcePluralLabel}
-              editFormAriaLabel={editFormAriaLabel}
-              idPrefix={idPrefix}
-              testButtonLabel={testButtonLabel}
-              canRegister={canRegister}
-              keysById={keysById}
-              crud={crud}
-              renderFields={renderFields}
-              renderSetupGuide={renderSetupGuide}
-              getAutoHighlightSection={getAutoHighlightSection}
-              renderRowExtra={renderRowExtra}
-              isGuideVisible={isGuideVisible}
-              onRequestDelete={onRequestDelete}
-              onCreateSecret={onCreateSecret}
-              onCreateSshTunnelSecret={onCreateSshTunnelSecret}
-            />
-          ))}
+          {filteredItems.length === 0 ? (
+            <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-6 text-xs text-slate-600">
+              <span>No {resourcePluralLabel} match the current filter.</span>
+              <OutlinedButton size="sm" onClick={handleClearFilters}>
+                Clear filters
+              </OutlinedButton>
+            </div>
+          ) : (
+            filteredItems.map((item) => (
+              <ConnectorResourceRow
+                key={item.id}
+                item={item}
+                isSelected={selectedItemId != null && selectedItemId === item.id}
+                hasSelectionSupport={selectedItemId !== undefined}
+                rowIcon={rowIcon}
+                kindBadgeClassName={kindBadgeClassName}
+                configSummaryClassName={configSummaryClassName}
+                resourcePluralLabel={resourcePluralLabel}
+                editFormAriaLabel={editFormAriaLabel}
+                idPrefix={idPrefix}
+                testButtonLabel={testButtonLabel}
+                canRegister={canRegister}
+                keysById={keysById}
+                crud={crud}
+                renderFields={renderFields}
+                renderSetupGuide={renderSetupGuide}
+                getAutoHighlightSection={getAutoHighlightSection}
+                renderRowExtra={renderRowExtra}
+                pipelineUsageCount={getPipelineUsageCount?.(item)}
+                onOpenPipelines={onOpenPipelines}
+                isGuideVisible={isGuideVisible}
+                onRequestDelete={onRequestDelete}
+                onCreateSecret={onCreateSecret}
+                onCreateSshTunnelSecret={onCreateSshTunnelSecret}
+              />
+            ))
+          )}
         </AsyncSection>
       </div>
     </section>
