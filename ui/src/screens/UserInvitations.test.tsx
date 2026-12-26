@@ -16,10 +16,10 @@ describe('Email invitations, activation, and password reset flows', () => {
     const user = userEvent.setup();
     renderAppAs('casey.admin', 'users');
 
-    // Pending invitations card renders seeded invitations.
-    const pendingSection = await screen.findByRole('region', { name: /pending invitations/i });
-    expect(within(pendingSection).getByText('Elena Rostova')).toBeInTheDocument();
-    expect(within(pendingSection).getByText('Marcus Chen')).toBeInTheDocument();
+    // Invitations card renders seeded invitations.
+    const invitationsSection = await screen.findByRole('region', { name: /^invitations$/i });
+    expect(within(invitationsSection).getByText('Elena Rostova')).toBeInTheDocument();
+    expect(within(invitationsSection).getByText('Marcus Chen')).toBeInTheDocument();
 
     // Open Invite user form and send an invitation.
     await user.click(screen.getByRole('button', { name: /^invite user$/i }));
@@ -29,17 +29,17 @@ describe('Email invitations, activation, and password reset flows', () => {
     await user.type(within(inviteForm).getByLabelText(/username/i), 'nina.patel');
     await user.click(within(inviteForm).getByRole('button', { name: /send invitation/i }));
 
-    // One-time copyable activation link banner appears and invitation is listed.
+    // One-time selectable activation link banner appears and invitation is listed.
     await waitFor(() => {
       expect(
         screen.getByText(/sent invitation email to nina\.patel@acme\.example/i),
       ).toBeInTheDocument();
     });
-    expect(screen.getByText(/\/invite\/unbak_inv_/i)).toBeInTheDocument();
-    expect(within(pendingSection).getByText('Nina Patel')).toBeInTheDocument();
+    expect(screen.getByDisplayValue(/\/invite\/unbak_inv_/i)).toBeInTheDocument();
+    expect(within(invitationsSection).getByText('Nina Patel')).toBeInTheDocument();
 
     // Resend rotates the token and updates feedback.
-    const ninaRow = within(pendingSection).getByText('Nina Patel').closest('li');
+    const ninaRow = within(invitationsSection).getByText('Nina Patel').closest('li');
     expect(ninaRow).not.toBeNull();
     await user.click(within(ninaRow!).getByRole('button', { name: /resend/i }));
     await waitFor(() => {
@@ -48,10 +48,11 @@ describe('Email invitations, activation, and password reset flows', () => {
       ).toBeInTheDocument();
     });
 
-    // Revoke removes the pending invitation.
-    await user.click(within(ninaRow!).getByRole('button', { name: /revoke/i }));
+    // Revoke requires inline confirmation before removing the pending invitation.
+    await user.click(within(ninaRow!).getByRole('button', { name: /^revoke$/i }));
+    await user.click(within(ninaRow!).getByRole('button', { name: /confirm revoke/i }));
     await waitFor(() => {
-      expect(within(pendingSection).queryByText('Nina Patel')).not.toBeInTheDocument();
+      expect(within(invitationsSection).queryByText('Nina Patel')).not.toBeInTheDocument();
     });
   });
 
@@ -113,7 +114,7 @@ describe('Email invitations, activation, and password reset flows', () => {
         screen.getByText(/created one-time activation link for manual\.user@acme\.example/i),
       ).toBeInTheDocument();
     });
-    expect(screen.getByText(/\/invite\/unbak_inv_manual_only_token/i)).toBeInTheDocument();
+    expect(screen.getByDisplayValue(/\/invite\/unbak_inv_manual_only_token/i)).toBeInTheDocument();
   });
 
   it('activates a pending invitation at /invite/:token using PQC and signs the user in', async () => {

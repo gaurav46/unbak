@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState, type SubmitEvent } from 'react';
+import { useMemo, useRef, useState, type RefObject, type SubmitEvent } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -31,6 +31,9 @@ import {
   TextInput,
   focusFieldById,
 } from '../../components/FormControls';
+import { InlineConfirmAction } from '../../components/InlineConfirmAction';
+import { LoadingStatus } from '../../components/LiveStatusRegion';
+import { QueryErrorBanner } from '../../components/QueryErrorBanner';
 import { formatRoleLabel } from '../../context/SessionContext';
 import {
   DELEGABLE_APPROVER_PERMISSIONS,
@@ -88,6 +91,8 @@ function deriveUsernameFromEmail(email: string): string {
     .slice(0, 64);
 }
 
+const USERNAME_PATTERN = /^[A-Za-z0-9._-]{2,64}$/;
+
 export interface FreshInviteLink {
   invitationId: string;
   email: string;
@@ -103,10 +108,11 @@ export interface PendingInvitationsCardProps {
   freshLinksById: Readonly<Record<string, string>>;
   latestFreshLink: FreshInviteLink | null;
   onDismissFreshLink: () => void;
-  resendingId: string | null;
-  revokingId: string | null;
+  resendingIds: ReadonlySet<string>;
+  revokingIds: ReadonlySet<string>;
   onResend: (invitation: UserInvitation) => Promise<void>;
   onRevoke: (invitation: UserInvitation) => Promise<void>;
+  fallbackFocusRef?: RefObject<HTMLElement | null>;
 }
 
 export function PendingInvitationsCard({
@@ -115,49 +121,101 @@ export function PendingInvitationsCard({
   freshLinksById,
   latestFreshLink,
   onDismissFreshLink,
-  resendingId,
-  revokingId,
+  resendingIds,
+  revokingIds,
   onResend,
   onRevoke,
+  fallbackFocusRef,
 }: PendingInvitationsCardProps) {
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [copyFailedKey, setCopyFailedKey] = useState<string | null>(null);
+  const [confirmingRevokeIds, setConfirmingRevokeIds] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
   const [nowMs] = useState(() => Date.now());
 
-  const pendingInvitations = useMemo(
-    () => invitations.filter((inv) => inv.status === 'pending'),
-    [invitations],
+  const visibleInvitations = useMemo(() => {
+    const active = invitations.filter(
+      (inv) => inv.status === 'pending' || inv.status === 'expired',
+    );
+    return [...active].sort((a, b) => {
+      if (a.status === b.status) return 0;
+      return a.status === 'pending' ? -1 : 1;
+    });
+  }, [invitations]);
+
+  const pendingCount = useMemo(
+    () => visibleInvitations.filter((inv) => inv.status === 'pending').length,
+    [visibleInvitations],
   );
+  const expiredCount = visibleInvitations.length - pendingCount;
+
+  const statusSummaryLabel = useMemo(() => {
+    const parts: string[] = [];
+    if (pendingCount > 0) parts.push(`${pendingCount} pending`);
+    if (expiredCount > 0) parts.push(`${expiredCount} expired`);
+    return parts.join(' · ');
+  }, [pendingCount, expiredCount]);
+
+  const setRowConfirmingRevoke = (invitationId: string, confirming: boolean) => {
+    setConfirmingRevokeIds((prev) => {
+      const next = new Set(prev);
+      if (confirming) {
+        next.add(invitationId);
+      } else {
+        next.delete(invitationId);
+      }
+      return next;
+    });
+  };
 
   const copyAbsoluteUrl = async (invitationId: string, invitePath: string) => {
     const fullUrl = `${window.location.origin}${invitePath}`;
+    const failureKey = `${invitationId}:${invitePath}`;
+    if (!navigator.clipboard?.writeText) {
+      setCopiedId(null);
+      setCopyFailedKey(failureKey);
+      return;
+    }
     try {
       await navigator.clipboard.writeText(fullUrl);
+      setCopyFailedKey((prev) => (prev === failureKey ? null : prev));
       setCopiedId(invitationId);
       setTimeout(() => {
         setCopiedId((prev) => (prev === invitationId ? null : prev));
       }, 2500);
     } catch {
-      // Clipboard API may be blocked in non-HTTPS or headless environments; ignore silently.
+      setCopiedId(null);
+      setCopyFailedKey(failureKey);
     }
   };
 
-  if (pendingInvitations.length === 0 && !latestFreshLink) {
+  if (visibleInvitations.length === 0 && !latestFreshLink) {
     return null;
   }
 
+  const latestFreshUrl = latestFreshLink
+    ? `${window.location.origin}${latestFreshLink.invitePath}`
+    : null;
+  const latestFreshCopyFailed =
+    latestFreshLink !== null &&
+    copyFailedKey === `${latestFreshLink.invitationId}:${latestFreshLink.invitePath}`;
+
   return (
     <section
-      aria-label="Pending invitations"
+      aria-label="Invitations"
       className="rounded-xl border border-outline bg-white overflow-hidden"
     >
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-4 py-3 bg-slate-50/70">
         <div className="min-w-0">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <Mail className="h-4 w-4 text-indigo-600 shrink-0" aria-hidden="true" />
-            <h3 className="text-sm font-semibold text-slate-900">Pending invitations</h3>
-            <span className="rounded-full bg-indigo-50 border border-indigo-200 px-2 py-0.5 text-xs font-semibold text-indigo-800">
-              {pendingInvitations.length}
-            </span>
+            <h3 className="text-sm font-semibold text-slate-900">Invitations</h3>
+            {statusSummaryLabel && (
+              <span className="rounded-full bg-indigo-50 border border-indigo-200 px-2.5 py-0.5 text-xs font-semibold text-indigo-800">
+                {statusSummaryLabel}
+              </span>
+            )}
           </div>
           <p className="mt-0.5 text-xs text-slate-600">
             {smtpConfigured
@@ -167,7 +225,7 @@ export function PendingInvitationsCard({
         </div>
       </div>
 
-      {latestFreshLink && (
+      {latestFreshLink && latestFreshUrl && (
         <div
           data-testid="fresh-invite-link-banner"
           className={`border-b px-4 py-3 text-xs space-y-2 ${
@@ -208,7 +266,10 @@ export function PendingInvitationsCard({
             <button
               type="button"
               aria-label="Dismiss activation link banner"
-              onClick={onDismissFreshLink}
+              onClick={() => {
+                setCopyFailedKey(null);
+                onDismissFreshLink();
+              }}
               className="focus-ring-visible rounded-md p-1 hover:bg-black/5 shrink-0"
             >
               <X className="h-3.5 w-3.5" aria-hidden="true" />
@@ -216,9 +277,15 @@ export function PendingInvitationsCard({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <code className="flex-1 min-w-0 truncate rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-[11px] text-slate-800">
-              {`${window.location.origin}${latestFreshLink.invitePath}`}
-            </code>
+            <input
+              type="text"
+              readOnly
+              aria-label="One-time activation link"
+              value={latestFreshUrl}
+              onClick={(e) => e.currentTarget.select()}
+              onFocus={(e) => e.currentTarget.select()}
+              className="focus-ring-visible flex-1 min-w-0 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-800"
+            />
             <OutlinedButton
               type="button"
               onClick={() =>
@@ -239,25 +306,39 @@ export function PendingInvitationsCard({
               )}
             </OutlinedButton>
           </div>
+
+          {latestFreshCopyFailed && (
+            <p role="alert" className="flex items-center gap-1.5 text-xs font-medium text-rose-700">
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span>Clipboard blocked. Select and copy the link above.</span>
+            </p>
+          )}
         </div>
       )}
 
-      {pendingInvitations.length > 0 && (
+      {visibleInvitations.length > 0 && (
         <ul className="divide-y divide-slate-200">
-          {pendingInvitations.map((inv) => {
+          {visibleInvitations.map((inv) => {
+            const isExpired = inv.status === 'expired';
             const badge = deliveryBadgeMeta(inv.delivery_status);
             const freshPath = freshLinksById[inv.id];
-            const isResending = resendingId === inv.id;
-            const isRevoking = revokingId === inv.id;
+            const isResending = resendingIds.has(inv.id);
+            const isRevoking = revokingIds.has(inv.id);
             const isBusy = isResending || isRevoking;
+            const isConfirmingRevoke = confirmingRevokeIds.has(inv.id);
+            const rowCopyFailed =
+              !isExpired &&
+              Boolean(freshPath) &&
+              copyFailedKey === `${inv.id}:${freshPath}` &&
+              latestFreshLink?.invitationId !== inv.id;
 
             return (
               <li
                 key={inv.id}
-                aria-label={`Pending invitation for ${inv.email}`}
+                aria-label={`${isExpired ? 'Expired' : 'Pending'} invitation for ${inv.email}`}
                 className="flex flex-wrap items-center justify-between gap-3 px-4 py-3"
               >
-                <div className="min-w-0 space-y-1">
+                <div className="min-w-0 flex-1 space-y-1">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="text-sm font-semibold text-slate-900">{inv.display_name}</span>
                     <span className="text-xs text-slate-600 wrap-break-word">{inv.email}</span>
@@ -272,21 +353,47 @@ export function PendingInvitationsCard({
                         {formatRoleLabel(r)}
                       </span>
                     ))}
-                    <span
-                      title={inv.delivery_error ?? undefined}
-                      className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${badge.className}`}
-                    >
-                      {badge.label}
-                    </span>
+                    {isExpired ? (
+                      <span className="rounded-full bg-rose-50 text-rose-800 border border-rose-200 px-2 py-0.5 text-[11px] font-semibold">
+                        Expired
+                      </span>
+                    ) : (
+                      <span
+                        title={inv.delivery_error ?? undefined}
+                        className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${badge.className}`}
+                      >
+                        {badge.label}
+                      </span>
+                    )}
                     <span className="inline-flex items-center gap-1 text-[11px] text-slate-600">
                       <Clock className="h-3 w-3 shrink-0" aria-hidden="true" />
-                      {formatExpiryRelative(inv.expires_at, nowMs)}
+                      {isExpired ? 'Expired' : formatExpiryRelative(inv.expires_at, nowMs)}
                     </span>
                   </div>
+                  {rowCopyFailed && freshPath && (
+                    <div className="pt-1.5 space-y-1.5">
+                      <input
+                        type="text"
+                        readOnly
+                        aria-label={`Activation link for ${inv.email}`}
+                        value={`${window.location.origin}${freshPath}`}
+                        onClick={(e) => e.currentTarget.select()}
+                        onFocus={(e) => e.currentTarget.select()}
+                        className="focus-ring-visible w-full rounded-md border border-slate-300 bg-white px-2.5 py-1 font-mono text-xs text-slate-800"
+                      />
+                      <p
+                        role="alert"
+                        className="flex items-center gap-1.5 text-xs font-medium text-rose-700"
+                      >
+                        <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                        <span>Clipboard blocked. Select and copy the link above.</span>
+                      </p>
+                    </div>
+                  )}
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
-                  {freshPath && (
+                  {!isConfirmingRevoke && !isExpired && freshPath && (
                     <OutlinedButton
                       type="button"
                       disabled={isBusy}
@@ -306,28 +413,46 @@ export function PendingInvitationsCard({
                       )}
                     </OutlinedButton>
                   )}
-                  <OutlinedButton
-                    type="button"
-                    disabled={isBusy}
-                    onClick={() => void onResend(inv)}
-                    className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium"
-                  >
-                    <RefreshCw
-                      className={`h-3.5 w-3.5 ${isResending ? 'animate-spin' : ''}`}
-                      aria-hidden="true"
-                    />
-                    <span>{isResending ? 'Resending…' : 'Resend'}</span>
-                  </OutlinedButton>
-                  <OutlinedButton
-                    type="button"
-                    tone="danger"
-                    disabled={isBusy}
-                    onClick={() => void onRevoke(inv)}
-                    className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium"
-                  >
-                    <XCircle className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>{isRevoking ? 'Revoking…' : 'Revoke'}</span>
-                  </OutlinedButton>
+                  {!isConfirmingRevoke && (
+                    <OutlinedButton
+                      type="button"
+                      disabled={isBusy}
+                      onClick={() => void onResend(inv)}
+                      className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium"
+                    >
+                      <RefreshCw
+                        className={`h-3.5 w-3.5 ${isResending ? 'animate-spin' : ''}`}
+                        aria-hidden="true"
+                      />
+                      <span>{isResending ? 'Resending…' : 'Resend'}</span>
+                    </OutlinedButton>
+                  )}
+                  <InlineConfirmAction
+                    confirming={isConfirmingRevoke}
+                    onConfirmingChange={(next) => setRowConfirmingRevoke(inv.id, next)}
+                    triggerLabel="Revoke"
+                    triggerIcon={<XCircle className="h-3.5 w-3.5" aria-hidden="true" />}
+                    triggerDisabled={isBusy}
+                    confirmLabel="Confirm revoke"
+                    confirmPendingLabel="Revoking…"
+                    cancelLabel="Cancel"
+                    confirmGroupLabel={`Confirm revoke invitation for ${inv.email}`}
+                    confirmSummary={
+                      <span className="pl-1 text-xs font-medium text-slate-700">
+                        Revoke invitation?
+                      </span>
+                    }
+                    pending={isRevoking}
+                    onConfirm={async () => {
+                      await onRevoke(inv);
+                      setRowConfirmingRevoke(inv.id, false);
+                    }}
+                    fallbackFocusRef={fallbackFocusRef}
+                    triggerClassName="focus-ring-visible inline-flex items-center gap-1.5 rounded-lg border border-rose-300 bg-white px-2.5 py-1.5 text-xs font-medium text-rose-700 hover:bg-rose-50 disabled:cursor-not-allowed disabled:opacity-45"
+                    confirmGroupClassName="inline-flex flex-wrap items-center gap-2 rounded-full border border-slate-200 bg-slate-50 px-2.5 py-1"
+                    confirmClassName="focus-ring-visible min-h-8 rounded-full bg-rose-600 px-3 py-1 text-xs font-semibold text-white hover:bg-rose-700 disabled:opacity-50"
+                    cancelClassName="focus-ring-visible min-h-8 rounded-full border border-outline bg-white px-3 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                  />
                 </div>
               </li>
             );
@@ -340,6 +465,10 @@ export function PendingInvitationsCard({
 
 export interface InviteUserFormProps {
   roles: readonly RoleRecord[];
+  rolesError: unknown;
+  rolesLoading: boolean;
+  rolesFetching: boolean;
+  onRetryRoles: () => void;
   permissions: readonly PermissionInfo[];
   callerPermissions: readonly Permission[];
   smtpConfigured: boolean;
@@ -350,6 +479,10 @@ export interface InviteUserFormProps {
 
 export function InviteUserForm({
   roles,
+  rolesError,
+  rolesLoading,
+  rolesFetching,
+  onRetryRoles,
   permissions,
   callerPermissions,
   smtpConfigured,
@@ -376,6 +509,7 @@ export function InviteUserForm({
   }>({});
   const [error, setError] = useState<string | null>(null);
   const rolesFieldsetRef = useRef<HTMLFieldSetElement | null>(null);
+  const rolesUnavailable = Boolean(rolesError || rolesLoading);
 
   const canApplyDraft = canApplyOverrideDraft(
     callerPermissions,
@@ -416,6 +550,7 @@ export function InviteUserForm({
 
   const submitInvite = async (effectiveOverrides: PermissionOverride[]) => {
     setError(null);
+    if (rolesUnavailable) return;
     const trimmedEmail = email.trim().toLowerCase();
     const trimmedDisplayName = displayName.trim();
     const trimmedUsername = username.trim();
@@ -443,6 +578,11 @@ export function InviteUserForm({
     }
     if (!trimmedUsername) {
       nextErrors.username = 'Username is required.';
+    } else if (!USERNAME_PATTERN.test(trimmedUsername)) {
+      nextErrors.username =
+        trimmedUsername.length < 2 || trimmedUsername.length > 64
+          ? 'Username must be between 2 and 64 characters.'
+          : 'Username may only contain ASCII letters, digits, `.`, `_`, or `-`.';
     }
     if (selectedRoles.length === 0) {
       nextErrors.roles = 'Select at least one role.';
@@ -567,7 +707,7 @@ export function InviteUserForm({
         <FormField
           id="invite-user-username"
           label="Username"
-          hint="ASCII letters, digits, `.`, `_`, or `-`."
+          hint="2–64 characters: ASCII letters, digits, `.`, `_`, or `-`."
           error={fieldErrors.username}
         >
           {(controlProps) => (
@@ -607,50 +747,67 @@ export function InviteUserForm({
 
       <fieldset ref={rolesFieldsetRef} className="space-y-2">
         <legend className="text-xs font-semibold text-slate-700">Assign roles</legend>
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
-          {roles.map((role) => {
-            const missingPerms = missingGrantablePermissions(
-              callerPermissions,
-              role.permissions,
-              false,
-            );
-            const ungrantable = missingPerms.length > 0;
-            const checked = selectedRoles.includes(role.name);
-            const delegatedApprover = isDelegatedApproverRole(role, callerPermissions, false);
-            const checkboxId = `invite-role-${role.id}`;
-            return (
-              <label
-                key={role.id}
-                htmlFor={checkboxId}
-                className={`flex items-start gap-2.5 rounded-lg border p-2.5 text-xs transition-colors ${
-                  ungrantable
-                    ? 'border-slate-200 bg-slate-50 opacity-60 cursor-not-allowed'
-                    : checked
-                      ? 'border-indigo-300 bg-indigo-50/50 cursor-pointer'
-                      : 'border-outline bg-white hover:bg-slate-50 cursor-pointer'
-                }`}
-              >
-                <Checkbox
-                  id={checkboxId}
-                  checked={checked}
-                  disabled={ungrantable}
-                  onChange={() => toggleRole(role.name)}
-                  className="mt-0.5"
-                />
-                <span className="min-w-0 font-semibold text-slate-900">
-                  {role.display_name}
-                  <span className="block font-normal text-[11px] text-slate-600">
-                    {ungrantable
-                      ? `Requires ${missingPerms.slice(0, 2).join(', ')}`
-                      : delegatedApprover
-                        ? 'Scoped approver delegation'
-                        : `${role.permissions.length} permissions`}
+        {rolesError ? (
+          <QueryErrorBanner
+            error={rolesError}
+            title="Roles could not be loaded."
+            fallback="Retry loading roles to assign roles to this user."
+            onRetry={onRetryRoles}
+            isRetrying={rolesFetching}
+            compact
+            className="mt-1"
+            testId="invite-user-roles-error-banner"
+          />
+        ) : rolesLoading ? (
+          <LoadingStatus as="p" className="pt-1 text-xs text-slate-600">
+            Loading roles…
+          </LoadingStatus>
+        ) : (
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+            {roles.map((role) => {
+              const missingPerms = missingGrantablePermissions(
+                callerPermissions,
+                role.permissions,
+                false,
+              );
+              const ungrantable = missingPerms.length > 0;
+              const checked = selectedRoles.includes(role.name);
+              const delegatedApprover = isDelegatedApproverRole(role, callerPermissions, false);
+              const checkboxId = `invite-role-${role.id}`;
+              return (
+                <label
+                  key={role.id}
+                  htmlFor={checkboxId}
+                  className={`flex items-start gap-2.5 rounded-lg border p-2.5 text-xs transition-colors ${
+                    ungrantable
+                      ? 'border-slate-200 bg-slate-50 opacity-60 cursor-not-allowed'
+                      : checked
+                        ? 'border-indigo-300 bg-indigo-50/50 cursor-pointer'
+                        : 'border-outline bg-white hover:bg-slate-50 cursor-pointer'
+                  }`}
+                >
+                  <Checkbox
+                    id={checkboxId}
+                    checked={checked}
+                    disabled={ungrantable}
+                    onChange={() => toggleRole(role.name)}
+                    className="mt-0.5"
+                  />
+                  <span className="min-w-0 font-semibold text-slate-900">
+                    {role.display_name}
+                    <span className="block font-normal text-[11px] text-slate-600">
+                      {ungrantable
+                        ? `Requires ${missingPerms.slice(0, 2).join(', ')}`
+                        : delegatedApprover
+                          ? 'Scoped approver delegation'
+                          : `${role.permissions.length} permissions`}
+                    </span>
                   </span>
-                </span>
-              </label>
-            );
-          })}
-        </div>
+                </label>
+              );
+            })}
+          </div>
+        )}
         <FieldError id="invite-user-roles-error" error={fieldErrors.roles} />
       </fieldset>
 
@@ -730,6 +887,7 @@ export function InviteUserForm({
           type="submit"
           tone="primary"
           pending={pending}
+          disabled={rolesUnavailable}
           pendingLabel={smtpConfigured ? 'Sending invite…' : 'Creating link…'}
           icon={<Send className="h-4 w-4" aria-hidden="true" />}
           className="rounded-full px-4 py-2 text-sm font-semibold"
