@@ -2967,6 +2967,7 @@ async fn preview_schema_changes_for_draft_large_schema_indexed_lookups() {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     }
                 })
                 .collect(),
@@ -2982,6 +2983,7 @@ async fn preview_schema_changes_for_draft_large_schema_indexed_lookups() {
                 definition: PolicyDefinition {
                     tables: policy_tables,
                     subsetting: None,
+                    virtual_foreign_keys: Vec::new(),
                 },
             },
         )

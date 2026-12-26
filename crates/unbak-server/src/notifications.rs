@@ -4187,9 +4187,11 @@ mod tests {
                                 transform_params: None,
                                 preset_id: None,
                                 comment: None,
+                                fk_override: false,
                             }],
                             rows: vec![],
                         }],
+                        virtual_foreign_keys: Vec::new(),
                     },
                 },
             )
@@ -4324,9 +4326,11 @@ mod tests {
                     transform_params: None,
                     preset_id: None,
                     comment: None,
+                    fk_override: false,
                 }],
                 rows: vec![],
             }],
+            virtual_foreign_keys: Vec::new(),
         }
     }
 

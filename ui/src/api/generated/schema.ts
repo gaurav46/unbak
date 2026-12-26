@@ -2707,6 +2707,19 @@ export interface components {
         };
         /** @enum {string} */
         ColumnAction: "keep" | "drop" | "null" | "redact" | "tokenize" | "fake" | "date_shift" | "generalize" | "cast" | "json_mask" | "xml_mask" | "character_scramble" | "regex_mask" | "noise" | "constant" | "categorical" | "custom_categorical";
+        ColumnFkInheritanceDto: {
+            conflict_reason?: string | null;
+            constraint_name: string;
+            inherited_action: components["schemas"]["ColumnAction"];
+            inherited_key_name?: string | null;
+            inherited_transform_params?: components["schemas"]["TransformParams"] | null;
+            is_virtual: boolean;
+            source_column: string;
+            source_schema: string;
+            source_table: string;
+            source_table_ref: string;
+            status: components["schemas"]["FkInheritanceStatus"];
+        };
         ColumnPreviewResult: {
             action: components["schemas"]["ColumnAction"];
             classification: components["schemas"]["ClassificationLabel"] | null;
@@ -2723,6 +2736,7 @@ export interface components {
             confidence_score: number | null;
             current_action: components["schemas"]["ColumnAction"] | null;
             detector: string | null;
+            fk_inheritance?: components["schemas"]["ColumnFkInheritanceDto"] | null;
             label: components["schemas"]["ClassificationLabel"] | null;
             /** @enum {string} */
             label_source: "approved" | "suggested" | "policy" | "none";
@@ -3176,6 +3190,8 @@ export interface components {
         };
         /** @enum {string} */
         FakeKind: "first_name" | "last_name" | "full_name" | "email" | "phone" | "address" | "mrn" | "city" | "company" | "ssn" | "credit_card" | "ip_address" | "uuid" | "state" | "zip" | "country";
+        /** @enum {string} */
+        FkInheritanceStatus: "inherited" | "overridden" | "conflict";
         GeneralizeMode: ("zip3_safe_harbor" | "year_only") | {
             /** Format: int64 */
             bucket: number;
@@ -3729,6 +3745,7 @@ export interface components {
             column: string;
             comment?: string | null;
             entity_type?: string | null;
+            fk_override?: boolean;
             key_name?: string | null;
             /** Format: uuid */
             preset_id?: string | null;
@@ -3746,6 +3763,7 @@ export interface components {
         PolicyDefinition: {
             subsetting?: components["schemas"]["PolicySubsettingConfig"] | null;
             tables: components["schemas"]["PolicyTableRule"][];
+            virtual_foreign_keys?: components["schemas"]["PolicyVirtualForeignKey"][];
         };
         /** @enum {string} */
         PolicyEnvironment: "prod-analytics" | "lower-env";

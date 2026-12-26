@@ -2030,6 +2030,7 @@ mod tests {
                 }),
                 extra_entity_keys: BTreeMap::new(),
             }],
+            virtual_foreign_keys: Vec::new(),
         };
 
         let classifications = BTreeMap::from([
@@ -2223,6 +2224,7 @@ mod tests {
                 }),
                 extra_entity_keys: BTreeMap::new(),
             }],
+            virtual_foreign_keys: Vec::new(),
         };
 
         let classifications = BTreeMap::from([
@@ -2477,6 +2479,7 @@ mod tests {
                 }),
                 extra_entity_keys: BTreeMap::new(),
             }],
+            virtual_foreign_keys: Vec::new(),
         };
 
         let classifications = BTreeMap::from([
@@ -2626,6 +2629,7 @@ mod tests {
                 }),
                 extra_entity_keys: BTreeMap::new(),
             }],
+            virtual_foreign_keys: Vec::new(),
         };
 
         let classifications = BTreeMap::from([
@@ -3002,6 +3006,7 @@ mod tests {
                 }),
                 extra_entity_keys: BTreeMap::new(),
             }],
+            virtual_foreign_keys: Vec::new(),
         };
 
         let classifications = BTreeMap::from([
@@ -3554,6 +3559,7 @@ mod tests {
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
             }],
+            virtual_foreign_keys: Vec::new(),
         };
 
         let plan = PolicyCompiler::compile(&policy, &meta, &classifications).expect("compile");
@@ -3708,6 +3714,7 @@ mod tests {
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
             }],
+            virtual_foreign_keys: Vec::new(),
         };
 
         let classifications = BTreeMap::from([
@@ -3800,6 +3807,7 @@ mod tests {
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
             }],
+            virtual_foreign_keys: Vec::new(),
         };
         let classifications = BTreeMap::from([
             ("id".to_owned(), ClassificationLabel::Public),
@@ -3873,6 +3881,7 @@ mod tests {
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
             }],
+            virtual_foreign_keys: Vec::new(),
         };
 
         let deid_plan =
@@ -4015,6 +4024,7 @@ mod tests {
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
             }],
+            virtual_foreign_keys: Vec::new(),
         };
         let classifications = BTreeMap::from([
             ("id".to_owned(), ClassificationLabel::Public),
@@ -4191,6 +4201,7 @@ mod tests {
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
             }],
+            virtual_foreign_keys: Vec::new(),
         };
         let classifications = ["id", "status", "region"]
             .into_iter()
@@ -4356,6 +4367,7 @@ mod tests {
                 }),
                 extra_entity_keys: BTreeMap::new(),
             }],
+            virtual_foreign_keys: Vec::new(),
         };
         let classifications = BTreeMap::from([
             ("patient_id".to_owned(), ClassificationLabel::PhiDirect),
@@ -4886,6 +4898,7 @@ mod tests {
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
             }],
+            virtual_foreign_keys: Vec::new(),
         };
         let classifications = BTreeMap::from([
             ("id".to_owned(), ClassificationLabel::Public),
@@ -5063,6 +5076,7 @@ mod tests {
                 row_rules: vec![],
             }],
             subsetting: None,
+            virtual_foreign_keys: Vec::new(),
         };
 
         let classifications = BTreeMap::from([
@@ -5303,6 +5317,7 @@ mod tests {
                 row_rules: vec![],
             }],
             subsetting: None,
+            virtual_foreign_keys: Vec::new(),
         };
         let self_compiled =
             PolicyCompiler::compile(&self_spec, &meta, &classifications).expect("self compile");
@@ -5388,6 +5403,7 @@ mod tests {
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
             }],
+            virtual_foreign_keys: Vec::new(),
         };
         let cls = BTreeMap::from([
             ("flag".to_owned(), ClassificationLabel::Public),
@@ -5480,6 +5496,7 @@ mod tests {
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
             }],
+            virtual_foreign_keys: Vec::new(),
         };
         let classifications = BTreeMap::from([("count".to_owned(), ClassificationLabel::Public)]);
         let mut plan = PolicyCompiler::compile(&spec, &meta, &classifications).unwrap();
@@ -5551,6 +5568,7 @@ mod tests {
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
             }],
+            virtual_foreign_keys: Vec::new(),
         };
         let cls = BTreeMap::from([
             ("flag".to_owned(), ClassificationLabel::Public),
@@ -5704,6 +5722,7 @@ mod tests {
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
             }],
+            virtual_foreign_keys: Vec::new(),
         };
         let cls = BTreeMap::from([("payload".to_owned(), ClassificationLabel::PhiDirect)]);
         let compiled = PolicyCompiler::compile(&spec, &meta, &cls).unwrap();
@@ -5933,6 +5952,7 @@ mod tests {
                 }),
                 extra_entity_keys: BTreeMap::new(),
             }],
+            virtual_foreign_keys: Vec::new(),
         };
         let cls = BTreeMap::from([
             ("member_id".to_owned(), ClassificationLabel::PhiDirect),
@@ -6427,6 +6447,7 @@ mod tests {
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
             }],
+            virtual_foreign_keys: Vec::new(),
         };
         let cls = BTreeMap::from([
             ("flag".to_owned(), ClassificationLabel::Public),

@@ -22,6 +22,7 @@ import {
   GitCompare,
   History,
   Info,
+  Link2,
   Lock,
   Pencil,
   Plus,
@@ -71,6 +72,7 @@ import type {
   CatalogTable,
   ClassificationLabel,
   ColumnAction,
+  ColumnFkInheritanceDto,
   Policy,
   PolicyColumnRule,
   PolicyDefinition,
@@ -80,6 +82,7 @@ import type {
   PolicyTableRule,
   PolicyVersion,
   PolicyVersionSummary,
+  PolicyVirtualForeignKey,
   RowColumnOverride,
   RowColumnOverrideSpec,
   SchemaChange,
@@ -117,8 +120,10 @@ import {
 import { NoApproverCallout } from '../components/NoApproverCallout';
 import { PermissionGateNotice } from '../components/PermissionGateNotice';
 import { PermissionNotice } from '../components/PermissionNotice';
+import { FkPropagationSummaryBanner } from '../components/FkPropagationSummaryBanner';
 import { PolicyDiffTable } from '../components/PolicyDiffTable';
 import { PolicyVersionHistoryDrawer } from '../components/PolicyVersionHistoryDrawer';
+import { PolicyVirtualForeignKeysModal } from '../components/PolicyVirtualForeignKeysModal';
 import { QueryBackedSelect, type PickerQueryStatus } from '../components/PickerQueryState';
 import { PreSubmitDiffDialog } from '../components/PreSubmitDiffDialog';
 import { PrivacyHubSummaryStrip } from '../components/PrivacyHubSummaryStrip';
@@ -142,6 +147,15 @@ import {
   formatPrivacyReportJson,
   triggerBlobDownload,
 } from '../lib/export';
+import {
+  buildCatalogKeyRoleMap,
+  buildFkInheritanceMap,
+  fkColumnKey,
+  getEffectiveVirtualForeignKeys,
+  resolvePolicyFkInheritance,
+  summarizeFkInheritance,
+  type ColumnKeyRole,
+} from '../lib/fkInheritance';
 import { resolveStageSelectHandler, useGovernanceStageReadiness } from '../lib/governanceStages';
 import { pipelineHandoff } from '../lib/pipelineHandoff';
 import { formatNumber, formatTimestamp } from '../lib/format';
@@ -2118,6 +2132,32 @@ function PolicyVersionEditor({
     [privacySummary?.similar_column_groups],
   );
 
+  const [showInheritedFks, setShowInheritedFks] = useState(true);
+  const [virtualFksModalOpen, setVirtualFksModalOpen] = useState(false);
+
+  const fkInheritanceByColumn = useMemo(() => {
+    if (privacySummary && !isSyncingCoverage) {
+      const fromServer = buildFkInheritanceMap(privacySummary);
+      if (fromServer.size > 0) return fromServer;
+    }
+    return resolvePolicyFkInheritance(displayedDefinition, catalogTables);
+  }, [privacySummary, isSyncingCoverage, displayedDefinition, catalogTables]);
+
+  const keyRoleByColumn = useMemo(
+    () => buildCatalogKeyRoleMap(catalogTables, displayedDefinition),
+    [catalogTables, displayedDefinition],
+  );
+
+  const effectiveVirtualFks = useMemo(
+    () => getEffectiveVirtualForeignKeys(displayedDefinition),
+    [displayedDefinition],
+  );
+
+  const policyFkStats = useMemo(
+    () => summarizeFkInheritance(fkInheritanceByColumn, effectiveVirtualFks.length),
+    [fkInheritanceByColumn, effectiveVirtualFks.length],
+  );
+
   const handleFilterSimilarColumns = useCallback((info: RowSimilarityInfo) => {
     setActiveSimilarityFilter({
       groupId: info.groupId,
@@ -2325,6 +2365,76 @@ function PolicyVersionEditor({
     (nextSubsetting: PolicySubsettingConfig | null) => {
       setPendingUndo(null);
       updateDraftState((current) => ({ ...current, subsetting: nextSubsetting }));
+      setMessage(null);
+    },
+    [updateDraftState, setMessage],
+  );
+
+  const updatePolicyVirtualForeignKeys = useCallback(
+    (nextVirtualFks: PolicyVirtualForeignKey[]) => {
+      setPendingUndo(null);
+      updateDraftState((current) => ({
+        ...current,
+        virtual_foreign_keys: nextVirtualFks.length > 0 ? nextVirtualFks : undefined,
+      }));
+      setMessage(null);
+    },
+    [updateDraftState, setMessage],
+  );
+
+  const handleOverrideFkInheritance = useCallback(
+    (targetTableKey: string, columnName: string, inheritance: ColumnFkInheritanceDto) => {
+      setPendingUndo(null);
+      updateDraftState((current) => ({
+        ...current,
+        tables: current.tables.map((t) => {
+          if (tableKey(t) !== targetTableKey) return t;
+          return {
+            ...t,
+            columns: t.columns.map((c) => {
+              if (c.column !== columnName) return c;
+              const isStillKeep = c.action === 'keep';
+              return {
+                ...c,
+                fk_override: true,
+                action: isStillKeep ? inheritance.inherited_action : c.action,
+                key_name: isStillKeep ? (inheritance.inherited_key_name ?? null) : c.key_name,
+                transform_params: isStillKeep
+                  ? (inheritance.inherited_transform_params ?? null)
+                  : c.transform_params,
+              };
+            }),
+          };
+        }),
+      }));
+      setMessage(null);
+    },
+    [updateDraftState, setMessage],
+  );
+
+  const handleRevertFkInheritance = useCallback(
+    (targetTableKey: string, columnName: string) => {
+      setPendingUndo(null);
+      updateDraftState((current) => ({
+        ...current,
+        tables: current.tables.map((t) => {
+          if (tableKey(t) !== targetTableKey) return t;
+          return {
+            ...t,
+            columns: t.columns.map((c) => {
+              if (c.column !== columnName) return c;
+              return {
+                ...c,
+                fk_override: false,
+                action: 'keep',
+                key_name: null,
+                transform_params: null,
+                preset_id: null,
+              };
+            }),
+          };
+        }),
+      }));
       setMessage(null);
     },
     [updateDraftState, setMessage],
@@ -3506,6 +3616,13 @@ function PolicyVersionEditor({
                   )}
                 </OutlinedButton>
               )}
+              <OutlinedButton
+                tone={effectiveVirtualFks.length > 0 ? 'primary' : 'neutral'}
+                onClick={() => setVirtualFksModalOpen(true)}
+              >
+                <Link2 className="h-3.5 w-3.5" aria-hidden="true" />
+                Foreign keys ({policyFkStats.totalFkCount + effectiveVirtualFks.length})
+              </OutlinedButton>
               <OutlinedButton disabled={!versionQuery.data} onClick={exportPolicyJson}>
                 <Download className="h-3.5 w-3.5" aria-hidden="true" />
                 Export JSON
@@ -4448,6 +4565,14 @@ function PolicyVersionEditor({
               similarityPivotVersion={similarityPivotVersion}
               onFilterSimilarColumns={handleFilterSimilarColumns}
               onClearSimilarityFilter={handleClearSimilarityFilter}
+              fkInheritanceByColumn={fkInheritanceByColumn}
+              keyRoleByColumn={keyRoleByColumn}
+              virtualFkCount={effectiveVirtualFks.length}
+              showInheritedFks={showInheritedFks}
+              onChangeShowInheritedFks={setShowInheritedFks}
+              onOpenVirtualFks={() => setVirtualFksModalOpen(true)}
+              onOverrideFkInheritance={handleOverrideFkInheritance}
+              onRevertFkInheritance={handleRevertFkInheritance}
               onPreviewColumn={handlePreviewColumnForTable}
               onConfigureColumn={handleConfigureColumnForTable}
               onSelectTable={handleSelectTable}
@@ -4471,6 +4596,14 @@ function PolicyVersionEditor({
               atRiskColumnNames={activeAtRiskColumns}
               similarityByColumnKey={similarityByColumnKey}
               onFilterSimilarColumns={handleFilterSimilarColumns}
+              fkInheritanceByColumn={fkInheritanceByColumn}
+              keyRoleByColumn={keyRoleByColumn}
+              virtualFkCount={effectiveVirtualFks.length}
+              showInheritedFks={showInheritedFks}
+              onChangeShowInheritedFks={setShowInheritedFks}
+              onOpenVirtualFks={() => setVirtualFksModalOpen(true)}
+              onOverrideFkInheritance={handleOverrideFkInheritance}
+              onRevertFkInheritance={handleRevertFkInheritance}
               activeParamColumn={activeParamColumn?.column ?? null}
               activeOverrideTarget={
                 overrideTarget && overrideTarget.tableKey === activeKey
@@ -4650,6 +4783,16 @@ function PolicyVersionEditor({
         />
       )}
 
+      <PolicyVirtualForeignKeysModal
+        open={virtualFksModalOpen}
+        onClose={() => setVirtualFksModalOpen(false)}
+        editable={editable}
+        catalogTables={catalogTables}
+        policyVirtualFks={displayedDefinition.virtual_foreign_keys ?? []}
+        legacySubsettingVirtualFks={displayedDefinition.subsetting?.virtual_foreign_keys ?? []}
+        onSavePolicyVirtualFks={updatePolicyVirtualForeignKeys}
+      />
+
       {latest && (
         <PreSubmitDiffDialog
           open={preSubmitOpen}
@@ -4683,6 +4826,18 @@ interface TableRuleEditorProps {
   atRiskColumnNames?: ReadonlySet<string>;
   similarityByColumnKey?: ReadonlyMap<string, RowSimilarityInfo>;
   onFilterSimilarColumns?: (similarity: RowSimilarityInfo) => void;
+  fkInheritanceByColumn?: ReadonlyMap<string, ColumnFkInheritanceDto>;
+  keyRoleByColumn?: ReadonlyMap<string, ColumnKeyRole>;
+  virtualFkCount?: number;
+  showInheritedFks?: boolean;
+  onChangeShowInheritedFks?: (next: boolean) => void;
+  onOpenVirtualFks?: () => void;
+  onOverrideFkInheritance?: (
+    tableKey: string,
+    columnName: string,
+    inheritance: ColumnFkInheritanceDto,
+  ) => void;
+  onRevertFkInheritance?: (tableKey: string, columnName: string) => void;
   activeParamColumn: string | null;
   activeOverrideTarget?: { rowRuleIndex: number; column: string } | null;
   transformPresets: readonly TransformPresetRecord[];
@@ -5022,6 +5177,14 @@ function TableRuleEditor({
   atRiskColumnNames,
   similarityByColumnKey,
   onFilterSimilarColumns,
+  fkInheritanceByColumn,
+  keyRoleByColumn,
+  virtualFkCount = 0,
+  showInheritedFks = true,
+  onChangeShowInheritedFks,
+  onOpenVirtualFks,
+  onOverrideFkInheritance,
+  onRevertFkInheritance,
   activeParamColumn,
   activeOverrideTarget = null,
   transformPresets,
@@ -5085,32 +5248,52 @@ function TableRuleEditor({
     [atRiskColumnNames],
   );
 
-  const visible = useMemo(
-    () =>
-      filterColumnRows(
-        rows,
-        filter,
-        classificationFilter,
-        allowStateFilter,
-        actionFilter,
-        '',
-        false,
-        atRiskOnly,
-        isRowAtRisk,
-        false,
-        hasCommentOnly,
-      ),
-    [
+  const currentTableRef = tableKey(rule);
+
+  const tableFkStats = useMemo(() => {
+    const scoped = new Map<string, ColumnFkInheritanceDto>();
+    if (fkInheritanceByColumn) {
+      for (const row of rows) {
+        const key = fkColumnKey(currentTableRef, row.name);
+        const info = fkInheritanceByColumn.get(key);
+        if (info) scoped.set(key, info);
+      }
+    }
+    return summarizeFkInheritance(scoped, virtualFkCount);
+  }, [fkInheritanceByColumn, rows, currentTableRef, virtualFkCount]);
+
+  const visible = useMemo(() => {
+    const base = filterColumnRows(
       rows,
       filter,
       classificationFilter,
       allowStateFilter,
       actionFilter,
+      '',
+      false,
       atRiskOnly,
       isRowAtRisk,
+      false,
       hasCommentOnly,
-    ],
-  );
+    );
+    if (showInheritedFks || !fkInheritanceByColumn) return base;
+    return base.filter(
+      (row) =>
+        fkInheritanceByColumn.get(fkColumnKey(currentTableRef, row.name))?.status !== 'inherited',
+    );
+  }, [
+    rows,
+    filter,
+    classificationFilter,
+    allowStateFilter,
+    actionFilter,
+    atRiskOnly,
+    isRowAtRisk,
+    hasCommentOnly,
+    showInheritedFks,
+    fkInheritanceByColumn,
+    currentTableRef,
+  ]);
 
   const visibleNameSet = useMemo(() => new Set(visible.map((r) => r.name)), [visible]);
   const getTableRowRule = useCallback((index: number) => visible[index]?.rule, [visible]);
@@ -5784,6 +5967,14 @@ function TableRuleEditor({
                     />
                   }
                 />
+                {onChangeShowInheritedFks && (
+                  <FkPropagationSummaryBanner
+                    stats={tableFkStats}
+                    showInheritedFks={showInheritedFks}
+                    onChangeShowInheritedFks={onChangeShowInheritedFks}
+                    onOpenVirtualFks={onOpenVirtualFks}
+                  />
+                )}
               </div>
 
               {/* Virtualized column table */}
@@ -5793,7 +5984,7 @@ function TableRuleEditor({
                 scrollContainerClassName="h-[420px] sm:h-[460px] scroll-pt-12"
                 tableAriaLabelledBy="column-rules-heading"
                 rowCount={visible.length}
-                estimateRowHeight={48}
+                estimateRowHeight={56}
                 initialRect={TABLE_GRID_INITIAL_RECT}
                 rowHeightDataKey={visible}
                 getRowRule={getTableRowRule}
@@ -5802,6 +5993,7 @@ function TableRuleEditor({
                   if (!item) return undefined;
                   const { name, catalogLabel, rule: col } = item;
                   const currentTableKey = tableKey(rule);
+                  const fkKey = fkColumnKey(currentTableKey, name);
                   return {
                     rowKey: name,
                     tableKey: currentTableKey,
@@ -5818,6 +6010,8 @@ function TableRuleEditor({
                     similarity: similarityByColumnKey?.get(
                       columnSimilarityKey(currentTableKey, name),
                     ),
+                    fkInheritance: fkInheritanceByColumn?.get(fkKey),
+                    keyRole: keyRoleByColumn?.get(fkKey),
                   };
                 }}
                 allVisibleSelected={allVisibleSelected}
@@ -5840,6 +6034,8 @@ function TableRuleEditor({
                   onPreviewColumn ? (_tableKey, name) => onPreviewColumn(name) : undefined
                 }
                 onFilterSimilarColumns={onFilterSimilarColumns}
+                onOverrideFkInheritance={onOverrideFkInheritance}
+                onRevertFkInheritance={onRevertFkInheritance}
               />
             </section>
 
@@ -6116,6 +6312,18 @@ interface AllColumnsRuleEditorProps {
   similarityPivotVersion?: number;
   onFilterSimilarColumns?: (similarity: RowSimilarityInfo) => void;
   onClearSimilarityFilter?: () => void;
+  fkInheritanceByColumn?: ReadonlyMap<string, ColumnFkInheritanceDto>;
+  keyRoleByColumn?: ReadonlyMap<string, ColumnKeyRole>;
+  virtualFkCount?: number;
+  showInheritedFks?: boolean;
+  onChangeShowInheritedFks?: (next: boolean) => void;
+  onOpenVirtualFks?: () => void;
+  onOverrideFkInheritance?: (
+    tableKey: string,
+    columnName: string,
+    inheritance: ColumnFkInheritanceDto,
+  ) => void;
+  onRevertFkInheritance?: (tableKey: string, columnName: string) => void;
   onPreviewColumn?: (targetTableKey: string, column: string) => void;
   onConfigureColumn?: (
     targetTableKey: string,
@@ -6208,6 +6416,14 @@ function AllColumnsRuleEditor({
   similarityPivotVersion = 0,
   onFilterSimilarColumns,
   onClearSimilarityFilter,
+  fkInheritanceByColumn,
+  keyRoleByColumn,
+  virtualFkCount = 0,
+  showInheritedFks = true,
+  onChangeShowInheritedFks,
+  onOpenVirtualFks,
+  onOverrideFkInheritance,
+  onRevertFkInheritance,
   onPreviewColumn,
   onConfigureColumn,
   onSelectTable,
@@ -6299,23 +6515,13 @@ function AllColumnsRuleEditor({
 
   const similarityMemberKeys = activeSimilarityFilter?.memberRowKeys ?? null;
 
-  const visible = useMemo(
-    () =>
-      filterColumnRows(
-        rows,
-        filter,
-        classificationFilter,
-        allowStateFilter,
-        actionFilter,
-        tableFilter,
-        includedTablesOnly,
-        atRiskOnly,
-        isCrossTableRowAtRisk,
-        hidePreservedTables,
-        hasCommentOnly,
-        similarityMemberKeys,
-      ),
-    [
+  const allColumnsFkStats = useMemo(
+    () => summarizeFkInheritance(fkInheritanceByColumn ?? new Map(), virtualFkCount),
+    [fkInheritanceByColumn, virtualFkCount],
+  );
+
+  const visible = useMemo(() => {
+    const base = filterColumnRows(
       rows,
       filter,
       classificationFilter,
@@ -6328,8 +6534,28 @@ function AllColumnsRuleEditor({
       hidePreservedTables,
       hasCommentOnly,
       similarityMemberKeys,
-    ],
-  );
+    );
+    if (showInheritedFks || !fkInheritanceByColumn) return base;
+    return base.filter(
+      (row) =>
+        fkInheritanceByColumn.get(fkColumnKey(row.tableKey, row.name))?.status !== 'inherited',
+    );
+  }, [
+    rows,
+    filter,
+    classificationFilter,
+    allowStateFilter,
+    actionFilter,
+    tableFilter,
+    includedTablesOnly,
+    atRiskOnly,
+    isCrossTableRowAtRisk,
+    hidePreservedTables,
+    hasCommentOnly,
+    similarityMemberKeys,
+    showInheritedFks,
+    fkInheritanceByColumn,
+  ]);
 
   const visibleRowKeySet = useMemo(() => new Set(visible.map((r) => r.rowKey)), [visible]);
   const getAllColumnsRowRule = useCallback((index: number) => visible[index]?.rule, [visible]);
@@ -7154,6 +7380,14 @@ function AllColumnsRuleEditor({
           className="flex rounded-md px-2.5 py-1.5 text-[11px] font-medium"
           testId={selectedPreservedCount > 0 ? 'preserved-tables-guardrail-note' : undefined}
         />
+        {onChangeShowInheritedFks && (
+          <FkPropagationSummaryBanner
+            stats={allColumnsFkStats}
+            showInheritedFks={showInheritedFks}
+            onChangeShowInheritedFks={onChangeShowInheritedFks}
+            onOpenVirtualFks={onOpenVirtualFks}
+          />
+        )}
       </div>
 
       {/* Virtualized cross-table column grid */}
@@ -7163,7 +7397,7 @@ function AllColumnsRuleEditor({
         scrollContainerClassName="h-[460px] sm:h-[520px] scroll-pt-12"
         tableAriaLabelledBy="all-columns-rules-heading"
         rowCount={visible.length}
-        estimateRowHeight={50}
+        estimateRowHeight={58}
         initialRect={ALL_COLUMNS_GRID_INITIAL_RECT}
         rowHeightDataKey={visible}
         getRowRule={getAllColumnsRowRule}
@@ -7180,6 +7414,7 @@ function AllColumnsRuleEditor({
             rule: col,
             drift,
           } = item;
+          const fkKey = fkColumnKey(tKey, name);
           return {
             rowKey,
             tableKey: tKey,
@@ -7194,6 +7429,8 @@ function AllColumnsRuleEditor({
             isPreviewing: previewTarget?.tableKey === tKey && previewTarget?.column === name,
             isConfiguring: paramTarget?.tableKey === tKey && paramTarget?.column === name,
             similarity: similarityByColumnKey?.get(columnSimilarityKey(tKey, name)),
+            fkInheritance: fkInheritanceByColumn?.get(fkKey),
+            keyRole: keyRoleByColumn?.get(fkKey),
             allowDisabledTitle: !tableIncluded
               ? `${tKey} is excluded from the policy allow-list. Include the table in the sidebar or use bulk auto-include.`
               : tablePreserved
@@ -7216,6 +7453,8 @@ function AllColumnsRuleEditor({
         onConfigureColumn={onConfigureColumn}
         onPreviewColumn={onPreviewColumn}
         onFilterSimilarColumns={onFilterSimilarColumns}
+        onOverrideFkInheritance={onOverrideFkInheritance}
+        onRevertFkInheritance={onRevertFkInheritance}
       />
     </section>
   );

@@ -107,6 +107,7 @@ async fn setup_multi_table_pipeline(
                 transform_params: None,
                 preset_id: None,
                 comment: None,
+                fk_override: false,
             }],
             rows: vec![],
         })
@@ -120,6 +121,7 @@ async fn setup_multi_table_pipeline(
                 definition: PolicyDefinition {
                     tables,
                     subsetting: None,
+                    virtual_foreign_keys: Vec::new(),
                 },
             },
         )

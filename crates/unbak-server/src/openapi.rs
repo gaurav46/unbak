@@ -4501,7 +4501,8 @@ fn build_schemas() -> Value {
                 "comment": {
                     "type": ["string", "null"],
                     "maxLength": crate::store::MAX_POLICY_COLUMN_COMMENT_LEN
-                }
+                },
+                "fk_override": { "type": "boolean" }
             }
         }),
     );
@@ -4645,7 +4646,8 @@ fn build_schemas() -> Value {
             "required": ["tables"],
             "properties": {
                 "tables": { "type": "array", "items": ref_schema("PolicyTableRule") },
-                "subsetting": { "anyOf": [ref_schema("PolicySubsettingConfig"), { "type": "null" }] }
+                "subsetting": { "anyOf": [ref_schema("PolicySubsettingConfig"), { "type": "null" }] },
+                "virtual_foreign_keys": { "type": "array", "items": ref_schema("PolicyVirtualForeignKey") }
             }
         }),
     );
@@ -5192,6 +5194,42 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "FkInheritanceStatus",
+        json!({
+            "type": "string",
+            "enum": ["inherited", "overridden", "conflict"]
+        }),
+    );
+    add(
+        "ColumnFkInheritanceDto",
+        json!({
+            "type": "object",
+            "required": [
+                "status",
+                "source_schema",
+                "source_table",
+                "source_table_ref",
+                "source_column",
+                "constraint_name",
+                "is_virtual",
+                "inherited_action"
+            ],
+            "properties": {
+                "status": ref_schema("FkInheritanceStatus"),
+                "source_schema": { "type": "string" },
+                "source_table": { "type": "string" },
+                "source_table_ref": { "type": "string" },
+                "source_column": { "type": "string" },
+                "constraint_name": { "type": "string" },
+                "is_virtual": { "type": "boolean" },
+                "inherited_action": ref_schema("ColumnAction"),
+                "inherited_key_name": { "type": ["string", "null"] },
+                "inherited_transform_params": { "oneOf": [ref_schema("TransformParams"), { "type": "null" }] },
+                "conflict_reason": { "type": ["string", "null"] }
+            }
+        }),
+    );
+    add(
         "ColumnPrivacyStatus",
         json!({
             "type": "object",
@@ -5224,7 +5262,8 @@ fn build_schemas() -> Value {
                 "recommended_action": { "anyOf": [ref_schema("ColumnAction"), { "type": "null" }] },
                 "detector": { "type": ["string", "null"] },
                 "confidence_score": { "type": ["number", "null"] },
-                "policy_comment": { "type": ["string", "null"] }
+                "policy_comment": { "type": ["string", "null"] },
+                "fk_inheritance": { "anyOf": [ref_schema("ColumnFkInheritanceDto"), { "type": "null" }] }
             }
         }),
     );

@@ -35,17 +35,22 @@ export function formatPrivacySummaryVersionLabel(
 
 /**
  * Project a {@link PolicyDefinition} down to the minimal subset of fields inspected by
- * `POST /api/policies/{id}/privacy-summary` (`schema_name`, `table_name`, `mode`, `column`,
- * `action`, and `classification`).
+ * `POST /api/policies/{id}/privacy-summary`, including FK propagation inputs (`key_name`,
+ * `transform_params`, `fk_override`, and policy/legacy `virtual_foreign_keys`).
  *
- * Non-privacy fields (`subsetting`, `entity_type`, `entity_key_column`, `rows`,
- * `key_name`, `transform_params`, `preset_id`) are omitted so edits to those fields do
- * not alter the privacy summary request or trigger redundant server recomputations.
+ * Non-privacy fields (`entity_type`, `entity_key_column`, `rows`, `preset_id`, and non-VFK
+ * subsetting parameters) are omitted so edits to those fields do not trigger redundant
+ * server recomputations.
  */
 export function projectPolicyDefinitionForPrivacySummary(
   definition: PolicyDefinition,
 ): PolicyDefinition {
+  const projectedVirtualFks = [
+    ...(definition.virtual_foreign_keys ?? []),
+    ...(definition.subsetting?.virtual_foreign_keys ?? []),
+  ];
   return {
+    ...(projectedVirtualFks.length > 0 ? { virtual_foreign_keys: projectedVirtualFks } : {}),
     tables: definition.tables.map((table) => ({
       schema_name: table.schema_name,
       table_name: table.table_name,
@@ -54,6 +59,9 @@ export function projectPolicyDefinitionForPrivacySummary(
         column: col.column,
         action: col.action,
         classification: col.classification ?? null,
+        ...(col.key_name ? { key_name: col.key_name } : {}),
+        ...(col.transform_params ? { transform_params: col.transform_params } : {}),
+        ...(col.fk_override ? { fk_override: true } : {}),
       })),
     })),
   };

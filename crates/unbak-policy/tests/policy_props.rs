@@ -104,6 +104,7 @@ proptest! {
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
             }],
+            virtual_foreign_keys: Vec::new(),
         };
 
         let res = PolicyCompiler::compile(&policy, &table, &classifications);
@@ -163,6 +164,7 @@ fn deny_by_default_excludes_unlisted_tables_and_columns_and_tracks_hidden_helper
             }),
             extra_entity_keys: BTreeMap::new(),
         }],
+        virtual_foreign_keys: Vec::new(),
     };
 
     let plan = PolicyCompiler::compile(&policy, &table, &classifications).expect("compile");
@@ -219,6 +221,7 @@ fn requires_approved_state_and_classifications_and_blocks_conditional_keep_in_lo
             entity_binding: None,
             extra_entity_keys: BTreeMap::new(),
         }],
+        virtual_foreign_keys: Vec::new(),
     };
 
     // Draft rejected by compile, allowed by compile_preview.
@@ -336,6 +339,7 @@ fn policy_spec_round_trips_json_and_yaml() {
             }),
             extra_entity_keys: BTreeMap::from([(EntityType::Member, "member_id".to_owned())]),
         }],
+        virtual_foreign_keys: Vec::new(),
     };
 
     let json = policy.to_json().expect("to_json");
@@ -461,6 +465,7 @@ fn lower_env_rejects_cast_on_phi_direct_and_secret_and_redact_on_secret() {
             entity_binding: None,
             extra_entity_keys: BTreeMap::new(),
         }],
+        virtual_foreign_keys: Vec::new(),
     };
     assert!(matches!(
         PolicyCompiler::compile(&cast_phi, &table, &classifications),
@@ -489,6 +494,7 @@ fn lower_env_rejects_cast_on_phi_direct_and_secret_and_redact_on_secret() {
             entity_binding: None,
             extra_entity_keys: BTreeMap::new(),
         }],
+        virtual_foreign_keys: Vec::new(),
     };
     assert!(matches!(
         PolicyCompiler::compile(&cast_secret, &table, &classifications),
@@ -520,6 +526,7 @@ fn lower_env_rejects_cast_on_phi_direct_and_secret_and_redact_on_secret() {
             entity_binding: None,
             extra_entity_keys: BTreeMap::new(),
         }],
+        virtual_foreign_keys: Vec::new(),
     };
     assert!(matches!(
         PolicyCompiler::compile(&redact_secret, &table, &classifications),
@@ -549,6 +556,7 @@ fn lower_env_rejects_cast_on_phi_direct_and_secret_and_redact_on_secret() {
             entity_binding: None,
             extra_entity_keys: BTreeMap::new(),
         }],
+        virtual_foreign_keys: Vec::new(),
     };
     assert!(matches!(
         PolicyCompiler::compile(&cond_cast, &table, &classifications),
@@ -596,6 +604,7 @@ fn conditional_null_propagates_nullability_and_3vl_coalesce_and_entity_binding_c
             }),
             extra_entity_keys: BTreeMap::new(),
         }],
+        virtual_foreign_keys: Vec::new(),
     };
     let plan = PolicyCompiler::compile(&policy, &table, &classifications).expect("compile");
     assert!(plan.output_columns[0].nullable);
@@ -675,6 +684,7 @@ fn lower_env_rejects_identity_bucket_generalize_on_sensitive_and_unbounded_redac
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
             }],
+            virtual_foreign_keys: Vec::new(),
         };
 
     let cond_column_policy = |id: &str, col_name: &str, override_rule: ColumnRule| PolicySpec {
@@ -695,6 +705,7 @@ fn lower_env_rejects_identity_bucket_generalize_on_sensitive_and_unbounded_redac
             entity_binding: None,
             extra_entity_keys: BTreeMap::new(),
         }],
+        virtual_foreign_keys: Vec::new(),
     };
 
     // 1. Bucket(1) is an exact identity transform on integers and MUST be rejected everywhere.
@@ -944,6 +955,7 @@ fn lower_env_rejects_identity_bucket_generalize_on_sensitive_and_unbounded_redac
             entity_binding: None,
             extra_entity_keys: BTreeMap::new(),
         }],
+        virtual_foreign_keys: Vec::new(),
     };
     PolicyCompiler::compile(&p_valid_lower, &table, &classifications)
         .expect("valid lower-env redact(4) and phi.quasi generalize must compile");
@@ -984,6 +996,7 @@ fn lower_env_forbids_unsafe_rules_on_free_text_possible_phi() {
             entity_binding: None,
             extra_entity_keys: BTreeMap::new(),
         }],
+        virtual_foreign_keys: Vec::new(),
     };
 
     let forbidden_rules = [
@@ -1033,6 +1046,7 @@ fn lower_env_forbids_unsafe_rules_on_free_text_possible_phi() {
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
             }],
+            virtual_foreign_keys: Vec::new(),
         };
         assert!(
             matches!(

@@ -522,6 +522,7 @@ mod tests {
                 row_rules: vec![],
             }],
             subsetting: None,
+            virtual_foreign_keys: Vec::new(),
         };
         let mut classifications = BTreeMap::new();
         classifications.insert(col_name.to_owned(), label);

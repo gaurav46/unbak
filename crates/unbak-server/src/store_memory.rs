@@ -6755,6 +6755,7 @@ impl StoreInner {
                 .unwrap_or(PolicyDefinition {
                     tables: Vec::new(),
                     subsetting: None,
+                    virtual_foreign_keys: Vec::new(),
                 });
             return Ok((policy.latest_version, def));
         }
@@ -6763,6 +6764,7 @@ impl StoreInner {
             PolicyDefinition {
                 tables: Vec::new(),
                 subsetting: None,
+                virtual_foreign_keys: Vec::new(),
             },
         ))
     }
@@ -8401,9 +8403,11 @@ impl InMemoryStore {
                     transform_params: None,
                     preset_id: None,
                     comment: None,
+                    fk_override: false,
                 }],
                 rows: vec![],
             }],
+            virtual_foreign_keys: Vec::new(),
         };
 
         let mut target_policy_id = Uuid::nil();
@@ -13528,6 +13532,7 @@ impl MetadataStore for InMemoryStore {
                             transform_params: override_spec.transform_params.clone(),
                             preset_id: None,
                             comment: None,
+                            fk_override: false,
                         }
                     } else {
                         let action = resolve_added_column_default_action(
@@ -13549,6 +13554,7 @@ impl MetadataStore for InMemoryStore {
                             transform_params: None,
                             preset_id: None,
                             comment: None,
+                            fk_override: false,
                         }
                     }
                 };
@@ -26143,6 +26149,7 @@ mod tests {
                                     transform_params: None,
                                     preset_id: None,
                                     comment: None,
+                                    fk_override: false,
                                 },
                                 PolicyColumnRule {
                                     column: "status".to_owned(),
@@ -26153,10 +26160,12 @@ mod tests {
                                     transform_params: None,
                                     preset_id: None,
                                     comment: None,
+                                    fk_override: false,
                                 },
                             ],
                             rows: vec![],
                         }],
+                        virtual_foreign_keys: Vec::new(),
                     },
                 },
             )
@@ -27946,9 +27955,11 @@ mod tests {
                                 transform_params: None,
                                 preset_id: None,
                                 comment: None,
+                                fk_override: false,
                             }],
                             rows: vec![],
                         }],
+                        virtual_foreign_keys: Vec::new(),
                     },
                 },
             )
@@ -28139,10 +28150,12 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     }],
                     rows: vec![],
                 })
                 .collect(),
+            virtual_foreign_keys: Vec::new(),
         }
     }
 
@@ -29183,6 +29196,7 @@ mod tests {
                     definition: PolicyDefinition {
                         tables,
                         subsetting: None,
+                        virtual_foreign_keys: Vec::new(),
                     },
                 },
             )
@@ -29248,6 +29262,7 @@ mod tests {
                 transform_params: None,
                 preset_id: None,
                 comment: None,
+                fk_override: false,
             })
             .collect();
         let (op, pipeline) = setup_lineage_test_pipeline(
@@ -29440,6 +29455,7 @@ mod tests {
                             transform_params: None,
                             preset_id: None,
                             comment: None,
+                            fk_override: false,
                         },
                         PolicyColumnRule {
                             column: "raw_notes".to_owned(),
@@ -29450,6 +29466,7 @@ mod tests {
                             transform_params: None,
                             preset_id: None,
                             comment: None,
+                            fk_override: false,
                         },
                         PolicyColumnRule {
                             column: "id".to_owned(),
@@ -29460,6 +29477,7 @@ mod tests {
                             transform_params: None,
                             preset_id: None,
                             comment: None,
+                            fk_override: false,
                         },
                     ],
                     rows: vec![],
@@ -29479,6 +29497,7 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     }],
                     rows: vec![],
                 },
@@ -29664,6 +29683,7 @@ mod tests {
                 transform_params: None,
                 preset_id: None,
                 comment: None,
+                fk_override: false,
             }],
             rows: vec![],
         }]
@@ -30822,9 +30842,11 @@ mod tests {
                     transform_params: None,
                     preset_id: None,
                     comment: None,
+                    fk_override: false,
                 }],
                 rows: Vec::new(),
             }],
+            virtual_foreign_keys: Vec::new(),
         }
     }
 
@@ -33647,6 +33669,7 @@ mod tests {
                     transform_params: None,
                     preset_id: None,
                     comment: None,
+                    fk_override: false,
                 }],
                 rows: Vec::new(),
             },
@@ -34109,6 +34132,7 @@ mod tests {
                     transform_params: None,
                     preset_id: None,
                     comment: None,
+                    fk_override: false,
                 }],
                 rows: Vec::new(),
             },
@@ -36387,6 +36411,7 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     },
                     PolicyColumnRule {
                         column: "email".to_owned(),
@@ -36397,10 +36422,12 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     },
                 ],
                 rows: Vec::new(),
             }],
+            virtual_foreign_keys: Vec::new(),
         };
         let v1 = store
             .create_policy_version(
@@ -37087,10 +37114,12 @@ mod tests {
                                 transform_params: None,
                                 preset_id: None,
                                 comment: None,
+                                fk_override: false,
                             }],
                             rows: vec![],
                         }],
                         subsetting: None,
+                        virtual_foreign_keys: Vec::new(),
                     },
                 },
             )
@@ -39151,10 +39180,12 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     }],
                     rows: vec![],
                 }],
                 subsetting: None,
+                virtual_foreign_keys: Vec::new(),
             },
             definition_hash: "hash".to_owned(),
             created_at: Timestamp::now(),
@@ -39243,6 +39274,7 @@ mod tests {
                     transform_params: None,
                     preset_id: None,
                     comment: None,
+                    fk_override: false,
                 }],
                 rows: vec![],
             }],
@@ -39579,6 +39611,7 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     },
                     PolicyColumnRule {
                         column: "mrn".to_owned(),
@@ -39589,10 +39622,12 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     },
                 ],
                 rows: Vec::new(),
             }],
+            virtual_foreign_keys: Vec::new(),
         };
         store
             .create_policy_version(
@@ -39882,6 +39917,7 @@ mod tests {
                                         transform_params: None,
                                         preset_id: None,
                                         comment: None,
+                                        fk_override: false,
                                     }
                                 })
                                 .collect();
@@ -39907,6 +39943,7 @@ mod tests {
                         definition: PolicyDefinition {
                             subsetting: None,
                             tables,
+                            virtual_foreign_keys: Vec::new(),
                         },
                         definition_hash: format!("hash-{p_idx}-{version}"),
                         created_at: Timestamp::now(),
@@ -40058,10 +40095,12 @@ mod tests {
                             transform_params: None,
                             preset_id: None,
                             comment: None,
+                            fk_override: false,
                         })
                         .collect(),
                     rows: Vec::new(),
                 }],
+                virtual_foreign_keys: Vec::new(),
             },
             definition_hash: format!("hash-{policy_id}-{version}"),
             created_at: Timestamp::now(),
@@ -40395,6 +40434,7 @@ mod tests {
                                 }),
                                 preset_id: Some(preset_a.id),
                                 comment: None,
+                                fk_override: false,
                             }],
                             rows: vec![PolicyRowRule {
                                 exclude_when: None,
@@ -40402,6 +40442,7 @@ mod tests {
                                 column_overrides: row_overrides,
                             }],
                         }],
+                        virtual_foreign_keys: Vec::new(),
                     },
                 },
             )
@@ -40450,9 +40491,11 @@ mod tests {
                                 }),
                                 preset_id: Some(preset_a.id),
                                 comment: None,
+                                fk_override: false,
                             }],
                             rows: Vec::new(),
                         }],
+                        virtual_foreign_keys: Vec::new(),
                     },
                 },
             )
@@ -40639,9 +40682,11 @@ mod tests {
                                 transform_params: None,
                                 preset_id: Some(preset_b.id),
                                 comment: None,
+                                fk_override: false,
                             }],
                             rows: Vec::new(),
                         }],
+                        virtual_foreign_keys: Vec::new(),
                     },
                 },
             )
@@ -40811,6 +40856,7 @@ mod tests {
                                         transform_params: None,
                                         preset_id: None,
                                         comment: None,
+                                        fk_override: false,
                                     }
                                 })
                                 .collect();
@@ -40836,6 +40882,7 @@ mod tests {
                         definition: PolicyDefinition {
                             subsetting: None,
                             tables,
+                            virtual_foreign_keys: Vec::new(),
                         },
                         definition_hash: format!("bench-hash-{p_idx}-{version}"),
                         created_at: Timestamp::now(),
@@ -41015,6 +41062,7 @@ mod tests {
                     transform_params: None,
                     preset_id: None,
                     comment: None,
+                    fk_override: false,
                 }],
                 rows: vec![],
             }],
@@ -41192,6 +41240,7 @@ mod tests {
                     transform_params: None,
                     preset_id: None,
                     comment: None,
+                    fk_override: false,
                 }],
                 rows: vec![],
             }],
@@ -44940,6 +44989,7 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     })
                     .collect(),
                 rows: Vec::new(),
@@ -44947,6 +44997,7 @@ mod tests {
             .collect();
         PolicyDefinition {
             subsetting: None,
+            virtual_foreign_keys: Vec::new(),
             tables,
         }
     }
@@ -45037,6 +45088,7 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     }],
                     rows: Vec::new(),
                 },
@@ -45056,6 +45108,7 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     }],
                     rows: Vec::new(),
                 },
@@ -45070,6 +45123,7 @@ mod tests {
                     rows: Vec::new(),
                 },
             ],
+            virtual_foreign_keys: Vec::new(),
         };
         let index = PolicyTargetIndex::from_definition(&def);
 
@@ -46177,6 +46231,7 @@ mod tests {
                                     transform_params: None,
                                     preset_id: None,
                                     comment: None,
+                                    fk_override: false,
                                 })
                                 .collect(),
                             rows: Vec::new(),
@@ -46201,6 +46256,7 @@ mod tests {
                         definition: PolicyDefinition {
                             subsetting: None,
                             tables,
+                            virtual_foreign_keys: Vec::new(),
                         },
                         definition_hash: format!("hash-{p_idx}-{version}"),
                         created_at: Timestamp::now(),
@@ -46573,6 +46629,7 @@ mod tests {
             definition: PolicyDefinition {
                 subsetting: None,
                 tables: Vec::new(),
+                virtual_foreign_keys: Vec::new(),
             },
             definition_hash: hash.to_owned(),
             created_at: Timestamp::now(),
@@ -46666,9 +46723,11 @@ mod tests {
                     transform_params: None,
                     preset_id: None,
                     comment: None,
+                    fk_override: false,
                 }],
                 rows: Vec::new(),
             }],
+            virtual_foreign_keys: Vec::new(),
         };
 
         {
@@ -46909,6 +46968,7 @@ mod tests {
                     definition: PolicyDefinition {
                         subsetting: None,
                         tables: Vec::new(),
+                        virtual_foreign_keys: Vec::new(),
                     },
                     definition_hash: format!("hash-{policy_id}-{version}"),
                     created_at: Timestamp::now(),
@@ -47118,6 +47178,7 @@ mod tests {
                                 transform_params: None,
                                 preset_id: None,
                                 comment: None,
+                                fk_override: false,
                             },
                             PolicyColumnRule {
                                 column: "raw_note".to_owned(),
@@ -47128,10 +47189,12 @@ mod tests {
                                 transform_params: None,
                                 preset_id: None,
                                 comment: None,
+                                fk_override: false,
                             },
                         ],
                         rows: Vec::new(),
                     }],
+                    virtual_foreign_keys: Vec::new(),
                 },
                 definition_hash: "indexed-def-hash".to_owned(),
                 created_at: Timestamp::now(),
@@ -51568,6 +51631,7 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     },
                     PolicyColumnRule {
                         column: "ssn".to_owned(),
@@ -51578,6 +51642,7 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     },
                 ],
                 rows: Vec::new(),
@@ -52185,6 +52250,7 @@ mod tests {
                                     transform_params: None,
                                     preset_id: None,
                                     comment: None,
+                                    fk_override: false,
                                 }],
                                 rows: Vec::new(),
                                 mode: TableMode::DeIdentify,
@@ -52204,6 +52270,7 @@ mod tests {
                                         transform_params: None,
                                         preset_id: None,
                                         comment: None,
+                                        fk_override: false,
                                     },
                                     PolicyColumnRule {
                                         column: "customer_id".to_owned(),
@@ -52214,6 +52281,7 @@ mod tests {
                                         transform_params: None,
                                         preset_id: None,
                                         comment: None,
+                                        fk_override: false,
                                     },
                                 ],
                                 rows: Vec::new(),
@@ -52233,6 +52301,7 @@ mod tests {
                             cycle_break_edges: Vec::new(),
                             virtual_foreign_keys: Vec::new(),
                         }),
+                        virtual_foreign_keys: Vec::new(),
                     },
                 },
             )
@@ -52786,6 +52855,7 @@ mod tests {
                                 transform_params: None,
                                 preset_id: None,
                                 comment: None,
+                                fk_override: false,
                             },
                             PolicyColumnRule {
                                 column: "ssn".to_owned(),
@@ -52796,6 +52866,7 @@ mod tests {
                                 transform_params: None,
                                 preset_id: None,
                                 comment: None,
+                                fk_override: false,
                             },
                             PolicyColumnRule {
                                 column: "ssn_alt".to_owned(),
@@ -52806,6 +52877,7 @@ mod tests {
                                 transform_params: None,
                                 preset_id: None,
                                 comment: None,
+                                fk_override: false,
                             },
                             PolicyColumnRule {
                                 column: "ext_id".to_owned(),
@@ -52816,6 +52888,7 @@ mod tests {
                                 transform_params: None,
                                 preset_id: None,
                                 comment: None,
+                                fk_override: false,
                             },
                         ],
                         rows: vec![],
@@ -52835,11 +52908,13 @@ mod tests {
                             transform_params: None,
                             preset_id: None,
                             comment: None,
+                            fk_override: false,
                         }],
                         rows: vec![],
                     },
                 ],
                 subsetting: None,
+                virtual_foreign_keys: Vec::new(),
             },
             definition_hash: "synthetic-hash".to_owned(),
             author_id: admin.id(),
@@ -52954,6 +53029,7 @@ mod tests {
                 transform_params: None,
                 preset_id: None,
                 comment: None,
+                fk_override: false,
             });
             for c in 0..COLS_PER_TABLE {
                 let key_name = if t == 0 && c == 0 {
@@ -52970,6 +53046,7 @@ mod tests {
                     transform_params: None,
                     preset_id: None,
                     comment: None,
+                    fk_override: false,
                 });
             }
             tables.push(PolicyTableRule {
@@ -52991,6 +53068,7 @@ mod tests {
                     definition: PolicyDefinition {
                         tables,
                         subsetting: None,
+                        virtual_foreign_keys: Vec::new(),
                     },
                 },
             )
@@ -54807,6 +54885,7 @@ mod tests {
                     transform_params: None,
                     preset_id: None,
                     comment: None,
+                    fk_override: false,
                 }],
                 rows: vec![],
             }],
@@ -54924,6 +55003,7 @@ mod tests {
                     transform_params: None,
                     preset_id: None,
                     comment: None,
+                    fk_override: false,
                 }],
                 rows: vec![],
             }],
@@ -55292,6 +55372,7 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     },
                     PolicyColumnRule {
                         column: "ssn".to_owned(),
@@ -55302,11 +55383,13 @@ mod tests {
                         transform_params: None,
                         preset_id,
                         comment: None,
+                        fk_override: false,
                     },
                 ],
                 rows: vec![],
             }],
             subsetting: None,
+            virtual_foreign_keys: Vec::new(),
         };
 
         // Policy 1 (LowerEnv, approved v1): propagation should create a new v2 draft.
@@ -55815,6 +55898,7 @@ mod tests {
                         transform_params: None,
                         preset_id: Some(preset_id),
                         comment: None,
+                        fk_override: false,
                     },
                     PolicyColumnRule {
                         column: "col_b".to_owned(),
@@ -55825,11 +55909,13 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     },
                 ],
                 rows: vec![],
             }],
             subsetting: None,
+            virtual_foreign_keys: Vec::new(),
         };
 
         let policy_a = store
@@ -57023,6 +57109,7 @@ mod tests {
                     definition: PolicyDefinition {
                         tables: simple_public_table_rules(),
                         subsetting: None,
+                        virtual_foreign_keys: Vec::new(),
                     },
                 },
             )
@@ -57279,6 +57366,7 @@ mod tests {
                 transform_params: None,
                 preset_id: None,
                 comment: None,
+                fk_override: false,
             }],
             rows: vec![],
         }];
@@ -57305,6 +57393,7 @@ mod tests {
                     definition: PolicyDefinition {
                         tables: policy_tables.clone(),
                         subsetting: None,
+                        virtual_foreign_keys: Vec::new(),
                     },
                 },
             )
@@ -57348,6 +57437,7 @@ mod tests {
                     definition: PolicyDefinition {
                         tables: policy_tables,
                         subsetting: None,
+                        virtual_foreign_keys: Vec::new(),
                     },
                 },
             )
@@ -57680,10 +57770,12 @@ mod tests {
                                 transform_params: None,
                                 preset_id: None,
                                 comment: None,
+                                fk_override: false,
                             }],
                             rows: vec![],
                         }],
                         subsetting: None,
+                        virtual_foreign_keys: Vec::new(),
                     },
                 },
             )
@@ -57933,10 +58025,12 @@ mod tests {
                                 transform_params: None,
                                 preset_id: None,
                                 comment: None,
+                                fk_override: false,
                             }],
                             rows: vec![],
                         }],
                         subsetting: None,
+                        virtual_foreign_keys: Vec::new(),
                     },
                 },
             )

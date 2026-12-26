@@ -127,6 +127,7 @@ export type ColumnPreviewResult = Schemas['ColumnPreviewResult'];
 export type PolicyPreviewResponse = Schemas['PolicyPreviewResponse'];
 export type PolicyPrivacySummaryRequest = Schemas['PolicyPrivacySummaryRequest'];
 export type TablePrivacySummary = Schemas['TablePrivacySummary'];
+export type ColumnFkInheritanceDto = Schemas['ColumnFkInheritanceDto'];
 export type ColumnPrivacyStatus = Schemas['ColumnPrivacyStatus'];
 export type RecommendedColumnRule = Schemas['RecommendedColumnRule'];
 export type SensitivityRecommendationGroup = Schemas['SensitivityRecommendationGroup'];

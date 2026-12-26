@@ -787,6 +787,7 @@ async fn deid_transform_covers_null_cast_empty_batch_conditional_entity_and_erro
             }),
             extra_entity_keys: BTreeMap::new(),
         }],
+        virtual_foreign_keys: Vec::new(),
     };
 
     let plan = PolicyCompiler::compile(&policy, &table, &cls).unwrap();
@@ -1377,6 +1378,7 @@ async fn linked_fake_columns_emit_coherent_identities_and_separate_groups() {
             }),
             extra_entity_keys: BTreeMap::new(),
         }],
+        virtual_foreign_keys: Vec::new(),
     };
 
     let plan = PolicyCompiler::compile(&policy, &tbl, &cls).expect("compile linked policy");
