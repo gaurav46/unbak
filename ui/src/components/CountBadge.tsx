@@ -6,11 +6,11 @@ const TONE_CLASSES: Record<CountBadgeTone, string> = {
   slate: 'bg-slate-700 text-white',
 };
 
+const MAX_DISPLAY_COUNT = 99;
+
 export interface CountBadgeProps {
   /** Numeric count to display in the visual pill. */
   count: number;
-  /** Maximum count shown before clamping to `${max}+`. Defaults to 99. */
-  max?: number;
   /** Optional screen-reader context appended after the count (e.g. "unresolved schema changes"). */
   srSuffix?: string;
   /** Visual color tone with >= 4.5:1 text contrast. Defaults to "rose". */
@@ -27,13 +27,12 @@ export interface CountBadgeProps {
  */
 export function CountBadge({
   count,
-  max = 99,
   srSuffix,
   tone = 'rose',
   className,
   'data-testid': testId,
 }: CountBadgeProps) {
-  const displayCount = count > max ? `${max}+` : String(count);
+  const displayCount = count > MAX_DISPLAY_COUNT ? `${MAX_DISPLAY_COUNT}+` : String(count);
 
   return (
     <>
