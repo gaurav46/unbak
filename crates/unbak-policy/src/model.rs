@@ -829,20 +829,20 @@ pub struct VirtualForeignKey {
 }
 
 /// A single target root table in a multi-target [`SubsettingConfig`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SubsetTarget {
     /// Target root table from which deterministic percentage sampling begins.
     #[serde(with = "table_id_serde")]
     pub target_table: TableId,
-    /// Deterministic sample percentage in `1..=100`.
-    pub sample_percent: u8,
+    /// Deterministic sample percentage in `0.01..=100.0`.
+    pub sample_percent: f64,
     /// Optional filter predicate applied to the target root table before percentage sampling.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_predicate: Option<RowPredicate>,
 }
 
 /// Policy-level foreign-key graph percentage subsetting configuration.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SubsettingConfig {
     /// Ordered list of target root tables (must be non-empty).
     pub targets: Vec<SubsetTarget>,
@@ -876,7 +876,7 @@ impl<'de> Deserialize<'de> for SubsettingConfig {
             #[serde(default)]
             target_table: Option<TableIdWrapper>,
             #[serde(default)]
-            sample_percent: Option<u8>,
+            sample_percent: Option<f64>,
             #[serde(default)]
             root_predicate: Option<RowPredicate>,
             seed_ref: String,
@@ -951,7 +951,7 @@ pub struct TablePolicy {
 }
 
 /// Versioned governance policy specification supporting JSON and YAML export/import.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PolicySpec {
     /// Stable policy identifier.
     pub id: String,

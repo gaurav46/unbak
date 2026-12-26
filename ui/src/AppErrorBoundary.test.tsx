@@ -1,6 +1,7 @@
-import { screen } from '@testing-library/react';
+import { act, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { App } from './App';
 import { getBearerToken, hasBearerToken } from './api/client';
 import {
   MAX_LAZY_RETRIES,
@@ -32,6 +33,7 @@ describe('App screen-level ErrorBoundary and retryable lazy loaders', () => {
     renderCrash = false;
     setLazyImportInterceptor(null);
     resetAllLazyLoaders();
+    window.history.replaceState(null, '', '/');
     vi.restoreAllMocks();
   });
 
@@ -187,5 +189,89 @@ describe('App screen-level ErrorBoundary and retryable lazy loaders', () => {
     renderCrash = false;
     await user.click(screen.getByRole('button', { name: 'Try again' }));
     expect(await screen.findByText('Pipelines screen loaded')).toBeInTheDocument();
+  });
+
+  it('recovers when the invite-activation lazy chunk fails and resets it on route cleanup', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const user = userEvent.setup();
+
+    let shouldFailChunk = true;
+    let attempts = 0;
+    setLazyImportInterceptor((id, importer) => {
+      if (id === 'invite-activation') {
+        attempts += 1;
+        if (shouldFailChunk) {
+          return Promise.reject(
+            new TypeError(
+              'Failed to fetch dynamically imported module: InviteActivationScreen-abc123.js',
+            ),
+          );
+        }
+      }
+      return importer();
+    });
+
+    window.history.replaceState(null, '', '/invite/test-invite-token');
+    render(<App />);
+
+    const alert = await screen.findByRole('alert');
+    expect(attempts).toBe(MAX_LAZY_RETRIES + 1);
+    expect(alert).toHaveTextContent('Unable to load account activation.');
+
+    // Navigating away via popstate resets the failed loader via resetIfFailed().
+    act(() => {
+      window.history.replaceState(null, '', '/');
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    expect(await screen.findByRole('heading', { name: /sign in to unbak/i })).toBeInTheDocument();
+
+    // Returning to /invite/:token retries from a fresh loader; failing again can recover via Try again.
+    act(() => {
+      window.history.replaceState(null, '', '/invite/test-invite-token');
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Unable to load account activation.',
+    );
+
+    shouldFailChunk = false;
+    await user.click(screen.getByRole('button', { name: 'Try again' }));
+    expect(
+      await screen.findByRole('heading', { name: /activate your unbak account/i }),
+    ).toBeInTheDocument();
+  });
+
+  it('recovers when the password-reset lazy chunk fails and retries on Try again', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const user = userEvent.setup();
+
+    let shouldFailChunk = true;
+    let attempts = 0;
+    setLazyImportInterceptor((id, importer) => {
+      if (id === 'password-reset') {
+        attempts += 1;
+        if (shouldFailChunk) {
+          return Promise.reject(
+            new TypeError(
+              'Failed to fetch dynamically imported module: PasswordResetScreen-def456.js',
+            ),
+          );
+        }
+      }
+      return importer();
+    });
+
+    window.history.replaceState(null, '', '/reset-password/test-reset-token');
+    render(<App />);
+
+    const alert = await screen.findByRole('alert');
+    expect(attempts).toBe(MAX_LAZY_RETRIES + 1);
+    expect(alert).toHaveTextContent('Unable to load password reset.');
+
+    shouldFailChunk = false;
+    await user.click(screen.getByRole('button', { name: 'Try again' }));
+    expect(
+      await screen.findByRole('heading', { name: /reset your password/i }),
+    ).toBeInTheDocument();
   });
 });

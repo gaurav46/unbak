@@ -586,12 +586,77 @@ describe('SubsettingPanel', () => {
     await user.type(sampleInput, '0');
     expect(latestRef.current?.targets[0]?.sample_percent).toBe(100);
     await user.tab();
-    expect(sampleInput).toHaveValue(1);
-    expect(latestRef.current?.targets[0]?.sample_percent).toBe(1);
+    expect(sampleInput).toHaveValue(0.01);
+    expect(latestRef.current?.targets[0]?.sample_percent).toBe(0.01);
 
     // External prop update syncs the displayed draft string.
     rerender(<SamplePercentHarness externalPercent={42} />);
     expect(sampleInput).toHaveValue(42);
+  });
+
+  it('supports typing decimal and sub-1% sample_percent values (.5, 0.25, 33.33) and clamps below 0.01 on blur', async () => {
+    const user = userEvent.setup();
+    const latestRef: { current: PolicySubsettingConfig | null } = { current: null };
+
+    function DecimalSamplePercentHarness() {
+      const [subsetting, setSubsetting] = useState<PolicySubsettingConfig | null>({
+        targets: [
+          {
+            target_schema: 'dbo',
+            target_table: 'Patients',
+            sample_percent: 10,
+            root_predicate: null,
+          },
+        ],
+        seed_ref: 'lower-env-seed-v1',
+        lookup_mode: 'full',
+        cycle_break_edges: [],
+      });
+      latestRef.current = subsetting;
+      return (
+        <SubsettingPanel
+          tables={TABLES}
+          catalogTables={CATALOG}
+          subsetting={subsetting}
+          editable={true}
+          onChange={setSubsetting}
+        />
+      );
+    }
+
+    render(<DecimalSamplePercentHarness />);
+
+    const sampleInput = screen.getByRole('spinbutton', { name: 'Sample %' });
+    expect(sampleInput).toHaveAttribute('min', '0.01');
+    expect(sampleInput).toHaveAttribute('step', 'any');
+    expect(sampleInput).toHaveAttribute('inputmode', 'decimal');
+
+    // Typing leading decimal ".5" updates sample_percent to 0.5.
+    await user.clear(sampleInput);
+    await user.type(sampleInput, '.5');
+    expect(latestRef.current?.targets[0]?.sample_percent).toBe(0.5);
+    await user.tab();
+    expect(sampleInput).toHaveValue(0.5);
+
+    // Typing sub-1% decimal "0.25" updates sample_percent and cascade preview badge.
+    await user.clear(sampleInput);
+    await user.type(sampleInput, '0.25');
+    expect(latestRef.current?.targets[0]?.sample_percent).toBe(0.25);
+    expect(screen.getByText(/Root \(0\.25%\)/)).toBeInTheDocument();
+
+    // Typing fractional value "33.33" updates sample_percent to 33.33.
+    await user.clear(sampleInput);
+    await user.type(sampleInput, '33.33');
+    expect(latestRef.current?.targets[0]?.sample_percent).toBe(33.33);
+    expect(sampleInput).toHaveValue(33.33);
+
+    // Sub-minimum value "0.005" clamps to 0.01 on blur.
+    await user.clear(sampleInput);
+    await user.type(sampleInput, '0.005');
+    expect(latestRef.current?.targets[0]?.sample_percent).toBe(33.33);
+    await user.tab();
+    expect(sampleInput).toHaveValue(0.01);
+    expect(latestRef.current?.targets[0]?.sample_percent).toBe(0.01);
   });
 
   it('shows an explicit invalid-target option and inline error when the root table is removed or truncated', async () => {

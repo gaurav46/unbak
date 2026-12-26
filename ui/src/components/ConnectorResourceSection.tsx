@@ -667,7 +667,7 @@ export function ConnectorResourceSection<
                 canRegister
                   ? {
                       label: emptyState.actionLabel,
-                      onClick: () => crud.setShowForm(true),
+                      onClick: () => crud.handleAddDisclosureChange(true),
                       variant: emptyState.actionVariant,
                     }
                   : undefined

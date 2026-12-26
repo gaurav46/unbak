@@ -2093,23 +2093,33 @@ export const SubsettingPanel = memo(function SubsettingPanel({
                         />
                       </div>
 
-                      <label className="block space-y-1">
-                        <span className="text-[11px] font-medium text-slate-700">Sample %</span>
+                      <div className="space-y-1">
+                        <label
+                          htmlFor={`${rowSelectId}-sample-pct`}
+                          className="block text-[11px] font-medium text-slate-700"
+                        >
+                          Sample %
+                        </label>
                         <div className="flex items-center gap-1">
                           <TextInput
+                            id={`${rowSelectId}-sample-pct`}
                             type="number"
                             disabled={!editable}
-                            min={1}
+                            min={0.01}
                             max={100}
+                            step="any"
+                            inputMode="decimal"
+                            aria-describedby={`${rowSelectId}-sample-pct-hint`}
                             value={displayedPct}
                             onChange={(e) => {
                               const raw = e.target.value;
                               setRowSamplePercentDraft(idx, raw);
                               const trimmed = raw.trim();
-                              if (!/^\d+$/.test(trimmed)) return;
-                              const parsed = Number.parseInt(trimmed, 10);
+                              if (!/^(?:\d+(?:\.\d*)?|\.\d+)$/.test(trimmed)) return;
+                              const parsed = Number.parseFloat(trimmed);
                               if (
-                                parsed >= 1 &&
+                                Number.isFinite(parsed) &&
+                                parsed >= 0.01 &&
                                 parsed <= 100 &&
                                 parsed !== target.sample_percent
                               ) {
@@ -2119,14 +2129,14 @@ export const SubsettingPanel = memo(function SubsettingPanel({
                             onBlur={() => {
                               const trimmed = displayedPct.trim();
                               setRowSamplePercentDraft(idx, null);
-                              if (!/^-?\d+$/.test(trimmed)) {
+                              if (!/^-?(?:\d+(?:\.\d*)?|\.\d+)$/.test(trimmed)) {
                                 return;
                               }
-                              const parsed = Number.parseInt(trimmed, 10);
-                              if (Number.isNaN(parsed)) {
+                              const parsed = Number.parseFloat(trimmed);
+                              if (!Number.isFinite(parsed)) {
                                 return;
                               }
-                              const clamped = Math.min(100, Math.max(1, parsed));
+                              const clamped = Math.min(100, Math.max(0.01, parsed));
                               if (clamped !== target.sample_percent) {
                                 patchTarget(idx, { sample_percent: clamped });
                               }
@@ -2137,7 +2147,13 @@ export const SubsettingPanel = memo(function SubsettingPanel({
                             %
                           </span>
                         </div>
-                      </label>
+                        <span
+                          id={`${rowSelectId}-sample-pct-hint`}
+                          className="block font-mono text-[10px] text-slate-500 tabular-nums"
+                        >
+                          0.01–100%
+                        </span>
+                      </div>
 
                       <label className="block space-y-1">
                         <span className="text-[11px] font-medium text-slate-700">

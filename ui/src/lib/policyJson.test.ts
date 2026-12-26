@@ -443,6 +443,39 @@ describe('parsePolicyImportJson', () => {
       expect(badOutOfSubset.error).toContain('out_of_subset_mode');
     }
 
+    for (const validPct of [0.01, 0.25, 0.5, 33.33, 100]) {
+      const decimalValid = parsePolicyImportJson(
+        JSON.stringify({
+          tables: [{ schema_name: 'dbo', table_name: 'customers', columns: [] }],
+          subsetting: {
+            targets: [
+              { target_schema: 'dbo', target_table: 'customers', sample_percent: validPct },
+            ],
+            seed_ref: 'seed-decimal',
+          },
+        }),
+      );
+      expect(decimalValid.ok).toBe(true);
+      if (decimalValid.ok) {
+        expect(decimalValid.definition.subsetting?.targets[0]?.sample_percent).toBe(validPct);
+      }
+    }
+
+    for (const invalidPct of [0, 0.009, -1, 100.1]) {
+      const decimalInvalid = parsePolicyImportJson(
+        JSON.stringify({
+          tables: [{ schema_name: 'dbo', table_name: 'customers', columns: [] }],
+          subsetting: {
+            targets: [
+              { target_schema: 'dbo', target_table: 'customers', sample_percent: invalidPct },
+            ],
+            seed_ref: 'seed-decimal-invalid',
+          },
+        }),
+      );
+      expect(decimalInvalid.ok).toBe(false);
+    }
+
     const dupTargets = parsePolicyImportJson(
       JSON.stringify({
         tables: [{ schema_name: 'dbo', table_name: 'customers', columns: [] }],

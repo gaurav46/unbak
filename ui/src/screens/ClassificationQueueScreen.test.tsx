@@ -7,6 +7,7 @@ import * as apiHooks from '../api/hooks';
 import type { ClassificationSuggestion } from '../api/types';
 import * as ProgressBarModule from '../components/ProgressBar';
 import * as SnapshotPickerModule from '../components/SnapshotPicker';
+import { emitSimulatedRemotePacket } from '../lib/realtime/mockRealtimeBus';
 import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
 import * as ClassificationQueueScreenModule from './ClassificationQueueScreen';
@@ -2215,5 +2216,335 @@ describe('ClassificationQueueScreen', () => {
     });
     expect(within(card).queryByText('900-12-4821')).not.toBeInTheDocument();
     expect(document.activeElement).toBe(document.body);
+  });
+
+  it('triggers sensitivity re-scan from Review Queue header, shows Scanning… while active, and invalidates queries on completion', async () => {
+    const user = userEvent.setup();
+    let discoverCalls = 0;
+    let snapshotsFetchCount = 0;
+    let classificationsFetchCount = 0;
+    let jobStatus: 'pending' | 'completed' = 'pending';
+    let hasTriggered = false;
+
+    server.use(
+      http.get(`${API_BASE}/connections/:id/discovery-jobs`, ({ params }) => {
+        if (!hasTriggered) return HttpResponse.json([]);
+        return HttpResponse.json([
+          {
+            id: '00000000-0000-4000-8013-000000000777',
+            connection_id: String(params.id),
+            status: jobStatus,
+            trigger_source: 'manual',
+            requested_by: '00000000-0000-4000-8001-000000000006',
+            lease_owner: jobStatus === 'completed' ? 'worker-local-1' : null,
+            lease_expires_at: null,
+            snapshot_id: jobStatus === 'completed' ? '00000000-0000-4000-8004-000000000001' : null,
+            tables_discovered: jobStatus === 'completed' ? 4 : 0,
+            suggestions_registered: jobStatus === 'completed' ? 5 : 0,
+            error_detail: null,
+            created_at: '2026-12-25T10:00:00Z',
+            started_at: jobStatus === 'completed' ? '2026-12-25T10:00:01Z' : null,
+            finished_at: jobStatus === 'completed' ? '2026-12-25T10:00:02Z' : null,
+          },
+        ]);
+      }),
+      http.post(`${API_BASE}/connections/:id/discover`, ({ params }) => {
+        discoverCalls += 1;
+        hasTriggered = true;
+        return HttpResponse.json(
+          {
+            id: '00000000-0000-4000-8013-000000000777',
+            connection_id: String(params.id),
+            status: 'pending',
+            trigger_source: 'manual',
+            requested_by: '00000000-0000-4000-8001-000000000006',
+            lease_owner: null,
+            lease_expires_at: null,
+            snapshot_id: null,
+            tables_discovered: 0,
+            suggestions_registered: 0,
+            error_detail: null,
+            created_at: '2026-12-25T10:00:00Z',
+            started_at: null,
+            finished_at: null,
+          },
+          { status: 202 },
+        );
+      }),
+      http.get(`${API_BASE}/connections/:id/snapshots`, () => {
+        snapshotsFetchCount += 1;
+        return HttpResponse.json([
+          {
+            id: '00000000-0000-4000-8004-000000000001',
+            connection_id: '00000000-0000-4000-8002-000000000001',
+            snapshot_key: 'snap-2026-12-25',
+            database_name: 'EHR_Prod',
+            backup_lsn: '00000024:000001a8:0001',
+            content_hash: 'sha256:synthetic',
+            discovered_at: '2026-12-25T09:00:00Z',
+          },
+        ]);
+      }),
+      http.get(`${API_BASE}/snapshots/:id/classifications`, () => {
+        classificationsFetchCount += 1;
+        return HttpResponse.json(makeSyntheticSuggestions(2));
+      }),
+    );
+
+    renderAppAs('casey.admin', 'classifications');
+
+    const rescanBtn = await screen.findByRole('button', { name: /re-scan sensitivity/i });
+    await waitFor(() => {
+      expect(rescanBtn).toBeEnabled();
+    });
+
+    const snapshotsBefore = snapshotsFetchCount;
+    const classificationsBefore = classificationsFetchCount;
+
+    await user.click(rescanBtn);
+    await waitFor(() => {
+      expect(discoverCalls).toBe(1);
+    });
+    expect(await screen.findByRole('button', { name: /scanning…/i })).toBeDisabled();
+    expect(screen.getByTestId('queue-rescan-status-region')).toHaveTextContent(
+      /sensitivity re-scan queued/i,
+    );
+
+    // Transition discovery job to completed and notify via realtime discovery_job_updated event.
+    jobStatus = 'completed';
+    act(() => {
+      emitSimulatedRemotePacket({
+        event: {
+          id: '00000000-0000-4000-8fff-000000000777',
+          seq: 9777,
+          occurred_at: '2026-12-25T10:00:02Z',
+          kind: 'discovery_job_updated',
+          screen: 'connections',
+          actor_id: '00000000-0000-4000-8001-000000000006',
+          actor_username: 'casey.admin',
+          actor_role: 'admin',
+          resource_kind: 'discovery_job',
+          resource_id: '00000000-0000-4000-8013-000000000777',
+          parent_id: '00000000-0000-4000-8002-000000000001',
+          summary: 'Sensitivity re-scan completed',
+          affected_user_ids: null,
+          severity: 'success',
+        },
+      });
+    });
+
+    await waitFor(() => {
+      expect(snapshotsFetchCount).toBeGreaterThan(snapshotsBefore);
+      expect(classificationsFetchCount).toBeGreaterThan(classificationsBefore);
+    });
+    expect(await screen.findByRole('button', { name: /re-scan sensitivity/i })).toBeEnabled();
+  });
+
+  it('triggers sensitivity re-scan from Custom Rules header, post-toggle/post-save status banner, and RulePackEditorDrawer Save & Re-scan', async () => {
+    const user = userEvent.setup();
+    let discoverCalls = 0;
+    let shouldFailNextDiscover = false;
+
+    server.use(
+      http.get(`${API_BASE}/connections/:id/discovery-jobs`, () => HttpResponse.json([])),
+      http.post(`${API_BASE}/connections/:id/discover`, ({ params }) => {
+        discoverCalls += 1;
+        if (shouldFailNextDiscover) {
+          shouldFailNextDiscover = false;
+          return HttpResponse.json(
+            { error: { code: 'conflict', message: 'worker pool busy' } },
+            { status: 409 },
+          );
+        }
+        return HttpResponse.json(
+          {
+            id: `00000000-0000-4000-8013-${String(discoverCalls).padStart(12, '0')}`,
+            connection_id: String(params.id),
+            status: 'completed',
+            trigger_source: 'manual',
+            requested_by: '00000000-0000-4000-8001-000000000006',
+            lease_owner: 'worker-local-1',
+            lease_expires_at: null,
+            snapshot_id: '00000000-0000-4000-8004-000000000001',
+            tables_discovered: 4,
+            suggestions_registered: 5,
+            error_detail: null,
+            created_at: '2026-12-25T10:00:00Z',
+            started_at: '2026-12-25T10:00:01Z',
+            finished_at: '2026-12-25T10:00:02Z',
+          },
+          { status: 202 },
+        );
+      }),
+    );
+
+    renderAppAs('casey.admin', 'classifications');
+
+    await user.click(await screen.findByRole('tab', { name: /custom rules/i }));
+    await screen.findByRole('heading', { name: /custom sensitivity rule packs/i });
+
+    // 1. Trigger re-scan from Custom Rules header button.
+    const headerRescanBtn = screen.getByRole('button', { name: /re-scan sensitivity/i });
+    await waitFor(() => {
+      expect(headerRescanBtn).toBeEnabled();
+    });
+    await user.click(headerRescanBtn);
+    await waitFor(() => {
+      expect(discoverCalls).toBe(1);
+    });
+    expect(screen.getByTestId('rule-packs-status-region')).toHaveTextContent(
+      /sensitivity re-scan queued/i,
+    );
+
+    // 2. Toggle a rule pack and click Re-scan Now in the LiveStatusRegion banner.
+    const toggleSwitch = screen.getByRole('switch', { name: /enable regional-billing-codes/i });
+    await user.click(toggleSwitch);
+    await waitFor(() => {
+      expect(toggleSwitch).toHaveAttribute('aria-checked', 'true');
+    });
+    expect(screen.getByTestId('rule-packs-status-region')).toHaveTextContent(
+      /run a sensitivity scan to apply updated rules/i,
+    );
+    await user.click(screen.getByRole('button', { name: /re-scan now/i }));
+    await waitFor(() => {
+      expect(discoverCalls).toBe(2);
+    });
+
+    // 3. Edit a rule pack and click Save & Re-scan in RulePackEditorDrawer footer.
+    await user.click(screen.getByRole('button', { name: /edit clinical-custom-ids/i }));
+    const editDrawer = await screen.findByRole('dialog', { name: /edit rule pack/i });
+    await user.click(within(editDrawer).getByRole('button', { name: /save & re-scan/i }));
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: /edit rule pack/i })).not.toBeInTheDocument();
+    });
+    await waitFor(() => {
+      expect(discoverCalls).toBe(3);
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('rule-packs-status-region')).toHaveTextContent(
+        /saved custom rule pack clinical-custom-ids and queued sensitivity re-scan/i,
+      );
+    });
+
+    // 4. Save succeeds but discovery trigger fails -> error is surfaced in panel status region.
+    shouldFailNextDiscover = true;
+    await user.click(screen.getByRole('button', { name: /edit clinical-custom-ids/i }));
+    const retryDrawer = await screen.findByRole('dialog', { name: /edit rule pack/i });
+    await user.click(within(retryDrawer).getByRole('button', { name: /save & re-scan/i }));
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: /edit rule pack/i })).not.toBeInTheDocument();
+    });
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      /saved custom rule pack clinical-custom-ids, but failed to start sensitivity re-scan: worker pool busy/i,
+    );
+  });
+
+  it('disables sensitivity re-scan controls for missing permission, sample connections, active jobs, and empty connections', async () => {
+    const user = userEvent.setup();
+
+    // 1. Missing connections:manage permission (alex.steward).
+    const stewardView = renderAppAs('alex.steward', 'classifications');
+    const stewardQueueBtn = await screen.findByRole('button', { name: /re-scan sensitivity/i });
+    await waitFor(() => {
+      expect(stewardQueueBtn).toHaveAttribute(
+        'title',
+        expect.stringMatching(/requires the operator or admin role/i),
+      );
+    });
+    expect(stewardQueueBtn).toBeDisabled();
+
+    await user.click(screen.getByRole('tab', { name: /custom rules/i }));
+    const stewardRulesBtn = await screen.findByRole('button', { name: /re-scan sensitivity/i });
+    expect(stewardRulesBtn).toBeDisabled();
+    expect(stewardRulesBtn).toHaveAttribute(
+      'title',
+      expect.stringMatching(/requires the operator or admin role/i),
+    );
+    // Drawer does not render Save & Re-scan when scanning is not allowed.
+    await user.click(screen.getByRole('button', { name: /add rule pack/i }));
+    const stewardDrawer = await screen.findByRole('dialog', { name: /add rule pack/i });
+    expect(
+      within(stewardDrawer).queryByRole('button', { name: /save & re-scan/i }),
+    ).not.toBeInTheDocument();
+    stewardView.unmount();
+
+    // 2. Sample connection (is_sample: true).
+    server.use(
+      http.get(`${API_BASE}/connections`, () =>
+        HttpResponse.json([
+          {
+            id: '00000000-0000-4000-8002-000000000099',
+            name: 'sample-hospital-bak',
+            kind: 'mssql_bak',
+            is_sample: true,
+            latest_snapshot_id: '00000000-0000-4000-8004-000000000001',
+            created_at: '2026-12-01T00:00:00Z',
+          },
+        ]),
+      ),
+    );
+    const sampleView = renderAppAs('casey.admin', 'classifications');
+    const sampleBtn = await screen.findByRole('button', { name: /re-scan sensitivity/i });
+    await waitFor(() => {
+      expect(sampleBtn).toHaveAttribute(
+        'title',
+        expect.stringMatching(/sample dataset snapshots are pre-populated locally/i),
+      );
+    });
+    expect(sampleBtn).toBeDisabled();
+    sampleView.unmount();
+
+    // 3. Active leased discovery job -> disabled with Scanning… label.
+    server.use(
+      http.get(`${API_BASE}/connections`, () =>
+        HttpResponse.json([
+          {
+            id: '00000000-0000-4000-8002-000000000001',
+            name: 'prod-ehr-bak',
+            kind: 'mssql_bak',
+            is_sample: false,
+            latest_snapshot_id: '00000000-0000-4000-8004-000000000001',
+            created_at: '2026-12-01T00:00:00Z',
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/connections/:id/discovery-jobs`, ({ params }) =>
+        HttpResponse.json([
+          {
+            id: '00000000-0000-4000-8013-000000000888',
+            connection_id: String(params.id),
+            status: 'leased',
+            trigger_source: 'manual',
+            requested_by: '00000000-0000-4000-8001-000000000006',
+            lease_owner: 'worker-local-1',
+            lease_expires_at: '2026-12-25T10:05:00Z',
+            snapshot_id: null,
+            tables_discovered: 0,
+            suggestions_registered: 0,
+            error_detail: null,
+            created_at: '2026-12-25T10:00:00Z',
+            started_at: '2026-12-25T10:00:01Z',
+            finished_at: null,
+          },
+        ]),
+      ),
+    );
+    const activeJobView = renderAppAs('casey.admin', 'classifications');
+    const scanningBtn = await screen.findByRole('button', { name: /scanning…/i });
+    expect(scanningBtn).toBeDisabled();
+    expect(scanningBtn).toHaveAttribute('aria-busy', 'true');
+    activeJobView.unmount();
+
+    // 4. Empty connections list.
+    server.use(http.get(`${API_BASE}/connections`, () => HttpResponse.json([])));
+    renderAppAs('casey.admin', 'classifications');
+    const emptyBtn = await screen.findByRole('button', { name: /re-scan sensitivity/i });
+    await waitFor(() => {
+      expect(emptyBtn).toHaveAttribute(
+        'title',
+        expect.stringMatching(/no source connections available to scan/i),
+      );
+    });
+    expect(emptyBtn).toBeDisabled();
   });
 });

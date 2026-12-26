@@ -105,7 +105,7 @@ fn build_synthetic_catalog(
     let subsetting = with_fk_chain.then(|| SubsettingConfig {
         targets: vec![SubsetTarget {
             target_table: table_id(0),
-            sample_percent: 10,
+            sample_percent: 10.0,
             root_predicate: None,
         }],
         seed_ref: "seed-v1".to_owned(),

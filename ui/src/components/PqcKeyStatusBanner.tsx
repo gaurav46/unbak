@@ -1,12 +1,13 @@
-import { useId, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { AlertTriangle, ChevronRight, KeyRound, Loader2, RefreshCw } from 'lucide-react';
 import { ApiClientError, errorMessage } from '../api/client';
+import { usePqcKeys } from '../api/pqcKeys';
 import type { PqcKeySummary } from '../api/types';
-import { shortFingerprint } from '../lib/pqcCommon';
+import { isWebCryptoAvailable, shortFingerprint } from '../lib/pqcCommon';
 import { OutlinedButton } from './FormControls';
 import { SecureContextBanner } from './SecureContextBanner';
 
-export const OFFLINE_KEY_FETCH_MESSAGE = 'Cannot reach unbak-server to fetch the encryption key.';
+const OFFLINE_KEY_FETCH_MESSAGE = 'Cannot reach unbak-server to fetch the encryption key.';
 
 function offlineKeyErrorDetail(error: unknown): string {
   if (
@@ -16,6 +17,78 @@ function offlineKeyErrorDetail(error: unknown): string {
     return OFFLINE_KEY_FETCH_MESSAGE;
   }
   return errorMessage(error, OFFLINE_KEY_FETCH_MESSAGE);
+}
+
+export function isServerDisconnectError(error: unknown): boolean {
+  return (
+    error instanceof ApiClientError &&
+    (error.code === 'SERVER_UNREACHABLE' || error.code === 'NETWORK_ERROR')
+  );
+}
+
+export interface UsePqcKeyStatusOptions {
+  /** Called when a PQC key fetch completes and recovers a valid KEM key. */
+  onRecovered?: () => void;
+}
+
+/**
+ * Shared PQC public-key lifecycle hook for public authentication screens (`LoginScreen`,
+ * `InviteActivationScreen`, `PasswordResetScreen`). Enables window-focus recovery, disables
+ * automatic retry backoff, and tracks manual Retry / mid-submit disconnect refetches.
+ */
+export function usePqcKeyStatus(options?: UsePqcKeyStatusOptions) {
+  const pqcKeysQuery = usePqcKeys({ refetchOnWindowFocus: true, retry: false });
+  const [retryingError, setRetryingError] = useState<unknown>(null);
+
+  const webCryptoAvailable = isWebCryptoAvailable();
+  const kemKey = pqcKeysQuery.data?.credential_kem;
+  const isOffline = pqcKeysQuery.isError || retryingError !== null;
+  const isRetrying = pqcKeysQuery.isFetching || retryingError !== null;
+  const offlineError = pqcKeysQuery.isError ? pqcKeysQuery.error : retryingError;
+
+  const onRecoveredRef = useRef(options?.onRecovered);
+  useEffect(() => {
+    onRecoveredRef.current = options?.onRecovered;
+  });
+
+  const prevDataUpdatedAt = useRef(pqcKeysQuery.dataUpdatedAt);
+  useEffect(() => {
+    if (pqcKeysQuery.dataUpdatedAt > prevDataUpdatedAt.current && !pqcKeysQuery.isError && kemKey) {
+      onRecoveredRef.current?.();
+    }
+    prevDataUpdatedAt.current = pqcKeysQuery.dataUpdatedAt;
+  }, [pqcKeysQuery.dataUpdatedAt, pqcKeysQuery.isError, kemKey]);
+
+  const handleRetry = async () => {
+    setRetryingError(pqcKeysQuery.error ?? new Error(OFFLINE_KEY_FETCH_MESSAGE));
+    try {
+      const result = await pqcKeysQuery.refetch();
+      if (!result.isError && result.data?.credential_kem) {
+        onRecoveredRef.current?.();
+      }
+    } finally {
+      setRetryingError(null);
+    }
+  };
+
+  const refetchAfterDisconnect = async (err: unknown) => {
+    setRetryingError(err);
+    try {
+      await pqcKeysQuery.refetch();
+    } finally {
+      setRetryingError(null);
+    }
+  };
+
+  return {
+    webCryptoAvailable,
+    kemKey,
+    isOffline,
+    isRetrying,
+    offlineError,
+    handleRetry,
+    refetchAfterDisconnect,
+  };
 }
 
 export interface PqcKeyStatusBannerProps {
@@ -82,7 +155,7 @@ export function PqcKeyStatusBanner({
           <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-700" aria-hidden="true" />
           <div className="min-w-0">
             <div className="font-semibold leading-snug text-rose-900">Server unreachable</div>
-            <div className="mt-0.5 text-[11px] leading-tight text-rose-700">
+            <div className="mt-0.5 text-[11px] leading-tight text-rose-700 wrap-break-word">
               {offlineKeyErrorDetail(error)}
             </div>
           </div>
@@ -117,7 +190,7 @@ export function PqcKeyStatusBanner({
               aria-expanded={securityDetailsOpen}
               aria-controls={securityDetailsOpen ? resolvedDetailsId : undefined}
               onClick={() => setSecurityDetailsOpen((prev) => !prev)}
-              className="inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium text-emerald-900 hover:bg-emerald-100"
+              className="focus-ring-visible inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium text-emerald-900 hover:bg-emerald-100"
             >
               <ChevronRight
                 className={`h-3 w-3 transition-transform ${securityDetailsOpen ? 'rotate-90' : ''}`}
