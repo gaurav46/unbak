@@ -3981,6 +3981,194 @@ fn acquire_streaming_window_permit<'a>(
     Ok(combined)
 }
 
+/// Reusable `ByteBudget`-accounted compressed-read scratch and decompressed window buffers for
+/// `StreamingV2Source` across consecutive streaming windows.
+///
+/// Fields are ordered so `comp_scratch` and `window_buf` drop before `permit` releases bytes
+/// back to `ByteBudget`.
+struct StreamingV2WindowScratch {
+    comp_scratch: Vec<u8>,
+    window_buf: Vec<u8>,
+    permit: Option<BudgetPermit>,
+}
+
+impl StreamingV2WindowScratch {
+    fn new() -> Self {
+        Self {
+            comp_scratch: Vec::new(),
+            window_buf: Vec::new(),
+            permit: None,
+        }
+    }
+
+    /// Release both buffers and any retained `ByteBudget` permit, dropping heap allocations
+    /// before returning bytes to `ByteBudget`.
+    fn release_buffers(&mut self) {
+        self.comp_scratch = Vec::new();
+        self.window_buf = Vec::new();
+        self.permit = None;
+    }
+
+    /// Ensure both buffers have at least the required capacities without shrinking existing
+    /// allocations, clearing any prior window bytes.
+    fn ensure_capacity(&mut self, comp_bytes: usize, window_bytes: usize) {
+        self.comp_scratch.clear();
+        if self.comp_scratch.capacity() < comp_bytes {
+            self.comp_scratch.reserve_exact(comp_bytes);
+        }
+        self.window_buf.clear();
+        if self.window_buf.capacity() < window_bytes {
+            self.window_buf.reserve_exact(window_bytes);
+        }
+    }
+
+    fn comp_scratch_capacity(&self) -> usize {
+        self.comp_scratch.capacity()
+    }
+
+    fn window_buf_capacity(&self) -> usize {
+        self.window_buf.capacity()
+    }
+
+    fn permit_bytes(&self) -> usize {
+        self.permit.as_ref().map_or(0, BudgetPermit::bytes)
+    }
+
+    fn take_permit(&mut self) -> Option<BudgetPermit> {
+        self.permit.take()
+    }
+
+    fn set_permit(&mut self, permit: BudgetPermit) {
+        self.permit = Some(permit);
+    }
+
+    #[cfg(test)]
+    fn comp_scratch_ptr(&self) -> *const u8 {
+        self.comp_scratch.as_ptr()
+    }
+
+    #[cfg(test)]
+    fn window_buf_ptr(&self) -> *const u8 {
+        self.window_buf.as_ptr()
+    }
+}
+
+fn try_acquire_reused_streaming_v2_permit(
+    scratch: &mut StreamingV2WindowScratch,
+    decomp_uncomp: usize,
+    comp_scratch_bytes: usize,
+    decode_overhead: usize,
+    lob_ready: bool,
+    ctx: &DecodeContext,
+) -> BakResult<Option<BudgetPermit>> {
+    if !lob_ready {
+        return Ok(None);
+    }
+    let held_scratch = scratch.permit_bytes();
+    if held_scratch == 0 {
+        return Ok(None);
+    }
+    let retained_comp = scratch.comp_scratch_capacity().max(comp_scratch_bytes);
+    let retained_window = scratch.window_buf_capacity().max(decomp_uncomp);
+    let Some(decomp_peak) = retained_window.checked_add(retained_comp) else {
+        return Ok(None);
+    };
+    let Some(decode_peak) = retained_window.checked_add(decode_overhead) else {
+        return Ok(None);
+    };
+    let needed_peak = decomp_peak.max(decode_peak);
+    if needed_peak <= held_scratch {
+        return Ok(scratch.take_permit());
+    }
+    let delta = needed_peak - held_scratch;
+    if delta > ctx.budget.capacity() {
+        return Ok(None);
+    }
+    match ctx.budget.try_acquire(delta).map_err(BakError::Core)? {
+        Some(extra) => {
+            let Some(mut permit) = scratch.take_permit() else {
+                return Ok(None);
+            };
+            permit.merge(extra).map_err(BakError::Core)?;
+            Ok(Some(permit))
+        }
+        None => Ok(None),
+    }
+}
+
+fn retain_streaming_v2_window_permits(
+    scratch: &mut StreamingV2WindowScratch,
+    combined_permit: &mut BudgetPermit,
+    decode_overhead: usize,
+    ctx: &DecodeContext,
+) -> BakResult<()> {
+    scratch.comp_scratch.clear();
+    let actual_window = scratch.window_buf_capacity();
+    let actual_comp = scratch.comp_scratch_capacity();
+
+    let retain_comp = if actual_comp > 0
+        && let Some(desired_with_comp) = decode_overhead
+            .checked_add(actual_window)
+            .and_then(|v| v.checked_add(actual_comp))
+    {
+        if combined_permit.bytes() >= desired_with_comp {
+            true
+        } else {
+            let deficit = desired_with_comp - combined_permit.bytes();
+            if deficit <= ctx.budget.capacity()
+                && let Some(extra) = ctx.budget.try_acquire(deficit).map_err(BakError::Core)?
+            {
+                combined_permit.merge(extra).map_err(BakError::Core)?;
+                true
+            } else {
+                false
+            }
+        }
+    } else {
+        false
+    };
+
+    if !retain_comp {
+        scratch.comp_scratch = Vec::new();
+    }
+
+    let retained_bytes = if retain_comp {
+        actual_window
+            .checked_add(actual_comp)
+            .ok_or(BakError::Overflow {
+                context: "streaming_v2_retained_window_scratch",
+            })?
+    } else {
+        actual_window
+    };
+
+    let desired_total = decode_overhead
+        .checked_add(retained_bytes)
+        .ok_or(BakError::Overflow {
+            context: "streaming_v2_retained_total",
+        })?;
+    if combined_permit.bytes() < desired_total {
+        let deficit = desired_total - combined_permit.bytes();
+        let extra = ctx
+            .budget
+            .try_acquire(deficit)
+            .map_err(BakError::Core)?
+            .ok_or(BakError::Core(CoreError::BudgetExceeded {
+                requested: desired_total,
+                capacity: ctx.budget.capacity(),
+            }))?;
+        combined_permit.merge(extra).map_err(BakError::Core)?;
+    }
+
+    let window_scratch_permit = combined_permit.split(retained_bytes)?;
+    scratch.set_permit(window_scratch_permit);
+    if combined_permit.bytes() > decode_overhead {
+        let excess = combined_permit.bytes() - decode_overhead;
+        combined_permit.release(excess)?;
+    }
+    Ok(())
+}
+
 /// Streaming range-read decoder for `MSSQLBAK` v2 backups: reads and decompresses ONLY chunks in
 /// `[start_block..end_block)` (plus any boundary-straddling trailing chunk) in bounded chunk
 /// windows that fit inside `budget`, resolving off-row LOB pages lazily via a bounded LRU cache.
@@ -3996,6 +4184,7 @@ struct StreamingV2Source<'a> {
     lob_decomp_scratch: usize,
     lob_resolver: Option<LazyLobResolver<'a>>,
     lob_stats: LazyLobStats,
+    window_scratch: StreamingV2WindowScratch,
     max_uncomp: usize,
     avail_for_windows: usize,
     window_target: usize,
@@ -4033,6 +4222,7 @@ impl<'a> StreamingV2Source<'a> {
             lob_decomp_scratch,
             lob_resolver: None,
             lob_stats: LazyLobStats::default(),
+            window_scratch: StreamingV2WindowScratch::new(),
             max_uncomp,
             avail_for_windows,
             window_target,
@@ -4157,7 +4347,7 @@ impl<'a> StreamingV2Source<'a> {
     fn decompress_active_window(
         &mut self,
         ctx: &DecodeContext,
-    ) -> BakResult<Option<DecompressedV2Window>> {
+    ) -> BakResult<Option<PreparedV2Window>> {
         if self.active_window.is_none() && !self.prepare_next_window()? {
             return Ok(None);
         }
@@ -4176,29 +4366,59 @@ impl<'a> StreamingV2Source<'a> {
             .saturating_add(decomp_uncomp)
             .saturating_add(self.lob_decomp_scratch);
         let post_decomp_headroom = ctx.budget.capacity().saturating_sub(post_decomp_base);
-        let lob_scratch_bytes = desired_lob_scratch.min(post_decomp_headroom / 2);
-        let base_held = post_decomp_base.saturating_add(lob_scratch_bytes);
+        let planned_comp_retain = if comp_scratch_bytes <= post_decomp_headroom / 2 {
+            comp_scratch_bytes
+        } else {
+            0
+        };
+        let headroom_after_comp = post_decomp_headroom.saturating_sub(planned_comp_retain);
+        let lob_scratch_bytes = desired_lob_scratch.min(headroom_after_comp / 2);
+        let base_held = post_decomp_base
+            .saturating_add(planned_comp_retain)
+            .saturating_add(lob_scratch_bytes);
         let batch_reserve_bytes = compute_batch_reserve_bytes(
             decomp_uncomp,
             ctx.target_batch_bytes,
             &ctx.budget,
             base_held,
         );
-        let keep_after_decomp = decomp_uncomp
-            .checked_add(self.lob_decomp_scratch)
-            .and_then(|v| v.checked_add(lob_scratch_bytes))
+        let decode_overhead = self
+            .lob_decomp_scratch
+            .checked_add(lob_scratch_bytes)
             .and_then(|v| v.checked_add(batch_reserve_bytes))
+            .ok_or(BakError::Overflow {
+                context: "streaming_window_lob_and_batch_reserve",
+            })?;
+        let keep_after_decomp = decomp_uncomp
+            .checked_add(planned_comp_retain)
+            .and_then(|v| v.checked_add(decode_overhead))
             .ok_or(BakError::Overflow {
                 context: "streaming_window_plus_lob_and_batch_reserve",
             })?;
         let win_peak = total_ws.max(keep_after_decomp);
 
-        let mut window_permit = self.acquire_window_permit(win_peak, ctx)?;
+        let lob_ready = self.lob_cache_bytes == 0 || self.lob_resolver.is_some();
+        let mut combined_permit = if let Some(permit) = try_acquire_reused_streaming_v2_permit(
+            &mut self.window_scratch,
+            decomp_uncomp,
+            comp_scratch_bytes,
+            decode_overhead,
+            lob_ready,
+            ctx,
+        )? {
+            permit
+        } else {
+            // Release retained window/scratch buffers and permit before any blocking
+            // `acquire_cancellable` to prevent hold-and-wait deadlock under ByteBudget contention.
+            self.window_scratch.release_buffers();
+            self.acquire_window_permit(win_peak, ctx)?
+        };
 
-        let mut comp_scratch = Vec::with_capacity(comp_scratch_bytes);
-        let mut window_buf = Vec::with_capacity(decomp_uncomp);
+        self.window_scratch
+            .ensure_capacity(comp_scratch_bytes, decomp_uncomp);
 
-        self.meta
+        if let Err(err) = self
+            .meta
             .container
             .decompress_chunk_range_from_reader_with_cap(
                 self.reader,
@@ -4208,32 +4428,37 @@ impl<'a> StreamingV2Source<'a> {
                 comp_scratch_bytes,
                 &mut self.xpress_decoder,
                 &mut self.zstd_decoder,
-                &mut comp_scratch,
-                &mut window_buf,
+                &mut self.window_scratch.comp_scratch,
+                &mut self.window_scratch.window_buf,
                 Some(&ctx.cancel),
-            )?;
-
-        // Drop temporary compressed-read buffer and retain released scratch bytes up to
-        // `batch_reserve_bytes` in `batch_reserve` instead of returning them to `ByteBudget`.
-        drop(comp_scratch);
-        if window_permit.bytes() > keep_after_decomp {
-            let excess = window_permit.bytes() - keep_after_decomp;
-            window_permit.release(excess)?;
+            )
+        {
+            self.window_scratch.release_buffers();
+            return Err(err);
         }
-        let batch_reserve = window_permit.split(batch_reserve_bytes)?;
 
-        Ok(Some(DecompressedV2Window {
-            buf: window_buf,
-            permit: window_permit,
+        if let Err(err) = retain_streaming_v2_window_permits(
+            &mut self.window_scratch,
+            &mut combined_permit,
+            decode_overhead,
+            ctx,
+        ) {
+            self.window_scratch.release_buffers();
+            return Err(err);
+        }
+
+        let batch_reserve = combined_permit.split(batch_reserve_bytes)?;
+
+        Ok(Some(PreparedV2Window {
+            lob_window_permit: combined_permit,
             batch_reserve,
             lob_scratch_bytes,
         }))
     }
 }
 
-struct DecompressedV2Window {
-    buf: Vec<u8>,
-    permit: BudgetPermit,
+struct PreparedV2Window {
+    lob_window_permit: BudgetPermit,
     batch_reserve: BudgetPermit,
     lob_scratch_bytes: usize,
 }
@@ -4244,9 +4469,8 @@ impl PageWindowSource for StreamingV2Source<'_> {
     }
 
     fn decode_next_window(&mut self, ctx: &mut DecodeContext) -> BakResult<WindowOutcome> {
-        let Some(DecompressedV2Window {
-            buf: window_buf,
-            permit: mut window_permit,
+        let Some(PreparedV2Window {
+            mut lob_window_permit,
             mut batch_reserve,
             lob_scratch_bytes,
         }) = self.decompress_active_window(ctx)?
@@ -4258,17 +4482,21 @@ impl PageWindowSource for StreamingV2Source<'_> {
             .lob_resolver
             .as_ref()
             .map_or(0, LazyLobResolver::permit_bytes);
+        let scratch_held = self.window_scratch.permit_bytes();
         let effective_batch_bytes = ctx.effective_batch_bytes(
             lob_held
-                .saturating_add(window_permit.bytes())
+                .saturating_add(scratch_held)
+                .saturating_add(lob_window_permit.bytes())
                 .saturating_add(batch_reserve.bytes()),
         );
 
         let Some(active) = self.active_window.as_mut() else {
+            self.window_scratch.release_buffers();
             return Ok(WindowOutcome::Continue);
         };
         let page_offsets = &active.plan.page_offsets;
         let buf_base_off = active.plan.buf_base_off;
+        let window_buf = &self.window_scratch.window_buf;
         let decode_result = {
             let mut backed = self
                 .lob_resolver
@@ -4277,7 +4505,7 @@ impl PageWindowSource for StreamingV2Source<'_> {
                     resolver,
                     window: ActiveWindowSlice::Buffer {
                         base_off: buf_base_off,
-                        buf: &window_buf,
+                        buf: window_buf,
                     },
                 });
             let lob_ref = backed
@@ -4298,7 +4526,7 @@ impl PageWindowSource for StreamingV2Source<'_> {
                         return Ok(WindowPage::End);
                     };
                     Ok(
-                        match slice_window_page(&window_buf, buf_base_off, page_mtf_offset)? {
+                        match slice_window_page(window_buf, buf_base_off, page_mtf_offset)? {
                             Some(raw_page) => WindowPage::Borrowed(raw_page),
                             None => WindowPage::Skip,
                         },
@@ -4306,20 +4534,36 @@ impl PageWindowSource for StreamingV2Source<'_> {
                 }),
             )
         };
-        drop(window_buf);
-        finish_lob_decomp_scratch_for_window(
+        match &decode_result {
+            Ok(WindowLoopOutcome::Finished) => {
+                self.window_scratch.window_buf.clear();
+            }
+            Ok(
+                WindowLoopOutcome::MaxRowsReached
+                | WindowLoopOutcome::NeedBlockingSend(_)
+                | WindowLoopOutcome::ReceiverClosed,
+            )
+            | Err(_) => {
+                self.window_scratch.release_buffers();
+            }
+        }
+        if let Err(err) = finish_lob_decomp_scratch_for_window(
             &decode_result,
             &mut self.lob_resolver,
-            &mut window_permit,
+            &mut lob_window_permit,
             self.lob_decomp_scratch,
             ctx,
-        )?;
+        ) {
+            self.window_scratch.release_buffers();
+            return Err(err);
+        }
         map_v2_window_outcome(decode_result?, &mut self.active_window, |active| {
             narrow_active_v2_window(&self.meta.container, active, self.avail_for_windows)
         })
     }
 
     fn release_persistent_permits(&mut self) {
+        self.window_scratch.release_buffers();
         release_lob_resolver(&mut self.lob_resolver, &mut self.lob_stats);
     }
 
@@ -4358,6 +4602,72 @@ fn slice_window_page(
     Ok(window_buf.get(rel_start..rel_end))
 }
 
+/// Reusable `ByteBudget`-accounted read window buffer for `StreamingUncompressedSource`.
+///
+/// Fields are ordered so `window_buf` drops before `permit` releases bytes back to `ByteBudget`.
+struct StreamingUncompressedWindowBuffer {
+    window_buf: Vec<u8>,
+    permit: Option<BudgetPermit>,
+}
+
+impl StreamingUncompressedWindowBuffer {
+    fn new() -> Self {
+        Self {
+            window_buf: Vec::new(),
+            permit: None,
+        }
+    }
+
+    /// Release the read buffer and any retained `ByteBudget` permit, dropping heap memory before
+    /// returning bytes to `ByteBudget`.
+    fn release(&mut self) {
+        self.window_buf = Vec::new();
+        self.permit = None;
+    }
+
+    fn capacity(&self) -> usize {
+        self.window_buf.capacity()
+    }
+
+    fn permit_bytes(&self) -> usize {
+        self.permit.as_ref().map_or(0, BudgetPermit::bytes)
+    }
+
+    fn take_permit(&mut self) -> Option<BudgetPermit> {
+        self.permit.take()
+    }
+
+    fn set_permit(&mut self, permit: BudgetPermit) {
+        self.permit = Some(permit);
+    }
+
+    /// Resize `window_buf` to `read_bytes` without reallocating when existing capacity is
+    /// sufficient, returning `&mut [u8]` of exact length `read_bytes`.
+    fn prepare_for_read(&mut self, read_bytes: usize) -> &mut [u8] {
+        if self.window_buf.capacity() < read_bytes {
+            self.window_buf.clear();
+            self.window_buf.reserve_exact(read_bytes);
+        }
+        self.window_buf.resize(read_bytes, 0);
+        &mut self.window_buf[..read_bytes]
+    }
+
+    fn as_slice(&self, read_bytes: usize) -> &[u8] {
+        &self.window_buf[..read_bytes]
+    }
+
+    #[cfg(test)]
+    fn buf_ptr(&self) -> *const u8 {
+        self.window_buf.as_ptr()
+    }
+}
+
+struct PreparedUncompressedWindow {
+    lob_scratch_permit: BudgetPermit,
+    batch_reserve: BudgetPermit,
+    lob_scratch_bytes: usize,
+}
+
 /// Streaming range-read decoder for uncompressed `TAPE` MTF backups: reads `MQDA` pages in
 /// `[start_off, end_off)` in bounded `ByteBudget`-accounted windows, resolving off-row LOB pages
 /// lazily via a bounded LRU cache and stopping immediately at `end_off`, `max_rows`, or when the
@@ -4373,6 +4683,7 @@ struct StreamingUncompressedSource<'a> {
     max_window_pages: usize,
     lob_resolver: Option<LazyLobResolver<'a>>,
     lob_stats: LazyLobStats,
+    window_buf: StreamingUncompressedWindowBuffer,
     span_idx: usize,
     active_span: Option<(u64, u64)>,
     resume_slot: Option<u16>,
@@ -4412,6 +4723,7 @@ impl<'a> StreamingUncompressedSource<'a> {
             max_window_pages,
             lob_resolver: None,
             lob_stats: LazyLobStats::default(),
+            window_buf: StreamingUncompressedWindowBuffer::new(),
             span_idx: 0,
             active_span: None,
             resume_slot: None,
@@ -4496,6 +4808,129 @@ impl<'a> StreamingUncompressedSource<'a> {
         }
         Ok(())
     }
+    fn compute_uncompressed_overhead(
+        &self,
+        window_bytes: usize,
+        ctx: &DecodeContext,
+    ) -> BakResult<(usize, usize, usize)> {
+        let lob_scratch_bytes = self.lob_cache_bytes.min(ctx.max_lob_bytes).min(
+            ctx.budget
+                .capacity()
+                .saturating_sub(self.lob_cache_bytes.saturating_add(window_bytes)),
+        );
+        let base_held = self
+            .lob_cache_bytes
+            .saturating_add(window_bytes)
+            .saturating_add(lob_scratch_bytes);
+        let batch_reserve_bytes = compute_batch_reserve_bytes(
+            window_bytes,
+            ctx.target_batch_bytes,
+            &ctx.budget,
+            base_held,
+        );
+        let total = window_bytes
+            .checked_add(lob_scratch_bytes)
+            .and_then(|v| v.checked_add(batch_reserve_bytes))
+            .ok_or(BakError::Overflow {
+                context: "streaming_uncompressed_win_plus_lob_and_batch_reserve",
+            })?;
+        Ok((lob_scratch_bytes, batch_reserve_bytes, total))
+    }
+
+    fn try_acquire_reused_uncompressed_permit(
+        &mut self,
+        read_bytes: usize,
+        ctx: &DecodeContext,
+    ) -> BakResult<Option<(BudgetPermit, usize, usize)>> {
+        let lob_ready = self.lob_cache_bytes == 0 || self.lob_resolver.is_some();
+        let held_window = self.window_buf.permit_bytes();
+        if !lob_ready || held_window == 0 {
+            return Ok(None);
+        }
+        let retained_window = self.window_buf.capacity().max(read_bytes);
+        let (lob_scratch_bytes, batch_reserve_bytes, needed) =
+            self.compute_uncompressed_overhead(retained_window, ctx)?;
+        if needed <= held_window {
+            return Ok(self
+                .window_buf
+                .take_permit()
+                .map(|p| (p, lob_scratch_bytes, batch_reserve_bytes)));
+        }
+        let delta = needed - held_window;
+        if delta > ctx.budget.capacity() {
+            return Ok(None);
+        }
+        let Some(extra) = ctx.budget.try_acquire(delta).map_err(BakError::Core)? else {
+            return Ok(None);
+        };
+        let Some(mut permit) = self.window_buf.take_permit() else {
+            return Ok(None);
+        };
+        permit.merge(extra).map_err(BakError::Core)?;
+        Ok(Some((permit, lob_scratch_bytes, batch_reserve_bytes)))
+    }
+
+    fn prepare_uncompressed_window(
+        &mut self,
+        cur_off: u64,
+        read_bytes: usize,
+        ctx: &DecodeContext,
+    ) -> BakResult<PreparedUncompressedWindow> {
+        let (mut win_permit, lob_scratch_bytes, batch_reserve_bytes) =
+            if let Some(reused) = self.try_acquire_reused_uncompressed_permit(read_bytes, ctx)? {
+                reused
+            } else {
+                // Release retained window buffer and permit before blocking in
+                // `acquire_window_permit` to avoid hold-and-wait deadlock under contention.
+                self.window_buf.release();
+                let (lob_scratch_bytes, batch_reserve_bytes, win_and_reserve) =
+                    self.compute_uncompressed_overhead(read_bytes, ctx)?;
+                let permit = self.acquire_window_permit(win_and_reserve, ctx)?;
+                (permit, lob_scratch_bytes, batch_reserve_bytes)
+            };
+
+        let buf_slice = self.window_buf.prepare_for_read(read_bytes);
+        if let Err(err) =
+            self.reader
+                .read_range_checked(cur_off, buf_slice, "streaming_uncompressed_window")
+        {
+            self.window_buf.release();
+            return Err(err);
+        }
+
+        let actual_cap = self.window_buf.capacity();
+        let desired_total = actual_cap
+            .checked_add(lob_scratch_bytes)
+            .and_then(|v| v.checked_add(batch_reserve_bytes))
+            .ok_or(BakError::Overflow {
+                context: "streaming_uncompressed_actual_cap_total",
+            })?;
+        if win_permit.bytes() < desired_total {
+            let deficit = desired_total - win_permit.bytes();
+            let Some(extra) = ctx.budget.try_acquire(deficit).map_err(BakError::Core)? else {
+                self.window_buf.release();
+                return Err(BakError::Core(CoreError::BudgetExceeded {
+                    requested: desired_total,
+                    capacity: ctx.budget.capacity(),
+                }));
+            };
+            win_permit.merge(extra).map_err(BakError::Core)?;
+        }
+
+        let window_buf_permit = win_permit.split(actual_cap)?;
+        self.window_buf.set_permit(window_buf_permit);
+        let batch_reserve = win_permit.split(batch_reserve_bytes)?;
+        if win_permit.bytes() > lob_scratch_bytes {
+            let excess = win_permit.bytes() - lob_scratch_bytes;
+            win_permit.release(excess)?;
+        }
+
+        Ok(PreparedUncompressedWindow {
+            lob_scratch_permit: win_permit,
+            batch_reserve,
+            lob_scratch_bytes,
+        })
+    }
 }
 
 impl PageWindowSource for StreamingUncompressedSource<'_> {
@@ -4521,38 +4956,21 @@ impl PageWindowSource for StreamingUncompressedSource<'_> {
                 context: "streaming_uncompressed_read_bytes",
             })?;
 
-        let lob_scratch_bytes = self.lob_cache_bytes.min(ctx.max_lob_bytes).min(
-            ctx.budget
-                .capacity()
-                .saturating_sub(self.lob_cache_bytes.saturating_add(read_bytes)),
-        );
-        let base_held = self
-            .lob_cache_bytes
-            .saturating_add(read_bytes)
-            .saturating_add(lob_scratch_bytes);
-        let batch_reserve_bytes =
-            compute_batch_reserve_bytes(read_bytes, ctx.target_batch_bytes, &ctx.budget, base_held);
-        let win_and_reserve = read_bytes
-            .checked_add(lob_scratch_bytes)
-            .and_then(|v| v.checked_add(batch_reserve_bytes))
-            .ok_or(BakError::Overflow {
-                context: "streaming_uncompressed_win_plus_lob_and_batch_reserve",
-            })?;
-
-        let mut win_permit = self.acquire_window_permit(win_and_reserve, ctx)?;
-        let mut batch_reserve = win_permit.split(batch_reserve_bytes)?;
-
-        let mut win_buf = vec![0u8; read_bytes];
-        self.reader
-            .read_range_checked(cur_off, &mut win_buf, "streaming_uncompressed_window")?;
+        let PreparedUncompressedWindow {
+            lob_scratch_permit,
+            mut batch_reserve,
+            lob_scratch_bytes,
+        } = self.prepare_uncompressed_window(cur_off, read_bytes, ctx)?;
 
         let lob_held = self
             .lob_resolver
             .as_ref()
             .map_or(0, LazyLobResolver::permit_bytes);
+        let window_held = self.window_buf.permit_bytes();
         let effective_batch_bytes = ctx.effective_batch_bytes(
             lob_held
-                .saturating_add(win_permit.bytes())
+                .saturating_add(window_held)
+                .saturating_add(lob_scratch_permit.bytes())
                 .saturating_add(batch_reserve.bytes()),
         );
 
@@ -4561,9 +4979,13 @@ impl PageWindowSource for StreamingUncompressedSource<'_> {
             .as_mut()
             .map(|r| LobStoreRef::Lazy(r as &mut dyn LazyLobPageFetcher));
 
-        let pages = win_buf.as_chunks::<PAGE_SIZE>().0;
+        let pages = self
+            .window_buf
+            .as_slice(read_bytes)
+            .as_chunks::<PAGE_SIZE>()
+            .0;
         let mut page_i = 0usize;
-        let outcome = decode_page_window(
+        let decode_result = decode_page_window(
             ctx,
             WindowDecodeParams {
                 lob_ref,
@@ -4579,29 +5001,45 @@ impl PageWindowSource for StreamingUncompressedSource<'_> {
                     None => WindowPage::End,
                 })
             }),
-        )?;
-        match outcome {
-            WindowLoopOutcome::Finished => {
-                self.advance_span_by_bytes(cur_off, span_limit, read_bytes, None)?;
+        );
+        match decode_result {
+            Ok(WindowLoopOutcome::Finished) => {
+                if let Err(err) = self.advance_span_by_bytes(cur_off, span_limit, read_bytes, None)
+                {
+                    self.window_buf.release();
+                    return Err(err);
+                }
                 Ok(WindowOutcome::Continue)
             }
-            WindowLoopOutcome::MaxRowsReached => Ok(WindowOutcome::Continue),
-            WindowLoopOutcome::ReceiverClosed => Ok(WindowOutcome::ReceiverClosed),
-            WindowLoopOutcome::NeedBlockingSend(batch) => {
+            Ok(WindowLoopOutcome::MaxRowsReached) => {
+                self.window_buf.release();
+                Ok(WindowOutcome::Continue)
+            }
+            Ok(WindowLoopOutcome::ReceiverClosed) => {
+                self.window_buf.release();
+                Ok(WindowOutcome::ReceiverClosed)
+            }
+            Ok(WindowLoopOutcome::NeedBlockingSend(batch)) => {
                 // Advance `cur_off` to the next unprocessed page (`decode_page_window` already
                 // incremented `page_i` and cleared `self.resume_slot` when the page completed);
-                // lexical scope drops `win_buf`, `win_permit`, and `batch_reserve` before
-                // `run_decode_loop` releases `lob_resolver`.
+                // release `window_buf` and its permit immediately so `run_decode_loop` holds 0
+                // bytes before `send_batch_blocking`.
+                self.window_buf.release();
                 let advance_bytes = page_i.checked_mul(PAGE_SIZE).ok_or(BakError::Overflow {
                     context: "streaming_uncompressed_resume_advance",
                 })?;
                 self.advance_span_by_bytes(cur_off, span_limit, advance_bytes, self.resume_slot)?;
                 Ok(WindowOutcome::NeedBlockingSend(batch))
             }
+            Err(err) => {
+                self.window_buf.release();
+                Err(err)
+            }
         }
     }
 
     fn release_persistent_permits(&mut self) {
+        self.window_buf.release();
         release_lob_resolver(&mut self.lob_resolver, &mut self.lob_stats);
     }
 
@@ -9664,5 +10102,408 @@ mod tests {
             );
             assert_eq!(budget.stats().in_use, 0);
         }
+    }
+
+    fn wrap_mtf_as_v2_zstd(mtf: &[u8]) -> Vec<u8> {
+        use ruzstd::encoding::{CompressionLevel, compress_to_vec};
+
+        let mut v2_zstd = vec![0u8; MSSQLBAK_HEADER_SIZE];
+        v2_zstd[0..8].copy_from_slice(b"MSSQLBAK");
+        v2_zstd[8..12].copy_from_slice(&2u32.to_le_bytes());
+        v2_zstd[12..16].copy_from_slice(&4u32.to_le_bytes()); // ZSTD
+        for chunk in mtf.chunks(64 * 1024) {
+            let mut padded = chunk.to_vec();
+            padded.resize(padded.len().div_ceil(512) * 512, 0);
+            let comp = compress_to_vec(padded.as_slice(), CompressionLevel::Fastest);
+            let sectors = u32::try_from(padded.len() / 512).expect("sectors");
+            let comp_len = u32::try_from(comp.len()).expect("comp_len");
+            let w0 = 0x21u32 | (sectors << 8) | (comp_len << 16);
+            v2_zstd.extend_from_slice(&w0.to_le_bytes());
+            v2_zstd.extend_from_slice(&[0u8; CHUNK_HEADER_SIZE - 4]);
+            v2_zstd.extend_from_slice(&comp);
+        }
+        v2_zstd.extend_from_slice(&0x24u32.to_le_bytes());
+        let rem = v2_zstd.len() % 4096;
+        if rem != 0 {
+            v2_zstd.resize(v2_zstd.len() + (4096 - rem), 0);
+        }
+        v2_zstd
+    }
+
+    #[tokio::test]
+    async fn streaming_v2_reuses_window_and_comp_scratch_buffers_across_windows() {
+        let fixture = build_spaced_lob_fixture(12, 2, 8, 128);
+        let v2_zstd = wrap_mtf_as_v2_zstd(&fixture.mtf);
+
+        let source_handle = MssqlBakSource::from_bytes(v2_zstd.clone());
+        let meta_ctx = Ctx::new(
+            RunId::new("streaming-v2-buf-reuse"),
+            Arc::new(ByteBudget::new(16 * 1024 * 1024).expect("budget")),
+            CancellationToken::new(),
+        );
+        let meta = source_handle
+            .ensure_metadata(&meta_ctx)
+            .await
+            .expect("ensure_metadata");
+        let sel = Selection::new(
+            fixture.table_id.clone(),
+            Projection::for_table(&fixture.table_id, vec!["id".to_owned(), "note".to_owned()])
+                .expect("projection"),
+        );
+
+        // Budget = 512 KiB yields multiple chunk windows with headroom to retain both
+        // `window_buf` and `comp_scratch` across consecutive windows.
+        let budget = Arc::new(ByteBudget::new(512 * 1024).expect("budget"));
+        let (tx, mut rx) = mpsc::channel(64);
+        let (mut decode_ctx, allowed_lob_aus) = build_test_selective_decode_ctx(
+            &meta,
+            &sel,
+            Arc::clone(&budget),
+            CancellationToken::new(),
+            tx,
+            DEFAULT_TARGET_BATCH_BYTES,
+            64,
+        );
+        let reader_bytes: Arc<[u8]> = Arc::from(v2_zstd);
+        let meta_ref = Arc::clone(&meta);
+
+        let (windows_run, win_reuses, comp_reuses) = tokio::task::spawn_blocking(move || {
+            let reader = BakReader::from_bytes(reader_bytes);
+            let bounds = resolve_streaming_v2_bounds(&meta_ref.container, None).expect("bounds");
+            let mut src = StreamingV2Source::new(
+                &reader,
+                &meta_ref,
+                bounds,
+                allowed_lob_aus,
+                MAX_TOTAL_UNCOMPRESSED_BYTES,
+                &decode_ctx,
+            )
+            .expect("StreamingV2Source::new");
+
+            let mut windows = 0usize;
+            let mut prev_win_ptr: Option<*const u8> = None;
+            let mut prev_comp_ptr: Option<*const u8> = None;
+            let mut win_ptr_reuses = 0usize;
+            let mut comp_ptr_reuses = 0usize;
+
+            while src.has_more() {
+                let outcome = src.decode_next_window(&mut decode_ctx).expect("decode");
+                assert!(matches!(outcome, WindowOutcome::Continue));
+                if src.window_scratch.window_buf_capacity() == 0 {
+                    continue;
+                }
+                windows += 1;
+                let expected_permit = src
+                    .window_scratch
+                    .window_buf_capacity()
+                    .saturating_add(src.window_scratch.comp_scratch_capacity());
+                assert_eq!(src.window_scratch.permit_bytes(), expected_permit);
+
+                let wp = src.window_scratch.window_buf_ptr();
+                let cp = src.window_scratch.comp_scratch_ptr();
+                assert!(src.window_scratch.comp_scratch_capacity() > 0);
+                win_ptr_reuses += usize::from(prev_win_ptr == Some(wp));
+                comp_ptr_reuses += usize::from(prev_comp_ptr == Some(cp));
+                prev_win_ptr = Some(wp);
+                prev_comp_ptr = Some(cp);
+            }
+
+            src.release_persistent_permits();
+            assert_eq!(src.window_scratch.permit_bytes(), 0);
+            assert_eq!(src.window_scratch.window_buf_capacity(), 0);
+            assert_eq!(src.window_scratch.comp_scratch_capacity(), 0);
+            decode_ctx.flush_final_batch().expect("flush");
+            (windows, win_ptr_reuses, comp_ptr_reuses)
+        })
+        .await
+        .expect("join v2 reuse task");
+
+        let mut batches = Vec::new();
+        while let Ok(res) = rx.try_recv() {
+            batches.push(res.expect("batch").0);
+        }
+        assert!(
+            windows_run >= 3,
+            "expected >= 3 V2 windows, got {windows_run}"
+        );
+        assert!(
+            win_reuses >= windows_run / 2,
+            "expected stable window_buf pointer across V2 windows ({win_reuses}/{windows_run})"
+        );
+        assert!(
+            comp_reuses >= 1,
+            "expected comp_scratch pointer reuse across V2 windows ({comp_reuses}/{windows_run})"
+        );
+        assert_eq!(collect_id_note_rows(&batches), fixture.expected);
+        assert_eq!(budget.stats().in_use, 0);
+    }
+
+    #[tokio::test]
+    async fn streaming_uncompressed_reuses_window_buffer_across_windows() {
+        let fixture = build_spaced_lob_fixture(6, 2, 8, 48);
+        let source_handle = MssqlBakSource::from_bytes(fixture.mtf.clone());
+        let meta_ctx = Ctx::new(
+            RunId::new("streaming-mtf-buf-reuse"),
+            Arc::new(ByteBudget::new(8 * 1024 * 1024).expect("budget")),
+            CancellationToken::new(),
+        );
+        let meta = source_handle
+            .ensure_metadata(&meta_ctx)
+            .await
+            .expect("ensure_metadata");
+        let sel = Selection::new(
+            fixture.table_id.clone(),
+            Projection::for_table(&fixture.table_id, vec!["id".to_owned(), "note".to_owned()])
+                .expect("projection"),
+        );
+
+        // Budget = 64 KiB forces multiple windows (including a shorter trailing window).
+        let budget = Arc::new(ByteBudget::new(64 * 1024).expect("budget"));
+        let (tx, mut rx) = mpsc::channel(64);
+        let (mut decode_ctx, allowed_lob_aus) = build_test_selective_decode_ctx(
+            &meta,
+            &sel,
+            Arc::clone(&budget),
+            CancellationToken::new(),
+            tx,
+            DEFAULT_TARGET_BATCH_BYTES,
+            64,
+        );
+        let reader_bytes: Arc<[u8]> = Arc::from(fixture.mtf.clone());
+        let meta_ref = Arc::clone(&meta);
+
+        let (windows_run, ptr_reuses) = tokio::task::spawn_blocking(move || {
+            let reader = BakReader::from_bytes(reader_bytes);
+            let mut src = StreamingUncompressedSource::new(
+                &reader,
+                &meta_ref,
+                0,
+                meta_ref.container.total_uncompressed_bytes,
+                allowed_lob_aus,
+                &decode_ctx,
+            )
+            .expect("StreamingUncompressedSource::new");
+
+            let mut windows = 0usize;
+            let mut prev_ptr: Option<*const u8> = None;
+            let mut reuses = 0usize;
+
+            while src.has_more() {
+                let outcome = src.decode_next_window(&mut decode_ctx).expect("decode");
+                assert!(matches!(outcome, WindowOutcome::Continue));
+                windows += 1;
+                assert!(src.window_buf.capacity() > 0);
+                assert_eq!(src.window_buf.permit_bytes(), src.window_buf.capacity());
+
+                let ptr = src.window_buf.buf_ptr();
+                if prev_ptr == Some(ptr) {
+                    reuses += 1;
+                }
+                prev_ptr = Some(ptr);
+            }
+
+            src.release_persistent_permits();
+            assert_eq!(src.window_buf.permit_bytes(), 0);
+            assert_eq!(src.window_buf.capacity(), 0);
+            decode_ctx.flush_final_batch().expect("flush");
+            (windows, reuses)
+        })
+        .await
+        .expect("join mtf reuse task");
+
+        let mut batches = Vec::new();
+        while let Ok(res) = rx.try_recv() {
+            batches.push(res.expect("batch").0);
+        }
+        assert!(
+            windows_run >= 3,
+            "expected >= 3 uncompressed windows, got {windows_run}"
+        );
+        assert_eq!(
+            ptr_reuses,
+            windows_run - 1,
+            "expected identical window_buf pointer across all {windows_run} uncompressed windows"
+        );
+        assert_eq!(collect_id_note_rows(&batches), fixture.expected);
+        assert_eq!(budget.stats().in_use, 0);
+    }
+
+    #[tokio::test]
+    async fn streaming_v2_releases_window_buffers_on_need_blocking_send() {
+        let fixture = build_spaced_lob_fixture(6, 4, 4, 64);
+        let sel = Selection::new(
+            fixture.table_id.clone(),
+            Projection::for_table(&fixture.table_id, vec!["id".to_owned(), "note".to_owned()])
+                .expect("projection"),
+        );
+
+        let source_handle = MssqlBakSource::from_bytes(fixture.v2.clone());
+        let meta_ctx = Ctx::new(
+            RunId::new("streaming-v2-blocking-send"),
+            Arc::new(ByteBudget::new(16 * 1024 * 1024).expect("budget")),
+            CancellationToken::new(),
+        );
+        let meta = source_handle
+            .ensure_metadata(&meta_ctx)
+            .await
+            .expect("v2 meta");
+        let min_chunk_peak = meta
+            .v2_max_chunk_uncomp
+            .saturating_add(meta.v2_max_comp_payload)
+            .saturating_add(meta.v2_max_chunk_uncomp);
+        let tight_cap = min_chunk_peak.max(208 * 1024 + 512);
+        let budget = Arc::new(ByteBudget::new(tight_cap).expect("budget"));
+        let (tx, mut rx) = mpsc::channel(16);
+        let (mut decode_ctx, allowed_lob_aus) = build_test_selective_decode_ctx(
+            &meta,
+            &sel,
+            Arc::clone(&budget),
+            CancellationToken::new(),
+            tx,
+            1,
+            16,
+        );
+        let reader_bytes: Arc<[u8]> = Arc::from(fixture.v2.clone());
+        let meta_ref = Arc::clone(&meta);
+
+        let drain_handle = tokio::spawn(async move {
+            let mut batches = Vec::new();
+            while let Some(item) = rx.recv().await {
+                let (b, permit) = item.expect("batch");
+                drop(permit);
+                batches.push(b);
+            }
+            batches
+        });
+
+        let producer = tokio::task::spawn_blocking(move || {
+            let reader = BakReader::from_bytes(reader_bytes);
+            let bounds = resolve_streaming_v2_bounds(&meta_ref.container, None).expect("bounds");
+            let mut src = StreamingV2Source::new(
+                &reader,
+                &meta_ref,
+                bounds,
+                allowed_lob_aus,
+                MAX_TOTAL_UNCOMPRESSED_BYTES,
+                &decode_ctx,
+            )
+            .expect("StreamingV2Source::new");
+
+            let mut blocking_sends = 0usize;
+            while src.has_more() {
+                match src.decode_next_window(&mut decode_ctx).expect("decode") {
+                    WindowOutcome::Continue => {}
+                    WindowOutcome::ReceiverClosed => break,
+                    WindowOutcome::NeedBlockingSend(batch) => {
+                        blocking_sends += 1;
+                        assert_eq!(src.window_scratch.permit_bytes(), 0);
+                        assert_eq!(src.window_scratch.window_buf_capacity(), 0);
+                        assert_eq!(src.window_scratch.comp_scratch_capacity(), 0);
+                        src.release_persistent_permits();
+                        assert!(src.lob_resolver.is_none());
+                        assert!(decode_ctx.send_batch_blocking(batch).expect("send"));
+                    }
+                }
+            }
+            src.release_persistent_permits();
+            assert_eq!(src.window_scratch.permit_bytes(), 0);
+            decode_ctx.flush_final_batch().expect("flush");
+            blocking_sends
+        });
+
+        let blocking_sends = producer.await.expect("join v2 producer");
+        let batches = drain_handle.await.expect("join v2 drain");
+        assert!(
+            blocking_sends >= 1,
+            "expected >= 1 NeedBlockingSend in StreamingV2Source"
+        );
+        assert_eq!(collect_id_note_rows(&batches), fixture.expected);
+        assert_eq!(budget.stats().in_use, 0);
+    }
+
+    #[tokio::test]
+    async fn streaming_uncompressed_releases_window_buffers_on_need_blocking_send() {
+        let fixture = build_spaced_lob_fixture(6, 4, 4, 64);
+        let sel = Selection::new(
+            fixture.table_id.clone(),
+            Projection::for_table(&fixture.table_id, vec!["id".to_owned(), "note".to_owned()])
+                .expect("projection"),
+        );
+
+        let source_handle = MssqlBakSource::from_bytes(fixture.mtf.clone());
+        let meta_ctx = Ctx::new(
+            RunId::new("streaming-mtf-blocking-send"),
+            Arc::new(ByteBudget::new(8 * 1024 * 1024).expect("budget")),
+            CancellationToken::new(),
+        );
+        let meta = source_handle
+            .ensure_metadata(&meta_ctx)
+            .await
+            .expect("mtf meta");
+        let budget = Arc::new(ByteBudget::new(2 * PAGE_SIZE + 256).expect("budget"));
+        let (tx, mut rx) = mpsc::channel(16);
+        let (mut decode_ctx, allowed_lob_aus) = build_test_selective_decode_ctx(
+            &meta,
+            &sel,
+            Arc::clone(&budget),
+            CancellationToken::new(),
+            tx,
+            1,
+            16,
+        );
+        let reader_bytes: Arc<[u8]> = Arc::from(fixture.mtf.clone());
+        let meta_ref = Arc::clone(&meta);
+
+        let drain_handle = tokio::spawn(async move {
+            let mut batches = Vec::new();
+            while let Some(item) = rx.recv().await {
+                let (b, permit) = item.expect("batch");
+                drop(permit);
+                batches.push(b);
+            }
+            batches
+        });
+
+        let producer = tokio::task::spawn_blocking(move || {
+            let reader = BakReader::from_bytes(reader_bytes);
+            let mut src = StreamingUncompressedSource::new(
+                &reader,
+                &meta_ref,
+                0,
+                meta_ref.container.total_uncompressed_bytes,
+                allowed_lob_aus,
+                &decode_ctx,
+            )
+            .expect("StreamingUncompressedSource::new");
+
+            let mut blocking_sends = 0usize;
+            while src.has_more() {
+                match src.decode_next_window(&mut decode_ctx).expect("decode") {
+                    WindowOutcome::Continue => {}
+                    WindowOutcome::ReceiverClosed => break,
+                    WindowOutcome::NeedBlockingSend(batch) => {
+                        blocking_sends += 1;
+                        assert_eq!(src.window_buf.permit_bytes(), 0);
+                        assert_eq!(src.window_buf.capacity(), 0);
+                        src.release_persistent_permits();
+                        assert!(src.lob_resolver.is_none());
+                        assert!(decode_ctx.send_batch_blocking(batch).expect("send"));
+                    }
+                }
+            }
+            src.release_persistent_permits();
+            assert_eq!(src.window_buf.permit_bytes(), 0);
+            decode_ctx.flush_final_batch().expect("flush");
+            blocking_sends
+        });
+
+        let blocking_sends = producer.await.expect("join mtf producer");
+        let batches = drain_handle.await.expect("join mtf drain");
+        assert!(
+            blocking_sends >= 1,
+            "expected >= 1 NeedBlockingSend in StreamingUncompressedSource"
+        );
+        assert_eq!(collect_id_note_rows(&batches), fixture.expected);
+        assert_eq!(budget.stats().in_use, 0);
     }
 }
