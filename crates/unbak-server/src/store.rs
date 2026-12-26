@@ -3441,8 +3441,9 @@ pub fn has_full_admin_permissions(permissions: &[Permission]) -> bool {
 /// Returns `true` when `action` is forbidden for `label` in `lower-env`.
 ///
 /// Mirrors `unbak_policy::PolicyCompiler`'s lower-env guardrails:
-/// - `phi.direct` and `free_text_possible_phi` forbid `keep`, `cast`, and `generalize`.
-/// - `secret` forbids `keep`, `cast`, `redact`, and `generalize`.
+/// - `phi.direct` and `free_text_possible_phi` forbid `keep`, `cast`, `generalize`,
+///   `categorical`, and `noise`.
+/// - `secret` forbids `keep`, `cast`, `redact`, `generalize`, `categorical`, and `noise`.
 pub(crate) const fn is_lower_env_action_forbidden(
     label: ClassificationLabel,
     action: ColumnAction,
@@ -3454,6 +3455,7 @@ pub(crate) const fn is_lower_env_action_forbidden(
                 | ColumnAction::Cast
                 | ColumnAction::Generalize
                 | ColumnAction::Categorical
+                | ColumnAction::Noise
         ),
         ClassificationLabel::Secret => matches!(
             action,
@@ -3462,6 +3464,7 @@ pub(crate) const fn is_lower_env_action_forbidden(
                 | ColumnAction::Redact
                 | ColumnAction::Generalize
                 | ColumnAction::Categorical
+                | ColumnAction::Noise
         ),
         ClassificationLabel::PhiQuasi
         | ClassificationLabel::Pii
@@ -3472,7 +3475,7 @@ pub(crate) const fn is_lower_env_action_forbidden(
 
 /// Canonical ordering of [`ColumnAction`] variants used when computing deterministic
 /// `forbidden_actions` lists for drift preview responses.
-const ALL_COLUMN_ACTIONS: [ColumnAction; 13] = [
+const ALL_COLUMN_ACTIONS: [ColumnAction; 17] = [
     ColumnAction::Keep,
     ColumnAction::Drop,
     ColumnAction::Null,
@@ -3486,6 +3489,10 @@ const ALL_COLUMN_ACTIONS: [ColumnAction; 13] = [
     ColumnAction::XmlMask,
     ColumnAction::CharacterScramble,
     ColumnAction::RegexMask,
+    ColumnAction::Noise,
+    ColumnAction::Constant,
+    ColumnAction::Categorical,
+    ColumnAction::CustomCategorical,
 ];
 
 /// Return the authoritative list of [`ColumnAction`] values forbidden for a column with `label`
@@ -3518,9 +3525,10 @@ pub(crate) fn forbidden_actions_for_column(
 ///   [`ColumnAction::Drop`], or uses [`ColumnAction::Drop`] as an override action.
 /// - `environment == PolicyEnvironment::LowerEnv` and any selected column lacks a classification,
 ///   any `phi.direct` or `free_text_possible_phi` column uses [`ColumnAction::Keep`],
-///   [`ColumnAction::Cast`], or [`ColumnAction::Generalize`], or any `secret` column uses
-///   [`ColumnAction::Keep`], [`ColumnAction::Cast`], [`ColumnAction::Redact`], or
-///   [`ColumnAction::Generalize`] (directly or via `column_overrides`).
+///   [`ColumnAction::Cast`], [`ColumnAction::Generalize`], [`ColumnAction::Categorical`], or
+///   [`ColumnAction::Noise`], or any `secret` column uses [`ColumnAction::Keep`],
+///   [`ColumnAction::Cast`], [`ColumnAction::Redact`], [`ColumnAction::Generalize`],
+///   [`ColumnAction::Categorical`], or [`ColumnAction::Noise`] (directly or via `column_overrides`).
 pub fn validate_policy_definition(
     environment: PolicyEnvironment,
     definition: &PolicyDefinition,
@@ -4384,7 +4392,7 @@ const fn semi_structured_leaf_action(
         ColumnAction::XmlMask => SemiStructuredLeafAction::XmlMask,
         ColumnAction::CharacterScramble => SemiStructuredLeafAction::CharacterScramble,
         ColumnAction::RegexMask => SemiStructuredLeafAction::RegexMask,
-        ColumnAction::Noise => SemiStructuredLeafAction::Noise { zero_scale: false },
+        ColumnAction::Noise => SemiStructuredLeafAction::Noise,
         ColumnAction::Constant => SemiStructuredLeafAction::Constant,
         ColumnAction::Categorical => SemiStructuredLeafAction::Categorical,
         ColumnAction::CustomCategorical => SemiStructuredLeafAction::CustomCategorical,

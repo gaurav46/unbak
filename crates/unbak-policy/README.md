@@ -51,13 +51,12 @@ for unbak ([ADR 0006](../../docs/adr/0006-deny-by-default.md),
   (re-exported from `unbak-core`).
 - **Lower-env guard**: when `environment == EnvironmentTag::LowerEnv`, `enforce_lower_env_rule`
   returns a hard compile error for `ColumnRule::Keep`, `ColumnRule::Cast(_)`,
-  `ColumnRule::Generalize { .. }`, `ColumnRule::Categorical { .. }`, `ColumnRule::Noise` with
-  `scale <= 0.0`, and `ColumnRule::Redact` with
-  `keep_last > MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST` (`4`) on `ClassificationLabel::PhiDirect` and
-  `ClassificationLabel::FreeTextPossiblePhi` columns, and rejects `ColumnRule::Keep`,
-  `ColumnRule::Cast(_)`, `ColumnRule::Redact { .. }`, `ColumnRule::Generalize { .. }`,
-  `ColumnRule::Categorical { .. }`, and `ColumnRule::Noise` with `scale <= 0.0` on
-  `ClassificationLabel::Secret` columns — both directly and inside `RowRule::ConditionalColumn`.
+  `ColumnRule::Generalize { .. }`, `ColumnRule::Categorical { .. }`, `ColumnRule::Noise { .. }`,
+  and `ColumnRule::Redact` with `keep_last > MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST` (`4`) on
+  `ClassificationLabel::PhiDirect` and `ClassificationLabel::FreeTextPossiblePhi` columns, and
+  rejects `ColumnRule::Keep`, `ColumnRule::Cast(_)`, `ColumnRule::Redact { .. }`,
+  `ColumnRule::Generalize { .. }`, `ColumnRule::Categorical { .. }`, and `ColumnRule::Noise { .. }`
+  on `ClassificationLabel::Secret` columns — both directly and inside `RowRule::ConditionalColumn`.
   For `ColumnRule::JsonMask` and `ColumnRule::XmlMask`, `is_lower_env_semi_structured_forbidden`
   enforces the same posture on `on_parse_error` (`ParseErrorFallback::Keep` forbidden on
   `PhiDirect`/`FreeTextPossiblePhi`/`Secret`, and `ParseErrorFallback::Redact` additionally
