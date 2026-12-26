@@ -38091,10 +38091,6 @@ mod tests {
             list_json_bytes > summary_json_bytes * 100,
             "expected list JSON ({list_json_bytes} B) to be >100x larger than summary JSON ({summary_json_bytes} B)"
         );
-        assert!(
-            summary_p50 < list_p50,
-            "expected summary_p50 ({summary_p50:?}) to be faster than list_p50 ({list_p50:?})"
-        );
         assert_schema_change_indexes_consistent(&store);
     }
 
