@@ -358,6 +358,111 @@ function translateRustRegexForJs(
   return { source: out, flags: Array.from(activeFlags).join('') };
 }
 
+function extractRegexErrorReason(err: unknown): string | null {
+  if (!(err instanceof Error) || !err.message) return null;
+  const separatorIdx = err.message.lastIndexOf(': ');
+  const raw = (separatorIdx >= 0 ? err.message.slice(separatorIdx + 2) : err.message)
+    .trim()
+    .replace(/\.$/, '');
+  if (!raw) return null;
+  const lower = raw.toLowerCase();
+  if (lower.includes('unterminated group')) return 'missing closing parenthesis';
+  if (lower.includes('unterminated character class')) return 'unclosed bracket';
+  if (lower.includes("unmatched ')'")) return 'unmatched closing parenthesis';
+  return raw.charAt(0).toLowerCase() + raw.slice(1);
+}
+
+/**
+ * Validate a Rust `regex` pattern (as compiled by `RegexBuilder` in `unbak-classify`):
+ * - rejects lookaheads (`(?=`, `(?!`), lookbehinds (`(?<=`, `(?<!`), and backreferences (`\1`–`\9`, `\k<...>`),
+ * - accepts Rust inline/scoped flags (`(?i)`, `(?-i)`, `(?i:...)`), named captures (`(?P<name>...)`),
+ *   and Unicode property escapes (`\p{...}`, `\P{...}`),
+ * - returns `null` when valid or a plain-language error message when invalid.
+ */
+export function validateRustRegexPattern(pattern: string): string | null {
+  let inClass = false;
+  let charClassDepth = 0;
+  let charClassStart = false;
+  let hasUnicodePropertyEscape = false;
+  let normalized = '';
+
+  for (let i = 0; i < pattern.length; i += 1) {
+    const ch = pattern[i]!;
+    if (ch === '\\') {
+      const next = pattern[i + 1];
+      if (!inClass && next !== undefined && next >= '1' && next <= '9') {
+        return 'Backreferences (\\1–\\9) are not supported by Rust regex.';
+      }
+      if (!inClass && next === 'k' && pattern[i + 2] === '<') {
+        return 'Backreferences are not supported by Rust regex.';
+      }
+      if ((next === 'p' || next === 'P') && pattern[i + 2] === '{') {
+        hasUnicodePropertyEscape = true;
+      }
+      normalized += ch;
+      if (next !== undefined) {
+        normalized += next;
+        i += 1;
+      }
+      charClassStart = false;
+      continue;
+    }
+    if (inClass) {
+      normalized += ch;
+      if (ch === ']' && !charClassStart) {
+        if (charClassDepth > 0) {
+          charClassDepth -= 1;
+        } else {
+          inClass = false;
+        }
+      } else if (ch === '[') {
+        charClassDepth += 1;
+        charClassStart = true;
+        continue;
+      } else if (ch === '^' && charClassStart) {
+        continue;
+      }
+      charClassStart = false;
+      continue;
+    }
+    if (ch === '[') {
+      inClass = true;
+      charClassDepth = 0;
+      charClassStart = true;
+      normalized += ch;
+      continue;
+    }
+    if (ch === '(' && pattern[i + 1] === '?') {
+      const afterQ = pattern[i + 2];
+      if (afterQ === '=' || afterQ === '!') {
+        return 'Lookahead assertions are not supported by Rust regex.';
+      }
+      if (afterQ === '<' && (pattern[i + 3] === '=' || pattern[i + 3] === '!')) {
+        return 'Lookbehind assertions are not supported by Rust regex.';
+      }
+      // Translate Rust `(?P<name>...)` named capture groups to JS `(?<name>...)`.
+      if (afterQ === 'P' && pattern[i + 3] === '<') {
+        normalized += '(?<';
+        i += 3;
+        continue;
+      }
+    }
+    normalized += ch;
+  }
+
+  try {
+    const { source, flags } = translateRustRegexForJs(normalized, false);
+    const mergedFlags = hasUnicodePropertyEscape && !flags.includes('u') ? `${flags}u` : flags;
+    new RegExp(source, mergedFlags);
+    return null;
+  } catch (err: unknown) {
+    const reason = extractRegexErrorReason(err);
+    return reason
+      ? `Invalid regular expression: ${reason}.`
+      : 'Invalid regular expression. Check for unclosed brackets or parentheses.';
+  }
+}
+
 /**
  * Compile a Rust `regex` pattern into a JS `RegExp` for client-side live preview
  * highlighting, translating Rust inline flags and appending `extraFlags` (e.g. `'gd'`).

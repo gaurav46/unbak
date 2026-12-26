@@ -33,6 +33,7 @@ import {
   stripConsistentWithFromParams,
   summarizeColumnParams,
   validateLinkGroupName,
+  validateRustRegexPattern,
 } from './transformParams';
 
 const SAMPLE_PRESET: TransformPresetRecord = {
@@ -1279,5 +1280,42 @@ describe('policyJson and policyDiff with transform_params', () => {
         { max_days: 30, consistent_with: 'member_id' },
       ),
     ).toEqual({ mask_char: '*', keep_last: 4 });
+  });
+
+  it('validates Rust regex patterns with inline flags, Unicode property escapes, and linear-time restrictions', () => {
+    // Accepts Rust inline flags, scoped flag groups, and Rust named capture groups.
+    expect(validateRustRegexPattern('(?i)(?:^|_)(?:member_mrn|chart_id)(?:$|_)')).toBeNull();
+    expect(validateRustRegexPattern('(?-i)MRN_[0-9]+')).toBeNull();
+    expect(validateRustRegexPattern('(?im)^patient_id$')).toBeNull();
+    expect(validateRustRegexPattern('(?i:mrn|chart)_(?-i:ID)')).toBeNull();
+    expect(validateRustRegexPattern('(?P<id>member_mrn|chart_id)')).toBeNull();
+
+    // Accepts Unicode property escapes inside and outside character classes.
+    expect(validateRustRegexPattern('\\p{L}+_id')).toBeNull();
+    expect(validateRustRegexPattern('[\\p{L}_]+\\P{ASCII}?')).toBeNull();
+    expect(validateRustRegexPattern('(?i)\\p{Letter}+_mrn')).toBeNull();
+
+    // Rejects invalid Unicode property names when /u is active.
+    expect(validateRustRegexPattern('\\p{DefinitelyNotAUnicodeProperty}')).toMatch(
+      /invalid regular expression/i,
+    );
+
+    // Rejects lookaheads and lookbehinds outside character classes, but allows them inside [...].
+    expect(validateRustRegexPattern('(?=mrn)mrn_id')).toMatch(/lookahead/i);
+    expect(validateRustRegexPattern('(?!test_)mrn_id')).toMatch(/lookahead/i);
+    expect(validateRustRegexPattern('(?<=patient_)id')).toMatch(/lookbehind/i);
+    expect(validateRustRegexPattern('(?<!tmp_)id')).toMatch(/lookbehind/i);
+    expect(validateRustRegexPattern('[(?=a)]+')).toBeNull();
+
+    // Rejects numbered and named backreferences outside character classes, but allows escaped \\1 or [\1].
+    expect(validateRustRegexPattern('(mrn)_\\1')).toMatch(/backreference/i);
+    expect(validateRustRegexPattern('(?<id>mrn)_\\k<id>')).toMatch(/backreference/i);
+    expect(validateRustRegexPattern('\\\\1_literal')).toBeNull();
+    expect(validateRustRegexPattern('[\\1]+')).toBeNull();
+
+    // Returns plain-language syntax errors for malformed patterns.
+    expect(validateRustRegexPattern('(?:^|_)(member_mrn')).toMatch(/missing closing parenthesis/i);
+    expect(validateRustRegexPattern('[[broken')).toMatch(/unclosed bracket/i);
+    expect(validateRustRegexPattern('member_mrn)')).toMatch(/unmatched closing parenthesis/i);
   });
 });
