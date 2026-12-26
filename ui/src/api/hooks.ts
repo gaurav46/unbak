@@ -1561,6 +1561,7 @@ export function useImportPipeline() {
     mutationFn: (body: ImportPipelineRequest) => apiCall('post', '/pipelines/import', { body }),
     onSuccess: (imported) => {
       void queryClient.invalidateQueries({ queryKey: ['pipelines'] });
+      void queryClient.invalidateQueries({ queryKey: ['pipeline-health-summary'] });
       void queryClient.invalidateQueries({ queryKey: ['pipeline-timeline', imported.id] });
       void queryClient.invalidateQueries({
         queryKey: ['sinks', imported.sink_id, 'policy-tables'],
