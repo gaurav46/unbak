@@ -3,8 +3,8 @@ import {
   AlertCircle,
   BookOpen,
   Check,
-  CheckCircle2,
   Circle,
+  ClipboardList,
   Copy,
   Database,
   KeyRound,
@@ -95,7 +95,7 @@ function SectionIcon({
   const cls = `h-4 w-4 shrink-0 ${highlighted ? 'text-indigo-700' : 'text-slate-500'}`;
   switch (sectionId) {
     case 'prerequisites':
-      return <CheckCircle2 className={cls} aria-hidden="true" />;
+      return <ClipboardList className={cls} aria-hidden="true" />;
     case 'permissions':
       return <KeyRound className={cls} aria-hidden="true" />;
     case 'tls':
@@ -117,10 +117,12 @@ function GuideSnippetBlock({ snippet }: { snippet: GuideSnippet }) {
   const announce = useLiveAnnounce();
   const { status, copy } = useCopyFeedback({
     allowExecCommandFallback: true,
+    resetStatusOnTimeout: true,
     onSuccess: () => announce(`Copied ${snippet.label}`),
     onError: () => announce(`Failed to copy ${snippet.label}`),
   });
   const isCopied = status === 'copied';
+  const isFailed = status === 'failed';
 
   return (
     <div className="space-y-1.5">
@@ -129,15 +131,27 @@ function GuideSnippetBlock({ snippet }: { snippet: GuideSnippet }) {
         <button
           type="button"
           onClick={() => void copy(snippet.code, snippet.id)}
-          aria-label={isCopied ? `Copied ${snippet.label}` : snippet.copyAriaLabel}
-          className="inline-flex items-center gap-1 rounded-md border border-outline bg-slate-50 px-2 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-100 focus-ring-visible transition-colors"
+          aria-label={
+            isCopied
+              ? `Copied ${snippet.label}`
+              : isFailed
+                ? `Failed to copy ${snippet.label}`
+                : snippet.copyAriaLabel
+          }
+          className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium focus-ring-visible transition-colors ${
+            isFailed
+              ? 'border-rose-400 bg-rose-50 text-rose-700 hover:bg-rose-100'
+              : 'border-outline bg-slate-50 text-slate-700 hover:bg-slate-100'
+          }`}
         >
           {isCopied ? (
             <Check className="h-3 w-3 text-emerald-700" aria-hidden="true" />
+          ) : isFailed ? (
+            <AlertCircle className="h-3 w-3 text-rose-700" aria-hidden="true" />
           ) : (
             <Copy className="h-3 w-3 text-slate-500" aria-hidden="true" />
           )}
-          <span>{isCopied ? 'Copied' : 'Copy'}</span>
+          <span>{isCopied ? 'Copied' : isFailed ? 'Copy failed' : 'Copy'}</span>
         </button>
       </div>
       <ScrollableRegion
@@ -149,6 +163,9 @@ function GuideSnippetBlock({ snippet }: { snippet: GuideSnippet }) {
           <code>{snippet.code}</code>
         </pre>
       </ScrollableRegion>
+      {isFailed && (
+        <p className="text-[11px] text-rose-700">Clipboard unavailable. Select snippet to copy.</p>
+      )}
     </div>
   );
 }
@@ -202,14 +219,7 @@ function GuideSectionCard({
         <ul className="space-y-1.5 text-xs text-slate-700">
           {section.checklist.map((item) => (
             <li key={item.id} className="flex items-start gap-2">
-              {item.checked ? (
-                <CheckCircle2
-                  className="mt-0.5 h-3.5 w-3.5 shrink-0 text-indigo-600"
-                  aria-hidden="true"
-                />
-              ) : (
-                <Circle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-slate-400" aria-hidden="true" />
-              )}
+              <Circle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-slate-400" aria-hidden="true" />
               <span className="min-w-0 wrap-break-word">
                 {item.label}
                 {item.code && (

@@ -271,4 +271,189 @@ describe('ConnectorSetupGuidePanel', () => {
       within(sinksSection).getByRole('complementary', { name: /setup guide:/i }),
     ).toBeInTheDocument();
   });
+
+  it('renders zero CheckCircle2 icons on blank forms across all four connector kinds', () => {
+    const kinds = ['postgres', 'mssql-bak', 'clickhouse', 'iceberg'] as const;
+
+    for (const kind of kinds) {
+      const { container, unmount } = render(
+        <LiveAnnouncerProvider>
+          <ConnectorSetupGuidePanel
+            id={`blank-guide-${kind}`}
+            context={{ kind }}
+            activeSection={null}
+            onSelectSection={vi.fn()}
+          />
+        </LiveAnnouncerProvider>,
+      );
+
+      expect(container.querySelector('.lucide-circle-check')).toBeNull();
+      expect(container.querySelector('.lucide-check-circle-2')).toBeNull();
+      const prereqCard = container.querySelector('[data-guide-card="prerequisites"]');
+      expect(prereqCard).not.toBeNull();
+      expect(prereqCard?.querySelectorAll('.lucide-circle').length).toBeGreaterThan(0);
+
+      unmount();
+    }
+  });
+
+  it('interpolates custom PostgreSQL port in SSH bastion forwarding instructions with 5432 fallback', () => {
+    const customPortGuide = getConnectorSetupGuide({
+      kind: 'postgres',
+      host: 'pg-custom.synthetic.example',
+      port: '5433',
+      sshTunnelMethod: 'ssh_key',
+      sshTunnelHost: 'bastion.synthetic.example',
+      sshTunnelPort: '2222',
+    });
+    const sshBullets = customPortGuide.sections.find((s) => s.id === 'ssh')?.bullets ?? [];
+    expect(sshBullets[0]).toContain('pg-custom.synthetic.example:5433');
+    expect(sshBullets[0]).not.toContain(':5432');
+
+    const fallbackPortGuide = getConnectorSetupGuide({
+      kind: 'postgres',
+      host: 'pg-default.synthetic.example',
+      port: '',
+      sshTunnelMethod: 'password',
+    });
+    const fallbackBullets = fallbackPortGuide.sections.find((s) => s.id === 'ssh')?.bullets ?? [];
+    expect(fallbackBullets[0]).toContain('pg-default.synthetic.example:5432');
+  });
+
+  it('emits provider-specific Apache Iceberg warehouse paths and permission snippets for GCS, Azure, S3, and file URIs', () => {
+    const gcs = getConnectorSetupGuide({
+      kind: 'iceberg',
+      objectStoreUrl: 'gs://claims-lake/iceberg/',
+      namespace: 'claims_lake',
+    });
+    const gcsPrereq = gcs.sections.find((s) => s.id === 'prerequisites');
+    const gcsPerms = gcs.sections.find((s) => s.id === 'permissions');
+    expect(gcsPrereq?.checklist?.[0]?.code).toBe('gs://claims-lake/iceberg/');
+    expect(gcsPerms?.calloutBadge).toBe('Google Cloud Storage (gs://)');
+    expect(gcsPerms?.snippets?.[0]?.code).toContain(
+      'gcloud storage buckets add-iam-policy-binding gs://claims-lake',
+    );
+    expect(gcsPerms?.snippets?.[0]?.code).toContain('roles/storage.objectUser');
+    expect(gcsPerms?.snippets?.[0]?.code).not.toContain('arn:aws:s3:::');
+
+    const azure = getConnectorSetupGuide({
+      kind: 'iceberg',
+      objectStoreUrl: 'abfss://warehouse@acct.dfs.core.windows.net/iceberg/',
+      namespace: 'claims_lake',
+    });
+    const azurePrereq = azure.sections.find((s) => s.id === 'prerequisites');
+    const azurePerms = azure.sections.find((s) => s.id === 'permissions');
+    expect(azurePrereq?.checklist?.[0]?.code).toBe(
+      'abfss://warehouse@acct.dfs.core.windows.net/iceberg/',
+    );
+    expect(azurePerms?.calloutBadge).toBe('Azure ADLS (abfss://)');
+    expect(azurePerms?.snippets?.[0]?.code).toContain('Storage Blob Data Contributor');
+    expect(azurePerms?.snippets?.[0]?.code).toContain(
+      '/storageAccounts/acct/blobServices/default/containers/warehouse',
+    );
+    expect(azurePerms?.snippets?.[0]?.code).not.toContain('arn:aws:s3:::');
+
+    const azSimple = getConnectorSetupGuide({
+      kind: 'iceberg',
+      objectStoreUrl: 'az://analytics-container/iceberg/',
+    });
+    expect(azSimple.sections.find((s) => s.id === 'permissions')?.snippets?.[0]?.code).toContain(
+      '/storageAccounts/<storage-account>/blobServices/default/containers/analytics-container',
+    );
+
+    const s3a = getConnectorSetupGuide({
+      kind: 'iceberg',
+      objectStoreUrl: 's3a://lakehouse-s3a/iceberg/',
+    });
+    expect(s3a.sections.find((s) => s.id === 'prerequisites')?.checklist?.[0]?.code).toBe(
+      's3a://lakehouse-s3a/iceberg/',
+    );
+    expect(s3a.sections.find((s) => s.id === 'permissions')?.snippets?.[0]?.code).toContain(
+      'arn:aws:s3:::lakehouse-s3a',
+    );
+
+    const localFile = getConnectorSetupGuide({
+      kind: 'iceberg',
+      objectStoreUrl: 'file:///var/lib/unbak/iceberg/',
+    });
+    expect(localFile.sections.find((s) => s.id === 'prerequisites')?.checklist?.[0]?.code).toBe(
+      'file:///var/lib/unbak/iceberg/',
+    );
+    expect(localFile.sections.find((s) => s.id === 'permissions')?.calloutBadge).toBe(
+      'Local Filesystem (file:///)',
+    );
+    expect(localFile.sections.find((s) => s.id === 'permissions')?.snippets?.[0]?.code).toContain(
+      'mkdir -p /var/lib/unbak/iceberg',
+    );
+  });
+
+  it('leads SQL Server (.bak) guide with local backup directory instructions and omits hardcoded S3 IAM policy', () => {
+    const mssqlDefault = getConnectorSetupGuide({ kind: 'mssql-bak' });
+    const perms = mssqlDefault.sections.find((s) => s.id === 'permissions');
+    expect(perms?.summary).toMatch(/local \.bak files only/i);
+    expect(perms?.summary).toMatch(/not yet enabled/i);
+    expect(perms?.snippets?.[0]?.code).toContain('/var/lib/unbak/backups/sample.bak');
+    expect(perms?.snippets?.[0]?.code).not.toContain('arn:aws:s3:::synthetic-backups');
+
+    const mssqlCustomLocal = getConnectorSetupGuide({
+      kind: 'mssql-bak',
+      uri: 'file:///srv/backups/claims.bak',
+    });
+    expect(
+      mssqlCustomLocal.sections.find((s) => s.id === 'permissions')?.snippets?.[0]?.code,
+    ).toContain('chmod 750 /srv/backups && chmod 640 /srv/backups/claims.bak');
+
+    const mssqlCloud = getConnectorSetupGuide({
+      kind: 'mssql-bak',
+      uri: 's3://synthetic-backups/claims.bak',
+    });
+    expect(mssqlCloud.sections.find((s) => s.id === 'permissions')?.calloutBadge).toBe(
+      'Local discovery only',
+    );
+  });
+
+  it('shows Copy failed state with alert icon and live announcement when snippet clipboard write rejects', async () => {
+    const user = userEvent.setup();
+    const writeText = vi.fn().mockRejectedValue(new Error('Permission denied'));
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+    });
+    const execCommandMock = vi.fn().mockReturnValue(false);
+    Object.defineProperty(document, 'execCommand', {
+      value: execCommandMock,
+      configurable: true,
+    });
+
+    render(
+      <LiveAnnouncerProvider>
+        <ConnectorSetupGuidePanel
+          id="copy-fail-guide"
+          context={{
+            kind: 'iceberg',
+            objectStoreUrl: 'abfss://warehouse@acct.dfs.core.windows.net/iceberg/',
+          }}
+          activeSection="permissions"
+          onSelectSection={vi.fn()}
+        />
+      </LiveAnnouncerProvider>,
+    );
+
+    const copyBtn = screen.getByRole('button', {
+      name: /copy apache iceberg azure adls role assignment/i,
+    });
+    await user.click(copyBtn);
+
+    await waitFor(() => {
+      expect(copyBtn).toHaveTextContent('Copy failed');
+    });
+    expect(copyBtn).toHaveAttribute('aria-label', 'Failed to copy Azure ADLS role assignment');
+    expect(copyBtn.querySelector('.lucide-circle-alert')).not.toBeNull();
+    expect(
+      screen.getByText(/clipboard unavailable\. select snippet to copy\./i),
+    ).toBeInTheDocument();
+    expect(screen.getByTestId('live-announcer')).toHaveTextContent(
+      /failed to copy azure adls role assignment/i,
+    );
+  });
 });

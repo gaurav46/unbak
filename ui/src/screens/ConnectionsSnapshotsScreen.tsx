@@ -1232,6 +1232,8 @@ export function ConnectionsSnapshotsScreen({
               context={{
                 kind: resolveConnectorGuideKind(value.kind, 'mssql-bak'),
                 host: value.host,
+                port: value.port,
+                uri: value.uri,
                 database: value.database,
                 sslMode: value.sslMode,
                 sshTunnelMethod: value.sshTunnelMethod,

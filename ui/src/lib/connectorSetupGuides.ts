@@ -38,7 +38,6 @@ export interface GuideChecklistItem {
   id: string;
   label: string;
   code?: string;
-  checked?: boolean;
 }
 
 export interface GuideSnippet {
@@ -75,6 +74,8 @@ export interface ConnectorSetupGuide {
 export interface SetupGuideContext {
   kind: ConnectorGuideKind;
   host?: string;
+  port?: string;
+  uri?: string;
   database?: string;
   sslMode?: string;
   sshTunnelMethod?: SshTunnelMethod;
@@ -93,14 +94,162 @@ function sanitizeIdentifier(raw: string | undefined, fallback: string): string {
   return trimmed;
 }
 
-function extractBucketName(objectStoreUrl: string | undefined): string {
-  const trimmed = objectStoreUrl?.trim() ?? '';
-  const match = /^(?:s3|s3a|gs|gcs|az|abfs|abfss):\/\/([^/?#]+)/i.exec(trimmed);
-  const bucket = match?.[1]?.trim();
-  if (!bucket || !/^[A-Za-z0-9._-]+$/.test(bucket)) {
-    return 'synthetic-warehouse';
+function sanitizePort(raw: string | undefined, fallback: string): string {
+  const trimmed = raw?.trim() ?? '';
+  if (!/^\d{1,5}$/.test(trimmed)) {
+    return fallback;
   }
-  return bucket;
+  const parsed = Number.parseInt(trimmed, 10);
+  if (parsed < 1 || parsed > 65535) {
+    return fallback;
+  }
+  return String(parsed);
+}
+
+function sanitizeBucketOrContainer(raw: string | undefined, fallback: string): string {
+  const trimmed = raw?.trim() ?? '';
+  if (!trimmed || !/^[A-Za-z0-9._-]+$/.test(trimmed)) {
+    return fallback;
+  }
+  return trimmed;
+}
+
+function sanitizeAzureAccount(raw: string | undefined): string {
+  const trimmed = raw?.trim().toLowerCase() ?? '';
+  if (!trimmed || !/^[a-z0-9]{3,24}$/.test(trimmed)) {
+    return '<storage-account>';
+  }
+  return trimmed;
+}
+
+function sanitizePosixPath(raw: string | undefined, fallback: string): string {
+  const trimmed = raw?.trim() ?? '';
+  if (!trimmed || trimmed.includes('..') || !/^\/[A-Za-z0-9._/-]*$/.test(trimmed)) {
+    return fallback;
+  }
+  return trimmed.length > 1 ? trimmed.replace(/\/+$/, '') : trimmed;
+}
+
+type ParsedObjectStoreUri =
+  | {
+      provider: 's3';
+      scheme: 's3' | 's3a';
+      bucket: string;
+      displayPath: string;
+    }
+  | {
+      provider: 'gcs';
+      scheme: 'gs' | 'gcs';
+      bucket: string;
+      displayPath: string;
+    }
+  | {
+      provider: 'azure';
+      scheme: 'az' | 'abfs' | 'abfss';
+      container: string;
+      account: string;
+      displayPath: string;
+    }
+  | {
+      provider: 'file';
+      scheme: 'file';
+      path: string;
+      displayPath: string;
+    };
+
+function parseObjectStoreUri(objectStoreUrl: string | undefined): ParsedObjectStoreUri {
+  const trimmed = objectStoreUrl?.trim() ?? '';
+  const withoutQueryOrFragment = trimmed.split(/[?#]/, 1)[0] ?? '';
+
+  const fileMatch = /^file:\/\/(\/.*)$/i.exec(withoutQueryOrFragment);
+  if (fileMatch) {
+    const rawPath = fileMatch[1] ?? '';
+    const safePath = sanitizePosixPath(rawPath, '/var/lib/unbak/iceberg');
+    const displayPath = rawPath.length > 1 ? `file://${rawPath}` : 'file:///var/lib/unbak/iceberg/';
+    return {
+      provider: 'file',
+      scheme: 'file',
+      path: safePath,
+      displayPath,
+    };
+  }
+
+  const schemeMatch = /^(s3a|s3|gcs|gs|abfss|abfs|az):\/\/(.*)$/i.exec(withoutQueryOrFragment);
+  if (!schemeMatch) {
+    return {
+      provider: 's3',
+      scheme: 's3',
+      bucket: 'synthetic-warehouse',
+      displayPath: 's3://synthetic-warehouse/iceberg/',
+    };
+  }
+
+  const scheme = schemeMatch[1]!.toLowerCase();
+  const rest = schemeMatch[2] ?? '';
+  const slashIdx = rest.indexOf('/');
+  const authority = slashIdx === -1 ? rest : rest.slice(0, slashIdx);
+  const pathPart = slashIdx === -1 ? '' : rest.slice(slashIdx);
+
+  if (scheme === 's3' || scheme === 's3a') {
+    const bucket = sanitizeBucketOrContainer(authority, 'synthetic-warehouse');
+    const displayPath = authority
+      ? `${scheme}://${authority}${pathPart}`
+      : `${scheme}://${bucket}/iceberg/`;
+    return {
+      provider: 's3',
+      scheme,
+      bucket,
+      displayPath,
+    };
+  }
+
+  if (scheme === 'gs' || scheme === 'gcs') {
+    const bucket = sanitizeBucketOrContainer(authority, 'synthetic-warehouse');
+    const displayPath = authority
+      ? `${scheme}://${authority}${pathPart}`
+      : `${scheme}://${bucket}/iceberg/`;
+    return {
+      provider: 'gcs',
+      scheme,
+      bucket,
+      displayPath,
+    };
+  }
+
+  const azureScheme = scheme as 'az' | 'abfs' | 'abfss';
+  let rawContainer = authority;
+  let rawAccount: string | undefined;
+
+  if (authority.includes('@')) {
+    const firstAt = authority.indexOf('@');
+    const lastAt = authority.lastIndexOf('@');
+    if (firstAt === lastAt) {
+      rawContainer = authority.slice(0, firstAt);
+      const hostPart = authority.slice(firstAt + 1).toLowerCase();
+      const hostNoPort = hostPart.endsWith(':443') ? hostPart.slice(0, -4) : hostPart;
+      if (hostNoPort.endsWith('.dfs.core.windows.net')) {
+        rawAccount = hostNoPort.slice(0, -'.dfs.core.windows.net'.length);
+      } else if (hostNoPort.endsWith('.blob.core.windows.net')) {
+        rawAccount = hostNoPort.slice(0, -'.blob.core.windows.net'.length);
+      }
+    }
+  }
+
+  const container = sanitizeBucketOrContainer(rawContainer, 'warehouse');
+  const account = sanitizeAzureAccount(rawAccount);
+  const displayPath = authority
+    ? `${azureScheme}://${authority}${pathPart}`
+    : azureScheme === 'az'
+      ? `az://${container}/iceberg/`
+      : `${azureScheme}://${container}@${account}.dfs.core.windows.net/iceberg/`;
+
+  return {
+    provider: 'azure',
+    scheme: azureScheme,
+    container,
+    account,
+    displayPath,
+  };
 }
 
 function buildSshKeyscanCommand(host: string | undefined, port: string | undefined): string {
@@ -111,6 +260,7 @@ function buildSshKeyscanCommand(host: string | undefined, port: string | undefin
 
 function buildPostgresGuide(ctx: SetupGuideContext): ConnectorSetupGuide {
   const host = ctx.host?.trim() || 'pg.synthetic.example';
+  const port = sanitizePort(ctx.port, '5432');
   const sslMode = ctx.sslMode?.trim() || 'require';
   const sshMethod = ctx.sshTunnelMethod ?? 'none';
   const isVerifyMode = sslMode === 'verify-full' || sslMode === 'verify-ca';
@@ -140,7 +290,7 @@ function buildPostgresGuide(ctx: SetupGuideContext): ConnectorSetupGuide {
           'Select SSH Key Authentication (recommended) or Password Authentication if PostgreSQL is behind a jump host.',
         ]
       : [
-          `Allowlist unbak worker egress IPs to port ${ctx.sshTunnelPort?.trim() || '22'} on ${ctx.sshTunnelHost?.trim() || 'bastion.synthetic.example'}, and allow bastion forwarding to ${host}:5432.`,
+          `Allowlist unbak worker egress IPs to port ${ctx.sshTunnelPort?.trim() || '22'} on ${ctx.sshTunnelHost?.trim() || 'bastion.synthetic.example'}, and allow bastion forwarding to ${host}:${port}.`,
           'Verify and paste the bastion SHA256 host key fingerprint to prevent MITM attacks during tunnel establishment.',
           sshMethod === 'ssh_key'
             ? 'Attach an ssh_tunnel_credential secret containing the OpenSSH private key (and optional passphrase).'
@@ -166,13 +316,11 @@ function buildPostgresGuide(ctx: SetupGuideContext): ConnectorSetupGuide {
           {
             id: 'pg-version',
             label: 'PostgreSQL 13+ reachable over TCP',
-            checked: true,
           },
           {
             id: 'pg-role',
             label: 'Dedicated read-only role',
             code: 'unbak_ro',
-            checked: true,
           },
           {
             id: 'pg-ingress',
@@ -180,7 +328,6 @@ function buildPostgresGuide(ctx: SetupGuideContext): ConnectorSetupGuide {
               sshMethod === 'none'
                 ? 'Network ingress from unbak worker CIDR to PostgreSQL port'
                 : 'Bastion ingress from unbak worker CIDR and forwarding to PostgreSQL',
-            checked: false,
           },
         ],
       },
@@ -256,7 +403,30 @@ function buildPostgresGuide(ctx: SetupGuideContext): ConnectorSetupGuide {
   };
 }
 
-function buildMssqlBakGuide(): ConnectorSetupGuide {
+function buildMssqlBakGuide(ctx: SetupGuideContext): ConnectorSetupGuide {
+  const rawUri = ctx.uri?.trim() ?? '';
+  const isCloudUri = /^(?:s3|s3a|gs|gcs|az|abfs|abfss):\/\//i.test(rawUri);
+
+  let backupDir = '/var/lib/unbak/backups';
+  let backupFilePath = '/var/lib/unbak/backups/sample.bak';
+
+  if (rawUri && !isCloudUri) {
+    if (/^file:\/\//i.test(rawUri)) {
+      const stripped = rawUri.replace(/^file:\/\//i, '');
+      const safePath = sanitizePosixPath(stripped, '/var/lib/unbak/backups/sample.bak');
+      backupFilePath = safePath;
+      const lastSlash = safePath.lastIndexOf('/');
+      if (lastSlash > 0) {
+        backupDir = safePath.slice(0, lastSlash);
+      }
+    } else if (!rawUri.includes('..') && /^[A-Za-z0-9._/-]+$/.test(rawUri)) {
+      const normalizedRel = rawUri.replace(/^\/+/, '');
+      if (normalizedRel) {
+        backupFilePath = `${backupDir}/${normalizedRel}`;
+      }
+    }
+  }
+
   return {
     kind: 'mssql-bak',
     connectorLabel: 'SQL Server (.bak)',
@@ -270,17 +440,15 @@ function buildMssqlBakGuide(): ConnectorSetupGuide {
           {
             id: 'bak-full',
             label: 'Full SQL Server .bak backup file (non-differential)',
-            checked: true,
           },
           {
             id: 'bak-readable',
-            label: 'File placed inside the worker backup directory or object store prefix',
-            checked: true,
+            label: "File placed inside the worker's --allowed-backup-dir",
+            code: backupFilePath,
           },
           {
             id: 'bak-tde',
             label: 'TDE backup certificate secret attached if the backup is encrypted',
-            checked: false,
           },
         ],
       },
@@ -288,26 +456,15 @@ function buildMssqlBakGuide(): ConnectorSetupGuide {
         id: 'permissions',
         pillLabel: 'Permissions',
         title: 'Required Permissions',
+        calloutBadge: isCloudUri ? 'Local discovery only' : 'Local worker directory',
         summary:
-          'Workers only need read access to the backup directory or object storage prefix. Attach a Connection credential or Backup / TDE certificate secret when reading from private storage or encrypted backups.',
+          'unbak-worker currently discovers local .bak files only; cloud object-store URI discovery is not yet enabled. Grant the unbak-worker OS user read access to the configured --allowed-backup-dir and .bak files, and attach a backup_cert secret if the backup is TDE-encrypted.',
         snippets: [
           {
-            id: 'bak-iam-policy',
-            label: 'Read-only S3 IAM policy',
-            copyAriaLabel: 'Copy SQL Server backup S3 IAM policy',
-            code: `{
-  "Version": "2012-10-17",
-  "Statement": [
-    {
-      "Effect": "Allow",
-      "Action": ["s3:GetObject", "s3:ListBucket"],
-      "Resource": [
-        "arn:aws:s3:::synthetic-backups",
-        "arn:aws:s3:::synthetic-backups/*"
-      ]
-    }
-  ]
-}`,
+            id: 'bak-local-perms',
+            label: 'Local backup directory permissions',
+            copyAriaLabel: 'Copy SQL Server local backup directory permissions command',
+            code: `chmod 750 ${backupDir} && chmod 640 ${backupFilePath}`,
           },
         ],
       },
@@ -316,10 +473,10 @@ function buildMssqlBakGuide(): ConnectorSetupGuide {
         pillLabel: 'Storage & Security',
         title: 'Storage Path & Security',
         summary:
-          'Use a relative filename (e.g. sample.bak) or a file:/// URI inside the configured worker backup directory. Parent directory traversal (..) is rejected.',
+          "Use a relative filename (e.g. sample.bak) or a confined file:/// URI inside the worker's --allowed-backup-dir. Parent directory traversal (..) is rejected.",
         bullets: [
+          'Cloud object storage URIs (s3://, gs://, az://) are not yet enabled for worker discovery; stage .bak files inside the local worker backup directory.',
           'Set Database Filter when a single backup set contains multiple databases and you only want to scan one.',
-          'Configure Endpoint URL and Region only when connecting to S3-compatible object storage (such as MinIO or private VPC endpoints).',
           'Keep backup encryption keys in Keys & Secrets with purpose backup_cert—never place keys in Advanced JSON.',
         ],
       },
@@ -329,9 +486,9 @@ function buildMssqlBakGuide(): ConnectorSetupGuide {
         title: 'Common Errors',
         commonErrors: [
           {
-            symptom: 'Backup URI must start with a supported scheme',
+            symptom: 'Worker discovery warning for cloud object-store URI',
             resolution:
-              'Use a relative path like sample.bak, file:///var/lib/unbak/backups/sample.bak, or a valid s3://, gs://, or az:// URI.',
+              "Place the .bak file inside the worker's --allowed-backup-dir and use a relative path (e.g. sample.bak) or a confined file:/// URI.",
           },
           {
             symptom: 'File not found or path outside backup directory',
@@ -378,19 +535,16 @@ function buildClickHouseGuide(ctx: SetupGuideContext): ConnectorSetupGuide {
           {
             id: 'ch-http',
             label: 'ClickHouse HTTP/HTTPS interface enabled on port 8123 or 8443',
-            checked: true,
           },
           {
             id: 'ch-db',
             label: 'Target database provisioned',
             code: database,
-            checked: true,
           },
           {
             id: 'ch-user',
             label: 'Dedicated ingest user stored in Keys & Secrets',
             code: 'unbak_writer',
-            checked: false,
           },
         ],
       },
@@ -456,8 +610,94 @@ function buildClickHouseGuide(ctx: SetupGuideContext): ConnectorSetupGuide {
 }
 
 function buildIcebergGuide(ctx: SetupGuideContext): ConnectorSetupGuide {
-  const bucket = extractBucketName(ctx.objectStoreUrl);
+  const parsedUri = parseObjectStoreUri(ctx.objectStoreUrl);
   const namespace = sanitizeIdentifier(ctx.namespace, 'claims_lake');
+
+  let warehouseChecklistLabel: string;
+  let permissionsBadge: string;
+  let permissionsSummary: string;
+  let permissionsSnippet: GuideSnippet;
+  let accessDeniedResolution: string;
+
+  switch (parsedUri.provider) {
+    case 'gcs':
+      warehouseChecklistLabel = 'Object store warehouse bucket ready';
+      permissionsBadge = `Google Cloud Storage (${parsedUri.scheme}://)`;
+      permissionsSummary =
+        'Grant the configured service account roles/storage.objectUser on the target warehouse bucket so unbak can read, write, list, and delete Iceberg metadata and Parquet data files.';
+      permissionsSnippet = {
+        id: 'iceberg-gcs-iam',
+        label: 'GCS IAM role binding',
+        copyAriaLabel: 'Copy Apache Iceberg GCS IAM role binding',
+        code: `gcloud storage buckets add-iam-policy-binding gs://${parsedUri.bucket} --member='serviceAccount:<service-account-email>' --role='roles/storage.objectUser'`,
+      };
+      accessDeniedResolution =
+        'Verify the attached service account credential has roles/storage.objectUser on the target GCS bucket.';
+      break;
+    case 'azure':
+      warehouseChecklistLabel = 'Object store warehouse container ready';
+      permissionsBadge = `Azure ADLS (${parsedUri.scheme}://)`;
+      permissionsSummary =
+        'Grant the configured Service Principal Storage Blob Data Contributor access on the target warehouse container so unbak can write Iceberg metadata and Parquet data files.';
+      permissionsSnippet = {
+        id: 'iceberg-azure-role',
+        label: 'Azure ADLS role assignment',
+        copyAriaLabel: 'Copy Apache Iceberg Azure ADLS role assignment',
+        code: `az role assignment create --role 'Storage Blob Data Contributor' --assignee <principal-id> --scope /subscriptions/<sub-id>/resourceGroups/<rg>/providers/Microsoft.Storage/storageAccounts/${parsedUri.account}/blobServices/default/containers/${parsedUri.container}`,
+      };
+      accessDeniedResolution =
+        'Verify the attached Azure credential has Storage Blob Data Contributor on the target storage account container.';
+      break;
+    case 'file':
+      warehouseChecklistLabel = 'Local warehouse directory ready';
+      permissionsBadge = 'Local Filesystem (file:///)';
+      permissionsSummary =
+        'Ensure the unbak-worker OS user has read and write permissions on the local warehouse directory for Iceberg metadata commits and Parquet data files.';
+      permissionsSnippet = {
+        id: 'iceberg-local-perms',
+        label: 'Local warehouse directory permissions',
+        copyAriaLabel: 'Copy Apache Iceberg local directory permissions command',
+        code: `mkdir -p ${parsedUri.path} && chmod 750 ${parsedUri.path}`,
+      };
+      accessDeniedResolution =
+        'Verify the unbak-worker OS user owns or has read/write/execute permissions on the local warehouse directory.';
+      break;
+    case 's3':
+      warehouseChecklistLabel = 'Object store warehouse bucket ready';
+      permissionsBadge = `AWS S3 (${parsedUri.scheme}://)`;
+      permissionsSummary =
+        'Grant read, write, list, and delete access on the warehouse prefix (required for Iceberg metadata commits and atomic snapshot cleanup).';
+      permissionsSnippet = {
+        id: 'iceberg-iam-policy',
+        label: 'S3 warehouse IAM policy',
+        copyAriaLabel: 'Copy Apache Iceberg S3 IAM policy',
+        code: `{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": [
+        "s3:GetObject",
+        "s3:PutObject",
+        "s3:DeleteObject",
+        "s3:ListBucket"
+      ],
+      "Resource": [
+        "arn:aws:s3:::${parsedUri.bucket}",
+        "arn:aws:s3:::${parsedUri.bucket}/*"
+      ]
+    }
+  ]
+}`,
+      };
+      accessDeniedResolution =
+        'Verify the attached connection_credential has s3:PutObject, s3:DeleteObject, and s3:ListBucket on the bucket and prefix.';
+      break;
+    default: {
+      const _exhaustive: never = parsedUri;
+      return _exhaustive;
+    }
+  }
 
   return {
     kind: 'iceberg',
@@ -471,20 +711,17 @@ function buildIcebergGuide(ctx: SetupGuideContext): ConnectorSetupGuide {
         checklist: [
           {
             id: 'iceberg-bucket',
-            label: 'Object store warehouse bucket or container ready',
-            code: `s3://${bucket}/iceberg/`,
-            checked: true,
+            label: warehouseChecklistLabel,
+            code: parsedUri.displayPath,
           },
           {
             id: 'iceberg-ns',
             label: 'Target Iceberg namespace defined',
             code: namespace,
-            checked: true,
           },
           {
             id: 'iceberg-catalog',
             label: 'Optional Iceberg REST Catalog URI reachable over HTTPS',
-            checked: false,
           },
         ],
       },
@@ -492,33 +729,9 @@ function buildIcebergGuide(ctx: SetupGuideContext): ConnectorSetupGuide {
         id: 'permissions',
         pillLabel: 'Permissions',
         title: 'Required Permissions',
-        summary:
-          'Grant read, write, list, and delete access on the warehouse prefix (required for Iceberg metadata commits and atomic snapshot cleanup). For GCS use roles/storage.objectUser; for Azure ADLS use Storage Blob Data Contributor.',
-        snippets: [
-          {
-            id: 'iceberg-iam-policy',
-            label: 'S3 warehouse IAM policy',
-            copyAriaLabel: 'Copy Apache Iceberg S3 IAM policy',
-            code: `{
-  "Version": "2012-10-17",
-  "Statement": [
-    {
-      "Effect": "Allow",
-      "Action": [
-        "s3:GetObject",
-        "s3:PutObject",
-        "s3:DeleteObject",
-        "s3:ListBucket"
-      ],
-      "Resource": [
-        "arn:aws:s3:::${bucket}",
-        "arn:aws:s3:::${bucket}/*"
-      ]
-    }
-  ]
-}`,
-          },
-        ],
+        calloutBadge: permissionsBadge,
+        summary: permissionsSummary,
+        snippets: [permissionsSnippet],
       },
       {
         id: 'network',
@@ -544,8 +757,7 @@ function buildIcebergGuide(ctx: SetupGuideContext): ConnectorSetupGuide {
           },
           {
             symptom: '403 AccessDenied during metadata commit',
-            resolution:
-              'Verify the attached connection_credential has s3:PutObject, s3:DeleteObject, and s3:ListBucket on the bucket and prefix.',
+            resolution: accessDeniedResolution,
           },
           {
             symptom: 'Catalog URI unreachable or TLS handshake failed',
@@ -563,7 +775,7 @@ export function getConnectorSetupGuide(context: SetupGuideContext): ConnectorSet
     case 'postgres':
       return buildPostgresGuide(context);
     case 'mssql-bak':
-      return buildMssqlBakGuide();
+      return buildMssqlBakGuide(context);
     case 'clickhouse':
       return buildClickHouseGuide(context);
     case 'iceberg':
