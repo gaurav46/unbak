@@ -7632,9 +7632,11 @@ describe('ConnectionsSnapshotsScreen', () => {
       within(sinksSection).getByRole('button', { name: /^delete clickhouse-lower-env$/i }),
     );
     const deleteDialog = screen.getByRole('dialog', { name: /delete target sink/i });
-    expect(await within(deleteDialog).findByTestId('delete-impact-note')).toHaveTextContent(
-      /unable to verify all dependent pipelines or policies/i,
-    );
+    await waitFor(() => {
+      expect(within(deleteDialog).getByTestId('delete-impact-note')).toHaveTextContent(
+        /unable to verify all dependent pipelines or policies/i,
+      );
+    });
   });
 
   it('caps long dependency lists in DeleteResourceDialog with a +N more suffix', async () => {

@@ -169,8 +169,7 @@ test.describe('History API routing and guarded policy drafts', () => {
 
     const sinkButton = page
       .locator('section[aria-labelledby="sinks-heading"]')
-      .getByRole('button', { name: /clickhouse/i })
-      .first();
+      .getByRole('button', { name: 'clickhouse-lower-env', exact: true });
     await sinkButton.click();
     await expect(page).toHaveURL(/\/connections\?sinkId=/);
     expect(new URL(page.url()).searchParams.has('connectionId')).toBe(false);

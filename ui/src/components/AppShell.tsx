@@ -606,7 +606,7 @@ export function AppShell({
           className="sm:sticky sm:top-0 z-20 bg-surface/95 backdrop-blur border-b border-slate-200 px-3.5 py-2.5 sm:px-6 sm:py-3 print:hidden"
         >
           <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5 sm:gap-4">
-            <div className="flex items-center gap-2.5 min-w-0 flex-1 sm:flex-initial">
+            <div className="flex items-center gap-2.5 min-w-0 basis-full sm:basis-auto sm:flex-initial">
               <button
                 ref={navDrawerButtonRef}
                 type="button"
