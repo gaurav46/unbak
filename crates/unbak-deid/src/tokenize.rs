@@ -1,7 +1,10 @@
 //! Deterministic HMAC-SHA256 tokenization and joint mixed-radix Feistel format-preserving
 //! encryption (FPE).
 
-use std::fmt::Write as _;
+use std::borrow::Borrow;
+use std::collections::HashMap;
+use std::fmt::{self, Write as _};
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use arrow_array::builder::{
@@ -27,12 +30,182 @@ use crate::error::{DeidError, Result};
 /// Number of Feistel rounds used for format-preserving mixed-radix permutations.
 const FEISTEL_ROUNDS: u8 = 8;
 
-/// Reusable scratch buffers for format-preserving Feistel tokenization.
+/// Maximum number of distinct `(fpe_prefix, skeleton)` entries cached per batch.
 ///
-/// All buffers holding plaintext-derived symbols, skeletons, or PRF masks are automatically
-/// zeroized on drop.
+/// Bounding the cache prevents unbounded memory growth on free-text columns with high-cardinality
+/// format skeletons while capturing all skeletons on structured columns (typically 1–5 formats).
+const MAX_FPE_SKELETON_CACHE_ENTRIES: usize = 64;
+
+/// Precompiled HMAC-SHA256 prefixes for a single `ColumnRule::Tokenize` rule.
+///
+/// Built once per column/conditional rule in `DeidTransform::from_plan` and reused across all
+/// streaming Arrow batches, avoiding repeated `HmacSha256::new_from_slice` key-schedule setup.
+/// Underlying HMAC states zeroize on drop via `hmac/zeroize`, and `Debug` is redacted.
+pub(crate) struct CompiledTokenizePlan {
+    tok_prefix: FramedHmacPrefix,
+    fpe_prefix: Option<FramedHmacPrefix>,
+}
+
+impl fmt::Debug for CompiledTokenizePlan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CompiledTokenizePlan")
+            .field("tok_prefix", &self.tok_prefix)
+            .field("fpe_prefix", &self.fpe_prefix)
+            .finish()
+    }
+}
+
+impl CompiledTokenizePlan {
+    /// Precompute the tokenization (and optional FPE) `FramedHmacPrefix` states for `entity_type`.
+    #[must_use]
+    pub(crate) fn compile(
+        entity_type: &EntityType,
+        key: &SecretBytes,
+        format_preserving: bool,
+    ) -> Self {
+        let entity_tag = entity_type.domain_tag().as_bytes();
+        let tok_prefix = FramedHmacPrefix::new(key, DOMAIN_TOKENIZE).with_part(entity_tag);
+        let fpe_prefix =
+            format_preserving.then(|| FramedHmacPrefix::new(key, DOMAIN_FPE).with_part(entity_tag));
+        Self {
+            tok_prefix,
+            fpe_prefix,
+        }
+    }
+}
+
+/// Zeroizing map key wrapping an FPE format skeleton string with zero-allocation `&str` lookup.
+struct ZeroizingSkeletonKey(Zeroizing<String>);
+
+impl PartialEq for ZeroizingSkeletonKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.as_str() == other.0.as_str()
+    }
+}
+
+impl Eq for ZeroizingSkeletonKey {}
+
+impl Hash for ZeroizingSkeletonKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.as_str().hash(state);
+    }
+}
+
+impl Borrow<str> for ZeroizingSkeletonKey {
+    fn borrow(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+/// Cached HMAC-SHA256 midstates for one `(fpe_prefix, skeleton)` pair.
+struct CachedFpeSkeleton {
+    /// Midstate after `(key, DOMAIN_FPE, entity_type, skeleton)` for single-symbol inputs (`n == 1`).
+    tweak_prefix: FramedHmacPrefix,
+    /// Midstates after `(key, DOMAIN_FPE, entity_type, skeleton, round)` for all 8 Feistel rounds.
+    round_prefixes: [FramedHmacPrefix; FEISTEL_ROUNDS as usize],
+}
+
+impl CachedFpeSkeleton {
+    fn new(fpe_prefix: &FramedHmacPrefix, skeleton: &str) -> Self {
+        let tweak_prefix = fpe_prefix.with_part(skeleton.as_bytes());
+        let round_prefixes = std::array::from_fn(|round| {
+            let round_byte = [u8::try_from(round).unwrap_or(0)];
+            tweak_prefix.with_part(&round_byte)
+        });
+        Self {
+            tweak_prefix,
+            round_prefixes,
+        }
+    }
+}
+
+struct PrefixSkeletonBucket {
+    prefix_ptr: usize,
+    entries: HashMap<ZeroizingSkeletonKey, CachedFpeSkeleton>,
+}
+
+/// Bounded per-batch cache of FPE skeleton and Feistel round HMAC midstates.
+///
+/// Entries are partitioned by the `fpe_prefix` address so a shared `SemiStructuredScratch` never
+/// reuses cached midstates across distinct FPE rules and does not thrash when multiple FPE leaf
+/// rules execute within the same document. Total entries across all prefixes are capped at
+/// [`MAX_FPE_SKELETON_CACHE_ENTRIES`], and all skeleton keys and HMAC states zeroize on drop.
+#[derive(Default)]
+struct FpeSkeletonCache {
+    buckets: Vec<PrefixSkeletonBucket>,
+    total_entries: usize,
+}
+
+impl FpeSkeletonCache {
+    fn get(&self, fpe_prefix: &FramedHmacPrefix, skeleton: &str) -> Option<&CachedFpeSkeleton> {
+        let prefix_ptr = std::ptr::from_ref(fpe_prefix).addr();
+        let bucket = self
+            .buckets
+            .iter()
+            .find(|bucket| bucket.prefix_ptr == prefix_ptr)?;
+        bucket.entries.get(skeleton)
+    }
+
+    fn insert(
+        &mut self,
+        fpe_prefix: &FramedHmacPrefix,
+        skeleton: &str,
+    ) -> Option<&CachedFpeSkeleton> {
+        if self.total_entries >= MAX_FPE_SKELETON_CACHE_ENTRIES {
+            return None;
+        }
+        let prefix_ptr = std::ptr::from_ref(fpe_prefix).addr();
+        let key = ZeroizingSkeletonKey(Zeroizing::new(skeleton.to_owned()));
+        let cached = CachedFpeSkeleton::new(fpe_prefix, skeleton);
+        if let Some(bucket_idx) = self
+            .buckets
+            .iter()
+            .position(|bucket| bucket.prefix_ptr == prefix_ptr)
+        {
+            self.total_entries += 1;
+            return Some(
+                self.buckets[bucket_idx]
+                    .entries
+                    .entry(key)
+                    .or_insert(cached),
+            );
+        }
+        let mut entries = HashMap::new();
+        entries.insert(key, cached);
+        self.total_entries += 1;
+        self.buckets.push(PrefixSkeletonBucket {
+            prefix_ptr,
+            entries,
+        });
+        self.buckets
+            .last()
+            .and_then(|bucket| bucket.entries.get(skeleton))
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.total_entries
+    }
+}
+
+impl Zeroize for FpeSkeletonCache {
+    fn zeroize(&mut self) {
+        self.buckets.clear();
+        self.total_entries = 0;
+    }
+}
+
+impl Drop for FpeSkeletonCache {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for FpeSkeletonCache {}
+
+/// Plaintext-derived working buffers for a single FPE Feistel evaluation.
 #[derive(Default, Zeroize, ZeroizeOnDrop)]
-pub(crate) struct FpeScratch {
+struct FpeWorkScratch {
     sym_vals: Vec<u8>,
     sym_radices: Vec<u8>,
     skeleton: String,
@@ -41,6 +214,17 @@ pub(crate) struct FpeScratch {
     right_vals: Vec<u8>,
     right_radices: Vec<u8>,
     prf_buf: Vec<u8>,
+}
+
+/// Reusable scratch buffers and bounded skeleton prefix cache for format-preserving Feistel
+/// tokenization.
+///
+/// All buffers holding plaintext-derived symbols, skeletons, PRF masks, and cached HMAC prefixes
+/// are automatically zeroized on drop.
+#[derive(Default, Zeroize, ZeroizeOnDrop)]
+pub(crate) struct FpeScratch {
+    work: FpeWorkScratch,
+    skeleton_cache: FpeSkeletonCache,
     pub(crate) out: String,
 }
 
@@ -62,44 +246,44 @@ pub fn tokenize_array(
     key: &SecretBytes,
     format_preserving: bool,
 ) -> Result<ArrayRef> {
+    let plan = CompiledTokenizePlan::compile(entity_type, key, format_preserving);
+    tokenize_array_compiled(column, array, logical_type, &plan)
+}
+
+/// Execute tokenization over an Arrow array using a precompiled [`CompiledTokenizePlan`].
+pub(crate) fn tokenize_array_compiled(
+    column: &str,
+    array: &dyn Array,
+    logical_type: &LogicalType,
+    plan: &CompiledTokenizePlan,
+) -> Result<ArrayRef> {
     let n = array.len();
-    let entity_tag = entity_type.domain_tag().as_bytes();
-    let tok_prefix = FramedHmacPrefix::new(key, DOMAIN_TOKENIZE).with_part(entity_tag);
+    let tok_prefix = &plan.tok_prefix;
 
     match array.data_type() {
-        DataType::Utf8 => tokenize_utf8_array::<i32>(
-            column,
-            array,
-            entity_tag,
-            key,
-            &tok_prefix,
-            format_preserving,
-        ),
-        DataType::LargeUtf8 => tokenize_utf8_array::<i64>(
-            column,
-            array,
-            entity_tag,
-            key,
-            &tok_prefix,
-            format_preserving,
-        ),
+        DataType::Utf8 => {
+            tokenize_utf8_array::<i32>(column, array, tok_prefix, plan.fpe_prefix.as_ref())
+        }
+        DataType::LargeUtf8 => {
+            tokenize_utf8_array::<i64>(column, array, tok_prefix, plan.fpe_prefix.as_ref())
+        }
         DataType::Int32 => {
-            tokenize_int_array::<Int32Type>(column, array, &tok_prefix, digest_to_positive_i32)
+            tokenize_int_array::<Int32Type>(column, array, tok_prefix, digest_to_positive_i32)
         }
         DataType::Int64 => {
-            tokenize_int_array::<Int64Type>(column, array, &tok_prefix, digest_to_positive_i64)
+            tokenize_int_array::<Int64Type>(column, array, tok_prefix, digest_to_positive_i64)
         }
         DataType::Int16 => {
-            tokenize_int_array::<Int16Type>(column, array, &tok_prefix, digest_to_positive_i16)
+            tokenize_int_array::<Int16Type>(column, array, tok_prefix, digest_to_positive_i16)
         }
         DataType::Int8 => {
-            tokenize_int_array::<Int8Type>(column, array, &tok_prefix, digest_to_positive_i8)
+            tokenize_int_array::<Int8Type>(column, array, tok_prefix, digest_to_positive_i8)
         }
         DataType::UInt8 => {
-            tokenize_int_array::<UInt8Type>(column, array, &tok_prefix, |digest| digest[0])
+            tokenize_int_array::<UInt8Type>(column, array, tok_prefix, |digest| digest[0])
         }
-        DataType::Binary => tokenize_binary_array::<i32>(column, array, &tok_prefix),
-        DataType::LargeBinary => tokenize_binary_array::<i64>(column, array, &tok_prefix),
+        DataType::Binary => tokenize_binary_array::<i32>(column, array, tok_prefix),
+        DataType::LargeBinary => tokenize_binary_array::<i64>(column, array, tok_prefix),
         DataType::FixedSizeBinary(width) => {
             let typed = downcast::<FixedSizeBinaryArray>(array, column, "tokenize")?;
             let byte_width = usize::try_from(*width).map_err(|_| DeidError::UnsupportedType {
@@ -114,7 +298,7 @@ pub fn tokenize_array(
                     builder.append_null();
                 } else {
                     let val = Sensitive::new(typed.value(i));
-                    expand_digest_into(&tok_prefix, val.expose_secret(), byte_width, &mut out_buf);
+                    expand_digest_into(tok_prefix, val.expose_secret(), byte_width, &mut out_buf);
                     if *logical_type == LogicalType::Uuid && out_buf.len() == 16 {
                         // Set RFC 4122 version 4 and variant bits for valid synthetic UUIDs.
                         out_buf[6] = (out_buf[6] & 0x0F) | 0x40;
@@ -138,23 +322,20 @@ pub fn tokenize_array(
 fn tokenize_utf8_array<O: OffsetSizeTrait>(
     column: &str,
     array: &dyn Array,
-    entity_tag: &[u8],
-    key: &SecretBytes,
     tok_prefix: &FramedHmacPrefix,
-    format_preserving: bool,
+    fpe_prefix: Option<&FramedHmacPrefix>,
 ) -> Result<ArrayRef> {
     let n = array.len();
     let typed = downcast::<GenericStringArray<O>>(array, column, "tokenize")?;
     let mut builder = GenericStringBuilder::<O>::with_capacity(n, n.saturating_mul(28));
-    if format_preserving {
-        let fpe_prefix = FramedHmacPrefix::new(key, DOMAIN_FPE).with_part(entity_tag);
+    if let Some(fpe_prefix) = fpe_prefix {
         let mut scratch = FpeScratch::default();
         for i in 0..n {
             if typed.is_null(i) {
                 builder.append_null();
             } else {
                 let val = Sensitive::new(typed.value(i));
-                fpe_tokenize_str_into(val.expose_secret(), tok_prefix, &fpe_prefix, &mut scratch);
+                fpe_tokenize_str_into(val.expose_secret(), tok_prefix, fpe_prefix, &mut scratch);
                 builder.append_value(&scratch.out);
             }
         }
@@ -239,7 +420,7 @@ pub fn tokenize_str(
     if format_preserving {
         let fpe_prefix = FramedHmacPrefix::new(key, DOMAIN_FPE).with_part(entity_tag);
         let mut scratch = FpeScratch::default();
-        fpe_tokenize_str_into(value, &tok_prefix, &fpe_prefix, &mut scratch);
+        fpe_tokenize_str_into_uncached(value, &tok_prefix, &fpe_prefix, &mut scratch);
         return std::mem::take(&mut scratch.out);
     }
     let mut out = String::with_capacity(28);
@@ -263,143 +444,237 @@ pub(crate) fn tokenize_str_into(value: &str, tok_prefix: &FramedHmacPrefix, out:
 ///   are permuted jointly in one mixed-radix Feistel network, preventing shared-prefix leakage
 ///   across distinct values (e.g., `"NY-123456"` vs `"NY-987654"`).
 /// - ASCII punctuation/separators remain at their exact positions.
+/// - Reuses bounded per-batch cached skeleton and Feistel round HMAC midstates in
+///   `scratch.skeleton_cache`, falling back to stack-local prefix hashing once the cache cap is
+///   reached.
 pub(crate) fn fpe_tokenize_str_into(
     value: &str,
     tok_prefix: &FramedHmacPrefix,
     fpe_prefix: &FramedHmacPrefix,
     scratch: &mut FpeScratch,
 ) {
+    if !prepare_fpe_symbols(value, tok_prefix, &mut scratch.work, &mut scratch.out) {
+        return;
+    }
+
+    if let Some(cached) = scratch
+        .skeleton_cache
+        .get(fpe_prefix, &scratch.work.skeleton)
+    {
+        feistel_permute_mixed_radix_cached(cached, &mut scratch.work);
+    } else if let Some(cached) = scratch
+        .skeleton_cache
+        .insert(fpe_prefix, &scratch.work.skeleton)
+    {
+        feistel_permute_mixed_radix_cached(cached, &mut scratch.work);
+    } else {
+        let tweak_prefix = fpe_prefix.with_part(scratch.work.skeleton.as_bytes());
+        feistel_permute_mixed_radix_uncached(&tweak_prefix, &mut scratch.work);
+    }
+
+    write_fpe_output(value, &scratch.work.sym_vals, &mut scratch.out);
+}
+
+fn fpe_tokenize_str_into_uncached(
+    value: &str,
+    tok_prefix: &FramedHmacPrefix,
+    fpe_prefix: &FramedHmacPrefix,
+    scratch: &mut FpeScratch,
+) {
+    if !prepare_fpe_symbols(value, tok_prefix, &mut scratch.work, &mut scratch.out) {
+        return;
+    }
+
+    let tweak_prefix = fpe_prefix.with_part(scratch.work.skeleton.as_bytes());
+    feistel_permute_mixed_radix_uncached(&tweak_prefix, &mut scratch.work);
+    write_fpe_output(value, &scratch.work.sym_vals, &mut scratch.out);
+}
+
+fn prepare_fpe_symbols(
+    value: &str,
+    tok_prefix: &FramedHmacPrefix,
+    work: &mut FpeWorkScratch,
+    out: &mut String,
+) -> bool {
     // Reject non-ASCII inputs from FPE and fall back to opaque HMAC tokenization so accented or
     // Unicode characters can never pass through unencrypted.
     if !value.is_ascii() {
-        tokenize_str_into(value, tok_prefix, &mut scratch.out);
-        return;
+        tokenize_str_into(value, tok_prefix, out);
+        return false;
     }
 
-    scratch.sym_vals.clear();
-    scratch.sym_radices.clear();
-    scratch.skeleton.clear();
+    work.sym_vals.clear();
+    work.sym_radices.clear();
+    work.skeleton.clear();
 
     for b in value.bytes() {
         if b.is_ascii_digit() {
-            scratch.sym_vals.push(b - b'0');
-            scratch.sym_radices.push(10);
-            scratch.skeleton.push('D');
+            work.sym_vals.push(b - b'0');
+            work.sym_radices.push(10);
+            work.skeleton.push('D');
         } else if b.is_ascii_uppercase() {
-            scratch.sym_vals.push(b - b'A');
-            scratch.sym_radices.push(26);
-            scratch.skeleton.push('U');
+            work.sym_vals.push(b - b'A');
+            work.sym_radices.push(26);
+            work.skeleton.push('U');
         } else if b.is_ascii_lowercase() {
-            scratch.sym_vals.push(b - b'a');
-            scratch.sym_radices.push(26);
-            scratch.skeleton.push('L');
+            work.sym_vals.push(b - b'a');
+            work.sym_radices.push(26);
+            work.skeleton.push('L');
         } else {
-            scratch.skeleton.push(char::from(b));
+            work.skeleton.push(char::from(b));
         }
     }
 
-    if scratch.sym_vals.is_empty() {
-        tokenize_str_into(value, tok_prefix, &mut scratch.out);
-        return;
+    if work.sym_vals.is_empty() {
+        tokenize_str_into(value, tok_prefix, out);
+        return false;
     }
 
-    let tweak_prefix = fpe_prefix.with_part(scratch.skeleton.as_bytes());
-    feistel_permute_mixed_radix(&tweak_prefix, scratch);
+    true
+}
 
+fn write_fpe_output(value: &str, sym_vals: &[u8], out: &mut String) {
     let mut sym_idx = 0_usize;
-    scratch.out.clear();
-    scratch.out.reserve(value.len());
+    out.clear();
+    out.reserve(value.len());
 
     for b in value.bytes() {
         if b.is_ascii_digit() {
-            scratch
-                .out
-                .push(char::from(b'0' + scratch.sym_vals[sym_idx]));
+            out.push(char::from(b'0' + sym_vals[sym_idx]));
             sym_idx += 1;
         } else if b.is_ascii_uppercase() {
-            scratch
-                .out
-                .push(char::from(b'A' + scratch.sym_vals[sym_idx]));
+            out.push(char::from(b'A' + sym_vals[sym_idx]));
             sym_idx += 1;
         } else if b.is_ascii_lowercase() {
-            scratch
-                .out
-                .push(char::from(b'a' + scratch.sym_vals[sym_idx]));
+            out.push(char::from(b'a' + sym_vals[sym_idx]));
             sym_idx += 1;
         } else {
-            scratch.out.push(char::from(b));
+            out.push(char::from(b));
         }
     }
 }
 
-/// Bijective 8-round unbalanced mixed-radix Feistel permutation over `scratch.sym_vals` and
-/// `scratch.sym_radices` (`0 <= value < radix`, `radix` in `{10, 26}`).
+/// Bijective 8-round unbalanced mixed-radix Feistel permutation using precomputed per-round
+/// `FramedHmacPrefix` midstates.
+fn feistel_permute_mixed_radix_cached(cached: &CachedFpeSkeleton, work: &mut FpeWorkScratch) {
+    let n = work.sym_vals.len();
+    if n == 0 {
+        return;
+    }
+    if n == 1 {
+        apply_single_symbol_shift(&cached.tweak_prefix, work);
+        return;
+    }
+
+    let mid = split_feistel_halves(work);
+    for round_prefix in &cached.round_prefixes {
+        prf_expand_feistel_round_prefix_into(
+            round_prefix,
+            &work.right_vals,
+            work.left_vals.len(),
+            &mut work.prf_buf,
+        );
+        feistel_mix_and_swap(work);
+    }
+
+    work.sym_vals[..mid].copy_from_slice(&work.left_vals);
+    work.sym_vals[mid..].copy_from_slice(&work.right_vals);
+}
+
+/// Bijective 8-round unbalanced mixed-radix Feistel permutation over `work.sym_vals` and
+/// `work.sym_radices` (`0 <= value < radix`, `radix` in `{10, 26}`).
 ///
 /// Each round mixes the entire `right` half into `left` via `HMAC-SHA256(key, DOMAIN_FPE, ...)`
 /// using carry-propagating mixed-radix addition, then swaps `(left, right)`. Because
 /// `FEISTEL_ROUNDS` is even (8), every position returns with its exact original radix while every
 /// output symbol depends cryptographically on every input symbol across all character classes.
-fn feistel_permute_mixed_radix(tweak_prefix: &FramedHmacPrefix, scratch: &mut FpeScratch) {
-    let n = scratch.sym_vals.len();
+fn feistel_permute_mixed_radix_uncached(
+    tweak_prefix: &FramedHmacPrefix,
+    work: &mut FpeWorkScratch,
+) {
+    let n = work.sym_vals.len();
     if n == 0 {
         return;
     }
     if n == 1 {
-        let val = scratch.sym_vals[0];
-        let radix = scratch.sym_radices[0];
-        let digest = tweak_prefix.finalize_with(&[&[0]]);
-        let shift = 1 + (digest[0] % (radix - 1));
-        scratch.sym_vals[0] = (val + shift) % radix;
+        apply_single_symbol_shift(tweak_prefix, work);
         return;
     }
 
-    let mid = n / 2;
-    scratch.left_vals.clear();
-    scratch
-        .left_vals
-        .extend_from_slice(&scratch.sym_vals[..mid]);
-    scratch.left_radices.clear();
-    scratch
-        .left_radices
-        .extend_from_slice(&scratch.sym_radices[..mid]);
-    scratch.right_vals.clear();
-    scratch
-        .right_vals
-        .extend_from_slice(&scratch.sym_vals[mid..]);
-    scratch.right_radices.clear();
-    scratch
-        .right_radices
-        .extend_from_slice(&scratch.sym_radices[mid..]);
-
+    let mid = split_feistel_halves(work);
     for round in 0..FEISTEL_ROUNDS {
         prf_expand_feistel_round_into(
             tweak_prefix,
             round,
-            &scratch.right_vals,
-            scratch.left_vals.len(),
-            &mut scratch.prf_buf,
+            &work.right_vals,
+            work.left_vals.len(),
+            &mut work.prf_buf,
         );
-        let mut carry = 0_u16;
-        for ((val, &radix), &mask) in scratch
-            .left_vals
-            .iter_mut()
-            .zip(scratch.left_radices.iter())
-            .zip(scratch.prf_buf.iter())
-        {
-            let r = u16::from(radix);
-            let sum = u16::from(*val) + u16::from(mask % radix) + carry;
-            #[expect(clippy::cast_possible_truncation)]
-            {
-                *val = (sum % r) as u8;
-            }
-            carry = sum / r;
-        }
-        std::mem::swap(&mut scratch.left_vals, &mut scratch.right_vals);
-        std::mem::swap(&mut scratch.left_radices, &mut scratch.right_radices);
+        feistel_mix_and_swap(work);
     }
 
-    scratch.sym_vals[..mid].copy_from_slice(&scratch.left_vals);
-    scratch.sym_vals[mid..].copy_from_slice(&scratch.right_vals);
+    work.sym_vals[..mid].copy_from_slice(&work.left_vals);
+    work.sym_vals[mid..].copy_from_slice(&work.right_vals);
+}
+
+fn apply_single_symbol_shift(tweak_prefix: &FramedHmacPrefix, work: &mut FpeWorkScratch) {
+    let val = work.sym_vals[0];
+    let radix = work.sym_radices[0];
+    let digest = tweak_prefix.finalize_with(&[&[0]]);
+    let shift = 1 + (digest[0] % (radix - 1));
+    work.sym_vals[0] = (val + shift) % radix;
+}
+
+fn split_feistel_halves(work: &mut FpeWorkScratch) -> usize {
+    let mid = work.sym_vals.len() / 2;
+    work.left_vals.clear();
+    work.left_vals.extend_from_slice(&work.sym_vals[..mid]);
+    work.left_radices.clear();
+    work.left_radices
+        .extend_from_slice(&work.sym_radices[..mid]);
+    work.right_vals.clear();
+    work.right_vals.extend_from_slice(&work.sym_vals[mid..]);
+    work.right_radices.clear();
+    work.right_radices
+        .extend_from_slice(&work.sym_radices[mid..]);
+    mid
+}
+
+fn feistel_mix_and_swap(work: &mut FpeWorkScratch) {
+    let mut carry = 0_u16;
+    for ((val, &radix), &mask) in work
+        .left_vals
+        .iter_mut()
+        .zip(work.left_radices.iter())
+        .zip(work.prf_buf.iter())
+    {
+        let r = u16::from(radix);
+        let sum = u16::from(*val) + u16::from(mask % radix) + carry;
+        #[expect(clippy::cast_possible_truncation)]
+        {
+            *val = (sum % r) as u8;
+        }
+        carry = sum / r;
+    }
+    std::mem::swap(&mut work.left_vals, &mut work.right_vals);
+    std::mem::swap(&mut work.left_radices, &mut work.right_radices);
+}
+
+fn prf_expand_feistel_round_prefix_into(
+    round_prefix: &FramedHmacPrefix,
+    right_vals: &[u8],
+    needed: usize,
+    out: &mut Vec<u8>,
+) {
+    out.clear();
+    if needed <= 32 {
+        let ctr_bytes = 0_u32.to_be_bytes();
+        let block = round_prefix.finalize_with(&[right_vals, &ctr_bytes]);
+        out.extend_from_slice(&block[..needed]);
+        return;
+    }
+    let round_right_prefix = round_prefix.with_part(right_vals);
+    prf_expand_into(&round_right_prefix, needed, out);
 }
 
 fn prf_expand_feistel_round_into(
@@ -563,5 +838,156 @@ mod tests {
         let u8_typed = u8_out1.as_any().downcast_ref::<UInt8Array>().unwrap();
         assert!(u8_typed.is_null(1));
         assert_eq!(u8_typed.value(2), tok_prefix.finalize_with(&[b"5"])[0]);
+    }
+
+    fn derived_test_key(seed: u8) -> SecretBytes {
+        SecretBytes::new(
+            (0..32_u8)
+                .map(|i| seed.wrapping_add(i.wrapping_mul(19)))
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    #[test]
+    fn fpe_cached_array_matches_uncached_tokenize_str_across_edge_cases() {
+        use arrow_array::{LargeStringArray, StringArray};
+
+        let key = derived_test_key(0x2B);
+        let ent = EntityType::Patient;
+        let long_ascii_a = format!(
+            "AB-{}-{}-cd",
+            "1234567890".repeat(4),
+            "ABCDEFGHIJ".repeat(4)
+        );
+        let long_ascii_b = format!(
+            "XY-{}-{}-ef",
+            "0987654321".repeat(4),
+            "ZYXWVUTSRQ".repeat(4)
+        );
+        let inputs: Vec<Option<&str>> = vec![
+            Some("NY-123-4567-AB"),
+            Some("NY-987-6543-CD"),
+            Some("NY-001-0002-ef"),
+            Some("NY-003-0004-gh"),
+            None,
+            // Single-symbol inputs (n == 1)
+            Some("7"),
+            Some("9"),
+            Some("A"),
+            Some("z"),
+            Some("---5---"),
+            Some("#Q#"),
+            // Long inputs requiring multi-block PRF expansion (needed > 32)
+            Some(long_ascii_a.as_str()),
+            Some(long_ascii_b.as_str()),
+            // Non-ASCII and punctuation-only fallbacks
+            Some("MÜN-123456"),
+            Some("café-99"),
+            Some(""),
+            Some("---"),
+            Some("!@#"),
+        ];
+
+        let utf8_arr = StringArray::from(inputs.clone());
+        let large_utf8_arr = LargeStringArray::from(inputs.clone());
+        let plan = CompiledTokenizePlan::compile(&ent, &key, true);
+
+        let out_utf8 =
+            tokenize_array("col", &utf8_arr, &LogicalType::Utf8, &ent, &key, true).unwrap();
+        let out_compiled =
+            tokenize_array_compiled("col", &utf8_arr, &LogicalType::Utf8, &plan).unwrap();
+        let out_large =
+            tokenize_array("col", &large_utf8_arr, &LogicalType::Utf8, &ent, &key, true).unwrap();
+
+        let utf8_typed = out_utf8.as_any().downcast_ref::<StringArray>().unwrap();
+        let compiled_typed = out_compiled.as_any().downcast_ref::<StringArray>().unwrap();
+        let large_typed = out_large
+            .as_any()
+            .downcast_ref::<LargeStringArray>()
+            .unwrap();
+
+        for (i, raw) in inputs.iter().enumerate() {
+            match raw {
+                None => {
+                    assert!(utf8_typed.is_null(i));
+                    assert!(compiled_typed.is_null(i));
+                    assert!(large_typed.is_null(i));
+                }
+                Some(val) => {
+                    let expected = tokenize_str(val, &ent, &key, true);
+                    assert_eq!(utf8_typed.value(i), expected);
+                    assert_eq!(compiled_typed.value(i), expected);
+                    assert_eq!(large_typed.value(i), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fpe_skeleton_cache_stays_bounded_at_cap_with_exact_parity() {
+        let key = derived_test_key(0x4C);
+        let ent = EntityType::Patient;
+        let plan = CompiledTokenizePlan::compile(&ent, &key, true);
+        let fpe_prefix = plan.fpe_prefix.as_ref().unwrap();
+        let mut scratch = FpeScratch::default();
+
+        // Feed 100 unique skeletons (exceeding the 64-entry cap), then revisit both cached and
+        // overflow skeletons.
+        let values: Vec<String> = (1..=100)
+            .map(|len| format!("{}-{}", "A".repeat(len), len))
+            .collect();
+        for pass in 0..2 {
+            for val in &values {
+                fpe_tokenize_str_into(val, &plan.tok_prefix, fpe_prefix, &mut scratch);
+                let expected = tokenize_str(val, &ent, &key, true);
+                assert_eq!(scratch.out, expected, "mismatch on pass {pass}");
+                assert!(scratch.skeleton_cache.len() <= MAX_FPE_SKELETON_CACHE_ENTRIES);
+            }
+        }
+        assert_eq!(scratch.skeleton_cache.len(), MAX_FPE_SKELETON_CACHE_ENTRIES);
+    }
+
+    #[test]
+    fn fpe_skeleton_cache_isolates_distinct_fpe_prefixes() {
+        let key_a = derived_test_key(0x11);
+        let key_b = derived_test_key(0x22);
+        let plan_a = CompiledTokenizePlan::compile(&EntityType::Patient, &key_a, true);
+        let plan_b = CompiledTokenizePlan::compile(&EntityType::Patient, &key_b, true);
+        let plan_c = CompiledTokenizePlan::compile(&EntityType::Member, &key_a, true);
+
+        let fpe_a = plan_a.fpe_prefix.as_ref().unwrap();
+        let fpe_b = plan_b.fpe_prefix.as_ref().unwrap();
+        let fpe_c = plan_c.fpe_prefix.as_ref().unwrap();
+
+        let mut scratch = FpeScratch::default();
+        let samples = ["MRN-123456", "MRN-654321", "7", "A"];
+        for val in samples {
+            fpe_tokenize_str_into(val, &plan_a.tok_prefix, fpe_a, &mut scratch);
+            let out_a = scratch.out.clone();
+
+            fpe_tokenize_str_into(val, &plan_b.tok_prefix, fpe_b, &mut scratch);
+            let out_b = scratch.out.clone();
+
+            fpe_tokenize_str_into(val, &plan_c.tok_prefix, fpe_c, &mut scratch);
+            let out_c = scratch.out.clone();
+
+            assert_eq!(out_a, tokenize_str(val, &EntityType::Patient, &key_a, true));
+            assert_eq!(out_b, tokenize_str(val, &EntityType::Patient, &key_b, true));
+            assert_eq!(out_c, tokenize_str(val, &EntityType::Member, &key_a, true));
+            if val.len() > 1 {
+                assert_ne!(out_a, out_b);
+                assert_ne!(out_a, out_c);
+            }
+        }
+        // 3 distinct prefixes × 3 distinct skeletons ("UUU-DDDDDD", "D", "U") = 9 entries
+        assert_eq!(scratch.skeleton_cache.len(), 9);
+    }
+
+    #[test]
+    fn compiled_tokenize_plan_debug_is_redacted() {
+        let key = derived_test_key(0x7E);
+        let plan = CompiledTokenizePlan::compile(&EntityType::Patient, &key, true);
+        let rendered = format!("{plan:?}");
+        assert!(rendered.contains("FramedHmacPrefix(<redacted>)"));
     }
 }
