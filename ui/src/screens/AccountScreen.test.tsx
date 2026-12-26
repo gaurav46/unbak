@@ -1,4 +1,4 @@
-import { fireEvent, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -1356,14 +1356,26 @@ describe('AccountScreen', () => {
     const alert = within(scopesGroup).getByRole('alert');
     expect(alert).toHaveTextContent(/select at least one permission scope/i);
     expect(alert.id).not.toBe('');
+    expect(scopesGroup).not.toHaveAttribute('aria-invalid');
     expect(scopesGroup).toHaveAttribute('aria-describedby', alert.id);
-    expect(runsCheckbox).toHaveAttribute('aria-invalid', 'true');
+
+    const allScopeCheckboxes = within(scopesGroup).getAllByRole('checkbox');
+    expect(allScopeCheckboxes.length).toBeGreaterThan(0);
+    for (const cb of allScopeCheckboxes) {
+      expect(cb).toHaveAttribute('aria-invalid', 'true');
+      expect(cb).toHaveAttribute('aria-describedby', alert.id);
+    }
+    expect(allScopeCheckboxes[0]).toHaveFocus();
+    expect(within(dialog).getByRole('button', { name: /^worker$/i })).not.toHaveFocus();
 
     // Selecting a scope clears the error and invalid state.
     await user.click(within(dialog).getByRole('button', { name: /^worker$/i }));
     expect(within(scopesGroup).queryByRole('alert')).not.toBeInTheDocument();
     expect(scopesGroup).not.toHaveAttribute('aria-describedby');
-    expect(runsCheckbox).not.toHaveAttribute('aria-invalid');
+    for (const cb of allScopeCheckboxes) {
+      expect(cb).not.toHaveAttribute('aria-invalid');
+      expect(cb).not.toHaveAttribute('aria-describedby');
+    }
   });
 
   it('opens and dismisses the multi-scope popover via keyboard and Escape', async () => {
@@ -1414,6 +1426,126 @@ describe('AccountScreen', () => {
     ).not.toBeInTheDocument();
     expect(trigger).toHaveAttribute('aria-expanded', 'false');
     expect(trigger).toHaveFocus();
+  });
+
+  it('moves focus into TokenScopesBadge ScrollableRegion on open, cycles Tab / Shift+Tab with Close, and restores focus on Close or Escape', async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.get(`${API_BASE}/auth/tokens`, () =>
+        HttpResponse.json([
+          {
+            id: 'tok-keyboard-focus',
+            name: 'keyboard-scopes-ci',
+            pqc_key_id: 'pqc-token-v1',
+            created_at: '2026-12-01T00:00:00Z',
+            expires_at: '2027-06-01T00:00:00Z',
+            revoked_at: null,
+            status: 'active',
+            scopes: [
+              'catalog:read',
+              'keys:read',
+              'audit:read',
+              'samples:view_masked',
+              'pipelines:dry_run',
+            ],
+            last_used_at: null,
+          },
+        ]),
+      ),
+    );
+
+    renderAppAs('casey.admin', 'account');
+    const table = await screen.findByRole('table', { name: 'Personal API tokens' });
+    const row = within(table).getByText('keyboard-scopes-ci').closest('tr')!;
+    const trigger = within(row).getByRole('button', { name: /^5 scopes$/i });
+
+    expect(trigger).toHaveAttribute('aria-haspopup', 'dialog');
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
+
+    // Open via keyboard Enter -> focus moves immediately into the ScrollableRegion.
+    trigger.focus();
+    await user.keyboard('{Enter}');
+
+    const popover = screen.getByRole('dialog', { name: /granted scopes for keyboard-scopes-ci/i });
+    expect(popover).toHaveAttribute('tabindex', '-1');
+
+    const scrollRegion = within(popover).getByRole('region', {
+      name: 'Granted scopes list for keyboard-scopes-ci',
+    });
+    const closeBtn = within(popover).getByRole('button', { name: /^close$/i });
+
+    expect(scrollRegion).toHaveFocus();
+
+    // Tab cycles forward: ScrollableRegion -> Close -> ScrollableRegion without dismissing.
+    await user.tab();
+    expect(
+      screen.getByRole('dialog', { name: /granted scopes for keyboard-scopes-ci/i }),
+    ).toBeVisible();
+    expect(closeBtn).toHaveFocus();
+
+    await user.tab();
+    expect(
+      screen.getByRole('dialog', { name: /granted scopes for keyboard-scopes-ci/i }),
+    ).toBeVisible();
+    expect(scrollRegion).toHaveFocus();
+
+    // Shift+Tab cycles backward: ScrollableRegion -> Close -> ScrollableRegion.
+    await user.tab({ shift: true });
+    expect(
+      screen.getByRole('dialog', { name: /granted scopes for keyboard-scopes-ci/i }),
+    ).toBeVisible();
+    expect(closeBtn).toHaveFocus();
+
+    await user.tab({ shift: true });
+    expect(
+      screen.getByRole('dialog', { name: /granted scopes for keyboard-scopes-ci/i }),
+    ).toBeVisible();
+    expect(scrollRegion).toHaveFocus();
+
+    // Activating Close via keyboard closes the dialog and restores focus to the trigger.
+    await user.tab();
+    expect(closeBtn).toHaveFocus();
+    await user.keyboard('{Enter}');
+    expect(
+      screen.queryByRole('dialog', { name: /granted scopes for keyboard-scopes-ci/i }),
+    ).not.toBeInTheDocument();
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
+    expect(trigger).toHaveFocus();
+
+    // Re-open, verify inner scroll keeps popover open, outer container scroll dismisses it.
+    await user.keyboard('{Enter}');
+    const reopenedPopover = screen.getByRole('dialog', {
+      name: /granted scopes for keyboard-scopes-ci/i,
+    });
+    const reopenedScrollRegion = within(reopenedPopover).getByRole('region', {
+      name: 'Granted scopes list for keyboard-scopes-ci',
+    });
+    expect(reopenedScrollRegion).toHaveFocus();
+
+    fireEvent.scroll(reopenedScrollRegion);
+    expect(
+      screen.getByRole('dialog', { name: /granted scopes for keyboard-scopes-ci/i }),
+    ).toBeVisible();
+
+    const tableRegion = screen.getByRole('region', { name: 'Personal API tokens table' });
+    fireEvent.scroll(tableRegion);
+    expect(
+      screen.queryByRole('dialog', { name: /granted scopes for keyboard-scopes-ci/i }),
+    ).not.toBeInTheDocument();
+
+    // Re-open and move focus to an external control -> closes without stealing focus back.
+    await user.click(trigger);
+    expect(
+      screen.getByRole('dialog', { name: /granted scopes for keyboard-scopes-ci/i }),
+    ).toBeVisible();
+    const createBtn = screen.getByRole('button', { name: /create api token/i });
+    act(() => {
+      createBtn.focus();
+    });
+    expect(
+      screen.queryByRole('dialog', { name: /granted scopes for keyboard-scopes-ci/i }),
+    ).not.toBeInTheDocument();
+    expect(createBtn).toHaveFocus();
   });
 
   it('displays Active Sessions with current session badge and disables Sign out other devices when only current session exists', async () => {

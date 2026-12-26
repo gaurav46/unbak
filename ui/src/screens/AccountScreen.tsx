@@ -44,11 +44,13 @@ import { EmptyState } from '../components/EmptyState';
 import {
   ActionButton,
   Checkbox,
+  CheckboxGroup,
   FormErrorSummary,
   FormField,
   OutlinedButton,
   Select,
   TextInput,
+  focusFirstCheckbox,
 } from '../components/FormControls';
 import { InlineConfirmAction } from '../components/InlineConfirmAction';
 import { LoadingStatus, restoreFocusOrFallback } from '../components/LiveStatusRegion';
@@ -59,6 +61,7 @@ import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { formatRoleLabel, useCurrentUser, useSession } from '../context/SessionContext';
 import { useCopyFeedback } from '../lib/useCopyFeedback';
 import { useListRemovalFocus } from '../lib/useDismissFocusRestore';
+import { useDismissiblePopover } from '../lib/useDismissiblePopover';
 import type { RegisterDirtyGuard } from '../lib/dirtyGuard';
 import {
   escapePosixSingleQuoted,
@@ -161,10 +164,28 @@ function TokenScopesBadge({
   const popoverId = useId();
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
+  const scrollRegionRef = useRef<HTMLDivElement | null>(null);
+  const closeButtonRef = useRef<HTMLButtonElement | null>(null);
 
   const close = useCallback(() => {
     setOpen(false);
   }, []);
+
+  const closeAndRestoreFocus = useCallback(() => {
+    setOpen(false);
+    restoreFocusOrFallback(triggerRef);
+  }, []);
+
+  useDismissiblePopover({
+    open,
+    onDismiss: close,
+    containerRef: popoverRef,
+    triggerRef,
+    focusContainRefs: [triggerRef, popoverRef],
+    onOpenFocus: () => {
+      (scrollRegionRef.current ?? popoverRef.current)?.focus();
+    },
+  });
 
   useLayoutEffect(() => {
     if (!open) return;
@@ -209,41 +230,55 @@ function TokenScopesBadge({
     if (!open) return;
 
     const handleKeyDown = (event: globalThis.KeyboardEvent) => {
-      if (event.key === 'Escape') {
+      if (event.key !== 'Tab') return;
+      const focusTargets: HTMLElement[] = [];
+      if (scrollRegionRef.current) focusTargets.push(scrollRegionRef.current);
+      if (closeButtonRef.current) focusTargets.push(closeButtonRef.current);
+      if (focusTargets.length === 0) {
         event.preventDefault();
-        event.stopPropagation();
-        close();
-        triggerRef.current?.focus();
-      }
-    };
-
-    const handlePointerDown = (event: PointerEvent) => {
-      const target = event.target;
-      if (!(target instanceof Node)) return;
-      if (triggerRef.current?.contains(target) || popoverRef.current?.contains(target)) {
+        popoverRef.current?.focus();
         return;
       }
-      close();
+      const first = focusTargets[0]!;
+      const last = focusTargets.at(-1)!;
+      const active = document.activeElement;
+      const activeIndex = active instanceof HTMLElement ? focusTargets.indexOf(active) : -1;
+
+      if (event.shiftKey) {
+        if (activeIndex <= 0) {
+          event.preventDefault();
+          last.focus();
+        }
+      } else if (activeIndex === -1 || activeIndex === focusTargets.length - 1) {
+        event.preventDefault();
+        first.focus();
+      }
     };
 
     const initialScrollX = window.scrollX;
     const initialScrollY = window.scrollY;
-    const handleScroll = () => {
-      if (window.scrollX === initialScrollX && window.scrollY === initialScrollY) {
+    const handleScroll = (event: Event) => {
+      const target = event.target;
+      if (target instanceof Node && popoverRef.current?.contains(target)) {
+        return;
+      }
+      if (
+        (target === window || target === document) &&
+        window.scrollX === initialScrollX &&
+        window.scrollY === initialScrollY
+      ) {
         return;
       }
       close();
     };
 
     document.addEventListener('keydown', handleKeyDown);
-    document.addEventListener('pointerdown', handlePointerDown);
-    window.addEventListener('scroll', handleScroll, { passive: true });
+    window.addEventListener('scroll', handleScroll, { capture: true, passive: true });
     window.addEventListener('resize', close, { passive: true });
 
     return () => {
       document.removeEventListener('keydown', handleKeyDown);
-      document.removeEventListener('pointerdown', handlePointerDown);
-      window.removeEventListener('scroll', handleScroll);
+      window.removeEventListener('scroll', handleScroll, true);
       window.removeEventListener('resize', close);
     };
   }, [open, close]);
@@ -287,6 +322,7 @@ function TokenScopesBadge({
         ref={triggerRef}
         type="button"
         aria-expanded={open}
+        aria-haspopup="dialog"
         aria-controls={open ? popoverId : undefined}
         aria-describedby={open ? popoverId : undefined}
         onClick={() => setOpen((prev) => !prev)}
@@ -309,6 +345,7 @@ function TokenScopesBadge({
           <div
             ref={popoverRef}
             id={popoverId}
+            tabIndex={-1}
             role="dialog"
             aria-label={`Granted scopes for ${tokenName}`}
             style={{
@@ -316,15 +353,16 @@ function TokenScopesBadge({
               top: POPOVER_VIEWPORT_MARGIN,
               left: POPOVER_VIEWPORT_MARGIN,
             }}
-            className="z-50 w-80 max-w-[calc(100vw-16px)] rounded-xl border border-outline-variant bg-surface-container-high p-3 text-left shadow-lg"
+            className="z-50 w-80 max-w-[calc(100vw-16px)] rounded-xl border border-outline-variant bg-surface-container-high p-3 text-left shadow-lg focus-ring-visible"
           >
             <div className="border-b border-outline-variant pb-1.5 text-xs font-semibold text-on-surface-variant">
               Granted scopes ({scopes.length})
             </div>
             <ScrollableRegion
+              ref={scrollRegionRef}
               axis="y"
               ariaLabel={`Granted scopes list for ${tokenName}`}
-              className="mt-2 max-h-60"
+              className="mt-2 max-h-60 rounded px-1.5 py-1"
             >
               <ul className="space-y-2 text-xs">
                 {scopes.map((scope) => {
@@ -346,6 +384,16 @@ function TokenScopesBadge({
                 })}
               </ul>
             </ScrollableRegion>
+            <div className="mt-2 flex justify-end border-t border-outline-variant pt-2">
+              <button
+                ref={closeButtonRef}
+                type="button"
+                onClick={closeAndRestoreFocus}
+                className="cursor-pointer rounded-lg px-2.5 py-1 text-xs font-medium text-on-surface-variant transition-colors hover:bg-surface-container hover:text-on-surface focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-1"
+              >
+                Close
+              </button>
+            </div>
           </div>,
           document.body,
         )}
@@ -730,6 +778,7 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
   const [revokingSessionId, setRevokingSessionId] = useState<string | null>(null);
   const [signingOutOthers, setSigningOutOthers] = useState(false);
   const sessionsHeadingRef = useRef<HTMLHeadingElement | null>(null);
+  const scopesGroupRef = useRef<HTMLFieldSetElement | null>(null);
 
   const modalTitleId = useId();
   const modalDescId = useId();
@@ -1039,6 +1088,7 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
     if (user.permissions.length > 0 && selectedScopes.length === 0) {
       setScopesError('Select at least one permission scope.');
       setFormError(null);
+      focusFirstCheckbox(scopesGroupRef.current);
       return;
     }
     setTokenNameError(null);
@@ -2232,145 +2282,146 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
           </div>
         </div>
 
-        <fieldset
+        <CheckboxGroup
+          ref={scopesGroupRef}
+          legend="Permission scopes"
+          legendClassName="text-xs font-semibold text-on-surface"
           className="space-y-3"
           disabled={createToken.isPending}
-          aria-describedby={scopesError ? scopesErrorId : undefined}
-        >
-          <legend className="text-xs font-semibold text-on-surface">Permission scopes</legend>
-          <p className="text-xs text-on-surface-variant">
-            {selectedScopes.length} {selectedScopes.length === 1 ? 'scope' : 'scopes'} selected
-          </p>
-
-          {user.permissions.length > 0 ? (
+          error={scopesError}
+          errorId={scopesErrorId}
+          errorPlacement="top"
+          errorClassName="mt-0!"
+          header={
             <>
-              <div
-                className="flex flex-wrap items-center gap-2"
-                role="group"
-                aria-label="Scope presets"
-              >
-                <button
-                  type="button"
-                  aria-pressed={activePreset === 'worker'}
-                  disabled={workerPresetScopes.length === 0 || createToken.isPending}
-                  title={
-                    workerPresetScopes.length === 0
-                      ? 'Requires runs:execute permission'
-                      : 'Select only runs:execute for unbak-worker'
-                  }
-                  onClick={() => applyPreset('worker', workerPresetScopes)}
-                  className={`rounded-full px-3.5 py-1.5 text-xs font-semibold transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
-                    activePreset === 'worker'
-                      ? 'bg-primary text-on-primary'
-                      : 'border border-outline-variant bg-surface text-on-surface-variant hover:bg-surface-container-low'
-                  }`}
-                >
-                  Worker
-                </button>
-                <button
-                  type="button"
-                  aria-pressed={activePreset === 'read_only'}
-                  disabled={readOnlyPresetScopes.length === 0 || createToken.isPending}
-                  title={
-                    readOnlyPresetScopes.length === 0
-                      ? 'No read-only permissions available on your account'
-                      : 'Select read-only permissions from your account'
-                  }
-                  onClick={() => applyPreset('read_only', readOnlyPresetScopes)}
-                  className={`rounded-full px-3.5 py-1.5 text-xs font-semibold transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
-                    activePreset === 'read_only'
-                      ? 'bg-primary text-on-primary'
-                      : 'border border-outline-variant bg-surface text-on-surface-variant hover:bg-surface-container-low'
-                  }`}
-                >
-                  Read-only
-                </button>
-                <button
-                  type="button"
-                  aria-pressed={activePreset === 'all'}
-                  disabled={createToken.isPending}
-                  onClick={() => applyPreset('all', allMyScopes)}
-                  className={`rounded-full px-3.5 py-1.5 text-xs font-semibold transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
-                    activePreset === 'all'
-                      ? 'bg-primary text-on-primary'
-                      : 'border border-outline-variant bg-surface text-on-surface-variant hover:bg-surface-container-low'
-                  }`}
-                >
-                  All my permissions
-                </button>
-              </div>
+              <p className="text-xs text-on-surface-variant">
+                {selectedScopes.length} {selectedScopes.length === 1 ? 'scope' : 'scopes'} selected
+              </p>
 
-              {scopesError && (
-                <p id={scopesErrorId} role="alert" className="text-xs font-medium text-rose-700">
-                  {scopesError}
-                </p>
+              {user.permissions.length > 0 && (
+                <div
+                  className="flex flex-wrap items-center gap-2"
+                  role="group"
+                  aria-label="Scope presets"
+                >
+                  <button
+                    type="button"
+                    aria-pressed={activePreset === 'worker'}
+                    disabled={workerPresetScopes.length === 0 || createToken.isPending}
+                    title={
+                      workerPresetScopes.length === 0
+                        ? 'Requires runs:execute permission'
+                        : 'Select only runs:execute for unbak-worker'
+                    }
+                    onClick={() => applyPreset('worker', workerPresetScopes)}
+                    className={`rounded-full px-3.5 py-1.5 text-xs font-semibold transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
+                      activePreset === 'worker'
+                        ? 'bg-primary text-on-primary'
+                        : 'border border-outline-variant bg-surface text-on-surface-variant hover:bg-surface-container-low'
+                    }`}
+                  >
+                    Worker
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={activePreset === 'read_only'}
+                    disabled={readOnlyPresetScopes.length === 0 || createToken.isPending}
+                    title={
+                      readOnlyPresetScopes.length === 0
+                        ? 'No read-only permissions available on your account'
+                        : 'Select read-only permissions from your account'
+                    }
+                    onClick={() => applyPreset('read_only', readOnlyPresetScopes)}
+                    className={`rounded-full px-3.5 py-1.5 text-xs font-semibold transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
+                      activePreset === 'read_only'
+                        ? 'bg-primary text-on-primary'
+                        : 'border border-outline-variant bg-surface text-on-surface-variant hover:bg-surface-container-low'
+                    }`}
+                  >
+                    Read-only
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={activePreset === 'all'}
+                    disabled={createToken.isPending}
+                    onClick={() => applyPreset('all', allMyScopes)}
+                    className={`rounded-full px-3.5 py-1.5 text-xs font-semibold transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
+                      activePreset === 'all'
+                        ? 'bg-primary text-on-primary'
+                        : 'border border-outline-variant bg-surface text-on-surface-variant hover:bg-surface-container-low'
+                    }`}
+                  >
+                    All my permissions
+                  </button>
+                </div>
               )}
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 rounded-lg border border-outline-variant bg-surface-container-low/60 p-4">
-                {availableDomainGroups.map(([category, items]) => (
-                  <fieldset key={category} className="space-y-2">
-                    <legend className="text-[11px] font-semibold uppercase tracking-wider text-on-surface-variant">
-                      {category}
-                    </legend>
-                    {items.map((item) => {
-                      const checked = selectedScopes.includes(item.permission);
-                      const hasCatalogLabel = item.label !== item.permission;
-                      const inputId = `${modalTitleId}-scope-${item.permission}`;
-                      return (
-                        <div
-                          key={item.permission}
-                          className="flex items-start gap-2.5 rounded-lg p-1.5 text-xs hover:bg-surface"
-                        >
-                          <Checkbox
-                            id={inputId}
-                            checked={checked}
-                            aria-invalid={scopesError ? true : undefined}
-                            onChange={() => toggleScope(item.permission)}
-                            className="mt-0.5 shrink-0"
-                          />
-                          <div className="min-w-0 flex-1">
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              <label
-                                htmlFor={inputId}
-                                className={`cursor-pointer select-none ${
-                                  hasCatalogLabel
-                                    ? 'font-medium text-on-surface'
-                                    : 'font-mono text-on-surface'
-                                }`}
-                              >
-                                {item.label}
-                              </label>
-                              {hasCatalogLabel && (
-                                <code className="font-mono text-[11px] text-on-surface-variant">
-                                  {item.permission}
-                                </code>
-                              )}
-                              {item.high_risk && (
-                                <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-900">
-                                  High risk
-                                </span>
-                              )}
-                            </div>
-                            {item.description && (
-                              <p className="mt-0.5 text-[11px] text-on-surface-variant">
-                                {item.description}
-                              </p>
+            </>
+          }
+        >
+          {user.permissions.length > 0 ? (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 rounded-lg border border-outline-variant bg-surface-container-low/60 p-4">
+              {availableDomainGroups.map(([category, items]) => (
+                <fieldset key={category} className="space-y-2">
+                  <legend className="text-[11px] font-semibold uppercase tracking-wider text-on-surface-variant">
+                    {category}
+                  </legend>
+                  {items.map((item) => {
+                    const checked = selectedScopes.includes(item.permission);
+                    const hasCatalogLabel = item.label !== item.permission;
+                    const inputId = `${modalTitleId}-scope-${item.permission}`;
+                    return (
+                      <div
+                        key={item.permission}
+                        className="flex items-start gap-2.5 rounded-lg p-1.5 text-xs hover:bg-surface"
+                      >
+                        <Checkbox
+                          id={inputId}
+                          checked={checked}
+                          onChange={() => toggleScope(item.permission)}
+                          className="mt-0.5 shrink-0"
+                        />
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <label
+                              htmlFor={inputId}
+                              className={`cursor-pointer select-none ${
+                                hasCatalogLabel
+                                  ? 'font-medium text-on-surface'
+                                  : 'font-mono text-on-surface'
+                              }`}
+                            >
+                              {item.label}
+                            </label>
+                            {hasCatalogLabel && (
+                              <code className="font-mono text-[11px] text-on-surface-variant">
+                                {item.permission}
+                              </code>
+                            )}
+                            {item.high_risk && (
+                              <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-900">
+                                High risk
+                              </span>
                             )}
                           </div>
+                          {item.description && (
+                            <p className="mt-0.5 text-[11px] text-on-surface-variant">
+                              {item.description}
+                            </p>
+                          )}
                         </div>
-                      );
-                    })}
-                  </fieldset>
-                ))}
-              </div>
-            </>
+                      </div>
+                    );
+                  })}
+                </fieldset>
+              ))}
+            </div>
           ) : (
             <p className="rounded-lg border border-outline-variant bg-surface-container-low/60 px-3.5 py-2.5 text-xs text-on-surface-variant">
               Your account currently has no effective permissions. This token will inherit any
               permissions granted to your account later.
             </p>
           )}
-        </fieldset>
+        </CheckboxGroup>
       </ModalDialog>
     </div>
   );

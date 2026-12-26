@@ -1523,7 +1523,7 @@ describe('ConnectionsSnapshotsScreen', () => {
     await user.click(within(connForm).getByRole('button', { name: /save source connection/i }));
 
     const savingBtn = await within(connForm).findByRole('button', { name: /saving…/i });
-    expect(savingBtn).toBeDisabled();
+    expect(savingBtn).toHaveAttribute('aria-disabled', 'true');
     expect(savingBtn).toHaveAttribute('aria-busy', 'true');
 
     resolveSave();
@@ -4178,7 +4178,8 @@ describe('ConnectionsSnapshotsScreen', () => {
     const scanBtn = await screen.findByRole('button', {
       name: /scan for snapshots on polling-error-source/i,
     });
-    expect(scanBtn).toBeDisabled();
+    expect(scanBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(scanBtn).toHaveAttribute('aria-busy', 'true');
     expect(scanBtn).toHaveTextContent('Scanning…');
     expect(screen.getByRole('button', { name: /cancel scan/i })).toBeInTheDocument();
 
@@ -4194,7 +4195,9 @@ describe('ConnectionsSnapshotsScreen', () => {
     failPoll = false;
     await user.click(within(alert).getByRole('button', { name: /^retry$/i }));
     await waitFor(() => {
-      expect(within(alert).getByRole('button', { name: /retrying…/i })).toBeDisabled();
+      const retryingBtn = within(alert).getByRole('button', { name: /retrying…/i });
+      expect(retryingBtn).toHaveAttribute('aria-disabled', 'true');
+      expect(retryingBtn).toHaveAttribute('aria-busy', 'true');
     });
 
     act(() => {

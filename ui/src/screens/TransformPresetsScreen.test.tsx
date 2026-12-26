@@ -693,7 +693,7 @@ describe('TransformPresetsScreen', () => {
     await waitFor(() => {
       expect(capturedPatchBodies.length).toBeGreaterThan(0);
     });
-    const lastPatchBody = capturedPatchBodies[capturedPatchBodies.length - 1];
+    const lastPatchBody = capturedPatchBodies.at(-1);
     expect(lastPatchBody).toBeDefined();
     expect(lastPatchBody?.transform_params).toEqual({ max_days: 60 });
     expect(

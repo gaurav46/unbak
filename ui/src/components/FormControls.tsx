@@ -1,4 +1,13 @@
-import { useCallback, useId, useRef, type ComponentPropsWithRef, type ReactNode } from 'react';
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useId,
+  useMemo,
+  useRef,
+  type ComponentPropsWithRef,
+  type ReactNode,
+} from 'react';
 import { AlertCircle, Loader2, X } from 'lucide-react';
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 
@@ -212,7 +221,6 @@ export interface FormFieldProps {
   srOnlyLabel?: boolean;
   /** Optional helper text linked via `aria-describedby`. */
   hint?: ReactNode;
-  hintClassName?: string;
   /** Optional inline validation error linked via `aria-describedby` and rendered below the control. */
   error?: string | null;
   /** Live-region politeness for `FieldError` (`'alert'` for submit-time, `'polite'` for keystroke-time). */
@@ -233,7 +241,6 @@ export function FormField({
   labelClassName,
   srOnlyLabel = false,
   hint,
-  hintClassName,
   error,
   errorLive = 'alert',
   extraDescribedBy,
@@ -270,7 +277,7 @@ export function FormField({
       })}
       <FieldError id={errorId} error={error} live={errorLive} />
       {hint && (
-        <p id={hintId} className={cx('mt-1 text-[11px] text-slate-500', hintClassName)}>
+        <p id={hintId} className="mt-1 text-[11px] text-slate-500">
           {hint}
         </p>
       )}
@@ -310,17 +317,162 @@ export function focusFieldById(id: string): boolean {
   return false;
 }
 
+interface CheckboxGroupContextValue {
+  hasError: boolean;
+  errorId: string;
+  disabled: boolean;
+}
+
+const CheckboxGroupContext = createContext<CheckboxGroupContextValue | null>(null);
+
+export interface CheckboxGroupProps extends Omit<
+  ComponentPropsWithRef<'fieldset'>,
+  'aria-invalid'
+> {
+  /** Visible (or visually hidden when `srOnlyLegend` is true) legend for the checkbox group. */
+  legend: ReactNode;
+  legendClassName?: string;
+  srOnlyLegend?: boolean;
+  /** Optional content rendered after the legend and before the error slot when `errorPlacement="top"`. */
+  header?: ReactNode;
+  /** Optional inline validation error rendered via `FieldError` and propagated to enabled child `Checkbox` inputs. */
+  error?: string | null;
+  /** Optional explicit error element ID; defaults to a stable `useId()` value. */
+  errorId?: string;
+  /** Live-region politeness for `FieldError` (`'alert'` for submit-time, `'polite'` for keystroke-time). */
+  errorLive?: 'alert' | 'polite';
+  /** Where to render `FieldError` relative to `children`: `'bottom'` (default) or `'top'`. */
+  errorPlacement?: 'top' | 'bottom';
+  /** Optional classes applied to `FieldError`. */
+  errorClassName?: string;
+  children?: ReactNode;
+}
+
+/**
+ * Shared accessible checkbox-group wrapper that renders a native `<fieldset>` + `<legend>`
+ * (WCAG 2.2 H71) without setting disallowed `aria-invalid` on `<fieldset>` (SC 4.1.2).
+ * Active validation errors are rendered via `FieldError` and propagated through context to every
+ * enabled descendant `Checkbox` (`aria-invalid="true"` + merged `aria-describedby`), while keeping
+ * disabled checkboxes free of error attributes.
+ */
+export function CheckboxGroup({
+  legend,
+  legendClassName,
+  srOnlyLegend = false,
+  header,
+  error,
+  errorId,
+  errorLive = 'alert',
+  errorPlacement = 'bottom',
+  errorClassName,
+  disabled,
+  'aria-describedby': ariaDescribedBy,
+  className,
+  children,
+  ...props
+}: CheckboxGroupProps) {
+  const generatedId = useId();
+  const resolvedErrorId = errorId ?? `${generatedId}-error`;
+  const hasError = Boolean(error);
+
+  const describedByTokens: string[] = [];
+  if (ariaDescribedBy) {
+    describedByTokens.push(...ariaDescribedBy.trim().split(/\s+/).filter(Boolean));
+  }
+  if (hasError && !describedByTokens.includes(resolvedErrorId)) {
+    describedByTokens.push(resolvedErrorId);
+  }
+  const resolvedDescribedBy =
+    describedByTokens.length > 0 ? describedByTokens.join(' ') : undefined;
+
+  const contextValue = useMemo<CheckboxGroupContextValue>(
+    () => ({
+      hasError,
+      errorId: resolvedErrorId,
+      disabled: Boolean(disabled),
+    }),
+    [hasError, resolvedErrorId, disabled],
+  );
+
+  const errorNode = (
+    <FieldError id={resolvedErrorId} error={error} live={errorLive} className={errorClassName} />
+  );
+
+  return (
+    <CheckboxGroupContext.Provider value={contextValue}>
+      <fieldset
+        {...props}
+        disabled={disabled}
+        aria-describedby={resolvedDescribedBy}
+        className={className}
+      >
+        <legend className={srOnlyLegend ? 'sr-only' : legendClassName}>{legend}</legend>
+        {header}
+        {errorPlacement === 'top' && errorNode}
+        {children}
+        {errorPlacement === 'bottom' && errorNode}
+      </fieldset>
+    </CheckboxGroupContext.Provider>
+  );
+}
+
+/**
+ * Synchronously moves focus to the first enabled `<input type="checkbox">` inside a container
+ * (or element referenced by ID), skipping earlier non-checkbox controls such as preset buttons
+ * and disabled checkboxes.
+ */
+export function focusFirstCheckbox(target: ParentNode | string | null | undefined): boolean {
+  const container = typeof target === 'string' ? document.getElementById(target) : target;
+  if (!container) return false;
+  const checkboxes = container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]');
+  for (const checkbox of checkboxes) {
+    if (!checkbox.disabled && !checkbox.closest('fieldset[disabled]')) {
+      checkbox.focus();
+      return true;
+    }
+  }
+  return false;
+}
+
 export type CheckboxProps = Omit<ComponentPropsWithRef<'input'>, 'type'>;
 
 /**
  * Shared native checkbox that preserves `appearance: auto` and the global
  * `accent-color: var(--md-primary)` while applying the `--md-outline` border token.
+ * When rendered inside a `CheckboxGroup` with an active error, enabled checkboxes automatically
+ * receive `aria-invalid="true"` and merge the group's error ID into `aria-describedby`.
  */
-export function Checkbox({ className, ...props }: CheckboxProps) {
+export function Checkbox({
+  className,
+  disabled,
+  'aria-invalid': ariaInvalid,
+  'aria-describedby': ariaDescribedBy,
+  ...props
+}: CheckboxProps) {
+  const group = useContext(CheckboxGroupContext);
+  const isDisabled = Boolean(disabled || group?.disabled);
+  const applyGroupError = Boolean(group?.hasError && !isDisabled);
+
+  const resolvedAriaInvalid =
+    ariaInvalid !== undefined ? ariaInvalid : applyGroupError ? true : undefined;
+
+  const describedByTokens: string[] = [];
+  if (ariaDescribedBy) {
+    describedByTokens.push(...ariaDescribedBy.trim().split(/\s+/).filter(Boolean));
+  }
+  if (applyGroupError && group?.errorId && !describedByTokens.includes(group.errorId)) {
+    describedByTokens.push(group.errorId);
+  }
+  const resolvedAriaDescribedBy =
+    describedByTokens.length > 0 ? describedByTokens.join(' ') : undefined;
+
   return (
     <input
       {...props}
       type="checkbox"
+      disabled={disabled}
+      aria-invalid={resolvedAriaInvalid}
+      aria-describedby={resolvedAriaDescribedBy}
       className={cx('h-4 w-4 rounded border border-outline accent-primary', className)}
     />
   );
@@ -510,8 +662,9 @@ export interface ActionButtonProps extends ComponentPropsWithRef<'button'> {
   /** True while the mutation or async action triggered by this button is in flight. */
   pending?: boolean;
   /**
-   * When `true`, keeps the button focusable while `pending` (using `aria-disabled="true"`
+   * When `true` (default), keeps the button focusable while `pending` (using `aria-disabled="true"`
    * instead of native `disabled`) so activating the button does not drop keyboard focus.
+   * Pass `false` to opt into native `disabled` while pending.
    */
   preserveFocusWhenPending?: boolean;
   /** Replacement label shown alongside the spinner while `pending` is true. */
@@ -541,7 +694,7 @@ export function ActionButton({
   tone = 'primary',
   type = 'button',
   pending = false,
-  preserveFocusWhenPending = false,
+  preserveFocusWhenPending = true,
   pendingLabel,
   icon,
   disabled,

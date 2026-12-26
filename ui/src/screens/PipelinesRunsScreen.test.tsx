@@ -1324,7 +1324,7 @@ describe('PipelinesRunsScreen', () => {
       name: /starting run clinical-lowerenv-to-clickhouse/i,
     });
     expect(startingBtn).toHaveTextContent('Starting…');
-    expect(startingBtn).toBeDisabled();
+    expect(startingBtn).toHaveAttribute('aria-disabled', 'true');
     expect(startingBtn).toHaveAttribute('aria-busy', 'true');
     expect(within(claimsCard).getByRole('button', { name: /start run/i })).toBeEnabled();
     expect(within(claimsCard).getByRole('button', { name: /dry run/i })).toBeEnabled();
@@ -5784,10 +5784,10 @@ describe('PipelinesRunsScreen', () => {
     // Add a 3rd script.
     await user.click(within(form).getByRole('button', { name: /add script/i }));
     const nameInputs = within(form).getAllByLabelText(/script name/i);
-    const lastNameInput = nameInputs[nameInputs.length - 1]!;
+    const lastNameInput = nameInputs.at(-1)!;
     await user.type(lastNameInput, 'Analyze Partition Stats');
     const sqlInputs = within(form).getAllByLabelText(/sql statements/i);
-    const lastSqlInput = sqlInputs[sqlInputs.length - 1]!;
+    const lastSqlInput = sqlInputs.at(-1)!;
     await user.type(lastSqlInput, 'OPTIMIZE TABLE analytics.encounters FINAL;');
 
     await user.click(within(form).getByRole('button', { name: /save changes/i }));
@@ -5837,7 +5837,7 @@ describe('PipelinesRunsScreen', () => {
     expect(within(form).getByText('SQL statements are required.')).toBeInTheDocument();
 
     const nameInputs = within(form).getAllByLabelText(/script name/i);
-    expect(nameInputs[nameInputs.length - 1]).toHaveFocus();
+    expect(nameInputs.at(-1)).toHaveFocus();
   });
 
   it('blocks invalid post-job scripts in CreatePipelineForm and focuses the invalid timeout input', async () => {

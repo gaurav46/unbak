@@ -527,7 +527,9 @@ export function PolicyEditorScreen({
             onRetry={() => void policiesQuery.refetch()}
             isRetrying={policiesQuery.isFetching}
             loadingLabel="Loading policies…"
-            loadingClassName="p-4 text-xs"
+            loadingVariant="compact"
+            loadingCount={5}
+            loadingClassName="p-3"
             errorTitle="Unable to load policies."
             errorClassName="p-3"
             empty={
@@ -4113,7 +4115,9 @@ function PolicyVersionEditor({
             loadingLabel={
               snapshotsQuery.isLoading ? 'Loading snapshots…' : 'Loading catalog tables…'
             }
-            loadingClassName="p-4 text-xs"
+            loadingVariant="compact"
+            loadingCount={6}
+            loadingClassName="p-3"
             errorTitle={
               snapshotsQuery.error
                 ? 'Unable to load source snapshots.'

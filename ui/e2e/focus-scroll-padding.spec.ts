@@ -69,7 +69,7 @@ async function verifyReverseTabFocusNotObscured(page: Page, context: string) {
       const rect = el.getBoundingClientRect();
       return rect.width > 0 && rect.height > 0 && getComputedStyle(el).visibility !== 'hidden';
     });
-    const last = focusables[focusables.length - 1];
+    const last = focusables.at(-1);
     if (!last) return false;
     last.focus();
     return true;
@@ -274,7 +274,7 @@ test.describe('sticky header scroll-padding-top & WCAG 2.4.11/2.4.12 focus visib
             rect.width > 0 && rect.height > 0 && getComputedStyle(node).visibility !== 'hidden'
           );
         });
-        const last = focusables[focusables.length - 1];
+        const last = focusables.at(-1);
         if (!last) return false;
         last.focus();
         return true;

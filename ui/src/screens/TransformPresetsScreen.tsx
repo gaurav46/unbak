@@ -68,6 +68,7 @@ import {
   LeafTransformParamsEditor,
 } from '../components/LeafTransformParamsEditor';
 import { LiveStatusRegion, LoadingStatus } from '../components/LiveStatusRegion';
+import { SkeletonTableRows } from '../components/Skeleton';
 import { ModalDialog } from '../components/ModalDialog';
 import { PermissionGateNotice } from '../components/PermissionGateNotice';
 import type { PickerQueryStatus } from '../components/PickerQueryState';
@@ -1250,8 +1251,13 @@ export function TransformPresetsScreen({
           )}
 
           {presetsQuery.isLoading ? (
-            <div className="p-8">
-              <LoadingStatus>Loading transform presets…</LoadingStatus>
+            <div className="p-4">
+              <SkeletonTableRows
+                rows={6}
+                columns={5}
+                showHeader
+                label="Loading transform presets…"
+              />
             </div>
           ) : filteredPresets.length === 0 ? (
             <div className="p-8">

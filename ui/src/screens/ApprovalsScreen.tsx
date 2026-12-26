@@ -371,7 +371,8 @@ export function ApprovalsScreen({
         onRetry={() => void refetch()}
         isRetrying={isFetching}
         loadingLabel="Loading approval queue…"
-        loadingClassName="rounded-xl border border-slate-200 bg-white px-5 py-8"
+        loadingVariant="cards"
+        loadingCount={3}
         errorTitle="Unable to load approval queue."
         empty={
           <EmptyState

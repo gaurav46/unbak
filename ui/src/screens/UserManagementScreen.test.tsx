@@ -12,7 +12,11 @@ import { createInitialMockState, PERMISSION_CATALOG, toProfile } from '../mocks/
 import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
 import { RolesTab } from './user-management/RolesTab';
-import { ConcurrentUpdateBanner } from './user-management/shared';
+import {
+  ConcurrentUpdateBanner,
+  PendingOverridePrompt,
+  usePermissionOverrideDraft,
+} from './user-management/shared';
 import { UsersTab } from './user-management/UsersTab';
 
 async function openMoreMenu(user: ReturnType<typeof userEvent.setup>, card: HTMLElement) {
@@ -2552,5 +2556,339 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     await waitFor(() => {
       expect(within(elenaRow).getByRole('button', { name: /^resend$/i })).toBeEnabled();
     });
+  });
+
+  it('restores focus on PendingOverridePrompt Clear draft and Apply & save, preserves focus when pending, and wires submit buttons across user forms', async () => {
+    const user = userEvent.setup();
+
+    function PromptHarness({
+      withTarget,
+      keepMountedPending = false,
+    }: {
+      withTarget: boolean;
+      keepMountedPending?: boolean;
+    }) {
+      const [show, setShow] = useState(true);
+      const [pending, setPending] = useState(false);
+      const submitRef = useRef<HTMLButtonElement | null>(null);
+      const draft = usePermissionOverrideDraft('grant');
+      return (
+        <LiveAnnouncerProvider>
+          <main id="main-content" tabIndex={-1}>
+            {show && (
+              <PendingOverridePrompt
+                draft={{ ...draft, reason: 'Quarterly audit', hasPendingDraft: true }}
+                canApply={true}
+                pending={pending}
+                onApplyAndSave={() => {
+                  if (keepMountedPending) {
+                    setPending(true);
+                  } else {
+                    setShow(false);
+                  }
+                }}
+                onClearDraft={() => setShow(false)}
+                restoreFocusTo={withTarget ? submitRef : undefined}
+              />
+            )}
+            <button ref={submitRef} type="submit">
+              Submit form
+            </button>
+          </main>
+        </LiveAnnouncerProvider>
+      );
+    }
+
+    // 1. Standalone: Clear draft restores focus to restoreFocusTo.
+    const clearView = render(<PromptHarness withTarget={true} />);
+    const clearBtn = screen.getByRole('button', { name: /clear draft/i });
+    clearBtn.focus();
+    await user.keyboard('{Enter}');
+    expect(screen.queryByText(/uncommitted permission override/i)).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /submit form/i })).toHaveFocus();
+    clearView.unmount();
+
+    // 2. Standalone: Apply & save restores focus to restoreFocusTo.
+    const applyView = render(<PromptHarness withTarget={true} />);
+    const applyBtn = screen.getByRole('button', { name: /apply & save/i });
+    applyBtn.focus();
+    await user.keyboard('{Enter}');
+    expect(screen.queryByText(/uncommitted permission override/i)).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /submit form/i })).toHaveFocus();
+    applyView.unmount();
+
+    // 3. Standalone: Apply & save preserves focus while pending via aria-disabled.
+    const pendingView = render(<PromptHarness withTarget={true} keepMountedPending={true} />);
+    const pendingApplyBtn = screen.getByRole('button', { name: /apply & save/i });
+    pendingApplyBtn.focus();
+    await user.keyboard('{Enter}');
+    expect(pendingApplyBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(pendingApplyBtn).toHaveAttribute('aria-busy', 'true');
+    expect(pendingApplyBtn).toBeEnabled();
+    expect(pendingApplyBtn).toHaveFocus();
+    pendingView.unmount();
+
+    // 4. Standalone: falls back to #main-content when restoreFocusTo is omitted.
+    const fallbackView = render(<PromptHarness withTarget={false} />);
+    const fallbackClearBtn = screen.getByRole('button', { name: /clear draft/i });
+    fallbackClearBtn.focus();
+    await user.keyboard('{Enter}');
+    expect(document.getElementById('main-content')).toHaveFocus();
+    fallbackView.unmount();
+
+    // 5. Wired in InviteUserForm, CreateUserForm, and EditUserAccessPanel.
+    renderAppAs('casey.admin', 'users');
+    expect(await screen.findByText('Casey Morales')).toBeInTheDocument();
+
+    // InviteUserForm
+    await user.click(screen.getByRole('button', { name: /invite user/i }));
+    const inviteForm = screen.getByRole('form', { name: /invite user/i });
+    const inviteReason = within(inviteForm).getByLabelText(/invite override reason/i);
+    await user.click(inviteReason);
+    await user.paste('Invite audit override');
+    const inviteSubmitBtn = within(inviteForm).getByRole('button', {
+      name: /send invitation|create invite link/i,
+    });
+    await user.click(inviteSubmitBtn);
+    const inviteClearDraft = await within(inviteForm).findByRole('button', {
+      name: /clear draft/i,
+    });
+    inviteClearDraft.focus();
+    await user.keyboard('{Enter}');
+    expect(
+      within(inviteForm).queryByText(/uncommitted permission override/i),
+    ).not.toBeInTheDocument();
+    expect(inviteSubmitBtn).toHaveFocus();
+    await user.click(within(inviteForm).getByRole('button', { name: /^cancel$/i }));
+
+    // CreateUserForm
+    await user.click(screen.getByRole('button', { name: /create manually/i }));
+    const createForm = screen.getByRole('form', { name: /create user/i });
+    const createReason = within(createForm).getByLabelText(/override reason/i);
+    await user.click(createReason);
+    await user.paste('Create audit override');
+    const createSubmitBtn = within(createForm).getByRole('button', { name: /^create user$/i });
+    await user.click(createSubmitBtn);
+    const createClearDraft = await within(createForm).findByRole('button', {
+      name: /clear draft/i,
+    });
+    createClearDraft.focus();
+    await user.keyboard('{Enter}');
+    expect(
+      within(createForm).queryByText(/uncommitted permission override/i),
+    ).not.toBeInTheDocument();
+    expect(createSubmitBtn).toHaveFocus();
+    await user.click(within(createForm).getByRole('button', { name: /^cancel$/i }));
+
+    // EditUserAccessPanel
+    const alexCard = screen.getByRole('article', { name: /user alex\.steward/i });
+    await user.click(within(alexCard).getByRole('button', { name: /edit access/i }));
+    const editForm = within(alexCard).getByRole('form', {
+      name: /edit access for alex\.steward/i,
+    });
+    const editReason = within(editForm).getByLabelText(/edit override reason/i);
+    await user.click(editReason);
+    await user.paste('Edit audit override');
+    const editSubmitBtn = within(editForm).getByRole('button', { name: /save user access/i });
+    await user.click(editSubmitBtn);
+    const editClearDraft = await within(editForm).findByRole('button', { name: /clear draft/i });
+    editClearDraft.focus();
+    await user.keyboard('{Enter}');
+    expect(
+      within(editForm).queryByText(/uncommitted permission override/i),
+    ).not.toBeInTheDocument();
+    expect(editSubmitBtn).toHaveFocus();
+  });
+
+  it('restores focus to display name input when activating Discard edits in RolePermissionEditor', async () => {
+    const user = userEvent.setup();
+    const roleState = createInitialMockState();
+    server.use(http.get(`${API_BASE}/roles`, () => HttpResponse.json(roleState.roles)));
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    render(
+      <LiveAnnouncerProvider>
+        <QueryClientProvider client={queryClient}>
+          <main id="main-content" tabIndex={-1}>
+            <RolesTab permissions={PERMISSION_CATALOG} />
+          </main>
+        </QueryClientProvider>
+      </LiveAnnouncerProvider>,
+    );
+
+    await user.click(await screen.findByRole('button', { name: /data steward/i }));
+    const roleForm = screen.getByRole('form', { name: /edit role data_steward/i });
+    const displayNameInput = within(roleForm).getByLabelText(/display name/i);
+    await user.click(displayNameInput);
+    await user.paste(' Draft');
+
+    const discardBtn = within(roleForm).getByRole('button', { name: /discard edits/i });
+    discardBtn.focus();
+    await user.keyboard('{Enter}');
+
+    expect(
+      within(roleForm).queryByRole('button', { name: /discard edits/i }),
+    ).not.toBeInTheDocument();
+    expect(displayNameInput).toHaveFocus();
+  });
+
+  it('preserves focus on role filter Retry while fetching and moves focus to the role filter select on recovery', async () => {
+    const user = userEvent.setup();
+    const initialState = createInitialMockState();
+    const currentUsers: UserProfile[] = initialState.users.map((u) => toProfile(u, initialState));
+    const adminUser = currentUsers.find((u) => u.username === 'casey.admin')!;
+
+    let rolesMode: 'fail' | 'defer-fail' | 'defer-succeed' = 'fail';
+    const deferred: { resolve: (() => void) | null } = { resolve: null };
+
+    server.use(
+      http.get(`${API_BASE}/users`, () => HttpResponse.json(currentUsers)),
+      http.get(`${API_BASE}/users/invitations`, () =>
+        HttpResponse.json({ invitations: [], smtp_configured: false }),
+      ),
+      http.get(`${API_BASE}/roles`, async () => {
+        if (rolesMode === 'fail') {
+          return HttpResponse.json({ error: 'roles unavailable' }, { status: 500 });
+        }
+        await new Promise<void>((resolve) => {
+          deferred.resolve = resolve;
+        });
+        if (rolesMode === 'defer-fail') {
+          return HttpResponse.json({ error: 'roles still unavailable' }, { status: 500 });
+        }
+        return HttpResponse.json(initialState.roles);
+      }),
+    );
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <LiveAnnouncerProvider>
+        <QueryClientProvider client={queryClient}>
+          <main id="main-content" tabIndex={-1}>
+            <UsersTab
+              currentUserId={adminUser.id}
+              callerPermissions={adminUser.permissions}
+              permissions={PERMISSION_CATALOG}
+            />
+          </main>
+        </QueryClientProvider>
+      </LiveAnnouncerProvider>,
+    );
+
+    const errorControls = await screen.findByTestId('role-filter-error-controls');
+    const roleFilter = screen.getByRole('combobox', { name: /filter by role/i });
+    expect(roleFilter).toBeDisabled();
+
+    // 1. Retry that fails again keeps focus on Retry while fetching and after failure.
+    rolesMode = 'defer-fail';
+    const retryBtn = within(errorControls).getByRole('button', { name: /^retry$/i });
+    retryBtn.focus();
+    await user.keyboard('{Enter}');
+
+    const retryingBtn = await within(errorControls).findByRole('button', { name: /retrying/i });
+    expect(retryingBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(retryingBtn).toHaveAttribute('aria-busy', 'true');
+    expect(retryingBtn).toBeEnabled();
+    expect(retryingBtn).toHaveFocus();
+
+    deferred.resolve?.();
+    await waitFor(() => {
+      expect(within(errorControls).getByRole('button', { name: /^retry$/i })).not.toHaveAttribute(
+        'aria-disabled',
+      );
+    });
+    expect(within(errorControls).getByRole('button', { name: /^retry$/i })).toHaveFocus();
+
+    // 2. Retry that succeeds keeps focus while fetching, then restores focus to the role filter select.
+    rolesMode = 'defer-succeed';
+    await user.keyboard('{Enter}');
+
+    const retryingBtn2 = await within(errorControls).findByRole('button', { name: /retrying/i });
+    expect(retryingBtn2).toHaveAttribute('aria-disabled', 'true');
+    expect(retryingBtn2).toHaveAttribute('aria-busy', 'true');
+    expect(retryingBtn2).toHaveFocus();
+
+    deferred.resolve?.();
+    await waitFor(() => {
+      expect(screen.queryByTestId('role-filter-error-controls')).not.toBeInTheDocument();
+    });
+    expect(roleFilter).toBeEnabled();
+    expect(roleFilter).toHaveFocus();
+
+  it('CreateUserForm and EditUserAccessPanel omit fieldset aria-invalid, focus the first enabled role checkbox, and bind aria-invalid/aria-describedby only on enabled checkboxes', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'users');
+
+    await screen.findByText('Casey Morales');
+
+    // 1. CreateUserForm with zero roles selected.
+    await user.click(screen.getByRole('button', { name: /create manually/i }));
+    const createForm = screen.getByRole('form', { name: /create user/i });
+    await user.type(within(createForm).getByLabelText(/^username$/i), 'roleless.user');
+    await user.type(within(createForm).getByLabelText(/display name/i), 'Roleless User');
+    await user.type(within(createForm).getByLabelText(/initial password/i), 'StrongPass123!');
+
+    const createRolesGroup = within(createForm).getByRole('group', { name: /assign roles/i });
+    const createViewer = within(createRolesGroup).getByRole('checkbox', { name: /viewer/i });
+    expect(createViewer).toBeChecked();
+    await user.click(createViewer);
+    await user.click(within(createForm).getByRole('button', { name: /^create user$/i }));
+
+    const createAlert = within(createRolesGroup).getByRole('alert');
+    expect(createAlert).toHaveAttribute('id', 'create-user-roles-error');
+    expect(createAlert).toHaveTextContent(/select at least one role/i);
+    expect(createRolesGroup).not.toHaveAttribute('aria-invalid');
+    expect(createRolesGroup).toHaveAttribute('aria-describedby', 'create-user-roles-error');
+
+    const createBoxes = within(createRolesGroup).getAllByRole('checkbox');
+    const createEnabled = createBoxes.filter((cb) => !cb.hasAttribute('disabled'));
+    const createDisabled = createBoxes.filter((cb) => cb.hasAttribute('disabled'));
+    expect(createEnabled.length).toBeGreaterThan(0);
+    expect(createEnabled[0]).toHaveFocus();
+    for (const cb of createEnabled) {
+      expect(cb).toHaveAttribute('aria-invalid', 'true');
+      expect(cb).toHaveAttribute('aria-describedby', 'create-user-roles-error');
+    }
+    for (const cb of createDisabled) {
+      expect(cb).not.toHaveAttribute('aria-invalid');
+      expect(cb).not.toHaveAttribute('aria-describedby');
+    }
+
+    // Close Create form before editing an existing user.
+    await user.click(within(createForm).getByRole('button', { name: /^cancel$/i }));
+
+    // 2. EditUserAccessPanel on casey.admin (self-edit has disabled Approver checkbox due to SoD).
+    const caseyCard = screen.getByRole('article', { name: /user casey\.admin/i });
+    await user.click(within(caseyCard).getByRole('button', { name: /edit access/i }));
+    const editForm = screen.getByRole('form', { name: /edit access for casey\.admin/i });
+    const editRolesGroup = within(editForm).getByRole('group', { name: /assigned roles/i });
+
+    const editBoxes = within(editRolesGroup).getAllByRole('checkbox');
+    for (const cb of editBoxes) {
+      if ((cb as HTMLInputElement).checked) {
+        await user.click(cb);
+      }
+    }
+    await user.click(within(editForm).getByRole('button', { name: /save user access/i }));
+
+    const editAlert = within(editRolesGroup).getByRole('alert');
+    expect(editAlert).toHaveTextContent(/user must retain at least one role/i);
+    expect(editAlert.id).toMatch(/^edit-roles-error-/);
+    expect(editRolesGroup).not.toHaveAttribute('aria-invalid');
+    expect(editRolesGroup).toHaveAttribute('aria-describedby', editAlert.id);
+
+    const editEnabled = editBoxes.filter((cb) => !cb.hasAttribute('disabled'));
+    const editDisabled = editBoxes.filter((cb) => cb.hasAttribute('disabled'));
+    expect(editEnabled.length).toBeGreaterThan(0);
+    expect(editDisabled.length).toBeGreaterThan(0);
+    expect(editEnabled[0]).toHaveFocus();
+    for (const cb of editEnabled) {
+      expect(cb).toHaveAttribute('aria-invalid', 'true');
+      expect(cb).toHaveAttribute('aria-describedby', editAlert.id);
+    }
+    for (const cb of editDisabled) {
+      expect(cb).not.toHaveAttribute('aria-invalid');
+      expect(cb).not.toHaveAttribute('aria-describedby');
+    }
   });
 });

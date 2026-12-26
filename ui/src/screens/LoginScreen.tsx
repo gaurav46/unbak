@@ -165,6 +165,7 @@ export function LoginScreen({
 
   return (
     <main
+      id="main-content"
       ref={mainRef}
       tabIndex={-1}
       className="focus-ring-visible relative min-h-screen bg-surface flex items-center justify-center px-4 py-16"
@@ -261,6 +262,7 @@ export function LoginScreen({
                 fallback="Cannot reach unbak-server to verify workspace email configuration."
                 onRetry={() => void resetStatusQuery.refetch()}
                 isRetrying={resetStatusQuery.isFetching}
+                returnFocusRef={resetHeadingRef}
                 compact
               />
             ) : resetStatusQuery.data && !resetStatusQuery.data.smtp_configured ? (

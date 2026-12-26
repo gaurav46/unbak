@@ -319,7 +319,7 @@ function capitalize(text: string): string {
 
 function joinActions(actions: readonly string[]): string {
   if (actions.length <= 1) return actions.join('');
-  return `${actions.slice(0, -1).join(', ')} and ${actions[actions.length - 1]}`;
+  return `${actions.slice(0, -1).join(', ')} and ${actions.at(-1)}`;
 }
 
 /**
@@ -1447,6 +1447,8 @@ export function PipelinesRunsScreen({
           onRetry={() => void filteredPipelinesQuery.refetch()}
           isRetrying={filteredPipelinesQuery.isFetching}
           loadingLabel="Loading pipelines…"
+          loadingVariant="cards"
+          loadingCount={4}
           errorTitle="Unable to load pipelines."
           empty={
             hasPipelineFilters ? (
@@ -2309,6 +2311,8 @@ export function PipelinesRunsScreen({
             onRetry={() => void runsQuery.refetch()}
             isRetrying={runsQuery.isFetching}
             loadingLabel="Loading runs…"
+            loadingVariant="table"
+            loadingCount={5}
             errorTitle="Unable to load runs."
             empty={
               <EmptyState
@@ -3957,7 +3961,7 @@ function ClonePipelineModal({
   );
   const [scheduleRows, setScheduleRows] = useState<ScheduleRowDraft[]>(() => initialScheduleRows);
   const [expandedScheduleKey, setExpandedScheduleKey] = useState<string | null>(
-    () => initialScheduleRows[initialScheduleRows.length - 1]?.key ?? null,
+    () => initialScheduleRows.at(-1)?.key ?? null,
   );
   const initialSerializedSchedules = useMemo(
     () => serializeScheduleRows(evaluateScheduleRows(initialScheduleRows).rowEvaluations),
@@ -4064,7 +4068,7 @@ function ClonePipelineModal({
     const next = scheduleRows.filter((row) => row.key !== key);
     setScheduleRows(next);
     if (expandedScheduleKey === key) {
-      setExpandedScheduleKey(next[next.length - 1]?.key ?? null);
+      setExpandedScheduleKey(next.at(-1)?.key ?? null);
     }
     setError(null);
   };
@@ -4465,7 +4469,7 @@ function EditPipelineForm({
   );
   const [scheduleRows, setScheduleRows] = useState<ScheduleRowDraft[]>(() => initialScheduleRows);
   const [expandedScheduleKey, setExpandedScheduleKey] = useState<string | null>(
-    () => initialScheduleRows[initialScheduleRows.length - 1]?.key ?? null,
+    () => initialScheduleRows.at(-1)?.key ?? null,
   );
   const [confirmClearSchedules, setConfirmClearSchedules] = useState(false);
   const initialSerializedSchedules = useMemo(
@@ -4578,7 +4582,7 @@ function EditPipelineForm({
     const next = scheduleRows.filter((row) => row.key !== key);
     setScheduleRows(next);
     if (expandedScheduleKey === key) {
-      setExpandedScheduleKey(next[next.length - 1]?.key ?? null);
+      setExpandedScheduleKey(next.at(-1)?.key ?? null);
     }
     if (evaluateScheduleRows(next).activeConfigurationCount > 0) {
       setConfirmClearSchedules(false);
@@ -5438,7 +5442,7 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
   const [rows, setRows] = useState<ScheduleRowDraft[]>(() => buildInitialScheduleRows(pipeline));
   const [expandedKey, setExpandedKey] = useState<string | null>(() => {
     const initial = buildInitialScheduleRows(pipeline);
-    return initial[initial.length - 1]?.key ?? null;
+    return initial.at(-1)?.key ?? null;
   });
   const [warnCountInput, setWarnCountInput] = useState(
     String(pipeline.failure_warning_count ?? 20),
@@ -5615,7 +5619,7 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
     const next = rows.filter((row) => row.key !== key);
     setRows(next);
     if (expandedKey === key) {
-      setExpandedKey(next[next.length - 1]?.key ?? null);
+      setExpandedKey(next.at(-1)?.key ?? null);
     }
     setError(null);
   };
@@ -8322,7 +8326,9 @@ function RunDetail({
             onRetry={() => void reportQuery.refetch()}
             isRetrying={reportQuery.isFetching}
             loadingLabel="Loading compliance report…"
-            loadingClassName="py-2 text-xs"
+            loadingVariant="compact"
+            loadingCount={3}
+            loadingClassName="py-2"
             errorTitle="Unable to load compliance report."
             empty={
               <EmptyState
@@ -8444,7 +8450,9 @@ function RunDetail({
             onRetry={() => void lineageQuery.refetch()}
             isRetrying={lineageQuery.isFetching}
             loadingLabel="Loading column lineage…"
-            loadingClassName="py-2 text-xs"
+            loadingVariant="compact"
+            loadingCount={3}
+            loadingClassName="py-2"
             errorTitle="Unable to load column lineage."
             empty={
               <EmptyState

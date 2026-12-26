@@ -459,14 +459,14 @@ describe('Pipeline tags and multi-tag filtering', () => {
     while (getEditButtons().length > 0) {
       const remaining = getEditButtons().length;
       const deleteBtns = within(modal).getAllByRole('button', { name: /^delete tag /i });
-      await user.click(deleteBtns[deleteBtns.length - 1]!);
+      await user.click(deleteBtns.at(-1)!);
       await user.click(within(modal).getByRole('button', { name: /^delete$/i }));
       await waitFor(() => {
         expect(getEditButtons()).toHaveLength(remaining - 1);
       });
       if (remaining - 1 > 0) {
         const nextEdits = getEditButtons();
-        expect(document.activeElement).toBe(nextEdits[nextEdits.length - 1]);
+        expect(document.activeElement).toBe(nextEdits.at(-1));
       } else {
         expect(document.activeElement).toBe(within(modal).getByLabelText(/new tag name/i));
       }

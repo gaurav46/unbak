@@ -169,13 +169,11 @@ export function computePipelineTagUsageCounts(
 export function PipelineTagPill({
   tag,
   onRemove,
-  removeLabel,
   removeButtonRef,
   className = '',
 }: {
   tag: PipelineTag;
   onRemove?: () => void;
-  removeLabel?: string;
   removeButtonRef?: Ref<HTMLButtonElement>;
   className?: string;
 }) {
@@ -193,7 +191,7 @@ export function PipelineTagPill({
           ref={removeButtonRef}
           type="button"
           onClick={onRemove}
-          aria-label={removeLabel ?? `Remove tag ${tag.name}`}
+          aria-label={`Remove tag ${tag.name}`}
           className="inline-flex min-h-6 min-w-6 items-center justify-center rounded-full hover:bg-slate-900/10 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-indigo-600"
         >
           <X className="h-3 w-3" aria-hidden="true" />
