@@ -1,4 +1,4 @@
-import { screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { setRunPollIntervalMs } from '../api/hooks';
@@ -153,5 +153,99 @@ describe('Pipeline tags and multi-tag filtering', () => {
       ).not.toBeInTheDocument();
     });
     expect(screen.getByRole('heading', { name: 'claims-to-iceberg-lake' })).toBeInTheDocument();
+  });
+
+  it('focuses search on open and dismisses PipelineTagsFilterPopover on Escape, outside mousedown, and outside focusin', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'pipelines');
+
+    const heading = await screen.findByRole('heading', {
+      name: 'clinical-lowerenv-to-clickhouse',
+    });
+
+    const trigger = screen.getByTestId('pipeline-tags-filter-trigger');
+    await user.click(trigger);
+
+    const popover = screen.getByTestId('pipeline-tags-filter-popover');
+    expect(within(popover).getByRole('searchbox', { name: /search tags/i })).toHaveFocus();
+
+    // Escape closes popover and restores focus to trigger
+    await user.keyboard('{Escape}');
+    expect(screen.queryByTestId('pipeline-tags-filter-popover')).not.toBeInTheDocument();
+    expect(trigger).toHaveFocus();
+
+    // Re-open: inside mousedown keeps popover open, outside mousedown dismisses
+    await user.click(trigger);
+    const reopened = screen.getByTestId('pipeline-tags-filter-popover');
+    fireEvent.mouseDown(within(reopened).getByRole('searchbox', { name: /search tags/i }));
+    expect(screen.getByTestId('pipeline-tags-filter-popover')).toBeInTheDocument();
+
+    fireEvent.mouseDown(heading);
+    expect(screen.queryByTestId('pipeline-tags-filter-popover')).not.toBeInTheDocument();
+
+    // Re-open: inside focusin keeps popover open, outside focusin dismisses
+    await user.click(trigger);
+    const focusedPopover = screen.getByTestId('pipeline-tags-filter-popover');
+    act(() => {
+      within(focusedPopover)
+        .getByRole('button', { name: /manage tags/i })
+        .focus();
+    });
+    expect(screen.getByTestId('pipeline-tags-filter-popover')).toBeInTheDocument();
+
+    act(() => {
+      screen.getByTestId(`pipeline-add-tag-${PIPELINE_CLINICAL}`).focus();
+    });
+    expect(screen.queryByTestId('pipeline-tags-filter-popover')).not.toBeInTheDocument();
+  });
+
+  it('focuses search on open and dismisses InlinePipelineTagPicker on Escape, outside mousedown, and outside focusin', async () => {
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+
+    const heading = await screen.findByRole('heading', {
+      name: 'clinical-lowerenv-to-clickhouse',
+    });
+
+    const trigger = screen.getByTestId(`pipeline-add-tag-${PIPELINE_CLINICAL}`);
+    await user.click(trigger);
+
+    const picker = screen.getByTestId(`pipeline-tag-picker-${PIPELINE_CLINICAL}`);
+    expect(within(picker).getByRole('searchbox')).toHaveFocus();
+
+    // Escape closes picker and restores focus to trigger
+    await user.keyboard('{Escape}');
+    expect(
+      screen.queryByTestId(`pipeline-tag-picker-${PIPELINE_CLINICAL}`),
+    ).not.toBeInTheDocument();
+    expect(trigger).toHaveFocus();
+
+    // Re-open: inside mousedown keeps picker open, outside mousedown dismisses
+    await user.click(trigger);
+    const reopened = screen.getByTestId(`pipeline-tag-picker-${PIPELINE_CLINICAL}`);
+    fireEvent.mouseDown(within(reopened).getByRole('searchbox'));
+    expect(screen.getByTestId(`pipeline-tag-picker-${PIPELINE_CLINICAL}`)).toBeInTheDocument();
+
+    fireEvent.mouseDown(heading);
+    expect(
+      screen.queryByTestId(`pipeline-tag-picker-${PIPELINE_CLINICAL}`),
+    ).not.toBeInTheDocument();
+
+    // Re-open: inside focusin keeps picker open, outside focusin dismisses
+    await user.click(trigger);
+    const focusedPicker = screen.getByTestId(`pipeline-tag-picker-${PIPELINE_CLINICAL}`);
+    act(() => {
+      within(focusedPicker)
+        .getByRole('button', { name: /manage tags/i })
+        .focus();
+    });
+    expect(screen.getByTestId(`pipeline-tag-picker-${PIPELINE_CLINICAL}`)).toBeInTheDocument();
+
+    act(() => {
+      screen.getByTestId('pipeline-tags-filter-trigger').focus();
+    });
+    expect(
+      screen.queryByTestId(`pipeline-tag-picker-${PIPELINE_CLINICAL}`),
+    ).not.toBeInTheDocument();
   });
 });

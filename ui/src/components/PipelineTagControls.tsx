@@ -1,8 +1,9 @@
-import { useEffect, useId, useMemo, useRef, useState, type SubmitEvent } from 'react';
+import { useId, useMemo, useRef, useState, type SubmitEvent } from 'react';
 import { Check, ChevronDown, Pencil, Plus, Search, Settings2, Tag, Trash2, X } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import { useCreatePipelineTag, useDeletePipelineTag, useUpdatePipelineTag } from '../api/hooks';
 import type { Pipeline, PipelineTag, PipelineTagColor } from '../api/types';
+import { useDismissiblePopover } from '../lib/useDismissiblePopover';
 import { ActionButton, FormErrorSummary, OutlinedButton, TextInput } from './FormControls';
 import { ModalDialog } from './ModalDialog';
 
@@ -188,29 +189,15 @@ export function PipelineTagsFilterPopover({
     return tags.filter((tag) => tag.name.toLowerCase().includes(q));
   }, [tags, search]);
 
-  useEffect(() => {
-    if (!open) return;
-    searchInputRef.current?.focus();
-
-    const handlePointerDown = (event: MouseEvent) => {
-      if (containerRef.current && !containerRef.current.contains(event.target as Node)) {
-        setOpen(false);
-      }
-    };
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        event.stopPropagation();
-        setOpen(false);
-        triggerRef.current?.focus();
-      }
-    };
-    document.addEventListener('mousedown', handlePointerDown);
-    document.addEventListener('keydown', handleKeyDown);
-    return () => {
-      document.removeEventListener('mousedown', handlePointerDown);
-      document.removeEventListener('keydown', handleKeyDown);
-    };
-  }, [open]);
+  useDismissiblePopover({
+    open,
+    onDismiss: () => setOpen(false),
+    containerRef,
+    triggerRef,
+    onOpenFocus: () => {
+      searchInputRef.current?.focus();
+    },
+  });
 
   const activeCount = selectedTagIds.length;
 
@@ -398,29 +385,15 @@ export function InlinePipelineTagPicker({
     trimmedSearch.length <= MAX_PIPELINE_TAG_NAME_LEN &&
     !exactMatchExists;
 
-  useEffect(() => {
-    if (!open) return;
-    searchInputRef.current?.focus();
-
-    const handlePointerDown = (event: MouseEvent) => {
-      if (containerRef.current && !containerRef.current.contains(event.target as Node)) {
-        setOpen(false);
-      }
-    };
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        event.stopPropagation();
-        setOpen(false);
-        triggerRef.current?.focus();
-      }
-    };
-    document.addEventListener('mousedown', handlePointerDown);
-    document.addEventListener('keydown', handleKeyDown);
-    return () => {
-      document.removeEventListener('mousedown', handlePointerDown);
-      document.removeEventListener('keydown', handleKeyDown);
-    };
-  }, [open]);
+  useDismissiblePopover({
+    open,
+    onDismiss: () => setOpen(false),
+    containerRef,
+    triggerRef,
+    onOpenFocus: () => {
+      searchInputRef.current?.focus();
+    },
+  });
 
   const handleToggle = async (tagId: string) => {
     setPickerError(null);
