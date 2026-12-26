@@ -27,12 +27,14 @@ use arrow_array::builder::{
     LargeBinaryBuilder, LargeStringBuilder, StringBuilder, Time64NanosecondBuilder,
     TimestampMicrosecondBuilder, TimestampNanosecondBuilder, UInt8Builder,
 };
+#[cfg(any(test, feature = "test-support"))]
 use arrow_array::{
-    Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array, FixedSizeBinaryArray,
+    Array, BinaryArray, BooleanArray, Date32Array, Decimal128Array, FixedSizeBinaryArray,
     Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, LargeBinaryArray,
-    LargeStringArray, RecordBatch, StringArray, Time64NanosecondArray, TimestampMicrosecondArray,
+    LargeStringArray, StringArray, Time64NanosecondArray, TimestampMicrosecondArray,
     TimestampNanosecondArray, UInt8Array,
 };
+use arrow_array::{ArrayRef, RecordBatch};
 use arrow_schema::SchemaRef;
 use tokio_util::sync::CancellationToken;
 #[cfg(test)]
@@ -817,10 +819,12 @@ impl PgCopyStreamDecoder {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn encode_copy_binary_header(out: &mut Vec<u8>) {
     write_pgcopy_header(out);
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn encode_copy_binary_tuples(batch: &RecordBatch, out: &mut Vec<u8>) -> PgResult<()> {
     let schema = batch.schema();
     let col_count =
@@ -845,6 +849,7 @@ pub(crate) fn encode_copy_binary_tuples(batch: &RecordBatch, out: &mut Vec<u8>) 
     Ok(())
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn encode_copy_binary_trailer(out: &mut Vec<u8>) {
     out.extend_from_slice(&(-1_i16).to_be_bytes());
 }
@@ -853,6 +858,7 @@ pub(crate) fn encode_copy_binary_trailer(out: &mut Vec<u8>) {
 ///
 /// # Errors
 /// Returns [`PgSourceError`] if any column has an unsupported Arrow type or out-of-range value.
+#[cfg(any(test, feature = "test-support"))]
 pub fn encode_copy_binary_batch(batch: &RecordBatch) -> PgResult<Vec<u8>> {
     encode_copy_binary(std::slice::from_ref(batch))
 }
@@ -863,6 +869,7 @@ pub fn encode_copy_binary_batch(batch: &RecordBatch) -> PgResult<Vec<u8>> {
 /// # Errors
 /// Returns [`PgSourceError`] if batches have mismatched schemas, unsupported Arrow types, or
 /// out-of-range values.
+#[cfg(any(test, feature = "test-support"))]
 pub fn encode_copy_binary(batches: &[RecordBatch]) -> PgResult<Vec<u8>> {
     let mut out = Vec::with_capacity(PGCOPY_HEADER_LEN + 2);
     write_pgcopy_header(&mut out);
@@ -1070,6 +1077,7 @@ fn decode_pg_numeric_with_max(
 ///
 /// # Errors
 /// Returns [`PgSourceError::MalformedField`] if `scale < 0` or `scale > 38`.
+#[cfg(any(test, feature = "test-support"))]
 pub fn encode_pg_numeric(value: i128, scale: i8) -> PgResult<Vec<u8>> {
     if !(0..=38).contains(&scale) {
         return Err(PgSourceError::MalformedField {
@@ -1248,6 +1256,7 @@ fn parse_numeric_header(
     Ok((ndigits, weight, is_negative))
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn parse_four_ascii_digits(chunk: [u8; 4]) -> u16 {
     let d0 = u16::from(chunk[0].saturating_sub(b'0'));
     let d1 = u16::from(chunk[1].saturating_sub(b'0'));
@@ -1263,6 +1272,7 @@ fn max_decimal128_magnitude(precision: u8) -> Option<u128> {
     Some(POW10_U128[usize::from(precision)] - 1)
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn write_pgcopy_header(out: &mut Vec<u8>) {
     out.extend_from_slice(PGCOPY_SIGNATURE);
     out.extend_from_slice(&0_u32.to_be_bytes()); // flags = 0 (no critical flags)
@@ -1932,6 +1942,7 @@ fn make_builder(
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 #[expect(clippy::too_many_lines)]
 fn encode_cell(
     out: &mut Vec<u8>,
@@ -2125,6 +2136,7 @@ fn encode_cell(
     Ok(())
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn write_field(out: &mut Vec<u8>, payload: &[u8], offset: usize) -> PgResult<()> {
     let len = i32::try_from(payload.len()).map_err(|_| PgSourceError::LimitExceeded {
         offset,
