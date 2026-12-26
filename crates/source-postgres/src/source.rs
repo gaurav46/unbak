@@ -1,5 +1,6 @@
 //! Partition-aware [`unbak_core::Source`] implementation for PostgreSQL (`PostgresSource`),
-//! pluggable [`PostgresBackend`] driver hook, and deterministic [`InMemoryPostgresBackend`].
+//! pluggable [`PostgresBackend`] driver hook, and deterministic `InMemoryPostgresBackend` (under
+//! the `test-support` feature).
 //!
 //! # Architecture (Goal G5)
 //!
@@ -15,13 +16,20 @@
 
 use std::collections::BTreeMap;
 use std::pin::Pin;
+use std::sync::Arc;
+#[cfg(any(test, feature = "test-support"))]
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use arrow_array::RecordBatch;
+#[cfg(any(test, feature = "test-support"))]
 use arrow_array::builder::BooleanBuilder;
-use arrow_array::{Array, BooleanArray, Int16Array, Int32Array, Int64Array, RecordBatch};
+#[cfg(any(test, feature = "test-support"))]
+use arrow_array::{Array, BooleanArray, Int16Array, Int32Array, Int64Array};
+#[cfg(any(test, feature = "test-support"))]
 use arrow_schema::DataType;
+#[cfg(any(test, feature = "test-support"))]
 use arrow_select::filter::filter_record_batch;
 use async_trait::async_trait;
 use futures::{Stream, StreamExt, stream};
@@ -39,14 +47,17 @@ use unbak_core::{
 use unbak_types::LogicalType;
 
 use crate::copy_binary::{
-    CopyBinaryConfig, DEFAULT_TARGET_BATCH_BYTES, MAX_FIELD_BYTES, PGCOPY_HEADER_LEN,
-    PGCOPY_SIGNATURE, PgCopyStreamDecoder, decode_copy_binary, encode_copy_binary,
+    CopyBinaryConfig, DEFAULT_TARGET_BATCH_BYTES, MAX_FIELD_BYTES, PgCopyStreamDecoder,
+};
+#[cfg(any(test, feature = "test-support"))]
+use crate::copy_binary::{
+    PGCOPY_HEADER_LEN, PGCOPY_SIGNATURE, decode_copy_binary, encode_copy_binary,
     encode_copy_binary_header, encode_copy_binary_trailer, encode_copy_binary_tuples,
 };
 use crate::error::{PgResult, PgSourceError};
-use crate::query::{
-    BoundParsedPredicate, CopyQuery, KeyRangeFilter, ParsedPredicate, build_copy_query,
-};
+#[cfg(any(test, feature = "test-support"))]
+use crate::query::BoundParsedPredicate;
+use crate::query::{CopyQuery, KeyRangeFilter, ParsedPredicate, build_copy_query};
 
 /// Default target number of deterministic key-range partitions per table.
 pub const DEFAULT_TARGET_PARTITIONS: usize = 4;
@@ -723,6 +734,7 @@ struct AbortOnDrop {
 }
 
 impl AbortOnDrop {
+    #[cfg(any(test, feature = "test-support"))]
     fn new(handle: tokio::task::JoinHandle<()>) -> Self {
         Self {
             handle,
@@ -1080,6 +1092,7 @@ fn channel_batch_stream(
     Box::pin(s)
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn chunk_arc_stream(
     bytes: Arc<[u8]>,
     chunk_bytes: usize,
@@ -1109,6 +1122,7 @@ fn chunk_arc_stream(
     Box::pin(s)
 }
 
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Debug, Clone)]
 struct InMemoryPgTable {
     meta: TableMeta,
@@ -1122,6 +1136,7 @@ struct InMemoryPgTable {
 /// <predicate>) TO STDOUT (FORMAT binary)` execution: on every
 /// [`PostgresBackend::copy_to_stdout_stream`] call, it filters, projects, and emits bounded chunks
 /// of genuine `PGCOPY` binary wire bytes containing only the projected columns and matching rows.
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Debug)]
 pub struct InMemoryPostgresBackend {
     database_name: Option<String>,
@@ -1131,12 +1146,14 @@ pub struct InMemoryPostgresBackend {
     executed_queries: Mutex<Vec<String>>,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl Default for InMemoryPostgresBackend {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl InMemoryPostgresBackend {
     /// Construct an empty in-memory PostgreSQL backend with [`DEFAULT_COPY_CHUNK_BYTES`] chunks.
     #[must_use]
@@ -1218,6 +1235,7 @@ impl InMemoryPostgresBackend {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 #[async_trait]
 impl PostgresBackend for InMemoryPostgresBackend {
     async fn discover(&self, ctx: &Ctx) -> PgResult<Catalog> {
@@ -1361,6 +1379,7 @@ impl PostgresBackend for InMemoryPostgresBackend {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 #[expect(clippy::too_many_arguments)]
 async fn stream_filtered_in_memory_pgcopy(
     raw_bytes: Arc<[u8]>,
@@ -1449,6 +1468,7 @@ async fn stream_filtered_in_memory_pgcopy(
     Ok(())
 }
 
+#[cfg(any(test, feature = "test-support"))]
 #[expect(clippy::too_many_arguments)]
 async fn emit_filtered_batch(
     batch: &RecordBatch,
@@ -1502,6 +1522,7 @@ async fn emit_filtered_batch(
     flush_wire_chunks(out_buf, chunk_bytes, false, cancel, tx).await
 }
 
+#[cfg(any(test, feature = "test-support"))]
 async fn flush_wire_chunks(
     out_buf: &mut Vec<u8>,
     chunk_bytes: usize,
@@ -1522,6 +1543,7 @@ async fn flush_wire_chunks(
     Ok(true)
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn update_integer_bounds(
     arr: &dyn Array,
     min_val: &mut Option<i64>,
@@ -1580,6 +1602,7 @@ fn update_integer_bounds(
     Ok(())
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn apply_filters(
     batch: &RecordBatch,
     key_range: Option<&KeyRangeFilter>,
@@ -1601,6 +1624,7 @@ fn apply_filters(
         .map_err(|e| PgSourceError::Core(CoreError::arrow("filter_record_batch", &e)))
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn and_masks(a: &BooleanArray, b: &BooleanArray) -> BooleanArray {
     if a.len() == b.len() && a.null_count() == 0 && b.null_count() == 0 {
         return BooleanArray::new(a.values() & b.values(), None);
