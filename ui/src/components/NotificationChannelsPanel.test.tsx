@@ -2727,6 +2727,12 @@ describe('AlertsScreen — Alert Channels & Webhooks', () => {
 
     // Deleted pipeline callout appears above live checklist and supports bulk removal
     expect(within(editForm).getByText('1 deleted pipeline in scope')).toBeInTheDocument();
+    expect(
+      within(editForm).queryByRole('button', { name: /clear pipeline scope/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(editForm).queryByText(/clearing these scopes lets this channel match all pipelines/i),
+    ).not.toBeInTheDocument();
     await user.click(within(editForm).getByRole('button', { name: /remove deleted pipelines/i }));
     expect(within(editForm).queryByText('1 deleted pipeline in scope')).not.toBeInTheDocument();
 
@@ -2742,7 +2748,7 @@ describe('AlertsScreen — Alert Channels & Webhooks', () => {
     });
   });
 
-  it('allows operators without catalog:read to view preserved scope chips, remove deleted pipelines, and save edits', async () => {
+  it('allows operators without catalog:read to view preserved scope chips, clear pipeline scope, and save edits', async () => {
     const user = userEvent.setup();
     const baseSession = issueMockSession('casey.admin');
     const noCatalogSession = {
@@ -2803,12 +2809,21 @@ describe('AlertsScreen — Alert Channels & Webhooks', () => {
 
     expect(within(editForm).getByText('1 preserved pipeline in scope')).toBeInTheDocument();
     expect(
+      within(editForm).getByText('Clearing these scopes lets this channel match all pipelines.'),
+    ).toBeInTheDocument();
+    expect(
+      within(editForm).queryByRole('button', { name: /remove deleted pipelines/i }),
+    ).not.toBeInTheDocument();
+    expect(
       within(editForm).getByRole('button', { name: /remove scoped pipeline d1e2f3a4/i }),
     ).toBeInTheDocument();
 
-    // Remove the preserved pipeline chip and rename the channel
-    await user.click(within(editForm).getByRole('button', { name: /remove deleted pipelines/i }));
+    // Clear the preserved pipeline scope and rename the channel
+    await user.click(within(editForm).getByRole('button', { name: /clear pipeline scope/i }));
     expect(within(editForm).queryByText('1 preserved pipeline in scope')).not.toBeInTheDocument();
+    expect(
+      within(editForm).queryByText('Clearing these scopes lets this channel match all pipelines.'),
+    ).not.toBeInTheDocument();
 
     const nameInput = within(editForm).getByLabelText(/^name$/i);
     await user.clear(nameInput);
