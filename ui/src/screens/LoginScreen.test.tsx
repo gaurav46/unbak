@@ -261,7 +261,7 @@ describe('LoginScreen', () => {
     await user.click(screen.getByRole('button', { name: /^sign in$/i }));
 
     const pendingBtn = await screen.findByRole('button', { name: /signing in…/i });
-    expect(pendingBtn).toBeDisabled();
+    expect(pendingBtn).toHaveAttribute('aria-disabled', 'true');
     expect(pendingBtn).toHaveAttribute('aria-busy', 'true');
 
     releaseChallenge();

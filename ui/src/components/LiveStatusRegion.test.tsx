@@ -168,6 +168,83 @@ describe('LiveStatusRegion', () => {
     restoreFocusOrFallback({ current: detachedButton });
     expect(document.getElementById('main-content')).toHaveFocus();
   });
+
+  it('restores focus when an inline action button unmounts while the banner stays visible, hides, or switches tone', async () => {
+    const user = userEvent.setup();
+
+    function ActionHarness({
+      mode,
+      useReturnRef = true,
+    }: {
+      mode: 'remove-action' | 'hide-banner' | 'switch-tone-with-action';
+      useReturnRef?: boolean;
+    }) {
+      const [message, setMessage] = useState<string | null>(
+        mode === 'switch-tone-with-action' ? '1 review failed.' : 'Rule pack saved.',
+      );
+      const [tone, setTone] = useState<LiveStatusTone>(
+        mode === 'switch-tone-with-action' ? 'error' : 'success',
+      );
+      const [actionLabel, setActionLabel] = useState<string | null>(
+        mode === 'switch-tone-with-action' ? 'Retry Failed (1)' : 'Re-scan Now',
+      );
+      const targetRef = useRef<HTMLButtonElement | null>(null);
+
+      const handleAction = () => {
+        if (mode === 'remove-action') {
+          setMessage('Sensitivity re-scan queued.');
+          setTone('info');
+          setActionLabel(null);
+        } else if (mode === 'hide-banner') {
+          setMessage(null);
+          setActionLabel(null);
+        } else {
+          setMessage('Retried 1 suggestion.');
+          setTone('success');
+          setActionLabel('Open Policy Editor');
+        }
+      };
+
+      return (
+        <main id="main-content" tabIndex={-1}>
+          <button ref={targetRef} type="button">
+            Queue Controls
+          </button>
+          <LiveStatusRegion
+            message={message}
+            tone={tone}
+            returnFocusRef={useReturnRef ? targetRef : undefined}
+            action={actionLabel ? { label: actionLabel, onClick: handleAction } : undefined}
+            onDismiss={() => setMessage(null)}
+            testId="action-status"
+            alertTestId="action-alert"
+          />
+        </main>
+      );
+    }
+
+    // 1. Action unmounts while banner remains visible with updated message.
+    const first = render(<ActionHarness mode="remove-action" />);
+    await user.click(screen.getByRole('button', { name: /re-scan now/i }));
+    expect(screen.getByTestId('action-status')).toHaveTextContent('Sensitivity re-scan queued.');
+    expect(screen.queryByRole('button', { name: /re-scan now/i })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /queue controls/i })).toHaveFocus();
+    first.unmount();
+
+    // 2. Action hides the banner completely without returnFocusRef -> falls back to #main-content.
+    const second = render(<ActionHarness mode="hide-banner" useReturnRef={false} />);
+    await user.click(screen.getByRole('button', { name: /re-scan now/i }));
+    expect(document.getElementById('main-content')).toHaveFocus();
+    second.unmount();
+
+    // 3. Error banner action switches to success banner with a replacement action button.
+    const third = render(<ActionHarness mode="switch-tone-with-action" />);
+    await user.click(screen.getByRole('button', { name: /retry failed \(1\)/i }));
+    expect(screen.getByTestId('action-status')).toHaveTextContent('Retried 1 suggestion.');
+    expect(screen.getByRole('button', { name: /open policy editor/i })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /queue controls/i })).toHaveFocus();
+    third.unmount();
+  });
 });
 
 describe('LoadingStatus', () => {

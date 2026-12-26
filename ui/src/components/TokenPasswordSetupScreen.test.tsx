@@ -272,7 +272,9 @@ describe('TokenPasswordSetupScreen', () => {
         <TokenPasswordSetupScreen {...props} isRetryingValidation={true} />
       </ThemeProvider>,
     );
-    expect(screen.getByRole('button', { name: /retrying…/i })).toBeDisabled();
+    const retryingBtn = screen.getByRole('button', { name: /retrying…/i });
+    expect(retryingBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(retryingBtn).toHaveAttribute('aria-busy', 'true');
   });
 
   it('focuses the transient-error heading when transitioning from loading and the invalid heading when transitioning to invalid', () => {

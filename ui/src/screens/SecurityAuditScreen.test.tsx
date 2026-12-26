@@ -411,7 +411,7 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
       });
       await user.click(verifyBtn);
 
-      expect(verifyBtn).toBeDisabled();
+      expect(verifyBtn).toHaveAttribute('aria-disabled', 'true');
       expect(verifyBtn).toHaveAttribute('aria-busy', 'true');
       expect(signals).toHaveLength(1);
       expect(signals[0]?.aborted).toBe(false);
@@ -445,7 +445,8 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
 
       // Start a second verification and resolve it cleanly.
       await user.click(verifyBtnAfterRotate);
-      expect(verifyBtnAfterRotate).toBeDisabled();
+      expect(verifyBtnAfterRotate).toHaveAttribute('aria-disabled', 'true');
+      expect(verifyBtnAfterRotate).toHaveAttribute('aria-busy', 'true');
       expect(signals).toHaveLength(2);
       resolvePending!({
         checked: 2,
