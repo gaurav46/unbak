@@ -219,6 +219,7 @@ test.describe('Form validation accessibility (WCAG 2.2)', () => {
       .getByRole('link', { name: /security/i })
       .click();
     await expect(page).toHaveURL(/\/security$/);
+    await page.getByRole('tab', { name: /alert channels/i }).click();
 
     const formRegion = page.getByRole('region', { name: /new alert channel/i });
     await formRegion.getByRole('button', { name: /generic https/i }).click();
