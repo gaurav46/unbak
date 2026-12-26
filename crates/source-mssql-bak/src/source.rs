@@ -3890,15 +3890,12 @@ fn try_collect_selective_continuation_pages(
     data_au_ids: &[u64],
     resume_start_off: u64,
 ) -> BakResult<Option<Vec<u64>>> {
-    if data_au_ids.is_empty() || meta.alloc_index.iam_pages.is_empty() {
+    if data_au_ids.is_empty() || meta.alloc_index.iam_pages().is_empty() {
         return Ok(None);
     }
-    let all_aus_have_iam = data_au_ids.iter().all(|au| {
-        meta.alloc_index
-            .iam_pages
-            .iter()
-            .any(|iam| iam.allocation_unit_id == *au)
-    });
+    let all_aus_have_iam = data_au_ids
+        .iter()
+        .all(|au| meta.alloc_index.has_iam_for_au(*au));
     if !all_aus_have_iam {
         return Ok(None);
     }
@@ -6976,9 +6973,24 @@ impl Source for MssqlBakSource {
                 }
                 let target_aus: HashSet<u64> =
                     layout.allocation_unit_ids.iter().copied().collect();
-                let extent_ranges = meta
-                    .alloc_index
-                    .extent_ranges_for_aus(&target_aus, config.extents_per_selective_partition);
+                let (extent_ranges, uncompressed_allocated_pages) = match meta.container.format {
+                    ContainerFormat::MtfUncompressed
+                        if matches!(config.read_mode, Some(ReadMode::Selective)) =>
+                    {
+                        meta.alloc_index.extent_ranges_and_page_count_for_aus(
+                            &target_aus,
+                            config.extents_per_selective_partition,
+                        )
+                    }
+                    ContainerFormat::MtfUncompressed => (Vec::new(), 0),
+                    ContainerFormat::MssqlBakV2 { .. } => (
+                        meta.alloc_index.extent_ranges_for_aus(
+                            &target_aus,
+                            config.extents_per_selective_partition,
+                        ),
+                        0,
+                    ),
+                };
 
                 let collect_v2_range_chunks =
                     || -> CoreResult<(Vec<Vec<usize>>, usize, u64)> {
@@ -7101,11 +7113,11 @@ impl Source for MssqlBakSource {
 
                     let estimated_bytes = match meta.container.format {
                         ContainerFormat::MssqlBakV2 { .. } => unique_compressed_bytes,
-                        ContainerFormat::MtfUncompressed => u64::try_from(
-                            meta.alloc_index.allocated_page_count_for_aus(&target_aus),
-                        )
-                        .unwrap_or(0)
-                        .saturating_mul(PAGE_SIZE as u64),
+                        ContainerFormat::MtfUncompressed => {
+                            u64::try_from(uncompressed_allocated_pages)
+                                .unwrap_or(0)
+                                .saturating_mul(PAGE_SIZE as u64)
+                        }
                     };
 
                     return Ok(ReadPlan {
@@ -11898,7 +11910,7 @@ mod tests {
                 CancellationToken::new(),
             );
             let meta = source.ensure_metadata(&ctx).await.expect("ensure_metadata");
-            assert_eq!(meta.alloc_index.iam_pages.len(), 0);
+            assert_eq!(meta.alloc_index.iam_pages().len(), 0);
             assert!(
                 meta.data_page_offsets_by_au[&inrow_auid].truncated,
                 "{label}: AU must be marked truncated"
