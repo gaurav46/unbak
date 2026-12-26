@@ -52,9 +52,9 @@ import {
   ManagePipelineTagsModal,
   PipelineTagPill,
   PipelineTagSelector,
-  PipelineTagsFilterPopover,
   useReconciledPipelineTagIds,
 } from '../components/PipelineTagControls';
+import { PipelineFiltersPopover } from '../components/PipelineFiltersPopover';
 import {
   healthStatusDotClass,
   healthStatusLabel,
@@ -62,7 +62,11 @@ import {
 } from '../components/PipelineRunSparkline';
 import { PipelineSyncStatusPanel } from '../components/PipelineSyncStatusPanel';
 import { DetailPopover } from '../components/DetailPopover';
-import { type HealthQueryState, WorkspaceHealthStrip } from '../components/WorkspaceHealthStrip';
+import {
+  type HealthQueryState,
+  HealthStatusFilterChips,
+  WorkspaceHealthAlert,
+} from '../components/WorkspaceHealthStrip';
 import { RunTimelinePanel } from '../components/RunTimelinePanel';
 import { WorkerOfflineBanner } from '../components/WorkerFleetStatus';
 import { VirtualizedList } from '../components/VirtualizedList';
@@ -1131,7 +1135,7 @@ export function PipelinesRunsScreen({
   }
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-4">
       <StageHandoffBar
         activeStage="pipelines"
         completedStages={governanceReadiness.completedStages}
@@ -1159,125 +1163,123 @@ export function PipelinesRunsScreen({
         <InlineDisclosure open={showCreate} onOpenChange={setShowCreate}>
           {({ open, triggerProps, panelProps, toggle }) => (
             <>
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <h2 id="pipelines-heading" className="text-base font-semibold text-slate-900">
-                  Pipelines
-                </h2>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <h2 id="pipelines-heading" className="text-base font-semibold text-slate-900">
+                    Pipelines
+                  </h2>
+                  <span
+                    data-testid="workspace-health-total"
+                    className="font-mono text-xs text-slate-600 tabular-nums"
+                  >
+                    (
+                    {healthQueryState === 'error' && !healthSummaryQuery.data?.counts
+                      ? '–'
+                      : healthQueryState === 'loading' || !healthSummaryQuery.data?.counts
+                        ? '…'
+                        : healthSummaryQuery.data.counts.total}
+                    )
+                  </span>
+                </div>
               </div>
 
-              <WorkspaceHealthStrip
-                counts={healthSummaryQuery.data?.counts}
-                queryState={healthQueryState}
-                error={healthSummaryQuery.error}
-                isFetching={healthSummaryQuery.isFetching}
-                onRetry={() => void healthSummaryQuery.refetch()}
-                activeStatus={healthStatusFilter}
-                onSelectStatus={setHealthStatusFilter}
-              />
+              <div
+                data-testid="pipelines-toolbar"
+                className="rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 shadow-xs space-y-2"
+              >
+                <WorkspaceHealthAlert
+                  counts={healthSummaryQuery.data?.counts}
+                  queryState={healthQueryState}
+                  error={healthSummaryQuery.error}
+                  isFetching={healthSummaryQuery.isFetching}
+                  onRetry={() => void healthSummaryQuery.refetch()}
+                />
 
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex flex-wrap items-center gap-2">
-                  <div className="relative">
-                    <Search
-                      className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500"
-                      aria-hidden="true"
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2 min-w-0">
+                    <div className="relative">
+                      <Search
+                        className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500"
+                        aria-hidden="true"
+                      />
+                      <TextInput
+                        ref={pipelineSearchRef}
+                        type="search"
+                        value={pipelineSearch}
+                        onChange={(e) => setPipelineSearch(e.target.value)}
+                        placeholder="Search pipelines…"
+                        aria-label="Search pipelines"
+                        className="w-44 sm:w-52 rounded-full pl-8 pr-3 py-1.5 text-xs"
+                      />
+                    </div>
+                    <HealthStatusFilterChips
+                      counts={healthSummaryQuery.data?.counts}
+                      queryState={healthQueryState}
+                      activeStatus={healthStatusFilter}
+                      onSelectStatus={setHealthStatusFilter}
                     />
-                    <TextInput
-                      ref={pipelineSearchRef}
-                      type="search"
-                      value={pipelineSearch}
-                      onChange={(e) => setPipelineSearch(e.target.value)}
-                      placeholder="Search pipelines…"
-                      aria-label="Search pipelines"
-                      className="w-48 sm:w-56 rounded-full pl-8 pr-3 py-1.5 text-xs"
-                    />
-                  </div>
-                  <Select
-                    aria-label="Filter pipelines by source connection"
-                    data-testid="pipeline-connection-filter"
-                    value={effectiveConnectionFilter}
-                    onChange={(e) => setConnectionFilter(e.target.value)}
-                    className="rounded-full px-3 py-1.5 text-xs"
-                  >
-                    <option value="">All sources</option>
-                    {connections.map((conn) => (
-                      <option key={conn.id} value={conn.id}>
-                        {conn.name}
-                      </option>
-                    ))}
-                  </Select>
-                  <Select
-                    aria-label="Filter pipelines by destination sink"
-                    data-testid="pipeline-sink-filter"
-                    value={effectiveSinkFilter}
-                    onChange={(e) => setSinkFilter(e.target.value)}
-                    className="rounded-full px-3 py-1.5 text-xs"
-                  >
-                    <option value="">All sinks</option>
-                    {sinks.map((sink) => (
-                      <option key={sink.id} value={sink.id}>
-                        {sink.name}
-                      </option>
-                    ))}
-                  </Select>
-                  <Select
-                    aria-label="Filter pipelines by schedule status"
-                    value={pipelineScheduleFilter}
-                    onChange={(e) =>
-                      setPipelineScheduleFilter(e.target.value as PipelineScheduleStatus | '')
-                    }
-                    className="rounded-full px-3 py-1.5 text-xs"
-                  >
-                    <option value="">All schedules</option>
-                    <option value="active">Active schedules</option>
-                    <option value="paused">Paused schedules</option>
-                    <option value="manual">Manual schedules</option>
-                  </Select>
-                  <PipelineTagsFilterPopover
-                    tags={workspaceTags}
-                    selectedTagIds={effectiveSelectedTagIds}
-                    usageCounts={tagUsageCounts}
-                    canManage={canCreate}
-                    onToggleTag={handleToggleTagFilter}
-                    onClear={() => setSelectedTagIds([])}
-                    onOpenManage={handleOpenManageTags}
-                  />
-                  {hasPipelineFilters && filteredPipelines.length > 0 && (
-                    <button
-                      type="button"
-                      data-testid="clear-pipeline-filters-btn"
-                      onClick={() => {
-                        armFilterClearFocus();
-                        handleClearPipelineFilters();
+                    <PipelineFiltersPopover
+                      connections={connections}
+                      sinks={sinks}
+                      connectionFilter={effectiveConnectionFilter}
+                      sinkFilter={effectiveSinkFilter}
+                      scheduleFilter={pipelineScheduleFilter}
+                      tags={workspaceTags}
+                      selectedTagIds={effectiveSelectedTagIds}
+                      tagUsageCounts={tagUsageCounts}
+                      canManageTags={canCreate}
+                      onConnectionChange={setConnectionFilter}
+                      onSinkChange={setSinkFilter}
+                      onScheduleChange={setPipelineScheduleFilter}
+                      onToggleTag={handleToggleTagFilter}
+                      onClearTags={() => setSelectedTagIds([])}
+                      onResetPopoverFilters={() => {
+                        setConnectionFilter('');
+                        setSinkFilter('');
+                        setPipelineScheduleFilter('');
+                        setSelectedTagIds([]);
                       }}
-                      className="px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 rounded-full transition-colors focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 cursor-pointer"
+                      onOpenManageTags={handleOpenManageTags}
+                    />
+                    {hasPipelineFilters && filteredPipelines.length > 0 && (
+                      <button
+                        type="button"
+                        data-testid="clear-pipeline-filters-btn"
+                        onClick={() => {
+                          armFilterClearFocus();
+                          handleClearPipelineFilters();
+                        }}
+                        className="px-2.5 py-1 text-xs font-medium text-slate-600 hover:text-slate-900 rounded-full transition-colors focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 cursor-pointer"
+                      >
+                        Clear filters
+                      </button>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <OutlinedButton
+                      disabled={!canCreate}
+                      disabledReason="Importing pipelines requires the Operator or Admin role."
+                      onClick={() => {
+                        setActionError(null);
+                        setImportModalOpen(true);
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
                     >
-                      Clear filters
-                    </button>
-                  )}
-                  <OutlinedButton
-                    disabled={!canCreate}
-                    disabledReason="Importing pipelines requires the Operator or Admin role."
-                    onClick={() => {
-                      setActionError(null);
-                      setImportModalOpen(true);
-                    }}
-                    className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
-                  >
-                    <Upload className="h-3.5 w-3.5" aria-hidden="true" />
-                    Import JSON
-                  </OutlinedButton>
+                      <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+                      Import JSON
+                    </OutlinedButton>
+                    <ActionButton
+                      {...triggerProps}
+                      disabled={!canCreate}
+                      disabledReason="Creating pipelines requires the Operator or Admin role."
+                      onClick={toggle}
+                      icon={<Plus className="h-3.5 w-3.5" aria-hidden="true" />}
+                      className="rounded-full px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
+                    >
+                      New Pipeline
+                    </ActionButton>
+                  </div>
                 </div>
-                <ActionButton
-                  {...triggerProps}
-                  disabled={!canCreate}
-                  disabledReason="Creating pipelines requires the Operator or Admin role."
-                  onClick={toggle}
-                  icon={<Plus className="h-3.5 w-3.5" aria-hidden="true" />}
-                  className="rounded-full px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
-                >
-                  New Pipeline
-                </ActionButton>
               </div>
 
               {isBulkScheduleBarVisible && (

@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useQueries, useQueryClient } from '@tanstack/react-query';
 import {
-  AlertTriangle,
   ArrowRight,
   Cloud,
   Database,
@@ -33,7 +32,6 @@ import {
   useSeedSampleDataset,
   useSinks,
   useSnapshots,
-  useSystemStatus,
   useTestConnection,
   useTestConnectionById,
   useTestSink,
@@ -81,7 +79,6 @@ import { PermissionGateNotice } from '../components/PermissionGateNotice';
 import type { SnapshotSelection } from '../components/SnapshotPicker';
 import { StageHandoffBar } from '../components/StageHandoffBar';
 import { SampleBadge } from '../components/StatusBadge';
-import { StepStatusIndicator } from '../components/StepStatusIndicator';
 import { useConnectorResourceCrud } from '../components/useConnectorResourceCrud';
 import { useSession } from '../context/SessionContext';
 import type { RegisterDirtyGuard, RequestNavigation } from '../lib/dirtyGuard';
@@ -89,10 +86,10 @@ import { formatShortHash } from '../lib/format';
 import { resolveStageSelectHandler, useGovernanceStageReadiness } from '../lib/governanceStages';
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 import {
-  computeOnboardingState,
+  computeNextSetupStep,
   dismissOnboarding,
   isOnboardingDismissed,
-  type OnboardingStepAction,
+  type NextSetupAction,
 } from '../lib/onboarding';
 import { formatRbacRequirement } from '../lib/rbacGuidance';
 import type { AppRoute } from '../lib/router';
@@ -136,7 +133,6 @@ export function ConnectionsSnapshotsScreen({
   const canReadCredentialKeys = canRegister || canReadKeys;
   const canManageKeys = hasPermission('keys:manage');
   const canReadCatalog = hasPermission('catalog:read');
-  const canManageUsers = hasPermission('users:manage');
   const canAuthorPolicies = hasPermission('policies:author');
   const canManagePipelines = hasPermission('pipelines:manage');
 
@@ -147,9 +143,6 @@ export function ConnectionsSnapshotsScreen({
   const sinksQuery = useSinks({ enabled: canReadCatalog });
   const policiesQuery = usePolicies(canReadCatalog);
   const pipelinesQuery = usePipelines(canReadCatalog);
-  const systemStatusQuery = useSystemStatus();
-  const isEphemeralStorage = systemStatusQuery.data?.ephemeral === true;
-  const ignoredDatabaseUrl = systemStatusQuery.data?.ignored_database_url === true;
   const keysQuery = useKeys(canReadCatalog && canReadKeys);
   const credentialKeysQuery = useCredentialKeys(canReadCatalog && canRegister && !canReadKeys);
   const activeKeysQuery = canReadKeys ? keysQuery : credentialKeysQuery;
@@ -381,8 +374,6 @@ export function ConnectionsSnapshotsScreen({
     });
   };
   const hasSnapshots = snapshotQueries.some((q) => (q.data?.length ?? 0) > 0);
-  const hasPolicies = policies.length > 0;
-  const hasPipelines = pipelines.length > 0;
   const snapshotsSettled = snapshotQueries.every((q) => !q.isLoading);
   const governanceReadiness = useGovernanceStageReadiness({
     enabled: canReadCatalog,
@@ -391,35 +382,19 @@ export function ConnectionsSnapshotsScreen({
   });
   const handleSelectStage = resolveStageSelectHandler(onSelectScreen, onNavigate);
 
-  const hasApprover = governanceReadiness.hasApprover ?? false;
-  const approverReadinessLoaded = !canReadCatalog || governanceReadiness.hasApprover !== undefined;
+  const isGovernanceComplete =
+    governanceReadiness.completedCount === governanceReadiness.totalCount;
 
-  const onboarding = useMemo(
+  const nextStep = useMemo(
     () =>
-      computeOnboardingState({
+      computeNextSetupStep({
         hasConnections,
         hasSinks,
         hasSnapshots,
-        hasApprover,
-        hasPolicies,
-        hasPipelines,
+        isGovernanceComplete,
         canManageConnections: canRegister,
-        canManageUsers,
-        canAuthorPolicies,
-        canManagePipelines,
       }),
-    [
-      canAuthorPolicies,
-      canManagePipelines,
-      canManageUsers,
-      canRegister,
-      hasApprover,
-      hasConnections,
-      hasPipelines,
-      hasPolicies,
-      hasSinks,
-      hasSnapshots,
-    ],
+    [canRegister, hasConnections, hasSinks, hasSnapshots, isGovernanceComplete],
   );
 
   const onboardingQueriesLoading =
@@ -427,8 +402,7 @@ export function ConnectionsSnapshotsScreen({
     sinksQuery.isLoading ||
     policiesQuery.isLoading ||
     pipelinesQuery.isLoading ||
-    !snapshotsSettled ||
-    !approverReadinessLoaded;
+    !snapshotsSettled;
 
   const showOnboarding =
     !dismissedOnboarding &&
@@ -437,8 +411,7 @@ export function ConnectionsSnapshotsScreen({
     policiesQuery.isSuccess &&
     pipelinesQuery.isSuccess &&
     snapshotsSettled &&
-    approverReadinessLoaded &&
-    !onboarding.isSetupComplete;
+    !nextStep.isSetupComplete;
 
   const showPersistentSampleBar =
     hasSampleData && !showOnboarding && (dismissedOnboarding || !onboardingQueriesLoading);
@@ -924,11 +897,8 @@ export function ConnectionsSnapshotsScreen({
     }
   };
 
-  const handleOnboardingAction = (action: OnboardingStepAction) => {
+  const handleNextSetupAction = (action: NextSetupAction) => {
     switch (action.kind) {
-      case 'load-sample-dataset':
-        handleLoadSampleDataset();
-        break;
       case 'add-source':
         connCrud.setShowForm(true);
         break;
@@ -940,27 +910,6 @@ export function ConnectionsSnapshotsScreen({
         break;
       case 'open-catalog':
         openCatalog();
-        break;
-      case 'open-users':
-        if (onNavigate) {
-          onNavigate({ screen: 'users', params: {} });
-        } else {
-          onSelectScreen?.('users');
-        }
-        break;
-      case 'open-policy-editor':
-        if (onNavigate) {
-          onNavigate({ screen: 'policies', params: {} });
-        } else {
-          onSelectScreen?.('policies');
-        }
-        break;
-      case 'open-pipelines':
-        if (onNavigate) {
-          onNavigate({ screen: 'pipelines', params: {} });
-        } else {
-          onSelectScreen?.('pipelines');
-        }
         break;
     }
   };
@@ -1026,164 +975,78 @@ export function ConnectionsSnapshotsScreen({
       )}
       {showOnboarding && (
         <section
-          aria-labelledby="getting-started-heading"
-          className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs"
+          aria-label="Next step"
+          data-testid="next-step-strip"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 border-l-4 border-l-indigo-600 bg-white px-4 py-2.5 shadow-xs"
         >
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-baseline gap-2.5">
-              <h2 id="getting-started-heading" className="text-sm font-semibold text-slate-900">
-                Getting Started
-              </h2>
-              <span className="text-xs text-slate-500">
-                {onboarding.completedCount} of {onboarding.totalCount} complete
-              </span>
-            </div>
-            <div className="flex flex-wrap items-center gap-2">
-              {canRegister ? (
-                <>
-                  {hasSampleData && (
-                    <ActionButton
-                      tone="outlined"
-                      disabled={isSampleBusy}
-                      pending={deleteSampleDataset.isPending}
-                      pendingLabel="Removing…"
-                      onClick={() => handleRemoveSampleDataset('load-sample-button')}
-                      icon={<Trash2 className="h-3.5 w-3.5" aria-hidden="true" />}
-                      className="rounded-full px-3 py-1.5 text-xs font-semibold"
-                    >
-                      Remove Sample Data
-                    </ActionButton>
-                  )}
+          <div className="flex min-w-0 items-center gap-2.5">
+            <ArrowRight className="h-4 w-4 shrink-0 text-indigo-600" aria-hidden="true" />
+            <p className="text-xs sm:text-sm text-slate-900 leading-snug">
+              <strong className="font-semibold text-indigo-800">Next step:</strong>{' '}
+              {nextStep.prompt}
+              {!nextStep.action && nextStep.roleNote && (
+                <span role="note" className="ml-1.5 text-xs text-slate-500">
+                  {nextStep.roleNote}
+                </span>
+              )}
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {nextStep.action &&
+              (nextStep.action.kind !== 'open-catalog' ||
+                Boolean(onNavigate || onSelectScreen)) && (
+                <ActionButton
+                  tone="primary"
+                  onClick={() => handleNextSetupAction(nextStep.action!)}
+                  className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
+                >
+                  {nextStep.action.label}
+                </ActionButton>
+              )}
+            {canRegister ? (
+              <>
+                {hasSampleData && (
                   <ActionButton
-                    ref={loadSampleButtonRef}
-                    tone="primary"
+                    tone="outlined"
                     disabled={isSampleBusy}
-                    pending={seedSampleDataset.isPending}
-                    pendingLabel="Loading…"
-                    onClick={handleLoadSampleDataset}
-                    icon={<Sparkles className="h-3.5 w-3.5" aria-hidden="true" />}
-                    className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
+                    pending={deleteSampleDataset.isPending}
+                    pendingLabel="Removing…"
+                    onClick={() => handleRemoveSampleDataset('load-sample-button')}
+                    icon={<Trash2 className="h-3.5 w-3.5" aria-hidden="true" />}
+                    className="rounded-full px-3 py-1.5 text-xs font-semibold"
                   >
-                    {hasSampleData ? 'Reload Sample Dataset' : 'Load Sample Dataset'}
+                    Remove Sample Data
                   </ActionButton>
-                </>
-              ) : (
+                )}
+                <ActionButton
+                  ref={loadSampleButtonRef}
+                  tone="outlined"
+                  disabled={isSampleBusy}
+                  pending={seedSampleDataset.isPending}
+                  pendingLabel="Loading…"
+                  onClick={handleLoadSampleDataset}
+                  icon={<Sparkles className="h-3.5 w-3.5" aria-hidden="true" />}
+                  className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
+                >
+                  {hasSampleData ? 'Reload Sample Dataset' : 'Load Sample Dataset'}
+                </ActionButton>
+              </>
+            ) : (
+              nextStep.action && (
                 <span className="text-[11px] text-slate-500">
                   {formatRbacRequirement('connections:manage', 'load or remove sample data')}
                 </span>
-              )}
-              <button
-                type="button"
-                aria-label="Dismiss Getting Started"
-                onClick={handleDismissOnboarding}
-                className="rounded-md p-1 text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-700"
-              >
-                <X className="h-4 w-4" aria-hidden="true" />
-              </button>
-            </div>
-          </div>
-          {isEphemeralStorage && (
-            <div
-              data-testid="getting-started-ephemeral-note"
-              className="mt-3 flex items-center gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900"
+              )
+            )}
+            <button
+              type="button"
+              aria-label="Dismiss next step"
+              onClick={handleDismissOnboarding}
+              className="rounded-md p-1 text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-700"
             >
-              <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600" aria-hidden="true" />
-              <p className="leading-snug">
-                <strong className="font-semibold text-amber-950">
-                  Setup resets on server restart.
-                </strong>{' '}
-                unbak-server is running with ephemeral in-memory storage.
-                {ignoredDatabaseUrl ? ' DATABASE_URL is configured and ignored in this build.' : ''}
-              </p>
-            </div>
-          )}
-          <ol className="mt-4 grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-5">
-            {onboarding.steps.map((step, index) => {
-              const isActive = index === onboarding.activeIndex;
-              const isApproverHighlight = step.id === 'approver' && !step.done;
-              const canRunAction =
-                Boolean(step.action) &&
-                ((step.action?.kind !== 'open-policy-editor' &&
-                  step.action?.kind !== 'open-pipelines' &&
-                  step.action?.kind !== 'open-users') ||
-                  Boolean(onNavigate || onSelectScreen));
-              const showStepAction =
-                Boolean(step.action) && canRunAction && (isActive || isApproverHighlight);
-              return (
-                <li
-                  key={step.id}
-                  aria-current={isActive ? 'step' : undefined}
-                  className={
-                    step.done
-                      ? 'flex flex-col justify-between rounded-lg border border-emerald-200 bg-emerald-50/50 p-3.5'
-                      : isActive
-                        ? 'flex flex-col justify-between rounded-lg border border-indigo-300 bg-indigo-50/50 p-3.5'
-                        : isApproverHighlight
-                          ? 'flex flex-col justify-between rounded-lg border border-amber-300 bg-amber-50/60 p-3.5'
-                          : 'flex flex-col justify-between rounded-lg border border-slate-200 bg-slate-50/50 p-3.5'
-                  }
-                >
-                  <div>
-                    <div className="flex items-center justify-between gap-2">
-                      <span
-                        className={
-                          step.done
-                            ? 'text-xs font-semibold text-emerald-900'
-                            : isActive
-                              ? 'text-xs font-semibold text-indigo-800'
-                              : isApproverHighlight
-                                ? 'text-xs font-semibold text-amber-950'
-                                : 'text-xs font-semibold text-slate-700'
-                        }
-                      >
-                        {step.title}
-                      </span>
-                      <StepStatusIndicator
-                        status={step.done ? 'complete' : isActive ? 'current' : 'incomplete'}
-                        prefix=" "
-                      />
-                    </div>
-                    <p
-                      className={
-                        isActive || isApproverHighlight
-                          ? 'mt-1 text-xs text-slate-600'
-                          : 'mt-1 text-xs text-slate-500'
-                      }
-                    >
-                      {step.description}
-                    </p>
-                  </div>
-                  {step.done && step.doneAction && (onNavigate || onSelectScreen) && (
-                    <div className="mt-2.5">
-                      <button
-                        type="button"
-                        onClick={() => handleOnboardingAction(step.doneAction!)}
-                        className="inline-flex items-center text-xs font-semibold text-emerald-900 underline underline-offset-2 hover:text-emerald-950"
-                      >
-                        {step.doneAction.label}
-                      </button>
-                    </div>
-                  )}
-                  {showStepAction && (
-                    <div className="mt-2.5">
-                      <button
-                        type="button"
-                        onClick={() => handleOnboardingAction(step.action!)}
-                        className="inline-flex items-center text-xs font-semibold text-indigo-800 underline underline-offset-2 hover:text-indigo-900"
-                      >
-                        {step.action!.label}
-                      </button>
-                    </div>
-                  )}
-                  {isActive && !step.action && step.roleNote && (
-                    <p role="note" className="mt-2.5 text-[11px] text-slate-500">
-                      {step.roleNote}
-                    </p>
-                  )}
-                </li>
-              );
-            })}
-          </ol>
+              <X className="h-4 w-4" aria-hidden="true" />
+            </button>
+          </div>
         </section>
       )}
       {showPersistentSampleBar && (
