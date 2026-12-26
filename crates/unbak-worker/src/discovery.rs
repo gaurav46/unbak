@@ -1375,6 +1375,7 @@ mod tests {
                 required_types: Vec::new(),
                 base_score: 0.9,
                 type_match_bonus: 0.05,
+                recommended_preset_id: None,
             }],
         };
         let custom = resolve_classifier(&[custom_pack])
@@ -1399,6 +1400,7 @@ mod tests {
                 required_types: Vec::new(),
                 base_score: 0.8,
                 type_match_bonus: 0.0,
+                recommended_preset_id: None,
             }],
         };
         let err = resolve_classifier(&[invalid_pack])

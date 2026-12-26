@@ -1982,14 +1982,22 @@ describe('PipelinesRunsScreen', () => {
     await user.click(
       screen.getByRole('button', { name: /pause schedule for claims-to-iceberg-lake/i }),
     );
-    await waitFor(() => expect(screen.getByText('Paused')).toBeInTheDocument());
+    await waitFor(() =>
+      expect(
+        screen.getByRole('button', { name: /resume schedule for claims-to-iceberg-lake/i }),
+      ).toBeInTheDocument(),
+    );
     expect(screen.getByText(/schedule paused/i)).toBeInTheDocument();
 
     // Resume schedule.
     await user.click(
       screen.getByRole('button', { name: /resume schedule for claims-to-iceberg-lake/i }),
     );
-    await waitFor(() => expect(screen.getByText('Active')).toBeInTheDocument());
+    await waitFor(() =>
+      expect(
+        screen.getByRole('button', { name: /pause schedule for claims-to-iceberg-lake/i }),
+      ).toBeInTheDocument(),
+    );
 
     // Add a schedule to the manual-only clinical-lowerenv-to-clickhouse pipeline via quick-pick chip.
     await user.click(

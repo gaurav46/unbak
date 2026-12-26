@@ -503,6 +503,7 @@ fn compiler_covers_all_validation_errors_and_prod_analytics_and_generalize_modes
             key_ref: "fake-k".to_owned(),
             kind: FakeKind::FirstName,
             link_group: None,
+            consistent_with: None,
         },
     });
     let cond_plan = PolicyCompiler::compile(
@@ -523,6 +524,7 @@ fn compiler_covers_all_validation_errors_and_prod_analytics_and_generalize_modes
                 key_ref: "fk".to_owned(),
                 kind: FakeKind::FirstName,
                 link_group: None,
+                consistent_with: None,
             },
         )],
         row_rules: vec![],
@@ -545,6 +547,7 @@ fn compiler_covers_all_validation_errors_and_prod_analytics_and_generalize_modes
                 key_ref: "fk".to_owned(),
                 kind: FakeKind::FirstName,
                 link_group: None,
+                consistent_with: None,
             },
         )
         .with_entity(EntityType::custom("provider").unwrap()),
@@ -591,6 +594,7 @@ fn compiler_covers_all_validation_errors_and_prod_analytics_and_generalize_modes
                 key_ref: "k".to_owned(),
                 kind: FakeKind::FirstName,
                 link_group: None,
+                consistent_with: None,
             },
         ),
         ColumnPolicy::new(
@@ -600,6 +604,7 @@ fn compiler_covers_all_validation_errors_and_prod_analytics_and_generalize_modes
                 max_days: 0,
                 entity_type: None,
                 generalize_over_89: false,
+                consistent_with: None,
             },
         ),
         ColumnPolicy::new(
@@ -609,6 +614,7 @@ fn compiler_covers_all_validation_errors_and_prod_analytics_and_generalize_modes
                 max_days: 30,
                 entity_type: None,
                 generalize_over_89: false,
+                consistent_with: None,
             },
         ),
         ColumnPolicy::new(
@@ -1234,6 +1240,7 @@ fn compiler_validates_fake_link_groups_format_key_ref_and_entity_type() {
                     key_ref: "k-fake".to_owned(),
                     kind: FakeKind::FirstName,
                     link_group: Some(" patient_identity ".to_owned()),
+                    consistent_with: None,
                 },
             ),
             ColumnPolicy::new(
@@ -1242,6 +1249,7 @@ fn compiler_validates_fake_link_groups_format_key_ref_and_entity_type() {
                     key_ref: "k-fake".to_owned(),
                     kind: FakeKind::LastName,
                     link_group: Some("patient_identity".to_owned()),
+                    consistent_with: None,
                 },
             ),
             ColumnPolicy::new(
@@ -1250,6 +1258,7 @@ fn compiler_validates_fake_link_groups_format_key_ref_and_entity_type() {
                     key_ref: "k-fake".to_owned(),
                     kind: FakeKind::FullName,
                     link_group: Some("patient_identity".to_owned()),
+                    consistent_with: None,
                 },
             ),
             ColumnPolicy::new(
@@ -1258,6 +1267,7 @@ fn compiler_validates_fake_link_groups_format_key_ref_and_entity_type() {
                     key_ref: "k-fake".to_owned(),
                     kind: FakeKind::Email,
                     link_group: Some("patient_identity".to_owned()),
+                    consistent_with: None,
                 },
             ),
             ColumnPolicy::new(
@@ -1266,6 +1276,7 @@ fn compiler_validates_fake_link_groups_format_key_ref_and_entity_type() {
                     key_ref: "k-other".to_owned(),
                     kind: FakeKind::FullName,
                     link_group: Some("emergency-contact_1".to_owned()),
+                    consistent_with: None,
                 },
             ),
         ])],
@@ -1302,6 +1313,7 @@ fn compiler_validates_fake_link_groups_format_key_ref_and_entity_type() {
                     key_ref: "k-fake".to_owned(),
                     kind: FakeKind::FirstName,
                     link_group: Some(bad.to_owned()),
+                    consistent_with: None,
                 },
             )])],
         };
@@ -1328,6 +1340,7 @@ fn compiler_validates_fake_link_groups_format_key_ref_and_entity_type() {
                     key_ref: "k-fake-1".to_owned(),
                     kind: FakeKind::FirstName,
                     link_group: Some("patient_identity".to_owned()),
+                    consistent_with: None,
                 },
             ),
             ColumnPolicy::new(
@@ -1336,6 +1349,7 @@ fn compiler_validates_fake_link_groups_format_key_ref_and_entity_type() {
                     key_ref: "k-fake-2".to_owned(),
                     kind: FakeKind::LastName,
                     link_group: Some("patient_identity".to_owned()),
+                    consistent_with: None,
                 },
             ),
         ])],
@@ -1360,6 +1374,7 @@ fn compiler_validates_fake_link_groups_format_key_ref_and_entity_type() {
                     key_ref: "k-fake".to_owned(),
                     kind: FakeKind::FirstName,
                     link_group: Some("patient_identity".to_owned()),
+                    consistent_with: None,
                 },
             ),
             ColumnPolicy::new(
@@ -1368,6 +1383,7 @@ fn compiler_validates_fake_link_groups_format_key_ref_and_entity_type() {
                     key_ref: "k-fake".to_owned(),
                     kind: FakeKind::LastName,
                     link_group: Some("patient_identity".to_owned()),
+                    consistent_with: None,
                 },
             )
             .with_entity(EntityType::Member),
@@ -1426,6 +1442,7 @@ fn categorical_custom_categorical_and_new_fake_kinds_validation() {
                 ],
                 consistent: true,
                 key_ref: Some("k-cat".to_owned()),
+                consistent_with: None,
             },
         ),
         ColumnPolicy::new(
@@ -1434,6 +1451,7 @@ fn categorical_custom_categorical_and_new_fake_kinds_validation() {
                 key_ref: "k-fake".to_owned(),
                 kind: FakeKind::Ssn,
                 link_group: None,
+                consistent_with: None,
             },
         ),
         ColumnPolicy::new("dob", ColumnRule::Null),
@@ -1447,6 +1465,7 @@ fn categorical_custom_categorical_and_new_fake_kinds_validation() {
                 consistent: false,
                 key_ref: None,
                 max_categories: Some(500),
+                consistent_with: None,
             },
         ),
         ColumnPolicy::new(
@@ -1455,6 +1474,7 @@ fn categorical_custom_categorical_and_new_fake_kinds_validation() {
                 key_ref: "k-fake".to_owned(),
                 kind: FakeKind::CreditCard,
                 link_group: None,
+                consistent_with: None,
             },
         ),
         ColumnPolicy::new(
@@ -1463,6 +1483,7 @@ fn categorical_custom_categorical_and_new_fake_kinds_validation() {
                 key_ref: "k-fake".to_owned(),
                 kind: FakeKind::Uuid,
                 link_group: None,
+                consistent_with: None,
             },
         ),
     ]);
@@ -1478,6 +1499,7 @@ fn categorical_custom_categorical_and_new_fake_kinds_validation() {
             consistent: false,
             key_ref: None,
             max_categories: None,
+            consistent_with: None,
         },
     );
     let err = PolicyCompiler::compile(&bad_phi_cat, &tbl, &cls).unwrap_err();
@@ -1494,6 +1516,7 @@ fn categorical_custom_categorical_and_new_fake_kinds_validation() {
             consistent: false,
             key_ref: None,
             max_categories: None,
+            consistent_with: None,
         },
     );
     let err = PolicyCompiler::compile(&bad_secret_cat, &tbl, &cls).unwrap_err();
@@ -1510,6 +1533,7 @@ fn categorical_custom_categorical_and_new_fake_kinds_validation() {
             values: vec![],
             consistent: false,
             key_ref: None,
+            consistent_with: None,
         },
     );
     let err = PolicyCompiler::compile(&empty_vals, &tbl, &cls).unwrap_err();
@@ -1529,6 +1553,7 @@ fn categorical_custom_categorical_and_new_fake_kinds_validation() {
             }],
             consistent: false,
             key_ref: None,
+            consistent_with: None,
         },
     );
     let err = PolicyCompiler::compile(&zero_weight, &tbl, &cls).unwrap_err();
@@ -1545,6 +1570,7 @@ fn categorical_custom_categorical_and_new_fake_kinds_validation() {
             consistent: false,
             key_ref: Some("k-cat".to_owned()),
             max_categories: None,
+            consistent_with: None,
         },
     );
     let err = PolicyCompiler::compile(&bad_key_ref, &tbl, &cls).unwrap_err();

@@ -1107,6 +1107,14 @@ describe('canUserReceiveEvent RBAC parity', () => {
       );
       expect(syncTarget).toBeDefined();
       expect(syncTarget?.immediate).toBeFalsy();
+      const healthTarget = scoped.find(
+        (t) =>
+          Array.isArray(t.filter.queryKey) &&
+          t.filter.queryKey.length === 1 &&
+          t.filter.queryKey[0] === 'pipeline-health-summary',
+      );
+      expect(healthTarget).toBeDefined();
+      expect(healthTarget?.immediate).toBeFalsy();
 
       const fallback = resolveRealtimeInvalidations(
         makeEvent({
@@ -1138,6 +1146,14 @@ describe('canUserReceiveEvent RBAC parity', () => {
       );
       expect(syncTarget).toBeDefined();
       expect(syncTarget?.immediate).toBe(true);
+      const terminalHealthTarget = scoped.find(
+        (t) =>
+          Array.isArray(t.filter.queryKey) &&
+          t.filter.queryKey.length === 1 &&
+          t.filter.queryKey[0] === 'pipeline-health-summary',
+      );
+      expect(terminalHealthTarget).toBeDefined();
+      expect(terminalHealthTarget?.immediate).toBe(true);
 
       const fallback = resolveRealtimeInvalidations(
         makeEvent({

@@ -239,6 +239,7 @@ fn ecommerce_policy(lookup_mode: LookupTableMode) -> PolicySpec {
             }],
             seed_ref: "staging-seed-2026".to_owned(),
             lookup_mode,
+            out_of_subset_mode: unbak_policy::OutOfSubsetTableMode::Full,
             cycle_break_edges: vec![],
             virtual_foreign_keys: vec![],
         }),
@@ -452,6 +453,7 @@ fn cyclic_foreign_keys_are_rejected_until_broken_by_edge_or_truncate() {
             }],
             seed_ref: "seed-1".to_owned(),
             lookup_mode: LookupTableMode::Full,
+            out_of_subset_mode: unbak_policy::OutOfSubsetTableMode::Full,
             cycle_break_edges: vec![],
             virtual_foreign_keys: vec![],
         }),
@@ -735,6 +737,7 @@ fn composite_virtual_foreign_keys_and_validation_errors() {
             }],
             seed_ref: "seed-1".to_owned(),
             lookup_mode: LookupTableMode::Full,
+            out_of_subset_mode: unbak_policy::OutOfSubsetTableMode::Full,
             cycle_break_edges: vec![],
             virtual_foreign_keys: vec![VirtualForeignKey {
                 name: "vfk_events_users".to_owned(),
@@ -1043,6 +1046,7 @@ fn multi_target_disconnected_roots_schedule_in_wave_zero_and_leave_unrelated_ful
             ],
             seed_ref: "seed-multi".to_owned(),
             lookup_mode: LookupTableMode::Full,
+            out_of_subset_mode: unbak_policy::OutOfSubsetTableMode::Full,
             cycle_break_edges: vec![],
             virtual_foreign_keys: vec![],
         }),
@@ -1196,4 +1200,222 @@ fn decimal_and_sub_one_percent_sample_percent_validation() {
             "expected {invalid} to be rejected"
         );
     }
+}
+
+#[test]
+fn out_of_subset_mode_truncate_truncates_only_unconnected_tables_and_protects_transitive_lookups() {
+    use unbak_policy::OutOfSubsetTableMode;
+
+    // Schema:
+    //   customers (target) <- orders (downstream) -> products (upstream lookup) -> categories (transitive upstream lookup)
+    //   unrelated_logs (DeIdentify, unconnected)
+    //   preserved_notes (PreserveDestination, unconnected)
+    let mut catalog = ecommerce_catalog();
+    catalog.tables.push(TableMeta {
+        id: TableId::new("dbo", "categories"),
+        columns: vec![
+            col("category_id", 0, LogicalType::Int64, true),
+            col("category_name", 1, LogicalType::Utf8, false),
+        ],
+        primary_key: vec!["category_id".to_owned()],
+        foreign_keys: vec![],
+        estimated_rows: Some(20),
+        estimated_bytes: None,
+    });
+    // Link products -> categories so categories is a transitive upstream lookup.
+    let products_meta = catalog
+        .tables
+        .iter_mut()
+        .find(|t| t.id == TableId::new("dbo", "products"))
+        .unwrap();
+    products_meta
+        .columns
+        .push(col("category_id", 2, LogicalType::Int64, false));
+    products_meta.foreign_keys.push(ForeignKeyMeta {
+        name: "fk_products_categories".to_owned(),
+        columns: vec!["category_id".to_owned()],
+        referenced_table: TableId::new("dbo", "categories"),
+        referenced_columns: vec!["category_id".to_owned()],
+    });
+    catalog.tables.push(TableMeta {
+        id: TableId::new("dbo", "unrelated_logs"),
+        columns: vec![
+            col("log_id", 0, LogicalType::Int64, true),
+            col("payload", 1, LogicalType::Utf8, false),
+        ],
+        primary_key: vec!["log_id".to_owned()],
+        foreign_keys: vec![],
+        estimated_rows: Some(1_000_000),
+        estimated_bytes: None,
+    });
+    catalog.tables.push(TableMeta {
+        id: TableId::new("dbo", "preserved_notes"),
+        columns: vec![col("note_id", 0, LogicalType::Int64, true)],
+        primary_key: vec!["note_id".to_owned()],
+        foreign_keys: vec![],
+        estimated_rows: Some(500),
+        estimated_bytes: None,
+    });
+
+    let mut cls = ecommerce_classifications();
+    cls.insert(
+        TableId::new("dbo", "categories"),
+        BTreeMap::from([
+            ("category_id".to_owned(), ClassificationLabel::Public),
+            ("category_name".to_owned(), ClassificationLabel::Public),
+        ]),
+    );
+    cls.get_mut(&TableId::new("dbo", "products"))
+        .unwrap()
+        .insert("category_id".to_owned(), ClassificationLabel::Public);
+    cls.insert(
+        TableId::new("dbo", "unrelated_logs"),
+        BTreeMap::from([
+            ("log_id".to_owned(), ClassificationLabel::Public),
+            ("payload".to_owned(), ClassificationLabel::Public),
+        ]),
+    );
+    cls.insert(
+        TableId::new("dbo", "preserved_notes"),
+        BTreeMap::from([("note_id".to_owned(), ClassificationLabel::Public)]),
+    );
+
+    let mut policy = ecommerce_policy(LookupTableMode::Full);
+    policy.tables.push(TablePolicy {
+        table: TableId::new("dbo", "categories"),
+        mode: TableMode::DeIdentify,
+        columns: vec![
+            ColumnPolicy {
+                name: "category_id".to_owned(),
+                rule: ColumnRule::Keep,
+                entity_override: None,
+                comment: None,
+            },
+            ColumnPolicy {
+                name: "category_name".to_owned(),
+                rule: ColumnRule::Keep,
+                entity_override: None,
+                comment: None,
+            },
+        ],
+        row_rules: vec![],
+        entity_binding: None,
+        extra_entity_keys: BTreeMap::new(),
+    });
+    policy.tables.push(TablePolicy {
+        table: TableId::new("dbo", "unrelated_logs"),
+        mode: TableMode::DeIdentify,
+        columns: vec![
+            ColumnPolicy {
+                name: "log_id".to_owned(),
+                rule: ColumnRule::Keep,
+                entity_override: None,
+                comment: None,
+            },
+            ColumnPolicy {
+                name: "payload".to_owned(),
+                rule: ColumnRule::Keep,
+                entity_override: None,
+                comment: None,
+            },
+        ],
+        row_rules: vec![],
+        entity_binding: None,
+        extra_entity_keys: BTreeMap::new(),
+    });
+    policy.tables.push(TablePolicy {
+        table: TableId::new("dbo", "preserved_notes"),
+        mode: TableMode::PreserveDestination,
+        columns: vec![ColumnPolicy {
+            name: "note_id".to_owned(),
+            rule: ColumnRule::Keep,
+            entity_override: None,
+            comment: None,
+        }],
+        row_rules: vec![],
+        entity_binding: None,
+        extra_entity_keys: BTreeMap::new(),
+    });
+    policy.subsetting.as_mut().unwrap().out_of_subset_mode = OutOfSubsetTableMode::Truncate;
+
+    // 1. LookupTableMode::Full + OutOfSubsetTableMode::Truncate:
+    //    - products and categories (transitive upstream lookups) stay Full
+    //    - unrelated_logs (unconnected DeIdentify) becomes Truncate
+    //    - preserved_notes keeps PreserveDestination
+    //    - audit_logs keeps explicit Truncate
+    let plan_full = PolicyCompiler::compile_policy(&policy, &catalog, &cls).expect("compile full");
+    let roles_full: BTreeMap<&TableId, &SubsetTableRole> = plan_full
+        .waves
+        .iter()
+        .flat_map(|w| w.tables.iter().map(|s| (&s.table, &s.role)))
+        .collect();
+    assert!(matches!(
+        roles_full[&TableId::new("dbo", "customers")],
+        SubsetTableRole::Root { .. }
+    ));
+    assert!(matches!(
+        roles_full[&TableId::new("dbo", "orders")],
+        SubsetTableRole::Downstream { .. }
+    ));
+    assert!(matches!(
+        roles_full[&TableId::new("dbo", "order_items")],
+        SubsetTableRole::Downstream { .. }
+    ));
+    assert_eq!(
+        roles_full[&TableId::new("dbo", "products")],
+        &SubsetTableRole::Full
+    );
+    assert_eq!(
+        roles_full[&TableId::new("dbo", "categories")],
+        &SubsetTableRole::Full
+    );
+    assert_eq!(
+        roles_full[&TableId::new("dbo", "unrelated_logs")],
+        &SubsetTableRole::Truncate
+    );
+    assert_eq!(
+        roles_full[&TableId::new("dbo", "preserved_notes")],
+        &SubsetTableRole::PreserveDestination
+    );
+    assert_eq!(
+        roles_full[&TableId::new("dbo", "audit_logs")],
+        &SubsetTableRole::Truncate
+    );
+    // Unconnected table retains intact output schema.
+    let unrelated_plan = &plan_full.tables[&TableId::new("dbo", "unrelated_logs")];
+    let schema = unrelated_plan.output_schema().expect("schema");
+    assert_eq!(schema.fields().len(), 2);
+
+    // 2. LookupTableMode::ReferencedOnly + OutOfSubsetTableMode::Truncate:
+    //    - products and categories become UpstreamLookup
+    //    - unrelated_logs still becomes Truncate
+    policy.subsetting.as_mut().unwrap().lookup_mode = LookupTableMode::ReferencedOnly;
+    let plan_ref =
+        PolicyCompiler::compile_policy(&policy, &catalog, &cls).expect("compile ref_only");
+    let roles_ref: BTreeMap<&TableId, &SubsetTableRole> = plan_ref
+        .waves
+        .iter()
+        .flat_map(|w| w.tables.iter().map(|s| (&s.table, &s.role)))
+        .collect();
+    assert!(matches!(
+        roles_ref[&TableId::new("dbo", "products")],
+        SubsetTableRole::UpstreamLookup { .. }
+    ));
+    assert!(matches!(
+        roles_ref[&TableId::new("dbo", "categories")],
+        SubsetTableRole::UpstreamLookup { .. }
+    ));
+    assert_eq!(
+        roles_ref[&TableId::new("dbo", "unrelated_logs")],
+        &SubsetTableRole::Truncate
+    );
+
+    // 3. Deserializing legacy JSON without `out_of_subset_mode` defaults to `Full`.
+    let legacy_json = r#"{
+        "targets": [{ "target_table": "dbo.customers", "sample_percent": 10 }],
+        "seed_ref": "legacy-seed",
+        "lookup_mode": "full"
+    }"#;
+    let parsed: SubsettingConfig = serde_json::from_str(legacy_json).expect("legacy json");
+    assert_eq!(parsed.out_of_subset_mode, OutOfSubsetTableMode::Full);
 }

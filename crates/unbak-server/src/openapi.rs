@@ -904,6 +904,59 @@ fn build_paths() -> Value {
         }),
     );
     add(
+        "/api/transform-presets/usage",
+        json!({
+            "get": op(
+                "listTransformPresetUsage",
+                "policies",
+                "Compute baseline and override occurrence counts per preset across active policies (catalog:read)",
+                true,
+                json!([]),
+                None,
+                "200",
+                json!({ "type": "array", "items": ref_schema("TransformPresetUsage") })
+            )
+        }),
+    );
+    add(
+        "/api/transform-presets/export",
+        json!({
+            "get": op(
+                "exportTransformPresets",
+                "policies",
+                "Export custom workspace transform presets as portable JSON without raw key material (catalog:read)",
+                true,
+                json!([
+                    {
+                        "name": "ids",
+                        "in": "query",
+                        "required": false,
+                        "description": "Optional comma-separated custom preset UUIDs to export",
+                        "schema": { "type": "string" }
+                    }
+                ]),
+                None,
+                "200",
+                ref_schema("TransformPresetExportBundle")
+            )
+        }),
+    );
+    add(
+        "/api/transform-presets/import",
+        json!({
+            "post": op(
+                "importTransformPresets",
+                "policies",
+                "Validate and import custom transform presets from JSON with conflict handling (policies:author)",
+                true,
+                json!([]),
+                Some(req_body("ImportTransformPresetsRequest")),
+                "200",
+                ref_schema("ImportTransformPresetsResponse")
+            )
+        }),
+    );
+    add(
         "/api/transform-presets/{id}",
         json!({
             "patch": op(
@@ -925,6 +978,21 @@ fn build_paths() -> Value {
                 None,
                 "200",
                 ref_schema("DeleteTransformPresetResponse")
+            )
+        }),
+    );
+    add(
+        "/api/transform-presets/{id}/propagate",
+        json!({
+            "post": op(
+                "propagateTransformPreset",
+                "policies",
+                "Propagate a transform preset into draft versions for selected policies without mutating approved versions (policies:author)",
+                true,
+                json!([id_param.clone()]),
+                Some(req_body("PropagateTransformPresetRequest")),
+                "200",
+                ref_schema("PropagateTransformPresetResponse")
             )
         }),
     );
@@ -1231,42 +1299,79 @@ fn build_paths() -> Value {
             )
         }),
     );
+    let pipeline_filter_params = json!([
+        {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "description": "Optional case-insensitive substring match on pipeline name",
+            "schema": { "type": "string" }
+        },
+        {
+            "name": "schedule_status",
+            "in": "query",
+            "required": false,
+            "description": "Optional schedule status filter (active, paused, or manual)",
+            "schema": ref_schema("PipelineScheduleStatus")
+        },
+        {
+            "name": "tag_ids",
+            "in": "query",
+            "required": false,
+            "description": "Optional comma-separated workspace tag UUIDs (returns pipelines assigned all listed tags)",
+            "schema": { "type": "string" }
+        },
+        {
+            "name": "health_status",
+            "in": "query",
+            "required": false,
+            "description": "Optional sync health status filter (failing, running, healthy, paused, or never_run)",
+            "schema": ref_schema("PipelineHealthStatus")
+        },
+        {
+            "name": "connection_id",
+            "in": "query",
+            "required": false,
+            "description": "Optional source connection UUID filter",
+            "schema": { "type": "string", "format": "uuid" }
+        },
+        {
+            "name": "sink_id",
+            "in": "query",
+            "required": false,
+            "description": "Optional destination sink UUID filter",
+            "schema": { "type": "string", "format": "uuid" }
+        }
+    ]);
     add(
         "/api/pipelines",
         json!({
             "get": op(
                 "listPipelines",
                 "pipelines",
-                "List configured pipelines with optional name substring, schedule status, and tag filters",
+                "List configured pipelines with optional name substring, schedule status, tag, health status, source connection, and destination sink filters",
                 true,
-                json!([
-                    {
-                        "name": "q",
-                        "in": "query",
-                        "required": false,
-                        "description": "Optional case-insensitive substring match on pipeline name",
-                        "schema": { "type": "string" }
-                    },
-                    {
-                        "name": "schedule_status",
-                        "in": "query",
-                        "required": false,
-                        "description": "Optional schedule status filter (active, paused, or manual)",
-                        "schema": ref_schema("PipelineScheduleStatus")
-                    },
-                    {
-                        "name": "tag_ids",
-                        "in": "query",
-                        "required": false,
-                        "description": "Optional comma-separated workspace tag UUIDs (returns pipelines assigned all listed tags)",
-                        "schema": { "type": "string" }
-                    }
-                ]),
+                pipeline_filter_params.clone(),
                 None,
                 "200",
                 json!({ "type": "array", "items": ref_schema("Pipeline") })
             ),
             "post": create_pipeline_op
+        }),
+    );
+    add(
+        "/api/pipelines/health-summary",
+        json!({
+            "get": op(
+                "getWorkspacePipelineHealthSummary",
+                "pipelines",
+                "Return aggregate workspace pipeline health status counts and chronological 8-run sparklines for matching pipelines (catalog:read)",
+                true,
+                pipeline_filter_params,
+                None,
+                "200",
+                ref_schema("WorkspacePipelineHealthSummaryResponse")
+            )
         }),
     );
     add(
@@ -3668,7 +3773,8 @@ fn build_schemas() -> Value {
                 "preferred_types": { "type": "array", "items": ref_schema("ColumnTypeClass") },
                 "required_types": { "type": "array", "items": ref_schema("ColumnTypeClass") },
                 "base_score": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
-                "type_match_bonus": { "type": "number", "minimum": 0.0, "maximum": 0.5 }
+                "type_match_bonus": { "type": "number", "minimum": 0.0, "maximum": 0.5 },
+                "recommended_preset_id": { "type": ["string", "null"], "format": "uuid" }
             }
         }),
     );
@@ -3975,6 +4081,7 @@ fn build_schemas() -> Value {
                 "on_parse_error": { "oneOf": [ref_schema("ParseErrorFallback"), { "type": "null" }] },
                 "preserve_case": { "type": ["boolean", "null"] },
                 "consistent": { "type": ["boolean", "null"] },
+                "consistent_with": { "type": ["string", "null"], "minLength": 1 },
                 "regex_rules": {
                     "oneOf": [
                         {
@@ -4076,6 +4183,205 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "TransformPresetOccurrence",
+        json!({
+            "type": "object",
+            "required": [
+                "policy_id",
+                "policy_name",
+                "policy_version",
+                "policy_version_state",
+                "schema",
+                "table",
+                "column",
+                "is_row_override",
+                "is_override",
+                "action"
+            ],
+            "properties": {
+                "policy_id": { "type": "string", "format": "uuid" },
+                "policy_name": { "type": "string" },
+                "policy_version": { "type": "integer", "minimum": 1 },
+                "policy_version_state": ref_schema("PolicyVersionState"),
+                "schema": { "type": "string" },
+                "table": { "type": "string" },
+                "column": { "type": "string" },
+                "is_row_override": { "type": "boolean" },
+                "row_rule_when": { "type": ["string", "null"] },
+                "is_override": { "type": "boolean" },
+                "action": ref_schema("ColumnAction"),
+                "key_name": { "type": ["string", "null"] },
+                "transform_params": { "oneOf": [ref_schema("TransformParams"), { "type": "null" }] }
+            }
+        }),
+    );
+    add(
+        "TransformPresetUsage",
+        json!({
+            "type": "object",
+            "required": [
+                "preset_id",
+                "baseline_count",
+                "override_count",
+                "affected_policy_count",
+                "occurrences"
+            ],
+            "properties": {
+                "preset_id": { "type": "string", "format": "uuid" },
+                "baseline_count": { "type": "integer", "minimum": 0 },
+                "override_count": { "type": "integer", "minimum": 0 },
+                "affected_policy_count": { "type": "integer", "minimum": 0 },
+                "occurrences": { "type": "array", "items": ref_schema("TransformPresetOccurrence") }
+            }
+        }),
+    );
+    add(
+        "PropagateTransformPresetRequest",
+        json!({
+            "type": "object",
+            "required": ["policy_ids"],
+            "properties": {
+                "policy_ids": { "type": "array", "items": { "type": "string", "format": "uuid" } },
+                "include_overrides": { "type": "boolean" }
+            }
+        }),
+    );
+    add(
+        "PropagatePolicyDraftOutcome",
+        json!({
+            "type": "string",
+            "enum": ["created_draft", "updated_draft", "skipped"]
+        }),
+    );
+    add(
+        "PropagatePolicyDraftResult",
+        json!({
+            "type": "object",
+            "required": ["policy_id", "policy_name", "outcome", "updated_columns"],
+            "properties": {
+                "policy_id": { "type": "string", "format": "uuid" },
+                "policy_name": { "type": "string" },
+                "outcome": ref_schema("PropagatePolicyDraftOutcome"),
+                "version": { "type": ["integer", "null"], "minimum": 1 },
+                "version_id": { "type": ["string", "null"], "format": "uuid" },
+                "updated_columns": { "type": "integer", "minimum": 0 }
+            }
+        }),
+    );
+    add(
+        "PropagateTransformPresetResponse",
+        json!({
+            "type": "object",
+            "required": [
+                "preset_id",
+                "preset_name",
+                "include_overrides",
+                "drafts_created",
+                "drafts_updated",
+                "total_columns_updated",
+                "policies"
+            ],
+            "properties": {
+                "preset_id": { "type": "string", "format": "uuid" },
+                "preset_name": { "type": "string" },
+                "include_overrides": { "type": "boolean" },
+                "drafts_created": { "type": "integer", "minimum": 0 },
+                "drafts_updated": { "type": "integer", "minimum": 0 },
+                "total_columns_updated": { "type": "integer", "minimum": 0 },
+                "policies": { "type": "array", "items": ref_schema("PropagatePolicyDraftResult") }
+            }
+        }),
+    );
+    add(
+        "ExportedTransformPreset",
+        json!({
+            "type": "object",
+            "required": ["name", "action"],
+            "properties": {
+                "name": { "type": "string" },
+                "description": { "type": "string" },
+                "action": ref_schema("ColumnAction"),
+                "key_name": { "type": ["string", "null"] },
+                "transform_params": { "oneOf": [ref_schema("TransformParams"), { "type": "null" }] }
+            }
+        }),
+    );
+    add(
+        "TransformPresetExportBundle",
+        json!({
+            "type": "object",
+            "required": ["schema_version", "exported_at", "presets"],
+            "properties": {
+                "schema_version": { "type": "integer", "minimum": 1 },
+                "exported_at": { "type": "string", "format": "date-time" },
+                "presets": { "type": "array", "items": ref_schema("ExportedTransformPreset") }
+            }
+        }),
+    );
+    add(
+        "PresetImportConflictMode",
+        json!({
+            "type": "string",
+            "enum": ["skip", "rename"]
+        }),
+    );
+    add(
+        "ImportTransformPresetsRequest",
+        json!({
+            "type": "object",
+            "required": ["schema_version", "presets"],
+            "properties": {
+                "schema_version": { "type": "integer", "minimum": 1 },
+                "on_conflict": ref_schema("PresetImportConflictMode"),
+                "presets": { "type": "array", "items": ref_schema("ExportedTransformPreset") }
+            }
+        }),
+    );
+    add(
+        "ImportTransformPresetStatus",
+        json!({
+            "type": "string",
+            "enum": ["created", "renamed", "skipped", "error"]
+        }),
+    );
+    add(
+        "ImportTransformPresetItemResult",
+        json!({
+            "type": "object",
+            "required": ["index", "original_name", "status"],
+            "properties": {
+                "index": { "type": "integer", "minimum": 0 },
+                "original_name": { "type": "string" },
+                "final_name": { "type": ["string", "null"] },
+                "status": ref_schema("ImportTransformPresetStatus"),
+                "preset_id": { "type": ["string", "null"], "format": "uuid" },
+                "error": { "type": ["string", "null"] }
+            }
+        }),
+    );
+    add(
+        "ImportTransformPresetsResponse",
+        json!({
+            "type": "object",
+            "required": [
+                "imported",
+                "results",
+                "created_count",
+                "renamed_count",
+                "skipped_count",
+                "error_count"
+            ],
+            "properties": {
+                "imported": { "type": "array", "items": ref_schema("TransformPresetRecord") },
+                "results": { "type": "array", "items": ref_schema("ImportTransformPresetItemResult") },
+                "created_count": { "type": "integer", "minimum": 0 },
+                "renamed_count": { "type": "integer", "minimum": 0 },
+                "skipped_count": { "type": "integer", "minimum": 0 },
+                "error_count": { "type": "integer", "minimum": 0 }
+            }
+        }),
+    );
+    add(
         "PolicyColumnRule",
         json!({
             "type": "object",
@@ -4141,6 +4447,10 @@ fn build_schemas() -> Value {
         json!({ "type": "string", "enum": ["full", "referenced_only"] }),
     );
     add(
+        "OutOfSubsetTableMode",
+        json!({ "type": "string", "enum": ["full", "truncate"] }),
+    );
+    add(
         "PolicyCycleBreakEdge",
         json!({
             "type": "object",
@@ -4202,6 +4512,7 @@ fn build_schemas() -> Value {
                 },
                 "seed_ref": { "type": "string" },
                 "lookup_mode": ref_schema("LookupTableMode"),
+                "out_of_subset_mode": ref_schema("OutOfSubsetTableMode"),
                 "cycle_break_edges": { "type": "array", "items": ref_schema("PolicyCycleBreakEdge") },
                 "virtual_foreign_keys": { "type": "array", "items": ref_schema("PolicyVirtualForeignKey") }
             }
@@ -4725,6 +5036,10 @@ fn build_schemas() -> Value {
                 "current_action": { "anyOf": [ref_schema("ColumnAction"), { "type": "null" }] },
                 "v1_action": { "type": "string" },
                 "recommended_action": ref_schema("ColumnAction"),
+                "recommended_key_name": { "type": ["string", "null"] },
+                "recommended_transform_params": { "anyOf": [ref_schema("TransformParams"), { "type": "null" }] },
+                "recommended_preset_id": { "type": ["string", "null"], "format": "uuid" },
+                "recommended_preset_name": { "type": ["string", "null"] },
                 "detector": { "type": ["string", "null"] },
                 "confidence_score": { "type": ["number", "null"] },
                 "rationale": { "type": "string" }
@@ -5540,6 +5855,75 @@ fn build_schemas() -> Value {
     add(
         "PipelineScheduleStatus",
         json!({ "type": "string", "enum": ["active", "paused", "manual"] }),
+    );
+    add(
+        "PipelineHealthStatus",
+        json!({ "type": "string", "enum": ["failing", "running", "healthy", "paused", "never_run"] }),
+    );
+    add(
+        "PipelineHealthCounts",
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["total", "failing", "running", "healthy", "paused", "never_run"],
+            "properties": {
+                "total": { "type": "integer", "minimum": 0 },
+                "failing": { "type": "integer", "minimum": 0 },
+                "running": { "type": "integer", "minimum": 0 },
+                "healthy": { "type": "integer", "minimum": 0 },
+                "paused": { "type": "integer", "minimum": 0 },
+                "never_run": { "type": "integer", "minimum": 0 }
+            }
+        }),
+    );
+    add(
+        "PipelineHealthRunOutcome",
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["run_id", "status", "started_at", "finished_at"],
+            "properties": {
+                "run_id": { "type": "string", "format": "uuid" },
+                "status": ref_schema("RunStatus"),
+                "started_at": { "type": "string", "format": "date-time" },
+                "finished_at": { "type": ["string", "null"], "format": "date-time" }
+            }
+        }),
+    );
+    add(
+        "PipelineHealthItem",
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+                "pipeline_id",
+                "health_status",
+                "recent_runs",
+                "latest_run_at",
+                "latest_run_status",
+                "consecutive_failures"
+            ],
+            "properties": {
+                "pipeline_id": { "type": "string", "format": "uuid" },
+                "health_status": ref_schema("PipelineHealthStatus"),
+                "recent_runs": { "type": "array", "items": ref_schema("PipelineHealthRunOutcome") },
+                "latest_run_at": { "type": ["string", "null"], "format": "date-time" },
+                "latest_run_status": { "anyOf": [ref_schema("RunStatus"), { "type": "null" }] },
+                "consecutive_failures": { "type": "integer", "minimum": 0 }
+            }
+        }),
+    );
+    add(
+        "WorkspacePipelineHealthSummaryResponse",
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["counts", "pipelines"],
+            "properties": {
+                "counts": ref_schema("PipelineHealthCounts"),
+                "pipelines": { "type": "array", "items": ref_schema("PipelineHealthItem") }
+            }
+        }),
     );
     let mut clone_pipeline_props = serde_json::Map::new();
     insert_pipeline_core_properties(&mut clone_pipeline_props);
@@ -6454,6 +6838,32 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "WebhookCustomHeader",
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name"],
+            "properties": {
+                "name": { "type": "string", "minLength": 1, "maxLength": 128 },
+                "value": { "type": ["string", "null"], "maxLength": 2048 },
+                "secret_id": { "type": ["string", "null"], "format": "uuid" },
+                "value_prefix": { "type": ["string", "null"], "maxLength": 64 }
+            }
+        }),
+    );
+    add(
+        "WebhookPayloadProperty",
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["key", "value_template"],
+            "properties": {
+                "key": { "type": "string", "minLength": 1, "maxLength": 128 },
+                "value_template": { "type": "string", "maxLength": 2048 }
+            }
+        }),
+    );
+    add(
         "TestNotificationChannelDraftRequest",
         json!({
             "type": "object",
@@ -6465,7 +6875,9 @@ fn build_schemas() -> Value {
                 "recipients": { "type": "array", "items": { "type": "string", "format": "email" }, "maxItems": 20, "default": [] },
                 "events": { "type": "array", "items": ref_schema("RealtimeEventKind"), "default": [] },
                 "secret_id": { "type": ["string", "null"], "format": "uuid" },
-                "channel_id": { "type": ["string", "null"], "format": "uuid" }
+                "channel_id": { "type": ["string", "null"], "format": "uuid" },
+                "custom_headers": { "type": "array", "items": ref_schema("WebhookCustomHeader"), "maxItems": 16 },
+                "payload_properties": { "type": "array", "items": ref_schema("WebhookPayloadProperty"), "maxItems": 32 }
             }
         }),
     );
@@ -6516,6 +6928,8 @@ fn build_schemas() -> Value {
                 "environments": { "type": "array", "items": ref_schema("PolicyEnvironment") },
                 "enabled": { "type": "boolean" },
                 "secret_id": { "type": ["string", "null"], "format": "uuid" },
+                "custom_headers": { "type": "array", "items": ref_schema("WebhookCustomHeader"), "maxItems": 16 },
+                "payload_properties": { "type": "array", "items": ref_schema("WebhookPayloadProperty"), "maxItems": 32 },
                 "created_at": { "type": "string", "format": "date-time" },
                 "updated_at": { "type": "string", "format": "date-time" }
             }
@@ -6535,7 +6949,9 @@ fn build_schemas() -> Value {
                 "pipeline_ids": { "type": "array", "items": { "type": "string", "format": "uuid" }, "default": [] },
                 "environments": { "type": "array", "items": ref_schema("PolicyEnvironment"), "default": [] },
                 "enabled": { "type": "boolean", "default": true },
-                "secret_id": { "type": ["string", "null"], "format": "uuid" }
+                "secret_id": { "type": ["string", "null"], "format": "uuid" },
+                "custom_headers": { "type": "array", "items": ref_schema("WebhookCustomHeader"), "maxItems": 16 },
+                "payload_properties": { "type": "array", "items": ref_schema("WebhookPayloadProperty"), "maxItems": 32 }
             }
         }),
     );
@@ -6552,7 +6968,9 @@ fn build_schemas() -> Value {
                 "pipeline_ids": { "type": ["array", "null"], "items": { "type": "string", "format": "uuid" } },
                 "environments": { "type": ["array", "null"], "items": ref_schema("PolicyEnvironment") },
                 "enabled": { "type": ["boolean", "null"] },
-                "secret_id": { "type": ["string", "null"], "format": "uuid" }
+                "secret_id": { "type": ["string", "null"], "format": "uuid" },
+                "custom_headers": { "type": ["array", "null"], "items": ref_schema("WebhookCustomHeader"), "maxItems": 16 },
+                "payload_properties": { "type": ["array", "null"], "items": ref_schema("WebhookPayloadProperty"), "maxItems": 32 }
             }
         }),
     );

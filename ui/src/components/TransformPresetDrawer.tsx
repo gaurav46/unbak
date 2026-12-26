@@ -15,6 +15,7 @@ import {
   AlertTriangle,
   ArrowDown,
   ArrowUp,
+  ArrowUpRight,
   BookmarkPlus,
   CheckCircle2,
   ChevronDown,
@@ -51,7 +52,14 @@ import type {
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useSession } from '../context/SessionContext';
 import { diffPathRules } from '../lib/policyDiff';
+import {
+  formatLowerEnvBlockedHint,
+  getLowerEnvForbiddenActionReason,
+  getLowerEnvForbiddenActions,
+  getLowerEnvRecommendedSafeAction,
+} from '../lib/lowerEnvGuardrails';
 import { POLICY_COLUMN_ACTIONS, POLICY_ROW_OVERRIDE_ACTIONS } from '../lib/policyJson';
+import { isModifiedClick, serializeRoute } from '../lib/router';
 import { useDismissFocusRestore, useListRemovalFocus } from '../lib/useDismissFocusRestore';
 import {
   actionSupportsKeyName,
@@ -87,7 +95,11 @@ import {
   TextInput,
 } from './FormControls';
 import { InlineConfirmAction } from './InlineConfirmAction';
-import { KeyReferenceField, LeafTransformParamsEditor } from './LeafTransformParamsEditor';
+import {
+  KeyReferenceField,
+  LeafTransformParamsEditor,
+  type TableColumnOption,
+} from './LeafTransformParamsEditor';
 import { LoadingStatus } from './LiveStatusRegion';
 import { SlideOverDrawer } from './SlideOverDrawer';
 import { ScrollableRegion } from './ScrollableRegion';
@@ -123,6 +135,8 @@ export interface TransformPresetDrawerProps {
   canPreview: boolean;
   onUpdateColumn: (patch: Partial<PolicyColumnRule>) => void;
   onClose: () => void;
+  /** Optional navigation handler to open the top-level Transform Presets screen (`/presets`). */
+  onManagePresets?: () => void;
   /** Optional fallback element to focus on close when the original trigger is unavailable. */
   returnFocusRef?: RefObject<HTMLElement | null>;
   /** When provided, opens the drawer in conditional row override mode. */
@@ -134,6 +148,8 @@ export interface TransformPresetDrawerProps {
   docked?: boolean;
   /** Live health status of the adjacent table preview when `docked` is true. */
   previewStatus?: TablePreviewStatus;
+  /** Optional full catalog column list for this table (including hidden/unselected columns). */
+  catalogColumns?: readonly TableColumnOption[];
 }
 
 const INVALID_LINK_GROUP_PRESET_ERROR = 'Fix the invalid link group before saving this preset.';
@@ -276,10 +292,12 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
   canPreview,
   onUpdateColumn,
   onClose,
+  onManagePresets,
   returnFocusRef,
   conditionalOverride,
   docked = false,
   previewStatus = 'live',
+  catalogColumns,
 }: TransformPresetDrawerProps) {
   const isTablePreserved = tableRule.mode === 'preserve_destination';
   const editable = editableProp && !isTablePreserved;
@@ -346,7 +364,34 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     }
   };
 
+  const availableTableColumns = useMemo<TableColumnOption[]>(() => {
+    const byName = new Map<string, TableColumnOption>();
+    for (const col of catalogColumns ?? []) {
+      byName.set(col.name, col);
+    }
+    for (const col of tableRule.columns) {
+      if (!byName.has(col.column)) {
+        byName.set(col.column, { name: col.column });
+      }
+    }
+    return Array.from(byName.values());
+  }, [catalogColumns, tableRule.columns]);
+
   const availableActions = isOverrideMode ? POLICY_ROW_OVERRIDE_ACTIONS : POLICY_COLUMN_ACTIONS;
+  const lowerEnvForbiddenActions = useMemo(
+    () => getLowerEnvForbiddenActions(environment, effectiveRule.classification),
+    [environment, effectiveRule.classification],
+  );
+  const lowerEnvForbiddenSet = useMemo(
+    () => new Set<ColumnAction>(lowerEnvForbiddenActions),
+    [lowerEnvForbiddenActions],
+  );
+  const isCurrentActionForbidden = lowerEnvForbiddenSet.has(effectiveRule.action);
+  const safeReplacementAction = getLowerEnvRecommendedSafeAction(effectiveRule.classification);
+  const blockedActionsHint = formatLowerEnvBlockedHint(lowerEnvForbiddenActions);
+  const forbiddenActionReason = isCurrentActionForbidden
+    ? getLowerEnvForbiddenActionReason(effectiveRule.action, effectiveRule.classification)
+    : null;
   const availablePresets = useMemo(
     () => (isOverrideMode ? presets.filter((p) => p.action !== 'drop') : presets),
     [isOverrideMode, presets],
@@ -1809,9 +1854,23 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
 
       {/* Workspace Preset */}
       <div className="space-y-1.5">
-        <label htmlFor={presetSelectId} className="block text-xs font-medium text-slate-700">
-          Workspace preset
-        </label>
+        <div className="flex items-center justify-between gap-2">
+          <label htmlFor={presetSelectId} className="block text-xs font-medium text-slate-700">
+            Workspace preset
+          </label>
+          <a
+            href={serializeRoute({ screen: 'presets', params: {} })}
+            onClick={(event) => {
+              if (!onManagePresets || isModifiedClick(event)) return;
+              event.preventDefault();
+              onManagePresets();
+            }}
+            className="inline-flex items-center gap-0.5 text-[11px] font-medium text-indigo-700 hover:text-indigo-900 hover:underline"
+          >
+            Manage all presets
+            <ArrowUpRight className="h-3 w-3" aria-hidden="true" />
+          </a>
+        </div>
         <div className="flex items-start gap-2">
           <QueryBackedSelect
             ref={presetSelectRef}
@@ -1993,19 +2052,45 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
         <label htmlFor={actionSelectId} className="block text-xs font-medium text-slate-700">
           Action
         </label>
-        <Select
-          id={actionSelectId}
-          disabled={!editable}
-          value={effectiveRule.action}
-          onChange={(e) => handleActionChange(e.target.value as ColumnAction)}
-          className="w-full rounded-md px-2.5 py-1.5 text-xs"
-        >
-          {availableActions.map((a) => (
-            <option key={a} value={a}>
-              {a}
-            </option>
-          ))}
-        </Select>
+        <div className="flex items-center gap-2">
+          <Select
+            id={actionSelectId}
+            aria-invalid={isCurrentActionForbidden || undefined}
+            disabled={!editable}
+            value={effectiveRule.action}
+            onChange={(e) => handleActionChange(e.target.value as ColumnAction)}
+            className={`min-w-0 flex-1 rounded-md px-2.5 py-1.5 text-xs ${
+              isCurrentActionForbidden
+                ? 'border-rose-500 text-rose-900 focus:border-rose-600 focus:ring-rose-500'
+                : ''
+            }`}
+          >
+            {availableActions.map((a) => {
+              const isOptionForbidden = lowerEnvForbiddenSet.has(a);
+              return (
+                <option key={a} value={a} disabled={isOptionForbidden}>
+                  {isOptionForbidden ? `${a} (Blocked in lower-env)` : a}
+                </option>
+              );
+            })}
+          </Select>
+          {isCurrentActionForbidden && editable && (
+            <button
+              type="button"
+              onClick={() => handleActionChange(safeReplacementAction)}
+              className="shrink-0 rounded-md border border-indigo-600 bg-white px-2.5 py-1.5 text-xs font-medium text-indigo-700 hover:bg-indigo-50 whitespace-nowrap"
+            >
+              Use {safeReplacementAction}
+            </button>
+          )}
+        </div>
+        {forbiddenActionReason ? (
+          <p role="alert" className="text-[11px] font-medium text-rose-800">
+            {forbiddenActionReason}
+          </p>
+        ) : blockedActionsHint ? (
+          <p className="text-[11px] text-slate-600">{blockedActionsHint}</p>
+        ) : null}
       </div>
 
       {/* Key name (tokenize, fake, date_shift, consistent character_scramble) */}
@@ -2035,6 +2120,8 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
           draftSourceKey={draftSourceKey}
           onChange={updateParams}
           flushRef={flushTopLevelDraftsRef}
+          tableColumns={availableTableColumns}
+          currentColumnName={effectiveRule.column}
           extraFakeContent={
             <div className="space-y-1.5">
               <FormField

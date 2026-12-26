@@ -27,6 +27,7 @@ import {
   focusFieldById,
 } from './FormControls';
 import { LoadingStatus } from './LiveStatusRegion';
+import type { TableColumnOption } from './LeafTransformParamsEditor';
 import type { PickerQueryStatus } from './PickerQueryState';
 import { QueryErrorBanner } from './QueryErrorBanner';
 import { TablePreviewGrid, type PreviewDisplayMode } from './TablePreviewGrid';
@@ -44,6 +45,9 @@ export interface TablePreviewPanelProps {
   canAuthor: boolean;
   canPreview: boolean;
   onUpdateColumn: (columnName: string, patch: Partial<PolicyColumnRule>) => void;
+  /** Optional full catalog column list for this table (including hidden/unselected columns). */
+  catalogColumns?: readonly TableColumnOption[];
+  onManagePresets?: () => void;
 }
 
 interface UnmaskReasonFormProps {
@@ -123,6 +127,8 @@ export function TablePreviewPanel({
   canAuthor,
   canPreview,
   onUpdateColumn,
+  catalogColumns,
+  onManagePresets,
 }: TablePreviewPanelProps) {
   const { hasPermission } = useSession();
   const canUnmask = hasPermission('samples:unmask');
@@ -756,7 +762,9 @@ export function TablePreviewPanel({
           canPreview={canPreview}
           onUpdateColumn={handleUpdateActiveColumn}
           onClose={handleCloseDrawer}
+          onManagePresets={onManagePresets}
           returnFocusRef={drawerReturnFocusRef}
+          catalogColumns={catalogColumns}
         />
       )}
     </div>

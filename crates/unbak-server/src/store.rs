@@ -50,32 +50,35 @@ use crate::models::{
     DeleteTransformPresetResponse, DeleteUserResponse, DiscoveryJob, DocEntry, DryRunResponse,
     FailDiscoveryJobRequest, FailPartitionOutcome, FailPartitionRequest, FailProbeJobRequest,
     FakeKind, GeneralizeMode, GovernanceReadiness, HeartbeatDiscoveryJobRequest, HeartbeatRequest,
-    ImportPipelineRequest, InvitationDeliveryStatus, LeaseDiscoveryJobRequest,
-    LeasePartitionRequest, LeaseProbeJobRequest, LeaseWorkRequest, LeasedDiscoveryJob,
-    LeasedProbeJob, LeasedWork, LineageEdge, LoginResponse, LogoutOtherSessionsResponse,
-    LogoutResponse, NotificationChannel, NotificationChannelKind, NotificationDelivery, Permission,
-    PermissionOverride, Pipeline, PipelineExport, PipelineScheduleStatus,
-    PipelineSyncSummaryResponse, PipelineTag, PipelineTimelineCategory, PipelineTimelineResponse,
-    Policy, PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment, PolicyExport,
-    PolicyVersion, PolicyVersionState, PolicyVersionSummary, PqcChallengeResponse,
-    PqcEncryptedEnvelope, PqcPublicKeysResponse, PreviewSchemaChangesForDraftRequest,
+    ImportPipelineRequest, ImportTransformPresetsRequest, ImportTransformPresetsResponse,
+    InvitationDeliveryStatus, LeaseDiscoveryJobRequest, LeasePartitionRequest,
+    LeaseProbeJobRequest, LeaseWorkRequest, LeasedDiscoveryJob, LeasedProbeJob, LeasedWork,
+    LineageEdge, LoginResponse, LogoutOtherSessionsResponse, LogoutResponse, NotificationChannel,
+    NotificationChannelKind, NotificationDelivery, Permission, PermissionOverride, Pipeline,
+    PipelineExport, PipelineHealthStatus, PipelineScheduleStatus, PipelineSyncSummaryResponse,
+    PipelineTag, PipelineTimelineCategory, PipelineTimelineResponse, Policy,
+    PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment, PolicyExport, PolicyVersion,
+    PolicyVersionState, PolicyVersionSummary, PqcChallengeResponse, PqcEncryptedEnvelope,
+    PqcPublicKeysResponse, PreviewSchemaChangesForDraftRequest,
     PreviewSchemaChangesForDraftResponse, ProbeJob, ProbeJobTargetKind, ProbeJobTargetSpec,
-    ProbeStepResult, PushPartitionLogsRequest, PushPartitionLogsResponse,
-    RecordPostJobResultRequest, ReportProbeProgressRequest, ResolveSchemaChangeRequest,
-    RetryFailedPartitionsRequest, ReviewClassificationRequest, RevokeApiTokenResponse,
-    RevokeSessionResponse, RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest,
-    RotateSecretRequest, RulePack, Run, RunListResponse, RunLogEntry, RunLogLevel, RunLogsResponse,
-    RunPartition, RunStatus, ScheduledTickOutcome, SchemaChange, SchemaChangeKind,
-    SchemaChangeSeverity, SchemaChangeStatus, SecretRef, SeedSampleDatasetResponse,
-    SinkPolicyTablesEntry, SinkRecord, SourceSnapshot, StartPostJobRequest, StartRunRequest,
-    TransformParams, TransformPresetRecord, UnmaskSampleRequest, UnmaskSampleResponse,
+    ProbeStepResult, PropagateTransformPresetRequest, PropagateTransformPresetResponse,
+    PushPartitionLogsRequest, PushPartitionLogsResponse, RecordPostJobResultRequest,
+    ReportProbeProgressRequest, ResolveSchemaChangeRequest, RetryFailedPartitionsRequest,
+    ReviewClassificationRequest, RevokeApiTokenResponse, RevokeSessionResponse,
+    RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, RulePack,
+    Run, RunListResponse, RunLogEntry, RunLogLevel, RunLogsResponse, RunPartition, RunStatus,
+    ScheduledTickOutcome, SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus,
+    SecretRef, SeedSampleDatasetResponse, SinkPolicyTablesEntry, SinkRecord, SourceSnapshot,
+    StartPostJobRequest, StartRunRequest, TransformParams, TransformPresetExportBundle,
+    TransformPresetRecord, TransformPresetUsage, UnmaskSampleRequest, UnmaskSampleResponse,
     UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
     UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePipelineTagRequest,
     UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest, UpdateSinkRequest,
     UpdateTransformPresetRequest, UpdateUserRequest, UpdateWorkspaceSmtpSettingsRequest,
     UpsertDocRequest, UserInvitation, UserProfile, ValidateInvitationResponse,
-    ValidatePasswordResetResponse, WorkerActivityKind, WorkerFleetSummary, WorkerFleetTransition,
-    WorkerStatus, WorkspaceSmtpSettings,
+    ValidatePasswordResetResponse, WebhookCustomHeader, WebhookPayloadProperty, WorkerActivityKind,
+    WorkerFleetSummary, WorkerFleetTransition, WorkerStatus,
+    WorkspacePipelineHealthSummaryResponse, WorkspaceSmtpSettings,
 };
 use crate::notifications::ResolvedEventScope;
 
@@ -1289,6 +1292,27 @@ pub const MAX_NOTIFICATION_SCOPE_PIPELINES: usize = 200;
 /// Maximum number of validated RFC 5322 email recipients permitted per `email` notification channel.
 pub const MAX_NOTIFICATION_EMAIL_RECIPIENTS: usize = 20;
 
+/// Maximum number of custom HTTP headers permitted per `generic_webhook` notification channel.
+pub const MAX_WEBHOOK_CUSTOM_HEADERS: usize = 16;
+
+/// Maximum byte length of a custom HTTP header name.
+pub const MAX_WEBHOOK_HEADER_NAME_LEN: usize = 128;
+
+/// Maximum byte length of a plain-text custom HTTP header value.
+pub const MAX_WEBHOOK_HEADER_VALUE_LEN: usize = 2048;
+
+/// Maximum byte length of an optional secret-backed custom HTTP header prefix (for example `"Bearer "`).
+pub const MAX_WEBHOOK_HEADER_PREFIX_LEN: usize = 64;
+
+/// Maximum number of custom top-level JSON payload properties permitted per `generic_webhook` channel.
+pub const MAX_WEBHOOK_PAYLOAD_PROPERTIES: usize = 32;
+
+/// Maximum character length of a custom JSON payload property key.
+pub const MAX_WEBHOOK_PAYLOAD_KEY_LEN: usize = 128;
+
+/// Maximum byte length of a custom JSON payload property value template.
+pub const MAX_WEBHOOK_PAYLOAD_VALUE_TEMPLATE_LEN: usize = 2048;
+
 /// Maximum byte length of a single RFC 5322 email address (RFC 5321 path limit).
 pub const MAX_EMAIL_ADDRESS_LEN: usize = 254;
 
@@ -1492,6 +1516,264 @@ pub fn validate_notification_email_recipients(recipients: &[String]) -> Result<V
         }
     }
     Ok(deduped)
+}
+
+/// Returns `true` if `name` is a reserved HTTP header name that custom webhook headers must not
+/// override (`Host`, `Content-Length`, `Content-Type`, hop-by-hop/framing headers, `Cookie`,
+/// `Set-Cookie`, or any `X-Unbak-*` header).
+#[must_use]
+pub fn is_reserved_webhook_header_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "host"
+            | "content-length"
+            | "content-type"
+            | "transfer-encoding"
+            | "connection"
+            | "keep-alive"
+            | "proxy-connection"
+            | "proxy-authorization"
+            | "te"
+            | "trailer"
+            | "upgrade"
+            | "expect"
+            | "cookie"
+            | "set-cookie"
+    ) || lower.starts_with("x-unbak-")
+}
+
+/// Validate a single custom HTTP header name (RFC 7230 token, bounded length, non-reserved).
+///
+/// # Errors
+/// Returns [`ServerError::Validation`] if the header name is empty, exceeds
+/// [`MAX_WEBHOOK_HEADER_NAME_LEN`], contains control/whitespace characters, is not a valid HTTP
+/// header name, or targets a reserved header (`Host`, `Content-Length`, `Content-Type`, `X-Unbak-*`).
+pub fn validate_webhook_header_name(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ServerError::Validation(
+            "custom header name must be non-empty".to_owned(),
+        ));
+    }
+    if trimmed.len() > MAX_WEBHOOK_HEADER_NAME_LEN {
+        return Err(ServerError::Validation(format!(
+            "custom header name must be at most {MAX_WEBHOOK_HEADER_NAME_LEN} bytes"
+        )));
+    }
+    if trimmed.bytes().any(|b| b <= 0x20 || b >= 0x7f) {
+        return Err(ServerError::Validation(
+            "custom header name must contain only valid ASCII HTTP header token characters"
+                .to_owned(),
+        ));
+    }
+    if reqwest::header::HeaderName::from_bytes(trimmed.as_bytes()).is_err() {
+        return Err(ServerError::Validation(format!(
+            "custom header name `{trimmed}` is not a valid HTTP header name"
+        )));
+    }
+    if is_reserved_webhook_header_name(trimmed) {
+        return Err(ServerError::Validation(format!(
+            "custom header `{trimmed}` is reserved and cannot be overridden (`Host`, `Content-Length`, `Content-Type`, and `X-Unbak-*` are managed by unbak)"
+        )));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn contains_header_control_bytes(raw: &str) -> bool {
+    raw.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
+/// Validate custom HTTP headers for a notification channel.
+///
+/// # Errors
+/// Returns [`ServerError::Validation`] if non-empty headers are supplied for a non-`generic_webhook`
+/// channel, if more than [`MAX_WEBHOOK_CUSTOM_HEADERS`] (16) entries are supplied, or if any entry
+/// has an invalid/reserved/duplicate header name, control characters, or invalid value/secret_id
+/// pairing.
+pub fn validate_notification_custom_headers(
+    kind: NotificationChannelKind,
+    headers: &[WebhookCustomHeader],
+) -> Result<Vec<WebhookCustomHeader>> {
+    if headers.is_empty() {
+        return Ok(Vec::new());
+    }
+    if kind != NotificationChannelKind::GenericWebhook {
+        return Err(ServerError::Validation(
+            "custom_headers are only supported for `generic_webhook` notification channels"
+                .to_owned(),
+        ));
+    }
+    if headers.len() > MAX_WEBHOOK_CUSTOM_HEADERS {
+        return Err(ServerError::Validation(format!(
+            "generic webhook channels may configure at most {MAX_WEBHOOK_CUSTOM_HEADERS} custom headers"
+        )));
+    }
+    let mut seen_names = BTreeSet::new();
+    let mut validated = Vec::with_capacity(headers.len());
+    for header in headers {
+        let name = validate_webhook_header_name(&header.name)?;
+        let lower = name.to_ascii_lowercase();
+        if !seen_names.insert(lower) {
+            return Err(ServerError::Validation(format!(
+                "duplicate custom header name `{name}`"
+            )));
+        }
+        match (&header.value, header.secret_id) {
+            (Some(_), Some(_)) => {
+                return Err(ServerError::Validation(format!(
+                    "custom header `{name}` must specify either `value` or `secret_id`, not both"
+                )));
+            }
+            (None, None) => {
+                return Err(ServerError::Validation(format!(
+                    "custom header `{name}` must specify either `value` or `secret_id`"
+                )));
+            }
+            (Some(raw_value), None) => {
+                if header
+                    .value_prefix
+                    .as_deref()
+                    .is_some_and(|p| !p.is_empty())
+                {
+                    return Err(ServerError::Validation(format!(
+                        "custom header `{name}` may only set `value_prefix` when backed by `secret_id`"
+                    )));
+                }
+                if contains_header_control_bytes(raw_value) {
+                    return Err(ServerError::Validation(format!(
+                        "custom header `{name}` value must not contain control characters or CRLF"
+                    )));
+                }
+                if raw_value.trim().is_empty() {
+                    return Err(ServerError::Validation(format!(
+                        "custom header `{name}` value must be non-empty"
+                    )));
+                }
+                if raw_value.len() > MAX_WEBHOOK_HEADER_VALUE_LEN {
+                    return Err(ServerError::Validation(format!(
+                        "custom header `{name}` value must be at most {MAX_WEBHOOK_HEADER_VALUE_LEN} bytes"
+                    )));
+                }
+                if reqwest::header::HeaderValue::from_str(raw_value).is_err() {
+                    return Err(ServerError::Validation(format!(
+                        "custom header `{name}` value contains invalid HTTP header bytes"
+                    )));
+                }
+                validated.push(WebhookCustomHeader {
+                    name,
+                    value: Some(raw_value.clone()),
+                    secret_id: None,
+                    value_prefix: None,
+                });
+            }
+            (None, Some(secret_id)) => {
+                let normalized_prefix = match header.value_prefix.as_deref() {
+                    None | Some("") => None,
+                    Some(prefix) => {
+                        if prefix.len() > MAX_WEBHOOK_HEADER_PREFIX_LEN {
+                            return Err(ServerError::Validation(format!(
+                                "custom header `{name}` value_prefix must be at most {MAX_WEBHOOK_HEADER_PREFIX_LEN} bytes"
+                            )));
+                        }
+                        if contains_header_control_bytes(prefix) {
+                            return Err(ServerError::Validation(format!(
+                                "custom header `{name}` value_prefix must not contain control characters or CRLF"
+                            )));
+                        }
+                        if reqwest::header::HeaderValue::from_str(prefix).is_err() {
+                            return Err(ServerError::Validation(format!(
+                                "custom header `{name}` value_prefix contains invalid HTTP header bytes"
+                            )));
+                        }
+                        Some(prefix.to_owned())
+                    }
+                };
+                validated.push(WebhookCustomHeader {
+                    name,
+                    value: None,
+                    secret_id: Some(secret_id),
+                    value_prefix: normalized_prefix,
+                });
+            }
+        }
+    }
+    Ok(validated)
+}
+
+/// Validate custom top-level JSON payload properties for a notification channel.
+///
+/// # Errors
+/// Returns [`ServerError::Validation`] if non-empty properties are supplied for a
+/// non-`generic_webhook` channel, if more than [`MAX_WEBHOOK_PAYLOAD_PROPERTIES`] (32) entries are
+/// supplied, or if any key is empty, duplicated, too long, or contains control characters.
+pub fn validate_notification_payload_properties(
+    kind: NotificationChannelKind,
+    properties: &[WebhookPayloadProperty],
+) -> Result<Vec<WebhookPayloadProperty>> {
+    if properties.is_empty() {
+        return Ok(Vec::new());
+    }
+    if kind != NotificationChannelKind::GenericWebhook {
+        return Err(ServerError::Validation(
+            "payload_properties are only supported for `generic_webhook` notification channels"
+                .to_owned(),
+        ));
+    }
+    if properties.len() > MAX_WEBHOOK_PAYLOAD_PROPERTIES {
+        return Err(ServerError::Validation(format!(
+            "generic webhook channels may configure at most {MAX_WEBHOOK_PAYLOAD_PROPERTIES} custom payload properties"
+        )));
+    }
+    let mut seen_keys = BTreeSet::new();
+    let mut validated = Vec::with_capacity(properties.len());
+    for prop in properties {
+        let key = prop.key.trim();
+        if key.is_empty() {
+            return Err(ServerError::Validation(
+                "custom payload property key must be non-empty".to_owned(),
+            ));
+        }
+        if key.chars().count() > MAX_WEBHOOK_PAYLOAD_KEY_LEN {
+            return Err(ServerError::Validation(format!(
+                "custom payload property key `{key}` must be at most {MAX_WEBHOOK_PAYLOAD_KEY_LEN} characters"
+            )));
+        }
+        if key.chars().any(char::is_control) {
+            return Err(ServerError::Validation(
+                "custom payload property key must not contain control characters".to_owned(),
+            ));
+        }
+        if matches!(key, "__proto__" | "constructor" | "prototype") {
+            return Err(ServerError::Validation(format!(
+                "custom payload property key `{key}` is not permitted"
+            )));
+        }
+        if !seen_keys.insert(key.to_owned()) {
+            return Err(ServerError::Validation(format!(
+                "duplicate custom payload property key `{key}`"
+            )));
+        }
+        if prop.value_template.len() > MAX_WEBHOOK_PAYLOAD_VALUE_TEMPLATE_LEN {
+            return Err(ServerError::Validation(format!(
+                "custom payload property `{key}` value_template must be at most {MAX_WEBHOOK_PAYLOAD_VALUE_TEMPLATE_LEN} bytes"
+            )));
+        }
+        if prop
+            .value_template
+            .chars()
+            .any(|c| c.is_control() && c != '\n' && c != '\t')
+        {
+            return Err(ServerError::Validation(format!(
+                "custom payload property `{key}` value_template must not contain control characters"
+            )));
+        }
+        validated.push(WebhookPayloadProperty {
+            key: key.to_owned(),
+            value_template: prop.value_template.clone(),
+        });
+    }
+    Ok(validated)
 }
 
 /// Validate a workspace SMTP relay hostname.
@@ -1933,7 +2215,8 @@ pub struct RunLogListParams {
     pub limit: Option<usize>,
 }
 
-/// Filter parameters for [`MetadataStore::list_pipelines_filtered`].
+/// Filter parameters for [`MetadataStore::list_pipelines_filtered`] and
+/// [`MetadataStore::get_workspace_pipeline_health_summary`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PipelineListParams {
     /// Optional case-insensitive substring filter on pipeline name.
@@ -1942,6 +2225,12 @@ pub struct PipelineListParams {
     pub schedule_status: Option<PipelineScheduleStatus>,
     /// Optional workspace tag IDs filter (pipelines must have all specified tags).
     pub tag_ids: Vec<Uuid>,
+    /// Optional sync health status filter (`failing`, `running`, `healthy`, `paused`, or `never_run`).
+    pub health_status: Option<PipelineHealthStatus>,
+    /// Optional source connection UUID filter.
+    pub connection_id: Option<Uuid>,
+    /// Optional destination sink UUID filter.
+    pub sink_id: Option<Uuid>,
 }
 
 /// Filter and pagination parameters for [`MetadataStore::list_runs`].
@@ -1987,6 +2276,9 @@ pub const MAX_SCHEMA_CHANGES_PAGE_LIMIT: usize = 500;
 
 /// Default number of recent runs returned by `GET /api/pipelines/{id}/sync-summary` when `limit` is omitted.
 pub const DEFAULT_PIPELINE_SYNC_SUMMARY_LIMIT: usize = 8;
+
+/// Number of recent run outcomes included per pipeline in `GET /api/pipelines/health-summary`.
+pub const DEFAULT_PIPELINE_HEALTH_SPARKLINE_RUNS: usize = 8;
 
 /// Maximum number of recent runs returned by `GET /api/pipelines/{id}/sync-summary`.
 pub const MAX_PIPELINE_SYNC_SUMMARY_LIMIT: usize = 30;
@@ -2492,6 +2784,30 @@ pub trait MetadataStore: Send + Sync {
         preset_id: Uuid,
     ) -> Result<DeleteTransformPresetResponse>;
 
+    /// Compute baseline and override occurrence counts across active policies' latest versions.
+    async fn list_transform_preset_usage(&self) -> Result<Vec<TransformPresetUsage>>;
+
+    /// Propagate a transform preset's configuration into draft versions for selected policies.
+    async fn propagate_transform_preset(
+        &self,
+        actor: &AuthUser,
+        preset_id: Uuid,
+        req: PropagateTransformPresetRequest,
+    ) -> Result<PropagateTransformPresetResponse>;
+
+    /// Export custom workspace transform presets as a portable JSON bundle (no raw key material).
+    async fn export_transform_presets(
+        &self,
+        ids: Option<Vec<Uuid>>,
+    ) -> Result<TransformPresetExportBundle>;
+
+    /// Validate and import custom transform presets from a JSON bundle with conflict handling.
+    async fn import_transform_presets(
+        &self,
+        actor: &AuthUser,
+        req: ImportTransformPresetsRequest,
+    ) -> Result<ImportTransformPresetsResponse>;
+
     /// List governance policies (active only by default; include archived when `include_archived` is `true`).
     async fn list_policies(&self, include_archived: bool) -> Result<Vec<Policy>>;
 
@@ -2645,8 +2961,16 @@ pub trait MetadataStore: Send + Sync {
     /// List all pipelines.
     async fn list_pipelines(&self) -> Result<Vec<Pipeline>>;
 
-    /// List pipelines filtered by optional name substring and schedule status.
+    /// List pipelines filtered by optional name substring, schedule status, tags, health status,
+    /// source connection, and destination sink.
     async fn list_pipelines_filtered(&self, params: PipelineListParams) -> Result<Vec<Pipeline>>;
+
+    /// Compute workspace-wide pipeline health status counts and chronological 8-run sparklines
+    /// across all pipelines matching `params` in a single pass.
+    async fn get_workspace_pipeline_health_summary(
+        &self,
+        params: PipelineListParams,
+    ) -> Result<WorkspacePipelineHealthSummaryResponse>;
 
     /// Create a pipeline referencing an approved policy version and append an audit entry.
     async fn create_pipeline(
@@ -3370,8 +3694,9 @@ pub trait MetadataStore: Send + Sync {
         secret_id: Option<Uuid>,
     ) -> Result<()>;
 
-    /// Validate that `actor` is authorized to bind or reuse `secret_id` for a draft notification
-    /// channel test targeting `(kind, url)` without persisting any changes.
+    /// Validate that `actor` is authorized to bind or reuse `secret_id` and any secret-backed
+    /// `custom_headers` for a draft notification channel test targeting `(kind, url)` without
+    /// persisting any changes.
     async fn validate_notification_channel_secret_binding(
         &self,
         actor: &AuthUser,
@@ -3379,6 +3704,7 @@ pub trait MetadataStore: Send + Sync {
         kind: NotificationChannelKind,
         url: &str,
         secret_id: Option<Uuid>,
+        custom_headers: &[WebhookCustomHeader],
     ) -> Result<()>;
 }
 
@@ -3485,30 +3811,8 @@ pub(crate) const fn is_lower_env_action_forbidden(
     }
 }
 
-/// Canonical ordering of [`ColumnAction`] variants used when computing deterministic
-/// `forbidden_actions` lists for drift preview responses.
-const ALL_COLUMN_ACTIONS: [ColumnAction; 17] = [
-    ColumnAction::Keep,
-    ColumnAction::Drop,
-    ColumnAction::Null,
-    ColumnAction::Redact,
-    ColumnAction::Tokenize,
-    ColumnAction::Fake,
-    ColumnAction::DateShift,
-    ColumnAction::Generalize,
-    ColumnAction::Cast,
-    ColumnAction::JsonMask,
-    ColumnAction::XmlMask,
-    ColumnAction::CharacterScramble,
-    ColumnAction::RegexMask,
-    ColumnAction::Noise,
-    ColumnAction::Constant,
-    ColumnAction::Categorical,
-    ColumnAction::CustomCategorical,
-];
-
 /// Return the authoritative list of [`ColumnAction`] values forbidden for a column with `label`
-/// in `environment`, derived directly from [`is_lower_env_action_forbidden`].
+/// in `environment`, derived directly from [`ColumnAction::ALL`] and [`is_lower_env_action_forbidden`].
 #[must_use]
 pub(crate) fn forbidden_actions_for_column(
     environment: PolicyEnvironment,
@@ -3520,7 +3824,7 @@ pub(crate) fn forbidden_actions_for_column(
     let Some(label) = label else {
         return Vec::new();
     };
-    ALL_COLUMN_ACTIONS
+    ColumnAction::ALL
         .into_iter()
         .filter(|&action| is_lower_env_action_forbidden(label, action))
         .collect()
@@ -4115,6 +4419,19 @@ pub fn validate_transform_params(
                 .then_some("consistent")
             })
             .or_else(|| {
+                (params.consistent_with.is_some()
+                    && !matches!(
+                        allowed,
+                        ParamGroup::CharacterScramble
+                            | ParamGroup::Noise
+                            | ParamGroup::Categorical
+                            | ParamGroup::CustomCategorical
+                            | ParamGroup::DateShift
+                            | ParamGroup::Fake
+                    ))
+                .then_some("consistent_with")
+            })
+            .or_else(|| {
                 (params.preserve_nulls.is_some()
                     && !matches!(allowed, ParamGroup::Noise | ParamGroup::Constant))
                 .then_some("preserve_nulls")
@@ -4194,6 +4511,27 @@ pub fn validate_transform_params(
         return Err(ServerError::Validation(format!(
             "{target_desc} `generalize(bucket)` width must be at least 2 (got {width})"
         )));
+    }
+
+    if let Some(raw_col) = params.consistent_with.as_deref() {
+        if raw_col.trim().is_empty() {
+            return Err(ServerError::Validation(format!(
+                "{target_desc} `consistent_with` must be a non-empty column name"
+            )));
+        }
+        if matches!(
+            action,
+            ColumnAction::CharacterScramble
+                | ColumnAction::Noise
+                | ColumnAction::Categorical
+                | ColumnAction::CustomCategorical
+        ) && params.consistent != Some(true)
+        {
+            return Err(ServerError::Validation(format!(
+                "{target_desc} `consistent_with` requires `consistent: true` for `{}`",
+                action.as_str()
+            )));
+        }
     }
 
     if let Some(raw_group) = params.link_group.as_deref()
@@ -6251,7 +6589,7 @@ pub const BUILTIN_PRESET_FAKE_EMAIL_ID: Uuid = Uuid::from_u128(0x307);
 pub const MAX_CUSTOM_TRANSFORM_PRESETS: usize = 128;
 
 /// Maximum allowed byte length for a transform preset name.
-const MAX_TRANSFORM_PRESET_NAME_LEN: usize = 128;
+pub const MAX_TRANSFORM_PRESET_NAME_LEN: usize = 128;
 
 /// Maximum allowed byte length for a transform preset description.
 const MAX_TRANSFORM_PRESET_DESCRIPTION_LEN: usize = 512;
@@ -6446,6 +6784,24 @@ pub fn builtin_transform_presets() -> Vec<TransformPresetRecord> {
     ]
 }
 
+/// Compare two transform preset configurations for baseline equality, normalizing empty
+/// `key_name` strings and empty [`TransformParams`] structs to `None`.
+#[must_use]
+pub fn transform_preset_config_matches(
+    lhs_action: ColumnAction,
+    lhs_key_name: Option<&str>,
+    lhs_params: Option<&TransformParams>,
+    rhs_action: ColumnAction,
+    rhs_key_name: Option<&str>,
+    rhs_params: Option<&TransformParams>,
+) -> bool {
+    let lhs_key = lhs_key_name.map(str::trim).filter(|s| !s.is_empty());
+    let rhs_key = rhs_key_name.map(str::trim).filter(|s| !s.is_empty());
+    let lhs_p = lhs_params.filter(|params| !params.is_empty());
+    let rhs_p = rhs_params.filter(|params| !params.is_empty());
+    lhs_action == rhs_action && lhs_key == rhs_key && lhs_p == rhs_p
+}
+
 /// Validate a custom workspace transform preset before persisting.
 ///
 /// # Errors
@@ -6628,6 +6984,14 @@ pub fn validate_custom_rule_pack(pack: &RulePack) -> Result<()> {
                 "rule `{rule_id}` has invalid type_match_bonus: must be finite and within 0.0..=0.5"
             )));
         }
+        if let Some(ref raw_preset_id) = rule.recommended_preset_id {
+            let trimmed = raw_preset_id.trim();
+            if Uuid::parse_str(trimmed).is_err() {
+                return Err(ServerError::BadRequest(format!(
+                    "rule `{rule_id}` has invalid recommended_preset_id: must be a valid UUID"
+                )));
+            }
+        }
     }
 
     pack.compile().map_err(|err| match err {
@@ -6641,6 +7005,42 @@ pub fn validate_custom_rule_pack(pack: &RulePack) -> Result<()> {
         }
     })?;
 
+    Ok(())
+}
+
+/// Validate that every `recommended_preset_id` referenced by `rules` resolves to an existing
+/// workspace [`TransformPresetRecord`] (either built-in or custom) and canonicalize the UUID
+/// strings in place.
+///
+/// # Errors
+///
+/// Returns `ServerError::BadRequest` if any `recommended_preset_id` is not a valid UUID or does
+/// not match an existing workspace transform preset.
+pub fn validate_rule_pack_preset_references(
+    rules: &mut [unbak_classify::ColumnRule],
+    custom_presets: &BTreeMap<Uuid, TransformPresetRecord>,
+) -> Result<()> {
+    let builtin_ids: BTreeSet<Uuid> = builtin_transform_presets()
+        .into_iter()
+        .map(|p| p.id)
+        .collect();
+    for rule in rules {
+        let Some(ref raw_preset_id) = rule.recommended_preset_id else {
+            continue;
+        };
+        let rule_id = rule.id.trim();
+        let preset_uuid = Uuid::parse_str(raw_preset_id.trim()).map_err(|_| {
+            ServerError::BadRequest(format!(
+                "rule `{rule_id}` has invalid recommended_preset_id: must be a valid UUID"
+            ))
+        })?;
+        if !builtin_ids.contains(&preset_uuid) && !custom_presets.contains_key(&preset_uuid) {
+            return Err(ServerError::BadRequest(format!(
+                "rule `{rule_id}` references unknown transform preset `{preset_uuid}`"
+            )));
+        }
+        rule.recommended_preset_id = Some(preset_uuid.to_string());
+    }
     Ok(())
 }
 
@@ -7123,6 +7523,7 @@ mod tests {
                     }],
                     seed_ref: "staging-seed".to_owned(),
                     lookup_mode: LookupTableMode::Full,
+                    out_of_subset_mode: crate::models::OutOfSubsetTableMode::Full,
                     cycle_break_edges: vec![],
                     virtual_foreign_keys: vec![],
                 }),
@@ -9333,6 +9734,7 @@ mod tests {
             preserve_nulls: None,
             values: None,
             max_categories: None,
+            consistent_with: None,
         };
 
         // For JsonMask, peel off each preceding disallowed group in exact precedence order.
@@ -9775,5 +10177,246 @@ mod tests {
         )
         .expect_err("regex group redact with key_name must fail");
         assert_lists_all(&regex_err.to_string());
+    }
+
+    #[test]
+    fn forbidden_actions_for_column_includes_categorical_and_covers_all_variants() {
+        assert_eq!(
+            forbidden_actions_for_column(
+                PolicyEnvironment::LowerEnv,
+                Some(ClassificationLabel::PhiDirect)
+            ),
+            vec![
+                ColumnAction::Keep,
+                ColumnAction::Generalize,
+                ColumnAction::Cast,
+                ColumnAction::Noise,
+                ColumnAction::Categorical,
+            ]
+        );
+        assert_eq!(
+            forbidden_actions_for_column(
+                PolicyEnvironment::LowerEnv,
+                Some(ClassificationLabel::FreeTextPossiblePhi)
+            ),
+            vec![
+                ColumnAction::Keep,
+                ColumnAction::Generalize,
+                ColumnAction::Cast,
+                ColumnAction::Noise,
+                ColumnAction::Categorical,
+            ]
+        );
+        assert_eq!(
+            forbidden_actions_for_column(
+                PolicyEnvironment::LowerEnv,
+                Some(ClassificationLabel::Secret)
+            ),
+            vec![
+                ColumnAction::Keep,
+                ColumnAction::Redact,
+                ColumnAction::Generalize,
+                ColumnAction::Cast,
+                ColumnAction::Noise,
+                ColumnAction::Categorical,
+            ]
+        );
+
+        for allowed_label in [
+            None,
+            Some(ClassificationLabel::PhiQuasi),
+            Some(ClassificationLabel::Pii),
+            Some(ClassificationLabel::Confidential),
+            Some(ClassificationLabel::Public),
+        ] {
+            assert!(
+                forbidden_actions_for_column(PolicyEnvironment::LowerEnv, allowed_label).is_empty(),
+                "expected no forbidden actions in lower-env for {allowed_label:?}"
+            );
+        }
+
+        for label in [
+            ClassificationLabel::PhiDirect,
+            ClassificationLabel::FreeTextPossiblePhi,
+            ClassificationLabel::Secret,
+            ClassificationLabel::PhiQuasi,
+            ClassificationLabel::Pii,
+            ClassificationLabel::Confidential,
+            ClassificationLabel::Public,
+        ] {
+            assert!(
+                forbidden_actions_for_column(PolicyEnvironment::ProdAnalytics, Some(label))
+                    .is_empty(),
+                "prod-analytics must not forbid actions for {label:?}"
+            );
+
+            let forbidden = forbidden_actions_for_column(PolicyEnvironment::LowerEnv, Some(label));
+            for action in ColumnAction::ALL {
+                assert_eq!(
+                    forbidden.contains(&action),
+                    is_lower_env_action_forbidden(label, action),
+                    "forbidden_actions_for_column and is_lower_env_action_forbidden disagree for ({label:?}, {action:?})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn validates_rule_pack_recommended_preset_id_references() {
+        let builtin_id = builtin_transform_presets()[0].id;
+        let custom_id = Uuid::new_v4();
+        let unknown_id = Uuid::new_v4();
+
+        let mut custom_presets = BTreeMap::new();
+        custom_presets.insert(
+            custom_id,
+            TransformPresetRecord {
+                id: custom_id,
+                name: "Custom MRN Tokenize".to_owned(),
+                description: "Tokenize MRN".to_owned(),
+                action: ColumnAction::Tokenize,
+                key_name: Some("patient-token-key".to_owned()),
+                transform_params: None,
+                built_in: false,
+                created_by: None,
+                updated_by: None,
+                created_at: Timestamp::UNIX_EPOCH,
+                updated_at: Timestamp::UNIX_EPOCH,
+            },
+        );
+
+        let make_rule = |preset_id: Option<String>| unbak_classify::ColumnRule {
+            id: "custom.mrn".to_owned(),
+            description: "MRN".to_owned(),
+            label: unbak_classify::SensitivityLabel::PhiDirect,
+            name_pattern: "mrn".to_owned(),
+            preferred_types: Vec::new(),
+            required_types: Vec::new(),
+            base_score: 0.9,
+            type_match_bonus: 0.0,
+            recommended_preset_id: preset_id,
+        };
+
+        // Valid built-in and custom preset IDs pass and get canonicalized.
+        let mut valid_rules = vec![
+            make_rule(Some(format!(" {} ", builtin_id))),
+            make_rule(Some(custom_id.to_string())),
+            make_rule(None),
+        ];
+        validate_rule_pack_preset_references(&mut valid_rules, &custom_presets)
+            .expect("valid preset references must succeed");
+        assert_eq!(
+            valid_rules[0].recommended_preset_id.as_deref(),
+            Some(builtin_id.to_string().as_str())
+        );
+
+        // Unknown UUID fails with BadRequest.
+        let mut unknown_rules = vec![make_rule(Some(unknown_id.to_string()))];
+        let err = validate_rule_pack_preset_references(&mut unknown_rules, &custom_presets)
+            .expect_err("unknown preset UUID must fail");
+        assert!(err.to_string().contains("unknown transform preset"));
+
+        // Malformed UUID fails with BadRequest.
+        let mut malformed_rules = vec![make_rule(Some("not-a-uuid".to_owned()))];
+        let err = validate_rule_pack_preset_references(&mut malformed_rules, &custom_presets)
+            .expect_err("malformed preset UUID must fail");
+        assert!(err.to_string().contains("must be a valid UUID"));
+    }
+
+    #[test]
+    fn validate_transform_params_checks_consistent_with_rules() {
+        use crate::models::TransformParams;
+        use unbak_policy::{FakeKind, FiniteF64, NoiseMode};
+
+        // Allowed for character_scramble when consistent is true.
+        assert!(
+            validate_transform_params(
+                ColumnAction::CharacterScramble,
+                &TransformParams {
+                    consistent: Some(true),
+                    consistent_with: Some("account_id".to_owned()),
+                    ..Default::default()
+                },
+                None,
+                None,
+                "column `public.t.c`",
+            )
+            .is_ok()
+        );
+
+        // Allowed for date_shift and fake without explicit `consistent` flag.
+        assert!(
+            validate_transform_params(
+                ColumnAction::DateShift,
+                &TransformParams {
+                    max_days: Some(30),
+                    consistent_with: Some("patient_id".to_owned()),
+                    ..Default::default()
+                },
+                None,
+                None,
+                "column `public.t.c`",
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_transform_params(
+                ColumnAction::Fake,
+                &TransformParams {
+                    kind: Some(FakeKind::FullName),
+                    consistent_with: Some("patient_id".to_owned()),
+                    ..Default::default()
+                },
+                None,
+                None,
+                "column `public.t.c`",
+            )
+            .is_ok()
+        );
+
+        // Rejected when consistent is false/omitted for toggleable actions.
+        let err = validate_transform_params(
+            ColumnAction::Noise,
+            &TransformParams {
+                noise_mode: Some(NoiseMode::Additive),
+                scale: Some(FiniteF64::new(1.0).unwrap()),
+                consistent: Some(false),
+                consistent_with: Some("account_id".to_owned()),
+                ..Default::default()
+            },
+            None,
+            None,
+            "column `public.t.c`",
+        )
+        .expect_err("consistent_with must require consistent: true for noise");
+        assert!(err.to_string().contains("consistent"));
+
+        // Rejected for blank reference column name.
+        let err = validate_transform_params(
+            ColumnAction::DateShift,
+            &TransformParams {
+                consistent_with: Some("   ".to_owned()),
+                ..Default::default()
+            },
+            None,
+            None,
+            "column `public.t.c`",
+        )
+        .expect_err("blank consistent_with must be rejected");
+        assert!(err.to_string().contains("consistent_with"));
+
+        // Rejected for disallowed actions (e.g., redact).
+        let err = validate_transform_params(
+            ColumnAction::Redact,
+            &TransformParams {
+                consistent_with: Some("account_id".to_owned()),
+                ..Default::default()
+            },
+            None,
+            None,
+            "column `public.t.c`",
+        )
+        .expect_err("consistent_with must be rejected for redact");
+        assert!(err.to_string().contains("consistent_with"));
     }
 }

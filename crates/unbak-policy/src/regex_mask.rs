@@ -636,6 +636,7 @@ mod tests {
                 preserve_case: true,
                 consistent: false,
                 key_ref: None,
+                consistent_with: None,
             },
         )
         .expect("unkeyed character_scramble compiles in lower-env");
@@ -649,6 +650,7 @@ mod tests {
                 preserve_case: false,
                 consistent: true,
                 key_ref: Some("scramble-key".to_owned()),
+                consistent_with: None,
             },
         )
         .expect("keyed consistent character_scramble compiles");
@@ -662,6 +664,7 @@ mod tests {
                 preserve_case: true,
                 consistent: true,
                 key_ref: None,
+                consistent_with: None,
             },
         );
         assert!(matches!(missing_key, Err(PolicyError::InvalidRule { .. })));
@@ -674,6 +677,7 @@ mod tests {
                 preserve_case: true,
                 consistent: false,
                 key_ref: Some("unused-key".to_owned()),
+                consistent_with: None,
             },
         );
         assert!(matches!(extra_key, Err(PolicyError::InvalidRule { .. })));
@@ -686,6 +690,7 @@ mod tests {
                 preserve_case: true,
                 consistent: false,
                 key_ref: None,
+                consistent_with: None,
             },
         );
         assert!(matches!(non_utf8, Err(PolicyError::InvalidRule { .. })));
@@ -702,6 +707,7 @@ mod tests {
                         preserve_case: true,
                         consistent: false,
                         key_ref: None,
+                        consistent_with: None,
                     },
                     ColumnRule::Redact {
                         mask_char: '*',
@@ -808,6 +814,7 @@ mod tests {
                             preserve_case: true,
                             consistent: false,
                             key_ref: None,
+                            consistent_with: None,
                         }],
                     }],
                     replace_all: true,
@@ -831,6 +838,7 @@ mod tests {
             consistent: false,
             key_ref: None,
             preserve_nulls: true,
+            consistent_with: None,
         };
         let rules = vec![RegexMaskRule {
             pattern: r"([0-9]+)".to_owned(),

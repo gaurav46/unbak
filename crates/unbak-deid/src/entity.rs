@@ -41,14 +41,26 @@ pub const DOMAIN_DATE_SHIFT: &[u8] = b"unbak:date-shift:v1";
 /// Domain-separation tag for keyed deterministic character scrambling.
 pub const DOMAIN_CHAR_SCRAMBLE: &[u8] = b"unbak:char-scramble:v1";
 
+/// Domain-separation tag for cross-column keyed deterministic character scrambling (`consistent_with`).
+pub const DOMAIN_CHAR_SCRAMBLE_REF: &[u8] = b"unbak:char-scramble-ref:v1";
+
 /// Domain-separation tag for keyed deterministic numeric noise perturbation.
 pub const DOMAIN_NOISE: &[u8] = b"unbak:noise:v1";
+
+/// Domain-separation tag for cross-column keyed deterministic numeric noise (`consistent_with`).
+pub const DOMAIN_NOISE_REF: &[u8] = b"unbak:noise-ref:v1";
 
 /// Domain-separation tag for keyed deterministic categorical frequency resampling.
 pub const DOMAIN_CATEGORICAL: &[u8] = b"unbak:categorical:v1";
 
+/// Domain-separation tag for cross-column keyed deterministic categorical resampling (`consistent_with`).
+pub const DOMAIN_CATEGORICAL_REF: &[u8] = b"unbak:categorical-ref:v1";
+
 /// Domain-separation tag for keyed deterministic custom categorical weighted sampling.
 pub const DOMAIN_CUSTOM_CATEGORICAL: &[u8] = b"unbak:custom-categorical:v1";
+
+/// Domain-separation tag for cross-column keyed deterministic custom categorical sampling (`consistent_with`).
+pub const DOMAIN_CUSTOM_CATEGORICAL_REF: &[u8] = b"unbak:custom-categorical-ref:v1";
 
 /// 1-byte presence tag marking a `NULL` entity key (cannot collide with any non-null key string).
 pub const ENTITY_KEY_ABSENT_TAG: &[u8] = &[0x00];

@@ -1813,4 +1813,161 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
       expect(filterSelect).toHaveFocus();
     });
   });
+
+  it('edits seeded generic webhook custom headers and message body properties with variable chips and live JSON preview', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'security');
+    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+
+    // Seeded PagerDuty channel displays custom header & JSON badges
+    const channelsList = await screen.findByRole('list', {
+      name: /configured alert channels list/i,
+    });
+    expect(within(channelsList).getByText(/2 custom headers/i)).toBeInTheDocument();
+    expect(within(channelsList).getByText(/custom json \(3\)/i)).toBeInTheDocument();
+
+    await user.click(
+      within(channelsList).getByRole('button', { name: /edit pagerduty security webhook/i }),
+    );
+
+    const formRegion = await screen.findByRole('region', { name: /edit alert channel/i });
+    expect(within(formRegion).getByText(/2 custom headers configured/i)).toBeInTheDocument();
+    expect(within(formRegion).getByLabelText(/custom header 1 name/i)).toHaveValue('X-Routing-Key');
+    expect(within(formRegion).getByLabelText(/custom header 2 name/i)).toHaveValue('Authorization');
+    expect(within(formRegion).getByLabelText(/custom header 2 value prefix/i)).toHaveValue(
+      'Bearer ',
+    );
+
+    // Switch to Message Body tab
+    await user.click(within(formRegion).getByRole('tab', { name: /message body/i }));
+    expect(within(formRegion).getByLabelText(/property 1 json key/i)).toHaveValue('title');
+    expect(within(formRegion).getByLabelText(/property 2 json key/i)).toHaveValue('severity');
+    expect(within(formRegion).getByLabelText(/property 3 json key/i)).toHaveValue('source_url');
+
+    // Live JSON preview reflects seeded custom properties
+    const preview = within(formRegion).getByTestId('webhook-live-json-preview');
+    expect(preview.textContent).toContain(
+      '"title": "pqc_key_rotation_overdue: ML-KEM-768 rotation window exceeded"',
+    );
+    expect(preview.textContent).toContain('"severity": "high"');
+    expect(preview.textContent).toContain('"source_url": "/security-audit/pqc-keys/key_01"');
+
+    // Clicking a variable chip inserts into the focused value template input
+    const prop1Val = within(formRegion).getByLabelText(/property 1 value template/i);
+    await user.click(prop1Val);
+    await user.click(within(formRegion).getByRole('button', { name: '{occurred_at}' }));
+    expect(prop1Val).toHaveValue('{event_kind}: {summary}{occurred_at}');
+    expect(within(formRegion).getByTestId('webhook-live-json-preview').textContent).toContain(
+      '2026-12-25T16:00:00Z',
+    );
+
+    // Collapsing Live JSON preview hides the <pre>
+    await user.click(within(formRegion).getByRole('button', { name: /live json preview/i }));
+    expect(within(formRegion).queryByTestId('webhook-live-json-preview')).not.toBeInTheDocument();
+  });
+
+  it('validates reserved headers and saves a generic webhook with custom headers, custom JSON properties, and draft test', async () => {
+    const user = userEvent.setup();
+    const draftBodies: Array<Record<string, unknown>> = [];
+    const createBodies: Array<Record<string, unknown>> = [];
+
+    server.use(
+      http.post(`${API_BASE}/notifications/channels/test`, async ({ request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        draftBodies.push(body);
+        return HttpResponse.json({
+          status: 'delivered',
+          channel_kind: body.kind,
+          event_kind: 'run_failed',
+          http_status: 200,
+          latency_ms: 42,
+          error_detail: null,
+          request_payload_preview: JSON.stringify({ summary: 'ok' }),
+          response_body_snippet: '{"ok":true}',
+          tested_at: '2026-12-25T16:00:00Z',
+        });
+      }),
+      http.post(`${API_BASE}/notifications/channels`, async ({ request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        createBodies.push(body);
+        return HttpResponse.json(
+          {
+            id: '00000000-0000-4000-80aa-000000000099',
+            name: body.name,
+            kind: body.kind,
+            url: body.url,
+            recipients: [],
+            events: body.events,
+            pipeline_ids: [],
+            environments: [],
+            enabled: true,
+            secret_id: body.secret_id ?? null,
+            custom_headers: body.custom_headers ?? [],
+            payload_properties: body.payload_properties ?? [],
+            created_at: '2026-12-25T16:00:00Z',
+            updated_at: '2026-12-25T16:00:00Z',
+          },
+          { status: 201 },
+        );
+      }),
+    );
+
+    renderAppAs('casey.admin', 'security');
+    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+    const formRegion = await screen.findByRole('region', { name: /new alert channel/i });
+
+    await user.click(within(formRegion).getByRole('button', { name: /generic https/i }));
+    const nameInput = within(formRegion).getByLabelText(/^name$/i);
+    await user.click(nameInput);
+    await user.paste('Opsgenie Incident API');
+    const urlInput = within(formRegion).getByLabelText(/endpoint url/i);
+    await user.click(urlInput);
+    await user.paste('https://api.opsgenie.example.com/v2/alerts');
+
+    // Add a reserved header -> submit triggers inline error
+    await user.click(within(formRegion).getByRole('button', { name: /add header/i }));
+    const header1Name = within(formRegion).getByLabelText(/custom header 1 name/i);
+    await user.click(header1Name);
+    await user.paste('Content-Type');
+    const header1Value = within(formRegion).getByLabelText(/custom header 1 value$/i);
+    await user.click(header1Value);
+    await user.paste('text/plain');
+
+    await user.click(within(formRegion).getByRole('button', { name: /save channel/i }));
+    expect(await within(formRegion).findByRole('alert')).toHaveTextContent(/reserved/i);
+
+    // Fix to a valid header name
+    await user.clear(header1Name);
+    await user.click(header1Name);
+    await user.paste('X-Team-Key');
+
+    // Switch to Message Body -> Custom properties
+    await user.click(within(formRegion).getByRole('tab', { name: /message body/i }));
+    await user.click(within(formRegion).getByRole('button', { name: /custom properties/i }));
+    expect(within(formRegion).getByLabelText(/property 1 json key/i)).toHaveValue('title');
+
+    // Send draft test and verify custom_headers & payload_properties are sent
+    await user.click(within(formRegion).getByRole('button', { name: /send test/i }));
+    expect(await within(formRegion).findByText(/draft test delivered/i)).toBeInTheDocument();
+    expect(draftBodies).toHaveLength(1);
+    expect(draftBodies[0]).toMatchObject({
+      custom_headers: [
+        { name: 'X-Team-Key', value: 'text/plain', secret_id: null, value_prefix: null },
+      ],
+      payload_properties: [{ key: 'title', value_template: '{event_kind}: {summary}' }],
+    });
+
+    // Save channel and verify payload
+    await user.click(within(formRegion).getByRole('button', { name: /save channel/i }));
+    expect(await within(formRegion).findByText(/saved alert channel/i)).toBeInTheDocument();
+    expect(createBodies).toHaveLength(1);
+    expect(createBodies[0]).toMatchObject({
+      name: 'Opsgenie Incident API',
+      kind: 'generic_webhook',
+      custom_headers: [
+        { name: 'X-Team-Key', value: 'text/plain', secret_id: null, value_prefix: null },
+      ],
+      payload_properties: [{ key: 'title', value_template: '{event_kind}: {summary}' }],
+    });
+  });
 });

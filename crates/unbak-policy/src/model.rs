@@ -519,6 +519,10 @@ pub enum ColumnRule {
         /// `consistent` is `true`, omitted when `consistent` is `false`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         key_ref: Option<String>,
+        /// Optional reference column in the same table used to seed deterministic output when
+        /// `consistent` is `true`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        consistent_with: Option<String>,
     },
     /// Deterministic HMAC-SHA256 tokenization (optionally format-preserving).
     Tokenize {
@@ -537,6 +541,10 @@ pub enum ColumnRule {
         /// Optional intra-table column link group name so correlated columns share an entity seed.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         link_group: Option<String>,
+        /// Optional reference column in the same table overriding the entity key column for
+        /// deterministic seeding.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        consistent_with: Option<String>,
     },
     /// Per-entity deterministic date/timestamp shift preserving exact intervals (`b - a`).
     DateShift {
@@ -550,6 +558,10 @@ pub enum ColumnRule {
         /// Apply HIPAA Safe Harbor age > 89 top-coding when `true`.
         #[serde(default)]
         generalize_over_89: bool,
+        /// Optional reference column in the same table overriding the entity key column for
+        /// deterministic shift derivation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        consistent_with: Option<String>,
     },
     /// Generalize values (Safe Harbor ZIP3, year-only date, or numeric bucket).
     Generalize {
@@ -611,6 +623,10 @@ pub enum ColumnRule {
         /// Preserve existing `NULL` values when `true` (default: `true`); perturb `0` when `false`.
         #[serde(default = "default_true")]
         preserve_nulls: bool,
+        /// Optional reference column in the same table used to seed deterministic noise when
+        /// `consistent` is `true`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        consistent_with: Option<String>,
     },
     /// Replace column values with a fixed typed constant literal.
     Constant {
@@ -637,6 +653,10 @@ pub enum ColumnRule {
         /// (defaults to [`DEFAULT_MAX_CATEGORICAL_DISTINCT`]).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_categories: Option<usize>,
+        /// Optional reference column in the same table used to seed deterministic resampling when
+        /// `consistent` is `true`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        consistent_with: Option<String>,
     },
     /// Single-pass weighted sampling from an approved ordered list of custom category values.
     CustomCategorical {
@@ -649,6 +669,10 @@ pub enum ColumnRule {
         /// `consistent` is `true`, omitted when `consistent` is `false`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         key_ref: Option<String>,
+        /// Optional reference column in the same table used to seed deterministic sampling when
+        /// `consistent` is `true`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        consistent_with: Option<String>,
     },
 }
 
@@ -777,6 +801,29 @@ impl fmt::Display for LookupTableMode {
     }
 }
 
+/// Strategy for active `DeIdentify` tables outside the subsetting graph (neither targets,
+/// downstream dependents, nor upstream lookup tables).
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum OutOfSubsetTableMode {
+    /// Copy all rows from unconnected active tables (default, preserving legacy behavior).
+    #[default]
+    Full,
+    /// Emit zero rows while preserving destination table schemas for unconnected active tables.
+    Truncate,
+}
+
+impl fmt::Display for OutOfSubsetTableMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Full => f.write_str("full"),
+            Self::Truncate => f.write_str("truncate"),
+        }
+    }
+}
+
 /// Steward-confirmed foreign-key edge ignored during cycle detection and subsetting cascade.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct CycleBreakEdge {
@@ -828,6 +875,9 @@ pub struct SubsettingConfig {
     /// Strategy for upstream lookup tables referenced by subsetted tables.
     #[serde(default)]
     pub lookup_mode: LookupTableMode,
+    /// Strategy for active `DeIdentify` tables outside the subset graph.
+    #[serde(default)]
+    pub out_of_subset_mode: OutOfSubsetTableMode,
     /// Steward-confirmed foreign-key edges excluded to break cyclic foreign-key references.
     #[serde(default)]
     pub cycle_break_edges: Vec<CycleBreakEdge>,
@@ -856,6 +906,8 @@ impl<'de> Deserialize<'de> for SubsettingConfig {
             seed_ref: String,
             #[serde(default)]
             lookup_mode: LookupTableMode,
+            #[serde(default)]
+            out_of_subset_mode: OutOfSubsetTableMode,
             #[serde(default)]
             cycle_break_edges: Vec<CycleBreakEdge>,
             #[serde(default)]
@@ -892,6 +944,7 @@ impl<'de> Deserialize<'de> for SubsettingConfig {
             targets,
             seed_ref: wire.seed_ref,
             lookup_mode: wire.lookup_mode,
+            out_of_subset_mode: wire.out_of_subset_mode,
             cycle_break_edges: wire.cycle_break_edges,
             virtual_foreign_keys: wire.virtual_foreign_keys,
         })

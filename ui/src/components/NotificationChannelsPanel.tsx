@@ -14,6 +14,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Code2,
   Edit3,
   Filter,
   Globe,
@@ -56,6 +57,8 @@ import type {
   SmtpTlsMode,
   TestNotificationChannelDraftResponse,
   TestWorkspaceSmtpSettingsResponse,
+  WebhookCustomHeader,
+  WebhookPayloadProperty,
 } from '../api/types';
 import { AsyncSection } from './AsyncSection';
 import { CreateSecretDialog, type SecretPurposeValue } from './CreateSecretDialog';
@@ -78,6 +81,7 @@ import { LiveStatusRegion, LoadingStatus } from './LiveStatusRegion';
 import { ModalDialog } from './ModalDialog';
 import { PickerQueryState, QueryBackedSelect } from './PickerQueryState';
 import { ScrollableRegion } from './ScrollableRegion';
+import { Tabs, type TabItem } from './Tabs';
 import { useSession } from '../context/SessionContext';
 import { sameStringSet, type RegisterDirtyGuard, type RequestNavigation } from '../lib/dirtyGuard';
 import { formatTimestamp } from '../lib/format';
@@ -192,7 +196,303 @@ function formatPayloadPreview(preview: string | null | undefined): string {
 }
 
 const MAX_EMAIL_RECIPIENTS = 20;
+const MAX_CUSTOM_HEADERS = 16;
+const MAX_PAYLOAD_PROPERTIES = 32;
 const BASIC_EMAIL_RE = /^[^\s@<>(),;:\\"[\]]+@[^\s@<>(),;:\\"[\]]+\.[^\s@<>(),;:\\"[\]]+$/;
+const HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+
+type GenericWebhookEditorTab = 'settings' | 'body';
+
+const GENERIC_WEBHOOK_TABS: readonly TabItem<GenericWebhookEditorTab>[] = [
+  { id: 'settings', label: 'Settings & Headers' },
+  { id: 'body', label: 'Message Body' },
+];
+
+const PRIMARY_WEBHOOK_VARIABLES: readonly string[] = [
+  'event_kind',
+  'severity',
+  'summary',
+  'resource_id',
+  'console_path',
+  'occurred_at',
+];
+
+const ADDITIONAL_WEBHOOK_VARIABLES: readonly string[] = [
+  'delivery_id',
+  'event_id',
+  'screen',
+  'actor_username',
+  'actor_role',
+  'resource_kind',
+  'parent_id',
+  'is_test',
+];
+
+const SAMPLE_WEBHOOK_EVENT_VALUES: Readonly<Record<string, string>> = {
+  delivery_id: '00000000-0000-4000-80ff-000000000042',
+  event_id: '00000000-0000-4000-80ee-000000000099',
+  event_kind: 'pqc_key_rotation_overdue',
+  severity: 'high',
+  occurred_at: '2026-12-25T16:00:00Z',
+  screen: 'security',
+  console_path: '/security-audit/pqc-keys/key_01',
+  actor_username: 'casey.admin',
+  actor_role: 'admin',
+  resource_kind: 'pqc_key',
+  resource_id: 'key_01',
+  parent_id: 'prod-analytics',
+  summary: 'ML-KEM-768 rotation window exceeded',
+  is_test: 'false',
+};
+
+interface CustomHeaderDraft {
+  id: string;
+  name: string;
+  mode: 'plain' | 'secret';
+  value: string;
+  secretId: string;
+  valuePrefix: string;
+}
+
+interface PayloadPropertyDraft {
+  id: string;
+  key: string;
+  valueTemplate: string;
+}
+
+function hasControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isReservedHeaderName(name: string): boolean {
+  const lower = name.trim().toLowerCase();
+  return (
+    lower === 'host' ||
+    lower === 'content-length' ||
+    lower === 'content-type' ||
+    lower.startsWith('x-unbak-')
+  );
+}
+
+function renderWebhookTemplatePreview(template: string): string {
+  let out = '';
+  let i = 0;
+  while (i < template.length) {
+    const open = template.indexOf('{', i);
+    if (open === -1) {
+      out += template.slice(i);
+      break;
+    }
+    out += template.slice(i, open);
+    const close = template.indexOf('}', open + 1);
+    if (close === -1) {
+      out += template.slice(open);
+      break;
+    }
+    const token = template.slice(open + 1, close);
+    const replacement = SAMPLE_WEBHOOK_EVENT_VALUES[token];
+    if (replacement !== undefined) {
+      out += replacement;
+    } else {
+      out += template.slice(open, close + 1);
+    }
+    i = close + 1;
+  }
+  return out;
+}
+
+function toCustomHeaderDrafts(
+  headers: readonly WebhookCustomHeader[] | undefined,
+): CustomHeaderDraft[] {
+  return (headers ?? []).map((h, idx) => ({
+    id: `hdr-init-${idx}-${h.name}`,
+    name: h.name,
+    mode: h.secret_id ? 'secret' : 'plain',
+    value: h.value ?? '',
+    secretId: h.secret_id ?? '',
+    valuePrefix: h.value_prefix ?? '',
+  }));
+}
+
+function toPayloadPropertyDrafts(
+  properties: readonly WebhookPayloadProperty[] | undefined,
+): PayloadPropertyDraft[] {
+  return (properties ?? []).map((p, idx) => ({
+    id: `prop-init-${idx}-${p.key}`,
+    key: p.key,
+    valueTemplate: p.value_template,
+  }));
+}
+
+function serializeCustomHeadersForCompare(headers: readonly CustomHeaderDraft[]): string {
+  return JSON.stringify(
+    headers.map((h) => ({
+      name: h.name.trim(),
+      mode: h.mode,
+      value: h.mode === 'plain' ? h.value : '',
+      secretId: h.mode === 'secret' ? h.secretId.trim() : '',
+      valuePrefix: h.mode === 'secret' ? h.valuePrefix : '',
+    })),
+  );
+}
+
+function serializePayloadPropertiesForCompare(
+  mode: 'default' | 'custom',
+  properties: readonly PayloadPropertyDraft[],
+): string {
+  if (mode === 'default') return 'default';
+  return JSON.stringify(
+    properties.map((p) => ({
+      key: p.key.trim(),
+      valueTemplate: p.valueTemplate,
+    })),
+  );
+}
+
+function validateCustomHeadersDraft(rows: readonly CustomHeaderDraft[]): {
+  rowErrors: Record<string, string>;
+  firstError: string | null;
+  firstErrorRowId: string | null;
+  serialized: WebhookCustomHeader[];
+} {
+  const rowErrors: Record<string, string> = {};
+  let firstError: string | null = null;
+  let firstErrorRowId: string | null = null;
+  const serialized: WebhookCustomHeader[] = [];
+  const seen = new Set<string>();
+
+  const recordError = (rowId: string, msg: string) => {
+    if (!rowErrors[rowId]) {
+      rowErrors[rowId] = msg;
+    }
+    if (!firstError) {
+      firstError = msg;
+      firstErrorRowId = rowId;
+    }
+  };
+
+  for (const row of rows) {
+    const trimmedName = row.name.trim();
+    if (!trimmedName) {
+      recordError(row.id, 'Header name is required.');
+      continue;
+    }
+    if (trimmedName.length > 128) {
+      recordError(row.id, 'Header name must be at most 128 characters.');
+      continue;
+    }
+    if (!HEADER_NAME_RE.test(trimmedName)) {
+      recordError(row.id, `Header name "${trimmedName}" contains invalid HTTP token characters.`);
+      continue;
+    }
+    if (isReservedHeaderName(trimmedName)) {
+      recordError(
+        row.id,
+        `Header "${trimmedName}" is reserved (Host, Content-Length, Content-Type, and X-Unbak-* cannot be overridden).`,
+      );
+      continue;
+    }
+    const lower = trimmedName.toLowerCase();
+    if (seen.has(lower)) {
+      recordError(row.id, `Duplicate header name "${trimmedName}".`);
+      continue;
+    }
+    seen.add(lower);
+
+    if (row.mode === 'plain') {
+      if (!row.value.trim()) {
+        recordError(row.id, `Enter a value for header "${trimmedName}".`);
+        continue;
+      }
+      if (hasControlChars(row.value)) {
+        recordError(row.id, `Header "${trimmedName}" value must not contain control characters.`);
+        continue;
+      }
+      serialized.push({
+        name: trimmedName,
+        value: row.value,
+        secret_id: null,
+        value_prefix: null,
+      });
+    } else {
+      const trimmedSecret = row.secretId.trim();
+      if (!trimmedSecret) {
+        recordError(row.id, `Select a webhook_signing secret for header "${trimmedName}".`);
+        continue;
+      }
+      if (hasControlChars(row.valuePrefix)) {
+        recordError(row.id, `Header "${trimmedName}" prefix must not contain control characters.`);
+        continue;
+      }
+      serialized.push({
+        name: trimmedName,
+        value: null,
+        secret_id: trimmedSecret,
+        value_prefix: row.valuePrefix ? row.valuePrefix : null,
+      });
+    }
+  }
+
+  return { rowErrors, firstError, firstErrorRowId, serialized };
+}
+
+function validatePayloadPropertiesDraft(
+  mode: 'default' | 'custom',
+  rows: readonly PayloadPropertyDraft[],
+): {
+  rowErrors: Record<string, string>;
+  firstError: string | null;
+  firstErrorRowId: string | null;
+  serialized: WebhookPayloadProperty[];
+} {
+  if (mode === 'default') {
+    return { rowErrors: {}, firstError: null, firstErrorRowId: null, serialized: [] };
+  }
+  const rowErrors: Record<string, string> = {};
+  let firstError: string | null = null;
+  let firstErrorRowId: string | null = null;
+  const serialized: WebhookPayloadProperty[] = [];
+  const seen = new Set<string>();
+
+  const recordError = (rowId: string, msg: string) => {
+    if (!rowErrors[rowId]) {
+      rowErrors[rowId] = msg;
+    }
+    if (!firstError) {
+      firstError = msg;
+      firstErrorRowId = rowId;
+    }
+  };
+
+  for (const row of rows) {
+    const trimmedKey = row.key.trim();
+    if (!trimmedKey) {
+      recordError(row.id, 'JSON property key is required.');
+      continue;
+    }
+    if (trimmedKey.length > 128) {
+      recordError(row.id, 'JSON property key must be at most 128 characters.');
+      continue;
+    }
+    if (seen.has(trimmedKey)) {
+      recordError(row.id, `Duplicate JSON property key "${trimmedKey}".`);
+      continue;
+    }
+    seen.add(trimmedKey);
+    serialized.push({
+      key: trimmedKey,
+      value_template: row.valueTemplate,
+    });
+  }
+
+  return { rowErrors, firstError, firstErrorRowId, serialized };
+}
 
 function isValidEmailAddress(value: string): boolean {
   const trimmed = value.trim();
@@ -267,6 +567,8 @@ interface ChannelFormSnapshot {
   url: string;
   recipients: readonly string[];
   secretId: string;
+  customHeadersSerialized: string;
+  payloadPropertiesSerialized: string;
   enabled: boolean;
   events: readonly RealtimeEventKind[];
   environments: readonly PolicyEnvironment[];
@@ -340,6 +642,20 @@ export function NotificationChannelsPanel({
   const [selectedPipelineIds, setSelectedPipelineIds] = useState<string[]>([]);
   const [showMoreEvents, setShowMoreEvents] = useState(false);
 
+  const nextDraftRowIdRef = useRef(1);
+  const [webhookEditorTab, setWebhookEditorTab] = useState<GenericWebhookEditorTab>('settings');
+  const [customHeaders, setCustomHeaders] = useState<CustomHeaderDraft[]>([]);
+  const [payloadMode, setPayloadMode] = useState<'default' | 'custom'>('default');
+  const [payloadProperties, setPayloadProperties] = useState<PayloadPropertyDraft[]>([]);
+  const [showMoreVariables, setShowMoreVariables] = useState(false);
+  const [showLiveJsonPreview, setShowLiveJsonPreview] = useState(true);
+  const [headerRowErrors, setHeaderRowErrors] = useState<Record<string, string>>({});
+  const [propertyRowErrors, setPropertyRowErrors] = useState<Record<string, string>>({});
+  const lastFocusedPropInputRef = useRef<{ rowId: string; input: HTMLInputElement | null }>({
+    rowId: '',
+    input: null,
+  });
+
   const [fieldErrors, setFieldErrors] = useState<{
     name?: string;
     url?: string;
@@ -366,7 +682,9 @@ export function NotificationChannelsPanel({
   const [retryingDeliveryId, setRetryingDeliveryId] = useState<string | null>(null);
   const [expandedDeliveryId, setExpandedDeliveryId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
-  const [createSecretTarget, setCreateSecretTarget] = useState<'webhook' | 'smtp' | null>(null);
+  const [createSecretTarget, setCreateSecretTarget] = useState<
+    'webhook' | 'smtp' | { kind: 'custom_header'; rowId: string } | null
+  >(null);
 
   // Workspace SMTP Relay modal state
   const [smtpDialogOpen, setSmtpDialogOpen] = useState(false);
@@ -730,6 +1048,12 @@ export function NotificationChannelsPanel({
     setRecipients([]);
     setRecipientDraft('');
     setSecretId('');
+    setWebhookEditorTab('settings');
+    setCustomHeaders([]);
+    setPayloadMode('default');
+    setPayloadProperties([]);
+    setHeaderRowErrors({});
+    setPropertyRowErrors({});
     setEnabled(true);
     setSelectedEvents([...DEFAULT_CHANNEL_EVENTS]);
     setSelectedEnvironments([]);
@@ -744,12 +1068,20 @@ export function NotificationChannelsPanel({
   }, [resetFormFields]);
 
   const loadChannelForEditRaw = useCallback((channel: NotificationChannel) => {
+    const loadedHeaders = toCustomHeaderDrafts(channel.custom_headers);
+    const loadedProps = toPayloadPropertyDrafts(channel.payload_properties);
+    const loadedPayloadMode: 'default' | 'custom' = loadedProps.length > 0 ? 'custom' : 'default';
     const baseline: ChannelFormSnapshot = {
       kind: channel.kind,
       name: channel.name,
       url: channel.url,
       recipients: [...(channel.recipients ?? [])],
       secretId: channel.secret_id ?? '',
+      customHeadersSerialized: serializeCustomHeadersForCompare(loadedHeaders),
+      payloadPropertiesSerialized: serializePayloadPropertiesForCompare(
+        loadedPayloadMode,
+        loadedProps,
+      ),
       enabled: channel.enabled,
       events: [...channel.events],
       environments: [...(channel.environments ?? [])],
@@ -763,6 +1095,12 @@ export function NotificationChannelsPanel({
     setRecipients([...baseline.recipients]);
     setRecipientDraft('');
     setSecretId(baseline.secretId);
+    setWebhookEditorTab('settings');
+    setCustomHeaders(loadedHeaders);
+    setPayloadMode(loadedPayloadMode);
+    setPayloadProperties(loadedProps);
+    setHeaderRowErrors({});
+    setPropertyRowErrors({});
     setEnabled(baseline.enabled);
     setSelectedEvents([...baseline.events]);
     setSelectedEnvironments([...baseline.environments]);
@@ -802,6 +1140,8 @@ export function NotificationChannelsPanel({
       url: '',
       recipients: [],
       secretId: '',
+      customHeadersSerialized: '[]',
+      payloadPropertiesSerialized: 'default',
       enabled: true,
       events: DEFAULT_CHANNEL_EVENTS,
       environments: [],
@@ -814,6 +1154,10 @@ export function NotificationChannelsPanel({
       recipientDraft.trim() !== '' ||
       !sameStringSet(recipients, baseline.recipients) ||
       secretId !== baseline.secretId ||
+      (kind === 'generic_webhook' &&
+        (serializeCustomHeadersForCompare(customHeaders) !== baseline.customHeadersSerialized ||
+          serializePayloadPropertiesForCompare(payloadMode, payloadProperties) !==
+            baseline.payloadPropertiesSerialized)) ||
       enabled !== baseline.enabled ||
       !sameStringSet(selectedEvents, baseline.events) ||
       !sameStringSet(selectedEnvironments, baseline.environments) ||
@@ -827,6 +1171,9 @@ export function NotificationChannelsPanel({
     recipients,
     recipientDraft,
     secretId,
+    customHeaders,
+    payloadMode,
+    payloadProperties,
     enabled,
     selectedEvents,
     selectedEnvironments,
@@ -842,14 +1189,32 @@ export function NotificationChannelsPanel({
     } else if (!url.trim().startsWith('https://')) {
       return 'Endpoint URL must start with https:// (plain HTTP is blocked in production).';
     }
+    if (kind === 'generic_webhook') {
+      const headerValidation = validateCustomHeadersDraft(customHeaders);
+      if (headerValidation.firstError) return headerValidation.firstError;
+      const propValidation = validatePayloadPropertiesDraft(payloadMode, payloadProperties);
+      if (propValidation.firstError) return propValidation.firstError;
+    }
     if (selectedEvents.length === 0) return 'Select at least one subscribed event.';
     return undefined;
-  }, [kind, name, url, recipientDraft, commitRecipientDraft, selectedEvents.length]);
+  }, [
+    kind,
+    name,
+    url,
+    recipientDraft,
+    commitRecipientDraft,
+    customHeaders,
+    payloadMode,
+    payloadProperties,
+    selectedEvents.length,
+  ]);
   const canSave = saveDisabledReason === undefined;
 
   const validateChannelFields = useCallback((): {
     error: string | null;
     effectiveRecipients: string[];
+    serializedHeaders: WebhookCustomHeader[];
+    serializedProperties: WebhookPayloadProperty[];
   } => {
     const trimmedName = name.trim();
     const trimmedUrl = url.trim();
@@ -884,36 +1249,119 @@ export function NotificationChannelsPanel({
     if (selectedEvents.length === 0) {
       nextFieldErrors.events = 'Select at least one subscribed event.';
     }
+
+    const headerValidation =
+      kind === 'generic_webhook'
+        ? validateCustomHeadersDraft(customHeaders)
+        : { rowErrors: {}, firstError: null, firstErrorRowId: null, serialized: [] };
+    const propValidation =
+      kind === 'generic_webhook'
+        ? validatePayloadPropertiesDraft(payloadMode, payloadProperties)
+        : { rowErrors: {}, firstError: null, firstErrorRowId: null, serialized: [] };
+
     if (
       nextFieldErrors.name ||
       nextFieldErrors.url ||
       nextFieldErrors.recipients ||
-      nextFieldErrors.events
+      nextFieldErrors.events ||
+      headerValidation.firstError ||
+      propValidation.firstError
     ) {
       setFieldErrors(nextFieldErrors);
+      setHeaderRowErrors(headerValidation.rowErrors);
+      setPropertyRowErrors(propValidation.rowErrors);
       if (nextFieldErrors.name) {
         focusFieldById('notif-channel-name');
-        return { error: nextFieldErrors.name, effectiveRecipients };
+        return {
+          error: nextFieldErrors.name,
+          effectiveRecipients,
+          serializedHeaders: [],
+          serializedProperties: [],
+        };
       }
       if (nextFieldErrors.url) {
+        if (kind === 'generic_webhook') setWebhookEditorTab('settings');
         focusFieldById('notif-channel-url');
-        return { error: nextFieldErrors.url, effectiveRecipients };
+        return {
+          error: nextFieldErrors.url,
+          effectiveRecipients,
+          serializedHeaders: [],
+          serializedProperties: [],
+        };
       }
       if (nextFieldErrors.recipients) {
         focusFieldById('notif-channel-recipients');
-        return { error: nextFieldErrors.recipients, effectiveRecipients };
+        return {
+          error: nextFieldErrors.recipients,
+          effectiveRecipients,
+          serializedHeaders: [],
+          serializedProperties: [],
+        };
       }
-      focusFieldById(`notif-event-${PRIMARY_EVENT_OPTIONS[0]!.kind}`);
-      return { error: nextFieldErrors.events!, effectiveRecipients };
+      if (headerValidation.firstError) {
+        setWebhookEditorTab('settings');
+        if (headerValidation.firstErrorRowId) {
+          focusFieldById(`notif-header-name-${headerValidation.firstErrorRowId}`);
+        }
+        return {
+          error: headerValidation.firstError,
+          effectiveRecipients,
+          serializedHeaders: [],
+          serializedProperties: [],
+        };
+      }
+      if (nextFieldErrors.events) {
+        if (kind === 'generic_webhook') setWebhookEditorTab('settings');
+        focusFieldById(`notif-event-${PRIMARY_EVENT_OPTIONS[0]!.kind}`);
+        return {
+          error: nextFieldErrors.events,
+          effectiveRecipients,
+          serializedHeaders: [],
+          serializedProperties: [],
+        };
+      }
+      setWebhookEditorTab('body');
+      if (propValidation.firstErrorRowId) {
+        focusFieldById(`notif-prop-key-${propValidation.firstErrorRowId}`);
+      }
+      return {
+        error: propValidation.firstError!,
+        effectiveRecipients,
+        serializedHeaders: [],
+        serializedProperties: [],
+      };
     }
     setFieldErrors({});
-    return { error: null, effectiveRecipients };
-  }, [kind, name, url, recipients, recipientDraft, commitRecipientDraft, selectedEvents.length]);
+    setHeaderRowErrors({});
+    setPropertyRowErrors({});
+    return {
+      error: null,
+      effectiveRecipients,
+      serializedHeaders: headerValidation.serialized,
+      serializedProperties: propValidation.serialized,
+    };
+  }, [
+    kind,
+    name,
+    url,
+    recipients,
+    recipientDraft,
+    commitRecipientDraft,
+    customHeaders,
+    payloadMode,
+    payloadProperties,
+    selectedEvents.length,
+  ]);
 
   const saveChannelAsync = useCallback(async () => {
     setFormFeedback(null);
 
-    const { error: validationError, effectiveRecipients } = validateChannelFields();
+    const {
+      error: validationError,
+      effectiveRecipients,
+      serializedHeaders,
+      serializedProperties,
+    } = validateChannelFields();
     if (validationError) {
       throw new Error(validationError);
     }
@@ -936,6 +1384,8 @@ export function NotificationChannelsPanel({
           environments: selectedEnvironments,
           enabled,
           secret_id: effectiveSecretId,
+          custom_headers: kind === 'generic_webhook' ? serializedHeaders : [],
+          payload_properties: kind === 'generic_webhook' ? serializedProperties : [],
         },
       });
       setFormFeedback({ kind: 'ok', text: `Updated alert channel "${trimmedName}".` });
@@ -951,6 +1401,8 @@ export function NotificationChannelsPanel({
         environments: selectedEnvironments,
         enabled,
         secret_id: effectiveSecretId,
+        custom_headers: kind === 'generic_webhook' ? serializedHeaders : [],
+        payload_properties: kind === 'generic_webhook' ? serializedProperties : [],
       });
       setFormFeedback({ kind: 'ok', text: `Saved alert channel "${trimmedName}".` });
       resetFormFields();
@@ -1069,13 +1521,45 @@ export function NotificationChannelsPanel({
       nextFieldErrors.url =
         'Endpoint URL must start with https:// (plain HTTP is blocked in production).';
     }
-    if (nextFieldErrors.url || nextFieldErrors.recipients) {
+    const headerValidation =
+      kind === 'generic_webhook'
+        ? validateCustomHeadersDraft(customHeaders)
+        : { rowErrors: {}, firstError: null, firstErrorRowId: null, serialized: [] };
+    const propValidation =
+      kind === 'generic_webhook'
+        ? validatePayloadPropertiesDraft(payloadMode, payloadProperties)
+        : { rowErrors: {}, firstError: null, firstErrorRowId: null, serialized: [] };
+
+    if (
+      nextFieldErrors.url ||
+      nextFieldErrors.recipients ||
+      headerValidation.firstError ||
+      propValidation.firstError
+    ) {
       setFieldErrors((prev) => ({ ...prev, ...nextFieldErrors }));
-      if (nextFieldErrors.url) focusFieldById('notif-channel-url');
-      else focusFieldById('notif-channel-recipients');
+      setHeaderRowErrors(headerValidation.rowErrors);
+      setPropertyRowErrors(propValidation.rowErrors);
+      if (nextFieldErrors.url) {
+        if (kind === 'generic_webhook') setWebhookEditorTab('settings');
+        focusFieldById('notif-channel-url');
+      } else if (nextFieldErrors.recipients) {
+        focusFieldById('notif-channel-recipients');
+      } else if (headerValidation.firstError) {
+        setWebhookEditorTab('settings');
+        if (headerValidation.firstErrorRowId) {
+          focusFieldById(`notif-header-name-${headerValidation.firstErrorRowId}`);
+        }
+      } else if (propValidation.firstError) {
+        setWebhookEditorTab('body');
+        if (propValidation.firstErrorRowId) {
+          focusFieldById(`notif-prop-key-${propValidation.firstErrorRowId}`);
+        }
+      }
       return;
     }
     setFieldErrors((prev) => ({ ...prev, url: undefined, recipients: undefined }));
+    setHeaderRowErrors({});
+    setPropertyRowErrors({});
     try {
       const res = await testChannelDraft.mutateAsync({
         name: name.trim(),
@@ -1085,12 +1569,138 @@ export function NotificationChannelsPanel({
         events: selectedEvents,
         secret_id: kind === 'generic_webhook' && trimmedSecretId ? trimmedSecretId : null,
         channel_id: editingId ?? null,
+        custom_headers: kind === 'generic_webhook' ? headerValidation.serialized : [],
+        payload_properties: kind === 'generic_webhook' ? propValidation.serialized : [],
       });
       setFormFeedback(formatDraftChannelTestFeedback(res));
     } catch (err) {
       setFormFeedback({ kind: 'err', text: errorMessage(err) });
     }
   };
+
+  const addCustomHeaderRow = () => {
+    if (customHeaders.length >= MAX_CUSTOM_HEADERS) return;
+    const id = `hdr-${nextDraftRowIdRef.current++}`;
+    setCustomHeaders((prev) => [
+      ...prev,
+      { id, name: '', mode: 'plain', value: '', secretId: '', valuePrefix: '' },
+    ]);
+  };
+
+  const updateCustomHeaderRow = (rowId: string, patch: Partial<Omit<CustomHeaderDraft, 'id'>>) => {
+    setCustomHeaders((prev) => prev.map((row) => (row.id === rowId ? { ...row, ...patch } : row)));
+    setHeaderRowErrors((prev) => {
+      if (!prev[rowId]) return prev;
+      const next = { ...prev };
+      delete next[rowId];
+      return next;
+    });
+  };
+
+  const removeCustomHeaderRow = (rowId: string) => {
+    setCustomHeaders((prev) => prev.filter((row) => row.id !== rowId));
+    setHeaderRowErrors((prev) => {
+      if (!prev[rowId]) return prev;
+      const next = { ...prev };
+      delete next[rowId];
+      return next;
+    });
+  };
+
+  const addPayloadPropertyRow = (initialKey = '', initialValue = '') => {
+    if (payloadProperties.length >= MAX_PAYLOAD_PROPERTIES) return;
+    const id = `prop-${nextDraftRowIdRef.current++}`;
+    setPayloadProperties((prev) => [...prev, { id, key: initialKey, valueTemplate: initialValue }]);
+    return id;
+  };
+
+  const updatePayloadPropertyRow = (
+    rowId: string,
+    patch: Partial<Omit<PayloadPropertyDraft, 'id'>>,
+  ) => {
+    setPayloadProperties((prev) =>
+      prev.map((row) => (row.id === rowId ? { ...row, ...patch } : row)),
+    );
+    setPropertyRowErrors((prev) => {
+      if (!prev[rowId]) return prev;
+      const next = { ...prev };
+      delete next[rowId];
+      return next;
+    });
+  };
+
+  const removePayloadPropertyRow = (rowId: string) => {
+    setPayloadProperties((prev) => prev.filter((row) => row.id !== rowId));
+    setPropertyRowErrors((prev) => {
+      if (!prev[rowId]) return prev;
+      const next = { ...prev };
+      delete next[rowId];
+      return next;
+    });
+  };
+
+  const handleInsertVariableChip = (variableName: string) => {
+    const token = `{${variableName}}`;
+    const target = lastFocusedPropInputRef.current;
+    const targetRow = payloadProperties.find((p) => p.id === target.rowId) ?? payloadProperties[0];
+    if (!targetRow) {
+      addPayloadPropertyRow(variableName, token);
+      return;
+    }
+    const input = target.rowId === targetRow.id ? target.input : null;
+    if (
+      input &&
+      typeof input.selectionStart === 'number' &&
+      typeof input.selectionEnd === 'number'
+    ) {
+      const start = input.selectionStart;
+      const end = input.selectionEnd;
+      const nextVal =
+        targetRow.valueTemplate.slice(0, start) + token + targetRow.valueTemplate.slice(end);
+      updatePayloadPropertyRow(targetRow.id, { valueTemplate: nextVal });
+      requestAnimationFrame(() => {
+        input.focus();
+        const cursor = start + token.length;
+        input.setSelectionRange(cursor, cursor);
+      });
+    } else {
+      updatePayloadPropertyRow(targetRow.id, {
+        valueTemplate: `${targetRow.valueTemplate}${token}`,
+      });
+    }
+  };
+
+  const liveJsonPreview = useMemo(() => {
+    if (payloadMode === 'default' || payloadProperties.length === 0) {
+      return JSON.stringify(
+        {
+          delivery_id: SAMPLE_WEBHOOK_EVENT_VALUES.delivery_id,
+          event_id: SAMPLE_WEBHOOK_EVENT_VALUES.event_id,
+          event_kind: SAMPLE_WEBHOOK_EVENT_VALUES.event_kind,
+          severity: SAMPLE_WEBHOOK_EVENT_VALUES.severity,
+          occurred_at: SAMPLE_WEBHOOK_EVENT_VALUES.occurred_at,
+          screen: SAMPLE_WEBHOOK_EVENT_VALUES.screen,
+          console_path: SAMPLE_WEBHOOK_EVENT_VALUES.console_path,
+          actor_username: SAMPLE_WEBHOOK_EVENT_VALUES.actor_username,
+          actor_role: SAMPLE_WEBHOOK_EVENT_VALUES.actor_role,
+          resource_kind: SAMPLE_WEBHOOK_EVENT_VALUES.resource_kind,
+          resource_id: SAMPLE_WEBHOOK_EVENT_VALUES.resource_id,
+          parent_id: SAMPLE_WEBHOOK_EVENT_VALUES.parent_id,
+          summary: SAMPLE_WEBHOOK_EVENT_VALUES.summary,
+          is_test: false,
+        },
+        null,
+        2,
+      );
+    }
+    const obj: Record<string, string> = {};
+    for (const prop of payloadProperties) {
+      const key = prop.key.trim();
+      if (!key) continue;
+      obj[key] = renderWebhookTemplatePreview(prop.valueTemplate);
+    }
+    return JSON.stringify(obj, null, 2);
+  }, [payloadMode, payloadProperties]);
 
   const handleToggleEnabled = async (channel: NotificationChannel) => {
     setChannelFeedback(null);
@@ -1381,6 +1991,11 @@ export function NotificationChannelsPanel({
                           <span className="text-sm font-semibold text-slate-900 wrap-break-word">
                             {channel.name}
                           </span>
+                          {isEditing && (
+                            <span className="rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[11px] font-semibold text-indigo-800">
+                              Editing
+                            </span>
+                          )}
                           <span className="rounded-full border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-700">
                             {channelKindLabel(channel.kind)}
                           </span>
@@ -1388,6 +2003,19 @@ export function NotificationChannelsPanel({
                             <span className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-800">
                               <Lock className="h-3 w-3" aria-hidden="true" />
                               HMAC-SHA256 signed
+                            </span>
+                          )}
+                          {(channel.custom_headers?.length ?? 0) > 0 && (
+                            <span className="rounded-full border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-700">
+                              {channel.custom_headers!.length}{' '}
+                              {channel.custom_headers!.length === 1
+                                ? 'custom header'
+                                : 'custom headers'}
+                            </span>
+                          )}
+                          {(channel.payload_properties?.length ?? 0) > 0 && (
+                            <span className="rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[11px] font-medium text-indigo-800">
+                              Custom JSON ({channel.payload_properties!.length})
                             </span>
                           )}
                         </div>
@@ -1645,7 +2273,642 @@ export function NotificationChannelsPanel({
               )}
             </FormField>
 
-            {kind === 'email' ? (
+            {kind === 'generic_webhook' ? (
+              <div className="space-y-3">
+                {customHeaders.length > 0 && (
+                  <p className="text-xs text-slate-600">
+                    {customHeaders.length}{' '}
+                    {customHeaders.length === 1
+                      ? 'custom header configured'
+                      : 'custom headers configured'}{' '}
+                    —{' '}
+                    <button
+                      type="button"
+                      onClick={() => setWebhookEditorTab('settings')}
+                      className="font-semibold text-indigo-700 hover:underline focus-ring-visible rounded-xs"
+                    >
+                      Settings &amp; Headers
+                    </button>
+                  </p>
+                )}
+
+                <Tabs
+                  variant="segmented"
+                  tabs={GENERIC_WEBHOOK_TABS}
+                  activeTab={webhookEditorTab}
+                  onTabChange={setWebhookEditorTab}
+                  ariaLabel="Generic HTTPS webhook configuration"
+                  tabListClassName="grid w-full grid-cols-2 rounded-xl border border-slate-200 bg-slate-100/90 p-1"
+                  panelClassName="space-y-4 pt-1"
+                  renderPanel={(activeTab) =>
+                    activeTab === 'settings' ? (
+                      <>
+                        <FormField
+                          id="notif-channel-url"
+                          label="Endpoint URL"
+                          labelClassName="block text-xs font-semibold text-slate-700"
+                          hint={
+                            isWebhookEndpointLocked ? (
+                              <>
+                                Endpoint URL requires <code className="font-mono">keys:manage</code>{' '}
+                                (Admin role) while a signing secret is bound.
+                              </>
+                            ) : (
+                              <>
+                                Must use <code className="font-mono">https://</code>. Loopback,
+                                link-local, metadata, and private IPs are blocked by server policy.
+                              </>
+                            )
+                          }
+                          error={fieldErrors.url}
+                          className="space-y-1.5"
+                        >
+                          {(controlProps) => (
+                            <div className="relative">
+                              <TextInput
+                                {...controlProps}
+                                type="url"
+                                disabled={isWebhookEndpointLocked}
+                                value={url}
+                                onChange={(ev) => {
+                                  setUrl(ev.target.value);
+                                  if (fieldErrors.url) {
+                                    setFieldErrors((prev) => ({ ...prev, url: undefined }));
+                                  }
+                                }}
+                                className={`w-full rounded-lg px-3 py-2 text-xs ${
+                                  isWebhookEndpointLocked
+                                    ? 'pr-8 bg-slate-100 text-slate-500 cursor-not-allowed'
+                                    : ''
+                                }`}
+                                placeholder="https://hooks.example.com/unbak-alerts"
+                                required
+                              />
+                              {isWebhookEndpointLocked && (
+                                <Lock
+                                  className="pointer-events-none absolute right-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500"
+                                  aria-hidden="true"
+                                />
+                              )}
+                            </div>
+                          )}
+                        </FormField>
+
+                        {canReadKeys ? (
+                          <div className="space-y-1.5">
+                            <div className="flex items-center justify-between gap-2">
+                              <label
+                                htmlFor="notif-channel-secret"
+                                className="block text-xs font-semibold text-slate-700"
+                              >
+                                Signing secret (HMAC-SHA256)
+                              </label>
+                              <OutlinedButton
+                                disabled={!canManageKeys}
+                                onClick={() => setCreateSecretTarget('webhook')}
+                                title={
+                                  canManageKeys
+                                    ? 'Create a new envelope-encrypted webhook signing secret'
+                                    : 'Creating secrets requires keys:manage (Admin role)'
+                                }
+                                className="shrink-0 rounded-lg px-3 py-1.5 text-xs font-semibold whitespace-nowrap disabled:cursor-not-allowed"
+                              >
+                                + New Secret
+                              </OutlinedButton>
+                            </div>
+                            <QueryBackedSelect
+                              id="notif-channel-secret"
+                              isLoading={keysQuery.isLoading}
+                              error={keysQuery.error}
+                              isFetching={keysQuery.isFetching}
+                              onRetry={() => void keysQuery.refetch()}
+                              loadingLabel="Loading signing secrets…"
+                              errorTitle="Could not load signing secrets"
+                              fallbackContent={
+                                trimmedSecretId !== '' ? (
+                                  <TextInput
+                                    id="notif-channel-secret"
+                                    type="text"
+                                    disabled={isWebhookSecretLocked}
+                                    value={secretId}
+                                    onChange={(ev) => setSecretId(ev.target.value)}
+                                    placeholder="e.g. 00000000-0000-4000-8013-000000000001"
+                                    className={`w-full rounded-lg px-3 py-2 text-xs font-mono ${
+                                      isWebhookSecretLocked
+                                        ? 'bg-slate-100 text-slate-500 cursor-not-allowed'
+                                        : ''
+                                    }`}
+                                  />
+                                ) : undefined
+                              }
+                              disabled={isWebhookSecretLocked}
+                              value={secretId}
+                              onChange={(ev) => setSecretId(ev.target.value)}
+                              className={`w-full rounded-lg px-3 py-2 text-xs ${
+                                isWebhookSecretLocked
+                                  ? 'bg-slate-100 text-slate-500 cursor-not-allowed'
+                                  : ''
+                              }`}
+                            >
+                              <option value="">None (unsigned)</option>
+                              {webhookSigningSecrets.map((sec) => (
+                                <option key={sec.id} value={sec.id}>
+                                  {sec.name} (v{sec.version})
+                                </option>
+                              ))}
+                              {!hasSelectedSecretInList && (
+                                <option value={trimmedSecretId}>
+                                  {legacySelectedSecret
+                                    ? `${legacySelectedSecret.name} (${legacySelectedSecret.purpose})`
+                                    : trimmedSecretId}
+                                </option>
+                              )}
+                            </QueryBackedSelect>
+                            <p className="text-[11px] text-slate-500">
+                              {isWebhookSecretLocked ? (
+                                <>
+                                  Attaching or changing a signing secret requires{' '}
+                                  <code className="font-mono">keys:manage</code> (Admin role).
+                                </>
+                              ) : (
+                                <>
+                                  Select a <code className="font-mono">webhook_signing</code>{' '}
+                                  secret. Adds <code className="font-mono">X-Unbak-Timestamp</code>{' '}
+                                  and <code className="font-mono">X-Unbak-Signature-256</code>{' '}
+                                  headers.
+                                </>
+                              )}
+                            </p>
+                          </div>
+                        ) : (
+                          <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-2">
+                            <label
+                              htmlFor="notif-channel-secret"
+                              className="block text-xs font-semibold text-slate-700"
+                            >
+                              Signing secret ID (optional UUID)
+                            </label>
+                            <ClearableTextInput
+                              id="notif-channel-secret"
+                              type="text"
+                              disabled={isWebhookSecretLocked}
+                              value={secretId}
+                              onChange={(ev) => setSecretId(ev.target.value)}
+                              onClear={() => setSecretId('')}
+                              clearLabel="Clear signing secret ID"
+                              clearButtonContent="Clear"
+                              placeholder="e.g. 00000000-0000-4000-8013-000000000001"
+                              containerClassName="gap-2"
+                              className={`rounded-lg px-3 py-2 text-xs font-mono ${
+                                isWebhookSecretLocked
+                                  ? 'bg-slate-100 text-slate-500 cursor-not-allowed'
+                                  : ''
+                              }`}
+                              clearButtonClassName="min-h-[34px] min-w-6 px-3"
+                            />
+                            <p className="text-[11px] text-slate-500">
+                              {isWebhookSecretLocked ? (
+                                <>
+                                  Attaching or changing a signing secret requires{' '}
+                                  <code className="font-mono text-slate-700">keys:manage</code>{' '}
+                                  (Admin role).
+                                </>
+                              ) : (
+                                <>
+                                  Paste a{' '}
+                                  <code className="font-mono text-slate-700">webhook_signing</code>{' '}
+                                  secret UUID from an administrator. Adds{' '}
+                                  <code className="font-mono text-slate-700">
+                                    X-Unbak-Timestamp
+                                  </code>{' '}
+                                  and{' '}
+                                  <code className="font-mono text-slate-700">
+                                    X-Unbak-Signature-256
+                                  </code>{' '}
+                                  headers.
+                                </>
+                              )}
+                            </p>
+                          </div>
+                        )}
+
+                        {/* Custom HTTP Headers builder */}
+                        <fieldset className="space-y-2">
+                          <div className="flex items-center justify-between gap-2">
+                            <legend className="text-xs font-semibold text-slate-700">
+                              Custom HTTP headers (optional)
+                            </legend>
+                            <span className="font-mono text-[11px] text-slate-500">
+                              {customHeaders.length} / {MAX_CUSTOM_HEADERS}
+                            </span>
+                          </div>
+
+                          {customHeaders.length > 0 && (
+                            <div className="space-y-2">
+                              {customHeaders.map((headerRow, idx) => {
+                                const rowErr = headerRowErrors[headerRow.id];
+                                const trimmedRowSecret = headerRow.secretId.trim();
+                                const rowSecretInList =
+                                  trimmedRowSecret === '' ||
+                                  webhookSigningSecrets.some((sec) => sec.id === trimmedRowSecret);
+                                return (
+                                  <div
+                                    key={headerRow.id}
+                                    className={`rounded-xl border p-2.5 space-y-2 ${
+                                      rowErr
+                                        ? 'border-rose-300 bg-rose-50/40'
+                                        : 'border-slate-200 bg-slate-50/60'
+                                    }`}
+                                  >
+                                    <div className="flex items-center gap-2">
+                                      <TextInput
+                                        id={`notif-header-name-${headerRow.id}`}
+                                        aria-label={`Custom header ${idx + 1} name`}
+                                        value={headerRow.name}
+                                        onChange={(ev) =>
+                                          updateCustomHeaderRow(headerRow.id, {
+                                            name: ev.target.value,
+                                          })
+                                        }
+                                        placeholder="Header name (e.g. Authorization)"
+                                        className="min-w-0 flex-1 rounded-lg px-2.5 py-1.5 text-xs font-mono"
+                                      />
+                                      <Select
+                                        aria-label={`Custom header ${idx + 1} value source`}
+                                        value={headerRow.mode}
+                                        onChange={(ev) =>
+                                          updateCustomHeaderRow(headerRow.id, {
+                                            mode: ev.target.value as 'plain' | 'secret',
+                                          })
+                                        }
+                                        className="w-24 shrink-0 rounded-lg px-2 py-1.5 text-xs"
+                                      >
+                                        <option value="plain">Plain</option>
+                                        <option value="secret">Secret</option>
+                                      </Select>
+                                      <button
+                                        type="button"
+                                        aria-label={`Remove header ${headerRow.name.trim() || idx + 1}`}
+                                        onClick={() => removeCustomHeaderRow(headerRow.id)}
+                                        className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-outline bg-white text-slate-600 hover:bg-slate-100 hover:text-rose-700 focus-ring-visible"
+                                      >
+                                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                                      </button>
+                                    </div>
+
+                                    {headerRow.mode === 'plain' ? (
+                                      <TextInput
+                                        aria-label={`Custom header ${idx + 1} value`}
+                                        value={headerRow.value}
+                                        onChange={(ev) =>
+                                          updateCustomHeaderRow(headerRow.id, {
+                                            value: ev.target.value,
+                                          })
+                                        }
+                                        placeholder="Header value"
+                                        className="w-full rounded-lg px-2.5 py-1.5 text-xs font-mono"
+                                      />
+                                    ) : (
+                                      <div className="space-y-1.5">
+                                        <div className="flex flex-wrap items-center gap-2">
+                                          <TextInput
+                                            aria-label={`Custom header ${idx + 1} value prefix`}
+                                            value={headerRow.valuePrefix}
+                                            onChange={(ev) =>
+                                              updateCustomHeaderRow(headerRow.id, {
+                                                valuePrefix: ev.target.value,
+                                              })
+                                            }
+                                            placeholder="Prefix (e.g. Bearer )"
+                                            className="w-36 shrink-0 rounded-lg px-2.5 py-1.5 text-xs font-mono"
+                                          />
+                                          {canReadKeys ? (
+                                            <Select
+                                              aria-label={`Custom header ${idx + 1} secret`}
+                                              value={headerRow.secretId}
+                                              onChange={(ev) =>
+                                                updateCustomHeaderRow(headerRow.id, {
+                                                  secretId: ev.target.value,
+                                                })
+                                              }
+                                              className="min-w-0 flex-1 rounded-lg px-2.5 py-1.5 text-xs"
+                                            >
+                                              <option value="">
+                                                Select webhook_signing secret…
+                                              </option>
+                                              {webhookSigningSecrets.map((sec) => (
+                                                <option key={sec.id} value={sec.id}>
+                                                  {sec.name} (v{sec.version})
+                                                </option>
+                                              ))}
+                                              {!rowSecretInList && (
+                                                <option value={trimmedRowSecret}>
+                                                  {trimmedRowSecret}
+                                                </option>
+                                              )}
+                                            </Select>
+                                          ) : (
+                                            <TextInput
+                                              aria-label={`Custom header ${idx + 1} secret ID`}
+                                              value={headerRow.secretId}
+                                              onChange={(ev) =>
+                                                updateCustomHeaderRow(headerRow.id, {
+                                                  secretId: ev.target.value,
+                                                })
+                                              }
+                                              placeholder="webhook_signing secret UUID"
+                                              className="min-w-0 flex-1 rounded-lg px-2.5 py-1.5 text-xs font-mono"
+                                            />
+                                          )}
+                                        </div>
+                                        {canManageKeys && (
+                                          <div className="flex justify-end">
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                setCreateSecretTarget({
+                                                  kind: 'custom_header',
+                                                  rowId: headerRow.id,
+                                                })
+                                              }
+                                              className="text-[11px] font-semibold text-indigo-700 hover:underline focus-ring-visible rounded-xs"
+                                            >
+                                              + New Secret for this header
+                                            </button>
+                                          </div>
+                                        )}
+                                      </div>
+                                    )}
+
+                                    {rowErr && (
+                                      <p
+                                        role="alert"
+                                        className="text-[11px] font-medium text-rose-700"
+                                      >
+                                        {rowErr}
+                                      </p>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+
+                          <OutlinedButton
+                            onClick={addCustomHeaderRow}
+                            disabled={customHeaders.length >= MAX_CUSTOM_HEADERS}
+                            className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold disabled:cursor-not-allowed"
+                          >
+                            <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                            Add header
+                          </OutlinedButton>
+                          <p className="text-[11px] text-slate-500">
+                            Reserved headers (<code className="font-mono">Host</code>,{' '}
+                            <code className="font-mono">Content-Length</code>,{' '}
+                            <code className="font-mono">Content-Type</code>,{' '}
+                            <code className="font-mono">X-Unbak-*</code>) cannot be overridden.
+                            Secret values are unwrapped only at delivery time.
+                          </p>
+                        </fieldset>
+                      </>
+                    ) : (
+                      /* Message Body tab */
+                      <div className="space-y-4">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-xs font-semibold text-slate-700">
+                            Payload format
+                          </span>
+                          <div
+                            role="group"
+                            aria-label="Payload format"
+                            className="inline-flex rounded-lg border border-slate-200 bg-slate-100/90 p-0.5"
+                          >
+                            <button
+                              type="button"
+                              aria-pressed={payloadMode === 'default'}
+                              onClick={() => setPayloadMode('default')}
+                              className={`rounded-md px-3 py-1 text-xs font-semibold transition-colors focus-ring-visible ${
+                                payloadMode === 'default'
+                                  ? 'bg-white text-slate-900 shadow-xs ring-1 ring-slate-200/80'
+                                  : 'text-slate-600 hover:text-slate-900'
+                              }`}
+                            >
+                              Default payload
+                            </button>
+                            <button
+                              type="button"
+                              aria-pressed={payloadMode === 'custom'}
+                              onClick={() => {
+                                setPayloadMode('custom');
+                                if (payloadProperties.length === 0) {
+                                  addPayloadPropertyRow('title', '{event_kind}: {summary}');
+                                }
+                              }}
+                              className={`rounded-md px-3 py-1 text-xs font-semibold transition-colors focus-ring-visible ${
+                                payloadMode === 'custom'
+                                  ? 'bg-white text-slate-900 shadow-xs ring-1 ring-slate-200/80'
+                                  : 'text-slate-600 hover:text-slate-900'
+                              }`}
+                            >
+                              Custom properties
+                            </button>
+                          </div>
+                        </div>
+
+                        {payloadMode === 'default' ? (
+                          <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 text-xs text-slate-600 space-y-1">
+                            <p className="font-medium text-slate-800">
+                              Standard 14-field metadata-only JSON envelope
+                            </p>
+                            <p className="text-[11px] leading-relaxed">
+                              Sends the default unbak event payload including{' '}
+                              <code className="font-mono">event_kind</code>,{' '}
+                              <code className="font-mono">severity</code>,{' '}
+                              <code className="font-mono">summary</code>,{' '}
+                              <code className="font-mono">console_path</code>, and delivery
+                              metadata. Switch to <strong>Custom properties</strong> to map keys for
+                              PagerDuty, Opsgenie, or custom incident APIs.
+                            </p>
+                          </div>
+                        ) : (
+                          <div className="space-y-3">
+                            <div className="flex items-center justify-between gap-2 text-xs font-semibold text-slate-700">
+                              <div className="grid flex-1 grid-cols-12 gap-2">
+                                <span className="col-span-5">JSON key</span>
+                                <span className="col-span-7">Value template</span>
+                              </div>
+                              <span className="font-mono text-[11px] font-normal text-slate-500">
+                                {payloadProperties.length} / {MAX_PAYLOAD_PROPERTIES}
+                              </span>
+                            </div>
+
+                            <div className="space-y-2">
+                              {payloadProperties.map((propRow, idx) => {
+                                const rowErr = propertyRowErrors[propRow.id];
+                                return (
+                                  <div key={propRow.id} className="space-y-1">
+                                    <div className="flex items-center gap-2">
+                                      <TextInput
+                                        id={`notif-prop-key-${propRow.id}`}
+                                        aria-label={`Property ${idx + 1} JSON key`}
+                                        value={propRow.key}
+                                        onChange={(ev) =>
+                                          updatePayloadPropertyRow(propRow.id, {
+                                            key: ev.target.value,
+                                          })
+                                        }
+                                        placeholder="title"
+                                        className="w-2/5 rounded-lg px-2.5 py-1.5 text-xs font-mono"
+                                      />
+                                      <TextInput
+                                        id={`notif-prop-val-${propRow.id}`}
+                                        aria-label={`Property ${idx + 1} value template`}
+                                        value={propRow.valueTemplate}
+                                        onFocus={(ev) => {
+                                          lastFocusedPropInputRef.current = {
+                                            rowId: propRow.id,
+                                            input: ev.currentTarget,
+                                          };
+                                        }}
+                                        onChange={(ev) =>
+                                          updatePayloadPropertyRow(propRow.id, {
+                                            valueTemplate: ev.target.value,
+                                          })
+                                        }
+                                        placeholder="{event_kind}: {summary}"
+                                        className="min-w-0 flex-1 rounded-lg px-2.5 py-1.5 text-xs font-mono"
+                                      />
+                                      <button
+                                        type="button"
+                                        aria-label={`Remove property ${propRow.key.trim() || idx + 1}`}
+                                        onClick={() => removePayloadPropertyRow(propRow.id)}
+                                        className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-outline bg-white text-slate-600 hover:bg-slate-100 hover:text-rose-700 focus-ring-visible"
+                                      >
+                                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                                      </button>
+                                    </div>
+                                    {rowErr && (
+                                      <p
+                                        role="alert"
+                                        className="text-[11px] font-medium text-rose-700"
+                                      >
+                                        {rowErr}
+                                      </p>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                            </div>
+
+                            <OutlinedButton
+                              onClick={() => addPayloadPropertyRow()}
+                              disabled={payloadProperties.length >= MAX_PAYLOAD_PROPERTIES}
+                              className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold disabled:cursor-not-allowed"
+                            >
+                              <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                              Add property
+                            </OutlinedButton>
+
+                            {/* Available event variables */}
+                            <div className="space-y-2 pt-1">
+                              <span className="block text-xs font-semibold text-slate-700">
+                                Available event variables
+                              </span>
+                              <div className="flex flex-wrap gap-1.5">
+                                {PRIMARY_WEBHOOK_VARIABLES.map((varName) => (
+                                  <button
+                                    key={varName}
+                                    type="button"
+                                    onClick={() => handleInsertVariableChip(varName)}
+                                    className="rounded-lg border border-indigo-200 bg-indigo-50 px-2 py-1 font-mono text-[11px] font-medium text-indigo-800 hover:bg-indigo-100 focus-ring-visible"
+                                  >
+                                    {`{${varName}}`}
+                                  </button>
+                                ))}
+                              </div>
+                              <InlineDisclosure
+                                open={showMoreVariables}
+                                onOpenChange={setShowMoreVariables}
+                              >
+                                {(disclosure) => (
+                                  <div className="space-y-1.5">
+                                    {disclosure.open && (
+                                      <div
+                                        {...disclosure.panelProps}
+                                        className="flex flex-wrap gap-1.5"
+                                      >
+                                        {ADDITIONAL_WEBHOOK_VARIABLES.map((varName) => (
+                                          <button
+                                            key={varName}
+                                            type="button"
+                                            onClick={() => handleInsertVariableChip(varName)}
+                                            className="rounded-lg border border-slate-200 bg-slate-100 px-2 py-1 font-mono text-[11px] font-medium text-slate-700 hover:bg-slate-200 focus-ring-visible"
+                                          >
+                                            {`{${varName}}`}
+                                          </button>
+                                        ))}
+                                      </div>
+                                    )}
+                                    <button
+                                      {...disclosure.triggerProps}
+                                      type="button"
+                                      onClick={disclosure.toggle}
+                                      className="text-[11px] font-semibold text-indigo-700 hover:underline focus-ring-visible rounded-xs"
+                                    >
+                                      {disclosure.open
+                                        ? 'Hide additional variables'
+                                        : `Show ${ADDITIONAL_WEBHOOK_VARIABLES.length} more variables…`}
+                                    </button>
+                                  </div>
+                                )}
+                              </InlineDisclosure>
+                            </div>
+                          </div>
+                        )}
+
+                        {/* Collapsible Live JSON preview */}
+                        <div className="rounded-xl border border-slate-200 bg-slate-50/70 overflow-hidden">
+                          <button
+                            type="button"
+                            aria-expanded={showLiveJsonPreview}
+                            onClick={() => setShowLiveJsonPreview((prev) => !prev)}
+                            className="flex w-full items-center justify-between gap-2 px-3 py-2.5 text-left text-xs font-semibold text-slate-800 hover:bg-slate-100/80 focus-ring-visible"
+                          >
+                            <span className="inline-flex items-center gap-1.5">
+                              <Code2 className="h-3.5 w-3.5 text-slate-600" aria-hidden="true" />
+                              Live JSON preview
+                            </span>
+                            {showLiveJsonPreview ? (
+                              <ChevronDown
+                                className="h-3.5 w-3.5 text-slate-500"
+                                aria-hidden="true"
+                              />
+                            ) : (
+                              <ChevronRight
+                                className="h-3.5 w-3.5 text-slate-500"
+                                aria-hidden="true"
+                              />
+                            )}
+                          </button>
+                          {showLiveJsonPreview && (
+                            <div className="border-t border-slate-200 bg-white">
+                              <ScrollableRegion axis="x" ariaLabel="Live JSON payload preview">
+                                <pre
+                                  data-testid="webhook-live-json-preview"
+                                  className="p-3 font-mono text-[11px] leading-relaxed text-slate-800"
+                                >
+                                  {liveJsonPreview}
+                                </pre>
+                              </ScrollableRegion>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    )
+                  }
+                />
+              </div>
+            ) : kind === 'email' ? (
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between gap-2">
                   <label
@@ -1783,300 +3046,192 @@ export function NotificationChannelsPanel({
               </FormField>
             )}
 
-            {kind === 'generic_webhook' &&
-              (canReadKeys ? (
-                <div className="space-y-1.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <label
-                      htmlFor="notif-channel-secret"
-                      className="block text-xs font-semibold text-slate-700"
-                    >
-                      Signing secret (HMAC-SHA256)
-                    </label>
-                    <OutlinedButton
-                      disabled={!canManageKeys}
-                      onClick={() => setCreateSecretTarget('webhook')}
-                      title={
-                        canManageKeys
-                          ? 'Create a new envelope-encrypted webhook signing secret'
-                          : 'Creating secrets requires keys:manage (Admin role)'
-                      }
-                      className="shrink-0 rounded-lg px-3 py-1.5 text-xs font-semibold whitespace-nowrap disabled:cursor-not-allowed"
-                    >
-                      + New Secret
-                    </OutlinedButton>
-                  </div>
-                  <QueryBackedSelect
-                    id="notif-channel-secret"
-                    isLoading={keysQuery.isLoading}
-                    error={keysQuery.error}
-                    isFetching={keysQuery.isFetching}
-                    onRetry={() => void keysQuery.refetch()}
-                    loadingLabel="Loading signing secrets…"
-                    errorTitle="Could not load signing secrets"
-                    fallbackContent={
-                      trimmedSecretId !== '' ? (
-                        <TextInput
-                          id="notif-channel-secret"
-                          type="text"
-                          disabled={isWebhookSecretLocked}
-                          value={secretId}
-                          onChange={(ev) => setSecretId(ev.target.value)}
-                          placeholder="e.g. 00000000-0000-4000-8013-000000000001"
-                          className={`w-full rounded-lg px-3 py-2 text-xs font-mono ${
-                            isWebhookSecretLocked
-                              ? 'bg-slate-100 text-slate-500 cursor-not-allowed'
-                              : ''
-                          }`}
-                        />
-                      ) : undefined
-                    }
-                    disabled={isWebhookSecretLocked}
-                    value={secretId}
-                    onChange={(ev) => setSecretId(ev.target.value)}
-                    className={`w-full rounded-lg px-3 py-2 text-xs ${
-                      isWebhookSecretLocked ? 'bg-slate-100 text-slate-500 cursor-not-allowed' : ''
-                    }`}
-                  >
-                    <option value="">None (unsigned)</option>
-                    {webhookSigningSecrets.map((sec) => (
-                      <option key={sec.id} value={sec.id}>
-                        {sec.name} (v{sec.version})
-                      </option>
-                    ))}
-                    {!hasSelectedSecretInList && (
-                      <option value={trimmedSecretId}>
-                        {legacySelectedSecret
-                          ? `${legacySelectedSecret.name} (${legacySelectedSecret.purpose})`
-                          : trimmedSecretId}
-                      </option>
-                    )}
-                  </QueryBackedSelect>
-                  <p className="text-[11px] text-slate-500">
-                    {isWebhookSecretLocked ? (
-                      <>
-                        Attaching or changing a signing secret requires{' '}
-                        <code className="font-mono">keys:manage</code> (Admin role).
-                      </>
-                    ) : (
-                      <>
-                        Select a <code className="font-mono">webhook_signing</code> secret. Adds{' '}
-                        <code className="font-mono">X-Unbak-Timestamp</code> and{' '}
-                        <code className="font-mono">X-Unbak-Signature-256</code> headers.
-                      </>
-                    )}
-                  </p>
-                </div>
-              ) : (
-                <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-2">
-                  <label
-                    htmlFor="notif-channel-secret"
-                    className="block text-xs font-semibold text-slate-700"
-                  >
-                    Signing secret ID (optional UUID)
-                  </label>
-                  <ClearableTextInput
-                    id="notif-channel-secret"
-                    type="text"
-                    disabled={isWebhookSecretLocked}
-                    value={secretId}
-                    onChange={(ev) => setSecretId(ev.target.value)}
-                    onClear={() => setSecretId('')}
-                    clearLabel="Clear signing secret ID"
-                    clearButtonContent="Clear"
-                    placeholder="e.g. 00000000-0000-4000-8013-000000000001"
-                    containerClassName="gap-2"
-                    className={`rounded-lg px-3 py-2 text-xs font-mono ${
-                      isWebhookSecretLocked ? 'bg-slate-100 text-slate-500 cursor-not-allowed' : ''
-                    }`}
-                    clearButtonClassName="min-h-[34px] min-w-6 px-3"
-                  />
-                  <p className="text-[11px] text-slate-500">
-                    {isWebhookSecretLocked ? (
-                      <>
-                        Attaching or changing a signing secret requires{' '}
-                        <code className="font-mono text-slate-700">keys:manage</code> (Admin role).
-                      </>
-                    ) : (
-                      <>
-                        Paste a <code className="font-mono text-slate-700">webhook_signing</code>{' '}
-                        secret UUID from an administrator. Adds{' '}
-                        <code className="font-mono text-slate-700">X-Unbak-Timestamp</code> and{' '}
-                        <code className="font-mono text-slate-700">X-Unbak-Signature-256</code>{' '}
-                        headers.
-                      </>
-                    )}
-                  </p>
-                </div>
-              ))}
-
-            <fieldset
-              className="space-y-2"
-              aria-invalid={fieldErrors.events ? true : undefined}
-              aria-describedby={fieldErrors.events ? 'notif-events-error' : undefined}
-            >
-              <legend className="text-xs font-semibold text-slate-700">Events</legend>
-              <div
-                className={`space-y-2 rounded-xl border bg-slate-50/60 p-3 ${
-                  fieldErrors.events
-                    ? 'border-rose-600 ring-2 ring-rose-600/20'
-                    : 'border-slate-200'
-                }`}
-              >
-                {PRIMARY_EVENT_OPTIONS.map((opt) => {
-                  const inputId = `notif-event-${opt.kind}`;
-                  return (
-                    <div key={opt.kind} className="flex items-start gap-2.5 select-none">
-                      <Checkbox
-                        id={inputId}
-                        checked={selectedEvents.includes(opt.kind)}
-                        onChange={() => toggleEvent(opt.kind)}
-                        className="mt-0.5"
-                      />
-                      <label htmlFor={inputId} className="min-w-0 cursor-pointer">
-                        <span className="block text-xs font-medium text-slate-900">
-                          {opt.label}
-                        </span>
-                        <span className="block text-[11px] text-slate-500">{opt.description}</span>
-                      </label>
-                    </div>
-                  );
-                })}
-
-                <InlineDisclosure open={showMoreEvents} onOpenChange={setShowMoreEvents}>
-                  {(disclosure) => (
-                    <>
-                      {disclosure.open && (
-                        <div {...disclosure.panelProps} className="space-y-2">
-                          {ADDITIONAL_EVENT_OPTIONS.map((opt) => {
-                            const inputId = `notif-event-${opt.kind}`;
-                            return (
-                              <div key={opt.kind} className="flex items-start gap-2.5 select-none">
-                                <Checkbox
-                                  id={inputId}
-                                  checked={selectedEvents.includes(opt.kind)}
-                                  onChange={() => toggleEvent(opt.kind)}
-                                  className="mt-0.5"
-                                />
-                                <label htmlFor={inputId} className="min-w-0 cursor-pointer">
-                                  <span className="block text-xs font-medium text-slate-900">
-                                    {opt.label}
-                                  </span>
-                                  <span className="block text-[11px] text-slate-500">
-                                    {opt.description}
-                                  </span>
-                                </label>
-                              </div>
-                            );
-                          })}
-                        </div>
-                      )}
-
-                      <button
-                        {...disclosure.triggerProps}
-                        type="button"
-                        onClick={disclosure.toggle}
-                        className="text-xs font-semibold text-indigo-700 hover:underline pt-1"
-                      >
-                        {disclosure.open ? 'Hide additional events' : 'Show more events…'}
-                      </button>
-                    </>
-                  )}
-                </InlineDisclosure>
-              </div>
-              <FieldError id="notif-events-error" error={fieldErrors.events} />
-            </fieldset>
-
-            <fieldset className="space-y-2">
-              <legend className="text-xs font-semibold text-slate-700">
-                Environments (optional)
-              </legend>
-              <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50/60 p-3">
-                {ENVIRONMENT_OPTIONS.map((opt) => {
-                  const inputId = `notif-env-${opt.value}`;
-                  return (
-                    <div key={opt.value} className="flex items-start gap-2.5 select-none">
-                      <Checkbox
-                        id={inputId}
-                        checked={selectedEnvironments.includes(opt.value)}
-                        onChange={() => toggleEnvironment(opt.value)}
-                        className="mt-0.5"
-                      />
-                      <label htmlFor={inputId} className="min-w-0 cursor-pointer">
-                        <span className="block text-xs font-medium text-slate-900">
-                          {opt.label}
-                        </span>
-                        <span className="block text-[11px] text-slate-500">{opt.description}</span>
-                      </label>
-                    </div>
-                  );
-                })}
-              </div>
-              <p className="text-[11px] text-slate-500">
-                Leave unchecked to deliver matching events across all environments.
-              </p>
-            </fieldset>
-
-            <fieldset className="space-y-2">
-              <legend className="text-xs font-semibold text-slate-700">Pipelines (optional)</legend>
-              {canReadCatalog ? (
-                <PickerQueryState
-                  isLoading={pipelinesQuery.isLoading}
-                  error={pipelinesQuery.error}
-                  isFetching={pipelinesQuery.isFetching}
-                  onRetry={() => void pipelinesQuery.refetch()}
-                  isEmpty={pipelines.length === 0}
-                  loadingLabel="Loading pipelines…"
-                  errorTitle="Could not load pipelines"
-                  emptyContent={
-                    <p className="rounded-xl border border-slate-200 bg-slate-50/60 px-3 py-2 text-xs text-slate-600">
-                      No pipelines configured yet. Leave empty to match all pipelines.
-                    </p>
-                  }
+            {(kind !== 'generic_webhook' || webhookEditorTab === 'settings') && (
+              <>
+                <fieldset
+                  className="space-y-2"
+                  aria-invalid={fieldErrors.events ? true : undefined}
+                  aria-describedby={fieldErrors.events ? 'notif-events-error' : undefined}
                 >
-                  <div className="max-h-36 overflow-y-auto space-y-2 rounded-xl border border-slate-200 bg-slate-50/60 p-3">
-                    {pipelines.map((pipeline) => {
-                      const inputId = `notif-pipeline-${pipeline.id}`;
+                  <legend className="text-xs font-semibold text-slate-700">Events</legend>
+                  <div
+                    className={`space-y-2 rounded-xl border bg-slate-50/60 p-3 ${
+                      fieldErrors.events
+                        ? 'border-rose-600 ring-2 ring-rose-600/20'
+                        : 'border-slate-200'
+                    }`}
+                  >
+                    {PRIMARY_EVENT_OPTIONS.map((opt) => {
+                      const inputId = `notif-event-${opt.kind}`;
                       return (
-                        <div key={pipeline.id} className="flex items-center gap-2.5 select-none">
+                        <div key={opt.kind} className="flex items-start gap-2.5 select-none">
                           <Checkbox
                             id={inputId}
-                            checked={selectedPipelineIds.includes(pipeline.id)}
-                            onChange={() => togglePipelineId(pipeline.id)}
+                            checked={selectedEvents.includes(opt.kind)}
+                            onChange={() => toggleEvent(opt.kind)}
+                            className="mt-0.5"
                           />
-                          <label
-                            htmlFor={inputId}
-                            className="min-w-0 flex-1 cursor-pointer text-xs font-medium text-slate-900 truncate"
+                          <label htmlFor={inputId} className="min-w-0 cursor-pointer">
+                            <span className="block text-xs font-medium text-slate-900">
+                              {opt.label}
+                            </span>
+                            <span className="block text-[11px] text-slate-500">
+                              {opt.description}
+                            </span>
+                          </label>
+                        </div>
+                      );
+                    })}
+
+                    <InlineDisclosure open={showMoreEvents} onOpenChange={setShowMoreEvents}>
+                      {(disclosure) => (
+                        <>
+                          {disclosure.open && (
+                            <div {...disclosure.panelProps} className="space-y-2">
+                              {ADDITIONAL_EVENT_OPTIONS.map((opt) => {
+                                const inputId = `notif-event-${opt.kind}`;
+                                return (
+                                  <div
+                                    key={opt.kind}
+                                    className="flex items-start gap-2.5 select-none"
+                                  >
+                                    <Checkbox
+                                      id={inputId}
+                                      checked={selectedEvents.includes(opt.kind)}
+                                      onChange={() => toggleEvent(opt.kind)}
+                                      className="mt-0.5"
+                                    />
+                                    <label htmlFor={inputId} className="min-w-0 cursor-pointer">
+                                      <span className="block text-xs font-medium text-slate-900">
+                                        {opt.label}
+                                      </span>
+                                      <span className="block text-[11px] text-slate-500">
+                                        {opt.description}
+                                      </span>
+                                    </label>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+
+                          <button
+                            {...disclosure.triggerProps}
+                            type="button"
+                            onClick={disclosure.toggle}
+                            className="text-xs font-semibold text-indigo-700 hover:underline pt-1"
                           >
-                            {pipeline.name}
+                            {disclosure.open ? 'Hide additional events' : 'Show more events…'}
+                          </button>
+                        </>
+                      )}
+                    </InlineDisclosure>
+                  </div>
+                  <FieldError id="notif-events-error" error={fieldErrors.events} />
+                </fieldset>
+
+                <fieldset className="space-y-2">
+                  <legend className="text-xs font-semibold text-slate-700">
+                    Environments (optional)
+                  </legend>
+                  <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50/60 p-3">
+                    {ENVIRONMENT_OPTIONS.map((opt) => {
+                      const inputId = `notif-env-${opt.value}`;
+                      return (
+                        <div key={opt.value} className="flex items-start gap-2.5 select-none">
+                          <Checkbox
+                            id={inputId}
+                            checked={selectedEnvironments.includes(opt.value)}
+                            onChange={() => toggleEnvironment(opt.value)}
+                            className="mt-0.5"
+                          />
+                          <label htmlFor={inputId} className="min-w-0 cursor-pointer">
+                            <span className="block text-xs font-medium text-slate-900">
+                              {opt.label}
+                            </span>
+                            <span className="block text-[11px] text-slate-500">
+                              {opt.description}
+                            </span>
                           </label>
                         </div>
                       );
                     })}
                   </div>
-                </PickerQueryState>
-              ) : (
-                <p className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600">
-                  Pipeline scope filtering requires{' '}
-                  <code className="font-mono text-[11px]">catalog:read</code> to browse pipelines.
-                </p>
-              )}
-              <p className="text-[11px] text-slate-500">
-                Leave empty to receive matching events from all pipelines.
-              </p>
-            </fieldset>
+                  <p className="text-[11px] text-slate-500">
+                    Leave unchecked to deliver matching events across all environments.
+                  </p>
+                </fieldset>
 
-            <label
-              htmlFor="notif-channel-enabled"
-              className="flex items-center gap-2 cursor-pointer select-none"
-            >
-              <Checkbox
-                id="notif-channel-enabled"
-                checked={enabled}
-                onChange={(ev) => setEnabled(ev.target.checked)}
-              />
-              <span className="text-xs font-medium text-slate-700">Enable channel immediately</span>
-            </label>
+                <fieldset className="space-y-2">
+                  <legend className="text-xs font-semibold text-slate-700">
+                    Pipelines (optional)
+                  </legend>
+                  {canReadCatalog ? (
+                    <PickerQueryState
+                      isLoading={pipelinesQuery.isLoading}
+                      error={pipelinesQuery.error}
+                      isFetching={pipelinesQuery.isFetching}
+                      onRetry={() => void pipelinesQuery.refetch()}
+                      isEmpty={pipelines.length === 0}
+                      loadingLabel="Loading pipelines…"
+                      errorTitle="Could not load pipelines"
+                      emptyContent={
+                        <p className="rounded-xl border border-slate-200 bg-slate-50/60 px-3 py-2 text-xs text-slate-600">
+                          No pipelines configured yet. Leave empty to match all pipelines.
+                        </p>
+                      }
+                    >
+                      <div className="max-h-36 overflow-y-auto space-y-2 rounded-xl border border-slate-200 bg-slate-50/60 p-3">
+                        {pipelines.map((pipeline) => {
+                          const inputId = `notif-pipeline-${pipeline.id}`;
+                          return (
+                            <div
+                              key={pipeline.id}
+                              className="flex items-center gap-2.5 select-none"
+                            >
+                              <Checkbox
+                                id={inputId}
+                                checked={selectedPipelineIds.includes(pipeline.id)}
+                                onChange={() => togglePipelineId(pipeline.id)}
+                              />
+                              <label
+                                htmlFor={inputId}
+                                className="min-w-0 flex-1 cursor-pointer text-xs font-medium text-slate-900 truncate"
+                              >
+                                {pipeline.name}
+                              </label>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </PickerQueryState>
+                  ) : (
+                    <p className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600">
+                      Pipeline scope filtering requires{' '}
+                      <code className="font-mono text-[11px]">catalog:read</code> to browse
+                      pipelines.
+                    </p>
+                  )}
+                  <p className="text-[11px] text-slate-500">
+                    Leave empty to receive matching events from all pipelines.
+                  </p>
+                </fieldset>
+
+                <label
+                  htmlFor="notif-channel-enabled"
+                  className="flex items-center gap-2 cursor-pointer select-none"
+                >
+                  <Checkbox
+                    id="notif-channel-enabled"
+                    checked={enabled}
+                    onChange={(ev) => setEnabled(ev.target.checked)}
+                  />
+                  <span className="text-xs font-medium text-slate-700">
+                    Enable channel immediately
+                  </span>
+                </label>
+              </>
+            )}
 
             <LiveStatusRegion
               message={formFeedback?.text ?? null}
@@ -2852,6 +4007,13 @@ export function NotificationChannelsPanel({
             setSmtpSecretId(created.id);
           } else if (createSecretTarget === 'webhook' && created.purpose === 'webhook_signing') {
             setSecretId(created.id);
+          } else if (
+            typeof createSecretTarget === 'object' &&
+            createSecretTarget !== null &&
+            createSecretTarget.kind === 'custom_header' &&
+            created.purpose === 'webhook_signing'
+          ) {
+            updateCustomHeaderRow(createSecretTarget.rowId, { secretId: created.id });
           }
           setCreateSecretTarget(null);
         }}

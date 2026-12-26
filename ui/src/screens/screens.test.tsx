@@ -88,9 +88,11 @@ describe('Policy Editor', () => {
     );
 
     await user.selectOptions(screen.getByLabelText(/classification for first_name/i), 'phi.direct');
-    await user.selectOptions(screen.getByLabelText(/action for first_name/i), 'keep');
-    await user.click(screen.getByRole('button', { name: /save as v4 \(draft\)/i }));
-    expect(await screen.findByRole('alert')).toHaveTextContent(/forbids `keep` on phi\.direct/i);
+    const firstNameAction = screen.getByLabelText(/action for first_name/i);
+    expect(within(firstNameAction).getByRole('option', { name: /^keep\b/ })).toBeDisabled();
+    await expect(
+      within(screen.getByRole('main')).findByText(/blocked in lower-env: `keep` is not allowed/i),
+    ).resolves.toBeInTheDocument();
 
     await user.selectOptions(screen.getByLabelText(/action for first_name/i), 'redact');
     await user.click(screen.getByRole('button', { name: /save as v4 \(draft\)/i }));

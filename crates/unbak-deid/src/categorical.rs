@@ -27,8 +27,9 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::downcast;
 use crate::entity::{
-    DOMAIN_CATEGORICAL, DOMAIN_CUSTOM_CATEGORICAL, ENTITY_KEY_ABSENT_TAG, ENTITY_KEY_PRESENT_TAG,
-    EntityKeyColumn, FramedHmacPrefix,
+    DOMAIN_CATEGORICAL, DOMAIN_CATEGORICAL_REF, DOMAIN_CUSTOM_CATEGORICAL,
+    DOMAIN_CUSTOM_CATEGORICAL_REF, ENTITY_KEY_ABSENT_TAG, ENTITY_KEY_PRESENT_TAG, EntityKeyColumn,
+    FramedHmacPrefix,
 };
 use crate::error::{DeidError, Result};
 
@@ -406,6 +407,7 @@ pub(crate) fn categorical_array_with_profile(
     row_indices: Option<&[usize]>,
     key: Option<&SecretBytes>,
     rng: &mut CategoricalCsprngStream,
+    use_ref_domain: bool,
 ) -> Result<ArrayRef> {
     if let Some(keys) = entity_keys {
         let expected_len = row_indices.map_or(array.len(), <[usize]>::len);
@@ -417,13 +419,18 @@ pub(crate) fn categorical_array_with_profile(
             });
         }
     }
+    let domain = if use_ref_domain {
+        DOMAIN_CATEGORICAL_REF
+    } else {
+        DOMAIN_CATEGORICAL
+    };
     match array.data_type() {
         DataType::Utf8 => {
             let arr = downcast::<GenericStringArray<i32>>(array, column, "categorical")?;
             let out = resample_string_array::<i32, _>(
                 column,
                 "categorical",
-                DOMAIN_CATEGORICAL,
+                domain,
                 arr,
                 profile.total_weight(),
                 |draw| profile.pick(draw).unwrap_or(""),
@@ -440,7 +447,7 @@ pub(crate) fn categorical_array_with_profile(
             let out = resample_string_array::<i64, _>(
                 column,
                 "categorical",
-                DOMAIN_CATEGORICAL,
+                domain,
                 arr,
                 profile.total_weight(),
                 |draw| profile.pick(draw).unwrap_or(""),
@@ -477,6 +484,7 @@ pub(crate) fn custom_categorical_array_with_table(
     row_indices: Option<&[usize]>,
     key: Option<&SecretBytes>,
     rng: &mut CategoricalCsprngStream,
+    use_ref_domain: bool,
 ) -> Result<ArrayRef> {
     if let Some(keys) = entity_keys {
         let expected_len = row_indices.map_or(array.len(), <[usize]>::len);
@@ -488,13 +496,18 @@ pub(crate) fn custom_categorical_array_with_table(
             });
         }
     }
+    let domain = if use_ref_domain {
+        DOMAIN_CUSTOM_CATEGORICAL_REF
+    } else {
+        DOMAIN_CUSTOM_CATEGORICAL
+    };
     match array.data_type() {
         DataType::Utf8 => {
             let arr = downcast::<GenericStringArray<i32>>(array, column, "custom_categorical")?;
             let out = resample_string_array::<i32, _>(
                 column,
                 "custom_categorical",
-                DOMAIN_CUSTOM_CATEGORICAL,
+                domain,
                 arr,
                 table.total_weight(),
                 |draw| table.pick(draw),
@@ -511,7 +524,7 @@ pub(crate) fn custom_categorical_array_with_table(
             let out = resample_string_array::<i64, _>(
                 column,
                 "custom_categorical",
-                DOMAIN_CUSTOM_CATEGORICAL,
+                domain,
                 arr,
                 table.total_weight(),
                 |draw| table.pick(draw),
@@ -554,6 +567,7 @@ pub fn categorical_array(
         None,
         key,
         &mut rng,
+        false,
     )
 }
 
@@ -582,6 +596,7 @@ pub fn custom_categorical_array(
         None,
         key,
         &mut rng,
+        false,
     )
 }
 
@@ -764,6 +779,7 @@ mod tests {
                             consistent: true,
                             key_ref: Some("cat_key".into()),
                             max_categories: None,
+                            consistent_with: None,
                         },
                     ),
                 ],
@@ -937,6 +953,7 @@ mod tests {
             None,
             Some(&key),
             &mut rng,
+            false,
         )
         .expect("custom categorical");
 
@@ -1108,6 +1125,7 @@ mod tests {
             None,
             None,
             &mut rng,
+            false,
         )
         .expect("unkeyed categorical");
         assert_eq!(rng.seed_count(), 1);
@@ -1121,6 +1139,7 @@ mod tests {
             None,
             None,
             &mut rng,
+            false,
         )
         .expect("unkeyed custom_categorical");
         assert_eq!(

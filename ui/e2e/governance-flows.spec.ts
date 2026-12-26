@@ -213,10 +213,10 @@ test.describe('unbak governance UI: end-to-end feature flows', () => {
     await page.getByRole('link', { name: /policy editor/i }).click();
     await expect(page.getByRole('heading', { name: 'Lower-Env Clinical De-ID' })).toBeVisible();
 
-    // Lower-env refuses `keep` on a `phi.direct` column (`mrn`).
-    await page.getByLabel('Action for mrn').selectOption('keep');
-    await page.getByRole('button', { name: /save as v4 \(draft\)/i }).click();
-    await expect(page.getByRole('alert')).toContainText(/phi\.direct/i);
+    // Lower-env disables `keep` on a `phi.direct` column (`mrn`) inline.
+    const mrnAction = page.getByLabel('Action for mrn');
+    await expect(mrnAction.locator('option[value="keep"]')).toBeDisabled();
+    await expect(mrnAction.locator('option[value="tokenize"]')).toBeEnabled();
 
     // Restore valid action `tokenize`, add a row rule, save draft v4, and submit for approval.
     await page.getByLabel('Action for mrn').selectOption('tokenize');

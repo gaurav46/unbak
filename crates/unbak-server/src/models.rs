@@ -2618,6 +2618,27 @@ pub enum ColumnAction {
 }
 
 impl ColumnAction {
+    /// Exhaustive, canonical ordering of all [`ColumnAction`] variants.
+    pub const ALL: [Self; 17] = [
+        Self::Keep,
+        Self::Drop,
+        Self::Null,
+        Self::Redact,
+        Self::Tokenize,
+        Self::Fake,
+        Self::DateShift,
+        Self::Generalize,
+        Self::Cast,
+        Self::JsonMask,
+        Self::XmlMask,
+        Self::CharacterScramble,
+        Self::RegexMask,
+        Self::Noise,
+        Self::Constant,
+        Self::Categorical,
+        Self::CustomCategorical,
+    ];
+
     /// Canonical snake_case wire representation.
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -2826,9 +2847,13 @@ pub struct TransformParams {
     /// Preserve letter casing for `character_scramble` (default: `true`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preserve_case: Option<bool>,
-    /// Enable keyed deterministic HMAC-SHA256 mode for `character_scramble` (default: `false`).
+    /// Enable keyed deterministic HMAC-SHA256 mode for `character_scramble`, `noise`, `categorical`, and `custom_categorical` (default: `false`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub consistent: Option<bool>,
+    /// Optional reference column name in the same table whose value seeds deterministic output for
+    /// `character_scramble`, `noise`, `categorical`, `custom_categorical`, `date_shift`, and `fake`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consistent_with: Option<String>,
     /// Ordered regex masking rules with per-capture-group leaf sub-generators for `regex_mask`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub regex_rules: Option<Vec<RegexRuleParam>>,
@@ -2881,6 +2906,7 @@ impl TransformParams {
             && self.on_parse_error.is_none()
             && self.preserve_case.is_none()
             && self.consistent.is_none()
+            && self.consistent_with.is_none()
             && self.regex_rules.is_none()
             && self.replace_all.is_none()
             && self.on_no_match.is_none()
@@ -2968,6 +2994,224 @@ pub struct DeleteTransformPresetResponse {
     pub id: Uuid,
     /// Always `true` when deletion succeeds.
     pub deleted: bool,
+}
+
+/// Single reference to a transform preset found in a policy's latest version.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TransformPresetOccurrence {
+    /// Owning policy ID.
+    pub policy_id: Uuid,
+    /// Owning policy display name.
+    pub policy_name: String,
+    /// Latest policy version number scanned.
+    pub policy_version: u32,
+    /// Lifecycle state of the latest policy version.
+    pub policy_version_state: PolicyVersionState,
+    /// Source table schema name.
+    pub schema: String,
+    /// Source table name.
+    pub table: String,
+    /// Source column name.
+    pub column: String,
+    /// `true` when the reference comes from a conditional [`RowColumnOverrideSpec`] rather than a
+    /// top-level [`PolicyColumnRule`].
+    pub is_row_override: bool,
+    /// Optional row-rule predicate expression when `is_row_override` is `true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_rule_when: Option<String>,
+    /// `true` when the column's `action`, `key_name`, or `transform_params` diverged from the
+    /// preset baseline.
+    pub is_override: bool,
+    /// Effective column action currently configured on the rule.
+    pub action: ColumnAction,
+    /// Effective logical key reference name currently configured on the rule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_name: Option<String>,
+    /// Effective transform parameters currently configured on the rule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transform_params: Option<TransformParams>,
+}
+
+/// Usage audit summary for a single transform preset across all active policies' latest versions.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TransformPresetUsage {
+    /// Transform preset identifier.
+    pub preset_id: Uuid,
+    /// Number of column / row-override occurrences matching the preset baseline configuration.
+    pub baseline_count: usize,
+    /// Number of column / row-override occurrences whose configuration drifted from the preset.
+    pub override_count: usize,
+    /// Number of distinct active policies referencing this preset in their latest version.
+    pub affected_policy_count: usize,
+    /// Detailed list of occurrences ordered by policy name, schema, table, and column.
+    pub occurrences: Vec<TransformPresetOccurrence>,
+}
+
+/// Request body for `POST /api/transform-presets/{id}/propagate`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PropagateTransformPresetRequest {
+    /// Selected policy IDs whose latest versions should receive the preset update.
+    pub policy_ids: Vec<Uuid>,
+    /// When `true`, also overwrite columns that drifted from the preset baseline. When `false`,
+    /// only baseline occurrences are updated.
+    #[serde(default)]
+    pub include_overrides: bool,
+}
+
+/// Outcome of propagating a preset update to a single policy.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PropagatePolicyDraftOutcome {
+    /// A new draft policy version was created from the latest non-draft version.
+    CreatedDraft,
+    /// An existing open draft policy version was updated in place.
+    UpdatedDraft,
+    /// No matching columns changed in this policy, so no draft was created or modified.
+    Skipped,
+}
+
+/// Per-policy summary entry returned by `POST /api/transform-presets/{id}/propagate`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PropagatePolicyDraftResult {
+    /// Target policy ID.
+    pub policy_id: Uuid,
+    /// Target policy display name.
+    pub policy_name: String,
+    /// Whether a draft was created, updated, or skipped.
+    pub outcome: PropagatePolicyDraftOutcome,
+    /// Resulting draft version number (`None` when skipped).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<u32>,
+    /// Resulting draft policy version ID (`None` when skipped).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_id: Option<Uuid>,
+    /// Number of column / row-override entries updated in this policy.
+    pub updated_columns: usize,
+}
+
+/// Response returned by `POST /api/transform-presets/{id}/propagate`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PropagateTransformPresetResponse {
+    /// Propagated preset identifier.
+    pub preset_id: Uuid,
+    /// Propagated preset name.
+    pub preset_name: String,
+    /// Whether overridden columns were included in this propagation.
+    pub include_overrides: bool,
+    /// Count of policies where a brand-new draft version was created.
+    pub drafts_created: usize,
+    /// Count of policies where an existing open draft version was updated.
+    pub drafts_updated: usize,
+    /// Total number of column / row-override rules updated across all selected policies.
+    pub total_columns_updated: usize,
+    /// Per-policy propagation outcomes.
+    pub policies: Vec<PropagatePolicyDraftResult>,
+}
+
+/// Portable JSON representation of a custom transform preset (never contains raw key material).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ExportedTransformPreset {
+    /// Preset display name.
+    pub name: String,
+    /// Human-readable description of when to use this preset.
+    #[serde(default)]
+    pub description: String,
+    /// Column transformation action configured by this preset.
+    pub action: ColumnAction,
+    /// Optional logical key reference name (never raw key bytes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_name: Option<String>,
+    /// Optional typed transform parameters matching `action`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transform_params: Option<TransformParams>,
+}
+
+/// JSON export bundle returned by `GET /api/transform-presets/export`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TransformPresetExportBundle {
+    /// Export format schema version (currently `1`).
+    pub schema_version: u32,
+    /// Timestamp when the export bundle was generated.
+    pub exported_at: Timestamp,
+    /// Exported custom transform presets.
+    pub presets: Vec<ExportedTransformPreset>,
+}
+
+/// Conflict resolution strategy for `POST /api/transform-presets/import`.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PresetImportConflictMode {
+    /// Skip incoming presets whose name collides with an existing preset.
+    #[default]
+    Skip,
+    /// Import colliding presets under a unique suffixed name (e.g. `Name (imported)`).
+    Rename,
+}
+
+/// Request body for `POST /api/transform-presets/import`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ImportTransformPresetsRequest {
+    /// Export format schema version (must be `1`).
+    pub schema_version: u32,
+    /// Conflict resolution strategy when an incoming preset name already exists.
+    #[serde(default)]
+    pub on_conflict: PresetImportConflictMode,
+    /// Custom presets to validate and import.
+    pub presets: Vec<ExportedTransformPreset>,
+}
+
+/// Per-item import outcome status.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ImportTransformPresetStatus {
+    /// Preset was created with its original name.
+    Created,
+    /// Preset collided with an existing name and was created under a unique renamed title.
+    Renamed,
+    /// Preset collided with an existing name and was skipped.
+    Skipped,
+    /// Preset failed validation or workspace capacity checks.
+    Error,
+}
+
+/// Per-preset outcome entry returned by `POST /api/transform-presets/import`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ImportTransformPresetItemResult {
+    /// Zero-based index of the preset in the request `presets` array.
+    pub index: usize,
+    /// Original preset name supplied in the import payload.
+    pub original_name: String,
+    /// Final persisted preset name (`None` when skipped or errored).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_name: Option<String>,
+    /// Outcome status for this item.
+    pub status: ImportTransformPresetStatus,
+    /// Created preset ID (`None` when skipped or errored).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset_id: Option<Uuid>,
+    /// Validation or capacity error message when `status` is `error`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Response returned by `POST /api/transform-presets/import`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ImportTransformPresetsResponse {
+    /// Newly created custom transform preset records.
+    pub imported: Vec<TransformPresetRecord>,
+    /// Per-preset import outcomes including validation errors and conflict resolutions.
+    pub results: Vec<ImportTransformPresetItemResult>,
+    /// Count of presets created with their original name.
+    pub created_count: usize,
+    /// Count of presets created under a renamed title.
+    pub renamed_count: usize,
+    /// Count of colliding presets skipped.
+    pub skipped_count: usize,
+    /// Count of presets that failed validation or capacity checks.
+    pub error_count: usize,
 }
 
 /// Per-column policy rule entry.
@@ -3111,6 +3355,17 @@ pub enum LookupTableMode {
     ReferencedOnly,
 }
 
+/// Strategy for active `DeIdentify` tables outside the subsetting graph.
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OutOfSubsetTableMode {
+    /// Copy all rows from unconnected active tables (default, preserving legacy behavior).
+    #[default]
+    Full,
+    /// Emit zero rows while preserving destination table schemas for unconnected active tables.
+    Truncate,
+}
+
 /// Steward-confirmed foreign-key edge ignored to break a cycle during subsetting.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PolicyCycleBreakEdge {
@@ -3166,6 +3421,9 @@ pub struct PolicySubsettingConfig {
     /// Strategy for upstream lookup tables referenced by subsetted tables.
     #[serde(default)]
     pub lookup_mode: LookupTableMode,
+    /// Strategy for active `DeIdentify` tables outside the subset graph.
+    #[serde(default)]
+    pub out_of_subset_mode: OutOfSubsetTableMode,
     /// Steward-confirmed foreign-key edges excluded to break cyclic foreign-key references.
     #[serde(default)]
     pub cycle_break_edges: Vec<PolicyCycleBreakEdge>,
@@ -3191,6 +3449,8 @@ impl<'de> Deserialize<'de> for PolicySubsettingConfig {
             seed_ref: String,
             #[serde(default)]
             lookup_mode: LookupTableMode,
+            #[serde(default)]
+            out_of_subset_mode: OutOfSubsetTableMode,
             #[serde(default)]
             cycle_break_edges: Vec<PolicyCycleBreakEdge>,
             #[serde(default)]
@@ -3231,6 +3491,7 @@ impl<'de> Deserialize<'de> for PolicySubsettingConfig {
             targets,
             seed_ref: wire.seed_ref,
             lookup_mode: wire.lookup_mode,
+            out_of_subset_mode: wire.out_of_subset_mode,
             cycle_break_edges: wire.cycle_break_edges,
             virtual_foreign_keys: wire.virtual_foreign_keys,
         })
@@ -3806,6 +4067,18 @@ pub struct RecommendedColumnRule {
     pub v1_action: String,
     /// Concrete proposed [`ColumnAction`] resolved for this column's type and policy environment.
     pub recommended_action: ColumnAction,
+    /// Optional logical key reference name proposed by a bound transform preset (never raw key bytes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended_key_name: Option<String>,
+    /// Optional typed transform parameters proposed by a bound transform preset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended_transform_params: Option<TransformParams>,
+    /// Optional workspace transform preset ID resolved from a matching custom classification rule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended_preset_id: Option<Uuid>,
+    /// Optional human-readable name of the bound workspace transform preset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended_preset_name: Option<String>,
     /// Detector or profiler identifier when backed by a classification suggestion.
     pub detector: Option<String>,
     /// Detector confidence score in `[0.0, 1.0]`, if backed by a classification suggestion.
@@ -5012,6 +5285,78 @@ pub enum PipelineScheduleStatus {
     Paused,
     /// Manual-only pipelines without a cron schedule.
     Manual,
+}
+
+/// Workspace health status classification for a pipeline.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum PipelineHealthStatus {
+    /// Latest run failed or schedule was auto-disabled due to repeated failures.
+    Failing,
+    /// At least one active (non-terminal) run is currently executing.
+    Running,
+    /// Latest run completed without failure and the schedule is not paused.
+    Healthy,
+    /// Cron schedule is configured but currently paused (and not running or failing).
+    Paused,
+    /// No runs have been recorded for this pipeline yet.
+    NeverRun,
+}
+
+/// Aggregate workspace health counts across matching pipelines.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PipelineHealthCounts {
+    /// Total number of matching pipelines.
+    pub total: u32,
+    /// Number of matching pipelines classified as `failing`.
+    pub failing: u32,
+    /// Number of matching pipelines classified as `running`.
+    pub running: u32,
+    /// Number of matching pipelines classified as `healthy`.
+    pub healthy: u32,
+    /// Number of matching pipelines classified as `paused`.
+    pub paused: u32,
+    /// Number of matching pipelines classified as `never_run`.
+    pub never_run: u32,
+}
+
+/// Compact outcome point for one recent run in a pipeline sparkline.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PipelineHealthRunOutcome {
+    /// Unique run identifier.
+    pub run_id: Uuid,
+    /// Run execution status.
+    pub status: RunStatus,
+    /// UTC timestamp when the run started.
+    pub started_at: Timestamp,
+    /// UTC timestamp when the run finished, if terminal.
+    pub finished_at: Option<Timestamp>,
+}
+
+/// Per-pipeline health status and chronological recent run sparkline data.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PipelineHealthItem {
+    /// Owning pipeline UUID.
+    pub pipeline_id: Uuid,
+    /// Derived health status for this pipeline.
+    pub health_status: PipelineHealthStatus,
+    /// Up to 8 most recent run outcomes ordered chronologically (oldest to newest).
+    pub recent_runs: Vec<PipelineHealthRunOutcome>,
+    /// Timestamp of the latest run (`finished_at` if terminal, otherwise `started_at`).
+    pub latest_run_at: Option<Timestamp>,
+    /// Status of the latest run, if any run exists.
+    pub latest_run_status: Option<RunStatus>,
+    /// Current consecutive failure count recorded on the pipeline.
+    pub consecutive_failures: u32,
+}
+
+/// Response returned by `GET /api/pipelines/health-summary`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkspacePipelineHealthSummaryResponse {
+    /// Aggregate health status counts across all matching pipelines.
+    pub counts: PipelineHealthCounts,
+    /// Per-pipeline health classifications and 8-run sparklines.
+    pub pipelines: Vec<PipelineHealthItem>,
 }
 
 /// Request body for `POST /api/pipelines/{id}/clone`.
@@ -6824,6 +7169,53 @@ pub struct TestWorkspaceSmtpSettingsResponse {
     pub tested_at: Timestamp,
 }
 
+/// Custom HTTP header attached to outbound `generic_webhook` requests.
+///
+/// Exactly one of `value` (plain text) or `secret_id` (envelope-encrypted `webhook_signing` secret
+/// reference) must be set. When `secret_id` is set, an optional `value_prefix` (for example
+/// `"Bearer "`) is prepended to the unwrapped secret at dispatch time.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebhookCustomHeader {
+    /// HTTP header name (RFC 7230 token; reserved headers such as `Host`, `Content-Length`,
+    /// `Content-Type`, and `X-Unbak-*` are rejected).
+    pub name: String,
+    /// Optional plain-text header value (mutually exclusive with `secret_id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    /// Optional envelope-encrypted `webhook_signing` secret UUID whose unwrapped value is sent in
+    /// this header (mutually exclusive with `value`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_id: Option<Uuid>,
+    /// Optional prefix prepended to the unwrapped secret value (for example `"Bearer "`). Only
+    /// permitted when `secret_id` is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_prefix: Option<String>,
+}
+
+impl fmt::Debug for WebhookCustomHeader {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WebhookCustomHeader")
+            .field("name", &self.name)
+            .field("value", &self.value.as_ref().map(|_| "<redacted>"))
+            .field("secret_id", &self.secret_id)
+            .field("value_prefix", &self.value_prefix)
+            .finish()
+    }
+}
+
+/// Top-level JSON property template for `generic_webhook` custom message bodies.
+///
+/// `value_template` supports `{variable}` substitution over the 14 metadata-only event fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebhookPayloadProperty {
+    /// Non-empty, unique top-level JSON object key.
+    pub key: String,
+    /// String template with optional `{variable}` placeholders.
+    pub value_template: String,
+}
+
 /// Request body for `POST /api/notifications/channels/test` (pre-save draft channel test).
 #[derive(Clone, Serialize, Deserialize)]
 pub struct TestNotificationChannelDraftRequest {
@@ -6847,9 +7239,15 @@ pub struct TestNotificationChannelDraftRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret_id: Option<Uuid>,
     /// Optional existing channel UUID when testing in-place edits so RBAC secret-binding checks
-    /// compare against the saved channel's `(url, secret_id)`.
+    /// compare against the saved channel's `(url, secret_id, custom_headers)`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel_id: Option<Uuid>,
+    /// Optional custom HTTP headers for `generic_webhook` channels (0..=16).
+    #[serde(default)]
+    pub custom_headers: Vec<WebhookCustomHeader>,
+    /// Optional custom top-level JSON body properties for `generic_webhook` channels (0..=32).
+    #[serde(default)]
+    pub payload_properties: Vec<WebhookPayloadProperty>,
 }
 
 impl fmt::Debug for TestNotificationChannelDraftRequest {
@@ -6862,6 +7260,8 @@ impl fmt::Debug for TestNotificationChannelDraftRequest {
             .field("events", &self.events)
             .field("secret_id", &self.secret_id)
             .field("channel_id", &self.channel_id)
+            .field("custom_headers", &self.custom_headers)
+            .field("payload_properties", &self.payload_properties)
             .finish()
     }
 }
@@ -6945,6 +7345,12 @@ pub struct NotificationChannel {
     /// Optional envelope-encrypted secret reference used for HMAC-SHA256 signing of generic webhooks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret_id: Option<Uuid>,
+    /// Optional custom HTTP headers for `generic_webhook` channels (0..=16).
+    #[serde(default)]
+    pub custom_headers: Vec<WebhookCustomHeader>,
+    /// Optional custom top-level JSON payload properties for `generic_webhook` channels (0..=32).
+    #[serde(default)]
+    pub payload_properties: Vec<WebhookPayloadProperty>,
     /// UTC creation timestamp.
     pub created_at: Timestamp,
     /// UTC last-modification timestamp.
@@ -6964,6 +7370,8 @@ impl fmt::Debug for NotificationChannel {
             .field("environments", &self.environments)
             .field("enabled", &self.enabled)
             .field("secret_id", &self.secret_id)
+            .field("custom_headers", &self.custom_headers)
+            .field("payload_properties", &self.payload_properties)
             .field("created_at", &self.created_at)
             .field("updated_at", &self.updated_at)
             .finish()
@@ -6997,6 +7405,12 @@ pub struct CreateNotificationChannelRequest {
     /// Optional envelope-encrypted signing secret ID (`keys:read` / `unbak-keys`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret_id: Option<Uuid>,
+    /// Optional custom HTTP headers for `generic_webhook` channels (0..=16).
+    #[serde(default)]
+    pub custom_headers: Vec<WebhookCustomHeader>,
+    /// Optional custom top-level JSON payload properties for `generic_webhook` channels (0..=32).
+    #[serde(default)]
+    pub payload_properties: Vec<WebhookPayloadProperty>,
 }
 
 impl fmt::Debug for CreateNotificationChannelRequest {
@@ -7011,6 +7425,8 @@ impl fmt::Debug for CreateNotificationChannelRequest {
             .field("environments", &self.environments)
             .field("enabled", &self.enabled)
             .field("secret_id", &self.secret_id)
+            .field("custom_headers", &self.custom_headers)
+            .field("payload_properties", &self.payload_properties)
             .finish()
     }
 }
@@ -7049,6 +7465,12 @@ pub struct UpdateNotificationChannelRequest {
         deserialize_with = "deserialize_double_option"
     )]
     pub secret_id: Option<Option<Uuid>>,
+    /// Optional replacement list of custom HTTP headers for `generic_webhook` channels (empty clears).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_headers: Option<Vec<WebhookCustomHeader>>,
+    /// Optional replacement list of custom top-level JSON payload properties (empty reverts to default payload).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_properties: Option<Vec<WebhookPayloadProperty>>,
 }
 
 impl fmt::Debug for UpdateNotificationChannelRequest {
@@ -7064,6 +7486,8 @@ impl fmt::Debug for UpdateNotificationChannelRequest {
             .field("environments", &self.environments)
             .field("enabled", &self.enabled)
             .field("secret_id", &self.secret_id)
+            .field("custom_headers", &self.custom_headers)
+            .field("payload_properties", &self.payload_properties)
             .finish()
     }
 }
@@ -7365,5 +7789,52 @@ mod tests {
         );
         let round_trip: Run = serde_json::from_value(serialized).expect("round-trip Run");
         assert_eq!(round_trip, instrumented);
+    }
+
+    #[test]
+    fn column_action_all_is_exhaustive_and_unique() {
+        // Exhaustive match without `_` so adding a new `ColumnAction` variant fails to compile
+        // until it is registered here and in `ColumnAction::ALL`.
+        const fn canonical_index(action: ColumnAction) -> usize {
+            match action {
+                ColumnAction::Keep => 0,
+                ColumnAction::Drop => 1,
+                ColumnAction::Null => 2,
+                ColumnAction::Redact => 3,
+                ColumnAction::Tokenize => 4,
+                ColumnAction::Fake => 5,
+                ColumnAction::DateShift => 6,
+                ColumnAction::Generalize => 7,
+                ColumnAction::Cast => 8,
+                ColumnAction::JsonMask => 9,
+                ColumnAction::XmlMask => 10,
+                ColumnAction::CharacterScramble => 11,
+                ColumnAction::RegexMask => 12,
+                ColumnAction::Noise => 13,
+                ColumnAction::Constant => 14,
+                ColumnAction::Categorical => 15,
+                ColumnAction::CustomCategorical => 16,
+            }
+        }
+
+        let mut seen = [false; ColumnAction::ALL.len()];
+        for (pos, &action) in ColumnAction::ALL.iter().enumerate() {
+            let idx = canonical_index(action);
+            assert_eq!(
+                pos, idx,
+                "ColumnAction::ALL position mismatch for {:?}",
+                action
+            );
+            assert!(
+                !seen[idx],
+                "duplicate variant {:?} in ColumnAction::ALL",
+                action
+            );
+            seen[idx] = true;
+        }
+        assert!(
+            seen.into_iter().all(|present| present),
+            "every ColumnAction variant must appear in ColumnAction::ALL"
+        );
     }
 }

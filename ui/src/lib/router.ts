@@ -15,6 +15,7 @@ interface RouteParams {
   sinkId?: string;
   snapshotId?: string;
   policyId?: string;
+  presetId?: string;
   versionId?: string;
   table?: string;
   column?: string;
@@ -67,6 +68,7 @@ const SCREEN_PATHS: Record<ScreenId, string> = {
   catalog: '/catalog',
   classifications: '/classifications',
   policies: '/policies',
+  presets: '/presets',
   approvals: '/approvals',
   pipelines: '/pipelines',
   keys: '/keys',
@@ -80,6 +82,7 @@ const PATH_TO_SCREEN: Record<string, ScreenId> = {
   '/catalog': 'catalog',
   '/classifications': 'classifications',
   '/policies': 'policies',
+  '/presets': 'presets',
   '/approvals': 'approvals',
   '/pipelines': 'pipelines',
   '/keys': 'keys',
@@ -93,6 +96,7 @@ const ALLOWED_PARAMS_BY_SCREEN: Record<ScreenId, readonly (keyof RouteParams)[]>
   catalog: ['connectionId', 'snapshotId', 'table', 'view'],
   classifications: ['tab', 'connectionId', 'snapshotId', 'table', 'column'],
   policies: ['policyId', 'table', 'panel'],
+  presets: ['presetId'],
   approvals: ['policyId', 'versionId'],
   pipelines: ['runId', 'pipelineId', 'policyId'],
   keys: ['secretId', 'purpose', 'unused'],
@@ -106,6 +110,7 @@ const VALID_SCREENS = new Set<ScreenId>([
   'catalog',
   'classifications',
   'policies',
+  'presets',
   'approvals',
   'pipelines',
   'keys',
@@ -363,6 +368,14 @@ export function routeFromRealtimeEvent(event: RealtimeEvent): AppRoute | null {
         },
       };
     }
+
+    case 'presets':
+      return {
+        screen: 'presets',
+        params: {
+          ...(resourceId ? { presetId: resourceId } : {}),
+        },
+      };
 
     case 'approvals':
       return {

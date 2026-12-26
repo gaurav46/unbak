@@ -442,6 +442,7 @@ async fn g5_full_governance_and_deid_parity_zero_canaries_survive() {
                             key_ref: "fake-pg-lowerenv-2026".to_owned(),
                             kind: FakeKind::FirstName,
                             link_group: None,
+                            consistent_with: None,
                         },
                     ),
                     ColumnPolicy::new(
@@ -450,6 +451,7 @@ async fn g5_full_governance_and_deid_parity_zero_canaries_survive() {
                             key_ref: "fake-pg-lowerenv-2026".to_owned(),
                             kind: FakeKind::LastName,
                             link_group: None,
+                            consistent_with: None,
                         },
                     ),
                     ColumnPolicy::new(
@@ -459,6 +461,7 @@ async fn g5_full_governance_and_deid_parity_zero_canaries_survive() {
                             max_days: 180,
                             entity_type: Some(EntityType::Patient),
                             generalize_over_89: true,
+                            consistent_with: None,
                         },
                     ),
                     ColumnPolicy::new(
@@ -474,6 +477,7 @@ async fn g5_full_governance_and_deid_parity_zero_canaries_survive() {
                             key_ref: "fake-pg-lowerenv-2026".to_owned(),
                             kind: FakeKind::Mrn,
                             link_group: None,
+                            consistent_with: None,
                         },
                     ),
                     ColumnPolicy::new(
@@ -482,6 +486,7 @@ async fn g5_full_governance_and_deid_parity_zero_canaries_survive() {
                             key_ref: "fake-pg-lowerenv-2026".to_owned(),
                             kind: FakeKind::Email,
                             link_group: None,
+                            consistent_with: None,
                         },
                     ),
                     ColumnPolicy::new(
@@ -498,6 +503,7 @@ async fn g5_full_governance_and_deid_parity_zero_canaries_survive() {
                             max_days: 180,
                             entity_type: Some(EntityType::Patient),
                             generalize_over_89: false,
+                            consistent_with: None,
                         },
                     ),
                 ],
@@ -538,6 +544,7 @@ async fn g5_full_governance_and_deid_parity_zero_canaries_survive() {
                             max_days: 180,
                             entity_type: Some(EntityType::Patient),
                             generalize_over_89: false,
+                            consistent_with: None,
                         },
                     ),
                     ColumnPolicy::new("visit_type", ColumnRule::Keep),

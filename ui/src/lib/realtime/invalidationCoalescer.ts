@@ -135,7 +135,11 @@ export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly Inv
     case 'transform_preset_created':
     case 'transform_preset_updated':
     case 'transform_preset_deleted':
-      return [opTarget(['transform-presets']), auditTarget()];
+      return [
+        opTarget(['transform-presets']),
+        opTarget(['transform-presets', 'usage']),
+        auditTarget(),
+      ];
     case 'sample_unmasked':
       return [auditTarget()];
     case 'policy_created':
@@ -146,6 +150,7 @@ export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly Inv
         opTarget(['policies'], { exact: true }),
         opTarget(['policies', 'include-archived'], { exact: true }),
         opTarget(['approvals', 'queue']),
+        opTarget(['transform-presets', 'usage']),
         auditTarget(),
       ];
     case 'policy_version_created':
@@ -156,6 +161,7 @@ export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly Inv
         opTarget(['policies'], { exact: true }),
         opTarget(['policies', 'include-archived'], { exact: true }),
         opTarget(['approvals', 'queue']),
+        opTarget(['transform-presets', 'usage']),
       ];
       if (event.parent_id) {
         const versionKey = ['policies', event.parent_id, 'versions'] as const;
@@ -197,6 +203,9 @@ export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly Inv
         : (['pipeline-timeline'] as const);
       return [
         opTarget(['pipelines']),
+        opTarget(['pipeline-health-summary'], {
+          immediate: event.kind === 'pipeline_auto_disabled',
+        }),
         ...(event.resource_kind === 'pipeline_tag' ? [opTarget(['pipeline-tags'])] : []),
         opTarget(['connections'], { exact: true }),
         opTarget(['sinks']),
@@ -207,6 +216,7 @@ export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly Inv
     case 'pipeline_deleted':
       return [
         opTarget(['pipelines']),
+        opTarget(['pipeline-health-summary']),
         opTarget(['connections'], { exact: true }),
         opTarget(['sinks']),
         opTarget(['runs', 'list']),
@@ -226,6 +236,7 @@ export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly Inv
         opTarget(['runs', event.resource_id, 'logs']),
         opTarget(['runs', 'list']),
         opTarget(syncSummaryKey),
+        opTarget(['pipeline-health-summary']),
         opTarget(timelineKey),
         auditTarget(),
       ];
@@ -243,6 +254,7 @@ export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly Inv
         opTarget(['runs', event.resource_id], { exact: false, immediate: true }),
         opTarget(['runs', 'list'], { immediate: true }),
         opTarget(syncSummaryKey, { immediate: true }),
+        opTarget(['pipeline-health-summary'], { immediate: true }),
         opTarget(timelineKey, { immediate: true }),
         auditTarget(true),
       ];

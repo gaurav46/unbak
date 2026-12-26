@@ -55,7 +55,13 @@ import {
   PipelineTagsFilterPopover,
   useReconciledPipelineTagIds,
 } from '../components/PipelineTagControls';
+import {
+  healthStatusDotClass,
+  healthStatusLabel,
+  PipelineRunSparkline,
+} from '../components/PipelineRunSparkline';
 import { PipelineSyncStatusPanel } from '../components/PipelineSyncStatusPanel';
+import { WorkspaceHealthStrip } from '../components/WorkspaceHealthStrip';
 import { RunTimelinePanel } from '../components/RunTimelinePanel';
 import { WorkerOfflineBanner } from '../components/WorkerFleetStatus';
 import { VirtualizedList } from '../components/VirtualizedList';
@@ -89,6 +95,7 @@ import {
   useStartRun,
   useUpdatePipeline,
   useUpdatePipelineSchedule,
+  useWorkspacePipelineHealthSummary,
 } from '../api/hooks';
 import type {
   BulkPipelineScheduleResponse,
@@ -98,6 +105,7 @@ import type {
   DryRunResponse,
   LineageEdge,
   Pipeline,
+  PipelineHealthStatus,
   PipelineScheduleEntryInput,
   PipelineScheduleStatus,
   Run,
@@ -365,6 +373,9 @@ export function PipelinesRunsScreen({
   const [pipelineScheduleFilter, setPipelineScheduleFilter] = useState<PipelineScheduleStatus | ''>(
     '',
   );
+  const [healthStatusFilter, setHealthStatusFilter] = useState<PipelineHealthStatus | ''>('');
+  const [connectionFilter, setConnectionFilter] = useState('');
+  const [sinkFilter, setSinkFilter] = useState('');
   const [selectedTagIds, setSelectedTagIds] = useState<string[]>([]);
   const [manageTagsOpen, setManageTagsOpen] = useState(false);
   const manageTagsReturnFocusRef = useRef<HTMLElement | null>(null);
@@ -408,14 +419,43 @@ export function PipelinesRunsScreen({
     q: debouncedPipelineSearch || undefined,
     schedule_status: pipelineScheduleFilter || undefined,
     tag_ids: effectiveSelectedTagIds.length > 0 ? effectiveSelectedTagIds : undefined,
+    health_status: healthStatusFilter || undefined,
+    connection_id: connectionFilter || undefined,
+    sink_id: sinkFilter || undefined,
   });
+  const healthSummaryQuery = useWorkspacePipelineHealthSummary({
+    enabled: canReadCatalog,
+    q: debouncedPipelineSearch || undefined,
+    schedule_status: pipelineScheduleFilter || undefined,
+    tag_ids: effectiveSelectedTagIds.length > 0 ? effectiveSelectedTagIds : undefined,
+    connection_id: connectionFilter || undefined,
+    sink_id: sinkFilter || undefined,
+  });
+  const healthByPipelineId = useMemo(
+    () =>
+      new Map((healthSummaryQuery.data?.pipelines ?? []).map((item) => [item.pipeline_id, item])),
+    [healthSummaryQuery.data?.pipelines],
+  );
   const filteredPipelines = useMemo(
     () => filteredPipelinesQuery.data ?? [],
     [filteredPipelinesQuery.data],
   );
   const hasPipelineFilters = Boolean(
-    trimmedPipelineSearch || pipelineScheduleFilter || effectiveSelectedTagIds.length > 0,
+    trimmedPipelineSearch ||
+    pipelineScheduleFilter ||
+    healthStatusFilter ||
+    connectionFilter ||
+    sinkFilter ||
+    effectiveSelectedTagIds.length > 0,
   );
+  const handleClearPipelineFilters = () => {
+    setPipelineSearch('');
+    setPipelineScheduleFilter('');
+    setHealthStatusFilter('');
+    setConnectionFilter('');
+    setSinkFilter('');
+    setSelectedTagIds([]);
+  };
   const visiblePipelineIds = useMemo(
     () => new Set(filteredPipelines.map((pipe) => pipe.id)),
     [filteredPipelines],
@@ -1106,6 +1146,16 @@ export function PipelinesRunsScreen({
                 <h2 id="pipelines-heading" className="text-base font-semibold text-slate-900">
                   Pipelines
                 </h2>
+              </div>
+
+              <WorkspaceHealthStrip
+                counts={healthSummaryQuery.data?.counts}
+                activeStatus={healthStatusFilter}
+                onSelectStatus={setHealthStatusFilter}
+                isLoading={healthSummaryQuery.isLoading}
+              />
+
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-2">
                   <div className="relative">
                     <Search
@@ -1122,6 +1172,34 @@ export function PipelinesRunsScreen({
                       className="w-48 sm:w-56 rounded-full pl-8 pr-3 py-1.5 text-xs"
                     />
                   </div>
+                  <Select
+                    aria-label="Filter pipelines by source connection"
+                    data-testid="pipeline-connection-filter"
+                    value={connectionFilter}
+                    onChange={(e) => setConnectionFilter(e.target.value)}
+                    className="rounded-full px-3 py-1.5 text-xs"
+                  >
+                    <option value="">All sources</option>
+                    {connections.map((conn) => (
+                      <option key={conn.id} value={conn.id}>
+                        {conn.name}
+                      </option>
+                    ))}
+                  </Select>
+                  <Select
+                    aria-label="Filter pipelines by destination sink"
+                    data-testid="pipeline-sink-filter"
+                    value={sinkFilter}
+                    onChange={(e) => setSinkFilter(e.target.value)}
+                    className="rounded-full px-3 py-1.5 text-xs"
+                  >
+                    <option value="">All sinks</option>
+                    {sinks.map((sink) => (
+                      <option key={sink.id} value={sink.id}>
+                        {sink.name}
+                      </option>
+                    ))}
+                  </Select>
                   <Select
                     aria-label="Filter pipelines by schedule status"
                     value={pipelineScheduleFilter}
@@ -1144,6 +1222,19 @@ export function PipelinesRunsScreen({
                     onClear={() => setSelectedTagIds([])}
                     onOpenManage={handleOpenManageTags}
                   />
+                  {hasPipelineFilters && filteredPipelines.length > 0 && (
+                    <button
+                      type="button"
+                      data-testid="clear-pipeline-filters-btn"
+                      onClick={() => {
+                        armFilterClearFocus();
+                        handleClearPipelineFilters();
+                      }}
+                      className="px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 rounded-full transition-colors focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 cursor-pointer"
+                    >
+                      Clear filters
+                    </button>
+                  )}
                   <OutlinedButton
                     disabled={!canCreate}
                     disabledReason="Importing pipelines requires the Operator or Admin role."
@@ -1156,17 +1247,17 @@ export function PipelinesRunsScreen({
                     <Upload className="h-3.5 w-3.5" aria-hidden="true" />
                     Import JSON
                   </OutlinedButton>
-                  <ActionButton
-                    {...triggerProps}
-                    disabled={!canCreate}
-                    disabledReason="Creating pipelines requires the Operator or Admin role."
-                    onClick={toggle}
-                    icon={<Plus className="h-3.5 w-3.5" aria-hidden="true" />}
-                    className="rounded-full px-3 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
-                  >
-                    New Pipeline
-                  </ActionButton>
                 </div>
+                <ActionButton
+                  {...triggerProps}
+                  disabled={!canCreate}
+                  disabledReason="Creating pipelines requires the Operator or Admin role."
+                  onClick={toggle}
+                  icon={<Plus className="h-3.5 w-3.5" aria-hidden="true" />}
+                  className="rounded-full px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
+                >
+                  New Pipeline
+                </ActionButton>
               </div>
 
               {isBulkScheduleBarVisible && (
@@ -1345,9 +1436,7 @@ export function PipelinesRunsScreen({
                   label: 'Clear Filters',
                   onClick: () => {
                     armFilterClearFocus();
-                    setPipelineSearch('');
-                    setPipelineScheduleFilter('');
-                    setSelectedTagIds([]);
+                    handleClearPipelineFilters();
                   },
                   variant: 'outlined',
                 }}
@@ -1430,6 +1519,7 @@ export function PipelinesRunsScreen({
                 (Boolean(pipe.failure_warning_sent_at) ||
                   pipe.consecutive_failures >= (pipe.failure_warning_count ?? 0));
               const isSelected = visibleSelectedPipelineIds.has(pipe.id);
+              const healthItem = healthByPipelineId.get(pipe.id);
               return (
                 <InlineDisclosure
                   key={pipe.id}
@@ -1495,6 +1585,15 @@ export function PipelinesRunsScreen({
                               />
                               <div className="min-w-0 space-y-1.5">
                                 <div className="flex flex-wrap items-center gap-2">
+                                  {healthItem && (
+                                    <span
+                                      role="img"
+                                      data-testid={`pipeline-health-dot-${pipe.id}`}
+                                      title={healthStatusLabel(healthItem.health_status)}
+                                      aria-label={`Health status: ${healthStatusLabel(healthItem.health_status)}`}
+                                      className={`h-2 w-2 rounded-full shrink-0 ${healthStatusDotClass(healthItem.health_status)}`}
+                                    />
+                                  )}
                                   <h3 className="font-mono text-sm font-bold text-slate-900 break-all sm:break-normal">
                                     {pipe.name}
                                   </h3>
@@ -1653,6 +1752,14 @@ export function PipelinesRunsScreen({
                                       handleSavePipelineTags(pipe.id, nextTagIds)
                                     }
                                     onOpenManage={handleOpenManageTags}
+                                  />
+                                </div>
+                                <div className="pt-0.5">
+                                  <PipelineRunSparkline
+                                    pipelineId={pipe.id}
+                                    pipelineName={pipe.name}
+                                    healthItem={healthItem}
+                                    onOpenHistory={() => togglePipelineStatusPanel(pipe.id)}
                                   />
                                 </div>
                                 {pipe.pending_freshness_discovery_job_id && (

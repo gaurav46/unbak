@@ -53,19 +53,21 @@ use crate::models::{
     DeleteSecretResponse, DeleteSinkResponse, DeleteTransformPresetResponse, DeleteUserResponse,
     DiscoveryJob, DocEntry, DryRunResponse, FailDiscoveryJobRequest, FailPartitionRequest,
     FailProbeJobRequest, GovernanceReadiness, HealthResponse, HeartbeatDiscoveryJobRequest,
-    HeartbeatRequest, ImportPipelineRequest, InvitationDeliveryStatus, KeyMetadataResponse,
+    HeartbeatRequest, ImportPipelineRequest, ImportTransformPresetsRequest,
+    ImportTransformPresetsResponse, InvitationDeliveryStatus, KeyMetadataResponse,
     LeaseDiscoveryJobRequest, LeaseDiscoveryJobResponse, LeasePartitionRequest,
     LeasePartitionResponse, LeaseProbeJobRequest, LeaseProbeJobResponse, LeaseWorkRequest,
     LeasedWork, LineageEdge, ListUserInvitationsResponse, LoginRequest, LoginResponse,
     LogoutOtherSessionsResponse, LogoutResponse, NotificationChannel, NotificationDelivery,
     PIPELINE_EXPORT_VERSION, PartitionStatus, PasswordResetStatusResponse, Permission,
-    PermissionInfo, Pipeline, PipelineExport, PipelineFailureAlert, PipelineImportMode,
-    PipelineScheduleStatus, PipelineSyncSummaryResponse, PipelineTag, PipelineTimelineCategory,
-    PipelineTimelineResponse, Policy, PolicyDecisionResponse, PolicyExport, PolicyVersion,
-    PolicyVersionState, PolicyVersionSummary, PqcChallengeResponse, PqcEncryptedEnvelope,
-    PqcPublicKeysResponse, PreviewSchemaChangesForDraftRequest,
+    PermissionInfo, Pipeline, PipelineExport, PipelineFailureAlert, PipelineHealthStatus,
+    PipelineImportMode, PipelineScheduleStatus, PipelineSyncSummaryResponse, PipelineTag,
+    PipelineTimelineCategory, PipelineTimelineResponse, Policy, PolicyDecisionResponse,
+    PolicyExport, PolicyVersion, PolicyVersionState, PolicyVersionSummary, PqcChallengeResponse,
+    PqcEncryptedEnvelope, PqcPublicKeysResponse, PreviewSchemaChangesForDraftRequest,
     PreviewSchemaChangesForDraftResponse, ProbeJob, ProbeJobStatus, ProbeJobTargetKind,
-    ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus, PushPartitionLogsRequest,
+    ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus, PropagatePolicyDraftOutcome,
+    PropagateTransformPresetRequest, PropagateTransformPresetResponse, PushPartitionLogsRequest,
     PushPartitionLogsResponse, RecordPostJobResultRequest, ReportProbeProgressRequest,
     RequestPasswordResetRequest, RequestPasswordResetResponse, ResetPasswordRequest,
     ResolveSchemaChangeRequest, RetryFailedPartitionsRequest, ReviewClassificationRequest,
@@ -76,13 +78,15 @@ use crate::models::{
     SinkPolicyTablesEntry, SinkRecord, SourceSnapshot, StartPostJobRequest, StartRunRequest,
     SystemStatusResponse, TestConnectionRequest, TestNotificationChannelDraftRequest,
     TestNotificationChannelDraftResponse, TestSinkRequest, TestWorkspaceSmtpSettingsRequest,
-    TestWorkspaceSmtpSettingsResponse, TransformPresetRecord, UnmaskSampleRequest,
-    UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
-    UpdateNotificationChannelRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
-    UpdatePipelineTagRequest, UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest,
-    UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
-    UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UserProfile, ValidateInvitationResponse,
-    ValidatePasswordResetResponse, WorkerActivityKind, WorkerStatus, WorkspaceSmtpSettings,
+    TestWorkspaceSmtpSettingsResponse, TransformPresetExportBundle, TransformPresetRecord,
+    TransformPresetUsage, UnmaskSampleRequest, UnmaskSampleResponse,
+    UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
+    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePipelineTagRequest,
+    UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest, UpdateSinkRequest,
+    UpdateTransformPresetRequest, UpdateUserRequest, UpdateWorkspaceSmtpSettingsRequest,
+    UpsertDocRequest, UserProfile, ValidateInvitationResponse, ValidatePasswordResetResponse,
+    WorkerActivityKind, WorkerStatus, WorkspacePipelineHealthSummaryResponse,
+    WorkspaceSmtpSettings,
 };
 use crate::notifications::{
     NotificationDispatcherConfig, TransactionalEmailOutcome, build_invitation_email_content,
@@ -126,6 +130,12 @@ pub const SUBSET_ESTIMATE_MAX_BODY_BYTES: usize = 1024 * 1024;
 
 /// Maximum JSON request body size accepted by `POST /api/pipelines/import` (1 MiB).
 pub const PIPELINE_IMPORT_MAX_BODY_BYTES: usize = 1024 * 1024;
+
+/// Maximum JSON request body size accepted by `POST /api/transform-presets/import` (1 MiB).
+pub const TRANSFORM_PRESET_IMPORT_MAX_BODY_BYTES: usize = 1024 * 1024;
+
+/// Maximum JSON nesting depth accepted by `POST /api/transform-presets/import`.
+const MAX_TRANSFORM_PRESET_IMPORT_JSON_DEPTH: usize = 32;
 
 /// Maximum request body size accepted by `POST /api/crypto/pqc-challenge` (1 KiB).
 ///
@@ -576,6 +586,25 @@ pub fn build_router(mut state: AppState) -> Router {
             state.request_timeout,
         ));
 
+    let transform_preset_import_route = Router::new()
+        .route(
+            "/api/transform-presets/import",
+            post(import_transform_presets),
+        )
+        .route_layer(axum::middleware::from_fn(
+            validate_transform_preset_import_depth,
+        ))
+        .layer(DefaultBodyLimit::max(
+            TRANSFORM_PRESET_IMPORT_MAX_BODY_BYTES,
+        ))
+        .layer(RequestBodyLimitLayer::new(
+            TRANSFORM_PRESET_IMPORT_MAX_BODY_BYTES,
+        ))
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            state.request_timeout,
+        ));
+
     let pqc_challenge_route = Router::new()
         .route("/api/crypto/pqc-challenge", post(issue_pqc_challenge))
         .layer(DefaultBodyLimit::max(PQC_CHALLENGE_MAX_BODY_BYTES))
@@ -699,8 +728,20 @@ pub fn build_router(mut state: AppState) -> Router {
             get(list_transform_presets).post(create_transform_preset),
         )
         .route(
+            "/api/transform-presets/usage",
+            get(list_transform_preset_usage),
+        )
+        .route(
+            "/api/transform-presets/export",
+            get(export_transform_presets),
+        )
+        .route(
             "/api/transform-presets/{id}",
             patch(update_transform_preset).delete(delete_transform_preset),
+        )
+        .route(
+            "/api/transform-presets/{id}/propagate",
+            post(propagate_transform_preset),
         )
         .route("/api/samples/{id}/unmask", post(unmask_sample))
         .route("/api/policies", get(list_policies).post(create_policy))
@@ -735,6 +776,10 @@ pub fn build_router(mut state: AppState) -> Router {
             patch(update_pipeline_tag).delete(delete_pipeline_tag),
         )
         .route("/api/pipelines", get(list_pipelines).post(create_pipeline))
+        .route(
+            "/api/pipelines/health-summary",
+            get(get_workspace_pipeline_health_summary),
+        )
         .route(
             "/api/pipelines/bulk-schedule",
             post(bulk_update_pipeline_schedule),
@@ -866,6 +911,7 @@ pub fn build_router(mut state: AppState) -> Router {
         .merge(privacy_summary_route)
         .merge(subset_estimate_route)
         .merge(pipeline_import_route)
+        .merge(transform_preset_import_route)
         .merge(pqc_challenge_route)
         .merge(http_routes)
         .merge(ws_routes)
@@ -3191,6 +3237,180 @@ async fn delete_transform_preset(
     Ok(Json(deleted))
 }
 
+async fn list_transform_preset_usage(
+    user: AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<Vec<TransformPresetUsage>>> {
+    user.require_permission(Permission::CatalogRead)?;
+    Ok(Json(state.store.list_transform_preset_usage().await?))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ExportTransformPresetsQuery {
+    ids: Option<String>,
+}
+
+async fn export_transform_presets(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiQuery(query): ApiQuery<ExportTransformPresetsQuery>,
+) -> Result<Json<TransformPresetExportBundle>> {
+    user.require_permission(Permission::CatalogRead)?;
+    let parsed_ids = match query.ids {
+        Some(raw) if !raw.trim().is_empty() => {
+            let mut ids = Vec::new();
+            for part in raw.split(',') {
+                let trimmed = part.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let id = Uuid::parse_str(trimmed).map_err(|_| {
+                    ServerError::Validation(format!(
+                        "invalid preset UUID `{trimmed}` in `ids` query parameter"
+                    ))
+                })?;
+                ids.push(id);
+            }
+            if ids.is_empty() { None } else { Some(ids) }
+        }
+        _ => None,
+    };
+    Ok(Json(
+        state.store.export_transform_presets(parsed_ids).await?,
+    ))
+}
+
+fn validate_json_nesting_depth(bytes: &[u8], max_depth: usize) -> Result<()> {
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for &b in bytes {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' | b'[' => {
+                depth = depth.saturating_add(1);
+                if depth > max_depth {
+                    return Err(ServerError::Validation(format!(
+                        "import JSON nesting exceeds maximum depth of {max_depth}"
+                    )));
+                }
+            }
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+async fn validate_transform_preset_import_depth(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Result<axum::response::Response> {
+    let (parts, body) = request.into_parts();
+    let bytes = axum::body::to_bytes(body, TRANSFORM_PRESET_IMPORT_MAX_BODY_BYTES)
+        .await
+        .map_err(|_| {
+            ServerError::BadRequest(
+                "transform preset import payload exceeds the 1 MiB limit".to_owned(),
+            )
+        })?;
+    validate_json_nesting_depth(&bytes, MAX_TRANSFORM_PRESET_IMPORT_JSON_DEPTH)?;
+    let rebuilt = axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes));
+    Ok(next.run(rebuilt).await)
+}
+
+async fn import_transform_presets(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiJson(req): ApiJson<ImportTransformPresetsRequest>,
+) -> Result<Json<ImportTransformPresetsResponse>> {
+    user.require_permission(Permission::PoliciesAuthor)?;
+    let response = state.store.import_transform_presets(&user, req).await?;
+    let total_imported = response.created_count + response.renamed_count;
+    if total_imported > 0 {
+        emit_event(
+            &state,
+            &user,
+            RealtimeEventKind::TransformPresetCreated,
+            "transform_preset",
+            "batch".to_owned(),
+            None,
+            format!(
+                "{} imported {total_imported} transform preset(s)",
+                user.profile.username
+            ),
+            None,
+            EventSeverity::Info,
+        );
+    }
+    Ok(Json(response))
+}
+
+async fn propagate_transform_preset(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(preset_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<PropagateTransformPresetRequest>,
+) -> Result<Json<PropagateTransformPresetResponse>> {
+    user.require_permission(Permission::PoliciesAuthor)?;
+    let response = state
+        .store
+        .propagate_transform_preset(&user, preset_id, req)
+        .await?;
+    if response.drafts_created > 0 || response.drafts_updated > 0 {
+        emit_event(
+            &state,
+            &user,
+            RealtimeEventKind::TransformPresetUpdated,
+            "transform_preset",
+            response.preset_id.to_string(),
+            None,
+            format!(
+                "{} propagated transform preset `{}` to {} policy draft(s)",
+                user.profile.username,
+                response.preset_name,
+                response.drafts_created + response.drafts_updated
+            ),
+            None,
+            EventSeverity::Info,
+        );
+        for item in &response.policies {
+            if matches!(
+                item.outcome,
+                PropagatePolicyDraftOutcome::CreatedDraft
+                    | PropagatePolicyDraftOutcome::UpdatedDraft
+            ) && let (Some(version), Some(version_id)) = (item.version, item.version_id)
+            {
+                emit_event(
+                    &state,
+                    &user,
+                    RealtimeEventKind::PolicyVersionCreated,
+                    "policy_version",
+                    version_id.to_string(),
+                    Some(item.policy_id.to_string()),
+                    format!(
+                        "{} propagated preset `{}` into policy `{}` v{version} draft",
+                        user.profile.username, response.preset_name, item.policy_name
+                    ),
+                    None,
+                    EventSeverity::Info,
+                );
+            }
+        }
+    }
+    Ok(Json(response))
+}
+
 async fn unmask_sample(
     user: AuthUser,
     State(state): State<AppState>,
@@ -3757,6 +3977,25 @@ struct PipelineListQuery {
     q: Option<String>,
     schedule_status: Option<PipelineScheduleStatus>,
     tag_ids: Option<String>,
+    health_status: Option<PipelineHealthStatus>,
+    connection_id: Option<String>,
+    sink_id: Option<String>,
+}
+
+fn parse_optional_uuid(raw: Option<&str>, field_name: &str) -> Result<Option<Uuid>> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let id = Uuid::parse_str(trimmed).map_err(|_| {
+        ServerError::BadRequest(format!(
+            "invalid UUID `{trimmed}` in `{field_name}` query parameter"
+        ))
+    })?;
+    Ok(Some(id))
 }
 
 fn parse_csv_uuids(raw: Option<&str>, field_name: &str) -> Result<Vec<Uuid>> {
@@ -3779,21 +4018,41 @@ fn parse_csv_uuids(raw: Option<&str>, field_name: &str) -> Result<Vec<Uuid>> {
     Ok(ids)
 }
 
+fn parse_pipeline_list_params(query: PipelineListQuery) -> Result<PipelineListParams> {
+    let tag_ids = parse_csv_uuids(query.tag_ids.as_deref(), "tag_ids")?;
+    let connection_id = parse_optional_uuid(query.connection_id.as_deref(), "connection_id")?;
+    let sink_id = parse_optional_uuid(query.sink_id.as_deref(), "sink_id")?;
+    Ok(PipelineListParams {
+        q: query.q,
+        schedule_status: query.schedule_status,
+        tag_ids,
+        health_status: query.health_status,
+        connection_id,
+        sink_id,
+    })
+}
+
 async fn list_pipelines(
     user: AuthUser,
     State(state): State<AppState>,
     ApiQuery(query): ApiQuery<PipelineListQuery>,
 ) -> Result<Json<Vec<Pipeline>>> {
     user.require_permission(Permission::CatalogRead)?;
-    let tag_ids = parse_csv_uuids(query.tag_ids.as_deref(), "tag_ids")?;
+    let params = parse_pipeline_list_params(query)?;
+    Ok(Json(state.store.list_pipelines_filtered(params).await?))
+}
+
+async fn get_workspace_pipeline_health_summary(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiQuery(query): ApiQuery<PipelineListQuery>,
+) -> Result<Json<WorkspacePipelineHealthSummaryResponse>> {
+    user.require_permission(Permission::CatalogRead)?;
+    let params = parse_pipeline_list_params(query)?;
     Ok(Json(
         state
             .store
-            .list_pipelines_filtered(PipelineListParams {
-                q: query.q,
-                schedule_status: query.schedule_status,
-                tag_ids,
-            })
+            .get_workspace_pipeline_health_summary(params)
             .await?,
     ))
 }
@@ -3899,19 +4158,19 @@ async fn export_pipeline(
     Ok(Json(exported))
 }
 
-fn sanitize_import_deser_error(err: &serde_json::Error) -> String {
+fn sanitize_import_deser_error(err: &serde_json::Error, resource: &str) -> String {
     let msg = err.to_string();
     if let Some(rest) = msg.strip_prefix("unknown field `")
         && let Some(field) = rest.split('`').next()
     {
-        return format!("unknown field `{field}` is not allowed in pipeline import payload");
+        return format!("unknown field `{field}` is not allowed in {resource} import payload");
     }
     if let Some(rest) = msg.strip_prefix("missing field `")
         && let Some(field) = rest.split('`').next()
     {
-        return format!("missing required field `{field}` in pipeline import payload");
+        return format!("missing required field `{field}` in {resource} import payload");
     }
-    "request body does not match the v1 pipeline import JSON schema".to_owned()
+    format!("request body does not match the v1 {resource} import JSON schema")
 }
 
 fn parse_import_pipeline_bytes(bytes: &[u8]) -> Result<ImportPipelineRequest> {
@@ -3946,7 +4205,7 @@ fn parse_import_pipeline_bytes(bytes: &[u8]) -> Result<ImportPipelineRequest> {
         }
     }
     serde_json::from_slice::<ImportPipelineRequest>(bytes)
-        .map_err(|err| ServerError::BadRequest(sanitize_import_deser_error(&err)))
+        .map_err(|err| ServerError::BadRequest(sanitize_import_deser_error(&err, "pipeline")))
 }
 
 async fn import_pipeline(
@@ -7372,5 +7631,446 @@ mod draft_probe_mtls_binding_tests {
         )
         .await;
         assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    }
+
+    #[tokio::test]
+    async fn pipelines_list_and_health_summary_support_multi_facet_filters_and_sparklines() {
+        use crate::models::{
+            Pipeline, PipelineHealthStatus, RunStatus, WorkspacePipelineHealthSummaryResponse,
+        };
+        use uuid::Uuid;
+
+        let store: Arc<dyn MetadataStore> = Arc::new(InMemoryStore::new());
+        let password = "SynthPassword!HealthStrip2026#9";
+        let password_hash = hash_password(&secret_string(password)).expect("hash password");
+        store
+            .create_user(NewUser {
+                username: "health.admin".to_owned(),
+                display_name: "Health Admin".to_owned(),
+                password_hash: password_hash.clone(),
+                roles: vec![Role::Admin],
+            })
+            .await
+            .expect("create admin");
+        store
+            .create_user(NewUser {
+                username: "health.approver".to_owned(),
+                display_name: "Health Approver".to_owned(),
+                password_hash,
+                roles: vec![Role::Approver],
+            })
+            .await
+            .expect("create approver");
+
+        let app = build_router(AppState::new(store));
+
+        let login = |username: &str| {
+            let app = app.clone();
+            let username = username.to_owned();
+            async move {
+                let req = Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/auth/login")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({ "username": username, "password": password }).to_string(),
+                    ))
+                    .expect("build login");
+                let resp = app.oneshot(req).await.expect("login");
+                assert_eq!(resp.status(), StatusCode::OK);
+                let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                    .await
+                    .expect("read login body");
+                let val: Value = serde_json::from_slice(&bytes).expect("parse login");
+                val["access_token"]
+                    .as_str()
+                    .expect("access_token")
+                    .to_owned()
+            }
+        };
+
+        let admin_token = login("health.admin").await;
+        let approver_token = login("health.approver").await;
+
+        // Create two connections and two sinks
+        let (_, conn_a) = send_json(
+            &app,
+            Method::POST,
+            "/api/connections",
+            &admin_token,
+            json!({
+                "name": "health-conn-a",
+                "kind": "mssql_bak",
+                "config": { "path": "/tmp/a.bak" }
+            }),
+        )
+        .await;
+        let conn_a_id: Uuid = serde_json::from_value(conn_a["id"].clone()).expect("conn_a id");
+
+        let (_, conn_b) = send_json(
+            &app,
+            Method::POST,
+            "/api/connections",
+            &admin_token,
+            json!({
+                "name": "health-conn-b",
+                "kind": "mssql_bak",
+                "config": { "path": "/tmp/b.bak" }
+            }),
+        )
+        .await;
+        let conn_b_id: Uuid = serde_json::from_value(conn_b["id"].clone()).expect("conn_b id");
+
+        let (_, sink_a) = send_json(
+            &app,
+            Method::POST,
+            "/api/sinks",
+            &admin_token,
+            json!({
+                "name": "health-sink-a",
+                "kind": "clickhouse",
+                "config": { "endpoint": "http://127.0.0.1:8123", "database": "raw_a" }
+            }),
+        )
+        .await;
+        let sink_a_id: Uuid = serde_json::from_value(sink_a["id"].clone()).expect("sink_a id");
+
+        let (_, sink_b) = send_json(
+            &app,
+            Method::POST,
+            "/api/sinks",
+            &admin_token,
+            json!({
+                "name": "health-sink-b",
+                "kind": "clickhouse",
+                "config": { "endpoint": "http://127.0.0.1:8123", "database": "raw_b" }
+            }),
+        )
+        .await;
+        let sink_b_id: Uuid = serde_json::from_value(sink_b["id"].clone()).expect("sink_b id");
+
+        // Helper to create & approve a policy bound to (conn_id, sink_id)
+        async fn make_approved_policy(
+            app: &axum::Router,
+            admin_token: &str,
+            approver_token: &str,
+            name: &str,
+            conn_id: Uuid,
+            sink_id: Uuid,
+        ) -> Uuid {
+            let (st, pol) = send_json(
+                app,
+                Method::POST,
+                "/api/policies",
+                admin_token,
+                json!({
+                    "name": name,
+                    "description": "Synthetic policy",
+                    "connection_id": conn_id,
+                    "sink_id": sink_id,
+                    "environment": "lower-env",
+                    "target_mode": "raw"
+                }),
+            )
+            .await;
+            assert_eq!(st, StatusCode::CREATED, "{pol}");
+            let pol_id: Uuid = serde_json::from_value(pol["id"].clone()).expect("pol id");
+
+            let (st, _) = send_json(
+                app,
+                Method::POST,
+                &format!("/api/policies/{pol_id}/versions"),
+                admin_token,
+                json!({
+                    "definition": {
+                        "tables": [{
+                            "schema_name": "dbo",
+                            "table_name": "Items",
+                            "columns": [
+                                { "column": "ItemId", "action": "keep", "classification": "public" }
+                            ],
+                            "row_rules": []
+                        }]
+                    }
+                }),
+            )
+            .await;
+            assert_eq!(st, StatusCode::CREATED);
+
+            let sub_req = Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/policies/{pol_id}/versions/1/submit"))
+                .header(header::AUTHORIZATION, format!("Bearer {admin_token}"))
+                .body(Body::empty())
+                .expect("submit req");
+            assert_eq!(
+                app.clone().oneshot(sub_req).await.expect("submit").status(),
+                StatusCode::OK
+            );
+
+            let (st, _) = send_json(
+                app,
+                Method::POST,
+                &format!("/api/policies/{pol_id}/versions/1/approve"),
+                approver_token,
+                json!({ "comment": "approved" }),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+            pol_id
+        }
+
+        let pol_a = make_approved_policy(
+            &app,
+            &admin_token,
+            &approver_token,
+            "health-pol-a",
+            conn_a_id,
+            sink_a_id,
+        )
+        .await;
+        let pol_b = make_approved_policy(
+            &app,
+            &admin_token,
+            &approver_token,
+            "health-pol-b",
+            conn_b_id,
+            sink_b_id,
+        )
+        .await;
+
+        // 1) Never-run manual pipeline on (conn_a, sink_a)
+        let (st, pipe_never) = send_json(
+            &app,
+            Method::POST,
+            "/api/pipelines",
+            &admin_token,
+            json!({
+                "name": "pipe-never-run",
+                "connection_id": conn_a_id,
+                "policy_id": pol_a,
+                "policy_version": 1,
+                "sink_id": sink_a_id,
+                "target_mode": "raw"
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{pipe_never}");
+        let pipe_never_id: Uuid =
+            serde_json::from_value(pipe_never["id"].clone()).expect("pipe_never id");
+
+        // 2) Paused scheduled pipeline on (conn_a, sink_a)
+        let (st, pipe_paused) = send_json(
+            &app,
+            Method::POST,
+            "/api/pipelines",
+            &admin_token,
+            json!({
+                "name": "pipe-paused-sched",
+                "connection_id": conn_a_id,
+                "policy_id": pol_a,
+                "policy_version": 1,
+                "sink_id": sink_a_id,
+                "target_mode": "raw"
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{pipe_paused}");
+        let pipe_paused_id: Uuid =
+            serde_json::from_value(pipe_paused["id"].clone()).expect("pipe_paused id");
+        let (st, sched_updated) = send_json(
+            &app,
+            Method::PATCH,
+            &format!("/api/pipelines/{pipe_paused_id}/schedule"),
+            &admin_token,
+            json!({
+                "schedule_cron": "0 3 * * *",
+                "schedule_enabled": false
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{sched_updated}");
+
+        // 3) Running pipeline on (conn_b, sink_b) with > 8 historical runs + 1 active run
+        let (st, pipe_running) = send_json(
+            &app,
+            Method::POST,
+            "/api/pipelines",
+            &admin_token,
+            json!({
+                "name": "pipe-active-run",
+                "connection_id": conn_b_id,
+                "policy_id": pol_b,
+                "policy_version": 1,
+                "sink_id": sink_b_id,
+                "target_mode": "raw"
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{pipe_running}");
+        let pipe_running_id: Uuid =
+            serde_json::from_value(pipe_running["id"].clone()).expect("pipe_running id");
+
+        // Start & abort 9 runs so we have > 8 runs, then start 1 active run (total 10 runs -> sparkline keeps last 8)
+        for _ in 0..9 {
+            let (st, run_val) = send_json(
+                &app,
+                Method::POST,
+                &format!("/api/pipelines/{pipe_running_id}/runs"),
+                &admin_token,
+                json!({}),
+            )
+            .await;
+            assert_eq!(st, StatusCode::CREATED, "{run_val}");
+            let run_id: Uuid = serde_json::from_value(run_val["id"].clone()).expect("run id");
+            let (st, _) = send_json(
+                &app,
+                Method::POST,
+                &format!("/api/runs/{run_id}/abort"),
+                &admin_token,
+                json!({ "reason": "synthetic" }),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+        }
+        let (st, active_run) = send_json(
+            &app,
+            Method::POST,
+            &format!("/api/pipelines/{pipe_running_id}/runs"),
+            &admin_token,
+            json!({}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{active_run}");
+        let active_run_id: Uuid =
+            serde_json::from_value(active_run["id"].clone()).expect("active run id");
+
+        // Invalid UUID on connection_id and sink_id must return 400 Bad Request
+        for uri in [
+            "/api/pipelines?connection_id=not-a-uuid",
+            "/api/pipelines?sink_id=not-a-uuid",
+            "/api/pipelines/health-summary?connection_id=not-a-uuid",
+            "/api/pipelines/health-summary?sink_id=not-a-uuid",
+        ] {
+            let req = Request::builder()
+                .method(Method::GET)
+                .uri(uri)
+                .header(header::AUTHORIZATION, format!("Bearer {admin_token}"))
+                .body(Body::empty())
+                .expect("invalid uuid req");
+            let resp = app.clone().oneshot(req).await.expect("invalid uuid resp");
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "uri={uri}");
+        }
+
+        // Filter GET /api/pipelines by connection_id
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(format!("/api/pipelines?connection_id={conn_a_id}"))
+            .header(header::AUTHORIZATION, format!("Bearer {admin_token}"))
+            .body(Body::empty())
+            .expect("conn_a req");
+        let resp = app.clone().oneshot(req).await.expect("conn_a resp");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let pipes_a: Vec<Pipeline> = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .expect("body"),
+        )
+        .expect("pipes_a json");
+        let ids_a: Vec<Uuid> = pipes_a.iter().map(|p| p.id).collect();
+        assert_eq!(ids_a.len(), 2);
+        assert!(ids_a.contains(&pipe_never_id));
+        assert!(ids_a.contains(&pipe_paused_id));
+
+        // Filter GET /api/pipelines by sink_id and health_status=running
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(format!(
+                "/api/pipelines?sink_id={sink_b_id}&health_status=running"
+            ))
+            .header(header::AUTHORIZATION, format!("Bearer {admin_token}"))
+            .body(Body::empty())
+            .expect("running req");
+        let resp = app.clone().oneshot(req).await.expect("running resp");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let running_pipes: Vec<Pipeline> = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .expect("body"),
+        )
+        .expect("running_pipes json");
+        assert_eq!(running_pipes.len(), 1);
+        assert_eq!(running_pipes[0].id, pipe_running_id);
+
+        // GET /api/pipelines/health-summary with no filters returns all 3 pipelines + accurate counts + 8-run sparkline
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/pipelines/health-summary")
+            .header(header::AUTHORIZATION, format!("Bearer {admin_token}"))
+            .body(Body::empty())
+            .expect("summary req");
+        let resp = app.clone().oneshot(req).await.expect("summary resp");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let summary: WorkspacePipelineHealthSummaryResponse = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .expect("body"),
+        )
+        .expect("summary json");
+        assert_eq!(summary.counts.total, 3);
+        assert_eq!(summary.counts.running, 1);
+        assert_eq!(summary.counts.paused, 1);
+        assert_eq!(summary.counts.never_run, 1);
+        assert_eq!(summary.counts.failing, 0);
+        assert_eq!(summary.counts.healthy, 0);
+
+        let running_item = summary
+            .pipelines
+            .iter()
+            .find(|item| item.pipeline_id == pipe_running_id)
+            .expect("running pipeline item");
+        assert_eq!(running_item.health_status, PipelineHealthStatus::Running);
+        assert_eq!(
+            running_item.recent_runs.len(),
+            8,
+            "sparkline must cap at 8 runs"
+        );
+        // Chronological order: newest run is last
+        assert_eq!(
+            running_item.recent_runs.last().expect("last run").run_id,
+            active_run_id
+        );
+        assert_eq!(running_item.latest_run_status, Some(RunStatus::Planned));
+
+        // GET /api/pipelines/health-summary respects connection_id filter
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(format!(
+                "/api/pipelines/health-summary?connection_id={conn_a_id}"
+            ))
+            .header(header::AUTHORIZATION, format!("Bearer {admin_token}"))
+            .body(Body::empty())
+            .expect("filtered summary req");
+        let resp = app.clone().oneshot(req).await.expect("filtered summary");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let filtered_summary: WorkspacePipelineHealthSummaryResponse = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .expect("body"),
+        )
+        .expect("filtered summary json");
+        assert_eq!(filtered_summary.counts.total, 2);
+        assert_eq!(filtered_summary.counts.paused, 1);
+        assert_eq!(filtered_summary.counts.never_run, 1);
+        assert_eq!(filtered_summary.counts.running, 0);
+
+        // Unauthenticated request is rejected with 401
+        let unauth_req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/pipelines/health-summary")
+            .body(Body::empty())
+            .expect("unauth req");
+        let unauth_resp = app.clone().oneshot(unauth_req).await.expect("unauth resp");
+        assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
     }
 }

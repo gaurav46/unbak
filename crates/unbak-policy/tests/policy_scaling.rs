@@ -110,6 +110,7 @@ fn build_synthetic_catalog(
         }],
         seed_ref: "seed-v1".to_owned(),
         lookup_mode: LookupTableMode::Full,
+        out_of_subset_mode: unbak_policy::OutOfSubsetTableMode::Full,
         cycle_break_edges: vec![],
         virtual_foreign_keys: vec![],
     });
