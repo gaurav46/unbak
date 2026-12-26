@@ -714,6 +714,80 @@ describe('RecommendedRulesDrawer', () => {
     ]);
   });
 
+  it('falls back when lower-env backend recommendations suggest noise or categorical on sensitive columns', async () => {
+    const user = userEvent.setup();
+    const onApplyRules = vi.fn();
+    const unsafeSummary: PolicyPrivacySummaryResponse = {
+      ...SAMPLE_SUMMARY,
+      total_columns: 2,
+      at_risk_columns: 2,
+      total_recommendations: 2,
+      recommendation_groups: [
+        {
+          label: 'phi.direct',
+          column_count: 1,
+          recommended_action: 'noise',
+          v1_action: 'noise',
+          items: [
+            {
+              schema_name: 'dbo',
+              table_name: 'Patients',
+              table_ref: 'dbo.Patients',
+              column_name: 'mrn',
+              logical_type: 'int64',
+              label: 'phi.direct',
+              label_source: 'approved',
+              current_action: 'keep',
+              recommended_action: 'noise',
+              v1_action: 'noise',
+              rationale: 'Unexpected noise',
+              confidence_score: 0.99,
+              detector: 'mrn_pattern',
+            },
+          ],
+        },
+        {
+          label: 'secret',
+          column_count: 1,
+          recommended_action: 'categorical',
+          v1_action: 'categorical',
+          items: [
+            {
+              schema_name: 'dbo',
+              table_name: 'ApiCredentials',
+              table_ref: 'dbo.ApiCredentials',
+              column_name: 'api_token',
+              logical_type: 'utf8',
+              label: 'secret',
+              label_source: 'approved',
+              current_action: 'keep',
+              recommended_action: 'categorical',
+              v1_action: 'categorical',
+              rationale: 'Unexpected categorical',
+              confidence_score: 0.98,
+              detector: 'secret_token',
+            },
+          ],
+        },
+      ],
+    };
+
+    renderDrawer({ summary: unsafeSummary, onApplyRules });
+
+    expect(screen.getByLabelText('Recommended action for dbo.Patients.mrn')).toHaveValue(
+      'tokenize',
+    );
+    expect(
+      screen.getByLabelText('Recommended action for dbo.ApiCredentials.api_token'),
+    ).toHaveValue('drop');
+
+    await user.click(screen.getByTestId('recommended-rules-apply-btn'));
+    expect(onApplyRules).toHaveBeenCalledWith([
+      expect.objectContaining({ column_name: 'mrn', action: 'tokenize' }),
+      expect.objectContaining({ column_name: 'api_token', action: 'drop' }),
+    ]);
+  });
+
   it('disables Apply and shows syncing notice while coverage is updating', () => {
     const onApplyRules = vi.fn();
     const { rerenderDrawer } = renderDrawer({ isSyncing: true, onApplyRules });

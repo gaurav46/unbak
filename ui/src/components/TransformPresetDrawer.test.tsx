@@ -4312,7 +4312,7 @@ describe('TransformPresetDrawer', () => {
     const dialog = screen.getByRole('dialog');
     const group0Select = within(dialog).getByLabelText<HTMLSelectElement>('Rule 1 Group 1 action');
 
-    for (const blocked of ['keep', 'cast', 'generalize']) {
+    for (const blocked of ['keep', 'cast', 'generalize', 'noise']) {
       const opt = within(group0Select).getByRole<HTMLOptionElement>('option', {
         name: `${blocked} (blocked in lower-env)`,
       });
@@ -4567,7 +4567,7 @@ describe('TransformPresetDrawer', () => {
 
     // Shows inline lower-env guardrail note for secret columns.
     expect(within(dialog).getByTestId('semi-structured-lower-env-guardrail')).toHaveTextContent(
-      /secret columns block keep, cast, redact, and generalize leaf actions/i,
+      /secret columns block keep, cast, redact, generalize, and noise leaf actions/i,
     );
 
     // Default path rule seeds character_scramble (with preserve_case: true), not redact.
@@ -4577,7 +4577,7 @@ describe('TransformPresetDrawer', () => {
     expect(within(rule0Card).getByLabelText<HTMLInputElement>(/preserve case/i).checked).toBe(true);
 
     // Blocked options are disabled with `(blocked in lower-env)` suffix; allowed options stay enabled.
-    for (const blocked of ['keep', 'cast', 'redact', 'generalize']) {
+    for (const blocked of ['keep', 'cast', 'redact', 'generalize', 'noise']) {
       const opt = within(rule0Select).getByRole<HTMLOptionElement>('option', {
         name: `${blocked} (blocked in lower-env)`,
       });
@@ -4621,14 +4621,14 @@ describe('TransformPresetDrawer', () => {
       const dialog = screen.getByRole('dialog');
 
       expect(within(dialog).getByTestId('semi-structured-lower-env-guardrail')).toHaveTextContent(
-        /block keep, cast, and generalize leaf actions/i,
+        /block keep, cast, generalize, and noise leaf actions/i,
       );
 
       const rule0Card = within(dialog).getByTestId('path-rule-0');
       const rule0Select = within(rule0Card).getByLabelText<HTMLSelectElement>(/leaf action/i);
       expect(rule0Select.value).toBe('redact');
 
-      for (const blocked of ['keep', 'cast', 'generalize']) {
+      for (const blocked of ['keep', 'cast', 'generalize', 'noise']) {
         const opt = within(rule0Select).getByRole<HTMLOptionElement>('option', {
           name: `${blocked} (blocked in lower-env)`,
         });

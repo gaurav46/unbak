@@ -11003,22 +11003,11 @@ function mockPreviewWarnings(
 
   if (environment === 'lower-env') {
     if (
-      (effectiveLabel === 'phi.direct' || effectiveLabel === 'free_text_possible_phi') &&
-      (colRule.action === 'keep' || colRule.action === 'cast' || colRule.action === 'generalize')
+      effectiveLabel &&
+      getLowerEnvForbiddenActions(environment, effectiveLabel).includes(colRule.action)
     ) {
       warnings.push(
         `Column \`${tableRef}.${colRule.column}\` (${effectiveLabel}) cannot use action \`${colRule.action}\` in lower-env.`,
-      );
-    }
-    if (
-      effectiveLabel === 'secret' &&
-      (colRule.action === 'keep' ||
-        colRule.action === 'cast' ||
-        colRule.action === 'redact' ||
-        colRule.action === 'generalize')
-    ) {
-      warnings.push(
-        `Column \`${tableRef}.${colRule.column}\` (secret) cannot use action \`${colRule.action}\` in lower-env.`,
       );
     }
     if (effectiveLabel === null && colRule.action !== 'drop') {

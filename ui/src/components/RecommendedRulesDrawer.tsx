@@ -49,10 +49,21 @@ function isLowerEnvActionForbidden(
   switch (label) {
     case 'phi.direct':
     case 'free_text_possible_phi':
-      return action === 'keep' || action === 'cast' || action === 'generalize';
+      return (
+        action === 'keep' ||
+        action === 'cast' ||
+        action === 'generalize' ||
+        action === 'noise' ||
+        action === 'categorical'
+      );
     case 'secret':
       return (
-        action === 'keep' || action === 'cast' || action === 'redact' || action === 'generalize'
+        action === 'keep' ||
+        action === 'cast' ||
+        action === 'redact' ||
+        action === 'generalize' ||
+        action === 'noise' ||
+        action === 'categorical'
       );
     case 'phi.quasi':
     case 'pii':

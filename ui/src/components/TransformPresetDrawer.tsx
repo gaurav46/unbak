@@ -2168,8 +2168,8 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                 In <span className="font-mono">lower-env</span>,{' '}
                 <span className="font-mono">{effectiveRule.classification}</span> columns block{' '}
                 {isLowerEnvSecret
-                  ? 'keep, cast, redact, and generalize leaf actions.'
-                  : 'keep, cast, and generalize leaf actions (redact keep_last is capped at 4).'}
+                  ? 'keep, cast, redact, generalize, and noise leaf actions.'
+                  : 'keep, cast, generalize, and noise leaf actions (redact keep_last is capped at 4).'}
               </p>
             )}
           </div>
