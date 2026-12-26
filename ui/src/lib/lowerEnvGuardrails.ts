@@ -15,7 +15,11 @@ export function isLowerEnvActionForbidden(
   if (environment !== 'lower-env' || !label) return false;
   if (label === 'phi.direct' || label === 'free_text_possible_phi') {
     return (
-      action === 'keep' || action === 'generalize' || action === 'cast' || action === 'categorical'
+      action === 'keep' ||
+      action === 'generalize' ||
+      action === 'cast' ||
+      action === 'noise' ||
+      action === 'categorical'
     );
   }
   if (label === 'secret') {
@@ -24,6 +28,7 @@ export function isLowerEnvActionForbidden(
       action === 'redact' ||
       action === 'generalize' ||
       action === 'cast' ||
+      action === 'noise' ||
       action === 'categorical'
     );
   }

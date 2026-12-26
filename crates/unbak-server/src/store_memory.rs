@@ -614,6 +614,26 @@ fn validate_and_record_tls_client_secret_binding(
     Ok(())
 }
 
+type HeaderSecretBinding = (String, Uuid, Option<String>);
+
+fn collect_header_secret_bindings(
+    custom_headers: &[crate::models::WebhookCustomHeader],
+) -> BTreeSet<HeaderSecretBinding> {
+    custom_headers
+        .iter()
+        .filter_map(|header| {
+            let secret_id = header.secret_id?;
+            let normalized_name = header.name.trim().to_ascii_lowercase();
+            let normalized_prefix = header
+                .value_prefix
+                .as_deref()
+                .filter(|p| !p.is_empty())
+                .map(str::to_owned);
+            Some((normalized_name, secret_id, normalized_prefix))
+        })
+        .collect()
+}
+
 fn collect_channel_secret_ids(
     signing_secret_id: Option<Uuid>,
     custom_headers: &[crate::models::WebhookCustomHeader],
@@ -635,18 +655,13 @@ fn validate_notification_secret_references(
     actor: &AuthUser,
     channel_kind: NotificationChannelKind,
     next_signing_secret_id: Option<Uuid>,
-    next_header_secret_ids: &[Uuid],
-    existing_secret_ids: &BTreeSet<Uuid>,
+    next_custom_headers: &[crate::models::WebhookCustomHeader],
+    existing_signing_secret_id: Option<Uuid>,
+    existing_header_bindings: &BTreeSet<HeaderSecretBinding>,
     url_changed: bool,
 ) -> Result<()> {
-    let mut next_secret_ids = BTreeSet::new();
-    if let Some(id) = next_signing_secret_id {
-        next_secret_ids.insert(id);
-    }
-    for &id in next_header_secret_ids {
-        next_secret_ids.insert(id);
-    }
-    if next_secret_ids.is_empty() {
+    let next_header_bindings = collect_header_secret_bindings(next_custom_headers);
+    if next_signing_secret_id.is_none() && next_header_bindings.is_empty() {
         return Ok(());
     }
     if channel_kind != NotificationChannelKind::GenericWebhook {
@@ -655,13 +670,15 @@ fn validate_notification_secret_references(
                 .to_owned(),
         ));
     }
-    let added_or_changed = next_secret_ids
+    let signing_added_or_changed =
+        next_signing_secret_id.is_some() && next_signing_secret_id != existing_signing_secret_id;
+    let header_binding_added_or_changed = next_header_bindings
         .iter()
-        .any(|id| !existing_secret_ids.contains(id));
+        .any(|binding| !existing_header_bindings.contains(binding));
     if !actor.has_permission(Permission::KeysManage) {
-        if added_or_changed {
+        if signing_added_or_changed || header_binding_added_or_changed {
             return Err(ServerError::Forbidden(
-                "attaching or changing a notification channel secret requires `keys:manage` permission"
+                "attaching, moving, renaming, or changing a notification channel secret binding requires `keys:manage` permission"
                     .to_owned(),
             ));
         }
@@ -671,6 +688,13 @@ fn validate_notification_secret_references(
                     .to_owned(),
             ));
         }
+    }
+    let mut next_secret_ids = BTreeSet::new();
+    if let Some(id) = next_signing_secret_id {
+        next_secret_ids.insert(id);
+    }
+    for (_, secret_id, _) in &next_header_bindings {
+        next_secret_ids.insert(*secret_id);
     }
     for secret_id in next_secret_ids {
         let stored = guard
@@ -22401,8 +22425,6 @@ impl MetadataStore for InMemoryStore {
         let custom_headers = validate_notification_custom_headers(req.kind, &req.custom_headers)?;
         let payload_properties =
             validate_notification_payload_properties(req.kind, &req.payload_properties)?;
-        let header_secret_ids: Vec<Uuid> =
-            custom_headers.iter().filter_map(|h| h.secret_id).collect();
 
         self.audited_write(|guard| {
             if guard.notification_channels.len() >= MAX_NOTIFICATION_CHANNELS {
@@ -22415,7 +22437,8 @@ impl MetadataStore for InMemoryStore {
                 actor,
                 req.kind,
                 req.secret_id,
-                &header_secret_ids,
+                &custom_headers,
+                None,
                 &BTreeSet::new(),
                 false,
             )?;
@@ -22585,20 +22608,16 @@ impl MetadataStore for InMemoryStore {
                 None if next_kind == NotificationChannelKind::GenericWebhook => existing_secret_id,
                 None => None,
             };
-            let next_header_secret_ids: Vec<Uuid> = validated_custom_headers
-                .iter()
-                .filter_map(|h| h.secret_id)
-                .collect();
-            let existing_secret_ids =
-                collect_channel_secret_ids(existing_secret_id, &existing_custom_headers);
+            let existing_header_bindings = collect_header_secret_bindings(&existing_custom_headers);
             let url_changed = validated_url != existing_url;
             validate_notification_secret_references(
                 guard,
                 actor,
                 next_kind,
                 next_secret_id,
-                &next_header_secret_ids,
-                &existing_secret_ids,
+                &validated_custom_headers,
+                existing_secret_id,
+                &existing_header_bindings,
                 url_changed,
             )?;
             if let Some(ref pipeline_ids) = next_pipeline_ids {
@@ -22927,12 +22946,13 @@ impl MetadataStore for InMemoryStore {
         kind: NotificationChannelKind,
         url: &str,
         secret_id: Option<Uuid>,
-        header_secret_ids: &[Uuid],
+        custom_headers: &[crate::models::WebhookCustomHeader],
     ) -> Result<()> {
         let guard = self.read()?;
         let existing = channel_id.and_then(|id| guard.notification_channels.get(&id));
-        let existing_secret_ids = existing
-            .map(|c| collect_channel_secret_ids(c.secret_id, &c.custom_headers))
+        let existing_signing_secret_id = existing.and_then(|c| c.secret_id);
+        let existing_header_bindings = existing
+            .map(|c| collect_header_secret_bindings(&c.custom_headers))
             .unwrap_or_default();
         let url_changed = existing.is_none_or(|c| c.url != url);
         validate_notification_secret_references(
@@ -22940,8 +22960,9 @@ impl MetadataStore for InMemoryStore {
             actor,
             kind,
             secret_id,
-            header_secret_ids,
-            &existing_secret_ids,
+            custom_headers,
+            existing_signing_secret_id,
+            &existing_header_bindings,
             url_changed,
         )
     }
@@ -50601,5 +50622,171 @@ mod tests {
             .filter_map(|s| s.next_run_at)
             .min();
         assert_eq!(resumed.updated[0].next_run_at, earliest);
+    }
+
+    #[tokio::test]
+    async fn webhook_secret_binding_blocks_exfiltration_without_keys_manage() {
+        let store = InMemoryStore::new();
+        let admin = mk_fast_user(&store, "wh_sec_admin", vec![Role::Admin]).await;
+        let operator = mk_fast_user(&store, "wh_sec_operator", vec![Role::Operator]).await;
+        let mut notif_op_profile = operator.profile.clone();
+        notif_op_profile.permissions.push(Permission::NotificationsManage);
+        let notif_op = AuthUser::interactive(notif_op_profile);
+
+        let signing_secret = store
+            .create_secret(
+                &admin,
+                CreateSecretRequest {
+                    name: "wh-hmac-signing".to_owned(),
+                    purpose: "webhook_signing".to_owned(),
+                    kek_id: Some("default".to_owned()),
+                    ciphertext_hex: None,
+                    wrapped_dek_hex: None,
+                    pqc_encrypted_secret: None,
+                },
+            )
+            .await
+            .expect("create signing secret");
+        let header_secret = store
+            .create_secret(
+                &admin,
+                CreateSecretRequest {
+                    name: "wh-bearer-header".to_owned(),
+                    purpose: "webhook_signing".to_owned(),
+                    kek_id: Some("default".to_owned()),
+                    ciphertext_hex: None,
+                    wrapped_dek_hex: None,
+                    pqc_encrypted_secret: None,
+                },
+            )
+            .await
+            .expect("create header secret");
+
+        let channel = store
+            .create_notification_channel(
+                &admin,
+                CreateNotificationChannelRequest {
+                    name: "signed-webhook".to_owned(),
+                    kind: NotificationChannelKind::GenericWebhook,
+                    url: "https://hooks.acme.example/events".to_owned(),
+                    recipients: Vec::new(),
+                    events: vec![RealtimeEventKind::RunFailed],
+                    pipeline_ids: Vec::new(),
+                    environments: Vec::new(),
+                    enabled: true,
+                    secret_id: Some(signing_secret.id),
+                    custom_headers: vec![crate::models::WebhookCustomHeader {
+                        name: "Authorization".to_owned(),
+                        value: None,
+                        secret_id: Some(header_secret.id),
+                        value_prefix: Some("Bearer ".to_owned()),
+                    }],
+                    payload_properties: Vec::new(),
+                },
+            )
+            .await
+            .expect("create channel");
+
+        // 1. Attack: copying HMAC signing secret into a custom header without keys:manage -> Forbidden.
+        let copy_attack = vec![
+            channel.custom_headers[0].clone(),
+            crate::models::WebhookCustomHeader {
+                name: "X-Leak".to_owned(),
+                value: None,
+                secret_id: Some(signing_secret.id),
+                value_prefix: None,
+            },
+        ];
+        assert!(matches!(
+            store
+                .update_notification_channel(
+                    &notif_op,
+                    channel.id,
+                    UpdateNotificationChannelRequest {
+                        custom_headers: Some(copy_attack.clone()),
+                        ..UpdateNotificationChannelRequest::default()
+                    },
+                )
+                .await,
+            Err(ServerError::Forbidden(_))
+        ));
+        assert!(matches!(
+            store
+                .validate_notification_channel_secret_binding(
+                    &notif_op,
+                    Some(channel.id),
+                    channel.kind,
+                    &channel.url,
+                    channel.secret_id,
+                    &copy_attack,
+                )
+                .await,
+            Err(ServerError::Forbidden(_))
+        ));
+
+        // 2. Attack: renaming an existing secret header without keys:manage -> Forbidden.
+        let rename_attack = vec![crate::models::WebhookCustomHeader {
+            name: "X-Renamed".to_owned(),
+            value: None,
+            secret_id: Some(header_secret.id),
+            value_prefix: Some("Bearer ".to_owned()),
+        }];
+        assert!(matches!(
+            store
+                .update_notification_channel(
+                    &notif_op,
+                    channel.id,
+                    UpdateNotificationChannelRequest {
+                        custom_headers: Some(rename_attack),
+                        ..UpdateNotificationChannelRequest::default()
+                    },
+                )
+                .await,
+            Err(ServerError::Forbidden(_))
+        ));
+
+        // 3. Attack: changing value_prefix of an existing secret header without keys:manage -> Forbidden.
+        let prefix_attack = vec![crate::models::WebhookCustomHeader {
+            name: "Authorization".to_owned(),
+            value: None,
+            secret_id: Some(header_secret.id),
+            value_prefix: Some("Token ".to_owned()),
+        }];
+        assert!(matches!(
+            store
+                .update_notification_channel(
+                    &notif_op,
+                    channel.id,
+                    UpdateNotificationChannelRequest {
+                        custom_headers: Some(prefix_attack),
+                        ..UpdateNotificationChannelRequest::default()
+                    },
+                )
+                .await,
+            Err(ServerError::Forbidden(_))
+        ));
+
+        // 4. Harmless edit (preserving exact signing + header bindings while adding a plain header) -> Ok.
+        let mut safe_headers = channel.custom_headers.clone();
+        safe_headers.push(crate::models::WebhookCustomHeader {
+            name: "X-Team".to_owned(),
+            value: Some("platform".to_owned()),
+            secret_id: None,
+            value_prefix: None,
+        });
+        assert!(
+            store
+                .update_notification_channel(
+                    &notif_op,
+                    channel.id,
+                    UpdateNotificationChannelRequest {
+                        name: Some("signed-webhook-renamed".to_owned()),
+                        custom_headers: Some(safe_headers),
+                        ..UpdateNotificationChannelRequest::default()
+                    },
+                )
+                .await
+                .is_ok()
+        );
     }
 }

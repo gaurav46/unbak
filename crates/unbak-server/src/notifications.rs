@@ -2438,7 +2438,6 @@ pub async fn test_notification_channel_draft(
     let custom_headers = validate_notification_custom_headers(req.kind, &req.custom_headers)?;
     let payload_properties =
         validate_notification_payload_properties(req.kind, &req.payload_properties)?;
-    let header_secret_ids: Vec<Uuid> = custom_headers.iter().filter_map(|h| h.secret_id).collect();
 
     store
         .validate_notification_channel_secret_binding(
@@ -2447,7 +2446,7 @@ pub async fn test_notification_channel_draft(
             req.kind,
             &url,
             req.secret_id,
-            &header_secret_ids,
+            &custom_headers,
         )
         .await?;
 

@@ -546,6 +546,7 @@ describe('RulePackEditorDrawer', () => {
     expect(screen.getByRole('button', { name: /^cancel$/i })).toBeDisabled();
     expect(screen.getByRole('button', { name: /save rule pack/i })).toBeDisabled();
     expect(screen.getByRole('button', { name: /saving…/i })).toBeDisabled();
+  });
 
   it('binds existing presets, allows clearing, and creates and auto-binds a preset inline', async () => {
     const user = userEvent.setup();
