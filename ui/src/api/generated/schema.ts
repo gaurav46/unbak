@@ -2662,6 +2662,7 @@ export interface components {
             schedule_cron?: string | null;
             schedule_enabled?: boolean;
             schedule_timezone?: string | null;
+            schedules?: components["schemas"]["PipelineScheduleEntryInput"][];
             /** Format: uuid */
             sink_id?: string;
             tag_ids?: string[];
@@ -4802,6 +4803,7 @@ export interface components {
             retry_max_delay_secs?: number;
             schedule_cron?: string | null;
             schedule_timezone?: string | null;
+            schedules?: components["schemas"]["PipelineScheduleEntryInput"][];
             /** Format: uuid */
             sink_id?: string;
             tag_ids?: string[];

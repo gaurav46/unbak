@@ -1,5 +1,5 @@
 import { useEffect, useRef, type FocusEvent, type ReactNode, type RefObject } from 'react';
-import { AlertTriangle, CheckCircle2, Loader2, RefreshCw, X } from 'lucide-react';
+import { AlertCircle, AlertTriangle, CheckCircle2, Loader2, RefreshCw, X } from 'lucide-react';
 import type { DiscoveryJob } from '../api/types';
 import { formatRelativeTime } from '../lib/format';
 import { restoreFocusOrFallback, useDismissFocusRestore } from '../lib/useDismissFocusRestore';
@@ -318,14 +318,11 @@ export function DiscoveryStatusStrip({
         <div
           className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-200 bg-rose-50 ${bannerSpacingClassName} text-xs text-rose-800`}
         >
-          {triggerBadge ? (
-            <div className="inline-flex flex-wrap items-center gap-2 min-w-0">
-              {triggerBadge}
-              {failedAlert}
-            </div>
-          ) : (
-            failedAlert
-          )}
+          <div className="inline-flex flex-wrap items-center gap-2 min-w-0">
+            <AlertCircle className="h-3.5 w-3.5 shrink-0 text-rose-600" aria-hidden="true" />
+            {triggerBadge}
+            {failedAlert}
+          </div>
           {canScan && (
             <ActionButton
               ref={retryButtonRef}

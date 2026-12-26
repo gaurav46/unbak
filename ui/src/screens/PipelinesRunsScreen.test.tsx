@@ -10787,5 +10787,331 @@ describe('PipelinesRunsScreen', () => {
     await user.click(screen.getByRole('button', { name: /collapse dbo\.claims/i }));
     await user.click(screen.getByRole('button', { name: /expand dbo\.claims/i }));
     expect(highlightedRow).not.toHaveFocus();
+
+  it('edits multi-schedule pipelines without 422 errors, omits unchanged schedules, and requires confirmation to clear all schedules in EditPipelineForm', async () => {
+    const user = userEvent.setup();
+    const patchPayloads: Array<Record<string, unknown>> = [];
+    const weeklyId = '00000000-0000-4000-8099-000000000001';
+    const hourlyId = '00000000-0000-4000-8099-000000000002';
+
+    let currentPipeline: Pipeline = {
+      id: PIPELINE_CLAIMS,
+      name: 'claims-warehouse-sync',
+      connection_id: '00000000-0000-4000-8002-000000000002',
+      policy_id: POLICY_CLINICAL,
+      policy_version: 2,
+      sink_id: '00000000-0000-4000-8003-000000000002',
+      target_mode: 'lake',
+      drift_policy: 'warn',
+      destination_namespace_mode: 'destination_defined',
+      pre_run_freshness_check_enabled: true,
+      pre_run_freshness_limit_secs: 900,
+      pending_freshness_discovery_job_id: null,
+      pending_freshness_scheduled_for: null,
+      pending_freshness_snapshot_at: null,
+      schedule_cron: '0 * * * *',
+      schedule_timezone: 'UTC',
+      schedule_enabled: true,
+      next_run_at: '2026-12-26T12:00:00Z',
+      last_scheduled_at: null,
+      schedules: [
+        {
+          id: weeklyId,
+          label: 'Weekly Full Sync',
+          cron: '0 0 * * 0',
+          timezone: 'UTC',
+          enabled: true,
+          next_run_at: '2026-12-27T00:00:00Z',
+          last_scheduled_at: null,
+        },
+        {
+          id: hourlyId,
+          label: 'Hourly Incremental',
+          cron: '0 * * * *',
+          timezone: 'UTC',
+          enabled: true,
+          next_run_at: '2026-12-26T12:00:00Z',
+          last_scheduled_at: null,
+        },
+      ],
+      consecutive_failures: 0,
+      first_failure_at: null,
+      failure_warning_sent_at: null,
+      auto_disabled_at: null,
+      auto_disable_reason: null,
+      failure_warning_count: 20,
+      failure_warning_window_hours: 96,
+      failure_auto_disable_count: 30,
+      failure_auto_disable_window_hours: 168,
+      post_job_scripts: [],
+      retry_max_attempts: 5,
+      retry_initial_delay_secs: 10,
+      retry_max_delay_secs: 300,
+      retry_backoff_multiplier: 2,
+      tags: [],
+      created_by: '00000000-0000-4000-8001-000000000002',
+      created_at: '2026-11-19T09:00:00Z',
+    };
+
+    server.use(
+      http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([currentPipeline])),
+      http.patch(`${API_BASE}/pipelines/${PIPELINE_CLAIMS}`, async ({ request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        patchPayloads.push(body);
+        const nextSchedules = Array.isArray(body.schedules)
+          ? (
+              body.schedules as Array<{
+                id?: string;
+                label?: string | null;
+                cron: string;
+                timezone?: string | null;
+                enabled: boolean;
+              }>
+            ).map((entry, idx) => ({
+              id: entry.id ?? `00000000-0000-4000-8099-0000000000${10 + idx}`,
+              label: entry.label ?? null,
+              cron: entry.cron,
+              timezone: entry.timezone ?? null,
+              enabled: entry.enabled,
+              next_run_at: entry.enabled ? '2026-12-26T13:00:00Z' : null,
+              last_scheduled_at: null,
+            }))
+          : currentPipeline.schedules;
+        currentPipeline = {
+          ...currentPipeline,
+          name: typeof body.name === 'string' ? body.name : currentPipeline.name,
+          schedules: nextSchedules,
+          schedule_cron: nextSchedules?.[0]?.cron ?? null,
+          schedule_timezone: nextSchedules?.[0]?.timezone ?? null,
+          schedule_enabled: (nextSchedules ?? []).some((s) => s.enabled),
+          next_run_at: (nextSchedules ?? []).some((s) => s.enabled) ? '2026-12-26T13:00:00Z' : null,
+        };
+        return HttpResponse.json(currentPipeline);
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+    await screen.findByRole('heading', { name: 'claims-warehouse-sync' });
+
+    // 1. Open EditPipelineForm and rename without changing schedules -> omits schedules and scalar fields.
+    await user.click(screen.getByRole('button', { name: /edit claims-warehouse-sync/i }));
+    const editForm = await screen.findByRole('form', {
+      name: /edit pipeline claims-warehouse-sync/i,
+    });
+    expect(within(editForm).getByText('Schedule Configurations (2)')).toBeInTheDocument();
+    expect(within(editForm).getByText('Weekly Full Sync')).toBeInTheDocument();
+    expect(within(editForm).getByDisplayValue('Hourly Incremental')).toBeInTheDocument();
+
+    const nameInput = within(editForm).getByLabelText(/pipeline name/i);
+    await user.clear(nameInput);
+    await user.paste('claims-warehouse-sync-renamed');
+    await user.click(within(editForm).getByRole('button', { name: /save changes/i }));
+
+    await waitFor(() => expect(patchPayloads).toHaveLength(1));
+    expect(patchPayloads[0]).toMatchObject({ name: 'claims-warehouse-sync-renamed' });
+    expect(patchPayloads[0]).not.toHaveProperty('schedules');
+    expect(patchPayloads[0]).not.toHaveProperty('schedule_cron');
+    expect(patchPayloads[0]).not.toHaveProperty('schedule_timezone');
+    await screen.findByRole('heading', { name: 'claims-warehouse-sync-renamed' });
+
+    // 2. Re-open EditPipelineForm, add a 3rd schedule, and verify atomic schedules submission.
+    await user.click(screen.getByRole('button', { name: /edit claims-warehouse-sync-renamed/i }));
+    const editForm2 = await screen.findByRole('form', {
+      name: /edit pipeline claims-warehouse-sync-renamed/i,
+    });
+    await user.click(within(editForm2).getByRole('button', { name: /add configuration/i }));
+    expect(within(editForm2).getByText('Schedule Configurations (3)')).toBeInTheDocument();
+    const row2 = within(editForm2).getByTestId('schedule-config-row-2');
+    const row2Label = within(row2).getByLabelText(/configuration label for schedule 3/i);
+    await user.click(row2Label);
+    await user.paste('Weekend Backfill');
+    await user.click(within(editForm2).getByRole('button', { name: /save changes/i }));
+
+    await waitFor(() => expect(patchPayloads).toHaveLength(2));
+    expect(patchPayloads[1]).not.toHaveProperty('schedule_cron');
+    expect(patchPayloads[1]).not.toHaveProperty('schedule_timezone');
+    expect(patchPayloads[1]?.schedules).toHaveLength(3);
+    expect(patchPayloads[1]?.schedules).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ id: weeklyId, label: 'Weekly Full Sync', cron: '0 0 * * 0' }),
+        expect.objectContaining({ id: hourlyId, label: 'Hourly Incremental', cron: '0 * * * *' }),
+        expect.objectContaining({ label: 'Weekend Backfill' }),
+      ]),
+    );
+
+    // 3. Re-open EditPipelineForm and remove all 3 schedules -> warning banner with count gates Save Changes.
+    await user.click(screen.getByRole('button', { name: /edit claims-warehouse-sync-renamed/i }));
+    const editForm3 = await screen.findByRole('form', {
+      name: /edit pipeline claims-warehouse-sync-renamed/i,
+    });
+    await user.click(within(editForm3).getByRole('button', { name: /remove weekend backfill/i }));
+    await user.click(within(editForm3).getByRole('button', { name: /remove hourly incremental/i }));
+    await user.click(within(editForm3).getByRole('button', { name: /remove weekly full sync/i }));
+
+    const warningBanner = within(editForm3).getByTestId('edit-pipeline-clear-schedules-warning');
+    expect(warningBanner).toHaveTextContent(/delete all 3 existing schedules/i);
+    expect(within(editForm3).getByRole('button', { name: /save changes/i })).toBeDisabled();
+
+    await user.click(
+      within(warningBanner).getByRole('checkbox', {
+        name: /confirm deleting all 3 schedules/i,
+      }),
+    );
+    expect(within(editForm3).getByRole('button', { name: /save changes/i })).toBeEnabled();
+    await user.click(within(editForm3).getByRole('button', { name: /save changes/i }));
+
+    await waitFor(() => expect(patchPayloads).toHaveLength(3));
+    expect(patchPayloads[2]).toMatchObject({ schedules: [] });
+    expect(patchPayloads[2]).not.toHaveProperty('schedule_cron');
+  });
+
+  it('preserves multi-schedule entries paused by default and submits explicit overrides in ClonePipelineModal', async () => {
+    const user = userEvent.setup();
+    const clonePayloads: Array<Record<string, unknown>> = [];
+    const weeklyId = '00000000-0000-4000-8088-000000000001';
+    const hourlyId = '00000000-0000-4000-8088-000000000002';
+
+    const sourcePipeline: Pipeline = {
+      id: PIPELINE_CLAIMS,
+      name: 'claims-prod-multi',
+      connection_id: '00000000-0000-4000-8002-000000000002',
+      policy_id: POLICY_CLINICAL,
+      policy_version: 2,
+      sink_id: '00000000-0000-4000-8003-000000000002',
+      target_mode: 'lake',
+      drift_policy: 'warn',
+      destination_namespace_mode: 'destination_defined',
+      pre_run_freshness_check_enabled: true,
+      pre_run_freshness_limit_secs: 900,
+      pending_freshness_discovery_job_id: null,
+      pending_freshness_scheduled_for: null,
+      pending_freshness_snapshot_at: null,
+      schedule_cron: '0 * * * *',
+      schedule_timezone: 'UTC',
+      schedule_enabled: true,
+      next_run_at: '2026-12-26T12:00:00Z',
+      last_scheduled_at: null,
+      schedules: [
+        {
+          id: weeklyId,
+          label: 'Weekly Full Sync',
+          cron: '0 0 * * 0',
+          timezone: 'UTC',
+          enabled: true,
+          next_run_at: '2026-12-27T00:00:00Z',
+          last_scheduled_at: null,
+        },
+        {
+          id: hourlyId,
+          label: 'Hourly Incremental',
+          cron: '0 * * * *',
+          timezone: 'America/New_York',
+          enabled: true,
+          next_run_at: '2026-12-26T12:00:00Z',
+          last_scheduled_at: null,
+        },
+      ],
+      consecutive_failures: 0,
+      first_failure_at: null,
+      failure_warning_sent_at: null,
+      auto_disabled_at: null,
+      auto_disable_reason: null,
+      failure_warning_count: 20,
+      failure_warning_window_hours: 96,
+      failure_auto_disable_count: 30,
+      failure_auto_disable_window_hours: 168,
+      post_job_scripts: [],
+      retry_max_attempts: 5,
+      retry_initial_delay_secs: 10,
+      retry_max_delay_secs: 300,
+      retry_backoff_multiplier: 2,
+      tags: [],
+      created_by: '00000000-0000-4000-8001-000000000002',
+      created_at: '2026-11-19T09:00:00Z',
+    };
+
+    const allPipelines: Pipeline[] = [sourcePipeline];
+
+    server.use(
+      http.get(`${API_BASE}/pipelines`, () => HttpResponse.json(allPipelines)),
+      http.post(`${API_BASE}/pipelines/${PIPELINE_CLAIMS}/clone`, async ({ request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        clonePayloads.push(body);
+        const cloned: Pipeline = {
+          ...sourcePipeline,
+          id: `00000000-0000-4000-8088-0000000000${10 + clonePayloads.length}`,
+          name: typeof body.name === 'string' ? body.name : 'cloned-pipe',
+          schedule_enabled: Boolean(body.schedule_enabled),
+          schedules: sourcePipeline.schedules?.map((entry, idx) => ({
+            ...entry,
+            id: `00000000-0000-4000-8088-0000000001${clonePayloads.length}${idx}`,
+            enabled: Boolean(body.schedule_enabled),
+            next_run_at: body.schedule_enabled ? entry.next_run_at : null,
+          })),
+        };
+        allPipelines.push(cloned);
+        return HttpResponse.json(cloned, { status: 201 });
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+    await screen.findByRole('heading', { name: 'claims-prod-multi' });
+
+    // 1. Default clone: shows copied schedules with original labels paused by default; omits schedules and scalar fields.
+    await user.click(screen.getByRole('button', { name: /clone claims-prod-multi/i }));
+    const cloneDialog1 = await screen.findByRole('dialog', { name: /clone pipeline/i });
+    expect(within(cloneDialog1).getByText('Schedule Configurations (2)')).toBeInTheDocument();
+    expect(within(cloneDialog1).getByText('Weekly Full Sync')).toBeInTheDocument();
+    expect(within(cloneDialog1).getByDisplayValue('Hourly Incremental')).toBeInTheDocument();
+    expect(
+      within(cloneDialog1).getByRole('checkbox', { name: /enable schedule immediately/i }),
+    ).not.toBeChecked();
+
+    await user.click(within(cloneDialog1).getByRole('button', { name: /^clone pipeline$/i }));
+    await waitFor(() => expect(clonePayloads).toHaveLength(1));
+    expect(clonePayloads[0]).toMatchObject({
+      name: 'claims-prod-multi (Copy)',
+      schedule_enabled: false,
+    });
+    expect(clonePayloads[0]).not.toHaveProperty('schedules');
+    expect(clonePayloads[0]).not.toHaveProperty('schedule_cron');
+    expect(clonePayloads[0]).not.toHaveProperty('schedule_timezone');
+
+    // 2. Modified clone: add a 3rd schedule and activate -> submits schedules array and omits scalar fields.
+    await user.click(screen.getByRole('button', { name: /^clone claims-prod-multi$/i }));
+    const cloneDialog2 = await screen.findByRole('dialog', { name: /clone pipeline/i });
+    const cloneNameInput = within(cloneDialog2).getByLabelText(/new pipeline name/i);
+    await user.clear(cloneNameInput);
+    await user.paste('claims-staging-custom');
+    await user.click(within(cloneDialog2).getByRole('button', { name: /add configuration/i }));
+    const addedRow = within(cloneDialog2).getByTestId('schedule-config-row-2');
+    const addedLabel = within(addedRow).getByLabelText(/configuration label for schedule 3/i);
+    await user.click(addedLabel);
+    await user.paste('Staging Catchup');
+    await user.click(
+      within(cloneDialog2).getByRole('checkbox', { name: /enable schedule immediately/i }),
+    );
+    await user.click(within(cloneDialog2).getByRole('button', { name: /^clone pipeline$/i }));
+
+    await waitFor(() => expect(clonePayloads).toHaveLength(2));
+    expect(clonePayloads[1]).toMatchObject({
+      name: 'claims-staging-custom',
+      schedule_enabled: true,
+    });
+    expect(clonePayloads[1]).not.toHaveProperty('schedule_cron');
+    expect(clonePayloads[1]).not.toHaveProperty('schedule_timezone');
+    expect(clonePayloads[1]?.schedules).toHaveLength(3);
+    expect(clonePayloads[1]?.schedules).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ label: 'Weekly Full Sync', cron: '0 0 * * 0', enabled: true }),
+        expect.objectContaining({
+          label: 'Hourly Incremental',
+          cron: '0 * * * *',
+          timezone: 'America/New_York',
+          enabled: true,
+        }),
+        expect.objectContaining({ label: 'Staging Catchup', enabled: true }),
+      ]),
+    );
   });
 });
