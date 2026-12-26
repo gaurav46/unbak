@@ -3320,13 +3320,9 @@ describe('SubsettingPanel', () => {
     await user.type(searchInput, 'Alpha{Enter}');
     expect(inspector).not.toHaveTextContent('dbo.Alpha');
 
-    // In preview.waves order, ItemFirst precedes ItemSecond; in barycenter dagLayout.nodes order,
-    // ItemSecond (parent Alpha at xOrder 0) precedes ItemFirst (parent Zeta at xOrder 1).
-    await user.clear(searchInput);
-    await user.type(searchInput, 'Item{Enter}');
-    expect(inspector).toHaveTextContent('dbo.ItemSecond');
-
-    // Wait for debounced search auto-scroll to finish, then verify zoom controls do not re-scroll.
+    // Attach scroll spy before searching and update the input atomically so an intermediate
+    // keystroke debounce cannot highlight ItemFirst early and let the final "Item" scroll
+    // fire later during the Zoom in / Zoom out assertions.
     const canvas = within(preview).getByRole('region', {
       name: 'Foreign-key cascade diagram canvas',
     });
@@ -3335,10 +3331,18 @@ describe('SubsettingPanel', () => {
     Object.defineProperty(canvas, 'clientWidth', { configurable: true, value: 400 });
     Object.defineProperty(canvas, 'clientHeight', { configurable: true, value: 300 });
 
+    // In preview.waves order, ItemFirst precedes ItemSecond; in barycenter dagLayout.nodes order,
+    // ItemSecond (parent Alpha at xOrder 0) precedes ItemFirst (parent Zeta at xOrder 1).
+    await user.clear(searchInput);
+    fireEvent.change(searchInput, { target: { value: 'Item' } });
+    await user.keyboard('{Enter}');
+    expect(inspector).toHaveTextContent('dbo.ItemSecond');
+
     await waitFor(() => {
       expect(within(preview).getByTestId('subset-graph-node-dbo.ItemFirst')).toHaveClass(
         'border-indigo-400',
       );
+      expect(scrollToSpy).toHaveBeenCalledWith({ left: 40, top: 90, behavior: 'smooth' });
     });
     scrollToSpy.mockClear();
 
