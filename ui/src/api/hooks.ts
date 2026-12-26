@@ -1405,8 +1405,11 @@ export function usePolicyDecision() {
         exact: true,
       });
       // Patch any already-cached PolicyExport in place (definition is immutable across decisions)
-      // and mark affected version exports stale with `refetchType: 'none'` so active ApprovalCard
+      // and mark the decided version stale with `refetchType: 'none'` so active ApprovalCard
       // observers do not trigger redundant `GET /policies/{id}/export` refetches on decide.
+      // Cached `approved` predecessors are invalidated without `refetchType: 'none'` so active
+      // observers of a retired predecessor refetch normally.
+      const patchedInPlace = Boolean(data?.policy_version && data?.approval);
       queryClient.setQueryData<PolicyExport>(
         ['policies', variables.policyId, 'versions', variables.version],
         (existing) => {
@@ -1436,23 +1439,21 @@ export function usePolicyDecision() {
           };
         },
       );
+      void queryClient.invalidateQueries({
+        queryKey: ['policies', variables.policyId, 'versions', variables.version],
+        exact: true,
+        ...(patchedInPlace ? { refetchType: 'none' as const } : {}),
+      });
       if (variables.decision === 'approve') {
         void queryClient.invalidateQueries({
           queryKey: ['policies', variables.policyId, 'versions'],
-          refetchType: 'none',
           predicate: (query) => {
             if (query.queryKey.length === 4 && query.queryKey[3] === variables.version) {
-              return true;
+              return false;
             }
             const cached = query.state.data as PolicyExport | undefined;
             return cached?.version?.state === 'approved';
           },
-        });
-      } else {
-        void queryClient.invalidateQueries({
-          queryKey: ['policies', variables.policyId, 'versions', variables.version],
-          exact: true,
-          refetchType: 'none',
         });
       }
       void queryClient.invalidateQueries({
