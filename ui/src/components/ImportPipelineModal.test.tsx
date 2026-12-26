@@ -692,4 +692,121 @@ describe('ImportPipelineModal accessibility', () => {
       expect(document.activeElement).toBe(connectionSelect);
     });
   });
+
+  it('pre-mounts a polite status live region for skipped workspace tags before a bundle is loaded', async () => {
+    const user = userEvent.setup();
+    const modal = await openImportModal(user);
+
+    // Before loading any bundle, the polite live region container is already mounted and empty.
+    const emptyStatusRegions = within(modal)
+      .getAllByRole('status')
+      .filter(
+        (el) =>
+          el.getAttribute('aria-live') === 'polite' &&
+          el.getAttribute('aria-atomic') === 'true' &&
+          el.textContent.trim() === '',
+      );
+    expect(emptyStatusRegions.length).toBeGreaterThanOrEqual(1);
+    const skippedTagsLiveRegion = emptyStatusRegions.at(-1)!;
+
+    const bundleWithSkippedTags = {
+      ...unresolvedBundle,
+      pipeline: {
+        ...unresolvedBundle.pipeline,
+        tag_ids: ['00000000-0000-4000-8000-000000000777'],
+      },
+      references: {
+        connection_name: 'postgres-prod',
+        sink_name: 'clickhouse-staging',
+        policy_name: 'customer-pii',
+        tags: [
+          {
+            id: '00000000-0000-4000-8000-000000000777',
+            name: 'unmatched-env-tag',
+            color: 'amber',
+          },
+        ],
+      },
+    };
+
+    await user.click(within(modal).getByRole('button', { name: /paste json/i }));
+    const textarea = within(modal).getByLabelText(/pipeline export json/i);
+    await user.click(textarea);
+    await user.paste(JSON.stringify(bundleWithSkippedTags));
+
+    // Focus stays on the textarea while the pre-mounted live region populates with the notice.
+    expect(document.activeElement).toBe(textarea);
+    const skippedNotice = within(skippedTagsLiveRegion).getByTestId('import-skipped-tags-notice');
+    expect(skippedNotice).toHaveTextContent(/1 exported tag not found in this workspace/i);
+    expect(skippedNotice).toHaveTextContent(/unmatched-env-tag/i);
+    expect(skippedTagsLiveRegion).toHaveAttribute('role', 'status');
+    expect(skippedTagsLiveRegion).toHaveAttribute('aria-live', 'polite');
+    expect(skippedTagsLiveRegion).toHaveAttribute('aria-atomic', 'true');
+  });
+
+  it('preserves focus on the Import submit button while pending and on submit error without duplicate requests', async () => {
+    const user = userEvent.setup();
+    let exportedJson = '';
+    const downloadSpy = vi.spyOn(exportLib, 'triggerBlobDownload').mockImplementation((content) => {
+      exportedJson = typeof content === 'string' ? content : '';
+    });
+
+    let importCalls = 0;
+    let resolveImport: () => void = () => {};
+    server.use(
+      http.post(`${API_BASE}/pipelines/import`, async () => {
+        importCalls += 1;
+        await new Promise<void>((resolve) => {
+          resolveImport = resolve;
+        });
+        return HttpResponse.json(
+          { error: { code: 'conflict', message: 'pipeline name already exists' } },
+          { status: 409 },
+        );
+      }),
+    );
+
+    try {
+      renderAppAs('riley.operator', 'pipelines');
+
+      const [exportBtn] = await screen.findAllByRole('button', {
+        name: /^export json for /i,
+      });
+      await user.click(exportBtn!);
+      await waitFor(() => expect(exportedJson).not.toBe(''));
+
+      await user.click(screen.getByRole('button', { name: /import json/i }));
+      const modal = await screen.findByTestId('import-pipeline-modal');
+
+      await user.click(within(modal).getByRole('button', { name: /paste json/i }));
+      const textarea = within(modal).getByLabelText(/pipeline export json/i);
+      await user.click(textarea);
+      await user.paste(exportedJson);
+      await user.click(within(modal).getByRole('button', { name: /done editing/i }));
+
+      const submitBtn = within(modal).getByRole('button', { name: /import & create pipeline/i });
+      await user.click(submitBtn);
+
+      await waitFor(() => {
+        expect(submitBtn).toHaveAttribute('aria-disabled', 'true');
+        expect(submitBtn).toHaveAttribute('aria-busy', 'true');
+        expect(submitBtn).not.toBeDisabled();
+        expect(document.activeElement).toBe(submitBtn);
+      });
+
+      // Repeated click while pending is ignored.
+      await user.click(submitBtn);
+      expect(importCalls).toBe(1);
+
+      resolveImport();
+
+      await waitFor(() => {
+        expect(within(modal).getByText(/pipeline name already exists/i)).toBeInTheDocument();
+        expect(submitBtn).not.toHaveAttribute('aria-busy');
+        expect(document.activeElement).toBe(submitBtn);
+      });
+    } finally {
+      downloadSpy.mockRestore();
+    }
+  });
 });
