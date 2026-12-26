@@ -11,7 +11,6 @@ export type LiveStatusVariant = 'banner' | 'compact' | 'inline';
 export interface LiveStatusAction {
   label: string;
   onClick: () => void;
-  ref?: Ref<HTMLButtonElement>;
 }
 
 export interface LiveStatusRegionProps {
@@ -25,6 +24,8 @@ export interface LiveStatusRegionProps {
   icon?: ReactNode | null;
   /** Optional inline next-step action button rendered beside Dismiss. */
   action?: LiveStatusAction;
+  /** Optional ref forwarded to the action button (e.g. for focus handoff). */
+  actionRef?: Ref<HTMLButtonElement>;
   /** Optional callback to render a Dismiss button inside the inline banner. */
   onDismiss?: () => void;
   /** Accessible label for the Dismiss button. Defaults to `"Dismiss"`. */
@@ -111,6 +112,7 @@ export function LiveStatusRegion({
   variant = 'banner',
   icon,
   action,
+  actionRef,
   onDismiss,
   dismissLabel = 'Dismiss',
   returnFocusRef,
@@ -238,7 +240,7 @@ export function LiveStatusRegion({
           <div className="flex flex-wrap items-center gap-2 shrink-0">
             {action && (
               <button
-                ref={action.ref}
+                ref={actionRef}
                 type="button"
                 onClick={handlePoliteAction}
                 className={`rounded-full border px-3 py-1 text-xs font-semibold transition-colors shrink-0 ${styles.actionButton}`}
@@ -273,7 +275,7 @@ export function LiveStatusRegion({
             <div className="flex flex-wrap items-center gap-2 shrink-0">
               {action && (
                 <button
-                  ref={action.ref}
+                  ref={actionRef}
                   type="button"
                   onClick={handleAlertAction}
                   className={`rounded-full border px-3 py-1 text-xs font-semibold transition-colors shrink-0 ${styles.actionButton}`}

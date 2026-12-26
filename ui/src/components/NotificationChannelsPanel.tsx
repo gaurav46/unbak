@@ -2077,7 +2077,8 @@ export function NotificationChannelsPanel({
                     armSmtpRetryFocusRestore();
                     void smtpQuery.refetch();
                   }}
-                  className="shrink-0 rounded-md px-2.5 py-1 text-[11px] font-semibold"
+                  size="sm"
+                  className="shrink-0"
                 >
                   Retry
                 </ActionButton>
@@ -2116,7 +2117,8 @@ export function NotificationChannelsPanel({
                   showSmtpLoading || showSmtpError || (testSmtpSettings.isPending && smtpDialogOpen)
                 }
                 onClick={() => void handleTestSavedSmtp()}
-                className="shrink-0 rounded-lg px-3 py-1.5 text-xs font-semibold"
+                size="sm"
+                className="shrink-0"
               >
                 Test SMTP
               </ActionButton>
@@ -2389,7 +2391,7 @@ export function NotificationChannelsPanel({
                           pending={isTesting}
                           pendingLabel="Sending…"
                           disabled={isRowLockedForDelete}
-                          className="gap-1 rounded-lg px-2.5 py-1.5 text-xs"
+                          size="sm"
                           onClick={() => void handleSendTest(channel)}
                         >
                           Send test
@@ -3661,11 +3663,7 @@ export function NotificationChannelsPanel({
             />
 
             <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
-              {editingId && (
-                <OutlinedButton className="rounded-lg px-3.5 py-2 text-xs" onClick={resetFormToNew}>
-                  Cancel
-                </OutlinedButton>
-              )}
+              {editingId && <OutlinedButton onClick={resetFormToNew}>Cancel</OutlinedButton>}
               <ActionButton
                 tone="outlined"
                 icon={<Send className="h-3.5 w-3.5" aria-hidden="true" />}
@@ -3673,13 +3671,12 @@ export function NotificationChannelsPanel({
                 pendingLabel="Testing…"
                 disabled={isSaving}
                 onClick={() => void handleSendDraftTest()}
-                className="rounded-lg px-3.5 py-2 text-xs font-semibold"
               >
                 Send test
               </ActionButton>
               <ActionButton
                 type="submit"
-                className="rounded-lg px-4 py-2 text-xs"
+
                 pending={isSaving}
                 pendingLabel={editingId ? 'Updating…' : 'Saving…'}
                 disabled={testChannelDraft.isPending}
@@ -3723,7 +3720,7 @@ export function NotificationChannelsPanel({
               tone="outlined"
               icon={<RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />}
               pending={deliveriesQuery.isFetching}
-              className="rounded-lg px-3 py-1.5 text-xs"
+              size="sm"
               onClick={() => void deliveriesQuery.refetch()}
             >
               Refresh

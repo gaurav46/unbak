@@ -1001,16 +1001,12 @@ export function KeysSecretsScreen({
                     <div className="flex justify-end gap-2 pt-1">
                       <OutlinedButton
                         onClick={closeRotateModal}
-                        className="rounded-full px-3.5 py-1.5 text-xs font-medium hover:bg-slate-100"
+                        size="sm"
+                        className="hover:bg-slate-100"
                       >
                         Close
                       </OutlinedButton>
-                      <ActionButton
-                        type="button"
-                        tone="primary"
-                        disabled
-                        className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
-                      >
+                      <ActionButton type="button" tone="primary" disabled size="sm">
                         Confirm Rotation
                       </ActionButton>
                     </div>
@@ -1173,7 +1169,8 @@ export function KeysSecretsScreen({
                       <OutlinedButton
                         disabled={rotateKey.isPending}
                         onClick={closeRotateModal}
-                        className="rounded-full px-3.5 py-1.5 text-xs font-medium hover:bg-slate-100"
+                        size="sm"
+                        className="hover:bg-slate-100"
                       >
                         Cancel
                       </OutlinedButton>
@@ -1182,7 +1179,7 @@ export function KeysSecretsScreen({
                         tone="primary"
                         pending={rotateKey.isPending}
                         pendingLabel="Rotating…"
-                        className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
+                        size="sm"
                       >
                         Confirm Rotation
                       </ActionButton>
@@ -1295,12 +1292,7 @@ export function KeysSecretsScreen({
                         : 'Cancel'}
                     </OutlinedButton>
                     {!deletingSecret ? (
-                      <ActionButton
-                        type="button"
-                        tone="danger"
-                        disabled
-                        className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
-                      >
+                      <ActionButton type="button" tone="danger" disabled size="sm">
                         Delete Secret
                       </ActionButton>
                     ) : (
@@ -1311,7 +1303,7 @@ export function KeysSecretsScreen({
                           pending={deleteKey.isPending}
                           pendingLabel="Deleting…"
                           onClick={handleDeleteConfirm}
-                          className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
+                          size="sm"
                         >
                           Delete Secret
                         </ActionButton>

@@ -2879,9 +2879,9 @@ describe('PipelinesRunsScreen', () => {
     expect(resumeBtn).toBeDisabled();
 
     pendingRequest.resolve?.();
-    const pauseSummary = (
-      await within(main).findByText(/bulk pause complete: 1 updated/i)
-    ).closest('[role="status"]');
+    const pauseSummary = (await within(main).findByText(/bulk pause complete: 1 updated/i)).closest(
+      '[role="status"]',
+    );
     expect(pauseSummary).not.toBeNull();
 
     await user.click(within(main).getByRole('button', { name: /dismiss bulk schedule summary/i }));

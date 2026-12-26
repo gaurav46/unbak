@@ -7884,7 +7884,7 @@ function RunDetail({
                   onClick={handleRetryClear}
                   icon={<Eraser className="h-3.5 w-3.5" aria-hidden="true" />}
                   data-testid="run-detail-retry-clear-btn"
-                  className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
+                  size="sm"
                 >
                   {rerunSelectedTables
                     ? `Retry Clear Selected Tables (${rerunSelectedTables.length})`
@@ -7906,7 +7906,7 @@ function RunDetail({
                   pendingLabel="Starting…"
                   onClick={handleRerun}
                   icon={<RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />}
-                  className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
+                  size="sm"
                 >
                   {rerunSelectedTables
                     ? `Re-run Selected Tables (${rerunSelectedTables.length})`

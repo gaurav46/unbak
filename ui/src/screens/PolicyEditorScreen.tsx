@@ -3459,7 +3459,7 @@ function PolicyVersionEditor({
                         armDiscardFocusRestore();
                         discardDraft();
                       }}
-                      className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold"
+                      size="sm"
                     >
                       <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
                       Discard draft
@@ -3548,9 +3548,8 @@ function PolicyVersionEditor({
             message={pendingUndo?.message ?? null}
             tone="warning"
             icon={<RotateCcw className="h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />}
-            action={
-              pendingUndo ? { label: 'Undo', onClick: handleUndo, ref: undoButtonRef } : undefined
-            }
+            action={pendingUndo ? { label: 'Undo', onClick: handleUndo } : undefined}
+            actionRef={undoButtonRef}
             onDismiss={() => setPendingUndo(null)}
             bannerTestId="policy-undo-banner"
             className="mt-3"
@@ -3825,7 +3824,7 @@ function PolicyVersionEditor({
                   <OutlinedButton
                     disabled={cloneSubmitting || clonePolicy.isPending}
                     onClick={() => setActivePanel('none')}
-                    className="rounded-full px-3.5 py-1.5 text-xs font-medium"
+                    size="sm"
                   >
                     Cancel
                   </OutlinedButton>
@@ -3833,7 +3832,7 @@ function PolicyVersionEditor({
                     type="submit"
                     pending={cloneSubmitting || clonePolicy.isPending}
                     pendingLabel={createVersion.isPending ? 'Saving & cloning…' : 'Cloning…'}
-                    className="rounded-full px-4 py-1.5 text-xs font-medium"
+                    size="sm"
                   >
                     Create Clone
                   </ActionButton>
@@ -3886,7 +3885,7 @@ function PolicyVersionEditor({
                 <OutlinedButton
                   disabled={archiveModePending !== null}
                   onClick={() => setActivePanel('none')}
-                  className="rounded-full px-3.5 py-1.5 text-xs font-medium"
+                  size="sm"
                 >
                   Cancel
                 </OutlinedButton>
@@ -3898,7 +3897,7 @@ function PolicyVersionEditor({
                       pending={archiveModePending === 'discard'}
                       pendingLabel="Archiving…"
                       onClick={() => void handleConfirmArchive('discard')}
-                      className="rounded-full px-3.5 py-1.5 text-xs font-medium"
+                      size="sm"
                     >
                       Discard draft &amp; archive
                     </ActionButton>
@@ -3907,7 +3906,7 @@ function PolicyVersionEditor({
                       pending={archiveModePending === 'save'}
                       pendingLabel={createVersion.isPending ? 'Saving & archiving…' : 'Archiving…'}
                       onClick={() => void handleConfirmArchive('save')}
-                      className="rounded-full px-4 py-1.5 text-xs font-medium"
+                      size="sm"
                     >
                       Save as v{policy.latest_version + 1} &amp; archive
                     </ActionButton>
@@ -3917,7 +3916,7 @@ function PolicyVersionEditor({
                     pending={archiveModePending === 'clean' || archivePolicy.isPending}
                     pendingLabel="Archiving…"
                     onClick={() => void handleConfirmArchive('clean')}
-                    className="rounded-full px-4 py-1.5 text-xs font-medium"
+                    size="sm"
                   >
                     Confirm Archive
                   </ActionButton>

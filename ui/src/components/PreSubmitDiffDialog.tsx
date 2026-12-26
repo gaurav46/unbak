@@ -156,12 +156,7 @@ export function PreSubmitDiffDialog({
             </p>
           ) : null}
           <div className="ml-auto flex items-center gap-2.5">
-            <OutlinedButton
-              ref={cancelBtnRef}
-              disabled={submitting}
-              onClick={onClose}
-              className="rounded-full px-4 py-2 text-xs font-semibold"
-            >
+            <OutlinedButton ref={cancelBtnRef} disabled={submitting} onClick={onClose}>
               Cancel
             </OutlinedButton>
             <ActionButton
@@ -170,7 +165,6 @@ export function PreSubmitDiffDialog({
               pendingLabel="Submitting…"
               onClick={onConfirmSubmit}
               icon={<Send className="h-3.5 w-3.5" aria-hidden="true" />}
-              className="rounded-full px-4 py-2 text-xs font-semibold"
             >
               Confirm &amp; Submit v{candidate.version}
             </ActionButton>

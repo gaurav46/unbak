@@ -52,7 +52,8 @@ function KekErrorAlert({
         type="button"
         disabled={isFetching}
         onClick={onRetry}
-        className="inline-flex shrink-0 items-center gap-1 rounded-full bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-800 hover:bg-slate-50"
+        size="sm"
+        className="shrink-0 bg-white text-slate-800 hover:bg-slate-50"
       >
         <RefreshCw className={`h-3 w-3 ${isFetching ? 'animate-spin' : ''}`} aria-hidden="true" />
         <span>{isFetching ? 'Retrying…' : 'Retry'}</span>
@@ -148,7 +149,8 @@ export function KekMetadataStatus(props: KekMetadataStatusProps) {
               <OutlinedButton
                 tone="primary"
                 onClick={onUseActiveKek}
-                className="rounded-full px-2.5 py-0.5 text-[11px] font-semibold whitespace-nowrap"
+                size="sm"
+                className="whitespace-nowrap"
               >
                 Use active KEK
               </OutlinedButton>

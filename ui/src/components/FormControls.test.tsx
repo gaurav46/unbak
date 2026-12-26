@@ -136,7 +136,7 @@ describe('FormControls', () => {
     const user = userEvent.setup();
     const onClick = vi.fn();
     const { rerender } = render(
-      <OutlinedButton onClick={onClick} className="rounded-full px-3 py-1.5 text-xs">
+      <OutlinedButton onClick={onClick} size="sm">
         Server verify
       </OutlinedButton>,
     );
@@ -153,7 +153,7 @@ describe('FormControls', () => {
         pending
         disabledReason="Non-pending precondition."
         onClick={onClick}
-        className="rounded-full px-3 py-1.5 text-xs"
+        size="sm"
       >
         Verifying…
       </OutlinedButton>,
@@ -175,12 +175,7 @@ describe('FormControls', () => {
 
     // Passing preserveFocusWhenPending={false} opts back into native disabled while pending.
     rerender(
-      <OutlinedButton
-        pending
-        preserveFocusWhenPending={false}
-        onClick={onClick}
-        className="rounded-full px-3 py-1.5 text-xs"
-      >
+      <OutlinedButton pending preserveFocusWhenPending={false} onClick={onClick} size="sm">
         Verifying…
       </OutlinedButton>,
     );
@@ -197,7 +192,7 @@ describe('FormControls', () => {
         pending
         disabledReason="Requires valid date range."
         onClick={onClick}
-        className="rounded-full px-3 py-1.5 text-xs"
+        size="sm"
       >
         Export CSV
       </OutlinedButton>,
@@ -320,7 +315,7 @@ describe('FormControls', () => {
     expect(screen.getByRole('button', { name: 'Dry Run' })).toHaveClass('border', 'border-outline');
 
     rerender(
-      <ActionButton tone="outlined-warning" className="rounded-lg px-3 py-1.5 text-xs">
+      <ActionButton tone="outlined-warning" size="sm">
         Retry Check
       </ActionButton>,
     );

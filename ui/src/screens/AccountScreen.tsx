@@ -1534,7 +1534,7 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
                               disabled={signingOutOthers}
                               aria-label={`Revoke session ${session.device}`}
                               onClick={() => void handleRevokeSession(session, removableIndex)}
-                              className="inline-flex h-8 items-center justify-center rounded-full px-3.5 text-xs font-medium transition-colors"
+                              size="sm"
                             >
                               {isRevoking ? 'Revoking…' : 'Revoke'}
                             </OutlinedButton>

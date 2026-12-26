@@ -930,7 +930,8 @@ export function DestinationNamingSection({
                         disabled={disabled}
                         icon={<RefreshCw className="h-3 w-3 shrink-0" aria-hidden="true" />}
                         onClick={handleRetryClick}
-                        className="shrink-0 gap-1 rounded-md px-2 py-1 text-[11px] font-medium focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-700"
+                        size="sm"
+                        className="shrink-0 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-700"
                       >
                         Retry
                       </ActionButton>
