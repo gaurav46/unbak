@@ -6214,6 +6214,8 @@ fn build_schemas() -> Value {
                 "write_manifest": { "anyOf": [ref_schema("PartitionWriteManifest"), { "type": "null" }] },
                 "error_kind": { "type": ["string", "null"] },
                 "error_detail": { "type": ["string", "null"] },
+                "failure_origin": { "type": ["string", "null"] },
+                "error_category": { "type": ["string", "null"] },
                 "started_at": { "type": ["string", "null"], "format": "date-time" },
                 "finished_at": { "type": ["string", "null"], "format": "date-time" },
                 "wave_index": { "type": ["integer", "null"], "minimum": 0 },
@@ -6230,6 +6232,9 @@ fn build_schemas() -> Value {
                 "id": { "type": "string", "format": "uuid" },
                 "pipeline_id": { "type": ["string", "null"], "format": "uuid" },
                 "pipeline_name": { "type": ["string", "null"] },
+                "connection_id": { "type": ["string", "null"], "format": "uuid" },
+                "sink_id": { "type": ["string", "null"], "format": "uuid" },
+                "policy_id": { "type": ["string", "null"], "format": "uuid" },
                 "snapshot_id": { "type": ["string", "null"], "format": "uuid" },
                 "policy_version_id": { "type": "string", "format": "uuid" },
                 "status": ref_schema("RunStatus"),
@@ -6468,6 +6473,8 @@ fn build_schemas() -> Value {
                 "error_kind": { "type": "string" },
                 "error_detail": { "type": "string" },
                 "retryable": { "type": "boolean" },
+                "failure_origin": { "type": ["string", "null"] },
+                "error_category": { "type": ["string", "null"] },
                 "log_entries": { "type": "array", "items": ref_schema("PushPartitionLogItem") }
             }
         }),

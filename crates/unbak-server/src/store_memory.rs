@@ -5058,6 +5058,8 @@ impl StoreInner {
             write_manifest: None,
             error_kind: None,
             error_detail: None,
+            failure_origin: None,
+            error_category: None,
             started_at: None,
             finished_at: None,
             wave_index,
@@ -5308,6 +5310,9 @@ impl StoreInner {
             id: run_id,
             pipeline_id: Some(pipeline_id),
             pipeline_name: Some(pipeline.name.clone()),
+            connection_id: Some(pipeline.connection_id),
+            sink_id: Some(pipeline.sink_id),
+            policy_id: Some(pipeline.policy_id),
             snapshot_id,
             policy_version_id: pv.id,
             status: RunStatus::Planned,
@@ -5581,6 +5586,9 @@ impl StoreInner {
             id: run_id,
             pipeline_id: Some(pipeline_id),
             pipeline_name: Some(pipeline_snapshot.name.clone()),
+            connection_id: Some(pipeline_snapshot.connection_id),
+            sink_id: Some(pipeline_snapshot.sink_id),
+            policy_id: Some(pipeline_snapshot.policy_id),
             snapshot_id,
             policy_version_id: pv.id,
             status: RunStatus::Planned,
@@ -8453,6 +8461,9 @@ impl InMemoryStore {
             id: run_id,
             pipeline_id: Some(target_pipeline_id),
             pipeline_name: Some(format!("scale-pipe-{}", num_pipelines - 1)),
+            connection_id: Some(target_conn_id),
+            sink_id: None,
+            policy_id: Some(target_policy_id),
             snapshot_id: None,
             policy_version_id: pv.id,
             status: RunStatus::Running,
@@ -20219,8 +20230,15 @@ impl MetadataStore for InMemoryStore {
                 (total, page)
             }
         };
-        if include_partitions {
-            for run in &mut page {
+        for run in &mut page {
+            if let Some(pid) = run.pipeline_id
+                && let Some(pipeline) = guard.pipelines.get(&pid)
+            {
+                run.connection_id.get_or_insert(pipeline.connection_id);
+                run.sink_id.get_or_insert(pipeline.sink_id);
+                run.policy_id.get_or_insert(pipeline.policy_id);
+            }
+            if include_partitions {
                 run.partitions = guard.run_partitions_for(run.id);
             }
         }
@@ -20246,6 +20264,13 @@ impl MetadataStore for InMemoryStore {
                 resource: "run",
                 id: run_id.to_string(),
             })?;
+        if let Some(pid) = run.pipeline_id
+            && let Some(pipeline) = guard.pipelines.get(&pid)
+        {
+            run.connection_id.get_or_insert(pipeline.connection_id);
+            run.sink_id.get_or_insert(pipeline.sink_id);
+            run.policy_id.get_or_insert(pipeline.policy_id);
+        }
         run.partitions = guard.run_partitions_for(run_id);
         Ok(run)
     }
@@ -21020,6 +21045,8 @@ impl MetadataStore for InMemoryStore {
                         part.next_attempt_at = None;
                         part.error_kind = None;
                         part.error_detail = None;
+                        part.failure_origin = None;
+                        part.error_category = None;
                         part.finished_at = None;
                         if was_failed {
                             part.max_attempts =
@@ -21372,6 +21399,16 @@ impl MetadataStore for InMemoryStore {
                 );
                 part.error_kind = Some(req.error_kind);
                 part.error_detail = Some(crate::store::sanitize_error_detail(&req.error_detail));
+                part.failure_origin = req
+                    .failure_origin
+                    .as_deref()
+                    .map(crate::store::sanitize_error_detail)
+                    .filter(|value| !value.is_empty());
+                part.error_category = req
+                    .error_category
+                    .as_deref()
+                    .map(crate::store::sanitize_error_detail)
+                    .filter(|value| !value.is_empty());
                 if !can_retry {
                     part.next_attempt_at = None;
                     part.finished_at.get_or_insert(now);
@@ -29528,6 +29565,8 @@ mod tests {
                     error_kind: "transient".to_owned(),
                     error_detail: "retry".to_owned(),
                     retryable: true,
+                    failure_origin: None,
+                    error_category: None,
                     log_entries: Vec::new(),
                 },
                 t0,
@@ -29843,6 +29882,8 @@ mod tests {
                     error_kind: "io".to_owned(),
                     error_detail: "transient".to_owned(),
                     retryable: true,
+                    failure_origin: None,
+                    error_category: None,
                     log_entries: Vec::new(),
                 },
                 t0,
@@ -29882,6 +29923,8 @@ mod tests {
                     error_kind: "corrupt".to_owned(),
                     error_detail: "fatal".to_owned(),
                     retryable: false,
+                    failure_origin: None,
+                    error_category: None,
                     log_entries: Vec::new(),
                 },
             )
@@ -29926,6 +29969,8 @@ mod tests {
                     error_kind: "io".to_owned(),
                     error_detail: "late retryable".to_owned(),
                     retryable: true,
+                    failure_origin: None,
+                    error_category: None,
                     log_entries: Vec::new(),
                 },
             )
@@ -30153,6 +30198,8 @@ mod tests {
                             write_manifest: None,
                             error_kind: None,
                             error_detail: None,
+                            failure_origin: None,
+                            error_category: None,
                             started_at: None,
                             finished_at: None,
                             wave_index: None,
@@ -30165,6 +30212,9 @@ mod tests {
                     id: hist_run_id,
                     pipeline_id: Some(pipeline.id),
                     pipeline_name: Some(pipeline.name.clone()),
+                    connection_id: None,
+                    sink_id: None,
+                    policy_id: None,
                     snapshot_id: None,
                     policy_version_id: committed_sample.policy_version_id,
                     status: RunStatus::Committed,
@@ -31143,6 +31193,9 @@ mod tests {
             id,
             pipeline_id: Some(pipeline.id),
             pipeline_name: Some(pipeline.name.clone()),
+            connection_id: None,
+            sink_id: None,
+            policy_id: None,
             snapshot_id: None,
             policy_version_id,
             status,
@@ -31505,6 +31558,8 @@ mod tests {
                     write_manifest: None,
                     error_kind: None,
                     error_detail: None,
+                    failure_origin: None,
+                    error_category: None,
                     started_at: None,
                     finished_at: None,
                     wave_index: None,
@@ -31522,6 +31577,9 @@ mod tests {
                     id: run_id,
                     pipeline_id: Some(pipe_id),
                     pipeline_name: Some(pipeline_a.name.clone()),
+                    connection_id: None,
+                    sink_id: None,
+                    policy_id: None,
                     snapshot_id: None,
                     policy_version_id: committed.policy_version_id,
                     status,
@@ -31709,6 +31767,8 @@ mod tests {
                         write_manifest: None,
                         error_kind: None,
                         error_detail: None,
+                        failure_origin: None,
+                        error_category: None,
                         started_at: None,
                         finished_at: None,
                         wave_index: None,
@@ -31724,6 +31784,9 @@ mod tests {
                     id: hist_run_id,
                     pipeline_id: Some(pipeline.id),
                     pipeline_name: Some(pipeline.name.clone()),
+                    connection_id: None,
+                    sink_id: None,
+                    policy_id: None,
                     snapshot_id: None,
                     policy_version_id: live_run.policy_version_id,
                     status: RunStatus::Committed,
@@ -31821,6 +31884,9 @@ mod tests {
                     id: run_id,
                     pipeline_id: Some(pipe_id),
                     pipeline_name: Some(pipeline.name.clone()),
+                    connection_id: None,
+                    sink_id: None,
+                    policy_id: None,
                     snapshot_id: None,
                     policy_version_id: Uuid::new_v4(),
                     status: RunStatus::Committed,
@@ -31970,6 +32036,9 @@ mod tests {
                     id: run_id,
                     pipeline_id: Some(pipeline.id),
                     pipeline_name: Some(pipeline.name.clone()),
+                    connection_id: None,
+                    sink_id: None,
+                    policy_id: None,
                     snapshot_id: None,
                     policy_version_id: Uuid::new_v4(),
                     status,
@@ -34180,6 +34249,8 @@ mod tests {
                     error_kind: "transient".to_owned(),
                     error_detail: "sink write timeout".to_owned(),
                     retryable: false,
+                    failure_origin: None,
+                    error_category: None,
                     log_entries: Vec::new(),
                 },
             )
@@ -34398,6 +34469,8 @@ mod tests {
                     error_kind: "transient".to_owned(),
                     error_detail: "timeout".to_owned(),
                     retryable: false,
+                    failure_origin: None,
+                    error_category: None,
                     log_entries: Vec::new(),
                 },
             )
@@ -34470,6 +34543,8 @@ mod tests {
                     error_kind: "transient".to_owned(),
                     error_detail: "timeout 2".to_owned(),
                     retryable: false,
+                    failure_origin: None,
+                    error_category: None,
                     log_entries: Vec::new(),
                 },
             )
@@ -34589,6 +34664,8 @@ mod tests {
                         error_kind: "transient".to_owned(),
                         error_detail: "write timeout".to_owned(),
                         retryable: false,
+                        failure_origin: None,
+                        error_category: None,
                         log_entries: Vec::new(),
                     },
                 )
@@ -34864,6 +34941,8 @@ mod tests {
                     error_kind: "transient".to_owned(),
                     error_detail: "retryable io error".to_owned(),
                     retryable: true,
+                    failure_origin: None,
+                    error_category: None,
                     log_entries: Vec::new(),
                 },
                 t0 + SignedDuration::from_secs(65),
@@ -34881,6 +34960,8 @@ mod tests {
                     error_kind: "fatal".to_owned(),
                     error_detail: "terminal p1 error".to_owned(),
                     retryable: false,
+                    failure_origin: None,
+                    error_category: None,
                     log_entries: Vec::new(),
                 },
                 t0 + SignedDuration::from_secs(70),
@@ -34897,6 +34978,8 @@ mod tests {
                     error_kind: "fatal".to_owned(),
                     error_detail: "terminal p2 error".to_owned(),
                     retryable: false,
+                    failure_origin: None,
+                    error_category: None,
                     log_entries: Vec::new(),
                 },
                 t0 + SignedDuration::from_secs(71),
@@ -35078,6 +35161,8 @@ mod tests {
                         error_kind: "transient".to_owned(),
                         error_detail: "io timeout".to_owned(),
                         retryable: false,
+                        failure_origin: None,
+                        error_category: None,
                         log_entries: Vec::new(),
                     },
                 )
@@ -35266,6 +35351,8 @@ mod tests {
                         error_kind: "transient".to_owned(),
                         error_detail: "synthetic failure".to_owned(),
                         retryable: false,
+                        failure_origin: None,
+                        error_category: None,
                         log_entries: Vec::new(),
                     },
                 )
@@ -35300,6 +35387,8 @@ mod tests {
                     error_kind: "transient".to_owned(),
                     error_detail: "synthetic failure".to_owned(),
                     retryable: false,
+                    failure_origin: None,
+                    error_category: None,
                     log_entries: Vec::new(),
                 },
             )
@@ -42432,6 +42521,9 @@ mod tests {
             id: run_id,
             pipeline_id,
             pipeline_name: Some("pipe-synth".to_owned()),
+            connection_id: None,
+            sink_id: None,
+            policy_id: None,
             snapshot_id: None,
             policy_version_id,
             status,
@@ -42682,6 +42774,8 @@ mod tests {
                     error_kind: "synthetic_error".to_owned(),
                     error_detail: "synthetic failure".to_owned(),
                     retryable: false,
+                    failure_origin: None,
+                    error_category: None,
                     log_entries: Vec::new(),
                 },
                 t0 + SignedDuration::from_secs(1),
@@ -42748,6 +42842,8 @@ mod tests {
                     error_kind: "synthetic_error".to_owned(),
                     error_detail: "synthetic failure".to_owned(),
                     retryable: false,
+                    failure_origin: None,
+                    error_category: None,
                     log_entries: Vec::new(),
                 },
                 t0 + SignedDuration::from_secs(1),
@@ -42810,6 +42906,8 @@ mod tests {
                     error_kind: "synthetic_error".to_owned(),
                     error_detail: "synthetic failure".to_owned(),
                     retryable: false,
+                    failure_origin: None,
+                    error_category: None,
                     log_entries: Vec::new(),
                 },
                 t0 + SignedDuration::from_secs(11),
@@ -42929,6 +43027,9 @@ mod tests {
             id,
             pipeline_id: None,
             pipeline_name: Some("deleted-pipe".to_owned()),
+            connection_id: None,
+            sink_id: None,
+            policy_id: None,
             snapshot_id: None,
             policy_version_id: pvid,
             status,
@@ -43265,6 +43366,8 @@ mod tests {
                 FailPartitionRequest {
                     worker_id: "w-2".to_owned(),
                     retryable: true,
+                    failure_origin: None,
+                    error_category: None,
                     error_kind: "transient".to_owned(),
                     error_detail: "temporary io timeout".to_owned(),
                     log_entries: vec![],
@@ -43300,6 +43403,8 @@ mod tests {
                 FailPartitionRequest {
                     worker_id: "w-2".to_owned(),
                     retryable: false,
+                    failure_origin: None,
+                    error_category: None,
                     error_kind: "data".to_owned(),
                     error_detail: "sink write timeout".to_owned(),
                     log_entries: vec![],
@@ -44073,6 +44178,8 @@ mod tests {
                         worker_id: format!("worker-{attempt}"),
                         error_kind: "transient".to_owned(),
                         error_detail: format!("rate limit #{attempt}"),
+                        failure_origin: None,
+                        error_category: None,
                         retryable: true,
                         log_entries: Vec::new(),
                     },
@@ -44137,6 +44244,8 @@ mod tests {
                     error_kind: "transient".to_owned(),
                     error_detail: "still failing".to_owned(),
                     retryable: true,
+                    failure_origin: None,
+                    error_category: None,
                     log_entries: Vec::new(),
                 },
                 now,
@@ -44237,6 +44346,8 @@ mod tests {
                     error_kind: "transient".to_owned(),
                     error_detail: "s3 503".to_owned(),
                     retryable: true,
+                    failure_origin: None,
+                    error_category: None,
                     log_entries: Vec::new(),
                 },
                 t0,
@@ -45766,6 +45877,9 @@ mod tests {
                     id: run_id,
                     pipeline_id: None,
                     pipeline_name: None,
+                    connection_id: None,
+                    sink_id: None,
+                    policy_id: None,
                     policy_version_id: target_v9_id,
                     snapshot_id: None,
                     status: RunStatus::Running,
@@ -45801,6 +45915,8 @@ mod tests {
                         write_manifest: None,
                         error_kind: None,
                         error_detail: None,
+                        failure_origin: None,
+                        error_category: None,
                         started_at: Some(Timestamp::now()),
                         finished_at: Some(Timestamp::now()),
                         wave_index: None,
@@ -45846,6 +45962,9 @@ mod tests {
                     id: run_id,
                     pipeline_id: None,
                     pipeline_name: None,
+                    connection_id: None,
+                    sink_id: None,
+                    policy_id: None,
                     policy_version_id: target_v9_id,
                     snapshot_id: None,
                     status: RunStatus::Failed,
@@ -45881,6 +46000,8 @@ mod tests {
                         write_manifest: None,
                         error_kind: Some("transient".to_owned()),
                         error_detail: Some("synthetic failure".to_owned()),
+                        failure_origin: None,
+                        error_category: None,
                         started_at: Some(Timestamp::now()),
                         finished_at: Some(Timestamp::now()),
                         wave_index: None,
@@ -46545,6 +46666,9 @@ mod tests {
             id: run_id,
             pipeline_id: None,
             pipeline_name: None,
+            connection_id: None,
+            sink_id: None,
+            policy_id: None,
             policy_version_id: pv_id,
             snapshot_id: None,
             status: run_status,
@@ -46581,6 +46705,8 @@ mod tests {
                 error_kind: (part_status == PartitionStatus::Failed)
                     .then(|| "transient".to_owned()),
                 error_detail: (part_status == PartitionStatus::Failed).then(|| "failed".to_owned()),
+                failure_origin: None,
+                error_category: None,
                 started_at: Some(Timestamp::now()),
                 finished_at: Some(Timestamp::now()),
                 wave_index: None,
@@ -46824,6 +46950,9 @@ mod tests {
             id: run_id,
             pipeline_id: None,
             pipeline_name: Some("pipe-calib".to_owned()),
+            connection_id: None,
+            sink_id: None,
+            policy_id: None,
             snapshot_id: None,
             policy_version_id,
             status,
@@ -47113,6 +47242,9 @@ mod tests {
                 id: run_id,
                 pipeline_id: None,
                 pipeline_name: Some("seeded".to_owned()),
+                connection_id: None,
+                sink_id: None,
+                policy_id: None,
                 snapshot_id,
                 policy_version_id: pv_id,
                 status,
@@ -47168,6 +47300,8 @@ mod tests {
                     }),
                     error_kind: None,
                     error_detail: None,
+                    failure_origin: None,
+                    error_category: None,
                     started_at: Some(started_at),
                     finished_at: Some(started_at),
                     wave_index: None,
@@ -47792,6 +47926,9 @@ mod tests {
                 id: target_run_id,
                 pipeline_id: None,
                 pipeline_name: Some("target-pipe".to_owned()),
+                connection_id: None,
+                sink_id: None,
+                policy_id: None,
                 snapshot_id: Some(snap.id),
                 policy_version_id: target_pv2.id,
                 status: RunStatus::Committed,
@@ -47847,6 +47984,8 @@ mod tests {
                     }),
                     error_kind: None,
                     error_detail: None,
+                    failure_origin: None,
+                    error_category: None,
                     started_at: Some(base_ts),
                     finished_at: Some(base_ts),
                     wave_index: None,
@@ -47866,6 +48005,9 @@ mod tests {
                     id: run_id,
                     pipeline_id: None,
                     pipeline_name: Some("other-pipe".to_owned()),
+                    connection_id: None,
+                    sink_id: None,
+                    policy_id: None,
                     snapshot_id: Some(snap.id),
                     policy_version_id: other_pv.id,
                     status: RunStatus::Committed,
@@ -48462,6 +48604,9 @@ mod tests {
             id,
             pipeline_id,
             pipeline_name: Some("pipe-synth".to_owned()),
+            connection_id: None,
+            sink_id: None,
+            policy_id: None,
             snapshot_id: None,
             policy_version_id,
             status,
@@ -49258,6 +49403,8 @@ mod tests {
                     error_kind: "corrupt".to_owned(),
                     error_detail: "fatal test failure".to_owned(),
                     retryable: false,
+                    failure_origin: None,
+                    error_category: None,
                     log_entries: Vec::new(),
                 },
             )
@@ -49807,6 +49954,8 @@ mod tests {
             },
             error_kind: error_kind.map(str::to_owned),
             error_detail: error_kind.map(|k| format!("synthetic {k} error")),
+            failure_origin: None,
+            error_category: None,
             started_at: Some(t0),
             finished_at,
             wave_index: None,
@@ -49823,6 +49972,9 @@ mod tests {
             id,
             pipeline_id: Some(pipeline.id),
             pipeline_name: Some(pipeline.name.clone()),
+            connection_id: None,
+            sink_id: None,
+            policy_id: None,
             snapshot_id: None,
             policy_version_id: Uuid::new_v4(),
             status,
@@ -50227,6 +50379,8 @@ mod tests {
                                 } else {
                                     None
                                 },
+                                failure_origin: None,
+                                error_category: None,
                                 started_at: Some(started_at),
                                 finished_at: Some(finished_at),
                                 wave_index: None,
@@ -50242,6 +50396,9 @@ mod tests {
                     id: run_id,
                     pipeline_id: Some(pipeline.id),
                     pipeline_name: Some(pipeline.name.clone()),
+                    connection_id: None,
+                    sink_id: None,
+                    policy_id: None,
                     snapshot_id: None,
                     policy_version_id: Uuid::new_v4(),
                     status: if is_last {
@@ -50375,6 +50532,8 @@ mod tests {
                     write_manifest: None,
                     error_kind: None,
                     error_detail: None,
+                    failure_origin: None,
+                    error_category: None,
                     started_at: Some(now),
                     finished_at: Some(now),
                     wave_index: None,
@@ -50400,6 +50559,8 @@ mod tests {
                     write_manifest: None,
                     error_kind: None,
                     error_detail: None,
+                    failure_origin: None,
+                    error_category: None,
                     started_at: None,
                     finished_at: None,
                     wave_index: None,
@@ -50421,6 +50582,9 @@ mod tests {
                     id: rid,
                     pipeline_id: Some(pipeline.id),
                     pipeline_name: Some(pipeline.name.clone()),
+                    connection_id: None,
+                    sink_id: None,
+                    policy_id: None,
                     snapshot_id: None,
                     policy_version_id: Uuid::new_v4(),
                     status: RunStatus::Running,
@@ -51747,6 +51911,8 @@ mod tests {
                     error_kind: "transient".to_owned(),
                     error_detail: "connection reset".to_owned(),
                     retryable: true,
+                    failure_origin: None,
+                    error_category: None,
                     log_entries: Vec::new(),
                 },
                 t1,
@@ -52849,6 +53015,9 @@ mod tests {
             id,
             pipeline_id: Some(pipeline.id),
             pipeline_name: Some(pipeline.name.clone()),
+            connection_id: None,
+            sink_id: None,
+            policy_id: None,
             snapshot_id: None,
             policy_version_id,
             status,
@@ -52901,6 +53070,8 @@ mod tests {
             write_manifest: None,
             error_kind: error_kind.map(str::to_owned),
             error_detail: error_kind.map(|k| format!("synthetic {k}")),
+            failure_origin: None,
+            error_category: None,
             started_at: Some(base_ts),
             finished_at: Some(ts(5)),
             wave_index: None,
@@ -53373,6 +53544,8 @@ mod tests {
                         write_manifest: None,
                         error_kind: None,
                         error_detail: None,
+                        failure_origin: None,
+                        error_category: None,
                         started_at: Some(started_at),
                         finished_at: Some(finished_at),
                         wave_index: None,
@@ -53386,6 +53559,9 @@ mod tests {
                     id: run_id,
                     pipeline_id: Some(pipeline.id),
                     pipeline_name: Some(pipeline.name.clone()),
+                    connection_id: None,
+                    sink_id: None,
+                    policy_id: None,
                     snapshot_id: None,
                     policy_version_id,
                     status: RunStatus::Committed,

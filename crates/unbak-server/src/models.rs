@@ -5720,10 +5720,16 @@ pub struct RunPartition {
     pub checkpoint: Option<serde_json::Value>,
     /// Stored write manifest once completed.
     pub write_manifest: Option<PartitionWriteManifest>,
-    /// Error classification (`"data"`, `"transient"`, `"bug"`) on failure.
+    /// Error classification (`"data"`, `"transient"`, `"bug"`, `"auth"`, `"config"`, `"rate_limit"`, `"lease_lost"`) on failure.
     pub error_kind: Option<String>,
     /// Value-free error detail on failure.
     pub error_detail: Option<String>,
+    /// Structured failure origin (`"source"`, `"sink"`, `"policy"`, `"worker"`, or `"control_plane"`) on failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_origin: Option<String>,
+    /// Refined error category (`"auth"`, `"config"`, `"rate_limit"`, `"transient"`, `"data"`, `"lease_lost"`, or `"bug"`) on failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_category: Option<String>,
     /// UTC timestamp when a worker first leased this partition.
     #[serde(default)]
     pub started_at: Option<Timestamp>,
@@ -5761,6 +5767,15 @@ pub struct Run {
     /// Snapshotted pipeline name captured at run start so history stays readable after deletion.
     #[serde(default)]
     pub pipeline_name: Option<String>,
+    /// Source connection ID resolved from the parent pipeline for failure remediation links.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_id: Option<Uuid>,
+    /// Target sink ID resolved from the parent pipeline for failure remediation links.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sink_id: Option<Uuid>,
+    /// Policy ID resolved from the parent pipeline for failure remediation links.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_id: Option<Uuid>,
     /// Optional source snapshot ID.
     pub snapshot_id: Option<Uuid>,
     /// Approved policy version ID used for this run.
@@ -6215,12 +6230,18 @@ pub struct ReportedLineageEdge {
 pub struct FailPartitionRequest {
     /// Worker ID reporting the failure.
     pub worker_id: String,
-    /// Error classification (`"data"`, `"transient"`, or `"bug"`).
+    /// Error classification (`"data"`, `"transient"`, `"bug"`, `"auth"`, `"config"`, `"rate_limit"`, or `"lease_lost"`).
     pub error_kind: String,
     /// Value-free error detail.
     pub error_detail: String,
     /// Whether the failure is retryable (transient I/O/network error).
     pub retryable: bool,
+    /// Optional structured failure origin (`"source"`, `"sink"`, `"policy"`, `"worker"`, or `"control_plane"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_origin: Option<String>,
+    /// Optional refined error category (`"auth"`, `"config"`, `"rate_limit"`, `"transient"`, `"data"`, `"lease_lost"`, or `"bug"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_category: Option<String>,
     /// Optional bounded batch of structured, redacted execution logs to ingest before failing.
     #[serde(default)]
     pub log_entries: Vec<PushPartitionLogItem>,

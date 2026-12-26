@@ -11766,8 +11766,14 @@ export const handlers: HttpHandler[] = [
     const runs = filtered.slice(start, end).map((run) => {
       const partitionsTotal = run.partitions.length;
       const partitionsCompleted = run.partitions.filter((p) => p.status === 'completed').length;
+      const parent = run.pipeline_id
+        ? state.pipelines.find((p) => p.id === run.pipeline_id)
+        : undefined;
       return {
         ...run,
+        connection_id: run.connection_id ?? parent?.connection_id ?? null,
+        sink_id: run.sink_id ?? parent?.sink_id ?? null,
+        policy_id: run.policy_id ?? parent?.policy_id ?? null,
         partitions_total: partitionsTotal,
         partitions_completed: partitionsCompleted,
         partitions: includePartitions ? run.partitions : [],
@@ -11784,8 +11790,14 @@ export const handlers: HttpHandler[] = [
   route('get', '/runs/{id}', ({ params, caller }) => {
     requirePermission(caller, 'catalog:read');
     const run = findRun(params.id ?? '');
+    const parent = run.pipeline_id
+      ? state.pipelines.find((p) => p.id === run.pipeline_id)
+      : undefined;
     return {
       ...run,
+      connection_id: run.connection_id ?? parent?.connection_id ?? null,
+      sink_id: run.sink_id ?? parent?.sink_id ?? null,
+      policy_id: run.policy_id ?? parent?.policy_id ?? null,
       partitions_total: run.partitions.length,
       partitions_completed: run.partitions.filter((p) => p.status === 'completed').length,
     };
@@ -11857,6 +11869,8 @@ export const handlers: HttpHandler[] = [
       part.lease_owner = null;
       part.lease_expires_at = null;
       part.next_attempt_at = null;
+      part.failure_origin = null;
+      part.error_category = null;
       part.error_kind = null;
       part.error_detail = null;
       part.finished_at = null;

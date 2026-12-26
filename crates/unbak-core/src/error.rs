@@ -1,4 +1,7 @@
-//! Core error types and failure classification (`Data`, `Transient`, `Bug`).
+//! Core error types, failure classification (`Data`, `Transient`, `Bug`), and structured
+//! failure origin attribution (`Source`, `Sink`, `Policy`, `Worker`, `ControlPlane`).
+
+use std::fmt;
 
 use arrow_schema::ArrowError;
 use thiserror::Error;
@@ -16,6 +19,44 @@ pub enum ErrorKind {
     Transient,
     /// Broken internal invariant or contract violation.
     Bug,
+}
+
+/// Structured subsystem origin for a partition or pipeline failure.
+///
+/// Used by workers, the control plane, and the UI runs triage view to attribute failures to the
+/// responsible connector, policy, worker runtime, or control plane without inspecting raw logs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FailureOrigin {
+    /// Source connection, backup reader, or upstream database error.
+    Source,
+    /// Target sink staging, write, or commit error.
+    Sink,
+    /// Policy definition, projection, transform, or de-identification key error.
+    Policy,
+    /// Local worker runtime, memory budget, configuration, or task-join error.
+    Worker,
+    /// Control-plane HTTP, authentication, or partition lease error.
+    ControlPlane,
+}
+
+impl FailureOrigin {
+    /// Canonical lowercase wire label stored on `RunPartition.failure_origin`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Source => "source",
+            Self::Sink => "sink",
+            Self::Policy => "policy",
+            Self::Worker => "worker",
+            Self::ControlPlane => "control_plane",
+        }
+    }
+}
+
+impl fmt::Display for FailureOrigin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 /// Core error type shared across unbak traits and pipeline stages.
@@ -144,6 +185,59 @@ impl Error {
         matches!(self, Self::Transient { .. } | Self::Io(_))
     }
 
+    /// Infer the default [`FailureOrigin`] from this core error when stage context is not attached.
+    #[must_use]
+    pub fn failure_origin(&self) -> FailureOrigin {
+        match self {
+            Self::EmptyProjection { .. }
+            | Self::UnknownColumn { .. }
+            | Self::KeyNotFound { .. }
+            | Self::KeyProviderUnavailable => FailureOrigin::Policy,
+            Self::DuplicatePartition { .. } => FailureOrigin::Sink,
+            Self::InvalidInput { context, .. }
+            | Self::Transient { context, .. }
+            | Self::Arrow { context, .. } => origin_from_context(context),
+            Self::BudgetExceeded { .. }
+            | Self::BudgetClosed
+            | Self::Cancelled
+            | Self::Type(_)
+            | Self::Io(_)
+            | Self::Invariant { .. } => FailureOrigin::Worker,
+        }
+    }
+
+    /// Refined, value-free error category label suitable for partition triage (`"auth"`,
+    /// `"config"`, `"rate_limit"`, `"transient"`, `"data"`, or `"bug"`).
+    #[must_use]
+    pub fn category_label(&self) -> &'static str {
+        match self {
+            Self::KeyNotFound { .. } | Self::KeyProviderUnavailable => "config",
+            Self::Transient { detail, .. } => {
+                if detail_indicates_rate_limit(detail) {
+                    "rate_limit"
+                } else if detail_indicates_auth(detail) {
+                    "auth"
+                } else {
+                    "transient"
+                }
+            }
+            Self::InvalidInput { detail, .. } => {
+                if detail_indicates_auth(detail) {
+                    "auth"
+                } else if detail_indicates_config(detail) {
+                    "config"
+                } else {
+                    "data"
+                }
+            }
+            _ => match self.kind() {
+                ErrorKind::Data => "data",
+                ErrorKind::Transient => "transient",
+                ErrorKind::Bug => "bug",
+            },
+        }
+    }
+
     /// Construct a [`ErrorKind::Data`] error with a static context label and safe detail string.
     pub fn data(context: &'static str, detail: impl Into<String>) -> Self {
         Self::InvalidInput {
@@ -198,6 +292,58 @@ impl Error {
 
 /// Convenience result alias for `unbak-core`.
 pub type Result<T> = std::result::Result<T, Error>;
+
+fn origin_from_context(context: &str) -> FailureOrigin {
+    if context.starts_with("source")
+        || context.contains("postgres")
+        || context.contains("mssql")
+        || context.contains("bak")
+    {
+        FailureOrigin::Source
+    } else if context.starts_with("sink")
+        || context.contains("clickhouse")
+        || context.contains("iceberg")
+    {
+        FailureOrigin::Sink
+    } else if context.starts_with("policy")
+        || context.contains("deid")
+        || context.contains("transform")
+        || context.contains("key")
+    {
+        FailureOrigin::Policy
+    } else {
+        FailureOrigin::Worker
+    }
+}
+
+fn detail_indicates_rate_limit(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    lower.contains("429")
+        || lower.contains("rate limit")
+        || lower.contains("rate_limit")
+        || lower.contains("too many requests")
+        || lower.contains("throttl")
+}
+
+fn detail_indicates_auth(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    lower.contains("401")
+        || lower.contains("403")
+        || lower.contains("unauthorized")
+        || lower.contains("forbidden")
+        || lower.contains("authentication")
+        || lower.contains("credential")
+        || lower.contains("permission denied")
+        || lower.contains("access denied")
+}
+
+fn detail_indicates_config(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    lower.contains("invalid config")
+        || lower.contains("invalid configuration")
+        || lower.contains("misconfigur")
+        || lower.contains("missing config")
+}
 
 #[cfg(test)]
 mod tests {
@@ -334,5 +480,39 @@ mod tests {
             assert_eq!(bug_err.kind(), ErrorKind::Bug);
             assert!(!bug_err.is_retryable());
         }
+    }
+
+    #[test]
+    fn failure_origin_and_category_label_classify_core_errors() {
+        assert_eq!(FailureOrigin::Source.as_str(), "source");
+        assert_eq!(FailureOrigin::Sink.as_str(), "sink");
+        assert_eq!(FailureOrigin::Policy.as_str(), "policy");
+        assert_eq!(FailureOrigin::Worker.as_str(), "worker");
+        assert_eq!(FailureOrigin::ControlPlane.as_str(), "control_plane");
+        assert_eq!(FailureOrigin::ControlPlane.to_string(), "control_plane");
+
+        let key_err = Error::KeyNotFound {
+            key_id: "kms/prod-key".to_owned(),
+        };
+        assert_eq!(key_err.failure_origin(), FailureOrigin::Policy);
+        assert_eq!(key_err.category_label(), "config");
+
+        let rate_err = Error::transient("sink_clickhouse", "HTTP 429 too many requests");
+        assert_eq!(rate_err.failure_origin(), FailureOrigin::Sink);
+        assert_eq!(rate_err.category_label(), "rate_limit");
+
+        let auth_err = Error::data("source_postgres", "authentication failed (HTTP 401)");
+        assert_eq!(auth_err.failure_origin(), FailureOrigin::Source);
+        assert_eq!(auth_err.category_label(), "auth");
+
+        let cfg_err = Error::data("sink_iceberg", "invalid configuration for warehouse");
+        assert_eq!(cfg_err.failure_origin(), FailureOrigin::Sink);
+        assert_eq!(cfg_err.category_label(), "config");
+
+        let dup_err = Error::DuplicatePartition {
+            partition_id: "p01".to_owned(),
+        };
+        assert_eq!(dup_err.failure_origin(), FailureOrigin::Sink);
+        assert_eq!(dup_err.category_label(), "data");
     }
 }
