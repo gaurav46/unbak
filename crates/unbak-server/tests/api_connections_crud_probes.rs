@@ -4022,3 +4022,168 @@ async fn primary_secret_id_rejects_tls_client_cert_and_ssh_tunnel_credential() {
             .contains("tls_client_secret_id")
     );
 }
+
+#[tokio::test]
+async fn concurrent_probes_filter_unrelated_broadcast_wakeups() {
+    const CONCURRENCY: usize = 8;
+    let h = setup_with(|s| {
+        s.with_probe_concurrency_limit(CONCURRENCY)
+            .with_probe_long_poll_timeout(std::time::Duration::from_secs(10))
+    })
+    .await;
+
+    let mut event_rx = h.events.subscribe();
+
+    let mut pending_probes = tokio::task::JoinSet::new();
+    for idx in 0..CONCURRENCY {
+        let app = h.app.clone();
+        let token = h.operator_token.clone();
+        pending_probes.spawn(async move {
+            send_json(
+                &app,
+                Method::POST,
+                "/api/connections/test",
+                Some(&token),
+                Some(json!({
+                    "kind": "mssql-bak",
+                    "config": {"uri": format!("s3://synthetic-bucket/probe-{idx}/")}
+                })),
+            )
+            .await
+        });
+    }
+
+    // Deterministically wait for all W probe jobs to be enqueued. Because `emit_event` and
+    // the initial `get_probe_job` read both complete synchronously before the handler parks on
+    // `notify_rx.recv().await`, receiving all W events guarantees every handler is waiting.
+    let mut enqueued_count = 0usize;
+    while enqueued_count < CONCURRENCY {
+        let ev = tokio::time::timeout(std::time::Duration::from_secs(5), event_rx.recv())
+            .await
+            .expect("probe enqueue event timeout")
+            .expect("event stream open");
+        if ev.event.kind == RealtimeEventKind::ProbeJobUpdated {
+            enqueued_count += 1;
+        }
+    }
+
+    // Lease all W probe jobs before completing/failing any of them so all W handlers
+    // are concurrently long-polling on `AppState.probe_notify`.
+    let mut leased_jobs = Vec::with_capacity(CONCURRENCY);
+    for idx in 0..CONCURRENCY {
+        let leased = h
+            .store
+            .lease_next_probe_job(
+                unbak_server::models::LeaseProbeJobRequest {
+                    worker_id: format!("worker-probe-{idx}"),
+                    lease_ttl_secs: Some(60),
+                },
+                jiff::Timestamp::now(),
+            )
+            .await
+            .expect("lease probe job")
+            .expect("expected pending probe job");
+        leased_jobs.push((idx, leased));
+    }
+
+    let read_locks_before_completions = h.store.inner_read_lock_count();
+    let mut completed_by_id = std::collections::HashMap::with_capacity(CONCURRENCY);
+
+    // Complete/fail each job in sequence and await its matching long-poll response before
+    // moving to the next job.
+    for (idx, leased) in &leased_jobs {
+        let worker_id = format!("worker-probe-{idx}");
+        let job_id = leased.job.id;
+        if idx % 2 == 0 {
+            let steps = vec![unbak_server::models::ProbeStepResult {
+                name: "Worker verification".to_owned(),
+                status: ProbeStepStatus::Pass,
+                message: format!("Synthetic probe {idx} passed"),
+                latency_ms: Some(10),
+                hint: None,
+            }];
+            let (code, body) = send_json(
+                &h.app,
+                Method::POST,
+                &format!("/api/worker/probes/{job_id}/complete"),
+                Some(&h.operator_token),
+                Some(json!({
+                    "worker_id": worker_id,
+                    "steps": steps,
+                    "total_latency_ms": 15
+                })),
+            )
+            .await;
+            assert_eq!(code, StatusCode::OK, "complete probe failed: {body}");
+        } else {
+            let steps = leased.job.steps.clone();
+            let (code, body) = send_json(
+                &h.app,
+                Method::POST,
+                &format!("/api/worker/probes/{job_id}/fail"),
+                Some(&h.operator_token),
+                Some(json!({
+                    "worker_id": worker_id,
+                    "error_detail": format!("Synthetic probe {idx} failed"),
+                    "steps": steps,
+                    "total_latency_ms": 12
+                })),
+            )
+            .await;
+            assert_eq!(code, StatusCode::OK, "fail probe failed: {body}");
+        }
+
+        let (code, body) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            pending_probes.join_next(),
+        )
+        .await
+        .expect("probe response timeout")
+        .expect("expected pending probe task")
+        .expect("probe task join");
+        assert_eq!(code, StatusCode::OK, "probe request failed: {body}");
+        let resp: ConnectionTestResponse =
+            serde_json::from_value(body).expect("parse ConnectionTestResponse");
+        let resp_job_id = resp.job_id.expect("probe response missing job_id");
+        completed_by_id.insert(resp_job_id, resp);
+    }
+
+    let completion_read_locks = h.store.inner_read_lock_count() - read_locks_before_completions;
+
+    assert_eq!(completed_by_id.len(), CONCURRENCY);
+    for (idx, leased) in &leased_jobs {
+        let resp = completed_by_id
+            .get(&leased.job.id)
+            .expect("missing response for leased job");
+        let expected_worker = format!("worker-probe-{idx}");
+        assert_eq!(resp.worker_id.as_deref(), Some(expected_worker.as_str()));
+        if idx % 2 == 0 {
+            assert!(resp.ok, "expected even probe {idx} to succeed");
+            assert_eq!(resp.status, ProbeStepStatus::Pass);
+            assert!(
+                resp.steps
+                    .iter()
+                    .any(|s| s.message == format!("Synthetic probe {idx} passed"))
+            );
+        } else {
+            assert!(!resp.ok, "expected odd probe {idx} to fail");
+            assert_eq!(resp.status, ProbeStepStatus::Fatal);
+            assert!(
+                resp.steps
+                    .iter()
+                    .any(|s| s.message.contains(&format!("Synthetic probe {idx} failed")))
+            );
+        }
+    }
+
+    // Linear O(W) read locks during completion: W auth reads on complete/fail + W matching
+    // `get_probe_job` reads = 2 * W (16 for W = 8). Without unrelated-ID filtering, all
+    // remaining waiters re-read the store on every broadcast (W + W*(W+1)/2 = 44 for W = 8).
+    assert_eq!(
+        completion_read_locks,
+        2 * CONCURRENCY,
+        "expected linear O(W) read locks ({}) during concurrent probe completions, got {}",
+        2 * CONCURRENCY,
+        completion_read_locks,
+    );
+}

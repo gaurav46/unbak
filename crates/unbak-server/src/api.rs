@@ -2146,7 +2146,7 @@ async fn dispatch_and_wait_probe(
 
     let deadline = tokio::time::Instant::now() + state.probe_long_poll_timeout;
     let mut latest_job: Option<ProbeJob> = None;
-    loop {
+    'poll: loop {
         if let Ok(current) = state.store.get_probe_job(job_id).await {
             if matches!(
                 current.status,
@@ -2158,16 +2158,18 @@ async fn dispatch_and_wait_probe(
             latest_job = Some(current);
         }
 
-        let now = tokio::time::Instant::now();
-        if now >= deadline {
-            break;
-        }
-        let remaining = deadline.saturating_duration_since(now);
-        match tokio::time::timeout(remaining, notify_rx.recv()).await {
-            Ok(Ok(notified_id)) if notified_id == job_id => continue,
-            Ok(Ok(_)) => continue,
-            Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
-            Ok(Err(broadcast::error::RecvError::Closed)) | Err(_) => break,
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break 'poll;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            match tokio::time::timeout(remaining, notify_rx.recv()).await {
+                Ok(Ok(notified_id)) if notified_id == job_id => break,
+                Ok(Ok(_)) => continue,
+                Ok(Err(broadcast::error::RecvError::Lagged(_))) => break,
+                Ok(Err(broadcast::error::RecvError::Closed)) | Err(_) => break 'poll,
+            }
         }
     }
 
