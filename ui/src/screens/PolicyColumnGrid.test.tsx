@@ -556,3 +556,186 @@ describe('PolicyColumnGrid lower-env height memoization and scroll scaling', () 
     expect(row0ForbiddenAgain.style.height).toBe('84px');
   });
 });
+
+describe('PolicyColumnGrid keyNameColumn query status states', () => {
+  const baseRows: PolicyColumnGridRow[] = [
+    {
+      rowKey: 'dbo.Patients\0mrn',
+      tableKey: 'dbo.Patients',
+      name: 'mrn',
+      ariaLabelName: 'dbo.Patients.mrn',
+      catalogLabel: 'phi.direct',
+      rule: {
+        column: 'mrn',
+        action: 'tokenize',
+        classification: 'phi.direct',
+        key_name: 'patient-token-key',
+      },
+      tableIncluded: true,
+      selected: false,
+      isPreviewing: false,
+      isConfiguring: false,
+    },
+    {
+      rowKey: 'dbo.Patients\0ssn',
+      tableKey: 'dbo.Patients',
+      name: 'ssn',
+      ariaLabelName: 'dbo.Patients.ssn',
+      catalogLabel: 'phi.direct',
+      rule: {
+        column: 'ssn',
+        action: 'tokenize',
+        classification: 'phi.direct',
+        key_name: null,
+      },
+      tableIncluded: true,
+      selected: false,
+      isPreviewing: false,
+      isConfiguring: false,
+    },
+    {
+      rowKey: 'dbo.Patients\0legacy_id',
+      tableKey: 'dbo.Patients',
+      name: 'legacy_id',
+      ariaLabelName: 'dbo.Patients.legacy_id',
+      catalogLabel: 'phi.direct',
+      rule: {
+        column: 'legacy_id',
+        action: 'tokenize',
+        classification: 'phi.direct',
+        key_name: 'legacy-missing-key',
+      },
+      tableIncluded: true,
+      selected: false,
+      isPreviewing: false,
+      isConfiguring: false,
+    },
+  ];
+
+  function renderKeyGrid(
+    keyNameColumn: Parameters<typeof PolicyColumnGrid>[0]['keyNameColumn'],
+    onPatchColumn = vi.fn(),
+  ) {
+    render(
+      <div>
+        <h2 id="keys-grid-heading">All Columns</h2>
+        <PolicyColumnGrid
+          scrollContainerTestId="keys-column-grid"
+          scrollContainerAriaLabel="Columns with keys"
+          scrollContainerClassName="h-[320px]"
+          tableAriaLabelledBy="keys-grid-heading"
+          rowCount={baseRows.length}
+          estimateRowHeight={50}
+          initialRect={{ width: 1120, height: 320 }}
+          getRow={(index) => baseRows[index]}
+          allVisibleSelected={false}
+          someVisibleSelected={false}
+          onToggleSelectAllVisible={() => {}}
+          editable
+          environment="lower-env"
+          canPreview={false}
+          presetsById={new Map()}
+          tableColumn={{ onSelectTable: () => {} }}
+          keyNameColumn={keyNameColumn}
+          onToggleSelectRow={() => {}}
+          onSetColumn={() => {}}
+          onPatchColumn={onPatchColumn}
+        />
+      </div>,
+    );
+    return { onPatchColumn };
+  }
+
+  it('shows grid-level loading banner and disabled selects without (unregistered) while keys are loading', () => {
+    renderKeyGrid({
+      canReadKeys: true,
+      tokenizationKeys: [],
+      keysQueryStatus: { isLoading: true, error: null, isFetching: true, onRetry: vi.fn() },
+    });
+
+    expect(screen.getByTestId('policy-column-grid-keys-loading')).toHaveTextContent(
+      'Loading tokenization keys…',
+    );
+    expect(screen.queryByTestId('policy-column-grid-keys-error')).not.toBeInTheDocument();
+
+    const mrnSelect = screen.getByLabelText('Key name for dbo.Patients.mrn');
+    expect(mrnSelect.tagName).toBe('SELECT');
+    expect(mrnSelect).toBeDisabled();
+    expect(mrnSelect).toHaveValue('patient-token-key');
+    expect(mrnSelect).not.toHaveTextContent(/\(unregistered\)/i);
+
+    const ssnSelect = screen.getByLabelText('Key name for dbo.Patients.ssn');
+    expect(ssnSelect.tagName).toBe('SELECT');
+    expect(ssnSelect).toBeDisabled();
+    expect(within(ssnSelect).getByRole('option', { name: 'Loading keys…' })).toBeInTheDocument();
+  });
+
+  it('shows compact warning error banner with Retry and editable text inputs without (unregistered) on keys error', async () => {
+    const user = userEvent.setup();
+    const onRetry = vi.fn();
+    const { onPatchColumn } = renderKeyGrid({
+      canReadKeys: true,
+      tokenizationKeys: [],
+      keysQueryStatus: {
+        isLoading: false,
+        error: new Error('Network timeout while fetching keys'),
+        isFetching: false,
+        onRetry,
+      },
+    });
+
+    const banner = screen.getByTestId('policy-column-grid-keys-error');
+    expect(banner).toHaveAttribute('role', 'alert');
+    expect(banner).toHaveTextContent('Could not load tokenization keys');
+    expect(banner).toHaveTextContent('Network timeout while fetching keys');
+
+    await user.click(within(banner).getByRole('button', { name: /retry/i }));
+    expect(onRetry).toHaveBeenCalledTimes(1);
+
+    const mrnInput = screen.getByLabelText('Key name for dbo.Patients.mrn');
+    expect(mrnInput.tagName).toBe('INPUT');
+    expect(mrnInput).toBeEnabled();
+    expect(mrnInput).toHaveValue('patient-token-key');
+    expect(screen.queryByText(/\(unregistered\)/i)).not.toBeInTheDocument();
+
+    fireEvent.change(mrnInput, { target: { value: 'custom-manual-key' } });
+    expect(onPatchColumn).toHaveBeenCalledWith('dbo.Patients', 'mrn', {
+      key_name: 'custom-manual-key',
+    });
+  });
+
+  it('shows registered versions and (unregistered) only after keys succeed', () => {
+    renderKeyGrid({
+      canReadKeys: true,
+      tokenizationKeys: [
+        {
+          id: 'k-1',
+          name: 'patient-token-key',
+          purpose: 'tokenization',
+          version: 2,
+          algorithm: 'hmac-sha256',
+          kek_id: 'kek-1',
+          used_by: [],
+          created_at: '2026-01-01T00:00:00Z',
+        },
+      ],
+      keysQueryStatus: { isLoading: false, error: null, isFetching: false, onRetry: vi.fn() },
+    });
+
+    expect(screen.queryByTestId('policy-column-grid-keys-loading')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('policy-column-grid-keys-error')).not.toBeInTheDocument();
+
+    const mrnSelect = screen.getByLabelText('Key name for dbo.Patients.mrn');
+    expect(mrnSelect.tagName).toBe('SELECT');
+    expect(mrnSelect).toBeEnabled();
+    expect(
+      within(mrnSelect).getByRole('option', { name: 'patient-token-key (v2)' }),
+    ).toBeInTheDocument();
+    expect(within(mrnSelect).queryByText(/\(unregistered\)/i)).not.toBeInTheDocument();
+
+    const legacySelect = screen.getByLabelText('Key name for dbo.Patients.legacy_id');
+    expect(
+      within(legacySelect).getByRole('option', { name: 'legacy-missing-key (unregistered)' }),
+    ).toBeInTheDocument();
+  });
+});
