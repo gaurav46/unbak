@@ -146,11 +146,12 @@ server:
       mountPath: "/run/secrets/unbak/bootstrap-worker/password"
       defaultMode: 288
 
-  # Built from the in-repo distroless Dockerfile (`--target unbak-server`,
-  # verified in .github/workflows/ci.yml) and published to GHCR on `v*` tags by
-  # .github/workflows/release.yml. Until a v0.1.0 release tag is published,
-  # build locally (`docker build --target unbak-server`), push to your registry,
-  # and override `server.image` (or `global.imageRegistry`).
+  # Packaged from pre-built Linux binaries via `Dockerfile.release` and
+  # published to GHCR on `v*` tags by .github/workflows/release.yml (PR checks
+  # in .github/workflows/ci.yml validate the multi-stage `Dockerfile` target
+  # `unbak-server`). Until a v0.1.0 release tag is published, build locally from
+  # the multi-stage `Dockerfile` (`docker build --target unbak-server`), push to
+  # your registry, and override `server.image` (or `global.imageRegistry`).
   image:
     repository: ghcr.io/gaurav46/unbak-server
     pullPolicy: IfNotPresent
@@ -170,6 +171,11 @@ server:
   # Optional explicit allowed CORS origins passed as repeatable --cors-origin
   # flags to unbak-server (empty = same-origin only).
   corsOrigins: []
+
+  # Optional explicit public console origin (e.g. "https://console.example.com")
+  # passed to unbak-server as --public-url=<publicUrl> for absolute links in
+  # invitation and password-reset emails (empty = fall back to HTTP Origin header).
+  publicUrl: ""
 
   service:
     type: ClusterIP
@@ -265,11 +271,12 @@ worker:
   # Used only when autoscaling.enabled is false.
   replicaCount: 2
 
-  # Built from the in-repo distroless Dockerfile (`--target unbak-worker`,
-  # verified in .github/workflows/ci.yml) and published to GHCR on `v*` tags by
-  # .github/workflows/release.yml. Until a v0.1.0 release tag is published,
-  # build locally (`docker build --target unbak-worker`), push to your registry,
-  # and override `worker.image` (or `global.imageRegistry`).
+  # Packaged from pre-built Linux binaries via `Dockerfile.release` and
+  # published to GHCR on `v*` tags by .github/workflows/release.yml (PR checks
+  # in .github/workflows/ci.yml validate the multi-stage `Dockerfile` target
+  # `unbak-worker`). Until a v0.1.0 release tag is published, build locally from
+  # the multi-stage `Dockerfile` (`docker build --target unbak-worker`), push to
+  # your registry, and override `worker.image` (or `global.imageRegistry`).
   image:
     repository: ghcr.io/gaurav46/unbak-worker
     pullPolicy: IfNotPresent

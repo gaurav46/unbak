@@ -52,12 +52,22 @@ class PruneMainCachesTest(unittest.TestCase):
             datetime(2026, 12, 23, 22, 41, 5, 123456, tzinfo=timezone.utc),
         )
 
-    def test_retains_newest_two_rust_workspace_and_codeql_entries(self) -> None:
+    def test_retains_newest_two_rust_workspace_fuzz_and_codeql_entries(self) -> None:
         raw = [
             _make_cache(1, "v0-rust-rust-workspace-Linux-1", "2026-12-23T10:00:00Z"),
             _make_cache(2, "v0-rust-rust-workspace-Linux-2", "2026-12-23T12:00:00Z"),
             _make_cache(3, "v0-rust-rust-workspace-Linux-3", "2026-12-23T14:00:00Z"),
             _make_cache(4, "v0-rust-rust-workspace-Linux-4", "2026-12-23T16:00:00Z"),
+            _make_cache(5, "v0-rust-fuzz-Linux-x64-1111-95f5ad01", "2026-12-22T10:00:00Z"),
+            _make_cache(6, "v0-rust-fuzz-Linux-x64-2222-95f5ad01", "2026-12-23T10:00:00Z"),
+            _make_cache(7, "v0-rust-fuzz-Linux-x64-bcb5d9ff-95f5ad01", "2026-12-24T10:00:00Z"),
+            _make_cache(8, "v0-rust-fuzz-Linux-x64-82f2988b-95f5ad01", "2026-12-25T10:00:00Z"),
+            _make_cache(
+                9,
+                "v0-rust-fuzz-Linux-x64-pr-entry",
+                "2026-12-20T01:00:00Z",
+                ref="refs/pull/42/merge",
+            ),
             _make_cache(10, "codeql-overlay-base-database-js-1", "2026-12-23T11:00:00Z"),
             _make_cache(11, "codeql-overlay-base-database-js-2", "2026-12-23T13:00:00Z"),
             _make_cache(12, "codeql-overlay-base-database-js-3", "2026-12-23T15:00:00Z"),
@@ -67,8 +77,8 @@ class PruneMainCachesTest(unittest.TestCase):
 
         kept_ids = {e.id for e in plan.keep}
         deleted_ids = {e.id for e in plan.delete}
-        self.assertEqual(kept_ids, {3, 4, 11, 12})
-        self.assertEqual(deleted_ids, {1, 2, 10})
+        self.assertEqual(kept_ids, {3, 4, 7, 8, 9, 11, 12})
+        self.assertEqual(deleted_ids, {1, 2, 5, 6, 10})
 
     def test_buildkit_index_and_recent_blobs_preserved_while_stale_deleted(self) -> None:
         cutoff = prune_main_caches.parse_iso_timestamp("2026-12-23T20:00:00Z")
@@ -149,20 +159,26 @@ class PruneMainCachesTest(unittest.TestCase):
         self.assertEqual(plan_no_cutoff.delete, [])
         self.assertTrue(plan_no_cutoff.skipped_reasons)
 
-    def test_protects_nightly_playwright_node_fuzz_testdata_and_other_refs(self) -> None:
+    def test_protects_nightly_playwright_node_testdata_unmanaged_and_other_refs(self) -> None:
         cutoff = prune_main_caches.parse_iso_timestamp("2026-12-23T20:00:00Z")
         raw = [
             _make_cache(1, "v0-rust-integration-full-Linux-x86_64-aaa", "2026-12-22T03:30:00Z"),
             _make_cache(2, "v0-rust-nightly-Linux-bbb", "2026-12-22T04:00:00Z"),
             _make_cache(3, "Linux-playwright-chromium-1.52.0", "2026-12-20T01:00:00Z"),
             _make_cache(4, "node-cache-Linux-npm-abc123", "2026-12-20T01:00:00Z"),
-            _make_cache(5, "v0-rust-fuzz-decode_bak-Linux-xyz", "2026-12-20T01:00:00Z"),
+            # Unmanaged keys remain untouched even if they mention fuzz.
             _make_cache(6, "rust-fuzz-target-xyz", "2026-12-20T01:00:00Z"),
             _make_cache(7, "Linux-unbak-testdata-p0-deadbeef", "2026-12-20T01:00:00Z"),
-            # Even if a key looks like rust-workspace, a non-main ref is never deleted.
+            # Even if a key looks like rust-workspace or rust-fuzz, a non-main ref is never deleted.
             _make_cache(
                 8,
                 "v0-rust-rust-workspace-Linux-pr",
+                "2026-12-20T01:00:00Z",
+                ref="refs/pull/42/merge",
+            ),
+            _make_cache(
+                10,
+                "v0-rust-fuzz-Linux-x64-pr",
                 "2026-12-20T01:00:00Z",
                 ref="refs/pull/42/merge",
             ),
@@ -176,7 +192,7 @@ class PruneMainCachesTest(unittest.TestCase):
         entries = prune_main_caches.parse_cache_entries(raw)
         plan = prune_main_caches.plan_prune(entries, buildkit_cutoff=cutoff)
 
-        self.assertEqual({e.id for e in plan.keep}, {1, 2, 3, 4, 5, 6, 7, 8, 9})
+        self.assertEqual({e.id for e in plan.keep}, {1, 2, 3, 4, 6, 7, 8, 9, 10})
         self.assertEqual(plan.delete, [])
 
     def test_dry_run_issues_zero_delete_requests(self) -> None:
@@ -187,11 +203,15 @@ class PruneMainCachesTest(unittest.TestCase):
             self.assertEqual(timeout, prune_main_caches.REQUEST_TIMEOUT_SECONDS)
             if "/actions/caches?" in url:
                 return {
-                    "total_count": 3,
+                    "total_count": 7,
                     "actions_caches": [
                         _make_cache(1, "v0-rust-rust-workspace-1", "2026-12-23T10:00:00Z"),
                         _make_cache(2, "v0-rust-rust-workspace-2", "2026-12-23T11:00:00Z"),
                         _make_cache(3, "v0-rust-rust-workspace-3", "2026-12-23T12:00:00Z"),
+                        _make_cache(4, "v0-rust-fuzz-Linux-x64-1", "2026-12-22T10:00:00Z"),
+                        _make_cache(5, "v0-rust-fuzz-Linux-x64-2", "2026-12-23T10:00:00Z"),
+                        _make_cache(6, "v0-rust-fuzz-Linux-x64-3", "2026-12-24T10:00:00Z"),
+                        _make_cache(7, "v0-rust-fuzz-Linux-x64-4", "2026-12-25T10:00:00Z"),
                     ],
                 }
             raise AssertionError(f"unexpected GET {url}")
@@ -200,17 +220,25 @@ class PruneMainCachesTest(unittest.TestCase):
             delete_calls.append(url)
             return 204
 
-        rc = prune_main_caches.main(
-            ["--dry-run"],
-            env={
-                "GITHUB_REPOSITORY": "gaurav46/unbak",
-                "GITHUB_TOKEN": "tok",
-            },
-            fetcher=fake_fetch,
-            deleter=fake_delete,
-        )
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            rc = prune_main_caches.main(
+                ["--dry-run"],
+                env={
+                    "GITHUB_REPOSITORY": "gaurav46/unbak",
+                    "GITHUB_TOKEN": "tok",
+                },
+                fetcher=fake_fetch,
+                deleter=fake_delete,
+            )
+        output = stdout.getvalue()
         self.assertEqual(rc, 0)
         self.assertEqual(delete_calls, [])
+        self.assertIn("would delete: id=1 key=v0-rust-rust-workspace-1", output)
+        self.assertIn("would delete: id=4 key=v0-rust-fuzz-Linux-x64-1", output)
+        self.assertIn("would delete: id=5 key=v0-rust-fuzz-Linux-x64-2", output)
+        self.assertNotIn("would delete: id=6", output)
+        self.assertNotIn("would delete: id=7", output)
 
     def test_end_to_end_resolves_buildkit_cutoff_and_deletes_superseded(self) -> None:
         delete_calls: list[str] = []

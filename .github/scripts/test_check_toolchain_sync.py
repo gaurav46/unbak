@@ -30,7 +30,11 @@ def _write_repo_fixture(
     compose_rustup_toolchain: str = "1.100.0",
     compose_env_as_list: bool = False,
     ci_toolchain: str | None = "1.100.0",
+    ci_fuzz_toolchain: str = "nightly-2026-12-24",
+    ci_fuzz_cargo_toolchain: str = "nightly-2026-12-24",
     nightly_toolchain: str = "1.100.0",
+    nightly_fuzz_toolchain: str = "nightly-2026-12-24",
+    nightly_fuzz_cargo_toolchain: str = "nightly-2026-12-24",
     release_toolchain: str = "1.100.0",
     release_zig_version: str | None = "0.17.0",
     include_zig_step: bool = True,
@@ -117,7 +121,9 @@ def _write_repo_fixture(
         "    steps:\n"
         "      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31\n"
         "        with:\n"
-        "          toolchain: nightly\n",
+        f"          toolchain: {ci_fuzz_toolchain}\n"
+        "      - name: Run fuzz target\n"
+        f"        run: cargo +{ci_fuzz_cargo_toolchain} fuzz run mssql_container -- -max_total_time=60\n",
         encoding="utf-8",
     )
     (wf_dir / "nightly.yml").write_text(
@@ -132,7 +138,9 @@ def _write_repo_fixture(
         "    steps:\n"
         "      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31\n"
         "        with:\n"
-        "          toolchain: nightly-2026-01-01\n",
+        f"          toolchain: {nightly_fuzz_toolchain}\n"
+        "      - name: Run fuzz target\n"
+        f"        run: cargo +{nightly_fuzz_cargo_toolchain} fuzz run mssql_container -- -max_total_time=600\n",
         encoding="utf-8",
     )
     zig_step_block = ""
@@ -260,6 +268,81 @@ class CheckToolchainSyncTest(unittest.TestCase):
                 any("ci.yml" in e and "missing pinned" in e for e in errors),
                 msg=f"unexpected errors: {errors}",
             )
+
+    def test_workflow_bare_nightly_pin_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_repo_fixture(root, ci_fuzz_toolchain="nightly")
+            _, _, _, errors = check_toolchain_sync.check_toolchain_sync(root)
+            self.assertTrue(
+                any("ci.yml" in e and "nightly-YYYY-MM-DD" in e and "'nightly'" in e for e in errors),
+                msg=f"unexpected errors: {errors}",
+            )
+
+    def test_workflow_malformed_nightly_date_fails(self) -> None:
+        for bad_nightly in (
+            "nightly-2026-1-1",
+            "nightly-latest",
+            "nightly-2026-02-30",
+            "nightly-2026-13-01",
+            "nightly-2026-12-24-x86_64",
+        ):
+            with self.subTest(bad_nightly=bad_nightly):
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    _write_repo_fixture(root, ci_fuzz_toolchain=bad_nightly)
+                    _, _, _, errors = check_toolchain_sync.check_toolchain_sync(root)
+                    self.assertTrue(
+                        any("ci.yml" in e and bad_nightly in e for e in errors),
+                        msg=f"unexpected errors: {errors}",
+                    )
+
+    def test_workflow_cross_workflow_nightly_drift_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_repo_fixture(
+                root,
+                ci_fuzz_toolchain="nightly-2026-12-24",
+                ci_fuzz_cargo_toolchain="nightly-2026-12-24",
+                nightly_fuzz_toolchain="nightly-2026-12-25",
+                nightly_fuzz_cargo_toolchain="nightly-2026-12-25",
+            )
+            _, _, _, errors = check_toolchain_sync.check_toolchain_sync(root)
+            self.assertTrue(
+                any(
+                    "drifted across workflows" in e
+                    and "nightly-2026-12-24" in e
+                    and "nightly-2026-12-25" in e
+                    for e in errors
+                ),
+                msg=f"unexpected errors: {errors}",
+            )
+
+    def test_workflow_bare_or_mismatched_cargo_nightly_invocation_fails(self) -> None:
+        with self.subTest(case="bare_cargo_nightly"):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                _write_repo_fixture(root, ci_fuzz_cargo_toolchain="nightly")
+                _, _, _, errors = check_toolchain_sync.check_toolchain_sync(root)
+                self.assertTrue(
+                    any("ci.yml" in e and "cargo +nightly" in e for e in errors),
+                    msg=f"unexpected errors: {errors}",
+                )
+
+        with self.subTest(case="mismatched_cargo_nightly_date"):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                _write_repo_fixture(root, nightly_fuzz_cargo_toolchain="nightly-2026-12-23")
+                _, _, _, errors = check_toolchain_sync.check_toolchain_sync(root)
+                self.assertTrue(
+                    any(
+                        "nightly.yml" in e
+                        and "cargo +nightly-2026-12-23" in e
+                        and "nightly-2026-12-24" in e
+                        for e in errors
+                    ),
+                    msg=f"unexpected errors: {errors}",
+                )
 
     def test_workflow_without_zig_step_passes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

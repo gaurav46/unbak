@@ -16,8 +16,8 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 use crate::composite_string::RowTransformCtx;
 use crate::error::Result;
 use crate::semi_structured::{
-    CompiledLeafRule, TraversalBudget, XmlElement, XmlNode, element_matches_predicate,
-    mutate_json_leaf, mutate_xml_attributes, mutate_xml_element_leaf,
+    CompiledLeafRule, LeafMutation, TraversalBudget, XmlElement, XmlNode,
+    element_matches_predicate, mutate_json_leaf, mutate_xml_attributes, mutate_xml_element_leaf,
 };
 
 const SMALL_TRANSITION_LIMIT: usize = 8;
@@ -476,12 +476,15 @@ fn get_or_add_json_wildcard(states: &mut Vec<JsonTrieState>, cur: u32) -> u32 {
 // Single-pass JSON automaton execution
 // ---------------------------------------------------------------------------
 
+/// Apply all compiled JSON epochs to `doc`. Returns `Ok(true)` if any node was mutated,
+/// nulled, or removed.
 pub(crate) fn apply_json_plan<'a>(
     doc: &mut Value,
     plan: &'a CompiledJsonPlan,
     ctx: &mut RowTransformCtx<'a, '_>,
     budget: &mut TraversalBudget,
-) -> Result<()> {
+) -> Result<bool> {
+    let mut modified = false;
     for epoch in &plan.epochs {
         ctx.scratch.path_automaton.active_states.clear();
         ctx.scratch
@@ -495,9 +498,11 @@ pub(crate) fn apply_json_plan<'a>(
             });
         }
         let end = ctx.scratch.path_automaton.active_states.len();
-        visit_json_children(doc, epoch, &plan.rules, 0, end, ctx, budget)?;
+        if visit_json_children(doc, epoch, &plan.rules, 0, end, ctx, budget)? {
+            modified = true;
+        }
     }
-    Ok(())
+    Ok(modified)
 }
 
 fn push_json_next(states: &[JsonTrieState], out: &mut Vec<ActiveState>, next: u32, mult: usize) {
@@ -515,20 +520,15 @@ fn visit_json_children<'a>(
     end: usize,
     ctx: &mut RowTransformCtx<'a, '_>,
     budget: &mut TraversalBudget,
-) -> Result<()> {
+) -> Result<bool> {
     let active_mult = sum_active_mult(&ctx.scratch.path_automaton.active_states[start..end]);
     budget.consume_steps(1_usize.saturating_add(active_mult), ctx.column)?;
 
     match node {
-        Value::Object(map) => {
-            visit_json_object(map, epoch, rules, start, end, ctx, budget)?;
-        }
-        Value::Array(arr) => {
-            visit_json_array(arr, epoch, rules, start, end, ctx, budget)?;
-        }
-        _ => {}
+        Value::Object(map) => visit_json_object(map, epoch, rules, start, end, ctx, budget),
+        Value::Array(arr) => visit_json_array(arr, epoch, rules, start, end, ctx, budget),
+        _ => Ok(false),
     }
-    Ok(())
 }
 
 fn has_json_wildcard_or_recursive(epoch: &CompiledJsonEpoch, active: &[ActiveState]) -> bool {
@@ -546,9 +546,9 @@ fn visit_json_object<'a>(
     end: usize,
     ctx: &mut RowTransformCtx<'a, '_>,
     budget: &mut TraversalBudget,
-) -> Result<()> {
+) -> Result<bool> {
     if map.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
 
     let removed_base = ctx.scratch.path_automaton.json_removed_keys.len();
@@ -560,6 +560,7 @@ fn visit_json_object<'a>(
         let st = &epoch.states[active.state as usize];
         if !st.is_self_loop && st.wildcard.is_none() && st.fields.len() <= map.len() {
             let mut first_err: Option<crate::error::DeidError> = None;
+            let mut modified = false;
             st.fields.for_each(|key, &next| {
                 if first_err.is_some() {
                     return;
@@ -573,12 +574,15 @@ fn visit_json_object<'a>(
                         active.mult,
                     );
                     match process_json_child(child, epoch, rules, child_start, ctx, budget) {
-                        Ok(true) => ctx
-                            .scratch
-                            .path_automaton
-                            .json_removed_keys
-                            .push(key.to_owned()),
-                        Ok(false) => {}
+                        Ok(LeafMutation::Dropped) => {
+                            modified = true;
+                            ctx.scratch
+                                .path_automaton
+                                .json_removed_keys
+                                .push(key.to_owned());
+                        }
+                        Ok(LeafMutation::Modified) => modified = true,
+                        Ok(LeafMutation::Unmodified) => {}
                         Err(err) => first_err = Some(err),
                     }
                     ctx.scratch
@@ -595,10 +599,11 @@ fn visit_json_object<'a>(
             if let Some(err) = first_err {
                 return Err(err);
             }
-            return Ok(());
+            return Ok(modified);
         }
     }
 
+    let mut modified = false;
     for (k, child) in map.iter_mut() {
         let child_start = ctx.scratch.path_automaton.active_states.len();
         for idx in start..end {
@@ -626,13 +631,18 @@ fn visit_json_object<'a>(
         }
         if ctx.scratch.path_automaton.active_states.len() > child_start {
             merge_active_states(&mut ctx.scratch.path_automaton.active_states, child_start);
-            let dropped = process_json_child(child, epoch, rules, child_start, ctx, budget)?;
+            let outcome = process_json_child(child, epoch, rules, child_start, ctx, budget)?;
             ctx.scratch
                 .path_automaton
                 .active_states
                 .truncate(child_start);
-            if dropped {
-                ctx.scratch.path_automaton.json_removed_keys.push(k.clone());
+            match outcome {
+                LeafMutation::Dropped => {
+                    modified = true;
+                    ctx.scratch.path_automaton.json_removed_keys.push(k.clone());
+                }
+                LeafMutation::Modified => modified = true,
+                LeafMutation::Unmodified => {}
             }
         }
     }
@@ -642,7 +652,7 @@ fn visit_json_object<'a>(
             map.remove(&k);
         }
     }
-    Ok(())
+    Ok(modified)
 }
 
 fn visit_json_array<'a>(
@@ -653,9 +663,9 @@ fn visit_json_array<'a>(
     end: usize,
     ctx: &mut RowTransformCtx<'a, '_>,
     budget: &mut TraversalBudget,
-) -> Result<()> {
+) -> Result<bool> {
     if arr.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
 
     if !has_json_wildcard_or_recursive(epoch, &ctx.scratch.path_automaton.active_states[start..end])
@@ -678,6 +688,7 @@ fn visit_json_array<'a>(
         }
     }
 
+    let mut modified = false;
     let mut write_idx = 0_usize;
     let len = arr.len();
     for read_idx in 0..len {
@@ -713,7 +724,17 @@ fn visit_json_array<'a>(
                 .path_automaton
                 .active_states
                 .truncate(child_start);
-            res?
+            match res? {
+                LeafMutation::Dropped => {
+                    modified = true;
+                    true
+                }
+                LeafMutation::Modified => {
+                    modified = true;
+                    false
+                }
+                LeafMutation::Unmodified => false,
+            }
         } else {
             false
         };
@@ -725,7 +746,7 @@ fn visit_json_array<'a>(
         }
     }
     arr.truncate(write_idx);
-    Ok(())
+    Ok(modified)
 }
 
 fn visit_json_array_targeted<'a>(
@@ -736,7 +757,7 @@ fn visit_json_array_targeted<'a>(
     end: usize,
     ctx: &mut RowTransformCtx<'a, '_>,
     budget: &mut TraversalBudget,
-) -> Result<()> {
+) -> Result<bool> {
     let idx_base = ctx.scratch.path_automaton.json_target_indices.len();
     let arr_len = arr.len();
     for pos in start..end {
@@ -748,7 +769,7 @@ fn visit_json_array_targeted<'a>(
         }
     }
     if ctx.scratch.path_automaton.json_target_indices.len() == idx_base {
-        return Ok(());
+        return Ok(false);
     }
     ctx.scratch.path_automaton.json_target_indices[idx_base..].sort_unstable();
     let mut write = idx_base;
@@ -767,6 +788,7 @@ fn visit_json_array_targeted<'a>(
         .truncate(write + 1);
     let idx_end = ctx.scratch.path_automaton.json_target_indices.len();
 
+    let mut modified = false;
     let mut dropped_any = false;
     let drop_mark_base = idx_end;
     for slot in idx_base..idx_end {
@@ -792,12 +814,19 @@ fn visit_json_array_targeted<'a>(
                 .path_automaton
                 .active_states
                 .truncate(child_start);
-            if res? {
-                dropped_any = true;
-                ctx.scratch
-                    .path_automaton
-                    .json_target_indices
-                    .push(target_idx);
+            match res? {
+                LeafMutation::Dropped => {
+                    modified = true;
+                    dropped_any = true;
+                    ctx.scratch
+                        .path_automaton
+                        .json_target_indices
+                        .push(target_idx);
+                }
+                LeafMutation::Modified => {
+                    modified = true;
+                }
+                LeafMutation::Unmodified => {}
             }
         }
     }
@@ -813,7 +842,7 @@ fn visit_json_array_targeted<'a>(
         .path_automaton
         .json_target_indices
         .truncate(idx_base);
-    Ok(())
+    Ok(modified)
 }
 
 fn apply_json_wildcard_array_leaf<'a>(
@@ -822,17 +851,28 @@ fn apply_json_wildcard_array_leaf<'a>(
     mult: usize,
     rules: &'a [CompiledLeafRule],
     ctx: &mut RowTransformCtx<'a, '_>,
-) -> Result<()> {
+) -> Result<bool> {
+    let mut modified = false;
     let mut write_idx = 0_usize;
     let len = arr.len();
     for read_idx in 0..len {
-        let dropped = apply_json_single_state_terminals(
+        let dropped = match apply_json_single_state_terminals(
             &mut arr[read_idx],
             &next_st.terminals,
             mult,
             rules,
             ctx,
-        )?;
+        )? {
+            LeafMutation::Dropped => {
+                modified = true;
+                true
+            }
+            LeafMutation::Modified => {
+                modified = true;
+                false
+            }
+            LeafMutation::Unmodified => false,
+        };
         if !dropped {
             if write_idx != read_idx {
                 arr.swap(write_idx, read_idx);
@@ -841,7 +881,7 @@ fn apply_json_wildcard_array_leaf<'a>(
         }
     }
     arr.truncate(write_idx);
-    Ok(())
+    Ok(modified)
 }
 
 fn apply_json_single_state_terminals<'a>(
@@ -850,8 +890,9 @@ fn apply_json_single_state_terminals<'a>(
     mult: usize,
     rules: &'a [CompiledLeafRule],
     ctx: &mut RowTransformCtx<'a, '_>,
-) -> Result<bool> {
+) -> Result<LeafMutation> {
     let is_container = matches!(val, Value::Object(_) | Value::Array(_));
+    let mut modified = false;
     for term in terminals {
         if term.leaf_only && is_container {
             continue;
@@ -859,20 +900,27 @@ fn apply_json_single_state_terminals<'a>(
         let rule = &rules[term.rule_idx as usize];
         match rule {
             CompiledLeafRule::Keep => {}
-            CompiledLeafRule::Drop => return Ok(true),
+            CompiledLeafRule::Drop => return Ok(LeafMutation::Dropped),
             CompiledLeafRule::Null => {
                 *val = Value::Null;
+                modified = true;
             }
             _ => {
                 for _ in 0..mult {
-                    if mutate_json_leaf(val, rule, ctx)? {
-                        return Ok(true);
+                    match mutate_json_leaf(val, rule, ctx)? {
+                        LeafMutation::Dropped => return Ok(LeafMutation::Dropped),
+                        LeafMutation::Modified => modified = true,
+                        LeafMutation::Unmodified => {}
                     }
                 }
             }
         }
     }
-    Ok(false)
+    Ok(if modified {
+        LeafMutation::Modified
+    } else {
+        LeafMutation::Unmodified
+    })
 }
 
 fn process_json_child<'a>(
@@ -882,24 +930,33 @@ fn process_json_child<'a>(
     child_start: usize,
     ctx: &mut RowTransformCtx<'a, '_>,
     budget: &mut TraversalBudget,
-) -> Result<bool> {
+) -> Result<LeafMutation> {
     let child_end = ctx.scratch.path_automaton.active_states.len();
 
     if child_end - child_start == 1 {
         let active = ctx.scratch.path_automaton.active_states[child_start];
         let st = &epoch.states[active.state as usize];
         let has_terms = !st.terminals.is_empty();
-        if has_terms
-            && apply_json_single_state_terminals(val, &st.terminals, active.mult, rules, ctx)?
-        {
-            return Ok(true);
+        let mut modified = false;
+        if has_terms {
+            match apply_json_single_state_terminals(val, &st.terminals, active.mult, rules, ctx)? {
+                LeafMutation::Dropped => return Ok(LeafMutation::Dropped),
+                LeafMutation::Modified => modified = true,
+                LeafMutation::Unmodified => {}
+            }
         }
         if st.has_outgoing() && matches!(val, Value::Object(_) | Value::Array(_)) {
-            visit_json_children(val, epoch, rules, child_start, child_end, ctx, budget)?;
+            if visit_json_children(val, epoch, rules, child_start, child_end, ctx, budget)? {
+                modified = true;
+            }
         } else if !has_terms {
             budget.consume_steps(active.mult, ctx.column)?;
         }
-        return Ok(false);
+        return Ok(if modified {
+            LeafMutation::Modified
+        } else {
+            LeafMutation::Unmodified
+        });
     }
 
     let is_container = matches!(val, Value::Object(_) | Value::Array(_));
@@ -934,19 +991,23 @@ fn process_json_child<'a>(
             .sort_unstable_by_key(|t| t.rule_idx);
     }
 
+    let mut modified = false;
     for i in 0..term_count {
         let term = ctx.scratch.path_automaton.json_terminals[i];
         let rule = &rules[term.rule_idx as usize];
         match rule {
             CompiledLeafRule::Keep => {}
-            CompiledLeafRule::Drop => return Ok(true),
+            CompiledLeafRule::Drop => return Ok(LeafMutation::Dropped),
             CompiledLeafRule::Null => {
                 *val = Value::Null;
+                modified = true;
             }
             _ => {
                 for _ in 0..term.mult {
-                    if mutate_json_leaf(val, rule, ctx)? {
-                        return Ok(true);
+                    match mutate_json_leaf(val, rule, ctx)? {
+                        LeafMutation::Dropped => return Ok(LeafMutation::Dropped),
+                        LeafMutation::Modified => modified = true,
+                        LeafMutation::Unmodified => {}
                     }
                 }
             }
@@ -954,14 +1015,20 @@ fn process_json_child<'a>(
     }
 
     if needs_recurse && matches!(val, Value::Object(_) | Value::Array(_)) {
-        visit_json_children(val, epoch, rules, child_start, child_end, ctx, budget)?;
+        if visit_json_children(val, epoch, rules, child_start, child_end, ctx, budget)? {
+            modified = true;
+        }
     } else if term_count == 0 {
         let active_mult =
             sum_active_mult(&ctx.scratch.path_automaton.active_states[child_start..child_end]);
         budget.consume_steps(active_mult, ctx.column)?;
     }
 
-    Ok(false)
+    Ok(if modified {
+        LeafMutation::Modified
+    } else {
+        LeafMutation::Unmodified
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1420,13 +1487,22 @@ fn get_or_add_xml_any_edge(
 // Single-pass XML automaton execution
 // ---------------------------------------------------------------------------
 
-/// Apply all compiled XML epochs to `root`. Returns `Ok(true)` if the root element was dropped.
+/// Outcome of applying a compiled XML path plan to a document root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum XmlPlanOutcome {
+    Unmodified,
+    Modified,
+    RootDropped,
+}
+
+/// Apply all compiled XML epochs to `root`.
 pub(crate) fn apply_xml_plan<'a>(
     root: &mut XmlElement<'_>,
     plan: &'a CompiledXmlPlan,
     ctx: &mut RowTransformCtx<'a, '_>,
     budget: &mut TraversalBudget,
-) -> Result<bool> {
+) -> Result<XmlPlanOutcome> {
+    let mut modified = false;
     for epoch in &plan.epochs {
         ctx.scratch.path_automaton.active_states.clear();
         ctx.scratch.path_automaton.xml_name_ordinals.clear();
@@ -1447,11 +1523,17 @@ pub(crate) fn apply_xml_plan<'a>(
             continue;
         }
         merge_active_states(out, 0);
-        if visit_xml_element(root, epoch, &plan.rules, 0, ctx, budget)? {
-            return Ok(true);
+        match visit_xml_element(root, epoch, &plan.rules, 0, ctx, budget)? {
+            LeafMutation::Dropped => return Ok(XmlPlanOutcome::RootDropped),
+            LeafMutation::Modified => modified = true,
+            LeafMutation::Unmodified => {}
         }
     }
-    Ok(false)
+    Ok(if modified {
+        XmlPlanOutcome::Modified
+    } else {
+        XmlPlanOutcome::Unmodified
+    })
 }
 
 fn push_xml_matched_target(
@@ -1503,7 +1585,7 @@ fn visit_xml_element<'a>(
     start: usize,
     ctx: &mut RowTransformCtx<'a, '_>,
     budget: &mut TraversalBudget,
-) -> Result<bool> {
+) -> Result<LeafMutation> {
     let end = ctx.scratch.path_automaton.active_states.len();
     let active_mult = sum_active_mult(&ctx.scratch.path_automaton.active_states[start..end]);
     budget.consume_steps(1_usize.saturating_add(active_mult), ctx.column)?;
@@ -1511,18 +1593,31 @@ fn visit_xml_element<'a>(
     if end - start == 1 {
         let active = ctx.scratch.path_automaton.active_states[start];
         let st = &epoch.states[active.state as usize];
+        let mut modified = false;
         for &term_idx in &st.terminals {
             let term = &epoch.terminal_pool[term_idx as usize];
             let rule = &rules[term.rule_idx as usize];
-            if apply_xml_terminal_on_elem(elem, term, rule, active.mult, ctx)? {
-                return Ok(true);
+            match apply_xml_terminal_on_elem(elem, term, rule, active.mult, ctx)? {
+                LeafMutation::Dropped => return Ok(LeafMutation::Dropped),
+                LeafMutation::Modified => modified = true,
+                LeafMutation::Unmodified => {}
             }
         }
         if !st.has_child_work() || elem.children.is_empty() {
-            return Ok(false);
+            return Ok(if modified {
+                LeafMutation::Modified
+            } else {
+                LeafMutation::Unmodified
+            });
         }
-        visit_xml_children(elem, epoch, rules, start, end, ctx, budget)?;
-        return Ok(false);
+        if visit_xml_children(elem, epoch, rules, start, end, ctx, budget)? {
+            modified = true;
+        }
+        return Ok(if modified {
+            LeafMutation::Modified
+        } else {
+            LeafMutation::Unmodified
+        });
     }
 
     ctx.scratch.path_automaton.xml_terminals.clear();
@@ -1553,21 +1648,34 @@ fn visit_xml_element<'a>(
             .sort_unstable_by_key(|t| t.rule_idx);
     }
 
+    let mut modified = false;
     for i in 0..term_count {
         let matched = ctx.scratch.path_automaton.xml_terminals[i];
         let term = &epoch.terminal_pool[matched.terminal_idx as usize];
         let rule = &rules[matched.rule_idx as usize];
-        if apply_xml_terminal_on_elem(elem, term, rule, matched.mult, ctx)? {
-            return Ok(true);
+        match apply_xml_terminal_on_elem(elem, term, rule, matched.mult, ctx)? {
+            LeafMutation::Dropped => return Ok(LeafMutation::Dropped),
+            LeafMutation::Modified => modified = true,
+            LeafMutation::Unmodified => {}
         }
     }
 
     if !needs_children || elem.children.is_empty() {
-        return Ok(false);
+        return Ok(if modified {
+            LeafMutation::Modified
+        } else {
+            LeafMutation::Unmodified
+        });
     }
 
-    visit_xml_children(elem, epoch, rules, start, end, ctx, budget)?;
-    Ok(false)
+    if visit_xml_children(elem, epoch, rules, start, end, ctx, budget)? {
+        modified = true;
+    }
+    Ok(if modified {
+        LeafMutation::Modified
+    } else {
+        LeafMutation::Unmodified
+    })
 }
 
 fn apply_xml_terminal_on_elem<'a>(
@@ -1576,19 +1684,26 @@ fn apply_xml_terminal_on_elem<'a>(
     rule: &'a CompiledLeafRule,
     mult: usize,
     ctx: &mut RowTransformCtx<'a, '_>,
-) -> Result<bool> {
+) -> Result<LeafMutation> {
+    let mut modified = false;
     match &term.target {
         XmlTerminalTarget::Element => match rule {
             CompiledLeafRule::Keep => {}
-            CompiledLeafRule::Drop => return Ok(true),
+            CompiledLeafRule::Drop => return Ok(LeafMutation::Dropped),
             CompiledLeafRule::Null => {
+                let before_len = elem.children.len();
                 elem.children
                     .retain(|c| !matches!(c, XmlNode::Text(_) | XmlNode::CData(_)));
+                if elem.children.len() != before_len {
+                    modified = true;
+                }
             }
             _ => {
                 for _ in 0..mult {
-                    if mutate_xml_element_leaf(elem, rule, ctx)? {
-                        return Ok(true);
+                    match mutate_xml_element_leaf(elem, rule, ctx)? {
+                        LeafMutation::Dropped => return Ok(LeafMutation::Dropped),
+                        LeafMutation::Modified => modified = true,
+                        LeafMutation::Unmodified => {}
                     }
                 }
             }
@@ -1596,15 +1711,27 @@ fn apply_xml_terminal_on_elem<'a>(
         XmlTerminalTarget::Text => match rule {
             CompiledLeafRule::Keep => {}
             CompiledLeafRule::Drop | CompiledLeafRule::Null => {
+                let before_len = elem.children.len();
                 elem.children
                     .retain(|c| !matches!(c, XmlNode::Text(_) | XmlNode::CData(_)));
+                if elem.children.len() != before_len {
+                    modified = true;
+                }
             }
             _ => {
                 for _ in 0..mult {
-                    if mutate_xml_element_leaf(elem, rule, ctx)? {
-                        elem.children
-                            .retain(|c| !matches!(c, XmlNode::Text(_) | XmlNode::CData(_)));
-                        break;
+                    match mutate_xml_element_leaf(elem, rule, ctx)? {
+                        LeafMutation::Dropped => {
+                            let before_len = elem.children.len();
+                            elem.children
+                                .retain(|c| !matches!(c, XmlNode::Text(_) | XmlNode::CData(_)));
+                            if elem.children.len() != before_len {
+                                modified = true;
+                            }
+                            break;
+                        }
+                        LeafMutation::Modified => modified = true,
+                        LeafMutation::Unmodified => {}
                     }
                 }
             }
@@ -1617,7 +1744,9 @@ fn apply_xml_terminal_on_elem<'a>(
                     mult
                 };
                 for _ in 0..reps {
-                    mutate_xml_attributes(elem, Some(attr_name.as_str()), rule, ctx)?;
+                    if mutate_xml_attributes(elem, Some(attr_name.as_str()), rule, ctx)? {
+                        modified = true;
+                    }
                 }
             }
         }
@@ -1629,12 +1758,18 @@ fn apply_xml_terminal_on_elem<'a>(
                     mult
                 };
                 for _ in 0..reps {
-                    mutate_xml_attributes(elem, None, rule, ctx)?;
+                    if mutate_xml_attributes(elem, None, rule, ctx)? {
+                        modified = true;
+                    }
                 }
             }
         }
     }
-    Ok(false)
+    Ok(if modified {
+        LeafMutation::Modified
+    } else {
+        LeafMutation::Unmodified
+    })
 }
 
 fn visit_xml_children<'a>(
@@ -1645,7 +1780,7 @@ fn visit_xml_children<'a>(
     end: usize,
     ctx: &mut RowTransformCtx<'a, '_>,
     budget: &mut TraversalBudget,
-) -> Result<()> {
+) -> Result<bool> {
     let ord_base = ctx.scratch.path_automaton.xml_name_ordinals.len();
     if epoch.pos_name_count > 0 {
         ctx.scratch
@@ -1654,6 +1789,7 @@ fn visit_xml_children<'a>(
             .resize(ord_base + epoch.pos_name_count, 0);
     }
 
+    let mut modified = false;
     let mut any_ordinal = 0_usize;
     let mut write_idx = 0_usize;
     let len = parent.children.len();
@@ -1697,7 +1833,15 @@ fn visit_xml_children<'a>(
                     .active_states
                     .truncate(child_start);
                 match res {
-                    Ok(drop_child) => drop_child,
+                    Ok(LeafMutation::Dropped) => {
+                        modified = true;
+                        true
+                    }
+                    Ok(LeafMutation::Modified) => {
+                        modified = true;
+                        false
+                    }
+                    Ok(LeafMutation::Unmodified) => false,
                     Err(err) => {
                         ctx.scratch
                             .path_automaton
@@ -1725,5 +1869,5 @@ fn visit_xml_children<'a>(
         .path_automaton
         .xml_name_ordinals
         .truncate(ord_base);
-    Ok(())
+    Ok(modified)
 }
