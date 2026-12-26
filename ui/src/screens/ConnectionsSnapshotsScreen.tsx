@@ -141,8 +141,9 @@ export function ConnectionsSnapshotsScreen({
   const canManagePipelines = hasPermission('pipelines:manage');
 
   const overviewQuery = useConnectionsOverview({ enabled: canReadCatalog });
+  const overviewHydrated = canReadCatalog && overviewQuery.isSuccess && !overviewQuery.isFetching;
   const connectionsQuery = useConnections({
-    enabled: canReadCatalog && overviewQuery.isSuccess,
+    enabled: overviewHydrated,
   });
   const sinksQuery = useSinks({ enabled: canReadCatalog });
   const policiesQuery = usePolicies(canReadCatalog);
@@ -215,6 +216,7 @@ export function ConnectionsSnapshotsScreen({
     queries: canReadCatalog
       ? connections.map((conn) => ({
           queryKey: ['connections', conn.id, 'snapshots'] as const,
+          enabled: overviewHydrated,
           staleTime: CONNECTIONS_HYDRATION_STALE_TIME_MS,
           queryFn: ({ signal }: { signal: AbortSignal }) =>
             apiCall('get', '/connections/{id}/snapshots', {
@@ -1536,6 +1538,7 @@ export function ConnectionsSnapshotsScreen({
                 key={conn.id}
                 connection={conn}
                 canScan={canRegister}
+                queriesEnabled={overviewHydrated}
                 onInspect={onInspectSnapshot}
                 onReviewClassifications={
                   onNavigate || onSelectScreen ? handleReviewSnapshotClassifications : undefined
@@ -1644,17 +1647,19 @@ export function ConnectionsSnapshotsScreen({
 function ConnectionSnapshots({
   connection,
   canScan,
+  queriesEnabled,
   onInspect,
   onReviewClassifications,
 }: {
   connection: Connection;
   canScan: boolean;
+  queriesEnabled: boolean;
   onInspect: (selection: SnapshotSelection) => void;
   onReviewClassifications?: (selection: SnapshotSelection) => void;
 }) {
   const queryClient = useQueryClient();
-  const snapshotsQuery = useSnapshots(connection.id);
-  const discoveryJobsQuery = useDiscoveryJobs(connection.id);
+  const snapshotsQuery = useSnapshots(connection.id, { enabled: queriesEnabled });
+  const discoveryJobsQuery = useDiscoveryJobs(connection.id, { enabled: queriesEnabled });
   const triggerDiscovery = useTriggerDiscovery(connection.id);
   const cancelDiscovery = useCancelDiscovery(connection.id);
 

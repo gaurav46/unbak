@@ -5,7 +5,11 @@ import { http, HttpResponse } from 'msw';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import { API_BASE } from '../api/client';
-import { DEFAULT_PROBE_POLL_INTERVAL_MS, setProbePollIntervalMs } from '../api/hooks';
+import {
+  CONNECTIONS_HYDRATION_STALE_TIME_MS,
+  DEFAULT_PROBE_POLL_INTERVAL_MS,
+  setProbePollIntervalMs,
+} from '../api/hooks';
 import type { Connection, RealtimeEventKind } from '../api/types';
 import {
   allowedConnectorSecretPurposes,
@@ -1797,6 +1801,249 @@ describe('ConnectionsSnapshotsScreen', () => {
     expect(connectionsCount).toBe(0);
     expect(snapshotsCount).toBe(0);
     expect(discoveryJobsCount).toBe(0);
+  });
+
+  it('reuses cached overview with zero HTTP requests when remounted within 30 seconds', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      let overviewCount = 0;
+      let connectionsCount = 0;
+      let snapshotsCount = 0;
+      let discoveryJobsCount = 0;
+
+      const overviewPayload = Array.from({ length: 5 }, (_, idx) => {
+        const connId = `00000000-0000-4000-8002-00000000051${idx + 1}`;
+        const snapId = `00000000-0000-4000-8004-00000000051${idx + 1}`;
+        return {
+          connection: {
+            id: connId,
+            name: `fresh-remount-source-${idx + 1}`,
+            kind: 'mssql-bak',
+            config: { uri: `s3://synthetic-backups/fresh-${idx + 1}.bak` },
+            secret_id: null,
+            created_by: '00000000-0000-4000-8001-000000000001',
+            created_at: '2026-12-14T00:00:00Z',
+          },
+          snapshots: [
+            {
+              id: snapId,
+              connection_id: connId,
+              snapshot_key: `snap-fresh-${idx + 1}`,
+              database_name: `ClinicDB${idx + 1}`,
+              backup_lsn: '00000010:00000001:0001',
+              content_hash: `sha256:fresh-${idx + 1}`,
+              discovered_at: '2026-12-14T00:01:00Z',
+            },
+          ],
+          discovery_jobs: [],
+        };
+      });
+
+      server.use(
+        http.get(`${API_BASE}/connections/overview`, () => {
+          overviewCount += 1;
+          return HttpResponse.json(overviewPayload);
+        }),
+        http.get(`${API_BASE}/connections`, () => {
+          connectionsCount += 1;
+          return HttpResponse.json(overviewPayload.map((e) => e.connection));
+        }),
+        http.get(`${API_BASE}/connections/:id/snapshots`, () => {
+          snapshotsCount += 1;
+          return HttpResponse.json([]);
+        }),
+        http.get(`${API_BASE}/connections/:id/discovery-jobs`, () => {
+          discoveryJobsCount += 1;
+          return HttpResponse.json([]);
+        }),
+      );
+
+      const queryClient = new QueryClient({
+        defaultOptions: {
+          queries: { retry: false },
+          mutations: { retry: false },
+        },
+      });
+      const session = issueMockSession('riley.operator');
+      const renderScreen = () =>
+        render(
+          <QueryClientProvider client={queryClient}>
+            <SessionProvider initialSession={session}>
+              <RealtimeProvider>
+                <ConnectionsSnapshotsScreen onInspectSnapshot={() => {}} />
+              </RealtimeProvider>
+            </SessionProvider>
+          </QueryClientProvider>,
+        );
+
+      const firstRender = renderScreen();
+      for (let idx = 1; idx <= 5; idx += 1) {
+        expect(
+          (await screen.findAllByText(`fresh-remount-source-${idx}`)).length,
+        ).toBeGreaterThanOrEqual(1);
+        expect(await screen.findByText(`snap-fresh-${idx}`)).toBeInTheDocument();
+      }
+      expect(overviewCount).toBe(1);
+      expect(connectionsCount).toBe(0);
+      expect(snapshotsCount).toBe(0);
+      expect(discoveryJobsCount).toBe(0);
+
+      firstRender.unmount();
+
+      // Remount within the 30-second hydration window: zero HTTP requests should fire.
+      vi.advanceTimersByTime(CONNECTIONS_HYDRATION_STALE_TIME_MS - 1_000);
+      renderScreen();
+
+      for (let idx = 1; idx <= 5; idx += 1) {
+        expect(screen.getAllByText(`fresh-remount-source-${idx}`).length).toBeGreaterThanOrEqual(1);
+        expect(screen.getByText(`snap-fresh-${idx}`)).toBeInTheDocument();
+      }
+
+      // Flush microtasks/effects to confirm no delayed fetches are scheduled.
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      expect(overviewCount).toBe(1);
+      expect(connectionsCount).toBe(0);
+      expect(snapshotsCount).toBe(0);
+      expect(discoveryJobsCount).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('gates child queries on overview refetch completion when remounted after 30 seconds', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      let overviewCount = 0;
+      let connectionsCount = 0;
+      let snapshotsCount = 0;
+      let discoveryJobsCount = 0;
+      let resolveSecondOverview: (() => void) | null = null;
+
+      const buildOverview = (snapPrefix: string) =>
+        Array.from({ length: 5 }, (_, idx) => {
+          const connId = `00000000-0000-4000-8002-00000000052${idx + 1}`;
+          const snapId = `00000000-0000-4000-8004-00000000052${idx + 1}`;
+          return {
+            connection: {
+              id: connId,
+              name: `stale-remount-source-${idx + 1}`,
+              kind: 'mssql-bak',
+              config: { uri: `s3://synthetic-backups/stale-${idx + 1}.bak` },
+              secret_id: null,
+              created_by: '00000000-0000-4000-8001-000000000001',
+              created_at: '2026-12-14T00:00:00Z',
+            },
+            snapshots: [
+              {
+                id: snapId,
+                connection_id: connId,
+                snapshot_key: `${snapPrefix}-${idx + 1}`,
+                database_name: `ClinicDB${idx + 1}`,
+                backup_lsn: '00000010:00000001:0001',
+                content_hash: `sha256:${snapPrefix}-${idx + 1}`,
+                discovered_at: '2026-12-14T00:01:00Z',
+              },
+            ],
+            discovery_jobs: [],
+          };
+        });
+
+      const initialOverview = buildOverview('snap-initial');
+      const refreshedOverview = buildOverview('snap-refreshed');
+
+      server.use(
+        http.get(`${API_BASE}/connections/overview`, async () => {
+          overviewCount += 1;
+          if (overviewCount === 1) {
+            return HttpResponse.json(initialOverview);
+          }
+          await new Promise<void>((resolve) => {
+            resolveSecondOverview = resolve;
+          });
+          return HttpResponse.json(refreshedOverview);
+        }),
+        http.get(`${API_BASE}/connections`, () => {
+          connectionsCount += 1;
+          return HttpResponse.json(initialOverview.map((e) => e.connection));
+        }),
+        http.get(`${API_BASE}/connections/:id/snapshots`, () => {
+          snapshotsCount += 1;
+          return HttpResponse.json([]);
+        }),
+        http.get(`${API_BASE}/connections/:id/discovery-jobs`, () => {
+          discoveryJobsCount += 1;
+          return HttpResponse.json([]);
+        }),
+      );
+
+      const queryClient = new QueryClient({
+        defaultOptions: {
+          queries: { retry: false },
+          mutations: { retry: false },
+        },
+      });
+      const session = issueMockSession('riley.operator');
+      const renderScreen = () =>
+        render(
+          <QueryClientProvider client={queryClient}>
+            <SessionProvider initialSession={session}>
+              <RealtimeProvider>
+                <ConnectionsSnapshotsScreen onInspectSnapshot={() => {}} />
+              </RealtimeProvider>
+            </SessionProvider>
+          </QueryClientProvider>,
+        );
+
+      const firstRender = renderScreen();
+      for (let idx = 1; idx <= 5; idx += 1) {
+        expect(
+          (await screen.findAllByText(`stale-remount-source-${idx}`)).length,
+        ).toBeGreaterThanOrEqual(1);
+        expect(await screen.findByText(`snap-initial-${idx}`)).toBeInTheDocument();
+      }
+      expect(overviewCount).toBe(1);
+      expect(connectionsCount).toBe(0);
+      expect(snapshotsCount).toBe(0);
+      expect(discoveryJobsCount).toBe(0);
+
+      firstRender.unmount();
+
+      // Advance past the 30-second stale window and remount.
+      vi.advanceTimersByTime(CONNECTIONS_HYDRATION_STALE_TIME_MS + 1_000);
+      renderScreen();
+
+      // Cached cards remain visible immediately while the single overview refetch is in flight.
+      for (let idx = 1; idx <= 5; idx += 1) {
+        expect(screen.getAllByText(`stale-remount-source-${idx}`).length).toBeGreaterThanOrEqual(1);
+        expect(screen.getByText(`snap-initial-${idx}`)).toBeInTheDocument();
+      }
+
+      await waitFor(() => {
+        expect(overviewCount).toBe(2);
+      });
+      expect(connectionsCount).toBe(0);
+      expect(snapshotsCount).toBe(0);
+      expect(discoveryJobsCount).toBe(0);
+
+      // Resolve the overview refetch and verify refreshed data appears with zero child requests.
+      act(() => {
+        resolveSecondOverview?.();
+      });
+
+      for (let idx = 1; idx <= 5; idx += 1) {
+        expect(await screen.findByText(`snap-refreshed-${idx}`)).toBeInTheDocument();
+      }
+
+      expect(overviewCount).toBe(2);
+      expect(connectionsCount).toBe(0);
+      expect(snapshotsCount).toBe(0);
+      expect(discoveryJobsCount).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('never invalidates the broad ["snapshots"] prefix when a discovery job completes in ConnectionSnapshots', async () => {
@@ -6076,156 +6323,163 @@ describe('ConnectionsSnapshotsScreen', () => {
     });
 
     it('clears inline edits for deleted sample connectors and disarms dirty guard while preserving edits on user-owned connectors', async () => {
-      const user = userEvent.setup();
-      let seeded = true;
+      vi.useFakeTimers({ toFake: ['Date'] });
+      try {
+        const user = userEvent.setup();
+        let seeded = true;
 
-      const userConnId = '11111111-1111-4111-8111-111111111111';
-      const sampleConnId = '5a000000-0000-4000-8000-000000000001';
-      const sampleSinkId = '5a000000-0000-4000-8000-000000000002';
-      const sampleSnapId = '5a000000-0000-4000-8000-000000000003';
-      const userConnection = {
-        id: userConnId,
-        name: 'prod-claims-pg',
-        kind: 'postgres',
-        config: {
-          host: 'pg.synthetic.example',
-          port: 5432,
-          database: 'claims',
-          sslmode: 'require',
-        },
-        secret_id: null,
-        created_at: '2026-12-01T00:00:00Z',
-        latest_snapshot_id: null,
-        is_sample: false,
-      };
-      const sampleConnection = {
-        id: sampleConnId,
-        name: 'sample-clinical-bak',
-        kind: 'mssql-bak',
-        config: { path: '/synthetic/ClinicalDW_full_20261201.bak' },
-        secret_id: null,
-        created_at: '2026-12-01T00:00:00Z',
-        latest_snapshot_id: sampleSnapId,
-        is_sample: true,
-      };
-      const sampleSink = {
-        id: sampleSinkId,
-        name: 'sample-clickhouse-sandbox',
-        kind: 'clickhouse',
-        object_store_url: null,
-        config: { endpoint: 'http://clickhouse.synthetic.example:8123' },
-        secret_id: null,
-        created_at: '2026-12-01T00:00:00Z',
-        is_sample: true,
-      };
-      const sampleSnapshot = {
-        id: sampleSnapId,
-        connection_id: sampleConnId,
-        snapshot_key: 'ClinicalDW_full_20261201.bak',
-        database_name: 'ClinicalDW',
-        discovered_at: '2026-12-01T00:00:00Z',
-        is_sample: true,
-      };
+        const userConnId = '11111111-1111-4111-8111-111111111111';
+        const sampleConnId = '5a000000-0000-4000-8000-000000000001';
+        const sampleSinkId = '5a000000-0000-4000-8000-000000000002';
+        const sampleSnapId = '5a000000-0000-4000-8000-000000000003';
+        const userConnection = {
+          id: userConnId,
+          name: 'prod-claims-pg',
+          kind: 'postgres',
+          config: {
+            host: 'pg.synthetic.example',
+            port: 5432,
+            database: 'claims',
+            sslmode: 'require',
+          },
+          secret_id: null,
+          created_at: '2026-12-01T00:00:00Z',
+          latest_snapshot_id: null,
+          is_sample: false,
+        };
+        const sampleConnection = {
+          id: sampleConnId,
+          name: 'sample-clinical-bak',
+          kind: 'mssql-bak',
+          config: { path: '/synthetic/ClinicalDW_full_20261201.bak' },
+          secret_id: null,
+          created_at: '2026-12-01T00:00:00Z',
+          latest_snapshot_id: sampleSnapId,
+          is_sample: true,
+        };
+        const sampleSink = {
+          id: sampleSinkId,
+          name: 'sample-clickhouse-sandbox',
+          kind: 'clickhouse',
+          object_store_url: null,
+          config: { endpoint: 'http://clickhouse.synthetic.example:8123' },
+          secret_id: null,
+          created_at: '2026-12-01T00:00:00Z',
+          is_sample: true,
+        };
+        const sampleSnapshot = {
+          id: sampleSnapId,
+          connection_id: sampleConnId,
+          snapshot_key: 'ClinicalDW_full_20261201.bak',
+          database_name: 'ClinicalDW',
+          discovered_at: '2026-12-01T00:00:00Z',
+          is_sample: true,
+        };
 
-      server.use(
-        http.get(`${API_BASE}/governance/readiness`, () =>
-          HttpResponse.json({
-            has_connections: true,
-            has_snapshots: seeded,
-            has_approver: true,
-          }),
-        ),
-        http.get(`${API_BASE}/connections/overview`, () =>
-          HttpResponse.json(
-            seeded
-              ? [
-                  { connection: userConnection, snapshots: [], discovery_jobs: [] },
-                  {
-                    connection: sampleConnection,
-                    snapshots: [sampleSnapshot],
-                    discovery_jobs: [],
-                  },
-                ]
-              : [{ connection: userConnection, snapshots: [], discovery_jobs: [] }],
+        server.use(
+          http.get(`${API_BASE}/governance/readiness`, () =>
+            HttpResponse.json({
+              has_connections: true,
+              has_snapshots: seeded,
+              has_approver: true,
+            }),
           ),
-        ),
-        http.get(`${API_BASE}/connections`, () =>
-          HttpResponse.json(seeded ? [userConnection, sampleConnection] : [userConnection]),
-        ),
-        http.get(`${API_BASE}/connections/${userConnId}/snapshots`, () => HttpResponse.json([])),
-        http.get(`${API_BASE}/connections/${sampleConnId}/snapshots`, () =>
-          HttpResponse.json(seeded ? [sampleSnapshot] : []),
-        ),
-        http.get(`${API_BASE}/sinks`, () => HttpResponse.json(seeded ? [sampleSink] : [])),
-        http.get(`${API_BASE}/policies`, () => HttpResponse.json([])),
-        http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])),
-        http.delete(`${API_BASE}/onboarding/sample-dataset`, () => {
-          seeded = false;
-          return HttpResponse.json({
-            deleted: true,
-            connections_deleted: 1,
-            sinks_deleted: 1,
-            snapshots_deleted: 1,
-            suggestions_deleted: 5,
-            policies_deleted: 0,
-            pipelines_deleted: 0,
-          });
-        }),
-      );
+          http.get(`${API_BASE}/connections/overview`, () =>
+            HttpResponse.json(
+              seeded
+                ? [
+                    { connection: userConnection, snapshots: [], discovery_jobs: [] },
+                    {
+                      connection: sampleConnection,
+                      snapshots: [sampleSnapshot],
+                      discovery_jobs: [],
+                    },
+                  ]
+                : [{ connection: userConnection, snapshots: [], discovery_jobs: [] }],
+            ),
+          ),
+          http.get(`${API_BASE}/connections`, () =>
+            HttpResponse.json(seeded ? [userConnection, sampleConnection] : [userConnection]),
+          ),
+          http.get(`${API_BASE}/connections/${userConnId}/snapshots`, () => HttpResponse.json([])),
+          http.get(`${API_BASE}/connections/${sampleConnId}/snapshots`, () =>
+            HttpResponse.json(seeded ? [sampleSnapshot] : []),
+          ),
+          http.get(`${API_BASE}/sinks`, () => HttpResponse.json(seeded ? [sampleSink] : [])),
+          http.get(`${API_BASE}/policies`, () => HttpResponse.json([])),
+          http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])),
+          http.delete(`${API_BASE}/onboarding/sample-dataset`, () => {
+            seeded = false;
+            return HttpResponse.json({
+              deleted: true,
+              connections_deleted: 1,
+              sinks_deleted: 1,
+              snapshots_deleted: 1,
+              suggestions_deleted: 5,
+              policies_deleted: 0,
+              pipelines_deleted: 0,
+            });
+          }),
+        );
 
-      renderAppAs('casey.admin', 'connections');
-      const onboarding = await screen.findByRole('region', { name: /getting started/i });
-      const sinksSection = screen.getByRole('region', { name: /target sinks/i });
+        renderAppAs('casey.admin', 'connections');
+        const onboarding = await screen.findByRole('region', { name: /getting started/i });
+        const sinksSection = screen.getByRole('region', { name: /target sinks/i });
 
-      // Start editing the sample sink and dirty the form.
-      await user.click(
-        within(sinksSection).getByRole('button', { name: /^edit sample-clickhouse-sandbox$/i }),
-      );
-      const sinkEditForm = within(sinksSection).getByRole('form', {
-        name: /edit target sink sample-clickhouse-sandbox/i,
-      });
-      await user.type(within(sinkEditForm).getByLabelText(/sink name/i), '-dirty');
+        // Start editing the sample sink and dirty the form.
+        await user.click(
+          within(sinksSection).getByRole('button', { name: /^edit sample-clickhouse-sandbox$/i }),
+        );
+        const sinkEditForm = within(sinksSection).getByRole('form', {
+          name: /edit target sink sample-clickhouse-sandbox/i,
+        });
+        await user.type(within(sinkEditForm).getByLabelText(/sink name/i), '-dirty');
 
-      // Remove sample dataset while the sample sink edit form is dirty.
-      await user.click(within(onboarding).getByRole('button', { name: /remove sample data/i }));
-      const dialog = await screen.findByTestId('remove-sample-dataset-dialog');
-      await user.click(within(dialog).getByRole('button', { name: /^remove sample data$/i }));
+        // Remove sample dataset while the sample sink edit form is dirty.
+        await user.click(within(onboarding).getByRole('button', { name: /remove sample data/i }));
+        const dialog = await screen.findByTestId('remove-sample-dataset-dialog');
+        await user.click(within(dialog).getByRole('button', { name: /^remove sample data$/i }));
 
-      await waitFor(() => {
-        expect(screen.queryByTestId('remove-sample-dataset-dialog')).not.toBeInTheDocument();
-      });
+        await waitFor(() => {
+          expect(screen.queryByTestId('remove-sample-dataset-dialog')).not.toBeInTheDocument();
+        });
 
-      // Navigating away should proceed immediately with zero unsaved-changes prompt.
-      const nav = screen.getByRole('navigation', { name: /primary navigation/i });
-      await user.click(within(nav).getByRole('link', { name: /policy editor|policies/i }));
-      expect(
-        screen.queryByRole('dialog', { name: /unsaved sink changes/i }),
-      ).not.toBeInTheDocument();
+        // Navigating away should proceed immediately with zero unsaved-changes prompt.
+        const nav = screen.getByRole('navigation', { name: /primary navigation/i });
+        await user.click(within(nav).getByRole('link', { name: /policy editor|policies/i }));
+        expect(
+          screen.queryByRole('dialog', { name: /unsaved sink changes/i }),
+        ).not.toBeInTheDocument();
 
-      // Re-seed and verify editing a user-owned connection is preserved when removing sample data.
-      seeded = true;
-      await user.click(within(nav).getByRole('link', { name: /connections & snapshots/i }));
-      const sourcesSection2 = await screen.findByRole('region', { name: /source connections/i });
-      await within(sourcesSection2).findByText('sample-clinical-bak');
+        // Re-seed and verify editing a user-owned connection is preserved when removing sample data.
+        // Advance past the 30-second overview cache window so navigating back refetches the updated mock state.
+        seeded = true;
+        vi.advanceTimersByTime(CONNECTIONS_HYDRATION_STALE_TIME_MS + 1_000);
+        await user.click(within(nav).getByRole('link', { name: /connections & snapshots/i }));
+        const sourcesSection2 = await screen.findByRole('region', { name: /source connections/i });
+        await within(sourcesSection2).findByText('sample-clinical-bak');
 
-      await user.click(
-        within(sourcesSection2).getByRole('button', { name: /^edit prod-claims-pg$/i }),
-      );
-      const userConnForm = within(sourcesSection2).getByRole('form', {
-        name: /edit source connection prod-claims-pg/i,
-      });
-      const userConnNameInput = within(userConnForm).getByLabelText(/connection name/i);
-      await user.type(userConnNameInput, '-edited');
+        await user.click(
+          within(sourcesSection2).getByRole('button', { name: /^edit prod-claims-pg$/i }),
+        );
+        const userConnForm = within(sourcesSection2).getByRole('form', {
+          name: /edit source connection prod-claims-pg/i,
+        });
+        const userConnNameInput = within(userConnForm).getByLabelText(/connection name/i);
+        await user.type(userConnNameInput, '-edited');
 
-      const onboarding2 = await screen.findByRole('region', { name: /getting started/i });
-      await user.click(within(onboarding2).getByRole('button', { name: /remove sample data/i }));
-      const dialog2 = await screen.findByTestId('remove-sample-dataset-dialog');
-      await user.click(within(dialog2).getByRole('button', { name: /^remove sample data$/i }));
+        const onboarding2 = await screen.findByRole('region', { name: /getting started/i });
+        await user.click(within(onboarding2).getByRole('button', { name: /remove sample data/i }));
+        const dialog2 = await screen.findByTestId('remove-sample-dataset-dialog');
+        await user.click(within(dialog2).getByRole('button', { name: /^remove sample data$/i }));
 
-      await waitFor(() => {
-        expect(screen.queryByTestId('remove-sample-dataset-dialog')).not.toBeInTheDocument();
-      });
-      expect(userConnNameInput).toHaveValue('prod-claims-pg-edited');
+        await waitFor(() => {
+          expect(screen.queryByTestId('remove-sample-dataset-dialog')).not.toBeInTheDocument();
+        });
+        expect(userConnNameInput).toHaveValue('prod-claims-pg-edited');
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it('restores focus to the sample-dataset-bar trigger on cancel and to sourcesHeadingRef after deletion', async () => {
