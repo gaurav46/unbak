@@ -15,9 +15,9 @@ import { AlertCircle, ListFilter, RefreshCw, Search, X } from 'lucide-react';
 import type { CatalogTable } from '../api/types';
 import { CountBadge } from '../components/CountBadge';
 import { Checkbox, OutlinedButton, TextInput } from '../components/FormControls';
-import { LoadingStatus } from '../components/LiveStatusRegion';
 import type { CatalogEmptyContext } from '../components/SchemaChangesPanel';
 import { ScrollableRegion } from '../components/ScrollableRegion';
+import { SkeletonTableRows } from '../components/Skeleton';
 import type { SnapshotSelection } from '../components/SnapshotPicker';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { formatNumber } from '../lib/format';
@@ -194,13 +194,8 @@ function CatalogVirtualizedGrid({
         {isLoading ? (
           <div role="rowgroup">
             <div role="row" aria-rowindex={2}>
-              <div
-                role="cell"
-                aria-colindex={1}
-                aria-colspan={columnCount}
-                className="px-5 py-8 text-sm text-slate-500"
-              >
-                <LoadingStatus>Loading columns…</LoadingStatus>
+              <div role="cell" aria-colindex={1} aria-colspan={columnCount} className="px-4 py-2">
+                <SkeletonTableRows rows={8} columns={columnCount} label="Loading columns…" />
               </div>
             </div>
           </div>
@@ -247,10 +242,12 @@ function CatalogVirtualizedGrid({
                 role="cell"
                 aria-colindex={1}
                 aria-colspan={columnCount}
-                className="px-5 py-8 text-sm text-slate-500"
+                className={
+                  emptyContext.kind === 'loading' ? 'px-4 py-2' : 'px-5 py-8 text-sm text-slate-500'
+                }
               >
                 {emptyContext.kind === 'loading' ? (
-                  <LoadingStatus>Loading columns…</LoadingStatus>
+                  <SkeletonTableRows rows={8} columns={columnCount} label="Loading columns…" />
                 ) : emptyContext.kind === 'error' ? (
                   'Catalog data is unavailable right now. Use Retry above to reload connections or snapshots.'
                 ) : emptyContext.kind === 'no-connections' ? (

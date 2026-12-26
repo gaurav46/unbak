@@ -129,6 +129,8 @@ export function RolesTab({
       onRetry={() => void rolesQuery.refetch()}
       isRetrying={rolesQuery.isFetching}
       loadingLabel="Loading role definitions…"
+      loadingVariant="list"
+      loadingCount={4}
       errorTitle="Unable to load roles."
       errorFallback="Could not load roles."
     >
