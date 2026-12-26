@@ -268,7 +268,7 @@ export function LoginScreen({ preservedScreen = null }: LoginScreenProps) {
                     <div className="font-semibold leading-snug text-rose-900">
                       Server unreachable
                     </div>
-                    <div className="mt-0.5 text-[11px] leading-tight text-rose-700">
+                    <div className="mt-0.5 text-[11px] leading-tight text-rose-700 wrap-break-word">
                       {resetStatusErrorDetail(resetStatusQuery.error)}
                     </div>
                   </div>

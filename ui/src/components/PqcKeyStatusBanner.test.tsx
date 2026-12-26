@@ -59,7 +59,9 @@ describe('PqcKeyStatusBanner', () => {
     const region = screen.getByRole('region', { name: 'Activation security status' });
     expect(region).toHaveClass('bg-rose-50');
     expect(within(region).getByRole('alert')).toHaveTextContent(/server unreachable/i);
-    expect(region).toHaveTextContent(/cannot reach unbak-server to fetch the encryption key/i);
+    expect(
+      within(region).getByText(/cannot reach unbak-server to fetch the encryption key/i),
+    ).toHaveClass('wrap-break-word');
 
     const retryButton = within(region).getByRole('button', { name: /^retry$/i });
     expect(retryButton).toBeEnabled();
@@ -103,9 +105,9 @@ describe('PqcKeyStatusBanner', () => {
 
     const region = screen.getByRole('region', { name: 'Activation security status' });
     expect(region).toHaveClass('bg-emerald-50');
-    expect(region).toHaveTextContent(
-      'Password encrypted with ML-KEM-768 before leaving your browser.',
-    );
+    expect(
+      within(region).getByText('Password encrypted with ML-KEM-768 before leaving your browser.'),
+    ).toHaveClass('wrap-break-word');
     expect(
       within(region).queryByRole('button', { name: /security details/i }),
     ).not.toBeInTheDocument();
@@ -132,6 +134,7 @@ describe('PqcKeyStatusBanner', () => {
 
     const region = screen.getByRole('region', { name: 'Sign-in security status' });
     const toggle = within(region).getByRole('button', { name: /security details/i });
+    expect(toggle).toHaveClass('focus-ring-visible');
     expect(toggle).toHaveAttribute('aria-expanded', 'false');
     expect(toggle).not.toHaveAttribute('aria-controls');
 

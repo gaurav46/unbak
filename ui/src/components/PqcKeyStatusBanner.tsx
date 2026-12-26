@@ -82,7 +82,7 @@ export function PqcKeyStatusBanner({
           <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-700" aria-hidden="true" />
           <div className="min-w-0">
             <div className="font-semibold leading-snug text-rose-900">Server unreachable</div>
-            <div className="mt-0.5 text-[11px] leading-tight text-rose-700">
+            <div className="mt-0.5 text-[11px] leading-tight text-rose-700 wrap-break-word">
               {offlineKeyErrorDetail(error)}
             </div>
           </div>
@@ -109,7 +109,7 @@ export function PqcKeyStatusBanner({
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0">
             <KeyRound className="h-4 w-4 shrink-0" aria-hidden="true" />
-            <div className="font-semibold">{readyLabel}</div>
+            <div className="min-w-0 font-semibold wrap-break-word">{readyLabel}</div>
           </div>
           {showSecurityDetails && (
             <button
@@ -117,7 +117,7 @@ export function PqcKeyStatusBanner({
               aria-expanded={securityDetailsOpen}
               aria-controls={securityDetailsOpen ? resolvedDetailsId : undefined}
               onClick={() => setSecurityDetailsOpen((prev) => !prev)}
-              className="inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium text-emerald-900 hover:bg-emerald-100"
+              className="inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium text-emerald-900 hover:bg-emerald-100 focus-ring-visible"
             >
               <ChevronRight
                 className={`h-3 w-3 transition-transform ${securityDetailsOpen ? 'rotate-90' : ''}`}
