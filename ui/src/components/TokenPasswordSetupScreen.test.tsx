@@ -1,4 +1,4 @@
-import { render, screen } from '@testing-library/react';
+import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { CheckCircle2 } from 'lucide-react';
 import { describe, expect, it, vi } from 'vitest';
@@ -158,5 +158,80 @@ describe('TokenPasswordSetupScreen', () => {
 
     await user.click(screen.getByRole('button', { name: 'Activate account & sign in' }));
     expect(onSubmit).toHaveBeenCalledTimes(1);
+  });
+
+  it('restores focus to the New password input and announces readiness when offline Retry recovers', async () => {
+    const user = userEvent.setup();
+    const onRetryPqcKeys = vi.fn();
+    const { props, rerender } = renderScreen({
+      hasKemKey: false,
+      isOffline: true,
+      offlineError: new Error('Cannot reach unbak-server to fetch the encryption key.'),
+      onRetryPqcKeys,
+      canSubmit: false,
+    });
+
+    const securityRegion = screen.getByRole('region', { name: 'Activation security status' });
+    expect(within(securityRegion).getByRole('alert')).toHaveTextContent(/server unreachable/i);
+
+    await user.click(within(securityRegion).getByRole('button', { name: /^retry$/i }));
+    expect(onRetryPqcKeys).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <ThemeProvider>
+        <TokenPasswordSetupScreen
+          {...props}
+          hasKemKey={true}
+          isOffline={false}
+          offlineError={null}
+          canSubmit={true}
+        />
+      </ThemeProvider>,
+    );
+
+    const status = within(securityRegion).getByRole('status');
+    expect(status).toHaveAttribute('aria-live', 'polite');
+    expect(status).toHaveAttribute('aria-atomic', 'true');
+    expect(status).toHaveTextContent(
+      'Password encrypted with ML-KEM-768 before leaving your browser.',
+    );
+    expect(document.activeElement).not.toBe(document.body);
+    expect(screen.getByLabelText('New password')).toHaveFocus();
+  });
+
+  it('falls back focus to main when offline Retry recovers while the password form is not rendered', async () => {
+    const user = userEvent.setup();
+    const onRetryPqcKeys = vi.fn();
+    const { props, rerender } = renderScreen({
+      isInvalid: true,
+      hasKemKey: false,
+      isOffline: true,
+      offlineError: new Error('Cannot reach unbak-server to fetch the encryption key.'),
+      onRetryPqcKeys,
+      canSubmit: false,
+    });
+
+    const main = screen.getByRole('main');
+    expect(main).toHaveAttribute('tabindex', '-1');
+
+    const securityRegion = screen.getByRole('region', { name: 'Activation security status' });
+    await user.click(within(securityRegion).getByRole('button', { name: /^retry$/i }));
+    expect(onRetryPqcKeys).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <ThemeProvider>
+        <TokenPasswordSetupScreen
+          {...props}
+          isInvalid={true}
+          hasKemKey={true}
+          isOffline={false}
+          offlineError={null}
+          canSubmit={false}
+        />
+      </ThemeProvider>,
+    );
+
+    expect(document.activeElement).not.toBe(document.body);
+    expect(main).toHaveFocus();
   });
 });

@@ -96,6 +96,8 @@ export function TokenPasswordSetupScreen({
   onSubmit,
   onBackToSignIn,
 }: TokenPasswordSetupScreenProps) {
+  const mainRef = useRef<HTMLElement | null>(null);
+  const newPasswordInputRef = useRef<HTMLInputElement | null>(null);
   const invalidHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const wasValidatingRef = useRef(isLoading);
 
@@ -122,7 +124,11 @@ export function TokenPasswordSetupScreen({
       : undefined);
 
   return (
-    <main className="relative min-h-screen bg-surface flex items-center justify-center px-4 py-16">
+    <main
+      ref={mainRef}
+      tabIndex={-1}
+      className="focus-ring-visible relative min-h-screen bg-surface flex items-center justify-center px-4 py-16"
+    >
       <div className="absolute right-4 top-4">
         <ThemeSwitcher />
       </div>
@@ -150,6 +156,8 @@ export function TokenPasswordSetupScreen({
             loadingLabel={pqcLoadingText}
             showSecurityDetails={Boolean(kemKey)}
             detailsId={pqcDetailsId}
+            retryReturnFocusRef={newPasswordInputRef}
+            retryFallbackRef={mainRef}
           />
         )}
 
@@ -214,6 +222,7 @@ export function TokenPasswordSetupScreen({
               {(controlProps) => (
                 <TextInput
                   {...controlProps}
+                  ref={newPasswordInputRef}
                   type="password"
                   autoComplete="new-password"
                   required
