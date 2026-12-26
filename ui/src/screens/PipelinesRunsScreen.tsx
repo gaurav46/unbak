@@ -967,12 +967,13 @@ export function PipelinesRunsScreen({
     );
   };
   const handleToggleSchedule = (pipeline: Pipeline) => {
+    const scheduleSummary = summarizePipelineSchedules(pipeline);
     setActionError(null);
     setPendingScheduleIds((prev) => new Set(prev).add(pipeline.id));
     updateSchedule.mutate(
       {
         pipelineId: pipeline.id,
-        body: { schedule_enabled: !pipeline.schedule_enabled },
+        body: { schedule_enabled: !scheduleSummary.hasEnabledSchedule },
       },
       {
         onError: (err) => setActionError(errorMessage(err)),
@@ -1531,6 +1532,7 @@ export function PipelinesRunsScreen({
               const isStatusExpanded = expandedStatusPipelineIds.has(pipe.id);
               const statusPanelId = `pipeline-status-panel-${pipe.id}`;
               const isAutoPaused = Boolean(pipe.auto_disabled_at);
+              const scheduleSummary = summarizePipelineSchedules(pipe);
               const showWarningStreak =
                 !isAutoPaused &&
                 pipe.consecutive_failures > 0 &&
@@ -1650,13 +1652,13 @@ export function PipelinesRunsScreen({
                                   >
                                     Drift gate: {formatDriftPolicy(pipe.drift_policy)}
                                   </span>
-                                  {pipe.schedule_cron ? (
+                                  {scheduleSummary.hasSchedules ? (
                                     <>
                                       <span
                                         className={
                                           isAutoPaused
                                             ? 'inline-flex items-center gap-1 rounded-full border border-rose-200 bg-rose-50 px-2 py-0.5 text-[11px] font-semibold text-rose-800'
-                                            : pipe.schedule_enabled
+                                            : scheduleSummary.hasEnabledSchedule
                                               ? 'inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-800'
                                               : 'inline-flex items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-800'
                                         }
@@ -1665,7 +1667,7 @@ export function PipelinesRunsScreen({
                                           className={
                                             isAutoPaused
                                               ? 'h-1.5 w-1.5 rounded-full bg-rose-600'
-                                              : pipe.schedule_enabled
+                                              : scheduleSummary.hasEnabledSchedule
                                                 ? 'h-1.5 w-1.5 rounded-full bg-emerald-600'
                                                 : 'h-1.5 w-1.5 rounded-full bg-amber-600'
                                           }
@@ -1673,8 +1675,10 @@ export function PipelinesRunsScreen({
                                         />
                                         {isAutoPaused
                                           ? 'Auto-paused'
-                                          : pipe.schedule_enabled
-                                            ? 'Active'
+                                          : scheduleSummary.hasEnabledSchedule
+                                            ? scheduleSummary.pausedCount > 0
+                                              ? `Active (${scheduleSummary.activeCount}/${scheduleSummary.totalCount})`
+                                              : 'Active'
                                             : 'Paused'}
                                       </span>
                                       <span className="inline-flex items-center gap-1 font-mono text-slate-700">
@@ -1682,12 +1686,13 @@ export function PipelinesRunsScreen({
                                           className="h-3 w-3 text-slate-500"
                                           aria-hidden="true"
                                         />
-                                        {pipe.schedule_cron} ({pipe.schedule_timezone ?? 'UTC'})
+                                        {scheduleSummary.primaryCron} (
+                                        {scheduleSummary.primaryTimezone ?? 'UTC'})
                                       </span>
-                                      {(pipe.schedules?.length ?? 0) > 1 && (
+                                      {scheduleSummary.totalCount > 1 && (
                                         <DetailPopover
                                           heading="All schedules"
-                                          content={(pipe.schedules ?? [])
+                                          content={scheduleSummary.entries
                                             .map(
                                               (entry, idx) =>
                                                 `${entry.label || `Schedule ${idx + 1}`}: ${entry.cron} (${entry.timezone ?? 'UTC'})${entry.enabled ? '' : ' [paused]'}`,
@@ -1697,19 +1702,24 @@ export function PipelinesRunsScreen({
                                           triggerTestId={`pipeline-extra-schedules-${pipe.id}`}
                                           triggerClassName="inline-flex items-center rounded-full border border-indigo-200 bg-indigo-50 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-700 hover:bg-indigo-100 cursor-pointer focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
                                         >
-                                          +{(pipe.schedules?.length ?? 1) - 1} more
+                                          +{scheduleSummary.totalCount - 1} more
                                         </DetailPopover>
                                       )}
-                                      {pipe.schedule_enabled && pipe.next_run_at ? (
+                                      {scheduleSummary.hasEnabledSchedule &&
+                                      scheduleSummary.nextRunAt ? (
                                         <span className="text-slate-500">
                                           · Next run:{' '}
                                           {formatScheduleTime(
-                                            pipe.next_run_at,
-                                            pipe.schedule_timezone,
+                                            scheduleSummary.nextRunAt,
+                                            scheduleSummary.nextRunTimezone,
                                           )}
                                         </span>
                                       ) : !isAutoPaused ? (
-                                        <span className="text-slate-500">· Schedule paused</span>
+                                        <span className="text-slate-500">
+                                          {scheduleSummary.totalCount > 1
+                                            ? `· All ${scheduleSummary.totalCount} schedules paused`
+                                            : '· Schedule paused'}
+                                        </span>
                                       ) : null}
                                       <span
                                         data-testid={`pipeline-freshness-meta-${pipe.id}`}
@@ -1737,25 +1747,9 @@ export function PipelinesRunsScreen({
                                       )}
                                     </>
                                   ) : (
-                                    <>
-                                      <span className="text-slate-500">Manual only</span>
-                                      {canCreate && (
-                                        <>
-                                          <span className="text-slate-500" aria-hidden="true">
-                                            ·
-                                          </span>
-                                          <button
-                                            {...scheduleTriggerProps}
-                                            type="button"
-                                            aria-label={`Add schedule for ${pipe.name}`}
-                                            onClick={toggleSchedule}
-                                            className="font-medium text-indigo-700 hover:underline focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 rounded"
-                                          >
-                                            Add Schedule
-                                          </button>
-                                        </>
-                                      )}
-                                    </>
+                                    <span className="inline-flex items-center rounded-full border border-slate-200 bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-600">
+                                      Manual only
+                                    </span>
                                   )}
                                 </div>
                                 <div
@@ -1942,21 +1936,23 @@ export function PipelinesRunsScreen({
                               <BarChart3 className="h-3.5 w-3.5" aria-hidden="true" />
                               Status &amp; History
                             </OutlinedButton>
-                            {canCreate && pipe.schedule_cron && (
+                            {canCreate && (
                               <>
-                                {!isAutoPaused && (
+                                {scheduleSummary.hasSchedules && !isAutoPaused && (
                                   <ActionButton
                                     tone="outlined"
                                     pending={isTogglingSchedule}
-                                    pendingLabel={pipe.schedule_enabled ? 'Pausing…' : 'Resuming…'}
+                                    pendingLabel={
+                                      scheduleSummary.hasEnabledSchedule ? 'Pausing…' : 'Resuming…'
+                                    }
                                     onClick={() => handleToggleSchedule(pipe)}
                                     aria-label={
-                                      pipe.schedule_enabled
+                                      scheduleSummary.hasEnabledSchedule
                                         ? `Pause schedule for ${pipe.name}`
                                         : `Resume schedule for ${pipe.name}`
                                     }
                                     icon={
-                                      pipe.schedule_enabled ? (
+                                      scheduleSummary.hasEnabledSchedule ? (
                                         <Pause className="h-3.5 w-3.5" aria-hidden="true" />
                                       ) : (
                                         <Play className="h-3.5 w-3.5" aria-hidden="true" />
@@ -1964,17 +1960,25 @@ export function PipelinesRunsScreen({
                                     }
                                     className="rounded-full px-3 py-1.5 text-xs font-semibold"
                                   >
-                                    {pipe.schedule_enabled ? 'Pause' : 'Resume'}
+                                    {scheduleSummary.hasEnabledSchedule ? 'Pause' : 'Resume'}
                                   </ActionButton>
                                 )}
                                 <OutlinedButton
                                   {...scheduleTriggerProps}
-                                  aria-label={`Edit schedule for ${pipe.name}`}
+                                  aria-label={
+                                    scheduleSummary.hasSchedules
+                                      ? `Edit schedule for ${pipe.name}`
+                                      : `Add schedule for ${pipe.name}`
+                                  }
                                   onClick={toggleSchedule}
                                   className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold"
                                 >
-                                  <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
-                                  Edit Schedule
+                                  {scheduleSummary.hasSchedules ? (
+                                    <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                                  ) : (
+                                    <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                                  )}
+                                  {scheduleSummary.hasSchedules ? 'Edit Schedule' : 'Add Schedule'}
                                 </OutlinedButton>
                               </>
                             )}
@@ -4730,26 +4734,13 @@ function EditPipelineForm({
             disabled={update.isPending}
           />
           {requiresClearConfirmation && (
-            <div
-              role="alert"
-              data-testid="edit-pipeline-clear-schedules-warning"
-              className="rounded-md border border-amber-300 bg-amber-50 px-3 py-2.5 text-amber-950 space-y-2"
-            >
-              <p className="font-medium">
-                Switching to Manual only will delete all {initialScheduleCount} existing schedules
-                when you save.
-              </p>
-              <label className="inline-flex items-center gap-2 cursor-pointer text-[11px] font-medium text-amber-900">
-                <input
-                  type="checkbox"
-                  checked={confirmClearSchedules}
-                  disabled={update.isPending}
-                  onChange={(e) => setConfirmClearSchedules(e.target.checked)}
-                  className="h-3.5 w-3.5 rounded border border-amber-400 accent-amber-700 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-700"
-                />
-                Confirm deleting all {initialScheduleCount} schedules
-              </label>
-            </div>
+            <ClearSchedulesConfirmation
+              scheduleCount={initialScheduleCount}
+              checked={confirmClearSchedules}
+              disabled={update.isPending}
+              testId="edit-pipeline-clear-schedules-warning"
+              onCheckedChange={setConfirmClearSchedules}
+            />
           )}
         </div>
         <div className="sm:col-span-2">
@@ -4946,6 +4937,130 @@ const ADDITIONAL_SCHEDULE_DEFAULT_CRONS = [
   '0 18 * * *',
   '0 2 * * *',
 ];
+
+interface PipelineScheduleSummaryEntry {
+  label: string | null;
+  cron: string;
+  timezone: string | null;
+  enabled: boolean;
+  next_run_at: string | null;
+}
+
+interface PipelineScheduleSummary {
+  entries: PipelineScheduleSummaryEntry[];
+  hasSchedules: boolean;
+  totalCount: number;
+  activeCount: number;
+  pausedCount: number;
+  hasEnabledSchedule: boolean;
+  primaryCron: string | null;
+  primaryTimezone: string | null;
+  nextRunAt: string | null;
+  nextRunTimezone: string | null;
+}
+
+function summarizePipelineSchedules(pipe: Pipeline): PipelineScheduleSummary {
+  const entries: PipelineScheduleSummaryEntry[] =
+    pipe.schedules && pipe.schedules.length > 0
+      ? pipe.schedules.map((entry) => ({
+          label: entry.label ?? null,
+          cron: entry.cron,
+          timezone: entry.timezone ?? null,
+          enabled: entry.enabled,
+          next_run_at: entry.next_run_at ?? null,
+        }))
+      : pipe.schedule_cron
+        ? [
+            {
+              label: null,
+              cron: pipe.schedule_cron,
+              timezone: pipe.schedule_timezone ?? null,
+              enabled: pipe.schedule_enabled,
+              next_run_at: pipe.next_run_at ?? null,
+            },
+          ]
+        : [];
+
+  const totalCount = entries.length;
+  const enabledEntries = entries.filter((entry) => entry.enabled);
+  const activeCount = enabledEntries.length;
+  const pausedCount = totalCount - activeCount;
+  const hasEnabledSchedule = activeCount > 0;
+
+  let earliestFiring: PipelineScheduleSummaryEntry | null = null;
+  let earliestMs = Number.POSITIVE_INFINITY;
+  for (const entry of enabledEntries) {
+    if (!entry.next_run_at) continue;
+    const parsedMs = Date.parse(entry.next_run_at);
+    if (Number.isFinite(parsedMs)) {
+      if (parsedMs < earliestMs) {
+        earliestMs = parsedMs;
+        earliestFiring = entry;
+      }
+    } else if (!earliestFiring || entry.next_run_at < (earliestFiring.next_run_at ?? '')) {
+      earliestFiring = entry;
+    }
+  }
+
+  const primaryEntry = earliestFiring ?? enabledEntries[0] ?? entries[0] ?? null;
+  const nextRunAt =
+    earliestFiring?.next_run_at ?? (hasEnabledSchedule ? (pipe.next_run_at ?? null) : null);
+  const nextRunTimezone = earliestFiring?.timezone ?? primaryEntry?.timezone ?? null;
+
+  return {
+    entries,
+    hasSchedules: totalCount > 0,
+    totalCount,
+    activeCount,
+    pausedCount,
+    hasEnabledSchedule,
+    primaryCron: primaryEntry?.cron ?? null,
+    primaryTimezone: primaryEntry?.timezone ?? null,
+    nextRunAt,
+    nextRunTimezone,
+  };
+}
+
+function ClearSchedulesConfirmation({
+  scheduleCount,
+  checked,
+  disabled,
+  testId,
+  onCheckedChange,
+}: {
+  scheduleCount: number;
+  checked: boolean;
+  disabled: boolean;
+  testId: string;
+  onCheckedChange: (checked: boolean) => void;
+}) {
+  const isPlural = scheduleCount !== 1;
+  return (
+    <div
+      role="alert"
+      data-testid={testId}
+      className="rounded-md border border-amber-300 bg-amber-50 px-3 py-2.5 text-amber-950 space-y-2"
+    >
+      <p className="font-medium">
+        Switching to Manual only will delete{' '}
+        {isPlural ? `all ${scheduleCount} existing schedules` : '1 existing schedule'} when you
+        save.
+      </p>
+      <label className="inline-flex items-center gap-2 cursor-pointer text-[11px] font-medium text-amber-900">
+        <input
+          type="checkbox"
+          checked={checked}
+          disabled={disabled}
+          onChange={(e) => onCheckedChange(e.target.checked)}
+          className="h-3.5 w-3.5 rounded border border-amber-400 accent-amber-700 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-700"
+        />
+        {isPlural
+          ? `Confirm deleting all ${scheduleCount} schedules`
+          : 'Confirm deleting 1 schedule'}
+      </label>
+    </div>
+  );
+}
 
 interface ScheduleRowDraft {
   key: string;
@@ -5437,11 +5552,16 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
   const updateSchedule = useUpdatePipelineSchedule();
   const announce = useLiveAnnounce();
   const nextRowKeyRef = useRef(1);
-  const [rows, setRows] = useState<ScheduleRowDraft[]>(() => buildInitialScheduleRows(pipeline));
-  const [expandedKey, setExpandedKey] = useState<string | null>(() => {
-    const initial = buildInitialScheduleRows(pipeline);
-    return initial.at(-1)?.key ?? null;
-  });
+  const [initialRows] = useState<ScheduleRowDraft[]>(() => buildInitialScheduleRows(pipeline));
+  const [rows, setRows] = useState<ScheduleRowDraft[]>(() => initialRows);
+  const [expandedKey, setExpandedKey] = useState<string | null>(
+    () => initialRows.at(-1)?.key ?? null,
+  );
+  const initialScheduleCount = useMemo(
+    () => summarizePipelineSchedules(pipeline).totalCount,
+    [pipeline],
+  );
+  const [confirmClearSchedules, setConfirmClearSchedules] = useState(false);
   const [warnCountInput, setWarnCountInput] = useState(
     String(pipeline.failure_warning_count ?? 20),
   );
@@ -5472,10 +5592,14 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
   );
   const [error, setError] = useState<string | null>(null);
 
-  const { rowEvaluations, firstInvalidRow, scheduleListError, hasInvalidCron } = useMemo(
-    () => evaluateScheduleRows(rows),
-    [rows],
-  );
+  const {
+    rowEvaluations,
+    firstInvalidRow,
+    scheduleListError,
+    hasInvalidCron,
+    activeConfigurationCount,
+  } = useMemo(() => evaluateScheduleRows(rows), [rows]);
+  const requiresClearConfirmation = initialScheduleCount > 0 && activeConfigurationCount === 0;
 
   const parsedWarnCount = Number.parseInt(warnCountInput, 10);
   const parsedWarnDays = Number.parseInt(warnDaysInput, 10);
@@ -5585,10 +5709,19 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
   );
 
   const validationError = scheduleListError ?? guardrailError ?? retryPolicyError;
-  const canSave = !hasInvalidCron && validationError === null;
+  const canSave =
+    !hasInvalidCron &&
+    validationError === null &&
+    (!requiresClearConfirmation || confirmClearSchedules);
 
   const updateRow = (key: string, updater: (row: ScheduleRowDraft) => ScheduleRowDraft) => {
-    setRows((prev) => prev.map((row) => (row.key === key ? updater(row) : row)));
+    setRows((prev) => {
+      const next = prev.map((row) => (row.key === key ? updater(row) : row));
+      if (evaluateScheduleRows(next).activeConfigurationCount > 0) {
+        setConfirmClearSchedules(false);
+      }
+      return next;
+    });
     setError(null);
   };
 
@@ -5609,6 +5742,7 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
       },
     ]);
     setExpandedKey(newKey);
+    setConfirmClearSchedules(false);
     setError(null);
     return newKey;
   };
@@ -5618,6 +5752,9 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
     setRows(next);
     if (expandedKey === key) {
       setExpandedKey(next.at(-1)?.key ?? null);
+    }
+    if (evaluateScheduleRows(next).activeConfigurationCount > 0) {
+      setConfirmClearSchedules(false);
     }
     setError(null);
   };
@@ -5701,6 +5838,16 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
         onRemoveRow={handleRemoveRow}
         disabled={updateSchedule.isPending}
       />
+
+      {requiresClearConfirmation && (
+        <ClearSchedulesConfirmation
+          scheduleCount={initialScheduleCount}
+          checked={confirmClearSchedules}
+          disabled={updateSchedule.isPending}
+          testId="inline-schedule-clear-schedules-warning"
+          onCheckedChange={setConfirmClearSchedules}
+        />
+      )}
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 pt-2 border-t border-slate-200">
         <div className="rounded-md border border-slate-200 bg-white p-3 space-y-2.5">
@@ -5947,9 +6094,19 @@ function CreatePipelineForm({
       setSelectedVersion(null);
     }
   }
-  const [scheduleMode, setScheduleMode] = useState<ScheduleMode>('manual');
-  const [cron, setCron] = useState('');
-  const [scheduleTimezone, setScheduleTimezone] = useState('UTC');
+  const nextScheduleRowKeyRef = useRef(1);
+  const [scheduleRows, setScheduleRows] = useState<ScheduleRowDraft[]>(() => [
+    {
+      key: 'schedule-init-0',
+      id: null,
+      label: '',
+      mode: 'manual',
+      cron: '',
+      timezone: 'UTC',
+      enabled: true,
+    },
+  ]);
+  const [expandedScheduleKey, setExpandedScheduleKey] = useState<string | null>('schedule-init-0');
   const [driftPolicy, setDriftPolicy] = useState<DriftPolicy | ''>('');
   const [preRunFreshnessEnabledOverride, setPreRunFreshnessEnabledOverride] = useState<
     boolean | null
@@ -6025,17 +6182,73 @@ function CreatePipelineForm({
     !approvedVersionsQuery.error &&
     approvedVersions.length === 0;
 
-  const { trimmedCron, isCronInvalid } = validateScheduleCron(scheduleMode, cron, scheduleTimezone);
+  const { rowEvaluations, firstInvalidRow, scheduleListError, hasInvalidCron } = useMemo(
+    () => evaluateScheduleRows(scheduleRows),
+    [scheduleRows],
+  );
+  const currentSerializedSchedules = useMemo(
+    () => serializeScheduleRows(rowEvaluations),
+    [rowEvaluations],
+  );
+  const isScheduleInvalid = hasInvalidCron || scheduleListError !== null;
+  const hasAnyScheduledRow = scheduleRows.some((row) => row.mode !== 'manual');
+
+  const handleUpdateScheduleRow = (
+    key: string,
+    updater: (row: ScheduleRowDraft) => ScheduleRowDraft,
+  ) => {
+    setScheduleRows((prev) => prev.map((row) => (row.key === key ? updater(row) : row)));
+    setError(null);
+  };
+
+  const handleAddScheduleRow = (): string | null => {
+    if (scheduleRows.length >= MAX_PIPELINE_SCHEDULES) return null;
+    const newKey = `schedule-new-${nextScheduleRowKeyRef.current++}`;
+    const defaultCron = pickNextScheduleDefaultCron(scheduleRows);
+    setScheduleRows((prev) => [
+      ...prev,
+      {
+        key: newKey,
+        id: null,
+        label: '',
+        mode: 'scheduled',
+        cron: defaultCron,
+        timezone: 'UTC',
+        enabled: true,
+      },
+    ]);
+    setExpandedScheduleKey(newKey);
+    setError(null);
+    return newKey;
+  };
+
+  const handleRemoveScheduleRow = (key: string) => {
+    const next = scheduleRows.filter((row) => row.key !== key);
+    setScheduleRows(next);
+    if (expandedScheduleKey === key) {
+      setExpandedScheduleKey(next.at(-1)?.key ?? null);
+    }
+    setError(null);
+  };
 
   const submit = (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (isScheduleInvalid && firstInvalidRow && expandedScheduleKey !== firstInvalidRow.row.key) {
+      flushSync(() => {
+        setExpandedScheduleKey(firstInvalidRow.row.key);
+      });
+    }
     if (
       !validatePipelineFormSubmission({
         name,
         setNameError,
         nameFieldId: 'create-pipeline-name',
-        isCronInvalid,
-        cronFieldId: 'create-pipeline-schedule-cron',
+        isCronInvalid: isScheduleInvalid,
+        cronFieldId: firstInvalidRow
+          ? firstInvalidRow.row.mode === 'scheduled'
+            ? `create-pipeline-schedule-preset-${firstInvalidRow.row.key}`
+            : `create-pipeline-schedule-cron-${firstInvalidRow.row.key}`
+          : 'create-pipeline-schedule-cron',
         namingValidation,
         namingFormatFieldId: 'create-pipeline-namespace-format',
         namingPrefixFieldId: 'create-pipeline-table-prefix',
@@ -6060,6 +6273,8 @@ function CreatePipelineForm({
       return;
     }
     setError(null);
+    const primaryProjected =
+      currentSerializedSchedules.find((s) => s.enabled) ?? currentSerializedSchedules[0] ?? null;
     create.mutate(
       {
         name: name.trim(),
@@ -6069,11 +6284,13 @@ function CreatePipelineForm({
         sink_id: policy.sink_id,
         target_mode: policy.target_mode,
         ...(driftPolicy ? { drift_policy: driftPolicy } : {}),
-        pre_run_freshness_check_enabled:
-          scheduleMode === 'manual' ? false : effectivePreRunFreshnessEnabled,
+        pre_run_freshness_check_enabled: hasAnyScheduledRow
+          ? effectivePreRunFreshnessEnabled
+          : false,
         pre_run_freshness_limit_secs: preRunFreshnessLimitSecs,
-        schedule_cron: trimmedCron || null,
-        schedule_timezone: serializeScheduleTimezone(scheduleMode, scheduleTimezone),
+        schedules: currentSerializedSchedules,
+        schedule_cron: primaryProjected ? primaryProjected.cron : null,
+        schedule_timezone: primaryProjected ? (primaryProjected.timezone ?? null) : null,
         ...(effectiveNamingMode ? { destination_namespace_mode: effectiveNamingMode } : {}),
         destination_namespace_format:
           effectiveNamingMode === 'custom' ? namingDraft.format.trim() || null : null,
@@ -6228,29 +6445,22 @@ function CreatePipelineForm({
         </p>
       </div>
       <div className="sm:col-span-2">
-        <ScheduleEditorFields
-          cronFieldId="create-pipeline-schedule-cron"
-          mode={scheduleMode}
-          cron={cron}
-          timezone={scheduleTimezone}
-          onModeChange={(nextMode) => {
-            setScheduleMode(nextMode);
-            setError(null);
-          }}
-          onCronChange={(nextCron) => {
-            setCron(nextCron);
-            setError(null);
-          }}
-          onTimezoneChange={(nextTimezone) => {
-            setScheduleTimezone(nextTimezone);
-            setError(null);
-          }}
+        <MultiScheduleListEditor
+          idPrefix="create-pipeline-schedule"
+          rows={scheduleRows}
+          rowEvaluations={rowEvaluations}
+          expandedKey={expandedScheduleKey}
+          onExpandedKeyChange={setExpandedScheduleKey}
+          onUpdateRow={handleUpdateScheduleRow}
+          onAddRow={handleAddScheduleRow}
+          onRemoveRow={handleRemoveScheduleRow}
+          disabled={create.isPending}
         />
       </div>
       <div className="sm:col-span-2">
         <PreRunFreshnessFields
           idPrefix="create-pipeline"
-          isScheduled={scheduleMode !== 'manual'}
+          isScheduled={hasAnyScheduledRow}
           enabled={effectivePreRunFreshnessEnabled}
           limitSecs={preRunFreshnessLimitSecs}
           onEnabledChange={setPreRunFreshnessEnabledOverride}
@@ -6400,7 +6610,7 @@ function CreatePipelineForm({
             approvedVersionsQuery.isLoading ||
             Boolean(approvedVersionsQuery.error) ||
             effectiveVersion === null ||
-            isCronInvalid ||
+            isScheduleInvalid ||
             !namingValidation.isValid
           }
           pending={create.isPending}
