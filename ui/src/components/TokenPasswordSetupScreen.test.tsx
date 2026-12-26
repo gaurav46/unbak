@@ -234,4 +234,74 @@ describe('TokenPasswordSetupScreen', () => {
     expect(document.activeElement).not.toBe(document.body);
     expect(main).toHaveFocus();
   });
+
+  it('renders the amber transient-error recovery card with Try again and preserves history on Return to sign in', async () => {
+    const user = userEvent.setup();
+    const onRetryValidation = vi.fn();
+    const onBackToSignIn = vi.fn();
+
+    const { rerender, props } = renderScreen({
+      isTransientError: true,
+      transientErrorAriaLabel: 'Invitation verification temporarily unavailable',
+      transientErrorHeading: 'Unable to verify invitation link',
+      transientErrorMessage:
+        'We could not reach unbak-server to check your link. Your invitation may still be valid. Try again once the server is available.',
+      isRetryingValidation: false,
+      onRetryValidation,
+      onBackToSignIn,
+    });
+
+    const alert = screen.getByRole('alert', {
+      name: 'Invitation verification temporarily unavailable',
+    });
+    expect(alert).toHaveClass('border-amber-300');
+    expect(
+      screen.getByRole('heading', { name: 'Unable to verify invitation link' }),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/your invitation may still be valid/i)).toBeInTheDocument();
+    expect(screen.queryByText(/no longer valid/i)).toBeNull();
+
+    await user.click(screen.getByRole('button', { name: 'Try again' }));
+    expect(onRetryValidation).toHaveBeenCalledTimes(1);
+
+    await user.click(screen.getByRole('button', { name: 'Return to sign in' }));
+    expect(onBackToSignIn).toHaveBeenCalledWith({ preserveHistory: true });
+
+    rerender(
+      <ThemeProvider>
+        <TokenPasswordSetupScreen {...props} isRetryingValidation={true} />
+      </ThemeProvider>,
+    );
+    expect(screen.getByRole('button', { name: /retrying…/i })).toBeDisabled();
+  });
+
+  it('focuses the transient-error heading when transitioning from loading and the invalid heading when transitioning to invalid', () => {
+    const { rerender, props } = renderScreen({ isLoading: true });
+
+    rerender(
+      <ThemeProvider>
+        <TokenPasswordSetupScreen
+          {...props}
+          isLoading={false}
+          isTransientError={true}
+          transientErrorHeading="Unable to verify invitation link"
+        />
+      </ThemeProvider>,
+    );
+    expect(screen.getByRole('heading', { name: 'Unable to verify invitation link' })).toHaveFocus();
+
+    rerender(
+      <ThemeProvider>
+        <TokenPasswordSetupScreen
+          {...props}
+          isLoading={false}
+          isTransientError={false}
+          isInvalid={true}
+        />
+      </ThemeProvider>,
+    );
+    expect(
+      screen.getByRole('heading', { name: 'Invitation link is no longer valid' }),
+    ).toHaveFocus();
+  });
 });
