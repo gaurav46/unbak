@@ -61,6 +61,7 @@ import {
   PipelineRunSparkline,
 } from '../components/PipelineRunSparkline';
 import { PipelineSyncStatusPanel } from '../components/PipelineSyncStatusPanel';
+import { DetailPopover } from '../components/DetailPopover';
 import { WorkspaceHealthStrip } from '../components/WorkspaceHealthStrip';
 import { RunTimelinePanel } from '../components/RunTimelinePanel';
 import { WorkerOfflineBanner } from '../components/WorkerFleetStatus';
@@ -1664,18 +1665,20 @@ export function PipelinesRunsScreen({
                                         {pipe.schedule_cron} ({pipe.schedule_timezone ?? 'UTC'})
                                       </span>
                                       {(pipe.schedules?.length ?? 0) > 1 && (
-                                        <span
-                                          data-testid={`pipeline-extra-schedules-${pipe.id}`}
-                                          title={pipe.schedules
-                                            ?.map(
+                                        <DetailPopover
+                                          heading="All schedules"
+                                          content={(pipe.schedules ?? [])
+                                            .map(
                                               (entry, idx) =>
                                                 `${entry.label || `Schedule ${idx + 1}`}: ${entry.cron} (${entry.timezone ?? 'UTC'})${entry.enabled ? '' : ' [paused]'}`,
                                             )
                                             .join('\n')}
-                                          className="inline-flex items-center rounded-full border border-indigo-200 bg-indigo-50 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-700"
+                                          ariaLabel={`All schedules for ${pipe.name}`}
+                                          triggerTestId={`pipeline-extra-schedules-${pipe.id}`}
+                                          triggerClassName="inline-flex items-center rounded-full border border-indigo-200 bg-indigo-50 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-700 hover:bg-indigo-100 cursor-pointer focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
                                         >
                                           +{(pipe.schedules?.length ?? 1) - 1} more
-                                        </span>
+                                        </DetailPopover>
                                       )}
                                       {pipe.schedule_enabled && pipe.next_run_at ? (
                                         <span className="text-slate-500">
@@ -1760,6 +1763,8 @@ export function PipelinesRunsScreen({
                                     pipelineId={pipe.id}
                                     pipelineName={pipe.name}
                                     healthItem={healthItem}
+                                    isExpanded={isStatusExpanded}
+                                    controlsId={statusPanelId}
                                     onOpenHistory={() => togglePipelineStatusPanel(pipe.id)}
                                   />
                                 </div>
@@ -1774,9 +1779,12 @@ export function PipelinesRunsScreen({
                             </div>
                             <div className="flex flex-wrap items-center gap-1.5 sm:shrink-0">
                               <OutlinedButton
-                                disabled={!canReadCatalog || exportingPipelineId === pipe.id}
+                                disabled={!canReadCatalog}
                                 disabledReason="Exporting pipeline JSON requires catalog read access."
+                                aria-disabled={exportingPipelineId === pipe.id ? 'true' : undefined}
+                                aria-busy={exportingPipelineId === pipe.id ? 'true' : undefined}
                                 onClick={() => {
+                                  if (exportingPipelineId === pipe.id) return;
                                   setActionError(null);
                                   setExportingPipelineId(pipe.id);
                                   exportPipeline.mutate(pipe.id, {
@@ -6896,10 +6904,13 @@ function RunDetail({
 
   useEffect(() => {
     if (activeTab !== 'partitions' || !highlightedPartitionKey) return;
-    highlightedPartitionRowRef.current?.scrollIntoView?.({
+    const row = highlightedPartitionRowRef.current;
+    if (!row) return;
+    row.scrollIntoView?.({
       block: 'center',
       behavior: 'smooth',
     });
+    row.focus({ preventScroll: true });
   }, [activeTab, highlightedPartitionKey]);
 
   const currentRunId = run?.id;
@@ -6923,8 +6934,9 @@ function RunDetail({
       setToggledTables((prev) => ({ ...prev, [tableKey]: true }));
       setHighlightedPartitionKey(`${tableKey}::${partitionId}`);
       setActiveTab('partitions');
+      announce(`Jumped to partition ${partitionId} in ${tableKey}.`);
     },
-    [],
+    [announce],
   );
 
   const handleRetryTable = useCallback(
@@ -7709,13 +7721,14 @@ function RunDetail({
                                                         ? highlightedPartitionRowRef
                                                         : undefined
                                                     }
+                                                    tabIndex={isHighlighted ? -1 : undefined}
                                                     data-partition-id={p.partition_id}
                                                     data-highlighted={
                                                       isHighlighted ? 'true' : undefined
                                                     }
                                                     className={
                                                       isHighlighted
-                                                        ? `${display.rowClassName} bg-primary-tint/70 ring-2 ring-inset ring-primary`
+                                                        ? `${display.rowClassName} bg-primary-tint/70 ring-2 ring-inset ring-primary focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-primary`
                                                         : display.rowClassName
                                                     }
                                                   >
