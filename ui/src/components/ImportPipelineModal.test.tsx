@@ -707,7 +707,7 @@ describe('ImportPipelineModal accessibility', () => {
           el.textContent.trim() === '',
       );
     expect(emptyStatusRegions.length).toBeGreaterThanOrEqual(1);
-    const skippedTagsLiveRegion = emptyStatusRegions[emptyStatusRegions.length - 1]!;
+    const skippedTagsLiveRegion = emptyStatusRegions.at(-1)!;
 
     const bundleWithSkippedTags = {
       ...unresolvedBundle,
