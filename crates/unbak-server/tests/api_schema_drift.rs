@@ -3612,19 +3612,15 @@ async fn non_breaking_only_drift_emits_schema_drift_non_breaking_event() {
     let mut events_rx = state.events.subscribe();
     let app = build_router(state);
 
-    let admin_tok = create_and_login(
-        &app,
-        &store,
-        "admin.drift.nb",
-        "SyntheticPass!1234",
-        vec![Role::Admin],
-    )
-    .await;
+    let admin_pw = format!("pw-{}", Uuid::new_v4().simple());
+    let operator_pw = format!("pw-{}", Uuid::new_v4().simple());
+    let admin_tok =
+        create_and_login(&app, &store, "admin.drift.nb", &admin_pw, vec![Role::Admin]).await;
     let operator_tok = create_and_login(
         &app,
         &store,
         "operator.drift.nb",
-        "SyntheticPass!1234",
+        &operator_pw,
         vec![Role::Operator],
     )
     .await;
