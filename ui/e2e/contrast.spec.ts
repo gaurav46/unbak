@@ -560,7 +560,10 @@ test.describe('WCAG 2.2 SC 1.4.11 non-text contrast across all 7 screens', () =>
         .getByRole('button', { name: /edit schedule/i })
         .first()
         .click();
-      await expect(page.getByRole('switch', { name: /schedule active/i })).toBeVisible();
+      const editScheduleForm = page.getByRole('form', { name: /edit schedule/i });
+      await expect(
+        editScheduleForm.getByRole('switch', { name: /active$/i }).first(),
+      ).toBeVisible();
       await page.getByRole('button', { name: /start run claims-to-iceberg-lake/i }).click();
       await expect(page.getByRole('progressbar', { name: /partitions completed/i })).toBeVisible({
         timeout: 15_000,
