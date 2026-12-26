@@ -1081,7 +1081,8 @@ describe('PolicyEditorScreen', () => {
     const submittingBtn = await within(confirmDialog).findByRole('button', {
       name: /submitting…/i,
     });
-    expect(submittingBtn).toBeDisabled();
+    expect(submittingBtn).not.toBeDisabled();
+    expect(submittingBtn).toHaveAttribute('aria-disabled', 'true');
     expect(submittingBtn).toHaveAttribute('aria-busy', 'true');
 
     resolveSubmit();
