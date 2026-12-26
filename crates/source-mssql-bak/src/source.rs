@@ -13,8 +13,8 @@
 //! - Cooperative cancellation via [`tokio_util::sync::CancellationToken`].
 
 use std::cmp::Reverse;
-use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet};
-use std::ops::ControlFlow;
+use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::ops::{ControlFlow, Range};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -55,8 +55,9 @@ use crate::record_cd::{
 };
 use crate::selective::{
     AllocationIndex, AllocationIndexBuilder, DecompressedChunkRun, ExtentRange, PageId,
-    SelectedChunksPlan, SelectiveDecompressScratch, SelectiveReadStats, chunks_overlapping_page,
-    decompress_selected_chunks_with_permit, plan_selected_chunks, slice_page_from_runs,
+    SelectedChunksPlan, SelectiveDecompressScratch, SelectiveReadStats,
+    chunk_range_overlapping_page_with_hint, decompress_selected_chunks_with_permit,
+    plan_selected_chunk_runs, slice_page_from_runs,
 };
 use crate::xpress::XpressHuffmanDecoder;
 use crate::zstd_codec::ZstdChunkDecoder;
@@ -1845,15 +1846,18 @@ impl<'a> LazyLobResolver<'a> {
         addr: LobAddress,
         page_buf: &mut [u8; PAGE_SIZE],
     ) -> BakResult<()> {
-        let chunks = chunks_overlapping_page(&self.meta.container, mtf_offset);
-        if chunks.is_empty() {
+        let Some(chunk_range) = chunk_range_overlapping_page_with_hint(
+            &self.meta.container,
+            mtf_offset,
+            self.last_chunk_idx,
+        ) else {
             return Err(BakError::InvalidLob {
                 file_id: addr.file_id,
                 page_id: addr.page_id,
                 slot: addr.slot,
                 detail: "referenced LOB/TextMix/TextTree page not found in store",
             });
-        }
+        };
         let page_start = mtf_offset;
         let page_end = page_start
             .checked_add(PAGE_SIZE as u64)
@@ -1861,7 +1865,7 @@ impl<'a> LazyLobResolver<'a> {
                 context: "lazy_lob_page_end",
             })?;
         let mut copied = 0usize;
-        for c_idx in chunks {
+        for c_idx in chunk_range {
             if self.cancel.is_cancelled() {
                 return Err(BakError::Core(CoreError::Cancelled));
             }
@@ -2303,18 +2307,18 @@ fn finalize_selective_v2_plan(
     })
 }
 
-fn build_selective_v2_window_plan(
+fn build_selective_v2_window_plan_from_runs(
     meta: &CachedBackupMetadata,
-    data_chunks: &[usize],
+    runs: Vec<(usize, usize)>,
     lob_cache_bytes: usize,
     lob_decomp_scratch: usize,
     max_uncomp: usize,
     ctx: &DecodeContext,
 ) -> BakResult<SelectiveV2Plan> {
     let avail_for_windows = ctx.budget.capacity().saturating_sub(lob_cache_bytes);
-    let plan = plan_selected_chunks(
+    let plan = plan_selected_chunk_runs(
         &meta.container,
-        data_chunks,
+        runs,
         max_uncomp,
         Some(avail_for_windows),
         meta.v2_total_compressed_bytes,
@@ -2379,6 +2383,7 @@ struct PersistentLobAcquire<'a, 'b> {
 }
 
 fn try_acquire_reused_v2_window_permit(
+    container: &BakContainer,
     scratch: &mut SelectiveDecompressScratch,
     plan: &SelectiveV2Plan,
     lob_ready: bool,
@@ -2388,21 +2393,31 @@ fn try_acquire_reused_v2_window_permit(
     if !lob_ready {
         return Ok(None);
     }
-    let held_scratch = scratch.permit_bytes();
-    if held_scratch == 0 {
+    if scratch.permit_bytes() == 0 {
         return Ok(None);
     }
     let retained_comp = scratch
         .comp_scratch_capacity()
         .max(plan.plan.comp_scratch_bytes);
-    let Some(needed_peak) = plan
-        .plan
-        .total_uncomp
-        .checked_add(retained_comp)
-        .map(|p| p.max(plan.combined_peak))
+    let planned_runs = scratch.trim_unused_and_plan_run_bytes(container, &plan.plan)?;
+    let held_scratch = scratch.permit_bytes();
+    if held_scratch == 0 {
+        return Ok(None);
+    }
+    let Some(keep_permit) = plan
+        .lob_persistent_bytes
+        .checked_add(plan.lob_scratch_bytes)
+        .and_then(|v| v.checked_add(plan.batch_reserve_bytes))
     else {
         return Ok(None);
     };
+    let Some(decomp_peak) = planned_runs.checked_add(retained_comp) else {
+        return Ok(None);
+    };
+    let Some(post_decomp_peak) = planned_runs.checked_add(keep_permit) else {
+        return Ok(None);
+    };
+    let needed_peak = decomp_peak.max(post_decomp_peak).max(plan.combined_peak);
     if needed_peak <= held_scratch {
         return Ok(scratch.take_scratch_permit());
     }
@@ -2542,6 +2557,43 @@ fn finish_lob_decomp_scratch_for_window(
     Ok(())
 }
 
+fn finish_v2_window_scratch(
+    decode_result: &BakResult<WindowLoopOutcome>,
+    lob_finish_res: &BakResult<()>,
+    runs: Vec<DecompressedChunkRun>,
+    decomp_scratch: &mut SelectiveDecompressScratch,
+    max_pool_bytes: usize,
+) {
+    if let (Ok(WindowLoopOutcome::Finished | WindowLoopOutcome::MaxRowsReached), Ok(())) =
+        (decode_result, lob_finish_res)
+    {
+        decomp_scratch.recycle_runs(runs, max_pool_bytes);
+    } else {
+        drop(runs);
+        decomp_scratch.release_scratch_buffers();
+    }
+}
+
+fn held_v2_window_bytes(
+    runs: &[DecompressedChunkRun],
+    lob_resolver: Option<&LazyLobResolver<'_>>,
+    decomp_scratch: &SelectiveDecompressScratch,
+    lob_persistent_permit: &BudgetPermit,
+    lob_scratch_permit: &BudgetPermit,
+    batch_reserve: &BudgetPermit,
+) -> usize {
+    let lob_held = lob_resolver.map_or(0, LazyLobResolver::permit_bytes);
+    let scratch_held = decomp_scratch.permit_bytes();
+    runs.iter()
+        .map(DecompressedChunkRun::permit_bytes)
+        .fold(0usize, usize::saturating_add)
+        .saturating_add(lob_held)
+        .saturating_add(scratch_held)
+        .saturating_add(lob_persistent_permit.bytes())
+        .saturating_add(lob_scratch_permit.bytes())
+        .saturating_add(batch_reserve.bytes())
+}
+
 fn acquire_and_decompress_v2_plan(
     reader: &BakReader,
     container: &BakContainer,
@@ -2555,6 +2607,7 @@ fn acquire_and_decompress_v2_plan(
         .as_ref()
         .is_none_or(|lob| lob.cfg.lob_cache_bytes == 0 || lob.resolver.is_some());
     let mut combined_permit = if let Some(permit) = try_acquire_reused_v2_window_permit(
+        container,
         scratch,
         plan,
         lob_ready,
@@ -2629,7 +2682,7 @@ fn acquire_and_decompress_v2_plan(
 
 struct SelectiveTargetPage {
     mtf_off: u64,
-    chunks: Vec<usize>,
+    chunk_range: Range<usize>,
 }
 
 struct ActiveSelectiveV2Window {
@@ -2639,14 +2692,182 @@ struct ActiveSelectiveV2Window {
     plan: SelectiveV2Plan,
 }
 
-fn collect_selective_window_chunks(pages: &[SelectiveTargetPage]) -> Vec<usize> {
-    let mut chunk_set = BTreeSet::new();
-    for page in pages {
-        for &c_idx in &page.chunks {
-            chunk_set.insert(c_idx);
+fn sum_chunk_range_uncomp(container: &BakContainer, range: Range<usize>) -> BakResult<usize> {
+    let slice = container
+        .chunks
+        .get(range)
+        .ok_or(BakError::InvalidContainer {
+            offset: 0,
+            detail: "selective window chunk index out of bounds",
+        })?;
+    let mut total = 0usize;
+    for chunk in slice {
+        total = total
+            .checked_add(chunk.uncompressed_len)
+            .ok_or(BakError::Overflow {
+                context: "selective_window_uncomp",
+            })?;
+    }
+    Ok(total)
+}
+
+/// Reusable planning scratch for merging and deduplicating sorted chunk ranges in place across
+/// selective v2 windows, budget shrink loops, and backpressure yield narrowing.
+#[derive(Default)]
+struct SelectivePlanScratch {
+    seen_runs: Vec<(usize, usize)>,
+    chunk_boundaries: Vec<usize>,
+    range_scratch: Vec<(usize, usize)>,
+}
+
+impl SelectivePlanScratch {
+    fn reset_window(&mut self) {
+        self.seen_runs.clear();
+        self.chunk_boundaries.clear();
+    }
+
+    fn uncovered_uncomp_bytes(
+        &self,
+        container: &BakContainer,
+        range: Range<usize>,
+    ) -> BakResult<usize> {
+        if range.is_empty() {
+            return Ok(0);
+        }
+        let (r_start, r_end) = (range.start, range.end);
+        if let Some(&(last_start, last_end)) = self.seen_runs.last() {
+            if r_start >= last_start && r_end <= last_end {
+                return Ok(0);
+            }
+            if r_start >= last_end {
+                return sum_chunk_range_uncomp(container, r_start..r_end);
+            }
+        } else {
+            return sum_chunk_range_uncomp(container, r_start..r_end);
+        }
+
+        let mut added = 0usize;
+        let mut cur = r_start;
+        let idx = self.seen_runs.partition_point(|&(_, end)| end <= r_start);
+        for &(s, e) in self.seen_runs.get(idx..).unwrap_or(&[]) {
+            if s >= r_end {
+                break;
+            }
+            if cur < s {
+                added = added
+                    .checked_add(sum_chunk_range_uncomp(container, cur..s)?)
+                    .ok_or(BakError::Overflow {
+                        context: "selective_window_uncomp",
+                    })?;
+            }
+            cur = cur.max(e);
+            if cur >= r_end {
+                break;
+            }
+        }
+        if cur < r_end {
+            added = added
+                .checked_add(sum_chunk_range_uncomp(container, cur..r_end)?)
+                .ok_or(BakError::Overflow {
+                    context: "selective_window_uncomp",
+                })?;
+        }
+        Ok(added)
+    }
+
+    fn insert_range(&mut self, range: Range<usize>) {
+        if range.is_empty() {
+            return;
+        }
+        let (mut new_start, mut new_end) = (range.start, range.end);
+        if let Some(&mut (last_start, ref mut last_end)) = self.seen_runs.last_mut() {
+            if new_start >= last_start && new_end <= *last_end {
+                return;
+            }
+            if new_start == *last_end {
+                *last_end = new_end;
+                return;
+            }
+            if new_start > *last_end {
+                self.seen_runs.push((new_start, new_end));
+                return;
+            }
+        } else {
+            self.seen_runs.push((new_start, new_end));
+            return;
+        }
+
+        let first = self.seen_runs.partition_point(|&(_, end)| end < new_start);
+        let mut last = first;
+        while let Some(&(s, e)) = self.seen_runs.get(last) {
+            if s > new_end {
+                break;
+            }
+            new_start = new_start.min(s);
+            new_end = new_end.max(e);
+            last += 1;
+        }
+        if first == last {
+            self.seen_runs.insert(first, (new_start, new_end));
+        } else {
+            self.seen_runs[first] = (new_start, new_end);
+            if last > first + 1 {
+                self.seen_runs.drain((first + 1)..last);
+            }
         }
     }
-    chunk_set.into_iter().collect()
+
+    fn coalesce_range_scratch(&mut self) -> usize {
+        if self.range_scratch.is_empty() {
+            return 0;
+        }
+        if !self.range_scratch.windows(2).all(|w| w[0] <= w[1]) {
+            self.range_scratch.sort_unstable();
+        }
+        let mut write = 0usize;
+        let mut unique_count = 0usize;
+        for read in 0..self.range_scratch.len() {
+            let (s, e) = self.range_scratch[read];
+            if write > 0 && s <= self.range_scratch[write - 1].1 {
+                let prev_end = self.range_scratch[write - 1].1;
+                if e > prev_end {
+                    unique_count = unique_count.saturating_add(e - prev_end);
+                    self.range_scratch[write - 1].1 = e;
+                }
+            } else {
+                self.range_scratch[write] = (s, e);
+                unique_count = unique_count.saturating_add(e - s);
+                write += 1;
+            }
+        }
+        self.range_scratch.truncate(write);
+        unique_count
+    }
+
+    fn collect_runs_from_pages(&mut self, pages: &[SelectiveTargetPage]) -> usize {
+        self.range_scratch.clear();
+        for page in pages {
+            if !page.chunk_range.is_empty() {
+                self.range_scratch
+                    .push((page.chunk_range.start, page.chunk_range.end));
+            }
+        }
+        self.coalesce_range_scratch()
+    }
+
+    fn collect_runs_from_offsets(&mut self, container: &BakContainer, offsets: &[u64]) -> usize {
+        self.range_scratch.clear();
+        let mut hint_idx: Option<usize> = None;
+        for &mtf_off in offsets {
+            if let Some(range) =
+                chunk_range_overlapping_page_with_hint(container, mtf_off, hint_idx)
+            {
+                hint_idx = range.end.checked_sub(1);
+                self.range_scratch.push((range.start, range.end));
+            }
+        }
+        self.coalesce_range_scratch()
+    }
 }
 
 struct SelectiveV2Source<'a> {
@@ -2658,6 +2879,7 @@ struct SelectiveV2Source<'a> {
     lob_decomp_scratch: usize,
     lob_resolver: Option<LazyLobResolver<'a>>,
     decomp_scratch: SelectiveDecompressScratch,
+    plan_scratch: SelectivePlanScratch,
     max_uncomp: usize,
     avail_for_windows: usize,
     window_target: usize,
@@ -2678,12 +2900,26 @@ impl<'a> SelectiveV2Source<'a> {
     ) -> BakResult<Self> {
         let raw_pages = collect_selective_target_pages(&meta.alloc_index, range)?;
         let mut target_pages = Vec::with_capacity(raw_pages.len());
+        let mut last_chunk_idx: Option<usize> = None;
         for mtf_off in raw_pages {
             if ctx.cancel.is_cancelled() {
                 return Err(BakError::Core(CoreError::Cancelled));
             }
-            let chunks = chunks_overlapping_page(&meta.container, mtf_off);
-            target_pages.push(SelectiveTargetPage { mtf_off, chunks });
+            let chunk_range = match chunk_range_overlapping_page_with_hint(
+                &meta.container,
+                mtf_off,
+                last_chunk_idx,
+            ) {
+                Some(range) => {
+                    last_chunk_idx = range.end.checked_sub(1);
+                    range
+                }
+                None => 0..0,
+            };
+            target_pages.push(SelectiveTargetPage {
+                mtf_off,
+                chunk_range,
+            });
         }
 
         let has_lob = !allowed_lob_aus.is_empty();
@@ -2704,6 +2940,7 @@ impl<'a> SelectiveV2Source<'a> {
             lob_decomp_scratch,
             lob_resolver: None,
             decomp_scratch: SelectiveDecompressScratch::new(),
+            plan_scratch: SelectivePlanScratch::default(),
             max_uncomp,
             avail_for_windows,
             window_target,
@@ -2717,6 +2954,12 @@ impl<'a> SelectiveV2Source<'a> {
             },
             lob_stats: LazyLobStats::default(),
         })
+    }
+
+    fn max_run_pool_bytes(&self) -> usize {
+        self.avail_for_windows
+            .min(DEFAULT_STREAMING_WINDOW_BYTES)
+            .min(self.max_uncomp)
     }
 
     fn window_exceeds_budget(
@@ -2743,30 +2986,16 @@ impl<'a> SelectiveV2Source<'a> {
         }
 
         let mut end_idx = start_idx;
-        let mut seen_chunks = HashSet::new();
         let mut greedy_uncomp = 0usize;
-        let mut chunk_boundaries: Vec<usize> = Vec::new();
+        self.plan_scratch.reset_window();
 
         while let Some(page) = self.target_pages.get(end_idx) {
             if ctx.cancel.is_cancelled() {
                 return Err(BakError::Core(CoreError::Cancelled));
             }
-            let mut added_uncomp = 0usize;
-            for &c_idx in &page.chunks {
-                if !seen_chunks.contains(&c_idx) {
-                    let chunk = self.meta.container.chunks.get(c_idx).ok_or(
-                        BakError::InvalidContainer {
-                            offset: 0,
-                            detail: "selective window chunk index out of bounds",
-                        },
-                    )?;
-                    added_uncomp = added_uncomp.checked_add(chunk.uncompressed_len).ok_or(
-                        BakError::Overflow {
-                            context: "selective_window_uncomp",
-                        },
-                    )?;
-                }
-            }
+            let added_uncomp = self
+                .plan_scratch
+                .uncovered_uncomp_bytes(&self.meta.container, page.chunk_range.clone())?;
             let next_uncomp =
                 greedy_uncomp
                     .checked_add(added_uncomp)
@@ -2777,21 +3006,17 @@ impl<'a> SelectiveV2Source<'a> {
                 break;
             }
             if end_idx > start_idx && added_uncomp > 0 {
-                chunk_boundaries.push(end_idx);
+                self.plan_scratch.chunk_boundaries.push(end_idx);
             }
-            for &c_idx in &page.chunks {
-                seen_chunks.insert(c_idx);
-            }
+            self.plan_scratch.insert_range(page.chunk_range.clone());
             greedy_uncomp = next_uncomp;
             end_idx += 1;
         }
 
         let max_window_bytes = self.avail_for_windows.min(DEFAULT_STREAMING_WINDOW_BYTES);
-        let mut data_chunks =
-            collect_selective_window_chunks(&self.target_pages[start_idx..end_idx]);
-        let mut win_plan = build_selective_v2_window_plan(
+        let mut win_plan = build_selective_v2_window_plan_from_runs(
             self.meta,
-            &data_chunks,
+            self.plan_scratch.seen_runs.clone(),
             self.lob_cache_bytes,
             self.lob_decomp_scratch,
             self.max_uncomp,
@@ -2799,14 +3024,16 @@ impl<'a> SelectiveV2Source<'a> {
         )?;
 
         while self.window_exceeds_budget(&win_plan, max_window_bytes)? {
-            let Some(prev_end) = chunk_boundaries.pop() else {
+            let Some(prev_end) = self.plan_scratch.chunk_boundaries.pop() else {
                 break;
             };
             end_idx = prev_end;
-            data_chunks = collect_selective_window_chunks(&self.target_pages[start_idx..end_idx]);
-            win_plan = build_selective_v2_window_plan(
+            let _ = self
+                .plan_scratch
+                .collect_runs_from_pages(&self.target_pages[start_idx..end_idx]);
+            win_plan = build_selective_v2_window_plan_from_runs(
                 self.meta,
-                &data_chunks,
+                self.plan_scratch.range_scratch.clone(),
                 self.lob_cache_bytes,
                 self.lob_decomp_scratch,
                 self.max_uncomp,
@@ -2891,20 +3118,14 @@ impl PageWindowSource for SelectiveV2Source<'_> {
             return Ok(WindowOutcome::Continue);
         };
 
-        let lob_held = self
-            .lob_resolver
-            .as_ref()
-            .map_or(0, LazyLobResolver::permit_bytes);
-        let scratch_held = self.decomp_scratch.permit_bytes();
-        let held_by_self = runs
-            .iter()
-            .map(DecompressedChunkRun::permit_bytes)
-            .fold(0usize, usize::saturating_add)
-            .saturating_add(lob_held)
-            .saturating_add(scratch_held)
-            .saturating_add(lob_persistent_permit.bytes())
-            .saturating_add(lob_scratch_permit.bytes())
-            .saturating_add(batch_reserve.bytes());
+        let held_by_self = held_v2_window_bytes(
+            &runs,
+            self.lob_resolver.as_ref(),
+            &self.decomp_scratch,
+            &lob_persistent_permit,
+            &lob_scratch_permit,
+            &batch_reserve,
+        );
         let effective_batch_bytes = ctx.effective_batch_bytes(held_by_self);
 
         let Some(active) = self.active_window.as_mut() else {
@@ -2947,13 +3168,22 @@ impl PageWindowSource for SelectiveV2Source<'_> {
                 }),
             )
         };
-        finish_lob_decomp_scratch_for_window(
+        let lob_finish_res = finish_lob_decomp_scratch_for_window(
             &decode_result,
             &mut self.lob_resolver,
             &mut lob_persistent_permit,
             self.lob_decomp_scratch,
             ctx,
-        )?;
+        );
+        let max_pool_bytes = self.max_run_pool_bytes();
+        finish_v2_window_scratch(
+            &decode_result,
+            &lob_finish_res,
+            runs,
+            &mut self.decomp_scratch,
+            max_pool_bytes,
+        );
+        lob_finish_res?;
         map_v2_window_outcome(decode_result?, &mut self.active_window, |active| {
             if active.page_idx >= active.end_page_idx {
                 return Ok(false);
@@ -2962,11 +3192,11 @@ impl PageWindowSource for SelectiveV2Source<'_> {
                 .target_pages
                 .get(active.page_idx..active.end_page_idx)
                 .unwrap_or(&[]);
-            let rem_chunks = collect_selective_window_chunks(rem_pages);
-            if rem_chunks.len() < active.plan.plan.unique_count {
-                active.plan = build_selective_v2_window_plan(
+            let rem_unique = self.plan_scratch.collect_runs_from_pages(rem_pages);
+            if rem_unique < active.plan.plan.unique_count {
+                active.plan = build_selective_v2_window_plan_from_runs(
                     self.meta,
-                    &rem_chunks,
+                    self.plan_scratch.range_scratch.clone(),
                     self.lob_cache_bytes,
                     self.lob_decomp_scratch,
                     self.max_uncomp,
@@ -3383,6 +3613,8 @@ struct SampleIndexedV2Source<'a> {
     lob_decomp_scratch: usize,
     lob_resolver: Option<LazyLobResolver<'a>>,
     decomp_scratch: SelectiveDecompressScratch,
+    plan_scratch: SelectivePlanScratch,
+    last_chunk_idx: Option<usize>,
     max_uncomp: usize,
     active_window: Option<ActiveSampleV2Window>,
     chunks_decompressed: usize,
@@ -3412,6 +3644,8 @@ impl<'a> SampleIndexedV2Source<'a> {
             lob_decomp_scratch,
             lob_resolver: None,
             decomp_scratch: SelectiveDecompressScratch::new(),
+            plan_scratch: SelectivePlanScratch::default(),
+            last_chunk_idx: None,
             max_uncomp,
             active_window: None,
             chunks_decompressed: 0,
@@ -3419,28 +3653,47 @@ impl<'a> SampleIndexedV2Source<'a> {
         })
     }
 
+    fn max_run_pool_bytes(&self, ctx: &DecodeContext) -> usize {
+        ctx.budget
+            .capacity()
+            .saturating_sub(self.lob_cache_bytes)
+            .min(DEFAULT_STREAMING_WINDOW_BYTES)
+            .min(self.max_uncomp)
+    }
+
     /// Pull the next chunk-aligned window of target data page offsets from `self.cursor` whose
     /// overlapping compressed chunks are contained within the first page's overlapping chunks,
     /// ensuring zero extraneous chunk decompressions.
     fn prepare_next_window(&mut self, ctx: &DecodeContext) -> BakResult<bool> {
         while let Some(first_off) = self.cursor.next() {
-            let base_chunks = chunks_overlapping_page(&self.meta.container, first_off);
-            if base_chunks.is_empty() {
+            let Some(base_range) = chunk_range_overlapping_page_with_hint(
+                &self.meta.container,
+                first_off,
+                self.last_chunk_idx,
+            ) else {
                 continue;
-            }
+            };
+            self.last_chunk_idx = base_range.end.checked_sub(1);
             let mut page_offsets = vec![first_off];
             while let Some(next_off) = self.cursor.peek() {
-                let next_chunks = chunks_overlapping_page(&self.meta.container, next_off);
-                if !next_chunks.is_empty() && next_chunks.iter().all(|c| base_chunks.contains(c)) {
+                let Some(next_range) = chunk_range_overlapping_page_with_hint(
+                    &self.meta.container,
+                    next_off,
+                    self.last_chunk_idx,
+                ) else {
+                    break;
+                };
+                if next_range.start >= base_range.start && next_range.end <= base_range.end {
                     let _ = self.cursor.next();
+                    self.last_chunk_idx = next_range.end.checked_sub(1);
                     page_offsets.push(next_off);
                 } else {
                     break;
                 }
             }
-            let plan = build_selective_v2_window_plan(
+            let plan = build_selective_v2_window_plan_from_runs(
                 self.meta,
-                &base_chunks,
+                vec![(base_range.start, base_range.end)],
                 self.lob_cache_bytes,
                 self.lob_decomp_scratch,
                 self.max_uncomp,
@@ -3511,20 +3764,14 @@ impl PageWindowSource for SampleIndexedV2Source<'_> {
             return Ok(WindowOutcome::Continue);
         };
 
-        let lob_held = self
-            .lob_resolver
-            .as_ref()
-            .map_or(0, LazyLobResolver::permit_bytes);
-        let scratch_held = self.decomp_scratch.permit_bytes();
-        let held_by_self = runs
-            .iter()
-            .map(DecompressedChunkRun::permit_bytes)
-            .fold(0usize, usize::saturating_add)
-            .saturating_add(lob_held)
-            .saturating_add(scratch_held)
-            .saturating_add(lob_persistent_permit.bytes())
-            .saturating_add(lob_scratch_permit.bytes())
-            .saturating_add(batch_reserve.bytes());
+        let held_by_self = held_v2_window_bytes(
+            &runs,
+            self.lob_resolver.as_ref(),
+            &self.decomp_scratch,
+            &lob_persistent_permit,
+            &lob_scratch_permit,
+            &batch_reserve,
+        );
         let effective_batch_bytes = ctx.effective_batch_bytes(held_by_self);
 
         let Some(active) = self.active_window.as_mut() else {
@@ -3563,13 +3810,22 @@ impl PageWindowSource for SampleIndexedV2Source<'_> {
                 }),
             )
         };
-        finish_lob_decomp_scratch_for_window(
+        let lob_finish_res = finish_lob_decomp_scratch_for_window(
             &decode_result,
             &mut self.lob_resolver,
             &mut lob_persistent_permit,
             self.lob_decomp_scratch,
             ctx,
-        )?;
+        );
+        let max_pool_bytes = self.max_run_pool_bytes(ctx);
+        finish_v2_window_scratch(
+            &decode_result,
+            &lob_finish_res,
+            runs,
+            &mut self.decomp_scratch,
+            max_pool_bytes,
+        );
+        lob_finish_res?;
         map_v2_window_outcome(decode_result?, &mut self.active_window, |active| {
             let Some(rem_pages) = active.page_offsets.get(active.page_idx..) else {
                 return Ok(false);
@@ -3577,20 +3833,16 @@ impl PageWindowSource for SampleIndexedV2Source<'_> {
             if rem_pages.is_empty() {
                 return Ok(false);
             }
-            let mut chunk_set = BTreeSet::new();
-            for &mtf_off in rem_pages {
-                for c_idx in chunks_overlapping_page(&self.meta.container, mtf_off) {
-                    chunk_set.insert(c_idx);
-                }
-            }
-            let rem_chunks: Vec<usize> = chunk_set.into_iter().collect();
-            if rem_chunks.is_empty() {
+            let rem_unique = self
+                .plan_scratch
+                .collect_runs_from_offsets(&self.meta.container, rem_pages);
+            if rem_unique == 0 {
                 return Ok(false);
             }
-            if rem_chunks.len() < active.plan.plan.unique_count {
-                active.plan = build_selective_v2_window_plan(
+            if rem_unique < active.plan.plan.unique_count {
+                active.plan = build_selective_v2_window_plan_from_runs(
                     self.meta,
-                    &rem_chunks,
+                    self.plan_scratch.range_scratch.clone(),
                     self.lob_cache_bytes,
                     self.lob_decomp_scratch,
                     self.max_uncomp,
@@ -6060,6 +6312,7 @@ fn channel_batch_stream(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
     use std::time::Duration;
 
     use tokio_util::sync::CancellationToken;
@@ -6067,6 +6320,7 @@ mod tests {
 
     use super::*;
     use crate::container::{CHUNK_HEADER_SIZE, MSSQLBAK_HEADER_SIZE};
+    use crate::selective::chunks_overlapping_page;
 
     /// Build a synthetic `MSSQLBAK` v2 container containing one uncompressed chunk of
     /// `uncomp_sectors * 512` bytes, padded to a 4 KiB boundary.
@@ -10504,6 +10758,321 @@ mod tests {
             "expected >= 1 NeedBlockingSend in StreamingUncompressedSource"
         );
         assert_eq!(collect_id_note_rows(&batches), fixture.expected);
+        assert_eq!(budget.stats().in_use, 0);
+    }
+
+    #[test]
+    #[expect(clippy::too_many_lines)]
+    fn selective_plan_scratch_matches_reference_for_unsorted_multichunk_shrink_and_yield() {
+        use crate::container::{CompressedChunkDesc, CompressionAlgorithm, ContainerFormat};
+
+        // 8 chunks of 4096 B each -> every 8 KiB page spans 2 or 3 chunks.
+        let chunk_lens = [4096usize, 4096, 4096, 4096, 4096, 4096, 4096, 4096];
+        let mut off = 0u64;
+        let chunks: Vec<CompressedChunkDesc> = chunk_lens
+            .iter()
+            .enumerate()
+            .map(|(i, &len)| {
+                let desc = CompressedChunkDesc {
+                    index: i,
+                    kind: ChunkKind::Compressed,
+                    payload_offset: i * 512,
+                    payload_len: 512,
+                    uncompressed_offset: off,
+                    uncompressed_len: len,
+                };
+                off += u64::try_from(len).expect("u64");
+                desc
+            })
+            .collect();
+        let container = BakContainer {
+            format: ContainerFormat::MssqlBakV2 {
+                version: 2,
+                algorithm: CompressionAlgorithm::Xpress,
+            },
+            chunks,
+            seek_index: Vec::new(),
+            total_uncompressed_bytes: off,
+        };
+
+        // Unsorted, overlapping, multi-chunk spanning, and out-of-bounds page offsets.
+        let page_offsets = [
+            20_480u64, // chunks 5..7
+            1u64,      // chunks 0..3 (3-chunk span)
+            24_576u64, // chunks 6..8 (overlaps 5..7)
+            99_999u64, // empty (out-of-bounds)
+            8_192u64,  // chunks 2..4 (overlaps 0..3)
+            16_384u64, // chunks 4..6 (bridges 0..4 and 5..8 into 0..8)
+            4_096u64,  // chunks 1..3 (already covered)
+        ];
+
+        let mut hint = None;
+        let pages: Vec<SelectiveTargetPage> = page_offsets
+            .iter()
+            .map(|&mtf_off| {
+                let chunk_range =
+                    match chunk_range_overlapping_page_with_hint(&container, mtf_off, hint) {
+                        Some(r) => {
+                            hint = r.end.checked_sub(1);
+                            r
+                        }
+                        None => 0..0,
+                    };
+                assert_eq!(
+                    chunk_range.clone().collect::<Vec<_>>(),
+                    chunks_overlapping_page(&container, mtf_off)
+                );
+                SelectiveTargetPage {
+                    mtf_off,
+                    chunk_range,
+                }
+            })
+            .collect();
+
+        // 1) Greedy window accumulation matches reference HashSet step-by-step.
+        let mut scratch = SelectivePlanScratch::default();
+        let mut ref_seen = HashSet::new();
+        for page in &pages {
+            let expected_added: usize = page
+                .chunk_range
+                .clone()
+                .filter(|c| !ref_seen.contains(c))
+                .map(|c| container.chunks[c].uncompressed_len)
+                .sum();
+            let actual_added = scratch
+                .uncovered_uncomp_bytes(&container, page.chunk_range.clone())
+                .expect("uncovered");
+            assert_eq!(actual_added, expected_added);
+            scratch.insert_range(page.chunk_range.clone());
+            for c in page.chunk_range.clone() {
+                ref_seen.insert(c);
+            }
+            let flat: Vec<usize> = scratch.seen_runs.iter().flat_map(|&(s, e)| s..e).collect();
+            let mut expected_sorted: Vec<usize> = ref_seen.iter().copied().collect();
+            expected_sorted.sort_unstable();
+            assert_eq!(flat, expected_sorted);
+        }
+
+        // 2) Shrink prefixes and backpressure yield suffixes match reference BTreeSet.
+        for end in 1..=pages.len() {
+            let ref_set: BTreeSet<usize> = pages[..end]
+                .iter()
+                .flat_map(|p| p.chunk_range.clone())
+                .collect();
+            let unique = scratch.collect_runs_from_pages(&pages[..end]);
+            let actual: Vec<usize> = scratch
+                .range_scratch
+                .iter()
+                .flat_map(|&(s, e)| s..e)
+                .collect();
+            assert_eq!(unique, ref_set.len());
+            assert_eq!(actual, ref_set.into_iter().collect::<Vec<_>>());
+        }
+        for start in 0..page_offsets.len() {
+            let ref_set: BTreeSet<usize> = page_offsets[start..]
+                .iter()
+                .flat_map(|&o| chunks_overlapping_page(&container, o))
+                .collect();
+            let unique = scratch.collect_runs_from_offsets(&container, &page_offsets[start..]);
+            let actual: Vec<usize> = scratch
+                .range_scratch
+                .iter()
+                .flat_map(|&(s, e)| s..e)
+                .collect();
+            assert_eq!(unique, ref_set.len());
+            assert_eq!(actual, ref_set.into_iter().collect::<Vec<_>>());
+        }
+    }
+
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn selective_and_sample_v2_reuse_pooled_run_buffers_and_release_on_yield_and_error() {
+        let fixture = build_spaced_lob_fixture(12, 2, 8, 128);
+        let source_handle = MssqlBakSource::from_bytes(fixture.v2.clone());
+        let meta_ctx = Ctx::new(
+            RunId::new("v2-run-pool-reuse-release"),
+            Arc::new(ByteBudget::new(16 * 1024 * 1024).expect("budget")),
+            CancellationToken::new(),
+        );
+        let meta = source_handle
+            .ensure_metadata(&meta_ctx)
+            .await
+            .expect("ensure_metadata");
+        let data_aus = meta.discovered.layouts[&fixture.table_id]
+            .allocation_unit_ids
+            .clone();
+        let sel = Selection::new(
+            fixture.table_id.clone(),
+            Projection::for_table(&fixture.table_id, vec!["id".to_owned(), "note".to_owned()])
+                .expect("projection"),
+        );
+        let v2_bytes: Arc<[u8]> = Arc::from(fixture.v2.clone());
+
+        // 1) Uncontended SelectiveV2Source and SampleIndexedV2Source retain pooled run buffers
+        //    across Continue windows and release them completely on release_persistent_permits.
+        for is_sample in [false, true] {
+            let budget = Arc::new(ByteBudget::new(1024 * 1024).expect("budget"));
+            let (tx, mut rx) = mpsc::channel(32);
+            let (mut decode_ctx, allowed_lob_aus) = build_test_selective_decode_ctx(
+                &meta,
+                &sel,
+                Arc::clone(&budget),
+                CancellationToken::new(),
+                tx,
+                DEFAULT_TARGET_BATCH_BYTES,
+                32,
+            );
+            let reader_bytes = Arc::clone(&v2_bytes);
+            let meta_ref = Arc::clone(&meta);
+            let aus = data_aus.clone();
+            let drain_handle = tokio::spawn(async move {
+                let mut batches = Vec::new();
+                while let Some(res) = rx.recv().await {
+                    let (b, permit) = res.expect("batch");
+                    drop(permit);
+                    batches.push(b);
+                }
+                batches
+            });
+            let pooled_windows = tokio::task::spawn_blocking(move || {
+                let reader = BakReader::from_bytes(reader_bytes);
+                let mut pooled = 0usize;
+                if is_sample {
+                    let mut src = SampleIndexedV2Source::new(
+                        &reader,
+                        &meta_ref,
+                        &aus,
+                        allowed_lob_aus,
+                        MAX_TOTAL_UNCOMPRESSED_BYTES,
+                        &decode_ctx,
+                    )
+                    .expect("SampleIndexedV2Source::new");
+                    while src.has_more() {
+                        assert!(matches!(
+                            src.decode_next_window(&mut decode_ctx).expect("dec"),
+                            WindowOutcome::Continue
+                        ));
+                        assert!(src.decomp_scratch.run_buf_pool_capacity() > 0);
+                        assert_eq!(
+                            src.decomp_scratch.permit_bytes(),
+                            src.decomp_scratch.scratch_capacity_bytes()
+                        );
+                        pooled += 1;
+                    }
+                    src.release_persistent_permits();
+                    assert_eq!(src.decomp_scratch.run_buf_pool_capacity(), 0);
+                    assert_eq!(src.decomp_scratch.permit_bytes(), 0);
+                } else {
+                    let range = ExtentRange {
+                        file_id: 1,
+                        start_extent: 0,
+                        end_extent: 1024,
+                    };
+                    let mut src = SelectiveV2Source::new(
+                        &reader,
+                        &meta_ref,
+                        range,
+                        allowed_lob_aus,
+                        MAX_TOTAL_UNCOMPRESSED_BYTES,
+                        &decode_ctx,
+                    )
+                    .expect("SelectiveV2Source::new");
+                    while src.has_more() {
+                        assert!(matches!(
+                            src.decode_next_window(&mut decode_ctx).expect("dec"),
+                            WindowOutcome::Continue
+                        ));
+                        assert!(src.decomp_scratch.run_buf_pool_capacity() > 0);
+                        assert_eq!(
+                            src.decomp_scratch.permit_bytes(),
+                            src.decomp_scratch.scratch_capacity_bytes()
+                        );
+                        pooled += 1;
+                    }
+                    src.release_persistent_permits();
+                    assert_eq!(src.decomp_scratch.run_buf_pool_capacity(), 0);
+                    assert_eq!(src.decomp_scratch.permit_bytes(), 0);
+                }
+                decode_ctx.flush_final_batch().expect("flush");
+                pooled
+            })
+            .await
+            .expect("join");
+
+            let batches = drain_handle.await.expect("join drain");
+            assert!(pooled_windows >= 2, "expected >= 2 pooled windows");
+            assert_eq!(collect_id_note_rows(&batches), fixture.expected);
+            assert_eq!(budget.stats().in_use, 0);
+        }
+
+        // 2) NeedBlockingSend under tight ByteBudget releases pooled run buffers and permits
+        //    immediately on return from decode_next_window (even before release_persistent_permits),
+        //    and cancellation releases all pooled buffers and permits on error.
+        let min_chunk_peak = meta
+            .v2_max_chunk_uncomp
+            .saturating_add(meta.v2_max_comp_payload)
+            .saturating_add(meta.v2_max_chunk_uncomp);
+        let tight_cap = min_chunk_peak.max(208 * 1024 + 512);
+        let budget = Arc::new(ByteBudget::new(tight_cap).expect("tight budget"));
+        let cancel = CancellationToken::new();
+        let (tx, mut rx) = mpsc::channel(16);
+        let (mut decode_ctx, allowed_lob_aus) = build_test_selective_decode_ctx(
+            &meta,
+            &sel,
+            Arc::clone(&budget),
+            cancel.clone(),
+            tx,
+            1,
+            16,
+        );
+        let drain_handle = tokio::spawn(async move {
+            while let Some(res) = rx.recv().await {
+                let (_b, permit) = res.expect("batch");
+                drop(permit);
+            }
+        });
+        let reader_bytes = Arc::clone(&v2_bytes);
+        let meta_ref = Arc::clone(&meta);
+        tokio::task::spawn_blocking(move || {
+            let reader = BakReader::from_bytes(reader_bytes);
+            let range = ExtentRange {
+                file_id: 1,
+                start_extent: 0,
+                end_extent: 1024,
+            };
+            let mut src = SelectiveV2Source::new(
+                &reader,
+                &meta_ref,
+                range,
+                allowed_lob_aus,
+                MAX_TOTAL_UNCOMPRESSED_BYTES,
+                &decode_ctx,
+            )
+            .expect("SelectiveV2Source::new");
+            let mut saw_blocking_send = false;
+            while src.has_more() {
+                match src.decode_next_window(&mut decode_ctx).expect("dec") {
+                    WindowOutcome::Continue => {}
+                    WindowOutcome::NeedBlockingSend(_batch) => {
+                        saw_blocking_send = true;
+                        assert_eq!(src.decomp_scratch.run_buf_pool_capacity(), 0);
+                        assert_eq!(src.decomp_scratch.permit_bytes(), 0);
+                        break;
+                    }
+                    WindowOutcome::ReceiverClosed => break,
+                }
+            }
+            assert!(saw_blocking_send, "expected NeedBlockingSend");
+            cancel.cancel();
+            let err = src.decode_next_window(&mut decode_ctx);
+            assert!(matches!(err, Err(BakError::Core(CoreError::Cancelled))));
+            assert_eq!(src.decomp_scratch.run_buf_pool_capacity(), 0);
+            assert_eq!(src.decomp_scratch.permit_bytes(), 0);
+            src.release_persistent_permits();
+        })
+        .await
+        .expect("join yield/error");
+        drain_handle.await.expect("join drain");
         assert_eq!(budget.stats().in_use, 0);
     }
 }
