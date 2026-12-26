@@ -3216,7 +3216,8 @@ pub trait MetadataStore: Send + Sync {
     /// List all built-in and custom RBAC roles with assigned permissions and user counts.
     async fn list_roles(&self) -> Result<Vec<RoleRecord>>;
 
-    /// List the IDs of all users currently assigned to the given RBAC role name.
+    /// List the IDs of all users currently assigned to the given RBAC role name,
+    /// sorted in ascending UUID order.
     async fn list_user_ids_for_role(&self, role_name: &str) -> Result<Vec<Uuid>>;
 
     /// Create a custom RBAC role with granular permissions.

@@ -20915,11 +20915,13 @@ impl MetadataStore for InMemoryStore {
 
     async fn list_user_ids_for_role(&self, role_name: &str) -> Result<Vec<Uuid>> {
         let guard = self.read()?;
-        Ok(guard
+        let mut ids: Vec<Uuid> = guard
             .users_by_role
             .get(role_name)
             .map(|ids| ids.iter().copied().collect())
-            .unwrap_or_default())
+            .unwrap_or_default();
+        ids.sort_unstable();
+        Ok(ids)
     }
 
     async fn create_role(&self, actor: &AuthUser, req: CreateRoleRequest) -> Result<RoleRecord> {
@@ -47503,13 +47505,13 @@ mod tests {
         assert_eq!(count_for(&role_a.name), 2);
         assert_eq!(count_for(&role_b.name), 1);
 
-        let a_ids: HashSet<Uuid> = store
+        let a_ids = store
             .list_user_ids_for_role(&role_a.name)
             .await
-            .expect("ids for role_a")
-            .into_iter()
-            .collect();
-        assert_eq!(a_ids, HashSet::from([u1.id, u2.id]));
+            .expect("ids for role_a");
+        let mut expected_a_ids = vec![u1.id, u2.id];
+        expected_a_ids.sort_unstable();
+        assert_eq!(a_ids, expected_a_ids);
 
         let viewer_ids: HashSet<Uuid> = store
             .list_user_ids_for_role("viewer")
