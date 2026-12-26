@@ -46,5 +46,5 @@ pub use runner::{
 pub use ssh::{SshLoopbackForwarder, SshTunnelCredentials, SshTunnelError, SshTunnelSession};
 pub use subset::{
     DEFAULT_KEPT_KEY_MEMORY_BUDGET, FilterCombineMode, ForeignKeyFilterTransform, KeptKeyStore,
-    MultiTableExecutionReport, RootSampleTransform, TableExecutionReport,
+    KeyDigest, MultiTableExecutionReport, RootSampleTransform, TableExecutionReport,
 };
