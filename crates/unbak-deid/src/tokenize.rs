@@ -137,43 +137,46 @@ struct FpeSkeletonCache {
 }
 
 impl FpeSkeletonCache {
-    fn get_or_insert(
+    fn with_or_insert(
         &mut self,
         fpe_prefix: &FramedHmacPrefix,
         skeleton: &str,
-    ) -> Option<&CachedFpeSkeleton> {
+        f: impl FnOnce(&CachedFpeSkeleton),
+    ) -> bool {
         let prefix_ptr = std::ptr::from_ref(fpe_prefix).addr();
-        if let Some(bucket_idx) = self
+        let bucket_idx = self
             .buckets
             .iter()
-            .position(|bucket| bucket.prefix_ptr == prefix_ptr)
+            .position(|bucket| bucket.prefix_ptr == prefix_ptr);
+
+        if let Some(idx) = bucket_idx
+            && let Some(cached) = self.buckets[idx].entries.get(skeleton)
         {
-            if !self.buckets[bucket_idx].entries.contains_key(skeleton) {
-                if self.total_entries >= MAX_FPE_SKELETON_CACHE_ENTRIES {
-                    return None;
-                }
-                let key = ZeroizingSkeletonKey(Zeroizing::new(skeleton.to_owned()));
-                let cached = CachedFpeSkeleton::new(fpe_prefix, skeleton);
-                self.buckets[bucket_idx].entries.insert(key, cached);
-                self.total_entries += 1;
-            }
-            return self.buckets[bucket_idx].entries.get(skeleton);
+            f(cached);
+            return true;
         }
+
         if self.total_entries >= MAX_FPE_SKELETON_CACHE_ENTRIES {
-            return None;
+            return false;
         }
+
+        let bucket = if let Some(idx) = bucket_idx {
+            &mut self.buckets[idx]
+        } else {
+            self.buckets.push(PrefixSkeletonBucket {
+                prefix_ptr,
+                entries: HashMap::new(),
+            });
+            let Some(bucket) = self.buckets.last_mut() else {
+                return false;
+            };
+            bucket
+        };
         let key = ZeroizingSkeletonKey(Zeroizing::new(skeleton.to_owned()));
         let cached = CachedFpeSkeleton::new(fpe_prefix, skeleton);
-        let mut entries = HashMap::new();
-        entries.insert(key, cached);
         self.total_entries += 1;
-        self.buckets.push(PrefixSkeletonBucket {
-            prefix_ptr,
-            entries,
-        });
-        self.buckets
-            .last()
-            .and_then(|bucket| bucket.entries.get(skeleton))
+        f(bucket.entries.entry(key).or_insert(cached));
+        true
     }
 
     #[cfg(test)]
@@ -202,7 +205,6 @@ impl ZeroizeOnDrop for FpeSkeletonCache {}
 struct FpeWorkScratch {
     sym_vals: Vec<u8>,
     sym_radices: Vec<u8>,
-    skeleton: String,
     left_vals: Vec<u8>,
     left_radices: Vec<u8>,
     right_vals: Vec<u8>,
@@ -218,6 +220,7 @@ struct FpeWorkScratch {
 #[derive(Default, Zeroize, ZeroizeOnDrop)]
 pub(crate) struct FpeScratch {
     work: FpeWorkScratch,
+    skeleton: String,
     skeleton_cache: FpeSkeletonCache,
     pub(crate) out: String,
 }
@@ -457,22 +460,28 @@ fn fpe_tokenize_str_into_impl(
     scratch: &mut FpeScratch,
     use_cache: bool,
 ) {
-    if !prepare_fpe_symbols(value, tok_prefix, &mut scratch.work, &mut scratch.out) {
+    if !prepare_fpe_symbols(
+        value,
+        tok_prefix,
+        &mut scratch.work,
+        &mut scratch.skeleton,
+        &mut scratch.out,
+    ) {
         return;
     }
 
-    if use_cache
-        && let Some(cached) = scratch
+    let permuted_from_cache = use_cache
+        && scratch
             .skeleton_cache
-            .get_or_insert(fpe_prefix, &scratch.work.skeleton)
-    {
-        feistel_permute_mixed_radix(
-            &cached.tweak_prefix,
-            Some(&cached.round_prefixes),
-            &mut scratch.work,
-        );
-    } else {
-        let tweak_prefix = fpe_prefix.with_part(scratch.work.skeleton.as_bytes());
+            .with_or_insert(fpe_prefix, &scratch.skeleton, |cached| {
+                feistel_permute_mixed_radix(
+                    &cached.tweak_prefix,
+                    Some(&cached.round_prefixes),
+                    &mut scratch.work,
+                );
+            });
+    if !permuted_from_cache {
+        let tweak_prefix = fpe_prefix.with_part(scratch.skeleton.as_bytes());
         feistel_permute_mixed_radix(&tweak_prefix, None, &mut scratch.work);
     }
 
@@ -483,6 +492,7 @@ fn prepare_fpe_symbols(
     value: &str,
     tok_prefix: &FramedHmacPrefix,
     work: &mut FpeWorkScratch,
+    skeleton: &mut String,
     out: &mut String,
 ) -> bool {
     // Reject non-ASCII inputs from FPE and fall back to opaque HMAC tokenization so accented or
@@ -494,23 +504,23 @@ fn prepare_fpe_symbols(
 
     work.sym_vals.clear();
     work.sym_radices.clear();
-    work.skeleton.clear();
+    skeleton.clear();
 
     for b in value.bytes() {
         if b.is_ascii_digit() {
             work.sym_vals.push(b - b'0');
             work.sym_radices.push(10);
-            work.skeleton.push('D');
+            skeleton.push('D');
         } else if b.is_ascii_uppercase() {
             work.sym_vals.push(b - b'A');
             work.sym_radices.push(26);
-            work.skeleton.push('U');
+            skeleton.push('U');
         } else if b.is_ascii_lowercase() {
             work.sym_vals.push(b - b'a');
             work.sym_radices.push(26);
-            work.skeleton.push('L');
+            skeleton.push('L');
         } else {
-            work.skeleton.push(char::from(b));
+            skeleton.push(char::from(b));
         }
     }
 
