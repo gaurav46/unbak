@@ -10,14 +10,15 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use arrow_array::Array as _;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Date32Type, Int32Type, Int64Type, TimestampMicrosecondType};
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use source_mssql_bak::columnstore::{
     ColumnstoreColumnData, ColumnstoreDictionary, ColumnstoreRowgroup, ColumnstoreSegment,
-    DICTIONARY_MAGIC, MAX_DICTIONARY_ENTRIES, MAX_RLE_RUNS, MAX_ROWGROUP_ROWS,
-    RowgroupPartitionSpec, SEGMENT_HEADER_SIZE, encode_bitpacked_segment, encode_rle_segment,
-    plan_rowgroup_partitions,
+    DICTIONARY_HEADER_SIZE, DICTIONARY_MAGIC, MAX_DICTIONARY_ENTRIES, MAX_RLE_RUNS,
+    MAX_ROWGROUP_ROWS, RowgroupPartitionSpec, SEGMENT_HEADER_SIZE, encode_bitpacked_segment,
+    encode_rle_segment, plan_rowgroup_partitions,
 };
 use source_mssql_bak::error::BakError;
 use tokio_util::sync::CancellationToken;
@@ -44,14 +45,17 @@ fn columnstore_dictionary_roundtrips_and_validation_errors() {
     ));
 
     // Binary dictionary roundtrip
-    let bin_dict = ColumnstoreDictionary::Binary(vec![vec![1, 2], vec![], vec![0xDE, 0xAD, 0xBE]]);
+    let bin_dict =
+        ColumnstoreDictionary::from_binary([&[1u8, 2][..], &[][..], &[0xDE, 0xAD, 0xBE][..]])
+            .expect("bin dict");
     let encoded_bin = bin_dict.to_bytes().expect("encode bin");
     let (decoded_bin, _p2) =
         ColumnstoreDictionary::parse_budgeted(&encoded_bin, &budget).expect("parse bin");
     assert_eq!(decoded_bin, bin_dict);
 
     // Empty dictionary is_empty()
-    let empty_bin = ColumnstoreDictionary::Binary(vec![]);
+    let empty_bin =
+        ColumnstoreDictionary::from_binary(std::iter::empty::<&[u8]>()).expect("empty bin");
     assert!(empty_bin.is_empty());
     let encoded_empty = empty_bin.to_bytes().expect("encode empty");
     let (decoded_empty, _p3) =
@@ -329,7 +333,7 @@ fn columnstore_decodes_all_value_and_dictionary_types_with_nulls_and_bitwidth_ze
     assert_eq!(di64.as_primitive::<Int64Type>().value(2), 20);
     assert!(di64.is_null(1));
 
-    let str_dict = ColumnstoreDictionary::Utf8(vec!["alpha".to_owned(), "beta".to_owned()]);
+    let str_dict = ColumnstoreDictionary::from_utf8(["alpha", "beta"]).expect("str dict");
     let (dstr, _p) = dict_seg
         .decode_slice_to_arrow(&LogicalType::Utf8, Some(&str_dict), 0, 3, &budget)
         .expect("dstr");
@@ -337,7 +341,8 @@ fn columnstore_decodes_all_value_and_dictionary_types_with_nulls_and_bitwidth_ze
     assert!(dstr.is_null(1));
     assert_eq!(dstr.as_string::<i32>().value(2), "beta");
 
-    let bin_dict = ColumnstoreDictionary::Binary(vec![vec![0xAA], vec![0xBB, 0xCC]]);
+    let bin_dict =
+        ColumnstoreDictionary::from_binary([&[0xAAu8][..], &[0xBB, 0xCC][..]]).expect("bin dict");
     let (dbin, _p) = dict_seg
         .decode_slice_to_arrow(&LogicalType::Binary, Some(&bin_dict), 0, 3, &budget)
         .expect("dbin");
@@ -486,4 +491,300 @@ fn columnstore_rowgroup_and_partition_error_paths() {
         RowgroupPartitionSpec::from_partition_spec(&wrong_spec),
         Err(BakError::InvalidColumnstore { .. })
     ));
+}
+
+#[test]
+#[expect(clippy::too_many_lines)]
+fn flat_dictionary_edge_cases_invalid_utf8_oob_and_arrow_offset_limit() {
+    let budget = ByteBudget::new(16 * 1024 * 1024).expect("budget");
+
+    // 1. Empty Utf8 and Binary dictionaries initialize offsets to [0] and fail cleanly on lookup.
+    let empty_utf8 =
+        ColumnstoreDictionary::from_utf8(std::iter::empty::<&str>()).expect("empty utf8");
+    assert_eq!(empty_utf8.len(), 0);
+    assert!(empty_utf8.is_empty());
+    assert!(matches!(
+        empty_utf8,
+        ColumnstoreDictionary::Utf8 { ref data, ref offsets } if data.is_empty() && offsets == &[0]
+    ));
+    assert!(matches!(
+        empty_utf8.get_utf8(0),
+        Err(BakError::InvalidColumnstore {
+            detail: "dictionary index out of bounds",
+        })
+    ));
+    let encoded_empty_utf8 = empty_utf8.to_bytes().expect("encode empty utf8");
+    let (parsed_empty_utf8, p_eu) =
+        ColumnstoreDictionary::parse_budgeted(&encoded_empty_utf8, &budget)
+            .expect("parse empty utf8");
+    assert_eq!(parsed_empty_utf8, empty_utf8);
+    assert!(matches!(
+        parsed_empty_utf8.get_utf8(0),
+        Err(BakError::InvalidColumnstore { .. })
+    ));
+    drop(p_eu);
+
+    let empty_bin =
+        ColumnstoreDictionary::from_binary(std::iter::empty::<&[u8]>()).expect("empty bin");
+    assert!(matches!(
+        empty_bin,
+        ColumnstoreDictionary::Binary { ref data, ref offsets } if data.is_empty() && offsets == &[0]
+    ));
+    assert!(matches!(
+        empty_bin.get_binary(0),
+        Err(BakError::InvalidColumnstore {
+            detail: "dictionary index out of bounds",
+        })
+    ));
+
+    // 2. Zero-length entries preserve equal adjacent offsets (start == end) and decode accurately.
+    let utf8_with_empties =
+        ColumnstoreDictionary::from_utf8(["", "hello", "", "world", ""]).expect("utf8 empties");
+    let (parsed_utf8, p_u) = ColumnstoreDictionary::parse_budgeted(
+        &utf8_with_empties.to_bytes().expect("encode utf8"),
+        &budget,
+    )
+    .expect("parse utf8");
+    assert_eq!(parsed_utf8, utf8_with_empties);
+    assert_eq!(parsed_utf8.get_utf8(0).expect("idx 0"), "");
+    assert_eq!(parsed_utf8.get_utf8(1).expect("idx 1"), "hello");
+    assert_eq!(parsed_utf8.get_utf8(2).expect("idx 2"), "");
+    assert_eq!(parsed_utf8.get_utf8(3).expect("idx 3"), "world");
+    assert_eq!(parsed_utf8.get_utf8(4).expect("idx 4"), "");
+    assert!(matches!(
+        parsed_utf8.get_utf8(5),
+        Err(BakError::InvalidColumnstore {
+            detail: "dictionary index out of bounds",
+        })
+    ));
+    assert!(matches!(
+        parsed_utf8.get_binary(0),
+        Err(BakError::InvalidColumnstore { .. })
+    ));
+
+    let seg_raw =
+        encode_bitpacked_segment(1, 1, 0, true, 4, 0, &[0, 1, 2, 3, 4], None).expect("seg");
+    let seg = ColumnstoreSegment::parse(&seg_raw).expect("parse seg");
+    let (arr, p_arr) = seg
+        .decode_slice_to_arrow(&LogicalType::Utf8, Some(&parsed_utf8), 0, 5, &budget)
+        .expect("decode utf8 empties");
+    let strs = arr.as_string::<i32>();
+    assert_eq!(
+        (0..5).map(|i| strs.value(i)).collect::<Vec<_>>(),
+        vec!["", "hello", "", "world", ""]
+    );
+    drop(p_arr);
+    drop(p_u);
+
+    // 3. Invalid UTF-8 in a later dictionary entry is rejected cleanly without leaking budget.
+    let mut bad_utf8 = Vec::new();
+    bad_utf8.extend_from_slice(&DICTIONARY_MAGIC);
+    bad_utf8.push(1);
+    bad_utf8.push(3); // Utf8
+    bad_utf8.extend_from_slice(&0u16.to_le_bytes());
+    bad_utf8.extend_from_slice(&2u32.to_le_bytes());
+    bad_utf8.extend_from_slice(&2u32.to_le_bytes());
+    bad_utf8.extend_from_slice(b"ok");
+    bad_utf8.extend_from_slice(&2u32.to_le_bytes());
+    bad_utf8.extend_from_slice(&[0xC3, 0x28]); // invalid UTF-8 sequence
+    assert!(matches!(
+        ColumnstoreDictionary::parse_budgeted(&bad_utf8, &budget),
+        Err(BakError::InvalidColumnstore {
+            detail: "UTF-8 dictionary entry contains invalid UTF-8",
+        })
+    ));
+
+    // 4. Out-of-bounds index during slice decode on empty and non-empty flat dictionaries.
+    let oob_raw = encode_bitpacked_segment(2, 2, 0, true, 8, 0, &[0], None).expect("oob seg");
+    let oob_seg = ColumnstoreSegment::parse(&oob_raw).expect("parse oob");
+    assert!(matches!(
+        oob_seg.decode_slice_to_arrow(&LogicalType::Utf8, Some(&empty_utf8), 0, 1, &budget),
+        Err(BakError::InvalidColumnstore {
+            detail: "dictionary index out of bounds",
+        })
+    ));
+    assert!(matches!(
+        oob_seg.decode_slice_to_arrow(&LogicalType::Binary, Some(&empty_bin), 0, 1, &budget),
+        Err(BakError::InvalidColumnstore {
+            detail: "dictionary index out of bounds",
+        })
+    ));
+
+    // 5. MAX_ARROW_BYTE_OFFSET guard rejects oversized flat Utf8 and Binary slices before panic.
+    let huge_utf8 = ColumnstoreDictionary::from_utf8(["A".repeat(4096)]).expect("huge utf8");
+    let huge_bin = ColumnstoreDictionary::from_binary([vec![0x5Au8; 4096]]).expect("huge bin");
+    let huge_rle = encode_rle_segment(3, 3, 0, true, 0, &[(0, 600_000)], None).expect("huge rle");
+    let huge_seg = ColumnstoreSegment::parse(&huge_rle).expect("parse huge rle");
+    assert!(matches!(
+        huge_seg.decode_slice_to_arrow(&LogicalType::Utf8, Some(&huge_utf8), 0, 600_000, &budget),
+        Err(BakError::DecompressionBomb {
+            context: "columnstore_arrow_i32_offset_limit",
+            ..
+        })
+    ));
+    assert!(matches!(
+        huge_seg.decode_slice_to_arrow(&LogicalType::Binary, Some(&huge_bin), 0, 600_000, &budget),
+        Err(BakError::DecompressionBomb {
+            context: "columnstore_arrow_i32_offset_limit",
+            ..
+        })
+    ));
+
+    // 6. Slice whose actual byte length exceeds the dictionary average-length pre-sizing hint
+    //    grows StringBuilder/BinaryBuilder safely and decodes exact values.
+    let mut skewed_entries = vec![String::new(); 128];
+    let long_val = "X".repeat(512);
+    skewed_entries.push(long_val.clone());
+    let skewed_dict = ColumnstoreDictionary::from_utf8(skewed_entries).expect("skewed dict");
+    let skewed_rle = encode_rle_segment(4, 4, 0, true, 0, &[(128, 64)], None).expect("skewed rle");
+    let skewed_seg = ColumnstoreSegment::parse(&skewed_rle).expect("parse skewed");
+    let (skewed_arr, p_skewed) = skewed_seg
+        .decode_slice_to_arrow(&LogicalType::Utf8, Some(&skewed_dict), 0, 64, &budget)
+        .expect("decode skewed slice");
+    let skewed_strs = skewed_arr.as_string::<i32>();
+    assert_eq!(skewed_strs.len(), 64);
+    for i in 0..64 {
+        assert_eq!(skewed_strs.value(i), long_val);
+    }
+    drop(p_skewed);
+    assert_eq!(budget.stats().in_use, 0);
+}
+
+#[test]
+fn flat_dictionary_10k_entries_contiguous_buffers_and_shared_scratch_budget() {
+    let entry_count = 12_000usize;
+    let budget = ByteBudget::new(32 * 1024 * 1024).expect("budget");
+
+    // 1. Utf8 dictionary with 12,000 entries uses two exact pre-allocated contiguous buffers.
+    let utf8_entries: Vec<String> = (0..entry_count)
+        .map(|i| format!("entry-{i:05}-payload"))
+        .collect();
+    let expected_utf8_bytes: usize = utf8_entries.iter().map(String::len).sum();
+    let utf8_dict = ColumnstoreDictionary::from_utf8(&utf8_entries).expect("utf8 dict");
+    let encoded_utf8 = utf8_dict.to_bytes().expect("encode utf8");
+
+    let (parsed_utf8, utf8_permit) =
+        ColumnstoreDictionary::parse_budgeted(&encoded_utf8, &budget).expect("parse utf8");
+    let expected_utf8_reserve = (encoded_utf8.len() - DICTIONARY_HEADER_SIZE)
+        + (entry_count + 1) * std::mem::size_of::<u32>();
+    assert_eq!(budget.stats().in_use, expected_utf8_reserve);
+    match &parsed_utf8 {
+        ColumnstoreDictionary::Utf8 { data, offsets } => {
+            assert_eq!(data.len(), expected_utf8_bytes);
+            assert_eq!(data.capacity(), expected_utf8_bytes);
+            assert_eq!(offsets.len(), entry_count + 1);
+            assert_eq!(offsets.capacity(), entry_count + 1);
+        }
+        other => panic!("expected Utf8 dictionary, got {other:?}"),
+    }
+    assert_eq!(parsed_utf8.get_utf8(0).expect("first"), utf8_entries[0]);
+    assert_eq!(
+        parsed_utf8.get_utf8(entry_count / 2).expect("mid"),
+        utf8_entries[entry_count / 2]
+    );
+    assert_eq!(
+        parsed_utf8.get_utf8(entry_count - 1).expect("last"),
+        utf8_entries[entry_count - 1]
+    );
+    drop(utf8_permit);
+    assert_eq!(budget.stats().in_use, 0);
+
+    // 2. Binary dictionary with 12,000 entries uses two exact pre-allocated contiguous buffers.
+    let bin_entries: Vec<Vec<u8>> = (0..entry_count)
+        .map(|i| {
+            let b = u8::try_from(i % 251).expect("u8");
+            vec![b; (i % 17) + 1]
+        })
+        .collect();
+    let expected_bin_bytes: usize = bin_entries.iter().map(Vec::len).sum();
+    let bin_dict = ColumnstoreDictionary::from_binary(&bin_entries).expect("bin dict");
+    let encoded_bin = bin_dict.to_bytes().expect("encode bin");
+
+    let (parsed_bin, bin_permit) =
+        ColumnstoreDictionary::parse_budgeted(&encoded_bin, &budget).expect("parse bin");
+    let expected_bin_reserve = (encoded_bin.len() - DICTIONARY_HEADER_SIZE)
+        + (entry_count + 1) * std::mem::size_of::<u32>();
+    assert_eq!(budget.stats().in_use, expected_bin_reserve);
+    match &parsed_bin {
+        ColumnstoreDictionary::Binary { data, offsets } => {
+            assert_eq!(data.len(), expected_bin_bytes);
+            assert_eq!(data.capacity(), expected_bin_bytes);
+            assert_eq!(offsets.len(), entry_count + 1);
+            assert_eq!(offsets.capacity(), entry_count + 1);
+        }
+        other => panic!("expected Binary dictionary, got {other:?}"),
+    }
+    assert_eq!(
+        parsed_bin.get_binary(0).expect("first bin"),
+        bin_entries[0].as_slice()
+    );
+    assert_eq!(
+        parsed_bin.get_binary(entry_count - 1).expect("last bin"),
+        bin_entries[entry_count - 1].as_slice()
+    );
+    drop(bin_permit);
+    assert_eq!(budget.stats().in_use, 0);
+
+    // 3. Streaming rowgroup holds a single shared scratch permit across all slices and columns.
+    let total_rows = 2_048usize;
+    let slice_rows = 256usize;
+    let val_runs: Vec<(u64, u32)> = (0..512u64).map(|r| (r, 4)).collect();
+    let dict_runs: Vec<(u64, u32)> = (0..512u64).map(|r| (r % 12_000, 4)).collect();
+    let mut columns = BTreeMap::new();
+    columns.insert(
+        "id".to_owned(),
+        ColumnstoreColumnData {
+            logical_type: LogicalType::Int64,
+            segment_bytes: encode_rle_segment(1, 1, 0, false, 0, &val_runs, None).expect("id rle"),
+            dictionary_bytes: None,
+        },
+    );
+    columns.insert(
+        "label".to_owned(),
+        ColumnstoreColumnData {
+            logical_type: LogicalType::Utf8,
+            segment_bytes: encode_rle_segment(2, 2, 0, true, 0, &dict_runs, None)
+                .expect("label rle"),
+            dictionary_bytes: Some(encoded_utf8),
+        },
+    );
+    let rg = ColumnstoreRowgroup {
+        rowgroup_id: 0,
+        row_count: u32::try_from(total_rows).expect("rows fit u32"),
+        columns,
+    };
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("label", DataType::Utf8, false),
+    ]));
+    let proj = Projection::new(vec!["id".to_owned(), "label".to_owned()]).expect("proj");
+    let cancel = CancellationToken::new();
+
+    let expected_scratch_bytes = slice_rows * 8;
+    let mut in_use_after_drop = Vec::new();
+    let emitted = rg
+        .for_each_projected_slice(
+            &schema,
+            &proj,
+            slice_rows,
+            &budget,
+            &cancel,
+            |batch, permits| {
+                assert_eq!(batch.num_rows(), slice_rows);
+                drop(permits);
+                // After dropping slice permits, only dictionary + single shared scratch permit remain.
+                in_use_after_drop.push(budget.stats().in_use);
+                Ok(())
+            },
+        )
+        .expect("stream slices");
+
+    assert_eq!(emitted, total_rows / slice_rows);
+    assert!(
+        in_use_after_drop
+            .iter()
+            .all(|&bytes| bytes == expected_utf8_reserve + expected_scratch_bytes),
+        "expected constant dictionary + single shared scratch reservation across slices, got {in_use_after_drop:?}"
+    );
+    assert_eq!(budget.stats().in_use, 0);
 }

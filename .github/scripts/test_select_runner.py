@@ -318,6 +318,7 @@ class CiWorkflowRoutingTest(unittest.TestCase):
 
         for linux_job in (
             "ui-checks",
+            "ui-unit",
             "ui-e2e",
             "ui",
             "helm",

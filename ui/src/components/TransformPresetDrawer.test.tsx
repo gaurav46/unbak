@@ -5699,4 +5699,68 @@ describe('TransformPresetDrawer', () => {
       keep_last: 4,
     });
   });
+
+  it('preserves focus with aria-disabled and aria-busy while saving a preset and ignores duplicate submits', async () => {
+    const user = userEvent.setup();
+    let resolveCreate!: () => void;
+    let createCalls = 0;
+
+    server.use(
+      http.post(`${API_BASE}/transform-presets`, async () => {
+        createCalls += 1;
+        await new Promise<void>((resolve) => {
+          resolveCreate = resolve;
+        });
+        return HttpResponse.json(
+          {
+            id: '00000000-0000-0000-0000-000000000994',
+            name: 'Drawer Pending Focus Preset',
+            description: '',
+            action: 'tokenize',
+            key_name: 'patient-token-key',
+            transform_params: null,
+            built_in: false,
+            created_by: 'alex.steward',
+            updated_by: 'alex.steward',
+            created_at: '2026-04-01T00:00:00Z',
+            updated_at: '2026-04-01T00:00:00Z',
+          },
+          { status: 201 },
+        );
+      }),
+    );
+
+    renderHarness({ canPreview: false });
+    await user.click(screen.getByRole('button', { name: /configure parameters for mrn/i }));
+
+    const dialog = screen.getByRole('dialog');
+    await user.click(within(dialog).getByRole('button', { name: /save as preset/i }));
+    const form = within(dialog).getByTestId('preset-save-form');
+    const nameInput = within(form).getByLabelText(/preset name/i);
+    await user.click(nameInput);
+    await user.paste('Drawer Pending Focus Preset');
+
+    const submitBtn = within(form).getByRole('button', { name: /create preset/i });
+    submitBtn.focus();
+    await user.click(submitBtn);
+
+    await waitFor(() => {
+      expect(submitBtn).toHaveAttribute('aria-disabled', 'true');
+      expect(submitBtn).toHaveAttribute('aria-busy', 'true');
+    });
+    expect(submitBtn).not.toBeDisabled();
+    expect(submitBtn).toHaveTextContent(/saving…/i);
+    expect(document.activeElement).toBe(submitBtn);
+
+    // Duplicate click or Enter-driven form submit while pending must be ignored.
+    await user.click(submitBtn);
+    fireEvent.submit(form);
+    expect(createCalls).toBe(1);
+
+    resolveCreate();
+    await waitFor(() => {
+      expect(within(dialog).queryByTestId('preset-save-form')).not.toBeInTheDocument();
+    });
+    expect(dialog.contains(document.activeElement)).toBe(true);
+  });
 });

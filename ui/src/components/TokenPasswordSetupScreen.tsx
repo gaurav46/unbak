@@ -135,6 +135,12 @@ export function TokenPasswordSetupScreen({
         (prevState === 'loading' || prevState === 'transient')
       ) {
         invalidHeadingRef.current?.focus();
+      } else if (viewState === 'ready' && prevState === 'transient') {
+        if (newPasswordInputRef.current) {
+          newPasswordInputRef.current.focus();
+        } else {
+          mainRef.current?.focus();
+        }
       }
       prevViewStateRef.current = viewState;
     }
@@ -235,6 +241,7 @@ export function TokenPasswordSetupScreen({
                 type="button"
                 tone="primary"
                 pending={isRetryingValidation}
+                preserveFocusWhenPending
                 pendingLabel="Retrying…"
                 onClick={() => onRetryValidation?.()}
                 icon={<RefreshCw className="h-4 w-4" aria-hidden="true" />}

@@ -43,26 +43,26 @@ describe('Workspace health strip, inline sparklines, and multi-facet filters', (
   beforeEach(() => setRunPollIntervalMs(20));
   afterEach(() => setRunPollIntervalMs(2000));
 
-  it('renders workspace health strip counts with role="group" + aria-pressed pills and filters pipelines on click', async () => {
+  it('renders inline health status filter chips with role="group" + aria-pressed pills inside the unified toolbar and filters pipelines on click', async () => {
     const user = userEvent.setup();
     renderAppAs('casey.admin', 'pipelines');
 
     await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
     await screen.findByRole('heading', { name: 'claims-to-iceberg-lake' });
 
-    const healthStrip = screen.getByTestId('workspace-health-strip');
-    expect(within(healthStrip).getByTestId('workspace-health-total')).toHaveTextContent('(2)');
+    const toolbar = screen.getByTestId('pipelines-toolbar');
+    expect(screen.getByTestId('workspace-health-total')).toHaveTextContent('(2)');
 
-    // Stacked health bar is a non-interactive visual summary with role="img" and no nested buttons
-    const healthBar = within(healthStrip).getByTestId('workspace-health-bar');
-    expect(healthBar).toHaveAttribute('role', 'img');
-    expect(within(healthBar).queryByRole('button')).not.toBeInTheDocument();
+    // Search input and health status pills live inside the same unified toolbar
+    expect(
+      within(toolbar).getByRole('searchbox', { name: /search pipelines/i }),
+    ).toBeInTheDocument();
 
     // Status pills live in a toggle-button group (not a tablist)
-    const pillGroup = within(healthStrip).getByRole('group', {
+    const pillGroup = within(toolbar).getByRole('group', {
       name: /filter pipelines by health status/i,
     });
-    expect(within(healthStrip).queryByRole('tablist')).not.toBeInTheDocument();
+    expect(within(toolbar).queryByRole('tablist')).not.toBeInTheDocument();
     expect(within(pillGroup).queryByRole('tab')).not.toBeInTheDocument();
 
     // All pill starts pressed
@@ -103,19 +103,18 @@ describe('Workspace health strip, inline sparklines, and multi-facet filters', (
     await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
     await screen.findByRole('heading', { name: 'claims-to-iceberg-lake' });
 
-    const healthStrip = screen.getByTestId('workspace-health-strip');
-    expect(within(healthStrip).getByTestId('workspace-health-total')).toHaveTextContent('(…)');
-    expect(within(healthStrip).getByTestId('workspace-health-bar-loading')).toBeInTheDocument();
+    const toolbar = screen.getByTestId('pipelines-toolbar');
+    expect(screen.getByTestId('workspace-health-total')).toHaveTextContent('(…)');
 
     // Status pills show "-" placeholders instead of "0"
-    expect(within(healthStrip).getByTestId('workspace-health-pill-all')).toHaveTextContent('All -');
-    expect(within(healthStrip).getByTestId('workspace-health-pill-failing')).toHaveTextContent(
+    expect(within(toolbar).getByTestId('workspace-health-pill-all')).toHaveTextContent('All -');
+    expect(within(toolbar).getByTestId('workspace-health-pill-failing')).toHaveTextContent(
       'Failing -',
     );
-    expect(within(healthStrip).getByTestId('workspace-health-pill-healthy')).toHaveTextContent(
+    expect(within(toolbar).getByTestId('workspace-health-pill-healthy')).toHaveTextContent(
       'Healthy -',
     );
-    expect(within(healthStrip).getByTestId('workspace-health-pill-never_run')).toHaveTextContent(
+    expect(within(toolbar).getByTestId('workspace-health-pill-never_run')).toHaveTextContent(
       'Never run -',
     );
 
@@ -130,7 +129,7 @@ describe('Workspace health strip, inline sparklines, and multi-facet filters', (
     releaseHealth();
 
     await waitFor(() => {
-      expect(within(healthStrip).getByTestId('workspace-health-total')).toHaveTextContent('(2)');
+      expect(screen.getByTestId('workspace-health-total')).toHaveTextContent('(2)');
     });
     expect(
       screen.getByTestId(`pipeline-sparkline-caption-${PIPELINE_CLINICAL}`),
@@ -157,17 +156,15 @@ describe('Workspace health strip, inline sparklines, and multi-facet filters', (
     await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
     await screen.findByRole('heading', { name: 'claims-to-iceberg-lake' });
 
-    const healthStrip = screen.getByTestId('workspace-health-strip');
-    const errorAlert = await within(healthStrip).findByRole('alert');
-    expect(within(healthStrip).getByTestId('workspace-health-total')).toHaveTextContent('(–)');
+    const toolbar = screen.getByTestId('pipelines-toolbar');
+    const errorAlert = await within(toolbar).findByRole('alert');
+    expect(screen.getByTestId('workspace-health-total')).toHaveTextContent('(–)');
     expect(errorAlert).toHaveTextContent('Health summary unavailable');
     expect(errorAlert).toHaveTextContent('Health summary backend failure');
 
     // Zero pills must not appear during error state
-    expect(within(healthStrip).queryByTestId('workspace-health-pill-all')).not.toBeInTheDocument();
-    expect(
-      within(healthStrip).queryByTestId('workspace-health-pill-failing'),
-    ).not.toBeInTheDocument();
+    expect(within(toolbar).queryByTestId('workspace-health-pill-all')).not.toBeInTheDocument();
+    expect(within(toolbar).queryByTestId('workspace-health-pill-failing')).not.toBeInTheDocument();
 
     // Every sparkline shows "Health unavailable" instead of "Never run" and stays clickable
     const clinicalCaption = screen.getByTestId(`pipeline-sparkline-caption-${PIPELINE_CLINICAL}`);
@@ -182,21 +179,21 @@ describe('Workspace health strip, inline sparklines, and multi-facet filters', (
     await user.click(clinicalSparkline);
     expect(toggleBtn).toHaveAttribute('aria-expanded', 'true');
 
-    // Retry recovers both WorkspaceHealthStrip and sparklines
+    // Retry recovers both health chips and sparklines
     failHealth = false;
     await user.click(within(errorAlert).getByRole('button', { name: 'Retry' }));
 
     await waitFor(() => {
-      expect(within(healthStrip).getByTestId('workspace-health-total')).toHaveTextContent('(2)');
+      expect(screen.getByTestId('workspace-health-total')).toHaveTextContent('(2)');
     });
-    expect(within(healthStrip).queryByTestId('workspace-health-error')).not.toBeInTheDocument();
-    expect(within(healthStrip).getByTestId('workspace-health-pill-all')).toBeInTheDocument();
+    expect(within(toolbar).queryByTestId('workspace-health-error')).not.toBeInTheDocument();
+    expect(within(toolbar).getByTestId('workspace-health-pill-all')).toBeInTheDocument();
     expect(
       screen.getByTestId(`pipeline-sparkline-caption-${PIPELINE_CLINICAL}`),
     ).not.toHaveTextContent('Health unavailable');
   });
 
-  it('shows a compact stale-data warning banner above the strip when a refresh fails after prior counts loaded', async () => {
+  it('shows a compact stale-data warning banner inside the toolbar when a refresh fails after prior counts loaded', async () => {
     const user = userEvent.setup();
     let failHealth = false;
     server.use(
@@ -214,9 +211,9 @@ describe('Workspace health strip, inline sparklines, and multi-facet filters', (
     const { queryClient } = renderPipelinesScreenWithQueryClient();
 
     await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
-    const healthStrip = screen.getByTestId('workspace-health-strip');
+    const toolbar = screen.getByTestId('pipelines-toolbar');
     await waitFor(() => {
-      expect(within(healthStrip).getByTestId('workspace-health-total')).toHaveTextContent('(2)');
+      expect(screen.getByTestId('workspace-health-total')).toHaveTextContent('(2)');
     });
 
     failHealth = true;
@@ -224,19 +221,19 @@ describe('Workspace health strip, inline sparklines, and multi-facet filters', (
       await queryClient.invalidateQueries({ queryKey: ['pipeline-health-summary'] });
     });
 
-    const warningBanner = await within(healthStrip).findByTestId('workspace-health-stale-warning');
+    const warningBanner = await within(toolbar).findByTestId('workspace-health-stale-warning');
     expect(warningBanner).toHaveAttribute('role', 'alert');
     expect(warningBanner).toHaveTextContent('Health summary may be stale');
     expect(warningBanner).toHaveTextContent('Temporary refresh outage');
     // Stale counts remain visible underneath the warning banner
-    expect(within(healthStrip).getByTestId('workspace-health-pill-all')).toHaveTextContent('All 2');
+    expect(within(toolbar).getByTestId('workspace-health-pill-all')).toHaveTextContent('All 2');
 
     failHealth = false;
     await user.click(within(warningBanner).getByRole('button', { name: 'Retry' }));
 
     await waitFor(() => {
       expect(
-        within(healthStrip).queryByTestId('workspace-health-stale-warning'),
+        within(toolbar).queryByTestId('workspace-health-stale-warning'),
       ).not.toBeInTheDocument();
     });
   });
@@ -280,6 +277,7 @@ describe('Workspace health strip, inline sparklines, and multi-facet filters', (
     await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
     await screen.findByRole('heading', { name: 'claims-to-iceberg-lake' });
 
+    await user.click(screen.getByTestId('pipeline-filters-trigger'));
     const sourceSelect = screen.getByTestId('pipeline-connection-filter');
     const sinkSelect = screen.getByTestId('pipeline-sink-filter');
 
@@ -318,7 +316,8 @@ describe('Workspace health strip, inline sparklines, and multi-facet filters', (
     // Clear filters button is hidden initially
     expect(screen.queryByTestId('clear-pipeline-filters-btn')).not.toBeInTheDocument();
 
-    // Select Clinical source connection -> only clinical pipeline visible and health strip total becomes (1)
+    // Open Filters popover and select Clinical source connection -> only clinical pipeline visible and total becomes (1)
+    await user.click(screen.getByTestId('pipeline-filters-trigger'));
     const sourceSelect = screen.getByTestId('pipeline-connection-filter');
     await user.selectOptions(sourceSelect, CONN_CLINICAL);
 
@@ -350,16 +349,14 @@ describe('Workspace health strip, inline sparklines, and multi-facet filters', (
     await waitFor(() => {
       expect(screen.getByTestId('workspace-health-total')).toHaveTextContent('(0)');
     });
-    const emptyHealthBar = screen.getByTestId('workspace-health-bar');
-    expect(emptyHealthBar).toHaveAttribute('role', 'img');
-    expect(emptyHealthBar).toHaveAttribute('aria-label', 'No pipelines in current filter scope');
 
     // Click Clear Filters -> resets both dropdowns and restores all pipelines
     const clearBtn = screen.getByRole('button', { name: /clear filters/i });
     await user.click(clearBtn);
 
-    expect(sourceSelect).toHaveValue('');
-    expect(sinkSelect).toHaveValue('');
+    await user.click(screen.getByTestId('pipeline-filters-trigger'));
+    expect(screen.getByTestId('pipeline-connection-filter')).toHaveValue('');
+    expect(screen.getByTestId('pipeline-sink-filter')).toHaveValue('');
     expect(
       await screen.findByRole('heading', { name: 'claims-to-iceberg-lake' }),
     ).toBeInTheDocument();
@@ -371,7 +368,7 @@ describe('Workspace health strip, inline sparklines, and multi-facet filters', (
     });
 
     // Filter by sink directly (ClickHouse)
-    await user.selectOptions(sinkSelect, SINK_CLICKHOUSE);
+    await user.selectOptions(screen.getByTestId('pipeline-sink-filter'), SINK_CLICKHOUSE);
     await waitFor(() => {
       expect(
         screen.queryByRole('heading', { name: 'claims-to-iceberg-lake' }),
@@ -388,9 +385,10 @@ describe('Workspace health strip, inline sparklines, and multi-facet filters', (
 
     await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
 
-    // Apply a source filter first
-    const sourceSelect = screen.getByTestId('pipeline-connection-filter');
-    await user.selectOptions(sourceSelect, CONN_CLINICAL);
+    // Apply a source filter first via Filters popover
+    await user.click(screen.getByTestId('pipeline-filters-trigger'));
+    await user.selectOptions(screen.getByTestId('pipeline-connection-filter'), CONN_CLINICAL);
+    await user.keyboard('{Escape}');
     await waitFor(() => {
       expect(
         screen.queryByRole('heading', { name: 'claims-to-iceberg-lake' }),
@@ -412,7 +410,7 @@ describe('Workspace health strip, inline sparklines, and multi-facet filters', (
     expect(
       await screen.findByTestId(`pipeline-sync-summary-empty-${PIPELINE_CLINICAL}`),
     ).toBeInTheDocument();
-    expect(sourceSelect).toHaveValue(CONN_CLINICAL);
+    expect(screen.getByTestId('pipeline-filters-trigger')).toHaveTextContent('Filters (1)');
   });
 
   it('keeps bulk schedule selection scoped to filtered pipelines', async () => {
@@ -422,8 +420,10 @@ describe('Workspace health strip, inline sparklines, and multi-facet filters', (
     await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
     await screen.findByRole('heading', { name: 'claims-to-iceberg-lake' });
 
-    // Filter to Claims connection only
+    // Filter to Claims connection only via Filters popover
+    await user.click(screen.getByTestId('pipeline-filters-trigger'));
     await user.selectOptions(screen.getByTestId('pipeline-connection-filter'), CONN_CLAIMS);
+    await user.keyboard('{Escape}');
     await waitFor(() => {
       expect(
         screen.queryByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' }),

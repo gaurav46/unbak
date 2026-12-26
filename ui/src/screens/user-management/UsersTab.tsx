@@ -51,12 +51,13 @@ import { EmptyState } from '../../components/EmptyState';
 import {
   ActionButton,
   Checkbox,
-  FieldError,
+  CheckboxGroup,
   FormField,
   OutlinedButton,
   Select,
   TextInput,
   focusFieldById,
+  focusFirstCheckbox,
 } from '../../components/FormControls';
 import { InlineDisclosure } from '../../components/InlineDisclosure';
 import { LiveStatusRegion, LoadingStatus } from '../../components/LiveStatusRegion';
@@ -184,6 +185,7 @@ export function UsersTab({
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'inactive'>('all');
   const [roleFilter, setRoleFilter] = useState<string>('all');
+  const [isRetryingRoleFilter, setIsRetryingRoleFilter] = useState(false);
   const [showCreateForm, setShowCreateForm] = useState(false);
   const [showInviteForm, setShowInviteForm] = useState(false);
   const [freshLinksById, setFreshLinksById] = useState<Record<string, string>>({});
@@ -361,8 +363,10 @@ export function UsersTab({
   const hasActiveFilters = Boolean(
     search.trim() || statusFilter !== 'all' || effectiveRoleFilter !== 'all',
   );
-  const hasPausedRoleFilter = Boolean(rolesQuery.error && roleFilter !== 'all');
+  const showRoleFilterErrorControls = Boolean(rolesQuery.error || isRetryingRoleFilter);
+  const hasPausedRoleFilter = Boolean(showRoleFilterErrorControls && roleFilter !== 'all');
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const roleFilterSelectRef = useRef<HTMLSelectElement | null>(null);
   const armFilterResetFocus = useDismissFocusRestore({
     isVisible: hasActiveFilters,
     returnFocusRef: searchInputRef,
@@ -370,6 +374,11 @@ export function UsersTab({
   const armPausedRoleFilterFocus = useDismissFocusRestore({
     isVisible: hasPausedRoleFilter,
     returnFocusRef: searchInputRef,
+  });
+  const armRoleFilterRetryFocus = useDismissFocusRestore({
+    isVisible: showRoleFilterErrorControls,
+    returnFocusRef: roleFilterSelectRef,
+    fallbackRef: searchInputRef,
   });
   const armDeletedUserDismissFocus = useDismissFocusRestore({
     isVisible: isEditingUserDeletedByOtherAdmin,
@@ -386,6 +395,14 @@ export function UsersTab({
   const handleClearPausedRoleFilter = () => {
     armPausedRoleFilterFocus();
     setRoleFilter('all');
+  };
+
+  const handleRetryRoleFilter = () => {
+    armRoleFilterRetryFocus();
+    setIsRetryingRoleFilter(true);
+    void rolesQuery.refetch().finally(() => {
+      setIsRetryingRoleFilter(false);
+    });
   };
 
   const dismissDeletedUser = () => {
@@ -546,6 +563,8 @@ export function UsersTab({
       onRetry={() => void usersQuery.refetch()}
       isRetrying={usersQuery.isFetching}
       loadingLabel="Loading user directory…"
+      loadingVariant="table"
+      loadingCount={5}
       errorTitle="Unable to load users."
       errorFallback="Could not load users."
     >
@@ -627,6 +646,7 @@ export function UsersTab({
                           <option value="inactive">Inactive only</option>
                         </Select>
                         <Select
+                          ref={roleFilterSelectRef}
                           aria-label="Filter by role"
                           value={effectiveRoleFilter}
                           disabled={Boolean(rolesQuery.error || rolesQuery.isLoading)}
@@ -655,7 +675,7 @@ export function UsersTab({
                               </option>
                             ))}
                         </Select>
-                        {rolesQuery.error && (
+                        {showRoleFilterErrorControls && (
                           <div
                             data-testid="role-filter-error-controls"
                             className="inline-flex flex-wrap items-center gap-2 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-xs text-rose-900"
@@ -668,14 +688,16 @@ export function UsersTab({
                               {hasPausedRoleFilter ? 'Role filter paused' : 'Roles unavailable'}
                             </span>
                             <div className="inline-flex items-center gap-1.5">
-                              <OutlinedButton
-                                tone="danger"
-                                disabled={rolesQuery.isFetching}
-                                onClick={() => void rolesQuery.refetch()}
+                              <ActionButton
+                                tone="outlined-danger"
+                                pending={rolesQuery.isFetching || isRetryingRoleFilter}
+                                pendingLabel="Retrying…"
+                                preserveFocusWhenPending
+                                onClick={handleRetryRoleFilter}
                                 className="min-h-7 rounded-full bg-white! px-2.5 py-0.5 text-xs font-medium"
                               >
-                                {rolesQuery.isFetching ? 'Retrying…' : 'Retry'}
-                              </OutlinedButton>
+                                Retry
+                              </ActionButton>
                               {hasPausedRoleFilter && (
                                 <OutlinedButton
                                   tone="neutral"
@@ -1443,6 +1465,7 @@ function CreateUserForm({
   }>({});
   const [error, setError] = useState<string | null>(null);
   const rolesFieldsetRef = useRef<HTMLFieldSetElement | null>(null);
+  const submitButtonRef = useRef<HTMLButtonElement | null>(null);
   const webCryptoAvailable = isWebCryptoAvailable();
   const rolesUnavailable = Boolean(rolesError || rolesLoading);
 
@@ -1499,9 +1522,7 @@ function CreateUserForm({
       } else if (nextFieldErrors.password) {
         focusFieldById('new-user-password');
       } else if (nextFieldErrors.roles) {
-        rolesFieldsetRef.current
-          ?.querySelector<HTMLInputElement>('input[type="checkbox"]:not(:disabled)')
-          ?.focus();
+        focusFirstCheckbox(rolesFieldsetRef.current);
       } else if (nextFieldErrors.highRisk) {
         focusFieldById('create-user-high-risk-confirm');
       }
@@ -1654,15 +1675,16 @@ function CreateUserForm({
         </FormField>
       </div>
 
-      <fieldset
+      <CheckboxGroup
         ref={rolesFieldsetRef}
-        aria-invalid={fieldErrors.roles ? true : undefined}
-        aria-describedby={fieldErrors.roles ? 'create-user-roles-error' : undefined}
+        legend="Assign roles"
+        legendClassName="px-1.5 text-xs font-medium text-slate-700"
+        error={fieldErrors.roles}
+        errorId="create-user-roles-error"
         className={`rounded-xl border bg-white px-3.5 pb-3 pt-2 ${
           fieldErrors.roles ? 'border-rose-600 ring-2 ring-rose-600/20' : 'border-slate-200'
         }`}
       >
-        <legend className="px-1.5 text-xs font-medium text-slate-700">Assign roles</legend>
         {rolesError ? (
           <QueryErrorBanner
             error={rolesError}
@@ -1723,8 +1745,7 @@ function CreateUserForm({
             })}
           </div>
         )}
-        <FieldError id="create-user-roles-error" error={fieldErrors.roles} />
-      </fieldset>
+      </CheckboxGroup>
 
       <PermissionOverridesEditor
         overrides={rbac.overrides}
@@ -1751,6 +1772,7 @@ function CreateUserForm({
           pending={pending}
           onApplyAndSave={() => void rbac.applyPendingOverrideAndSubmit(submitCreateUser)}
           onClearDraft={rbac.clearPendingOverride}
+          restoreFocusTo={submitButtonRef}
         />
       )}
 
@@ -1769,6 +1791,7 @@ function CreateUserForm({
 
       <div className="flex flex-wrap items-center gap-2">
         <ActionButton
+          ref={submitButtonRef}
           type="submit"
           tone="primary"
           pending={pending}
@@ -1843,6 +1866,7 @@ function EditUserAccessPanel({
   const [error, setError] = useState<string | null>(null);
   const rolesFieldsetRef = useRef<HTMLFieldSetElement | null>(null);
   const displayNameInputRef = useRef<HTMLInputElement | null>(null);
+  const submitButtonRef = useRef<HTMLButtonElement | null>(null);
   const announce = useLiveAnnounce();
   const announcedDeletedRef = useRef(false);
   const rolesUnavailable = Boolean(rolesError || rolesLoading);
@@ -1964,9 +1988,7 @@ function EditUserAccessPanel({
           return nextFieldErrors.displayName;
         }
         if (nextFieldErrors.roles) {
-          rolesFieldsetRef.current
-            ?.querySelector<HTMLInputElement>('input[type="checkbox"]:not(:disabled)')
-            ?.focus();
+          focusFirstCheckbox(rolesFieldsetRef.current);
           return nextFieldErrors.roles;
         }
         focusFieldById(`edit-high-risk-confirm-${user.id}`);
@@ -2188,15 +2210,16 @@ function EditUserAccessPanel({
             )}
           </FormField>
         </div>
-        <fieldset
+        <CheckboxGroup
           ref={rolesFieldsetRef}
-          aria-invalid={fieldErrors.roles ? true : undefined}
-          aria-describedby={fieldErrors.roles ? `edit-roles-error-${user.id}` : undefined}
+          legend="Assigned roles"
+          legendClassName="px-1.5 text-xs font-medium text-slate-700"
+          error={fieldErrors.roles}
+          errorId={`edit-roles-error-${user.id}`}
           className={`rounded-xl border bg-white px-3.5 pb-3 pt-2 ${
             fieldErrors.roles ? 'border-rose-600 ring-2 ring-rose-600/20' : 'border-slate-200'
           }`}
         >
-          <legend className="px-1.5 text-xs font-medium text-slate-700">Assigned roles</legend>
           {rolesError ? (
             <QueryErrorBanner
               error={rolesError}
@@ -2266,8 +2289,7 @@ function EditUserAccessPanel({
               own account.
             </p>
           )}
-          <FieldError id={`edit-roles-error-${user.id}`} error={fieldErrors.roles} />
-        </fieldset>
+        </CheckboxGroup>
       </div>
 
       <PermissionOverridesEditor
@@ -2298,6 +2320,7 @@ function EditUserAccessPanel({
             pending={pending}
             onApplyAndSave={() => void rbac.applyPendingOverrideAndSubmit(submitEdit)}
             onClearDraft={rbac.clearPendingOverride}
+            restoreFocusTo={submitButtonRef}
           />
         )}
 
@@ -2382,6 +2405,7 @@ function EditUserAccessPanel({
 
       <div className="flex flex-wrap items-center gap-2">
         <ActionButton
+          ref={submitButtonRef}
           type="submit"
           tone="primary"
           disabled={deletedByOtherAdmin || rolesUnavailable}

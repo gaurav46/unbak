@@ -36,7 +36,9 @@ for unbak ([ADR 0006](../../docs/adr/0006-deny-by-default.md),
   `IN (...)`, `NOT IN (...)`, and ReDoS-safe `RLIKE 'regex'` (finite-automaton `regex` with strict
   compiled size limits).
 - Implements single-table compilation (`PolicyCompiler::compile` producing a `CompiledTablePlan`
-  with the minimal `unbak_core::Selection` required from the source) and multi-table FK-graph
+  with the minimal `unbak_core::Selection` required from the source, validating `consistent_with`
+  reference columns against the table catalog and compiling them into `consistency_key_column` on
+  `CompiledColumnPlan` / `CompiledColumnOverride`) and multi-table FK-graph
   subsetting compilation (`subset.rs`: `PolicyCompiler::compile_policy` for `PolicyState::Approved`
   policies and `PolicyCompiler::compile_policy_preview` for preview/validation regardless of state,
   validating finite decimal `sample_percent` targets in `0.01..=100.0`),
@@ -67,9 +69,10 @@ for unbak ([ADR 0006](../../docs/adr/0006-deny-by-default.md),
   (`NoMatchFallback::Keep` forbidden on `PhiDirect`/`FreeTextPossiblePhi`/`Secret`, and
   `NoMatchFallback::Redact` additionally forbidden on `Secret`) and on each capture-group leaf rule
   inside `RegexMaskRule::group_rules`.
-- **Hidden helper columns**: entity key columns and row-predicate columns not explicitly selected
-  for output are added to `Selection::projection` for transform execution and recorded in
-  `CompiledTablePlan::hidden_columns` so the transform drops them before emitting.
+- **Hidden helper columns**: entity key columns, `consistent_with` reference columns
+  (`consistency_key_column`, which must exist in the table catalog), and row-predicate columns not
+  explicitly selected for output are added to `Selection::projection` for transform execution and
+  recorded in `CompiledTablePlan::hidden_columns` so the transform drops them before emitting.
 
 ## Owner
 

@@ -257,7 +257,7 @@ describe('useDismissFocusRestore', () => {
 
     rerender(<StabilityProbe visible={false} />);
     expect(callbacks.length).toBeGreaterThan(rendersAfterMount);
-    expect(firstCallback).toBe(callbacks[callbacks.length - 1]);
+    expect(firstCallback).toBe(callbacks.at(-1));
   });
 
   it('uses fallbackRef when returnFocusRef is disabled and skips #main-content when fallbackToMainContent is false', async () => {

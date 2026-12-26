@@ -320,7 +320,7 @@ describe('QueryBackedSelect', () => {
     expect(recoveredFallbackSelect.tagName).toBe('SELECT');
     expect(recoveredFallbackSelect).toBeEnabled();
     expect(document.activeElement).toBe(recoveredFallbackSelect);
-    expect(observedRefs[observedRefs.length - 1]).toBe(recoveredFallbackSelect);
+    expect(observedRefs.at(-1)).toBe(recoveredFallbackSelect);
     withFallback.unmount();
   });
 

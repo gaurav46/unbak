@@ -134,7 +134,14 @@ test.describe('Admin User, Role & Permission Management with End-to-End NIST PQC
     await expect(page.getByRole('region', { name: /signed-in user/i })).toContainText(
       'taylor.auditor',
     );
-    await expect(page.getByRole('list', { name: 'Roles' })).toContainText('Compliance Auditor');
+    await page
+      .getByRole('region', { name: /signed-in user/i })
+      .getByRole('button', { name: /account menu$/i })
+      .click();
+    await expect(
+      page.getByRole('menu', { name: /^account menu$/i }).getByRole('list', { name: 'Roles' }),
+    ).toContainText('Compliance Auditor');
+    await page.keyboard.press('Escape');
     await expect(
       page.getByRole('heading', { name: 'Connections & Snapshots', level: 1 }),
     ).toBeVisible();

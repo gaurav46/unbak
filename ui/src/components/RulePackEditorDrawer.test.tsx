@@ -6,11 +6,13 @@ import { describe, expect, it, vi } from 'vitest';
 import { API_BASE } from '../api/client';
 import type {
   ClassificationRulePackRecord,
+  SecretRef,
   TransformPresetRecord,
   UserProfile,
 } from '../api/types';
 import { LiveAnnouncerProvider } from '../context/LiveAnnouncerContext';
 import { SessionProvider, useSession } from '../context/SessionContext';
+import { LEAF_COLUMN_ACTIONS } from '../lib/transformParams';
 import { issueMockSession } from '../mocks/handlers';
 import { server } from '../mocks/server';
 import { RulePackEditorDrawer } from './RulePackEditorDrawer';
@@ -1221,5 +1223,287 @@ describe('RulePackEditorDrawer', () => {
 
     expect(screen.queryByTestId('rule-quick-create-preset-0')).not.toBeInTheDocument();
     expect(within(rule1WithPerm).queryByRole('button', { name: /new preset/i })).toBeNull();
+  });
+
+  it('accepts Rust inline flags and Unicode property escapes while rejecting lookarounds and backreferences', async () => {
+    const user = userEvent.setup();
+    const onSubmit = vi.fn();
+
+    render(
+      <RulePackEditorDrawer
+        open
+        mode="create"
+        initialPack={null}
+        saving={false}
+        serverError={null}
+        onClose={() => {}}
+        onSubmit={onSubmit}
+      />,
+    );
+
+    expect(
+      screen.getByText(/uses rust regex syntax \(case-insensitive by default\)/i),
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByLabelText(/pack name/i));
+    await user.paste('rust-regex-pack');
+    await user.click(screen.getByLabelText(/rule id/i));
+    await user.paste('custom.rust_mrn');
+    const patternInput = screen.getByLabelText(/regex pattern/i);
+
+    // Lookahead is rejected on blur and blocks submit.
+    await user.click(patternInput);
+    await user.paste('(?=mrn)mrn_id');
+    await user.tab();
+    expect(screen.getByText(/lookahead assertions are not supported/i)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /create rule pack/i }));
+    expect(onSubmit).not.toHaveBeenCalled();
+
+    // Lookbehind is rejected on blur.
+    await user.clear(patternInput);
+    await user.paste('(?<=patient_)id');
+    await user.tab();
+    expect(screen.getByText(/lookbehind assertions are not supported/i)).toBeInTheDocument();
+
+    // Backreference is rejected on blur.
+    await user.clear(patternInput);
+    await user.paste('(mrn)_\\1');
+    await user.tab();
+    expect(
+      screen.getByText(/backreferences \(\\1–\\9\) are not supported by rust regex/i),
+    ).toBeInTheDocument();
+
+    // Rust inline flags + Unicode property escapes are accepted on blur and submit.
+    await user.clear(patternInput);
+    await user.paste('(?i)(?:^|_)\\p{L}+_mrn(?:$|_)');
+    await user.tab();
+    expect(patternInput).not.toHaveAttribute('aria-invalid', 'true');
+
+    await user.click(screen.getByRole('button', { name: /create rule pack/i }));
+    expect(onSubmit).toHaveBeenCalledTimes(1);
+    expect(onSubmit).toHaveBeenCalledWith(
+      expect.objectContaining({
+        rules: [
+          expect.objectContaining({
+            name_pattern: '(?i)(?:^|_)\\p{L}+_mrn(?:$|_)',
+          }),
+        ],
+      }),
+    );
+  });
+
+  it('loads tokenization keys via useKeys when keys:read is granted, exposes all leaf actions, and submits non-null transform_params', async () => {
+    const user = userEvent.setup();
+    const workspaceKeys: SecretRef[] = [
+      {
+        id: 'key-1',
+        name: 'patient-token-key',
+        purpose: 'tokenization',
+        algorithm: 'aes-256-gcm',
+        version: 1,
+        kek_id: 'dev-kek-01',
+        created_at: '2026-01-01T00:00:00Z',
+        rotated_at: null,
+        used_by: [],
+      },
+      {
+        id: 'key-2',
+        name: 'source-db-password',
+        purpose: 'connector_credential',
+        algorithm: 'aes-256-gcm',
+        version: 1,
+        kek_id: 'dev-kek-01',
+        created_at: '2026-01-01T00:00:00Z',
+        rotated_at: null,
+        used_by: [],
+      },
+    ];
+    const createdPreset: TransformPresetRecord = {
+      id: '44444444-4444-4444-4444-444444444444',
+      name: 'Scramble Clinical MRN',
+      description: '',
+      action: 'character_scramble',
+      key_name: 'patient-token-key',
+      transform_params: { consistent: true },
+      built_in: false,
+      created_by: null,
+      updated_by: null,
+      created_at: '2026-01-02T00:00:00Z',
+      updated_at: '2026-01-02T00:00:00Z',
+    };
+
+    const createdPayloads: unknown[] = [];
+    server.use(
+      http.get(`${API_BASE}/transform-presets`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/keys`, () => HttpResponse.json(workspaceKeys)),
+      http.post(`${API_BASE}/transform-presets`, async ({ request }) => {
+        createdPayloads.push(await request.json());
+        return HttpResponse.json(createdPreset, { status: 201 });
+      }),
+    );
+
+    const baseSession = issueMockSession('casey.admin');
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <SessionProvider initialSession={baseSession}>
+          <RulePackEditorDrawer
+            open
+            mode="edit"
+            initialPack={makeRulePack()}
+            saving={false}
+            serverError={null}
+            onClose={() => {}}
+            onSubmit={() => {}}
+          />
+        </SessionProvider>
+      </QueryClientProvider>,
+    );
+
+    const rule1 = screen.getByRole('group', { name: 'Rule #1' });
+    await user.click(within(rule1).getByRole('button', { name: /new preset/i }));
+    const quickCard = screen.getByTestId('rule-quick-create-preset-0');
+
+    // Action select exposes all LEAF_COLUMN_ACTIONS and composite-actions hint.
+    const actionSelect = within(quickCard).getByLabelText('Action');
+    const optionValues = Array.from(actionSelect.querySelectorAll('option')).map(
+      (opt) => opt.value,
+    );
+    expect(optionValues).toEqual([...LEAF_COLUMN_ACTIONS]);
+    expect(
+      within(quickCard).getByText(/composite json, xml, and regex actions are authored/i),
+    ).toBeInTheDocument();
+
+    // Tokenization Key renders as a select populated with tokenization keys only (not connector credentials).
+    const initialKeySelect = within(quickCard).getByLabelText('Tokenization Key');
+    expect(initialKeySelect.tagName).toBe('SELECT');
+    await waitFor(() => {
+      expect(
+        within(initialKeySelect).getByRole('option', { name: 'patient-token-key' }),
+      ).toBeInTheDocument();
+    });
+    expect(
+      within(initialKeySelect).queryByRole('option', { name: 'source-db-password' }),
+    ).toBeNull();
+
+    // Switching to character_scramble hides Tokenization Key until Consistent is checked.
+    await user.type(within(quickCard).getByLabelText('Preset Name'), 'Scramble Clinical MRN');
+    await user.selectOptions(actionSelect, 'character_scramble');
+    expect(within(quickCard).queryByLabelText('Tokenization Key')).toBeNull();
+    expect(within(quickCard).getByText('Transform parameters')).toBeInTheDocument();
+
+    await user.click(within(quickCard).getByLabelText('Consistent'));
+    const scrambleKeySelect = within(quickCard).getByLabelText('Tokenization Key');
+    expect(scrambleKeySelect.tagName).toBe('SELECT');
+    await user.selectOptions(scrambleKeySelect, 'patient-token-key');
+
+    await user.click(within(quickCard).getByRole('button', { name: /save & bind/i }));
+    await waitFor(() => {
+      expect(screen.queryByTestId('rule-quick-create-preset-0')).not.toBeInTheDocument();
+    });
+
+    expect(createdPayloads).toHaveLength(1);
+    expect(createdPayloads[0]).toEqual({
+      name: 'Scramble Clinical MRN',
+      description: '',
+      action: 'character_scramble',
+      key_name: 'patient-token-key',
+      transform_params: { consistent: true },
+    });
+  });
+
+  it('falls back to a text input for Tokenization Key when keys:read is missing and flushes numeric params on save', async () => {
+    const user = userEvent.setup();
+    let keysFetchCount = 0;
+    const createdPayloads: unknown[] = [];
+    const createdPreset: TransformPresetRecord = {
+      id: '55555555-5555-5555-5555-555555555555',
+      name: 'Shift DOB 45d',
+      description: '',
+      action: 'date_shift',
+      key_name: 'manual-date-key',
+      transform_params: { max_days: 45 },
+      built_in: false,
+      created_by: null,
+      updated_by: null,
+      created_at: '2026-01-02T00:00:00Z',
+      updated_at: '2026-01-02T00:00:00Z',
+    };
+
+    server.use(
+      http.get(`${API_BASE}/transform-presets`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/keys`, () => {
+        keysFetchCount += 1;
+        return HttpResponse.json([]);
+      }),
+      http.post(`${API_BASE}/transform-presets`, async ({ request }) => {
+        createdPayloads.push(await request.json());
+        return HttpResponse.json(createdPreset, { status: 201 });
+      }),
+    );
+
+    const baseSession = issueMockSession('alex.steward');
+    const noKeysSession = {
+      ...baseSession,
+      user: {
+        ...baseSession.user,
+        permissions: [
+          ...baseSession.user.permissions.filter((p) => p !== 'keys:read'),
+          ...(baseSession.user.permissions.includes('policies:author')
+            ? []
+            : (['policies:author'] as const)),
+        ],
+      },
+    };
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <SessionProvider initialSession={noKeysSession}>
+          <RulePackEditorDrawer
+            open
+            mode="edit"
+            initialPack={makeRulePack()}
+            saving={false}
+            serverError={null}
+            onClose={() => {}}
+            onSubmit={() => {}}
+          />
+        </SessionProvider>
+      </QueryClientProvider>,
+    );
+
+    const rule1 = screen.getByRole('group', { name: 'Rule #1' });
+    await user.click(within(rule1).getByRole('button', { name: /new preset/i }));
+    const quickCard = screen.getByTestId('rule-quick-create-preset-0');
+
+    // Without keys:read, Tokenization Key is a plain text input and /keys is never called.
+    const keyInput = within(quickCard).getByLabelText('Tokenization Key');
+    expect(keyInput.tagName).toBe('INPUT');
+    expect(keysFetchCount).toBe(0);
+
+    await user.type(within(quickCard).getByLabelText('Preset Name'), 'Shift DOB 45d');
+    await user.selectOptions(within(quickCard).getByLabelText('Action'), 'date_shift');
+    await user.type(within(quickCard).getByLabelText('Tokenization Key'), 'manual-date-key');
+    await user.type(within(quickCard).getByLabelText(/max shift/i), '45');
+
+    await user.click(within(quickCard).getByRole('button', { name: /save & bind/i }));
+    await waitFor(() => {
+      expect(screen.queryByTestId('rule-quick-create-preset-0')).not.toBeInTheDocument();
+    });
+
+    expect(createdPayloads).toHaveLength(1);
+    expect(createdPayloads[0]).toEqual({
+      name: 'Shift DOB 45d',
+      description: '',
+      action: 'date_shift',
+      key_name: 'manual-date-key',
+      transform_params: { max_days: 45 },
+    });
   });
 });

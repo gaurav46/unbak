@@ -47,7 +47,7 @@ spec:
             - {{ printf "--cors-origin=%s" . | quote }}
             {{- end }}
             {{- if .Values.server.publicUrl }}
-            - {{ printf "--public-url=%s" .Values.server.publicUrl | quote }}
+            - {{ printf "--public-url=%s" (include "unbak.server.publicUrl" .) | quote }}
             {{- end }}
             {{- if .Values.server.bootstrap.admin.existingSecretName }}
             - {{ printf "--bootstrap-admin-user=%s" .Values.server.bootstrap.admin.user | quote }}

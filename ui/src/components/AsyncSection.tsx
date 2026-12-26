@@ -1,7 +1,8 @@
 import type { ReactNode } from 'react';
-import { Loader2 } from 'lucide-react';
-import { LoadingStatus } from './LiveStatusRegion';
 import { QueryErrorBanner } from './QueryErrorBanner';
+import { SkeletonCardGrid, SkeletonListRows, SkeletonTableRows } from './Skeleton';
+
+export type AsyncSectionLoadingVariant = 'cards' | 'table' | 'list' | 'compact';
 
 export interface AsyncSectionProps {
   /** True while the backing query is performing its initial load. */
@@ -16,9 +17,13 @@ export interface AsyncSectionProps {
   isRetrying?: boolean;
   /** Accessible loading status text when `loadingContent` is omitted. Defaults to `"Loading…"`. */
   loadingLabel?: string;
+  /** Skeleton preset matching the loaded layout when `loadingContent` is omitted. Defaults to `'compact'`. */
+  loadingVariant?: AsyncSectionLoadingVariant;
+  /** Number of skeleton cards or rows rendered by the preset. */
+  loadingCount?: number;
   /** Optional custom loading view (must preserve `role="status"` when replacing default). */
   loadingContent?: ReactNode;
-  /** Optional extra class names for the default `LoadingStatus` container. */
+  /** Optional extra class names for the default skeleton container. */
   loadingClassName?: string;
   /** Plain-language heading for `QueryErrorBanner`. */
   errorTitle?: string;
@@ -36,7 +41,7 @@ export interface AsyncSectionProps {
 
 /**
  * Shared async state boundary enforcing a strict, mutually exclusive state order:
- * 1. Loading (`role="status"` via `LoadingStatus`)
+ * 1. Loading (`role="status"` via `LoadingStatus` skeleton preset or `loadingContent`)
  * 2. Error with retry (`role="alert"` via `QueryErrorBanner`)
  * 3. Empty (`empty` slot, typically `EmptyState`)
  * 4. Loaded content (`children`)
@@ -51,6 +56,8 @@ export function AsyncSection({
   onRetry,
   isRetrying = false,
   loadingLabel = 'Loading…',
+  loadingVariant = 'compact',
+  loadingCount,
   loadingContent,
   loadingClassName,
   errorTitle,
@@ -64,14 +71,47 @@ export function AsyncSection({
     if (loadingContent !== undefined) {
       return <>{loadingContent}</>;
     }
-    return (
-      <LoadingStatus
-        className={`flex items-center gap-2 text-sm text-slate-500 ${loadingClassName ?? 'py-6'}`}
-      >
-        <Loader2 className="h-4 w-4 animate-spin text-indigo-600 shrink-0" aria-hidden="true" />
-        {loadingLabel}
-      </LoadingStatus>
-    );
+    switch (loadingVariant) {
+      case 'cards':
+        return (
+          <SkeletonCardGrid
+            count={loadingCount ?? 4}
+            label={loadingLabel}
+            className={loadingClassName}
+          />
+        );
+      case 'table':
+        return (
+          <SkeletonTableRows
+            rows={loadingCount ?? 5}
+            label={loadingLabel}
+            showHeader
+            framed
+            className={loadingClassName}
+          />
+        );
+      case 'list':
+        return (
+          <SkeletonListRows
+            rows={loadingCount ?? 4}
+            label={loadingLabel}
+            className={loadingClassName}
+          />
+        );
+      case 'compact':
+        return (
+          <SkeletonListRows
+            rows={loadingCount ?? 3}
+            compact
+            label={loadingLabel}
+            className={loadingClassName}
+          />
+        );
+      default: {
+        const _exhaustive: never = loadingVariant;
+        return _exhaustive;
+      }
+    }
   }
 
   if (error) {

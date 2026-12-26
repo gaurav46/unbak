@@ -4,8 +4,8 @@ import type { CatalogTable } from '../api/types';
 import { AsyncSection } from '../components/AsyncSection';
 import { EmptyState } from '../components/EmptyState';
 import { OutlinedButton, TextInput } from '../components/FormControls';
-import { LoadingStatus } from '../components/LiveStatusRegion';
 import type { CatalogEmptyContext } from '../components/SchemaChangesPanel';
+import { SkeletonListRows } from '../components/Skeleton';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { formatBytes, formatNumber } from '../lib/format';
 import { formatRbacRequirement } from '../lib/rbacGuidance';
@@ -158,9 +158,12 @@ export function CatalogSchemaSidebar({
       <div className="p-3 space-y-3">
         {!snapshotId ? (
           emptyContext.kind === 'loading' ? (
-            <div className="px-2 py-4 text-xs text-slate-500">
-              <LoadingStatus>Loading catalog tree…</LoadingStatus>
-            </div>
+            <SkeletonListRows
+              rows={6}
+              compact
+              label="Loading catalog tree…"
+              className="px-1 py-2"
+            />
           ) : emptyContext.kind === 'error' ? (
             <EmptyState
               compact
@@ -216,7 +219,9 @@ export function CatalogSchemaSidebar({
             onRetry={onRetry}
             isRetrying={isFetching}
             loadingLabel="Loading catalog tree…"
-            loadingClassName="px-2 py-4 text-xs"
+            loadingVariant="compact"
+            loadingCount={6}
+            loadingClassName="px-1 py-2"
             errorTitle="Unable to load catalog."
             empty={
               <EmptyState

@@ -24,8 +24,8 @@ pub mod pqc;
 pub mod provider;
 
 pub use envelope::{
-    DEK_LEN, ENVELOPE_ALGORITHM_AES_256_GCM, ENVELOPE_ALGORITHM_ML_KEM_768_AES_256_GCM,
-    ENVELOPE_VERSION_V1, ENVELOPE_VERSION_V2, EnvelopeCipher, NONCE_LEN, WrappedSecret,
+    DEK_LEN, ENVELOPE_ALGORITHM_AES_256_GCM, ENVELOPE_VERSION_V1, EnvelopeCipher, NONCE_LEN,
+    WrappedSecret,
 };
 pub use error::{KeyError, Result};
 pub use kek::{
