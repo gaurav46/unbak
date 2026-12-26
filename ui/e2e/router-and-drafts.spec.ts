@@ -320,7 +320,7 @@ test.describe('History API routing and guarded policy drafts', () => {
   }) => {
     await page.goto('/');
     await signIn(page, 'alex.steward');
-    await expect(page).toHaveURL(/\/connections/);
+    await expect(page).toHaveURL(/\/classifications/);
 
     const nav = page.getByRole('navigation', { name: 'Primary navigation' });
     await nav.getByRole('link', { name: /policy editor/i }).click();
@@ -330,7 +330,7 @@ test.describe('History API routing and guarded policy drafts', () => {
     await nav.getByRole('link', { name: /approvals/i }).click();
     await expect(page).toHaveURL(/\/approvals/);
 
-    // Go back once so Back -> /connections and Forward -> /approvals.
+    // Go back once so Back -> /classifications and Forward -> /approvals.
     await page.goBack();
     await expect(page).toHaveURL(/\/policies/);
     await expect(page.getByLabel('Row rule expression')).toBeVisible();
@@ -374,7 +374,7 @@ test.describe('History API routing and guarded policy drafts', () => {
   }) => {
     await page.goto('/');
     await signIn(page, 'alex.steward');
-    await expect(page).toHaveURL(/\/connections/);
+    await expect(page).toHaveURL(/\/classifications/);
 
     const nav = page.getByRole('navigation', { name: 'Primary navigation' });
     await nav.getByRole('link', { name: /approvals/i }).click();
@@ -384,7 +384,7 @@ test.describe('History API routing and guarded policy drafts', () => {
     await expect(page).toHaveURL(/\/policies/);
     await expect(page.getByLabel('Row rule expression')).toBeVisible();
 
-    // 1. Discard changes after Back lands on /approvals, and the next single Back reaches /connections.
+    // 1. Discard changes after Back lands on /approvals, and the next single Back reaches /classifications.
     await page.getByLabel('Row rule expression').fill("facility_code = 'DISCARDBACK'");
     await page.getByRole('button', { name: /^add rule$/i }).click();
     await expect(page.getByTestId('unsaved-changes-badge')).toBeVisible();
@@ -396,9 +396,9 @@ test.describe('History API routing and guarded policy drafts', () => {
     await expect(page).toHaveURL(/\/approvals/);
 
     await page.goBack();
-    await expect(page).toHaveURL(/\/connections/);
+    await expect(page).toHaveURL(/\/classifications/);
 
-    // 2. Save & continue after Back lands on /approvals, and the next single Back reaches /connections.
+    // 2. Save & continue after Back lands on /approvals, and the next single Back reaches /classifications.
     await nav.getByRole('link', { name: /approvals/i }).click();
     await expect(page).toHaveURL(/\/approvals/);
     await nav.getByRole('link', { name: /policy editor/i }).click();
@@ -416,6 +416,6 @@ test.describe('History API routing and guarded policy drafts', () => {
     await expect(page).toHaveURL(/\/approvals/);
 
     await page.goBack();
-    await expect(page).toHaveURL(/\/connections/);
+    await expect(page).toHaveURL(/\/classifications/);
   });
 });
