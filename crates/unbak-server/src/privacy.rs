@@ -278,22 +278,46 @@ fn resolve_column_recommendation(
         };
     };
 
-    if matches!(environment, PolicyEnvironment::LowerEnv)
-        && crate::store::is_lower_env_action_forbidden(label, preset.action)
-    {
-        return ResolvedRecommendation {
-            action: fallback_action,
-            key_name: None,
-            transform_params: None,
-            preset_id: None,
-            preset_name: None,
-            rationale: format!(
-                "custom rule `{rule_id}` bound preset `{}` (`{}`) is forbidden for {} in lower-env; fell back to {fallback_rationale}",
-                preset.name,
-                preset.action.as_str(),
-                label.as_str()
-            ),
-        };
+    if matches!(environment, PolicyEnvironment::LowerEnv) {
+        if crate::store::is_lower_env_action_forbidden(label, preset.action) {
+            return ResolvedRecommendation {
+                action: fallback_action,
+                key_name: None,
+                transform_params: None,
+                preset_id: None,
+                preset_name: None,
+                rationale: format!(
+                    "custom rule `{rule_id}` bound preset `{}` (`{}`) is forbidden for {} in lower-env; fell back to {fallback_rationale}",
+                    preset.name,
+                    preset.action.as_str(),
+                    label.as_str()
+                ),
+            };
+        }
+        if let Some(params) = preset.transform_params.as_ref()
+            && crate::store::validate_transform_params(
+                preset.action,
+                params,
+                Some(environment),
+                Some(label),
+                "preset",
+            )
+            .is_err()
+        {
+            return ResolvedRecommendation {
+                action: fallback_action,
+                key_name: None,
+                transform_params: None,
+                preset_id: None,
+                preset_name: None,
+                rationale: format!(
+                    "custom rule `{rule_id}` bound preset `{}` (`{}`) has parameters forbidden for {} in lower-env; fell back to {fallback_rationale}",
+                    preset.name,
+                    preset.action.as_str(),
+                    label.as_str()
+                ),
+            };
+        }
     }
 
     if preset.action == ColumnAction::Keep {
@@ -3008,6 +3032,340 @@ mod tests {
         assert_eq!(
             prod_forbidden.recommended_preset_name.as_deref(),
             Some("Generalize Only")
+        );
+    }
+
+    #[test]
+    fn falls_back_on_lower_env_preset_parameter_violations() {
+        use crate::models::{
+            CatalogColumnDto, NoMatchFallback, ParseErrorFallback, PathRuleParam, PolicyTableRule,
+            RegexCaptureGroupParam, RegexRuleParam,
+        };
+        use jiff::Timestamp;
+        use unbak_classify::{ColumnRule, ColumnTypeClass, SensitivityLabel};
+
+        let policy_id = Uuid::new_v4();
+        let snapshot_id = Uuid::new_v4();
+        let col_redact_bad = Uuid::new_v4();
+        let col_json_bad_fallback = Uuid::new_v4();
+        let col_xml_bad_leaf = Uuid::new_v4();
+        let col_regex_bad_no_match = Uuid::new_v4();
+        let col_json_valid = Uuid::new_v4();
+
+        let preset_redact_bad = Uuid::new_v4();
+        let preset_json_bad_fallback = Uuid::new_v4();
+        let preset_xml_bad_leaf = Uuid::new_v4();
+        let preset_regex_bad_no_match = Uuid::new_v4();
+        let preset_json_valid = Uuid::new_v4();
+
+        let make_preset =
+            |id: Uuid, name: &str, action: ColumnAction, transform_params: TransformParams| {
+                TransformPresetRecord {
+                    id,
+                    name: name.to_owned(),
+                    description: "test preset".to_owned(),
+                    action,
+                    key_name: None,
+                    transform_params: Some(transform_params),
+                    built_in: false,
+                    created_by: None,
+                    updated_by: None,
+                    created_at: Timestamp::UNIX_EPOCH,
+                    updated_at: Timestamp::UNIX_EPOCH,
+                }
+            };
+
+        let transform_presets = vec![
+            make_preset(
+                preset_redact_bad,
+                "Redact Keep 6",
+                ColumnAction::Redact,
+                TransformParams {
+                    keep_last: Some(6),
+                    ..TransformParams::default()
+                },
+            ),
+            make_preset(
+                preset_json_bad_fallback,
+                "JSON Mask Keep On Error",
+                ColumnAction::JsonMask,
+                TransformParams {
+                    path_rules: Some(vec![PathRuleParam {
+                        path: "$.patient.ssn".to_owned(),
+                        action: ColumnAction::Redact,
+                        key_name: None,
+                        transform_params: Some(Box::new(TransformParams {
+                            keep_last: Some(4),
+                            ..TransformParams::default()
+                        })),
+                    }]),
+                    on_parse_error: Some(ParseErrorFallback::Keep),
+                    ..TransformParams::default()
+                },
+            ),
+            make_preset(
+                preset_xml_bad_leaf,
+                "XML Mask Keep Leaf",
+                ColumnAction::XmlMask,
+                TransformParams {
+                    path_rules: Some(vec![PathRuleParam {
+                        path: "/record/patient/ssn".to_owned(),
+                        action: ColumnAction::Keep,
+                        key_name: None,
+                        transform_params: None,
+                    }]),
+                    on_parse_error: Some(ParseErrorFallback::Null),
+                    ..TransformParams::default()
+                },
+            ),
+            make_preset(
+                preset_regex_bad_no_match,
+                "Regex Mask Keep Unmatched",
+                ColumnAction::RegexMask,
+                TransformParams {
+                    regex_rules: Some(vec![RegexRuleParam {
+                        pattern: r"SSN:\s*([0-9-]+)".to_owned(),
+                        groups: vec![RegexCaptureGroupParam {
+                            action: ColumnAction::Redact,
+                            key_name: None,
+                            transform_params: Some(Box::new(TransformParams {
+                                keep_last: Some(4),
+                                ..TransformParams::default()
+                            })),
+                        }],
+                    }]),
+                    on_no_match: Some(NoMatchFallback::Keep),
+                    ..TransformParams::default()
+                },
+            ),
+            make_preset(
+                preset_json_valid,
+                "JSON Mask Lower Env Safe",
+                ColumnAction::JsonMask,
+                TransformParams {
+                    path_rules: Some(vec![PathRuleParam {
+                        path: "$.patient.ssn".to_owned(),
+                        action: ColumnAction::Redact,
+                        key_name: None,
+                        transform_params: Some(Box::new(TransformParams {
+                            keep_last: Some(4),
+                            ..TransformParams::default()
+                        })),
+                    }]),
+                    on_parse_error: Some(ParseErrorFallback::Null),
+                    ..TransformParams::default()
+                },
+            ),
+        ];
+
+        let make_rule = |id: &str, name_pattern: &str, preset_id: Uuid| ColumnRule {
+            id: id.to_owned(),
+            description: "custom rule".to_owned(),
+            label: SensitivityLabel::PhiDirect,
+            name_pattern: name_pattern.to_owned(),
+            preferred_types: vec![ColumnTypeClass::String],
+            required_types: Vec::new(),
+            base_score: 0.9,
+            type_match_bonus: 0.05,
+            recommended_preset_id: Some(preset_id.to_string()),
+        };
+
+        let custom_rule_packs = vec![ClassificationRulePackRecord {
+            id: Uuid::new_v4(),
+            name: "param-guard-pack".to_owned(),
+            version: "1.0.0".to_owned(),
+            description: "Custom rules with parameterized presets".to_owned(),
+            enabled: true,
+            built_in: false,
+            rules: vec![
+                make_rule("custom.redact_keep6", "redact_bad_col", preset_redact_bad),
+                make_rule(
+                    "custom.json_bad_fallback",
+                    "json_bad_col",
+                    preset_json_bad_fallback,
+                ),
+                make_rule("custom.xml_bad_leaf", "xml_bad_col", preset_xml_bad_leaf),
+                make_rule(
+                    "custom.regex_bad_no_match",
+                    "regex_bad_col",
+                    preset_regex_bad_no_match,
+                ),
+                make_rule("custom.json_valid", "json_valid_col", preset_json_valid),
+            ],
+            created_by: None,
+            updated_by: None,
+            created_at: Timestamp::UNIX_EPOCH,
+            updated_at: Timestamp::UNIX_EPOCH,
+        }];
+
+        let make_col = |id: Uuid, name: &str, ordinal: u32| CatalogColumnDto {
+            id,
+            name: name.to_owned(),
+            ordinal,
+            native_type: "nvarchar".to_owned(),
+            logical_type: "Utf8".to_owned(),
+            nullable: false,
+            is_primary_key: false,
+            classification_label: None,
+            description: None,
+            unsupported_reason: None,
+        };
+
+        let catalog_tables = vec![CatalogTableDto {
+            id: Uuid::new_v4(),
+            schema_name: "dbo".to_owned(),
+            table_name: "Payloads".to_owned(),
+            primary_key: Vec::new(),
+            estimated_rows: Some(100),
+            estimated_bytes: None,
+            description: None,
+            columns: vec![
+                make_col(col_redact_bad, "redact_bad_col", 0),
+                make_col(col_json_bad_fallback, "json_bad_col", 1),
+                make_col(col_xml_bad_leaf, "xml_bad_col", 2),
+                make_col(col_regex_bad_no_match, "regex_bad_col", 3),
+                make_col(col_json_valid, "json_valid_col", 4),
+            ],
+            foreign_keys: Vec::new(),
+        }];
+
+        let make_suggestion =
+            |col_id: Uuid, col_name: &str, detector: &str| ClassificationSuggestion {
+                id: Uuid::new_v4(),
+                snapshot_id,
+                column_id: col_id,
+                table_ref: "dbo.Payloads".to_owned(),
+                column_name: col_name.to_owned(),
+                suggested_label: ClassificationLabel::PhiDirect,
+                recommended_action: "tokenize_or_fake".to_owned(),
+                detector: detector.to_owned(),
+                score: 0.95,
+                match_rate: Some(1.0),
+                evidence_hash: "hash".to_owned(),
+                masked_samples: Vec::new(),
+                status: SuggestionStatus::Pending,
+                approved_classification: None,
+            };
+
+        let suggestions = vec![
+            make_suggestion(col_redact_bad, "redact_bad_col", "custom.redact_keep6"),
+            make_suggestion(
+                col_json_bad_fallback,
+                "json_bad_col",
+                "custom.json_bad_fallback",
+            ),
+            make_suggestion(col_xml_bad_leaf, "xml_bad_col", "custom.xml_bad_leaf"),
+            make_suggestion(
+                col_regex_bad_no_match,
+                "regex_bad_col",
+                "custom.regex_bad_no_match",
+            ),
+            make_suggestion(col_json_valid, "json_valid_col", "custom.json_valid"),
+        ];
+
+        let definition = PolicyDefinition {
+            tables: vec![PolicyTableRule {
+                schema_name: "dbo".to_owned(),
+                table_name: "Payloads".to_owned(),
+                mode: crate::models::TableMode::DeIdentify,
+                entity_type: None,
+                entity_key_column: None,
+                columns: Vec::new(),
+                rows: Vec::new(),
+            }],
+            subsetting: None,
+        };
+
+        // In lower-env, all four parameter-level violations fall back safely, while the
+        // compliant json_mask preset is recommended.
+        let lower_summary = compute_policy_privacy_summary(&PolicyPrivacySummaryInput {
+            policy_id,
+            snapshot_id: Some(snapshot_id),
+            environment: PolicyEnvironment::LowerEnv,
+            definition: &definition,
+            catalog_tables: &catalog_tables,
+            approved_labels: &BTreeMap::new(),
+            suggestions: &suggestions,
+            custom_rule_packs: &custom_rule_packs,
+            transform_presets: &transform_presets,
+        });
+        let lower_by_col: BTreeMap<&str, &RecommendedColumnRule> = lower_summary
+            .recommendation_groups[0]
+            .items
+            .iter()
+            .map(|item| (item.column_name.as_str(), item))
+            .collect();
+
+        for col_name in [
+            "redact_bad_col",
+            "json_bad_col",
+            "xml_bad_col",
+            "regex_bad_col",
+        ] {
+            let item = lower_by_col[col_name];
+            assert_eq!(
+                item.recommended_action,
+                ColumnAction::Tokenize,
+                "{col_name} must fall back in lower-env"
+            );
+            assert_eq!(
+                item.recommended_preset_id, None,
+                "{col_name} must clear preset_id on lower-env param fallback"
+            );
+            assert_eq!(
+                item.recommended_transform_params, None,
+                "{col_name} must clear transform_params on lower-env param fallback"
+            );
+            assert!(
+                item.rationale
+                    .contains("has parameters forbidden for phi.direct in lower-env"),
+                "{col_name} rationale should explain lower-env parameter fallback, got: {}",
+                item.rationale
+            );
+        }
+
+        let valid_json = lower_by_col["json_valid_col"];
+        assert_eq!(valid_json.recommended_action, ColumnAction::JsonMask);
+        assert_eq!(valid_json.recommended_preset_id, Some(preset_json_valid));
+        assert_eq!(
+            valid_json.recommended_preset_name.as_deref(),
+            Some("JSON Mask Lower Env Safe")
+        );
+
+        // In prod-analytics, the same presets ARE permitted.
+        let prod_summary = compute_policy_privacy_summary(&PolicyPrivacySummaryInput {
+            policy_id,
+            snapshot_id: Some(snapshot_id),
+            environment: PolicyEnvironment::ProdAnalytics,
+            definition: &definition,
+            catalog_tables: &catalog_tables,
+            approved_labels: &BTreeMap::new(),
+            suggestions: &suggestions,
+            custom_rule_packs: &custom_rule_packs,
+            transform_presets: &transform_presets,
+        });
+        let prod_by_col: BTreeMap<&str, &RecommendedColumnRule> = prod_summary
+            .recommendation_groups[0]
+            .items
+            .iter()
+            .map(|item| (item.column_name.as_str(), item))
+            .collect();
+
+        assert_eq!(
+            prod_by_col["redact_bad_col"].recommended_preset_id,
+            Some(preset_redact_bad)
+        );
+        assert_eq!(
+            prod_by_col["json_bad_col"].recommended_preset_id,
+            Some(preset_json_bad_fallback)
+        );
+        assert_eq!(
+            prod_by_col["xml_bad_col"].recommended_preset_id,
+            Some(preset_xml_bad_leaf)
+        );
+        assert_eq!(
+            prod_by_col["regex_bad_col"].recommended_preset_id,
+            Some(preset_regex_bad_no_match)
         );
     }
 
