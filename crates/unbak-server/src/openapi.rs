@@ -5697,11 +5697,23 @@ fn build_schemas() -> Value {
             "properties": pipeline_mutation_properties()
         }),
     );
+    let mut update_pipeline_props = match pipeline_mutation_properties() {
+        Value::Object(map) => map,
+        _ => serde_json::Map::new(),
+    };
+    update_pipeline_props.insert(
+        "schedules".to_owned(),
+        json!({
+            "type": "array",
+            "items": ref_schema("PipelineScheduleEntryInput"),
+            "maxItems": 10
+        }),
+    );
     add(
         "UpdatePipelineRequest",
         json!({
             "type": "object",
-            "properties": pipeline_mutation_properties()
+            "properties": Value::Object(update_pipeline_props)
         }),
     );
     add(
@@ -5928,6 +5940,14 @@ fn build_schemas() -> Value {
     let mut clone_pipeline_props = serde_json::Map::new();
     insert_pipeline_core_properties(&mut clone_pipeline_props);
     clone_pipeline_props.insert("schedule_enabled".to_owned(), json!({ "type": "boolean" }));
+    clone_pipeline_props.insert(
+        "schedules".to_owned(),
+        json!({
+            "type": "array",
+            "items": ref_schema("PipelineScheduleEntryInput"),
+            "maxItems": 10
+        }),
+    );
     clone_pipeline_props.insert(
         "tag_ids".to_owned(),
         json!({

@@ -1124,6 +1124,13 @@
               "null"
             ]
           },
+          "schedules": {
+            "items": {
+              "$ref": "#/components/schemas/PipelineScheduleEntryInput"
+            },
+            "maxItems": 10,
+            "type": "array"
+          },
           "sink_id": {
             "format": "uuid",
             "type": "string"
@@ -10345,6 +10352,13 @@
               "string",
               "null"
             ]
+          },
+          "schedules": {
+            "items": {
+              "$ref": "#/components/schemas/PipelineScheduleEntryInput"
+            },
+            "maxItems": 10,
+            "type": "array"
           },
           "sink_id": {
             "format": "uuid",
