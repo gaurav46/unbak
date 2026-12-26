@@ -3,6 +3,7 @@
 
 Retention policy (applied exclusively to caches scoped to ``refs/heads/main``):
 - Keep the newest 2 ``v0-rust-rust-workspace-*`` entries.
+- Keep the newest 2 ``v0-rust-integration-full-*`` entries.
 - Keep the newest 2 ``v0-rust-fuzz-*`` entries.
 - Keep the newest 2 ``codeql-overlay-base-database-*`` entries.
 - Keep the latest ``index-ci-containers-builder`` revision (deleting older
@@ -34,6 +35,7 @@ DEFAULT_API_URL = "https://api.github.com"
 DEFAULT_REF = "refs/heads/main"
 DEFAULT_CI_WORKFLOW = "ci.yml"
 DEFAULT_RUST_KEEP = 2
+DEFAULT_INTEGRATION_FULL_KEEP = 2
 DEFAULT_FUZZ_KEEP = 2
 DEFAULT_CODEQL_KEEP = 2
 API_VERSION = "2022-11-28"
@@ -46,6 +48,7 @@ REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 ISO_FRAC_RE = re.compile(r"(\.\d+)")
 
 RUST_WORKSPACE_PREFIX = "v0-rust-rust-workspace-"
+RUST_INTEGRATION_FULL_PREFIX = "v0-rust-integration-full-"
 RUST_FUZZ_PREFIX = "v0-rust-fuzz-"
 CODEQL_OVERLAY_PREFIX = "codeql-overlay-base-database-"
 BUILDKIT_INDEX_KEYS = ("index-ci-containers-builder",)
@@ -203,6 +206,7 @@ def plan_prune(
     *,
     target_ref: str = DEFAULT_REF,
     rust_keep: int = DEFAULT_RUST_KEEP,
+    integration_full_keep: int = DEFAULT_INTEGRATION_FULL_KEEP,
     fuzz_keep: int = DEFAULT_FUZZ_KEEP,
     codeql_keep: int = DEFAULT_CODEQL_KEEP,
     buildkit_cutoff: datetime | None = None,
@@ -210,6 +214,8 @@ def plan_prune(
     """Compute which cache entries to keep and which superseded entries to delete."""
     if rust_keep < 1:
         raise ValueError("rust_keep must be >= 1")
+    if integration_full_keep < 1:
+        raise ValueError("integration_full_keep must be >= 1")
     if fuzz_keep < 1:
         raise ValueError("fuzz_keep must be >= 1")
     if codeql_keep < 1:
@@ -218,6 +224,7 @@ def plan_prune(
     plan = PrunePlan()
 
     rust_entries: list[CacheEntry] = []
+    integration_full_entries: list[CacheEntry] = []
     fuzz_entries: list[CacheEntry] = []
     codeql_entries: list[CacheEntry] = []
     buildkit_indexes_by_scope: dict[str, list[CacheEntry]] = {
@@ -236,6 +243,8 @@ def plan_prune(
 
         if entry.key.startswith(RUST_WORKSPACE_PREFIX):
             rust_entries.append(entry)
+        elif entry.key.startswith(RUST_INTEGRATION_FULL_PREFIX):
+            integration_full_entries.append(entry)
         elif entry.key.startswith(RUST_FUZZ_PREFIX):
             fuzz_entries.append(entry)
         elif entry.key.startswith(CODEQL_OVERLAY_PREFIX):
@@ -254,17 +263,22 @@ def plan_prune(
     plan.keep.extend(sorted_rust[:rust_keep])
     plan.delete.extend(sorted_rust[rust_keep:])
 
-    # 2. Keep newest N v0-rust-fuzz-* entries.
+    # 2. Keep newest N v0-rust-integration-full-* entries.
+    sorted_integration_full = _sort_newest_first(integration_full_entries)
+    plan.keep.extend(sorted_integration_full[:integration_full_keep])
+    plan.delete.extend(sorted_integration_full[integration_full_keep:])
+
+    # 3. Keep newest N v0-rust-fuzz-* entries.
     sorted_fuzz = _sort_newest_first(fuzz_entries)
     plan.keep.extend(sorted_fuzz[:fuzz_keep])
     plan.delete.extend(sorted_fuzz[fuzz_keep:])
 
-    # 3. Keep newest N codeql-overlay-base-database-* entries.
+    # 4. Keep newest N codeql-overlay-base-database-* entries.
     sorted_codeql = _sort_newest_first(codeql_entries)
     plan.keep.extend(sorted_codeql[:codeql_keep])
     plan.delete.extend(sorted_codeql[codeql_keep:])
 
-    # 3. Keep latest revision for the active CI BuildKit index; delete older
+    # 5. Keep latest revision for the active CI BuildKit index; delete older
     #    revisions and retired legacy indexes only after the active index
     #    exists on target_ref.
     missing_scopes: list[str] = []
@@ -287,7 +301,7 @@ def plan_prune(
                 f"Missing active BuildKit index(es) ({missing_list}) on target ref; skipping legacy index and BuildKit blob pruning."
             )
 
-    # 4. Keep buildkit-blob-1-* entries accessed or created at/after the latest
+    # 6. Keep buildkit-blob-1-* entries accessed or created at/after the latest
     #    successful main container build start.
     if buildkit_blobs:
         if not all_active_indexes_present:
@@ -459,6 +473,7 @@ def prune_main_caches(
     api_url: str = DEFAULT_API_URL,
     ref: str = DEFAULT_REF,
     rust_keep: int = DEFAULT_RUST_KEEP,
+    integration_full_keep: int = DEFAULT_INTEGRATION_FULL_KEEP,
     fuzz_keep: int = DEFAULT_FUZZ_KEEP,
     codeql_keep: int = DEFAULT_CODEQL_KEEP,
     buildkit_cutoff: datetime | None = None,
@@ -516,6 +531,7 @@ def prune_main_caches(
         entries,
         target_ref=ref,
         rust_keep=rust_keep,
+        integration_full_keep=integration_full_keep,
         fuzz_keep=fuzz_keep,
         codeql_keep=codeql_keep,
         buildkit_cutoff=resolved_cutoff,
@@ -569,6 +585,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=int,
         default=DEFAULT_RUST_KEEP,
         help=f"Number of newest v0-rust-rust-workspace-* caches to retain (default: {DEFAULT_RUST_KEEP}).",
+    )
+    parser.add_argument(
+        "--integration-full-keep",
+        type=int,
+        default=DEFAULT_INTEGRATION_FULL_KEEP,
+        help=f"Number of newest v0-rust-integration-full-* caches to retain (default: {DEFAULT_INTEGRATION_FULL_KEEP}).",
     )
     parser.add_argument(
         "--fuzz-keep",
@@ -626,6 +648,7 @@ def main(
             api_url=api_url,
             ref=args.ref,
             rust_keep=args.rust_keep,
+            integration_full_keep=args.integration_full_keep,
             fuzz_keep=args.fuzz_keep,
             codeql_keep=args.codeql_keep,
             buildkit_cutoff=cutoff,
