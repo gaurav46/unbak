@@ -1064,7 +1064,11 @@ describe('KeysSecretsScreen', () => {
       await user.click(pqcTab);
       expect(pqcTab).toHaveAttribute('aria-selected', 'true');
       expect(window.location.pathname + window.location.search).toBe('/keys?tab=pqc');
-      expect(replaceStateSpy).toHaveBeenCalledWith(null, '', '/keys?tab=pqc');
+      expect(replaceStateSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ __unbakHistoryIdx: 0 }),
+        '',
+        '/keys?tab=pqc',
+      );
       expect(pushStateSpy).not.toHaveBeenCalled();
       pushStateSpy.mockRestore();
       replaceStateSpy.mockRestore();

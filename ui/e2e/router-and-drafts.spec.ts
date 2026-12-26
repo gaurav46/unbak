@@ -314,4 +314,108 @@ test.describe('History API routing and guarded policy drafts', () => {
     await page.goBack();
     await expect(page).toHaveURL(/\/connections$/);
   });
+
+  test('preserves Forward history and creates no duplicate entries when canceling browser Back on a dirty screen', async ({
+    page,
+  }) => {
+    await page.goto('/');
+    await signIn(page, 'alex.steward');
+    await expect(page).toHaveURL(/\/connections/);
+
+    const nav = page.getByRole('navigation', { name: 'Primary navigation' });
+    await nav.getByRole('link', { name: /policy editor/i }).click();
+    await expect(page).toHaveURL(/\/policies/);
+    await expect(page.getByLabel('Row rule expression')).toBeVisible();
+
+    await nav.getByRole('link', { name: /approvals/i }).click();
+    await expect(page).toHaveURL(/\/approvals/);
+
+    // Go back once so Back -> /connections and Forward -> /approvals.
+    await page.goBack();
+    await expect(page).toHaveURL(/\/policies/);
+    await expect(page.getByLabel('Row rule expression')).toBeVisible();
+
+    const initialHistoryLength = await page.evaluate(() => window.history.length);
+
+    // Make the policy dirty.
+    await page.getByLabel('Row rule expression').fill("facility_code = 'STAY01'");
+    await page.getByRole('button', { name: /^add rule$/i }).click();
+    await expect(page.getByTestId('unsaved-changes-badge')).toBeVisible();
+
+    // First browser Back opens the guard dialog; Stay keeps URL, edits, and history length intact.
+    await page.goBack();
+    const firstDialog = page.getByRole('dialog', { name: /unsaved policy changes/i });
+    await expect(firstDialog).toBeVisible();
+    await firstDialog.getByRole('button', { name: /^stay$/i }).click();
+    await expect(firstDialog).toHaveCount(0);
+    await expect(page).toHaveURL(/\/policies/);
+    await expect(page.getByText(/exclude when facility_code = 'STAY01'/i)).toBeVisible();
+    expect(await page.evaluate(() => window.history.length)).toBe(initialHistoryLength);
+
+    // Pressing Back a second time opens the guard dialog again with no duplicate entries.
+    await page.goBack();
+    const secondDialog = page.getByRole('dialog', { name: /unsaved policy changes/i });
+    await expect(secondDialog).toBeVisible();
+    await secondDialog.getByRole('button', { name: /^stay$/i }).click();
+    await expect(secondDialog).toHaveCount(0);
+    expect(await page.evaluate(() => window.history.length)).toBe(initialHistoryLength);
+
+    // Forward history (/approvals) is still intact; Forward triggers the guard and Discard reaches /approvals.
+    await page.goForward();
+    const forwardDialog = page.getByRole('dialog', { name: /unsaved policy changes/i });
+    await expect(forwardDialog).toBeVisible();
+    await forwardDialog.getByRole('button', { name: /discard changes/i }).click();
+    await expect(page).toHaveURL(/\/approvals/);
+    expect(await page.evaluate(() => window.history.length)).toBe(initialHistoryLength);
+  });
+
+  test('replays browser Back cleanly after Discard or Save & continue so the next Back moves immediately', async ({
+    page,
+  }) => {
+    await page.goto('/');
+    await signIn(page, 'alex.steward');
+    await expect(page).toHaveURL(/\/connections/);
+
+    const nav = page.getByRole('navigation', { name: 'Primary navigation' });
+    await nav.getByRole('link', { name: /approvals/i }).click();
+    await expect(page).toHaveURL(/\/approvals/);
+
+    await nav.getByRole('link', { name: /policy editor/i }).click();
+    await expect(page).toHaveURL(/\/policies/);
+    await expect(page.getByLabel('Row rule expression')).toBeVisible();
+
+    // 1. Discard changes after Back lands on /approvals, and the next single Back reaches /connections.
+    await page.getByLabel('Row rule expression').fill("facility_code = 'DISCARDBACK'");
+    await page.getByRole('button', { name: /^add rule$/i }).click();
+    await expect(page.getByTestId('unsaved-changes-badge')).toBeVisible();
+
+    await page.goBack();
+    const discardDialog = page.getByRole('dialog', { name: /unsaved policy changes/i });
+    await expect(discardDialog).toBeVisible();
+    await discardDialog.getByRole('button', { name: /discard changes/i }).click();
+    await expect(page).toHaveURL(/\/approvals/);
+
+    await page.goBack();
+    await expect(page).toHaveURL(/\/connections/);
+
+    // 2. Save & continue after Back lands on /approvals, and the next single Back reaches /connections.
+    await nav.getByRole('link', { name: /approvals/i }).click();
+    await expect(page).toHaveURL(/\/approvals/);
+    await nav.getByRole('link', { name: /policy editor/i }).click();
+    await expect(page).toHaveURL(/\/policies/);
+    await expect(page.getByLabel('Row rule expression')).toBeVisible();
+
+    await page.getByLabel('Row rule expression').fill("facility_code = 'SAVEBACK'");
+    await page.getByRole('button', { name: /^add rule$/i }).click();
+    await expect(page.getByTestId('unsaved-changes-badge')).toBeVisible();
+
+    await page.goBack();
+    const saveDialog = page.getByRole('dialog', { name: /unsaved policy changes/i });
+    await expect(saveDialog).toBeVisible();
+    await saveDialog.getByRole('button', { name: /save as v4 & continue/i }).click();
+    await expect(page).toHaveURL(/\/approvals/);
+
+    await page.goBack();
+    await expect(page).toHaveURL(/\/connections/);
+  });
 });

@@ -1891,16 +1891,6 @@ function PolicyVersionEditor({
 
   const editable = canAuthor && !isViewingHistory && !isArchived;
 
-  // Warn before closing or reloading the browser tab while edits are unsaved on an editable policy.
-  useEffect(() => {
-    if (!editable || !dirty) return;
-    const handleBeforeUnload = (event: BeforeUnloadEvent) => {
-      event.preventDefault();
-    };
-    window.addEventListener('beforeunload', handleBeforeUnload);
-    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
-  }, [editable, dirty]);
-
   const [atRiskOnly, setAtRiskOnly] = useState(false);
   const [recommendationsOpen, setRecommendationsOpen] = useState(false);
   const [recommendationsOpenKey, setRecommendationsOpenKey] = useState(0);
