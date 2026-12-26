@@ -202,6 +202,14 @@ export function RunTimelinePanel({ run, onInspectPartition }: RunTimelinePanelPr
 
   const chartWrapperRef = useRef<HTMLDivElement | null>(null);
   const tooltipScrollPosRef = useRef<{ left: number; top: number } | null>(null);
+  const hoverCloseTimerRef = useRef<number | null>(null);
+  const cancelHoverClose = useCallback(() => {
+    if (hoverCloseTimerRef.current !== null) {
+      window.clearTimeout(hoverCloseTimerRef.current);
+      hoverCloseTimerRef.current = null;
+    }
+  }, []);
+  useEffect(() => () => cancelHoverClose(), [cancelHoverClose]);
 
   const handleStageFilterChange = useCallback((nextFilter: TimelineStageFilter) => {
     setStageFilter(nextFilter);
@@ -241,6 +249,7 @@ export function RunTimelinePanel({ run, onInspectPartition }: RunTimelinePanelPr
 
   const showTooltip = useCallback(
     (segment: TimelineBarSegment, pinnedByFocus: boolean, anchorEl: HTMLElement | null) => {
+      cancelHoverClose();
       const scrollEl = scrollContainerRef.current;
       tooltipScrollPosRef.current = scrollEl
         ? { left: scrollEl.scrollLeft, top: scrollEl.scrollTop }
@@ -310,14 +319,21 @@ export function RunTimelinePanel({ run, onInspectPartition }: RunTimelinePanelPr
     [],
   );
 
-  const clearHoverTooltip = useCallback((segmentId: string) => {
-    setActiveTooltip((prev) => {
-      if (!prev || prev.segment.id !== segmentId || prev.pinnedByFocus) {
-        return prev;
-      }
-      return null;
-    });
-  }, []);
+  const clearHoverTooltip = useCallback(
+    (segmentId: string) => {
+      cancelHoverClose();
+      hoverCloseTimerRef.current = window.setTimeout(() => {
+        hoverCloseTimerRef.current = null;
+        setActiveTooltip((prev) => {
+          if (!prev || prev.segment.id !== segmentId || prev.pinnedByFocus) {
+            return prev;
+          }
+          return null;
+        });
+      }, 150);
+    },
+    [cancelHoverClose],
+  );
 
   const clearFocusTooltip = useCallback((segmentId: string) => {
     setActiveTooltip((prev) => {
@@ -771,7 +787,9 @@ export function RunTimelinePanel({ run, onInspectPartition }: RunTimelinePanelPr
             role="tooltip"
             data-testid="timeline-tooltip"
             data-placement={activeTooltip.placement}
-            className="pointer-events-none absolute z-50 w-72 max-w-[calc(100%-1rem)] rounded-lg border border-outline-variant bg-white p-3 shadow-lg"
+            onMouseEnter={cancelHoverClose}
+            onMouseLeave={() => clearHoverTooltip(activeTooltip.segment.id)}
+            className="absolute z-50 w-72 max-w-[calc(100%-1rem)] rounded-lg border border-outline-variant bg-white p-3 shadow-lg"
             style={{
               left: `${activeTooltip.leftPx}px`,
               ...activeTooltip.verticalStyle,
