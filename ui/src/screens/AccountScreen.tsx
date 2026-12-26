@@ -238,7 +238,7 @@ function TokenScopesBadge({
         return;
       }
       const first = focusTargets[0]!;
-      const last = focusTargets[focusTargets.length - 1]!;
+      const last = focusTargets.at(-1)!;
       const active = document.activeElement;
       const activeIndex = active instanceof HTMLElement ? focusTargets.indexOf(active) : -1;
 
