@@ -1024,4 +1024,106 @@ describe('AppShell sticky header offset', () => {
       vi.useRealTimers();
     }
   });
+
+  it('opens and closes the global command palette on Cmd+K and Ctrl+K, closes open header menus, and navigates to matching resources', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'connections');
+    await screen.findByRole('heading', { name: /connections/i, level: 2 });
+
+    // Open the desktop account menu first, then press Cmd+K.
+    const signedInRegion = screen.getByRole('region', { name: 'Signed-in user' });
+    await user.click(
+      within(signedInRegion).getByRole('button', { name: /^casey\.admin account menu$/i }),
+    );
+    expect(screen.getByRole('menu', { name: /^account menu$/i })).toBeInTheDocument();
+
+    const metaKEvent = new KeyboardEvent('keydown', {
+      key: 'k',
+      metaKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    act(() => {
+      window.dispatchEvent(metaKEvent);
+    });
+    expect(metaKEvent.defaultPrevented).toBe(true);
+    expect(screen.queryByRole('menu', { name: /^account menu$/i })).not.toBeInTheDocument();
+
+    const dialog = await screen.findByRole('dialog', { name: /command palette/i });
+    const combobox = within(dialog).getByRole('combobox');
+    expect(combobox).toHaveFocus();
+
+    // Pressing Ctrl+K while open toggles the palette closed.
+    const ctrlKCloseEvent = new KeyboardEvent('keydown', {
+      key: 'k',
+      ctrlKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    act(() => {
+      window.dispatchEvent(ctrlKCloseEvent);
+    });
+    expect(ctrlKCloseEvent.defaultPrevented).toBe(true);
+    expect(screen.queryByRole('dialog', { name: /command palette/i })).not.toBeInTheDocument();
+
+    // Pressing Ctrl+K again opens the palette and allows keyboard navigation to a screen.
+    act(() => {
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true, cancelable: true }),
+      );
+    });
+    const reopenedDialog = await screen.findByRole('dialog', { name: /command palette/i });
+    const reopenedInput = within(reopenedDialog).getByRole('combobox');
+    expect(reopenedInput).toHaveFocus();
+    await user.paste('System Status');
+    expect(within(reopenedDialog).getByRole('option', { name: /system status/i })).toHaveAttribute(
+      'aria-selected',
+      'true',
+    );
+    await user.keyboard('{Enter}');
+
+    expect(await screen.findByRole('heading', { name: 'System Status', level: 1 })).toBeVisible();
+    expect(window.location.pathname).toBe('/system');
+    expect(screen.queryByRole('dialog', { name: /command palette/i })).not.toBeInTheDocument();
+  });
+
+  it('ignores Cmd+K and Ctrl+K while another blocking ModalDialog is open', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'connections');
+    await screen.findByRole('heading', { name: /connections/i, level: 2 });
+
+    // Open mobile navigation drawer (a blocking ModalDialog).
+    await user.click(screen.getByRole('button', { name: /open navigation menu/i }));
+    expect(screen.getByRole('dialog', { name: /navigation menu/i })).toBeInTheDocument();
+
+    const blockedEvent = new KeyboardEvent('keydown', {
+      key: 'k',
+      metaKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    act(() => {
+      window.dispatchEvent(blockedEvent);
+    });
+
+    expect(blockedEvent.defaultPrevented).toBe(false);
+    expect(screen.queryByRole('dialog', { name: /command palette/i })).not.toBeInTheDocument();
+    expect(screen.getByRole('dialog', { name: /navigation menu/i })).toBeInTheDocument();
+  });
+
+  it('opens the command palette from the sidebar Search trigger and restores focus on Escape', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'connections');
+    await screen.findByRole('heading', { name: /connections/i, level: 2 });
+
+    const sidebarSearchButton = screen.getByRole('button', { name: /^search\.\.\.$/i });
+    await user.click(sidebarSearchButton);
+
+    const dialog = await screen.findByRole('dialog', { name: /command palette/i });
+    expect(within(dialog).getByRole('combobox')).toHaveFocus();
+
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('dialog', { name: /command palette/i })).not.toBeInTheDocument();
+    expect(sidebarSearchButton).toHaveFocus();
+  });
 });
