@@ -8390,6 +8390,22 @@ impl InMemoryStore {
         self.notification_subscription_mask.store(mask);
     }
 
+    #[cfg(test)]
+    pub(crate) fn insert_test_notification_channel(&self, channel: NotificationChannel) {
+        let mut guard = self.write().expect("write lock");
+        guard.notification_channels.insert(channel.id, channel);
+        self.publish_notification_routing_snapshot(&guard.notification_channels);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_notification_channel_enabled(&self, channel_id: Uuid, enabled: bool) {
+        let mut guard = self.write().expect("write lock");
+        if let Some(channel) = guard.notification_channels.get_mut(&channel_id) {
+            channel.enabled = enabled;
+        }
+        self.publish_notification_routing_snapshot(&guard.notification_channels);
+    }
+
     fn write(&self) -> Result<RwLockWriteGuard<'_, StoreInner>> {
         self.inner
             .write()
