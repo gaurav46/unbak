@@ -11,7 +11,7 @@ use source_mssql_bak::page_compression::{
     PageCompressionInfoRef, PageDictionary, resolve_page_cd_column_ref,
 };
 use source_mssql_bak::record_cd::{CdRecordScratch, parse_cd_record_page_into};
-use source_mssql_bak::zstd_codec::{MAX_ZSTD_CHUNK_OUTPUT, decompress_zstd};
+use source_mssql_bak::zstd_codec::{MAX_ZSTD_CHUNK_OUTPUT, ZstdChunkDecoder};
 
 fuzz_target!(|data: &[u8]| {
     let mut scratch = Vec::new();
@@ -93,7 +93,11 @@ fuzz_target!(|data: &[u8]| {
     }
 
     // 4. Fuzz ZSTD bomb-capped decoder and columnstore segment/dictionary parsers + slice decode.
-    let _ = decompress_zstd(data, MAX_ZSTD_CHUNK_OUTPUT.min(16_384));
+    let _ = ZstdChunkDecoder::new().decompress_into(
+        data,
+        MAX_ZSTD_CHUNK_OUTPUT.min(16_384),
+        &mut scratch,
+    );
     if let Ok(budget) = unbak_core::ByteBudget::new(64 * 1024) {
         let parsed_dict = ColumnstoreDictionary::parse_budgeted(data, &budget).ok();
         if let Ok(seg) = ColumnstoreSegment::parse(data) {
