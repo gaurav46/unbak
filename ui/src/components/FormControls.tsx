@@ -654,6 +654,7 @@ type ActionButtonTone =
   | 'danger'
   | 'outlined'
   | 'outlined-primary'
+  | 'outlined-warning'
   | 'outlined-danger'
   | 'soft-success'
   | 'soft-danger';
@@ -683,6 +684,7 @@ const ACTION_BUTTON_TONES: Record<ActionButtonTone, string> = {
   danger: 'bg-rose-600 text-white hover:bg-rose-700',
   outlined: OUTLINED_BUTTON_TONES.neutral,
   'outlined-primary': OUTLINED_BUTTON_TONES.primary,
+  'outlined-warning': OUTLINED_BUTTON_TONES.warning,
   'outlined-danger': OUTLINED_BUTTON_TONES.danger,
   'soft-success': 'border border-emerald-600 bg-emerald-50 text-emerald-800 hover:bg-emerald-100',
   'soft-danger': 'border border-rose-600 bg-rose-50 text-rose-800 hover:bg-rose-100',

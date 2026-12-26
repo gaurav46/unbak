@@ -6,6 +6,7 @@ import type { DestinationNamespaceMode, Pipeline, SinkRecord } from '../api/type
 import * as destinationNamingLib from '../lib/destinationNaming';
 import type { DestinationNamingDraft } from '../lib/destinationNaming';
 import { DestinationNamingSection } from './DestinationNamingSection';
+import { ModalDialog } from './ModalDialog';
 
 const CLICKHOUSE_SINK = {
   id: 'sink-ch-1',
@@ -1272,5 +1273,298 @@ describe('DestinationNamingSection', () => {
       indexSpy.mockRestore();
       collisionSpy.mockRestore();
     }
+  });
+
+  it('wraps expanded row errors, cross-pipeline collisions, and intra-pipeline duplicates in keyboard-focusable ScrollableRegion landmarks without adding tab stops when collapsed', () => {
+    const errorTables = [
+      { schema_name: 'billing', table_name: '2026_invoices' },
+      { schema_name: 'ops', table_name: 'audit-log' },
+      { schema_name: 'ops', table_name: 'bad-table-3' },
+      { schema_name: 'ops', table_name: 'bad-table-4' },
+      { schema_name: 'ops', table_name: 'bad-table-5' },
+    ];
+
+    const collidingTables = [
+      { schema_name: 'public', table_name: 't1' },
+      { schema_name: 'public', table_name: 't2' },
+      { schema_name: 'public', table_name: 't3' },
+      { schema_name: 'public', table_name: 't4' },
+      { schema_name: 'public', table_name: 't5' },
+      { schema_name: 'public', table_name: 'dup1' },
+      { schema_name: 'analytics', table_name: 'public_dup1' },
+      { schema_name: 'public', table_name: 'dup2' },
+      { schema_name: 'analytics', table_name: 'public_dup2' },
+      { schema_name: 'public', table_name: 'dup3' },
+      { schema_name: 'analytics', table_name: 'public_dup3' },
+      { schema_name: 'public', table_name: 'dup4' },
+      { schema_name: 'analytics', table_name: 'public_dup4' },
+    ];
+
+    const siblingPipe = {
+      id: 'pipe-sib',
+      name: 'existing-ch-pipe',
+      sink_id: 'sink-ch-1',
+      policy_id: 'pol-sib',
+      policy_version: 1,
+      destination_namespace_mode: 'destination_defined',
+      destination_namespace_format: null,
+      destination_table_prefix: '',
+    } as Pipeline;
+
+    const { container, rerender } = render(
+      <DestinationNamingSection
+        idPrefix="scroll-err"
+        sink={CLICKHOUSE_SINK}
+        tables={errorTables}
+        draft={{ mode: 'source_defined', format: '', tablePrefix: '' }}
+        onChange={vi.fn()}
+      />,
+    );
+
+    // Collapsed row errors list does not add an extra focusable ScrollableRegion tab stop.
+    expect(container.querySelectorAll('[role="region"][tabindex="0"]')).toHaveLength(1);
+    expect(
+      screen.getByRole('region', { name: 'Resolved destination preview' }),
+    ).toBeInTheDocument();
+
+    const rowErrorsToggle = screen.getByRole('button', { name: 'Show all 5 errors' });
+    fireEvent.click(rowErrorsToggle);
+
+    const rowErrorsRegion = screen.getByRole('region', { name: '5 table naming errors' });
+    expect(rowErrorsRegion).toHaveAttribute('tabindex', '0');
+    expect(rowErrorsRegion).toHaveClass('overflow-y-auto', 'max-h-48');
+    expect(container.querySelectorAll('[role="region"][tabindex="0"]')).toHaveLength(2);
+    const rowErrorsList = document.getElementById('scroll-err-row-errors-list');
+    expect(rowErrorsList).not.toBeNull();
+    expect(rowErrorsRegion).toContainElement(rowErrorsList);
+    expect(rowErrorsToggle).toHaveAttribute('aria-controls', 'scroll-err-row-errors-list');
+
+    fireEvent.click(rowErrorsToggle);
+    expect(screen.queryByRole('region', { name: '5 table naming errors' })).not.toBeInTheDocument();
+    expect(container.querySelectorAll('[role="region"][tabindex="0"]')).toHaveLength(1);
+
+    rerender(
+      <DestinationNamingSection
+        idPrefix="scroll-coll"
+        sink={CLICKHOUSE_SINK}
+        tables={collidingTables}
+        draft={{ mode: 'destination_defined', format: '', tablePrefix: '' }}
+        onChange={vi.fn()}
+        otherPipelines={[siblingPipe]}
+        policyTablesByKey={
+          new Map([
+            [
+              'pol-sib:1',
+              [
+                { schema_name: 'public', table_name: 't1' },
+                { schema_name: 'public', table_name: 't2' },
+                { schema_name: 'public', table_name: 't3' },
+                { schema_name: 'public', table_name: 't4' },
+                { schema_name: 'public', table_name: 't5' },
+              ],
+            ],
+          ])
+        }
+      />,
+    );
+
+    // Collapsed collision lists do not add extra tab stops.
+    expect(container.querySelectorAll('[role="region"][tabindex="0"]')).toHaveLength(1);
+
+    const conflictsToggle = screen.getByRole('button', { name: 'Show all 5 conflicts' });
+    fireEvent.click(conflictsToggle);
+    const crossRegion = screen.getByRole('region', {
+      name: 'Target collision on sink analytics-clickhouse',
+    });
+    expect(crossRegion).toHaveAttribute('tabindex', '0');
+    expect(crossRegion).toHaveClass('overflow-y-auto', 'max-h-48');
+    expect(container.querySelectorAll('[role="region"][tabindex="0"]')).toHaveLength(2);
+    const crossList = document.getElementById('scroll-coll-cross-collisions-list');
+    expect(crossList).not.toBeNull();
+    expect(crossRegion).toContainElement(crossList);
+    expect(conflictsToggle).toHaveAttribute('aria-controls', 'scroll-coll-cross-collisions-list');
+
+    const duplicatesToggle = screen.getByRole('button', { name: 'Show all 4 duplicate targets' });
+    fireEvent.click(duplicatesToggle);
+    const intraRegion = screen.getByRole('region', {
+      name: 'Duplicate targets within this policy:',
+    });
+    expect(intraRegion).toHaveAttribute('tabindex', '0');
+    expect(intraRegion).toHaveClass('overflow-y-auto', 'max-h-48');
+    expect(container.querySelectorAll('[role="region"][tabindex="0"]')).toHaveLength(3);
+    const intraList = document.getElementById('scroll-coll-intra-duplicates-list');
+    expect(intraList).not.toBeNull();
+    expect(intraRegion).toContainElement(intraList);
+    expect(duplicatesToggle).toHaveAttribute('aria-controls', 'scroll-coll-intra-duplicates-list');
+
+    // Collapsing removes both extra ScrollableRegion landmarks.
+    fireEvent.click(conflictsToggle);
+    fireEvent.click(duplicatesToggle);
+    expect(container.querySelectorAll('[role="region"][tabindex="0"]')).toHaveLength(1);
+  });
+
+  it('preserves Retry focus while retrying and restores focus to the preview region when checking starts or incomplete check clears', () => {
+    const onRetry = vi.fn();
+    const { rerender } = render(
+      <DestinationNamingSection
+        idPrefix="retry-focus"
+        sink={CLICKHOUSE_SINK}
+        expectedSinkId={CLICKHOUSE_SINK.id}
+        pipelinesError={new Error('pipelines unavailable')}
+        tables={TABLES}
+        draft={{ mode: 'destination_defined', format: '', tablePrefix: '' }}
+        onChange={vi.fn()}
+        onRetry={onRetry}
+        isRetrying={false}
+      />,
+    );
+
+    const retryButton = screen.getByRole('button', { name: 'Retry' });
+    retryButton.focus();
+    expect(retryButton).toHaveFocus();
+
+    fireEvent.click(retryButton);
+    expect(onRetry).toHaveBeenCalledTimes(1);
+
+    // While isRetrying is true, ActionButton keeps focus with aria-disabled and aria-busy.
+    rerender(
+      <DestinationNamingSection
+        idPrefix="retry-focus"
+        sink={CLICKHOUSE_SINK}
+        expectedSinkId={CLICKHOUSE_SINK.id}
+        pipelinesError={new Error('pipelines unavailable')}
+        tables={TABLES}
+        draft={{ mode: 'destination_defined', format: '', tablePrefix: '' }}
+        onChange={vi.fn()}
+        onRetry={onRetry}
+        isRetrying
+      />,
+    );
+
+    const retryingButton = screen.getByRole('button', { name: 'Retrying…' });
+    expect(retryingButton).toBe(retryButton);
+    expect(retryingButton).toHaveFocus();
+    expect(retryingButton).not.toBeDisabled();
+    expect(retryingButton).toHaveAttribute('aria-disabled', 'true');
+    expect(retryingButton).toHaveAttribute('aria-busy', 'true');
+
+    // Repeat click while retrying is ignored.
+    fireEvent.click(retryingButton);
+    expect(onRetry).toHaveBeenCalledTimes(1);
+
+    // When isChecking becomes true, the Retry button unmounts and focus moves to previewTableRegionId.
+    rerender(
+      <DestinationNamingSection
+        idPrefix="retry-focus"
+        sink={CLICKHOUSE_SINK}
+        expectedSinkId={CLICKHOUSE_SINK.id}
+        pipelinesError={new Error('pipelines unavailable')}
+        isPipelinesLoading
+        tables={TABLES}
+        draft={{ mode: 'destination_defined', format: '', tablePrefix: '' }}
+        onChange={vi.fn()}
+        onRetry={onRetry}
+        isRetrying
+      />,
+    );
+
+    const previewRegion = document.getElementById('retry-focus-preview-table-region');
+    expect(previewRegion).not.toBeNull();
+    expect(previewRegion).toHaveFocus();
+
+    // Return to incomplete-check state, click Retry, then clear hasIncompleteCheck directly.
+    rerender(
+      <DestinationNamingSection
+        idPrefix="retry-focus"
+        sink={CLICKHOUSE_SINK}
+        expectedSinkId={CLICKHOUSE_SINK.id}
+        pipelinesError={new Error('pipelines unavailable')}
+        isPipelinesLoading={false}
+        tables={TABLES}
+        draft={{ mode: 'destination_defined', format: '', tablePrefix: '' }}
+        onChange={vi.fn()}
+        onRetry={onRetry}
+        isRetrying={false}
+      />,
+    );
+
+    const retryButtonAgain = screen.getByRole('button', { name: 'Retry' });
+    retryButtonAgain.focus();
+    expect(retryButtonAgain).toHaveFocus();
+    fireEvent.click(retryButtonAgain);
+    expect(onRetry).toHaveBeenCalledTimes(2);
+
+    rerender(
+      <DestinationNamingSection
+        idPrefix="retry-focus"
+        sink={CLICKHOUSE_SINK}
+        expectedSinkId={CLICKHOUSE_SINK.id}
+        pipelinesError={null}
+        isPipelinesLoading={false}
+        tables={TABLES}
+        draft={{ mode: 'destination_defined', format: '', tablePrefix: '' }}
+        onChange={vi.fn()}
+        onRetry={onRetry}
+        isRetrying={false}
+      />,
+    );
+
+    expect(screen.queryByRole('button', { name: /Retry/i })).not.toBeInTheDocument();
+    expect(previewRegion).toHaveFocus();
+  });
+
+  it('keeps Retry focus restoration inside an enclosing ModalDialog', () => {
+    const onRetry = vi.fn();
+    const { rerender } = render(
+      <>
+        <main id="main-content" tabIndex={-1}>
+          Main page
+        </main>
+        <ModalDialog open onClose={vi.fn()} labelledBy="clone-modal-title">
+          <h2 id="clone-modal-title">Clone pipeline</h2>
+          <DestinationNamingSection
+            idPrefix="modal-retry"
+            sink={CLICKHOUSE_SINK}
+            expectedSinkId={CLICKHOUSE_SINK.id}
+            pipelinesError={new Error('pipelines unavailable')}
+            tables={TABLES}
+            draft={{ mode: 'destination_defined', format: '', tablePrefix: '' }}
+            onChange={vi.fn()}
+            onRetry={onRetry}
+          />
+        </ModalDialog>
+      </>,
+    );
+
+    const retryButton = screen.getByRole('button', { name: 'Retry' });
+    retryButton.focus();
+    fireEvent.click(retryButton);
+    expect(onRetry).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <>
+        <main id="main-content" tabIndex={-1}>
+          Main page
+        </main>
+        <ModalDialog open onClose={vi.fn()} labelledBy="clone-modal-title">
+          <h2 id="clone-modal-title">Clone pipeline</h2>
+          <DestinationNamingSection
+            idPrefix="modal-retry"
+            sink={CLICKHOUSE_SINK}
+            expectedSinkId={CLICKHOUSE_SINK.id}
+            pipelinesError={null}
+            tables={TABLES}
+            draft={{ mode: 'destination_defined', format: '', tablePrefix: '' }}
+            onChange={vi.fn()}
+            onRetry={onRetry}
+          />
+        </ModalDialog>
+      </>,
+    );
+
+    const previewRegion = document.getElementById('modal-retry-preview-table-region');
+    expect(previewRegion).not.toBeNull();
+    expect(previewRegion).toHaveFocus();
+    expect(document.getElementById('main-content')).not.toHaveFocus();
   });
 });

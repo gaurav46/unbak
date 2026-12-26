@@ -29,7 +29,9 @@ import {
   sinkKindFromRecord,
   validateDestinationNamingDraft,
 } from '../lib/destinationNaming';
-import { FormField, TextInput } from './FormControls';
+import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
+import { ActionButton, FormField, TextInput } from './FormControls';
+import { useModalFocusContext } from './ModalDialog';
 import { ScrollableRegion } from './ScrollableRegion';
 
 const EMPTY_PIPELINES: readonly Pipeline[] = [];
@@ -261,12 +263,17 @@ export function DestinationNamingSection({
   );
 
   const radioRefs = useRef<Map<DestinationNamespaceMode, HTMLButtonElement>>(new Map());
+  const previewTableRegionRef = useRef<HTMLDivElement | null>(null);
+  const modalFocus = useModalFocusContext();
   const modeLabelId = `${idPrefix}-namespace-mode-label`;
   const modeDescriptionId = `${idPrefix}-namespace-mode-description`;
   const previewHeadingId = `${idPrefix}-preview-heading`;
   const previewTableRegionId = `${idPrefix}-preview-table-region`;
+  const rowErrorsHeadingId = `${idPrefix}-row-errors-heading`;
   const rowErrorsListId = `${idPrefix}-row-errors-list`;
+  const collisionsHeadingId = `${idPrefix}-collisions-heading`;
   const crossCollisionsListId = `${idPrefix}-cross-collisions-list`;
+  const intraDuplicatesHeadingId = `${idPrefix}-intra-duplicates-heading`;
   const intraDuplicatesListId = `${idPrefix}-intra-duplicates-list`;
   const tabStopMode: DestinationNamespaceMode =
     MODE_OPTIONS.find((opt) => opt.value === draft.mode)?.value ??
@@ -353,6 +360,59 @@ export function DestinationNamingSection({
     !hasIncompleteCheck &&
     !hasCollisions &&
     validation.isValid;
+  const isRetryVisible = Boolean(effectiveSinkId && !isChecking && hasIncompleteCheck && onRetry);
+  const armRetryFocusRestore = useDismissFocusRestore({
+    isVisible: isRetryVisible,
+    returnFocusRef: previewTableRegionRef,
+    onFallbackFocus: modalFocus?.restoreModalFocus,
+    fallbackToMainContent: modalFocus === null,
+  });
+
+  const handleRetryClick = () => {
+    if (disabled || isRetrying || !onRetry) return;
+    armRetryFocusRestore();
+    onRetry();
+  };
+
+  const rowErrorsList = (
+    <ul id={rowErrorsListId} className="list-disc space-y-0.5 pl-4">
+      {visibleRowErrors.map((err, idx) => {
+        const sepIndex = err.indexOf(': ');
+        return (
+          <li key={`${err}:${idx}`} className="wrap-break-word">
+            {sepIndex !== -1 ? (
+              <>
+                <span className="font-mono">{err.slice(0, sepIndex)}</span>
+                {err.slice(sepIndex)}
+              </>
+            ) : (
+              err
+            )}
+          </li>
+        );
+      })}
+    </ul>
+  );
+
+  const crossCollisionsList = (
+    <ul id={crossCollisionsListId} className="space-y-0.5 text-amber-900">
+      {visibleCrossCollisions.map((c) => (
+        <li key={`${c.pipelineId}:${c.target}`} className="wrap-break-word">
+          {`${c.target} conflicts with pipeline ${c.pipelineName} (v${c.policyVersion})`}
+        </li>
+      ))}
+    </ul>
+  );
+
+  const intraDuplicatesList = (
+    <ul id={intraDuplicatesListId} className="space-y-0.5 text-amber-900">
+      {visibleIntraDuplicates.map((d) => (
+        <li key={d.target} className="wrap-break-word">
+          {`${d.target} (${d.sourceTables.join(', ')})`}
+        </li>
+      ))}
+    </ul>
+  );
 
   return (
     <section
@@ -523,6 +583,7 @@ export function DestinationNamingSection({
 
           <div className="rounded-lg border border-slate-200 bg-white">
             <ScrollableRegion
+              ref={previewTableRegionRef}
               id={previewTableRegionId}
               axis="x"
               ariaLabelledBy={previewHeadingId}
@@ -665,33 +726,22 @@ export function DestinationNamingSection({
                 aria-hidden="true"
               />
               <div className="min-w-0 flex-1 space-y-1">
-                <p className="font-medium text-rose-900">
+                <p id={rowErrorsHeadingId} className="font-medium text-rose-900">
                   {validation.rowErrors.length === 1
                     ? '1 table naming error'
                     : `${validation.rowErrors.length} table naming errors`}
                 </p>
-                <ul
-                  id={rowErrorsListId}
-                  className={`list-disc space-y-0.5 pl-4${
-                    isRowErrorsExpanded ? ' max-h-48 overflow-y-auto pr-1' : ''
-                  }`}
-                >
-                  {visibleRowErrors.map((err, idx) => {
-                    const sepIndex = err.indexOf(': ');
-                    return (
-                      <li key={`${err}:${idx}`} className="wrap-break-word">
-                        {sepIndex !== -1 ? (
-                          <>
-                            <span className="font-mono">{err.slice(0, sepIndex)}</span>
-                            {err.slice(sepIndex)}
-                          </>
-                        ) : (
-                          err
-                        )}
-                      </li>
-                    );
-                  })}
-                </ul>
+                {isRowErrorsExpanded ? (
+                  <ScrollableRegion
+                    axis="y"
+                    ariaLabelledBy={rowErrorsHeadingId}
+                    className="max-h-48 pr-1"
+                  >
+                    {rowErrorsList}
+                  </ScrollableRegion>
+                ) : (
+                  rowErrorsList
+                )}
                 {canExpandRowErrors && (
                   <button
                     type="button"
@@ -744,23 +794,22 @@ export function DestinationNamingSection({
                       aria-hidden="true"
                     />
                     <div className="min-w-0 flex-1 space-y-1.5">
-                      <p className="font-medium">
+                      <p id={collisionsHeadingId} className="font-medium">
                         Target collision on sink <span className="font-mono">{sinkName}</span>
                       </p>
                       {collisionReport.crossPipelineCollisions.length > 0 && (
                         <div className="space-y-1">
-                          <ul
-                            id={crossCollisionsListId}
-                            className={`space-y-0.5 text-amber-900${
-                              isCrossCollisionsExpanded ? ' max-h-48 overflow-y-auto pr-1' : ''
-                            }`}
-                          >
-                            {visibleCrossCollisions.map((c) => (
-                              <li key={`${c.pipelineId}:${c.target}`} className="wrap-break-word">
-                                {`${c.target} conflicts with pipeline ${c.pipelineName} (v${c.policyVersion})`}
-                              </li>
-                            ))}
-                          </ul>
+                          {isCrossCollisionsExpanded ? (
+                            <ScrollableRegion
+                              axis="y"
+                              ariaLabelledBy={collisionsHeadingId}
+                              className="max-h-48 pr-1"
+                            >
+                              {crossCollisionsList}
+                            </ScrollableRegion>
+                          ) : (
+                            crossCollisionsList
+                          )}
                           {canExpandCrossCollisions && (
                             <button
                               type="button"
@@ -784,21 +833,20 @@ export function DestinationNamingSection({
                       )}
                       {collisionReport.intraPipelineDuplicates.length > 0 && (
                         <div className="space-y-1">
-                          <p className="font-medium text-amber-900">
+                          <p id={intraDuplicatesHeadingId} className="font-medium text-amber-900">
                             Duplicate targets within this policy:
                           </p>
-                          <ul
-                            id={intraDuplicatesListId}
-                            className={`space-y-0.5 text-amber-900${
-                              isIntraDuplicatesExpanded ? ' max-h-48 overflow-y-auto pr-1' : ''
-                            }`}
-                          >
-                            {visibleIntraDuplicates.map((d) => (
-                              <li key={d.target} className="wrap-break-word">
-                                {`${d.target} (${d.sourceTables.join(', ')})`}
-                              </li>
-                            ))}
-                          </ul>
+                          {isIntraDuplicatesExpanded ? (
+                            <ScrollableRegion
+                              axis="y"
+                              ariaLabelledBy={intraDuplicatesHeadingId}
+                              className="max-h-48 pr-1"
+                            >
+                              {intraDuplicatesList}
+                            </ScrollableRegion>
+                          ) : (
+                            intraDuplicatesList
+                          )}
                           {canExpandIntraDuplicates && (
                             <button
                               type="button"
@@ -875,18 +923,17 @@ export function DestinationNamingSection({
                       </span>
                     </div>
                     {onRetry && (
-                      <button
-                        type="button"
-                        disabled={disabled || isRetrying}
-                        onClick={onRetry}
-                        className="inline-flex shrink-0 items-center gap-1 rounded-md border border-amber-400 bg-white px-2 py-1 text-[11px] font-medium text-amber-900 hover:bg-amber-100 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-700 disabled:opacity-50"
+                      <ActionButton
+                        tone="outlined-warning"
+                        pending={isRetrying}
+                        pendingLabel="Retrying…"
+                        disabled={disabled}
+                        icon={<RefreshCw className="h-3 w-3 shrink-0" aria-hidden="true" />}
+                        onClick={handleRetryClick}
+                        className="shrink-0 gap-1 rounded-md px-2 py-1 text-[11px] font-medium focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-700"
                       >
-                        <RefreshCw
-                          className={`h-3 w-3 ${isRetrying ? 'animate-spin' : ''}`}
-                          aria-hidden="true"
-                        />
-                        <span>{isRetrying ? 'Retrying…' : 'Retry'}</span>
-                      </button>
+                        Retry
+                      </ActionButton>
                     )}
                   </div>
                 ) : tables.length === 0 ? (
