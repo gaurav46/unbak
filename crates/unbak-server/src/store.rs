@@ -3812,10 +3812,10 @@ pub(crate) fn validate_policy_definition_with_lookup(
                             override_action,
                             override_spec.transform_params(),
                         ) {
-                            return Err(ServerError::Validation(format!(
-                                "row rule override `{table_key}.{col_name}` `key_name` is only supported for `tokenize`, `fake`, `date_shift`, or `character_scramble` with `consistent: true` (got `{}`)",
-                                override_action.as_str()
-                            )));
+                            return Err(unsupported_key_name_error(
+                                &format!("row rule override `{table_key}.{col_name}`"),
+                                override_action,
+                            ));
                         }
                         if trimmed_key.len() > MAX_TRANSFORM_PRESET_KEY_NAME_LEN {
                             return Err(ServerError::Validation(format!(
@@ -4256,10 +4256,7 @@ pub fn validate_transform_params(
                     sub.action,
                     sub.transform_params.as_deref(),
                 ) {
-                    return Err(ServerError::Validation(format!(
-                        "{sub_desc} `key_name` is only supported for `tokenize`, `fake`, `date_shift`, or `character_scramble` with `consistent: true` (got `{}`)",
-                        sub.action.as_str()
-                    )));
+                    return Err(unsupported_key_name_error(&sub_desc, sub.action));
                 }
                 if key.len() > MAX_TRANSFORM_PRESET_KEY_NAME_LEN {
                     return Err(ServerError::Validation(format!(
@@ -4334,10 +4331,7 @@ pub fn validate_transform_params(
                         group.action,
                         group.transform_params.as_deref(),
                     ) {
-                        return Err(ServerError::Validation(format!(
-                            "{sub_desc} `key_name` is only supported for `tokenize`, `fake`, `date_shift`, or `character_scramble` with `consistent: true` (got `{}`)",
-                            group.action.as_str()
-                        )));
+                        return Err(unsupported_key_name_error(&sub_desc, group.action));
                     }
                     if key.len() > MAX_TRANSFORM_PRESET_KEY_NAME_LEN {
                         return Err(ServerError::Validation(format!(
@@ -6288,10 +6282,20 @@ pub fn is_builtin_transform_preset_name(name: &str) -> bool {
         .any(|reserved| trimmed.eq_ignore_ascii_case(reserved))
 }
 
+const KEY_NAME_SUPPORTED_ACTIONS_DESC: &str = "`tokenize`, `fake`, `date_shift`, and `character_scramble`, `noise`, `categorical`, or `custom_categorical` with `consistent: true`";
+
+fn unsupported_key_name_error(target_desc: &str, action: ColumnAction) -> ServerError {
+    ServerError::Validation(format!(
+        "{target_desc} `key_name` is only supported for {KEY_NAME_SUPPORTED_ACTIONS_DESC} (got `{}`)",
+        action.as_str()
+    ))
+}
+
 /// Returns `true` when `(action, params)` accepts a logical `key_name` reference.
 ///
-/// In addition to `tokenize`, `fake`, and `date_shift`, `character_scramble` accepts a `key_name`
-/// only when `transform_params.consistent == Some(true)`.
+/// In addition to `tokenize`, `fake`, and `date_shift`, `character_scramble`, `noise`,
+/// `categorical`, and `custom_categorical` accept a `key_name` only when
+/// `transform_params.consistent == Some(true)`.
 #[must_use]
 pub const fn action_supports_key_name_with_params(
     action: ColumnAction,
@@ -6471,10 +6475,7 @@ pub fn validate_custom_transform_preset(
     }
     if let Some(key) = key_name {
         if !action_supports_key_name_with_params(action, transform_params) {
-            return Err(ServerError::Validation(format!(
-                "transform preset `key_name` is only supported for `tokenize`, `fake`, `date_shift`, or `character_scramble` with `consistent: true` (got `{}`)",
-                action.as_str()
-            )));
+            return Err(unsupported_key_name_error("transform preset", action));
         }
         if key.len() > MAX_TRANSFORM_PRESET_KEY_NAME_LEN {
             return Err(ServerError::Validation(format!(
@@ -9636,5 +9637,123 @@ mod tests {
         assert!(err.to_string().contains(&format!(
             "at most {MAX_POLICY_COLUMN_COMMENT_LEN} characters"
         )));
+    }
+
+    #[test]
+    fn key_name_validation_errors_list_all_supported_actions() {
+        let assert_lists_all = |msg: &str| {
+            for expected in [
+                "`tokenize`",
+                "`fake`",
+                "`date_shift`",
+                "`character_scramble`",
+                "`noise`",
+                "`categorical`",
+                "`custom_categorical`",
+                "`consistent: true`",
+            ] {
+                assert!(
+                    msg.contains(expected),
+                    "expected key_name error to mention {expected}, got: {msg}"
+                );
+            }
+        };
+
+        // 1. Transform preset site
+        let preset_err = validate_custom_transform_preset(
+            "bad-key-preset",
+            "test",
+            ColumnAction::Redact,
+            Some("my-key"),
+            None,
+        )
+        .expect_err("redact preset with key_name must fail");
+        assert_lists_all(&preset_err.to_string());
+
+        // 2. Row rule override site
+        let row_override_def = PolicyDefinition {
+            tables: vec![PolicyTableRule {
+                schema_name: "dbo".to_owned(),
+                table_name: "Patients".to_owned(),
+                mode: crate::models::TableMode::DeIdentify,
+                entity_type: None,
+                entity_key_column: None,
+                columns: vec![PolicyColumnRule {
+                    column: "status".to_owned(),
+                    classification: None,
+                    action: ColumnAction::Keep,
+                    entity_type: None,
+                    key_name: None,
+                    transform_params: None,
+                    preset_id: None,
+                    comment: None,
+                }],
+                rows: vec![crate::models::PolicyRowRule {
+                    when: Some("status = 'VIP'".to_owned()),
+                    exclude_when: None,
+                    column_overrides: std::collections::BTreeMap::from([(
+                        "status".to_owned(),
+                        crate::models::RowColumnOverride::Detailed(Box::new(
+                            crate::models::RowColumnOverrideSpec {
+                                action: ColumnAction::Redact,
+                                key_name: Some("my-key".to_owned()),
+                                transform_params: None,
+                                preset_id: None,
+                            },
+                        )),
+                    )]),
+                }],
+            }],
+            subsetting: None,
+        };
+        let row_err =
+            validate_policy_definition(PolicyEnvironment::ProdAnalytics, &row_override_def)
+                .expect_err("row override redact with key_name must fail");
+        assert_lists_all(&row_err.to_string());
+
+        // 3. JSON/XML path rule site
+        let path_rule_params = TransformParams {
+            path_rules: Some(vec![crate::models::PathRuleParam {
+                path: "$.tier".to_owned(),
+                action: ColumnAction::Redact,
+                key_name: Some("my-key".to_owned()),
+                transform_params: None,
+            }]),
+            on_parse_error: Some(unbak_policy::ParseErrorFallback::Null),
+            ..TransformParams::default()
+        };
+        let path_err = validate_transform_params(
+            ColumnAction::JsonMask,
+            &path_rule_params,
+            Some(PolicyEnvironment::ProdAnalytics),
+            None,
+            "column `dbo.Patients.payload`",
+        )
+        .expect_err("path rule redact with key_name must fail");
+        assert_lists_all(&path_err.to_string());
+
+        // 4. Regex capture group site
+        let regex_params = TransformParams {
+            regex_rules: Some(vec![crate::models::RegexRuleParam {
+                pattern: "Tier:([A-Z]+)".to_owned(),
+                groups: vec![crate::models::RegexCaptureGroupParam {
+                    action: ColumnAction::Redact,
+                    key_name: Some("my-key".to_owned()),
+                    transform_params: None,
+                }],
+            }]),
+            replace_all: Some(true),
+            on_no_match: Some(unbak_policy::NoMatchFallback::Null),
+            ..TransformParams::default()
+        };
+        let regex_err = validate_transform_params(
+            ColumnAction::RegexMask,
+            &regex_params,
+            Some(PolicyEnvironment::ProdAnalytics),
+            None,
+            "column `dbo.Patients.note`",
+        )
+        .expect_err("regex group redact with key_name must fail");
+        assert_lists_all(&regex_err.to_string());
     }
 }

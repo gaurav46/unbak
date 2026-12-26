@@ -813,6 +813,60 @@ type RuleActionChangePatch = Pick<
 >;
 
 /**
+ * Sanitize `currentParams` for `action` and seed server-valid default parameters
+ * for transform actions that require initial configuration (`custom_categorical`,
+ * `noise`, `constant`, `json_mask`, `xml_mask`, and `regex_mask`).
+ */
+export function seedTransformParamsForAction(
+  action: ColumnAction,
+  currentParams?: TransformParams | null,
+  context?: PolicyColumnContext,
+): TransformParams | null {
+  const sanitized = sanitizeTransformParamsForAction(action, currentParams);
+  if (
+    (action === 'json_mask' || action === 'xml_mask') &&
+    (!sanitized?.path_rules || sanitized.path_rules.length === 0)
+  ) {
+    return {
+      path_rules: defaultPathRulesForAction(action, context),
+      on_parse_error: sanitized?.on_parse_error ?? 'null',
+    };
+  }
+  if (action === 'regex_mask' && (!sanitized?.regex_rules || sanitized.regex_rules.length === 0)) {
+    return {
+      regex_rules: defaultRegexRules(context),
+      replace_all: sanitized?.replace_all ?? true,
+      on_no_match: sanitized?.on_no_match ?? 'null',
+    };
+  }
+  if (action === 'noise' && (sanitized?.scale === undefined || sanitized.scale === null)) {
+    return {
+      noise_mode: sanitized?.noise_mode ?? 'additive',
+      scale: 1,
+      preserve_nulls: sanitized?.preserve_nulls ?? true,
+      ...(sanitized?.min !== undefined && sanitized.min !== null ? { min: sanitized.min } : {}),
+      ...(sanitized?.max !== undefined && sanitized.max !== null ? { max: sanitized.max } : {}),
+      ...(sanitized?.consistent !== undefined && sanitized.consistent !== null
+        ? { consistent: sanitized.consistent }
+        : {}),
+    };
+  }
+  if (action === 'constant' && (sanitized?.value === undefined || sanitized.value === null)) {
+    return {
+      value: '',
+      preserve_nulls: sanitized?.preserve_nulls ?? true,
+    };
+  }
+  if (action === 'custom_categorical' && (!sanitized?.values || sanitized.values.length === 0)) {
+    return {
+      values: defaultCustomCategories(),
+      ...(sanitized?.consistent !== undefined ? { consistent: sanitized.consistent } : {}),
+    };
+  }
+  return sanitized;
+}
+
+/**
  * Compute a server-valid column rule patch when changing a column's transform action:
  * updates `action`, strips incompatible `transform_params`, clears `preset_id`, and
  * preserves, applies, or clears `key_name` according to `actionSupportsKeyName`.
@@ -823,56 +877,16 @@ export function applyRuleActionChange(
   nextAction: ColumnAction,
   options?: ApplyRuleActionChangeOptions,
 ): RuleActionChangePatch {
-  const sanitized = sanitizeTransformParamsForAction(nextAction, current.transform_params);
   const columnContext: PolicyColumnContext = {
     environment: options?.environment,
     classification:
       options?.classification !== undefined ? options.classification : current.classification,
   };
-  const nextTransformParams =
-    (nextAction === 'json_mask' || nextAction === 'xml_mask') &&
-    (!sanitized?.path_rules || sanitized.path_rules.length === 0)
-      ? {
-          path_rules: defaultPathRulesForAction(nextAction, columnContext),
-          on_parse_error: sanitized?.on_parse_error ?? 'null',
-        }
-      : nextAction === 'regex_mask' &&
-          (!sanitized?.regex_rules || sanitized.regex_rules.length === 0)
-        ? {
-            regex_rules: defaultRegexRules(columnContext),
-            replace_all: sanitized?.replace_all ?? true,
-            on_no_match: sanitized?.on_no_match ?? 'null',
-          }
-        : nextAction === 'noise' && (sanitized?.scale === undefined || sanitized.scale === null)
-          ? {
-              noise_mode: sanitized?.noise_mode ?? 'additive',
-              scale: 1,
-              preserve_nulls: sanitized?.preserve_nulls ?? true,
-              ...(sanitized?.min !== undefined && sanitized.min !== null
-                ? { min: sanitized.min }
-                : {}),
-              ...(sanitized?.max !== undefined && sanitized.max !== null
-                ? { max: sanitized.max }
-                : {}),
-              ...(sanitized?.consistent !== undefined && sanitized.consistent !== null
-                ? { consistent: sanitized.consistent }
-                : {}),
-            }
-          : nextAction === 'constant' &&
-              (sanitized?.value === undefined || sanitized.value === null)
-            ? {
-                value: '',
-                preserve_nulls: sanitized?.preserve_nulls ?? true,
-              }
-            : nextAction === 'custom_categorical' &&
-                (!sanitized?.values || sanitized.values.length === 0)
-              ? {
-                  values: defaultCustomCategories(),
-                  ...(sanitized?.consistent !== undefined
-                    ? { consistent: sanitized.consistent }
-                    : {}),
-                }
-              : sanitized;
+  const nextTransformParams = seedTransformParamsForAction(
+    nextAction,
+    current.transform_params,
+    columnContext,
+  );
   const nextKeyName = actionSupportsKeyName(nextAction, nextTransformParams)
     ? options?.keyName !== undefined
       ? options.keyName?.trim() || null
