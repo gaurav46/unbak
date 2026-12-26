@@ -76,12 +76,34 @@ const SCREENS: readonly { navLabel: RegExp; heading: string }[] = [
   { navLabel: /catalog explorer/i, heading: 'Catalog Explorer' },
   { navLabel: /classification queue/i, heading: 'Classification Queue' },
   { navLabel: /policy editor/i, heading: 'Policy Editor' },
+  { navLabel: /transform presets/i, heading: 'Transform Presets' },
   { navLabel: /approvals/i, heading: 'Approvals (Four-Eyes)' },
   { navLabel: /pipelines & runs/i, heading: 'Pipelines & Runs' },
   { navLabel: /keys & secrets/i, heading: 'Keys & Secrets' },
   { navLabel: /users & access/i, heading: 'Users & Access' },
-  { navLabel: /security & audit/i, heading: 'Security & Audit' },
+  { navLabel: /alerts & webhooks/i, heading: 'Alerts & Webhooks' },
+  { navLabel: /audit log/i, heading: 'Audit Log' },
+  { navLabel: /system status/i, heading: 'System Status' },
 ];
+
+async function navigateToPrimaryScreen(page: Page, navLabel: RegExp, useDrawer: boolean) {
+  if (useDrawer) {
+    const openMenuBtn = page.getByRole('button', { name: /open navigation menu/i });
+    await openMenuBtn.click();
+    const drawer = page.getByRole('dialog', { name: /navigation menu/i });
+    await expect(drawer).toBeVisible();
+    await drawer
+      .getByRole('navigation', { name: 'Primary navigation' })
+      .getByRole('link', { name: navLabel })
+      .click();
+    await expect(drawer).toHaveCount(0);
+    return;
+  }
+  await page
+    .getByRole('navigation', { name: 'Primary navigation' })
+    .getByRole('link', { name: navLabel })
+    .click();
+}
 
 async function assertNoHorizontalOverflow(page: Page, context: string) {
   const metrics = await page.evaluate(() => ({
@@ -111,17 +133,30 @@ test.describe('multi-device responsiveness (iPhone, iPad, Mac, Apple TV / 4K)', 
         'casey.admin',
       );
 
-      // Verify nav rail orientation matches breakpoint (< 1024px horizontal bar, >= 1024px left rail).
-      const primaryNav = page.getByRole('navigation', { name: 'Primary navigation' });
-      const navLinks = primaryNav.locator('a');
-      const firstBox = await navLinks.first().boundingBox();
-      const lastBox = await navLinks.last().boundingBox();
-      expect(firstBox).not.toBeNull();
-      expect(lastBox).not.toBeNull();
+      // Verify grouped vertical sidebar on >= 1024px and slide-over navigation drawer on < 1024px (zero scroll chevrons).
+      await expect(page.getByRole('button', { name: /scroll navigation right/i })).toHaveCount(0);
+      await expect(page.getByRole('button', { name: /scroll navigation left/i })).toHaveCount(0);
       if (device.expectVerticalRail) {
+        const primaryNav = page.getByRole('navigation', { name: 'Primary navigation' });
+        await expect(primaryNav).toBeVisible();
+        await expect(primaryNav.getByText('Workflow')).toBeVisible();
+        await expect(primaryNav.getByText('Administration')).toBeVisible();
+        const navLinks = primaryNav.locator('a');
+        const firstBox = await navLinks.first().boundingBox();
+        const lastBox = await navLinks.last().boundingBox();
+        expect(firstBox).not.toBeNull();
+        expect(lastBox).not.toBeNull();
         expect(lastBox!.y).toBeGreaterThan(firstBox!.y + 40);
       } else {
-        expect(Math.abs(lastBox!.y - firstBox!.y)).toBeLessThan(8);
+        const openMenuBtn = page.getByRole('button', { name: /open navigation menu/i });
+        await expect(openMenuBtn).toBeVisible();
+        await openMenuBtn.click();
+        const drawer = page.getByRole('dialog', { name: /navigation menu/i });
+        await expect(drawer).toBeVisible();
+        await expect(drawer.getByText('Workflow')).toBeVisible();
+        await expect(drawer.getByText('Administration')).toBeVisible();
+        await page.keyboard.press('Escape');
+        await expect(drawer).toHaveCount(0);
       }
 
       // Verify sticky header only on sm:+ (>= 640px) so mobile reclaims full scroll height.
@@ -143,35 +178,14 @@ test.describe('multi-device responsiveness (iPhone, iPad, Mac, Apple TV / 4K)', 
       }
 
       const isCompactMobile = !device.expectVerticalRail && device.width < 640;
-      if (isCompactMobile) {
-        await expect(page.getByTestId('primary-nav-scroll-wrapper')).toHaveAttribute(
-          'data-can-scroll-right',
-          'true',
-        );
-        await expect(page.getByRole('button', { name: /scroll navigation right/i })).toBeVisible();
-      }
 
       // Traverse every primary nav screen and verify zero horizontal page overflow.
       for (const screen of SCREENS) {
-        await primaryNav.getByRole('link', { name: screen.navLabel }).click();
+        await navigateToPrimaryScreen(page, screen.navLabel, !device.expectVerticalRail);
         await expect(page.getByRole('heading', { name: screen.heading, level: 1 })).toBeVisible();
         // Wait for initial screen content to settle.
         await page.waitForLoadState('networkidle');
         await assertNoHorizontalOverflow(page, `${device.name} -> ${screen.heading}`);
-      }
-
-      // On compact mobile viewports where the left chevron overlay is visible after scrolling right,
-      // traverse back to earlier links to verify neither chevron overlay intercepts nav clicks.
-      if (isCompactMobile) {
-        await expect(page.getByTestId('primary-nav-scroll-wrapper')).toHaveAttribute(
-          'data-can-scroll-left',
-          'true',
-        );
-        await expect(page.getByRole('button', { name: /scroll navigation left/i })).toBeVisible();
-        for (const screen of [...SCREENS].reverse().slice(1)) {
-          await primaryNav.getByRole('link', { name: screen.navLabel }).click();
-          await expect(page.getByRole('heading', { name: screen.heading, level: 1 })).toBeVisible();
-        }
       }
 
       // Open the 10th authenticated screen (Account Settings) from the Account menu and verify zero overflow.
@@ -209,7 +223,7 @@ test.describe('multi-device responsiveness (iPhone, iPad, Mac, Apple TV / 4K)', 
     await page.getByLabel('Password').fill(PASSWORD);
     await page.getByRole('button', { name: /^sign in$/i }).click();
 
-    await page.getByRole('link', { name: /pipelines & runs/i }).click();
+    await navigateToPrimaryScreen(page, /pipelines & runs/i, true);
     await page.getByRole('button', { name: /start run claims-to-iceberg-lake/i }).click();
     await expect(
       page.locator('article[aria-label^="Run "]').getByText('Committed', { exact: true }),
@@ -234,10 +248,7 @@ test.describe('multi-device responsiveness (iPhone, iPad, Mac, Apple TV / 4K)', 
       await page.getByRole('button', { name: /^sign in$/i }).click();
       await expect(page.getByRole('region', { name: /signed-in user/i })).toContainText(username);
 
-      await page
-        .getByRole('navigation', { name: 'Primary navigation' })
-        .getByRole('link', { name: /approvals/i })
-        .click();
+      await navigateToPrimaryScreen(page, /approvals/i, true);
       await expect(
         page.getByRole('heading', { name: 'Approvals (Four-Eyes)', level: 1 }),
       ).toBeVisible();
@@ -314,7 +325,6 @@ test.describe('multi-device responsiveness (iPhone, iPad, Mac, Apple TV / 4K)', 
       'casey.admin',
     );
 
-    const primaryNav = page.getByRole('navigation', { name: 'Primary navigation' });
     const header = page.locator('header');
 
     const assertHeaderHeadingReflow = async (expectedHeading: string) => {
@@ -357,7 +367,7 @@ test.describe('multi-device responsiveness (iPhone, iPad, Mac, Apple TV / 4K)', 
     ];
 
     for (const target of navTargets) {
-      await primaryNav.getByRole('link', { name: target.navLabel }).click();
+      await navigateToPrimaryScreen(page, target.navLabel, true);
       await assertHeaderHeadingReflow(target.heading);
     }
 

@@ -8,11 +8,11 @@ export interface ScreenAccessRule {
    */
   readonly requiredAnyPermissions: readonly Permission[];
   /**
-   * Optional permissions required before this screen is selected as the default landing screen
-   * when `requiredAnyPermissions` is empty (for example, Security & Audit exposes System Status
-   * to all signed-in users while zero-permission users still land on Account Settings).
+   * When true, this screen is accessible to all signed-in users but is not automatically selected
+   * as the default landing screen (for example, zero-permission users still land on Account
+   * Settings while remaining able to open System Status directly).
    */
-  readonly defaultLandingAnyPermissions?: readonly Permission[];
+  readonly excludeFromDefaultLanding?: boolean;
 }
 
 /**
@@ -29,7 +29,9 @@ export const SCREEN_LANDING_PRIORITY: readonly ScreenId[] = [
   'pipelines',
   'keys',
   'users',
+  'alerts',
   'security',
+  'system',
   'account',
 ] as const;
 
@@ -46,12 +48,11 @@ export const SCREEN_ACCESS_REGISTRY: Record<ScreenId, ScreenAccessRule> = {
   presets: { requiredAnyPermissions: ['catalog:read'] },
   approvals: { requiredAnyPermissions: ['catalog:read'] },
   pipelines: { requiredAnyPermissions: ['catalog:read'] },
-  keys: { requiredAnyPermissions: ['keys:read'] },
+  keys: { requiredAnyPermissions: ['keys:read', 'keys:manage'] },
   users: { requiredAnyPermissions: ['users:manage', 'roles:manage'] },
-  security: {
-    requiredAnyPermissions: [],
-    defaultLandingAnyPermissions: ['audit:read', 'keys:manage', 'notifications:manage'],
-  },
+  alerts: { requiredAnyPermissions: ['notifications:manage'] },
+  security: { requiredAnyPermissions: ['audit:read'] },
+  system: { requiredAnyPermissions: [], excludeFromDefaultLanding: true },
   account: { requiredAnyPermissions: [] },
 };
 
@@ -83,10 +84,10 @@ export function resolveDefaultScreen(
 ): ScreenId {
   for (const screen of SCREEN_LANDING_PRIORITY) {
     const rule = SCREEN_ACCESS_REGISTRY[screen];
-    const landingPermissions = rule.defaultLandingAnyPermissions ?? rule.requiredAnyPermissions;
+    if (rule.excludeFromDefaultLanding) continue;
     const eligible =
-      landingPermissions.length === 0 ||
-      landingPermissions.some((perm) => hasPermissionIn(permissions, perm));
+      rule.requiredAnyPermissions.length === 0 ||
+      rule.requiredAnyPermissions.some((perm) => hasPermissionIn(permissions, perm));
     if (eligible) {
       return screen;
     }

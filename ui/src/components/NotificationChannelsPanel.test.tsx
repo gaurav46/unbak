@@ -10,13 +10,10 @@ import { issueMockSession } from '../mocks/handlers';
 import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
 
-describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
+describe('AlertsScreen — Alert Channels & Webhooks', () => {
   it('renders seeded channels and deliveries, creates a signed webhook, and sends a test notification', async () => {
     const user = userEvent.setup();
-    renderAppAs('casey.admin', 'security');
-
-    const alertsTab = await screen.findByRole('tab', { name: /alert channels & webhooks/i });
-    await user.click(alertsTab);
+    renderAppAs('casey.admin', 'alerts');
 
     // Seeded channels & deliveries load
     const channelsRegion = await screen.findByRole('region', {
@@ -85,8 +82,7 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
       ),
     );
 
-    renderAppAs('casey.admin', 'security');
-    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+    renderAppAs('casey.admin', 'alerts');
 
     const formRegion = await screen.findByRole('region', { name: /new alert channel/i });
     await user.click(within(formRegion).getByRole('button', { name: /generic https/i }));
@@ -152,8 +148,7 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
       },
     };
 
-    render(<App initialScreen="security" initialSession={limitedSession} />);
-    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+    render(<App initialScreen="alerts" initialSession={limitedSession} />);
 
     const formRegion = await screen.findByRole('region', { name: /new alert channel/i });
     await user.click(within(formRegion).getByRole('button', { name: /generic https/i }));
@@ -199,10 +194,7 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
 
   it('defaults Operator directly to Alert Channels & Webhooks and locks webhook secret and signed URL fields', async () => {
     const user = userEvent.setup();
-    renderAppAs('riley.operator', 'security');
-
-    const alertsTab = await screen.findByRole('tab', { name: /alert channels & webhooks/i });
-    expect(alertsTab).toHaveAttribute('aria-selected', 'true');
+    renderAppAs('riley.operator', 'alerts');
     const channelsRegion = await screen.findByRole('region', {
       name: /configured alert channels/i,
     });
@@ -323,7 +315,7 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
       }),
     );
 
-    renderAppAs('riley.operator', 'security');
+    renderAppAs('riley.operator', 'alerts');
     const channelsRegion = await screen.findByRole('region', {
       name: /configured alert channels/i,
     });
@@ -364,11 +356,7 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
   });
 
   it('renders the Recent Deliveries table inside a keyboard-focusable ScrollableRegion landmark', async () => {
-    const user = userEvent.setup();
-    renderAppAs('casey.admin', 'security');
-
-    const alertsTab = await screen.findByRole('tab', { name: /alert channels & webhooks/i });
-    await user.click(alertsTab);
+    renderAppAs('casey.admin', 'alerts');
 
     const tableRegion = await screen.findByRole('region', {
       name: 'Recent notification deliveries table',
@@ -381,10 +369,7 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
 
   it('configures environment scope filters, inspects delivery payload/response details, and replays a failed delivery', async () => {
     const user = userEvent.setup();
-    renderAppAs('casey.admin', 'security');
-
-    const alertsTab = await screen.findByRole('tab', { name: /alert channels & webhooks/i });
-    await user.click(alertsTab);
+    renderAppAs('casey.admin', 'alerts');
 
     const channelsRegion = await screen.findByRole('region', {
       name: /configured alert channels/i,
@@ -436,9 +421,7 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
 
   it('guards unsaved alert channel edits across channel switches, Add channel, and tab switches, and resets kind and enabled after saving an edit', async () => {
     const user = userEvent.setup();
-    renderAppAs('casey.admin', 'security');
-
-    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+    renderAppAs('casey.admin', 'alerts');
     const channelsRegion = await screen.findByRole('region', {
       name: /configured alert channels/i,
     });
@@ -485,7 +468,11 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
     await user.click(within(addDialog).getByRole('button', { name: /^stay$/i }));
 
     // Switching to Audit Log tab while dirty opens UnsavedChangesDialog; Stay keeps us on Alerts.
-    await user.click(screen.getByRole('tab', { name: /audit log/i }));
+    await user.click(
+      within(screen.getByRole('navigation', { name: 'Primary navigation' })).getByRole('link', {
+        name: /audit log/i,
+      }),
+    );
     const tabDialog = await screen.findByRole('dialog', {
       name: /unsaved alert channel changes/i,
     });
@@ -508,9 +495,7 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
 
   it('uses human-readable event pills, resets deleted channel filter, and locks sibling row actions with Escape focus restore during InlineConfirmAction', async () => {
     const user = userEvent.setup();
-    renderAppAs('casey.admin', 'security');
-
-    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+    renderAppAs('casey.admin', 'alerts');
     const channelsRegion = await screen.findByRole('region', {
       name: /configured alert channels/i,
     });
@@ -620,8 +605,7 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
       }),
     );
 
-    renderAppAs('casey.admin', 'security');
-    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+    renderAppAs('casey.admin', 'alerts');
 
     const formRegion = await screen.findByRole('region', { name: /new alert channel/i });
     await user.click(within(formRegion).getByRole('button', { name: /generic https/i }));
@@ -651,10 +635,7 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
   });
 
   it('refreshes Configured Channels and Recent Deliveries automatically on remote realtime events', async () => {
-    const user = userEvent.setup();
-    renderAppAs('casey.admin', 'security');
-
-    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+    renderAppAs('casey.admin', 'alerts');
 
     const channelsRegion = await screen.findByRole('region', {
       name: /configured alert channels/i,
@@ -776,7 +757,6 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
   });
 
   it('masks Slack webhook URLs only for hooks.slack.com and its subdomains', async () => {
-    const user = userEvent.setup();
     server.use(
       http.get(buildApiUrl('/notifications/channels'), () =>
         HttpResponse.json([
@@ -823,8 +803,7 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
       ),
     );
 
-    renderAppAs('casey.admin', 'security');
-    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+    renderAppAs('casey.admin', 'alerts');
 
     const channelsRegion = await screen.findByRole('region', {
       name: /configured alert channels/i,
@@ -848,9 +827,7 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
 
   it('exposes channel-scoped button names and wires Show more events disclosure ARIA and Escape restore', async () => {
     const user = userEvent.setup();
-    renderAppAs('casey.admin', 'security');
-
-    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+    renderAppAs('casey.admin', 'alerts');
     const channelsRegion = await screen.findByRole('region', {
       name: /configured alert channels/i,
     });
@@ -903,9 +880,7 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
 
   it('displays workspace SMTP relay status, updates settings with inline smtp_credential secret, and supports Clear SMTP', async () => {
     const user = userEvent.setup();
-    renderAppAs('casey.admin', 'security');
-
-    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+    renderAppAs('casey.admin', 'alerts');
 
     const smtpRegion = await screen.findByRole('region', { name: /workspace smtp relay/i });
     expect(await within(smtpRegion).findByText(/^configured$/i)).toBeInTheDocument();
@@ -1018,8 +993,7 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
       }),
     );
 
-    renderAppAs('casey.admin', 'security');
-    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+    renderAppAs('casey.admin', 'alerts');
 
     const smtpRegion = await screen.findByRole('region', { name: /workspace smtp relay/i });
     expect(await within(smtpRegion).findByText(/could not load smtp relay/i)).toBeInTheDocument();
@@ -1037,9 +1011,7 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
 
   it('traps Tab and closes only CreateSecretDialog on Escape when nested over the SMTP modal', async () => {
     const user = userEvent.setup();
-    renderAppAs('casey.admin', 'security');
-
-    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+    renderAppAs('casey.admin', 'alerts');
     const smtpRegion = await screen.findByRole('region', { name: /workspace smtp relay/i });
     await within(smtpRegion).findByText(/^configured$/i);
 
@@ -1094,8 +1066,7 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
       }),
     );
 
-    renderAppAs('casey.admin', 'security');
-    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+    renderAppAs('casey.admin', 'alerts');
     const smtpRegion = await screen.findByRole('region', { name: /workspace smtp relay/i });
     await within(smtpRegion).findByText(/^configured$/i);
 
@@ -1147,8 +1118,7 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
       ),
     );
 
-    render(<App initialScreen="security" initialSession={limitedSession} />);
-    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+    render(<App initialScreen="alerts" initialSession={limitedSession} />);
 
     const smtpRegion = await screen.findByRole('region', { name: /workspace smtp relay/i });
     await within(smtpRegion).findByText(/^configured$/i);
@@ -1172,8 +1142,7 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
 
   it('commits valid email recipients once and leaves only uncommitted invalid tokens in the draft input', async () => {
     const user = userEvent.setup();
-    renderAppAs('casey.admin', 'security');
-    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+    renderAppAs('casey.admin', 'alerts');
 
     const formRegion = await screen.findByRole('region', { name: /new alert channel/i });
     await user.click(within(formRegion).getByRole('button', { name: /^email$/i }));
@@ -1192,11 +1161,9 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
   });
 
   it('mentions email, Slack, and HTTPS webhook channels in the empty state description', async () => {
-    const user = userEvent.setup();
     server.use(http.get(`${API_BASE}/notifications/channels`, () => HttpResponse.json([])));
 
-    renderAppAs('casey.admin', 'security');
-    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+    renderAppAs('casey.admin', 'alerts');
 
     const channelsRegion = await screen.findByRole('region', {
       name: /configured alert channels/i,
@@ -1210,9 +1177,7 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
 
   it('creates an email channel with recipient chips, validates RFC 5322 addresses, and sends an SMTP test delivery', async () => {
     const user = userEvent.setup();
-    renderAppAs('casey.admin', 'security');
-
-    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+    renderAppAs('casey.admin', 'alerts');
 
     const channelsRegion = await screen.findByRole('region', {
       name: /configured alert channels/i,
@@ -1282,10 +1247,7 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
   });
 
   it('applies focus-ring-visible to the Configured Channels programmatic focus heading', async () => {
-    const user = userEvent.setup();
-    renderAppAs('casey.admin', 'security');
-
-    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+    renderAppAs('casey.admin', 'alerts');
     const heading = await screen.findByRole('heading', { name: /configured channels/i, level: 2 });
 
     expect(heading).toHaveAttribute('tabindex', '-1');
@@ -1338,8 +1300,7 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
       }),
     );
 
-    renderAppAs('casey.admin', 'security');
-    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+    renderAppAs('casey.admin', 'alerts');
 
     const smtpRegion = await screen.findByRole('region', { name: /workspace smtp relay/i });
     expect(await within(smtpRegion).findByText(/^configured$/i)).toBeInTheDocument();
@@ -1434,8 +1395,7 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
       }),
     );
 
-    renderAppAs('casey.admin', 'security');
-    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+    renderAppAs('casey.admin', 'alerts');
 
     const channelsRegion = await screen.findByRole('region', {
       name: /configured alert channels/i,
@@ -1523,8 +1483,7 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
       }),
     );
 
-    renderAppAs('casey.admin', 'security');
-    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+    renderAppAs('casey.admin', 'alerts');
     const formRegion = await screen.findByRole('region', { name: /new alert channel/i });
     const pipelinesFieldset = within(formRegion)
       .getByText(/^pipelines \(optional\)$/i)
@@ -1603,9 +1562,7 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
       ),
     );
 
-    renderAppAs('casey.admin', 'security');
-
-    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+    renderAppAs('casey.admin', 'alerts');
     const deliveriesRegion = await screen.findByRole('region', {
       name: /^recent notification deliveries$/i,
     });
@@ -1677,8 +1634,7 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
       }),
     );
 
-    renderAppAs('casey.admin', 'security');
-    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+    renderAppAs('casey.admin', 'alerts');
 
     const smtpRegion = await screen.findByRole('region', { name: /workspace smtp relay/i });
     const loadingStatus = await within(smtpRegion).findByText(/^Checking…$/);
@@ -1743,8 +1699,7 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
       }),
     );
 
-    renderAppAs('casey.admin', 'security');
-    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+    renderAppAs('casey.admin', 'alerts');
 
     const smtpRegion = await screen.findByRole('region', { name: /workspace smtp relay/i });
     expect(await within(smtpRegion).findByText(/^not configured$/i)).toBeInTheDocument();
@@ -1776,9 +1731,7 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
 
   it('restores focus to the channel filter select when Clear filter unmounts the filtered empty state', async () => {
     const user = userEvent.setup();
-    renderAppAs('casey.admin', 'security');
-
-    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+    renderAppAs('casey.admin', 'alerts');
     const channelsRegion = await screen.findByRole('region', {
       name: /configured alert channels/i,
     });
@@ -1816,8 +1769,7 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
 
   it('edits seeded generic webhook custom headers and message body properties with variable chips and live JSON preview', async () => {
     const user = userEvent.setup();
-    renderAppAs('casey.admin', 'security');
-    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+    renderAppAs('casey.admin', 'alerts');
 
     // Seeded PagerDuty channel displays custom header & JSON badges
     const channelsList = await screen.findByRole('list', {
@@ -1912,8 +1864,7 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
       }),
     );
 
-    renderAppAs('casey.admin', 'security');
-    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+    renderAppAs('casey.admin', 'alerts');
     const formRegion = await screen.findByRole('region', { name: /new alert channel/i });
 
     await user.click(within(formRegion).getByRole('button', { name: /generic https/i }));
@@ -1973,8 +1924,7 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
 
   it('links custom header and payload property row errors via aria-invalid and aria-describedby', async () => {
     const user = userEvent.setup();
-    renderAppAs('casey.admin', 'security');
-    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+    renderAppAs('casey.admin', 'alerts');
     const formRegion = await screen.findByRole('region', { name: /new alert channel/i });
 
     await user.click(within(formRegion).getByRole('button', { name: /generic https/i }));
@@ -2061,8 +2011,7 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
 
   it('defers cross-tab validation focus on Save channel and Send test until the target tab mounts', async () => {
     const user = userEvent.setup();
-    renderAppAs('casey.admin', 'security');
-    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+    renderAppAs('casey.admin', 'alerts');
     const formRegion = await screen.findByRole('region', { name: /new alert channel/i });
 
     await user.click(within(formRegion).getByRole('button', { name: /generic https/i }));
@@ -2122,8 +2071,7 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
 
   it('preserves focus via useFocusHandoff when removing custom header and payload property rows', async () => {
     const user = userEvent.setup();
-    renderAppAs('casey.admin', 'security');
-    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+    renderAppAs('casey.admin', 'alerts');
     const formRegion = await screen.findByRole('region', { name: /new alert channel/i });
 
     await user.click(within(formRegion).getByRole('button', { name: /generic https/i }));
@@ -2200,8 +2148,7 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
 
   it('wires InlineDisclosure for Live JSON preview and announces variable chip insertions with focus', async () => {
     const user = userEvent.setup();
-    renderAppAs('casey.admin', 'security');
-    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+    renderAppAs('casey.admin', 'alerts');
     const formRegion = await screen.findByRole('region', { name: /new alert channel/i });
 
     await user.click(within(formRegion).getByRole('button', { name: /generic https/i }));
@@ -2308,7 +2255,7 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
     );
 
     // Operator (no keys:read, no keys:manage) editing a webhook with ONLY a header secret (secret_id: null)
-    renderAppAs('riley.operator', 'security');
+    renderAppAs('riley.operator', 'alerts');
     const channelsRegion = await screen.findByRole('region', {
       name: /configured alert channels/i,
     });
@@ -2434,8 +2381,7 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
       ),
     );
 
-    renderAppAs('casey.admin', 'security');
-    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+    renderAppAs('casey.admin', 'alerts');
 
     const channelsRegion = await screen.findByRole('region', {
       name: /configured alert channels/i,
@@ -2494,8 +2440,7 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
 
   it('defers cross-tab validation focus until tab mounts and rejects empty custom payload lists', async () => {
     const user = userEvent.setup();
-    renderAppAs('casey.admin', 'security');
-    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+    renderAppAs('casey.admin', 'alerts');
 
     const formRegion = await screen.findByRole('region', { name: /new alert channel/i });
     await user.click(within(formRegion).getByRole('button', { name: /generic https/i }));
@@ -2597,8 +2542,7 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
       }),
     );
 
-    renderAppAs('casey.admin', 'security');
-    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+    renderAppAs('casey.admin', 'alerts');
     const formRegion = await screen.findByRole('region', { name: /new alert channel/i });
 
     await user.click(within(formRegion).getByRole('button', { name: /generic https/i }));
