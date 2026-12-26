@@ -5,7 +5,7 @@ Stewards manage reusable masking presets, inspect which policy columns use each 
 ## Sub-features
 
 - `presets-builtin-list`: Open **Transform Presets** on a fresh live instance and confirm built-in presets render with action and source.
-- `presets-create-affordance`: Confirm **New preset**, **Import JSON**, and **Export JSON** are available to a user with `catalog:read`.
+- `presets-create-affordance`: Confirm **New preset** and **Import JSON** are available to a user with `policies:author` (such as bootstrap `admin`), and **Export JSON** is available to a user with `catalog:read`.
 
 ## How to get to it (user POV)
 
