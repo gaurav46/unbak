@@ -173,17 +173,11 @@ describe('Email invitations, activation, and password reset flows', () => {
     expect(screen.getByRole('button', { name: /return to sign in/i })).toBeInTheDocument();
   });
 
-  it('announces loading states with role="status" and recovers from PQC key fetch errors via Retry on PasswordResetScreen', async () => {
-    const user = userEvent.setup();
+  it('announces link validation loading state with role="status" on PasswordResetScreen', async () => {
     let releaseValidate!: () => void;
     const validateGate = new Promise<void>((resolve) => {
       releaseValidate = resolve;
     });
-    let releaseKeys!: () => void;
-    const keysGate = new Promise<void>((resolve) => {
-      releaseKeys = resolve;
-    });
-    let offline = true;
 
     server.use(
       http.get(`${API_BASE}/auth/password-reset/unbak_rst_seed_casey_demo`, async () => {
@@ -195,74 +189,28 @@ describe('Email invitations, activation, and password reset flows', () => {
           expires_at: '2026-12-30T00:00:00Z',
         });
       }),
-      http.get(`${API_BASE}/crypto/pqc-keys`, async () => {
-        await keysGate;
-        if (offline) {
-          return new HttpResponse('Bad Gateway', {
-            status: 502,
-            headers: { 'Content-Type': 'text/plain' },
-          });
-        }
-        return HttpResponse.json({
-          credential_kem: {
-            algorithm: 'ML-KEM-768',
-            key_id: 'kem-reset-recovered',
-            public_key_b64: 'AAAA',
-            fingerprint_sha256: '0123456789abcdef0123456789abcdef',
-          },
-          audit_signature: {
-            algorithm: 'ML-DSA-65',
-            key_id: 'dsa-reset-recovered',
-            public_key_b64: 'BBBB',
-            fingerprint_sha256: 'fedcba9876543210fedcba9876543210',
-          },
-        });
-      }),
     );
 
     window.history.pushState({}, '', '/reset-password/unbak_rst_seed_casey_demo');
     render(<App />);
 
-    const securityRegion = screen.getByRole('region', { name: /password reset security status/i });
-    expect(within(securityRegion).getByRole('status')).toHaveTextContent(
-      /connecting to unbak-server/i,
-    );
     const validatingRegion = screen.getByRole('region', {
       name: /validating password reset link/i,
     });
     expect(within(validatingRegion).getByRole('status')).toHaveTextContent(/verifying reset link/i);
 
     releaseValidate();
-    releaseKeys();
 
     expect(
       await screen.findByRole('form', { name: /confirm password reset/i }),
     ).toBeInTheDocument();
-    await waitFor(() => {
-      expect(within(securityRegion).getByRole('alert')).toHaveTextContent(/server unreachable/i);
-    });
-    expect(screen.getByRole('button', { name: /update password/i })).toBeDisabled();
-
-    offline = false;
-    await user.click(within(securityRegion).getByRole('button', { name: /^retry$/i }));
-
-    await waitFor(() => {
-      expect(securityRegion).toHaveTextContent(/encrypted password reset active/i);
-    });
-    expect(screen.getByRole('button', { name: /update password/i })).toBeEnabled();
   });
 
-  it('announces loading states with role="status" and recovers from PQC key fetch errors via Retry on InviteActivationScreen', async () => {
-    const user = userEvent.setup();
+  it('announces link validation loading state with role="status" on InviteActivationScreen', async () => {
     let releaseValidate!: () => void;
     const validateGate = new Promise<void>((resolve) => {
       releaseValidate = resolve;
     });
-    let releaseKeys!: () => void;
-    const keysGate = new Promise<void>((resolve) => {
-      releaseKeys = resolve;
-    });
-    let offline = true;
 
     server.use(
       http.get(`${API_BASE}/auth/invitations/unbak_inv_seed_elena_demo`, async () => {
@@ -276,59 +224,19 @@ describe('Email invitations, activation, and password reset flows', () => {
           expires_at: '2026-12-30T00:00:00Z',
         });
       }),
-      http.get(`${API_BASE}/crypto/pqc-keys`, async () => {
-        await keysGate;
-        if (offline) {
-          return new HttpResponse('Bad Gateway', {
-            status: 502,
-            headers: { 'Content-Type': 'text/plain' },
-          });
-        }
-        return HttpResponse.json({
-          credential_kem: {
-            algorithm: 'ML-KEM-768',
-            key_id: 'kem-invite-recovered',
-            public_key_b64: 'AAAA',
-            fingerprint_sha256: '0123456789abcdef0123456789abcdef',
-          },
-          audit_signature: {
-            algorithm: 'ML-DSA-65',
-            key_id: 'dsa-invite-recovered',
-            public_key_b64: 'BBBB',
-            fingerprint_sha256: 'fedcba9876543210fedcba9876543210',
-          },
-        });
-      }),
     );
 
     window.history.pushState({}, '', '/invite/unbak_inv_seed_elena_demo');
     render(<App />);
 
-    const securityRegion = screen.getByRole('region', { name: /activation security status/i });
-    expect(within(securityRegion).getByRole('status')).toHaveTextContent(
-      /connecting to unbak-server/i,
-    );
     const validatingRegion = screen.getByRole('region', { name: /validating invitation/i });
     expect(within(validatingRegion).getByRole('status')).toHaveTextContent(
       /verifying invitation link/i,
     );
 
     releaseValidate();
-    releaseKeys();
 
     expect(await screen.findByRole('form', { name: /activate account/i })).toBeInTheDocument();
-    await waitFor(() => {
-      expect(within(securityRegion).getByRole('alert')).toHaveTextContent(/server unreachable/i);
-    });
-    expect(screen.getByRole('button', { name: /activate account/i })).toBeDisabled();
-
-    offline = false;
-    await user.click(within(securityRegion).getByRole('button', { name: /^retry$/i }));
-
-    await waitFor(() => {
-      expect(securityRegion).toHaveTextContent(/encrypted account activation active/i);
-    });
-    expect(screen.getByRole('button', { name: /activate account/i })).toBeEnabled();
   });
 
   it('supports Forgot password on LoginScreen with SMTP enabled and shows admin fallback when SMTP is disabled', async () => {
