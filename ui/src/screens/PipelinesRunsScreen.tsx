@@ -62,7 +62,7 @@ import {
 } from '../components/PipelineRunSparkline';
 import { PipelineSyncStatusPanel } from '../components/PipelineSyncStatusPanel';
 import { DetailPopover } from '../components/DetailPopover';
-import { WorkspaceHealthStrip } from '../components/WorkspaceHealthStrip';
+import { type HealthQueryState, WorkspaceHealthStrip } from '../components/WorkspaceHealthStrip';
 import { RunTimelinePanel } from '../components/RunTimelinePanel';
 import { WorkerOfflineBanner } from '../components/WorkerFleetStatus';
 import { VirtualizedList } from '../components/VirtualizedList';
@@ -415,6 +415,18 @@ export function PipelinesRunsScreen({
     const validIds = new Set(workspaceTags.map((t) => t.id));
     return selectedTagIds.filter((id) => validIds.has(id));
   }, [pipelineTagsQuery.isSuccess, selectedTagIds, workspaceTags]);
+  const sinksQuery = useSinks({ enabled: canReadCatalog });
+  const sinks = useMemo(() => sinksQuery.data ?? [], [sinksQuery.data]);
+  const connectionsQuery = useConnections({ enabled: canReadCatalog });
+  const connections = useMemo(() => connectionsQuery.data ?? [], [connectionsQuery.data]);
+  const effectiveConnectionFilter = useMemo(() => {
+    if (!connectionsQuery.isSuccess || !connectionFilter) return connectionFilter;
+    return connections.some((conn) => conn.id === connectionFilter) ? connectionFilter : '';
+  }, [connectionsQuery.isSuccess, connectionFilter, connections]);
+  const effectiveSinkFilter = useMemo(() => {
+    if (!sinksQuery.isSuccess || !sinkFilter) return sinkFilter;
+    return sinks.some((sink) => sink.id === sinkFilter) ? sinkFilter : '';
+  }, [sinksQuery.isSuccess, sinkFilter, sinks]);
   const tagUsageCounts = useMemo(() => computePipelineTagUsageCounts(pipelines), [pipelines]);
   const filteredPipelinesQuery = usePipelines({
     enabled: canReadCatalog,
@@ -422,17 +434,22 @@ export function PipelinesRunsScreen({
     schedule_status: pipelineScheduleFilter || undefined,
     tag_ids: effectiveSelectedTagIds.length > 0 ? effectiveSelectedTagIds : undefined,
     health_status: healthStatusFilter || undefined,
-    connection_id: connectionFilter || undefined,
-    sink_id: sinkFilter || undefined,
+    connection_id: effectiveConnectionFilter || undefined,
+    sink_id: effectiveSinkFilter || undefined,
   });
   const healthSummaryQuery = useWorkspacePipelineHealthSummary({
     enabled: canReadCatalog,
     q: debouncedPipelineSearch || undefined,
     schedule_status: pipelineScheduleFilter || undefined,
     tag_ids: effectiveSelectedTagIds.length > 0 ? effectiveSelectedTagIds : undefined,
-    connection_id: connectionFilter || undefined,
-    sink_id: sinkFilter || undefined,
+    connection_id: effectiveConnectionFilter || undefined,
+    sink_id: effectiveSinkFilter || undefined,
   });
+  const healthQueryState: HealthQueryState = healthSummaryQuery.isError
+    ? 'error'
+    : healthSummaryQuery.isLoading || !healthSummaryQuery.data
+      ? 'loading'
+      : 'ready';
   const healthByPipelineId = useMemo(
     () =>
       new Map((healthSummaryQuery.data?.pipelines ?? []).map((item) => [item.pipeline_id, item])),
@@ -446,8 +463,8 @@ export function PipelinesRunsScreen({
     trimmedPipelineSearch ||
     pipelineScheduleFilter ||
     healthStatusFilter ||
-    connectionFilter ||
-    sinkFilter ||
+    effectiveConnectionFilter ||
+    effectiveSinkFilter ||
     effectiveSelectedTagIds.length > 0,
   );
   const handleClearPipelineFilters = () => {
@@ -499,8 +516,6 @@ export function PipelinesRunsScreen({
 
   const policiesQuery = usePolicies(canReadCatalog);
   const policies = policiesQuery.data ?? [];
-  const sinks = useSinks({ enabled: canReadCatalog }).data ?? [];
-  const connections = useConnections({ enabled: canReadCatalog }).data ?? [];
   const dryRun = useDryRunPipeline();
   const startRun = useStartRun();
   const clearPipeline = useClearPipeline();
@@ -1152,9 +1167,12 @@ export function PipelinesRunsScreen({
 
               <WorkspaceHealthStrip
                 counts={healthSummaryQuery.data?.counts}
+                queryState={healthQueryState}
+                error={healthSummaryQuery.error}
+                isFetching={healthSummaryQuery.isFetching}
+                onRetry={() => void healthSummaryQuery.refetch()}
                 activeStatus={healthStatusFilter}
                 onSelectStatus={setHealthStatusFilter}
-                isLoading={healthSummaryQuery.isLoading}
               />
 
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1177,7 +1195,7 @@ export function PipelinesRunsScreen({
                   <Select
                     aria-label="Filter pipelines by source connection"
                     data-testid="pipeline-connection-filter"
-                    value={connectionFilter}
+                    value={effectiveConnectionFilter}
                     onChange={(e) => setConnectionFilter(e.target.value)}
                     className="rounded-full px-3 py-1.5 text-xs"
                   >
@@ -1191,7 +1209,7 @@ export function PipelinesRunsScreen({
                   <Select
                     aria-label="Filter pipelines by destination sink"
                     data-testid="pipeline-sink-filter"
-                    value={sinkFilter}
+                    value={effectiveSinkFilter}
                     onChange={(e) => setSinkFilter(e.target.value)}
                     className="rounded-full px-3 py-1.5 text-xs"
                   >
@@ -1433,7 +1451,7 @@ export function PipelinesRunsScreen({
               <EmptyState
                 icon={Search}
                 title="No matching pipelines"
-                description="No pipelines match the current search text, schedule status, or tag filters."
+                description="No pipelines match the current health status, source connection, destination sink, schedule status, search text, or tag filters."
                 action={{
                   label: 'Clear Filters',
                   onClick: () => {
@@ -1763,6 +1781,7 @@ export function PipelinesRunsScreen({
                                     pipelineId={pipe.id}
                                     pipelineName={pipe.name}
                                     healthItem={healthItem}
+                                    queryState={healthQueryState}
                                     isExpanded={isStatusExpanded}
                                     controlsId={statusPanelId}
                                     onOpenHistory={() => togglePipelineStatusPanel(pipe.id)}
