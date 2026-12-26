@@ -20,12 +20,12 @@ use std::time::Instant;
 use arrow_array::{Date32Array, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use unbak_core::{ColumnMeta, TableId, TableMeta, Transform};
-use unbak_deid::DeidTransform;
+use unbak_deid::{CategoricalProfiler, DeidTransform};
 use unbak_keys::{EnvelopeKeyProvider, FileKekProvider};
 use unbak_policy::{
-    ClassificationLabel, ColumnPolicy, ColumnRule, EntityBinding, EntityType, EnvironmentTag,
-    FakeKind, GeneralizeMode, NoMatchFallback, ParseErrorFallback, PathMaskRule, PolicyCompiler,
-    PolicySpec, PolicyState, RegexMaskRule, RowPredicate, RowRule, TablePolicy,
+    ClassificationLabel, ColumnPolicy, ColumnRule, CustomCategoryValue, EntityBinding, EntityType,
+    EnvironmentTag, FakeKind, GeneralizeMode, NoMatchFallback, ParseErrorFallback, PathMaskRule,
+    PolicyCompiler, PolicySpec, PolicyState, RegexMaskRule, RowPredicate, RowRule, TablePolicy,
 };
 use unbak_types::{LogicalType, NativeType};
 
@@ -1770,6 +1770,293 @@ fn bench_scenario(label: &str, transform: &DeidTransform, batch: &RecordBatch) {
     );
 }
 
+fn bench_profiler_scenario(label: &str, batch: &RecordBatch, max_categories: usize) {
+    let col = batch.column(1);
+    for _ in 0..WARMUP_ITERS {
+        let mut profiler = CategoricalProfiler::new(max_categories);
+        profiler
+            .observe_array("category", col.as_ref())
+            .expect("warmup observe");
+        black_box(profiler.finish());
+    }
+
+    let mut iter_secs = Vec::with_capacity(BENCH_ITERS);
+    for _ in 0..BENCH_ITERS {
+        let start = Instant::now();
+        let mut profiler = CategoricalProfiler::new(max_categories);
+        profiler
+            .observe_array("category", col.as_ref())
+            .expect("bench observe");
+        black_box(profiler.finish());
+        iter_secs.push(start.elapsed().as_secs_f64());
+    }
+    let total_secs: f64 = iter_secs.iter().sum();
+    iter_secs.sort_by(f64::total_cmp);
+    let median_secs = iter_secs[iter_secs.len() / 2];
+    let rows = batch.num_rows() as f64;
+    let total_rows = (batch.num_rows() * BENCH_ITERS) as f64;
+    let median_batch_ms = median_secs * 1000.0;
+    let avg_batch_ms = (total_secs * 1000.0) / BENCH_ITERS as f64;
+    let rows_per_sec = rows / median_secs;
+    let us_per_row = (total_secs * 1_000_000.0) / total_rows;
+    println!(
+        "{label:<44} median_batch_ms={median_batch_ms:>7.3}  avg_batch_ms={avg_batch_ms:>7.3}  us_per_row={us_per_row:>6.2}  throughput_rows_per_sec={rows_per_sec:>10.1}"
+    );
+}
+
+fn build_categorical_batch(rows: usize, distinct_categories: usize) -> (TableMeta, RecordBatch) {
+    let table_id = TableId::new("dbo", "categorical_bench");
+    let meta = TableMeta {
+        id: table_id,
+        columns: vec![
+            col_meta(0, "id", LogicalType::Int64, false),
+            col_meta(1, "category", LogicalType::Utf8, true),
+        ],
+        primary_key: vec!["id".to_owned()],
+        foreign_keys: vec![],
+        estimated_rows: Some(rows as u64),
+        estimated_bytes: None,
+    };
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("category", DataType::Utf8, true),
+    ]));
+    let ids: Vec<i64> = (0..rows).map(|i| i64::try_from(i).expect("i64")).collect();
+    let vals: Vec<Option<String>> = (0..rows)
+        .map(|i| {
+            if i % 50 == 0 {
+                None
+            } else {
+                Some(format!("category_value_{:04}", i % distinct_categories))
+            }
+        })
+        .collect();
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from(ids)),
+            Arc::new(StringArray::from(vals)),
+        ],
+    )
+    .expect("categorical batch");
+    (meta, batch)
+}
+
+async fn build_unkeyed_categorical_transform(
+    meta: &TableMeta,
+    keys: &EnvelopeKeyProvider,
+    max_categories: usize,
+) -> DeidTransform {
+    let policy = PolicySpec {
+        subsetting: None,
+        id: "pol-bench-categorical".to_owned(),
+        version: 1,
+        state: PolicyState::Approved,
+        environment: EnvironmentTag::LowerEnv,
+        tables: vec![TablePolicy {
+            mode: unbak_policy::TableMode::DeIdentify,
+            table: meta.id.clone(),
+            columns: vec![
+                ColumnPolicy::new("id", ColumnRule::Keep),
+                ColumnPolicy::new(
+                    "category",
+                    ColumnRule::Categorical {
+                        consistent: false,
+                        key_ref: None,
+                        max_categories: Some(max_categories),
+                    },
+                ),
+            ],
+            row_rules: vec![],
+            entity_binding: None,
+            extra_entity_keys: BTreeMap::new(),
+        }],
+    };
+    let classifications = BTreeMap::from([
+        ("id".to_owned(), ClassificationLabel::Public),
+        ("category".to_owned(), ClassificationLabel::PhiQuasi),
+    ]);
+    let plan = PolicyCompiler::compile(&policy, meta, &classifications).expect("compile");
+    DeidTransform::from_plan(plan, keys)
+        .await
+        .expect("from_plan")
+}
+
+async fn build_unkeyed_custom_categorical_transform(
+    meta: &TableMeta,
+    keys: &EnvelopeKeyProvider,
+    num_categories: usize,
+) -> DeidTransform {
+    let values: Vec<CustomCategoryValue> = (0..num_categories)
+        .map(|i| CustomCategoryValue {
+            value: format!("custom_tier_{i:04}"),
+            weight: Some(u32::try_from((i % 10) + 1).expect("u32")),
+        })
+        .collect();
+    let policy = PolicySpec {
+        subsetting: None,
+        id: "pol-bench-custom-categorical".to_owned(),
+        version: 1,
+        state: PolicyState::Approved,
+        environment: EnvironmentTag::LowerEnv,
+        tables: vec![TablePolicy {
+            mode: unbak_policy::TableMode::DeIdentify,
+            table: meta.id.clone(),
+            columns: vec![
+                ColumnPolicy::new("id", ColumnRule::Keep),
+                ColumnPolicy::new(
+                    "category",
+                    ColumnRule::CustomCategorical {
+                        values,
+                        consistent: false,
+                        key_ref: None,
+                    },
+                ),
+            ],
+            row_rules: vec![],
+            entity_binding: None,
+            extra_entity_keys: BTreeMap::new(),
+        }],
+    };
+    let classifications = BTreeMap::from([
+        ("id".to_owned(), ClassificationLabel::Public),
+        ("category".to_owned(), ClassificationLabel::PhiQuasi),
+    ]);
+    let plan = PolicyCompiler::compile(&policy, meta, &classifications).expect("compile");
+    DeidTransform::from_plan(plan, keys)
+        .await
+        .expect("from_plan")
+}
+
+async fn build_json_custom_categorical_leaf_transform(
+    keys: &EnvelopeKeyProvider,
+    rows: usize,
+) -> (DeidTransform, RecordBatch) {
+    let table_id = TableId::new("dbo", "json_custom_cat_bench");
+    let meta = TableMeta {
+        id: table_id.clone(),
+        columns: vec![
+            col_meta(0, "id", LogicalType::Int64, false),
+            col_meta(1, "payload", LogicalType::Utf8, false),
+        ],
+        primary_key: vec!["id".to_owned()],
+        foreign_keys: vec![],
+        estimated_rows: Some(rows as u64),
+        estimated_bytes: None,
+    };
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("payload", DataType::Utf8, false),
+    ]));
+    let ids: Vec<i64> = (0..rows).map(|i| i64::try_from(i).expect("i64")).collect();
+    let payloads: Vec<String> = (0..rows)
+        .map(|i| format!(r#"{{"a":"v{i}","b":"w{i}","c":"x{i}","d":"y{i}"}}"#,))
+        .collect();
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from(ids)),
+            Arc::new(StringArray::from(payloads)),
+        ],
+    )
+    .expect("json custom cat batch");
+
+    let values: Vec<CustomCategoryValue> = (0..32)
+        .map(|i| CustomCategoryValue {
+            value: format!("leaf_cat_{i:02}"),
+            weight: Some(u32::try_from((i % 5) + 1).expect("u32")),
+        })
+        .collect();
+    let leaf_rule = ColumnRule::CustomCategorical {
+        values,
+        consistent: false,
+        key_ref: None,
+    };
+    let policy = PolicySpec {
+        subsetting: None,
+        id: "pol-bench-json-custom-cat".to_owned(),
+        version: 1,
+        state: PolicyState::Approved,
+        environment: EnvironmentTag::LowerEnv,
+        tables: vec![TablePolicy {
+            mode: unbak_policy::TableMode::DeIdentify,
+            table: table_id,
+            columns: vec![
+                ColumnPolicy::new("id", ColumnRule::Keep),
+                ColumnPolicy::new(
+                    "payload",
+                    ColumnRule::JsonMask {
+                        path_rules: vec![
+                            PathMaskRule {
+                                path: "$.a".to_owned(),
+                                rule: Box::new(leaf_rule.clone()),
+                            },
+                            PathMaskRule {
+                                path: "$.b".to_owned(),
+                                rule: Box::new(leaf_rule.clone()),
+                            },
+                            PathMaskRule {
+                                path: "$.c".to_owned(),
+                                rule: Box::new(leaf_rule.clone()),
+                            },
+                            PathMaskRule {
+                                path: "$.d".to_owned(),
+                                rule: Box::new(leaf_rule),
+                            },
+                        ],
+                        on_parse_error: ParseErrorFallback::FailRun,
+                    },
+                ),
+            ],
+            row_rules: vec![],
+            entity_binding: None,
+            extra_entity_keys: BTreeMap::new(),
+        }],
+    };
+    let classifications = BTreeMap::from([
+        ("id".to_owned(), ClassificationLabel::Public),
+        ("payload".to_owned(), ClassificationLabel::PhiQuasi),
+    ]);
+    let plan = PolicyCompiler::compile(&policy, &meta, &classifications).expect("compile");
+    let transform = DeidTransform::from_plan(plan, keys)
+        .await
+        .expect("from_plan");
+    (transform, batch)
+}
+
+async fn run_categorical_benches(keys: &EnvelopeKeyProvider) {
+    let (meta_cat64, batch_cat64) = build_categorical_batch(ROWS_PER_BATCH, 64);
+    let mut t_cat = build_unkeyed_categorical_transform(&meta_cat64, keys, 128).await;
+    t_cat.profile_batch(&batch_cat64).expect("profile");
+    t_cat.finalize_categorical_profiles();
+    bench_scenario("categorical_unkeyed_64cats", &t_cat, &batch_cat64);
+
+    let t_cc_256 = build_unkeyed_custom_categorical_transform(&meta_cat64, keys, 256).await;
+    bench_scenario(
+        "custom_categorical_unkeyed_256cats",
+        &t_cc_256,
+        &batch_cat64,
+    );
+
+    let t_cc_1024 = build_unkeyed_custom_categorical_transform(&meta_cat64, keys, 1_024).await;
+    bench_scenario(
+        "custom_categorical_unkeyed_1024cats",
+        &t_cc_1024,
+        &batch_cat64,
+    );
+
+    let (t_json_cc, batch_json_cc) =
+        build_json_custom_categorical_leaf_transform(keys, SEMI_STRUCTURED_ROWS_PER_BATCH).await;
+    bench_scenario(
+        "json_custom_categorical_unkeyed_4leaves",
+        &t_json_cc,
+        &batch_json_cc,
+    );
+
+    let (_meta_prof, batch_prof) = build_categorical_batch(ROWS_PER_BATCH, 1_024);
+    bench_profiler_scenario("categorical_profile_pass1_1024cats", &batch_prof, 2_048);
+}
+
 fn main() {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1981,5 +2268,8 @@ fn main() {
 
         // 9. Multi-rule (1, 8, 32, 64) nested ~50-node JSON and XML path-trie benchmarks (4,096 rows).
         run_multi_rule_semi_structured_benches(&keys).await;
+
+        // 10. Unkeyed categorical, custom_categorical, JSON leaf custom_categorical, and Pass 1 profiling.
+        run_categorical_benches(&keys).await;
     });
 }

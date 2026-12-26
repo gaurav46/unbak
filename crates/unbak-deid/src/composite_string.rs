@@ -14,6 +14,7 @@ use arrow_schema::DataType;
 use unbak_core::Sensitive;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
+use crate::categorical::CategoricalCsprngStream;
 use crate::character_scramble::ScrambleScratch;
 #[cfg(test)]
 use crate::date_shift::DateShiftLookupStats;
@@ -33,6 +34,7 @@ use crate::tokenize::FpeScratch;
 pub(crate) struct SemiStructuredScratch {
     pub(crate) fpe: FpeScratch,
     pub(crate) scramble: ScrambleScratch,
+    pub(crate) categorical_rng: CategoricalCsprngStream,
     pub(crate) out_buf: String,
     pub(crate) serialize_buf: String,
     pub(crate) path_automaton: PathAutomatonScratch,

@@ -21,8 +21,8 @@ use unbak_types::LogicalType;
 use zeroize::Zeroizing;
 
 use crate::categorical::{
-    CategoricalProfile, CategoricalProfiler, WeightedCategoryTable, categorical_array_with_profile,
-    custom_categorical_array_with_table,
+    CategoricalCsprngStream, CategoricalProfile, CategoricalProfiler, WeightedCategoryTable,
+    categorical_array_with_profile, custom_categorical_array_with_table,
 };
 use crate::character_scramble::character_scramble_array;
 use crate::composite_string::CompositeStringExecCtx;
@@ -62,6 +62,8 @@ struct BatchDeidStats {
     exclude_predicate_binds: usize,
     conditional_predicate_binds: usize,
     schema_binds: usize,
+    custom_categorical_runtime_compiles: usize,
+    categorical_rng_seeds: usize,
 }
 
 struct BoundSchemaCache {
@@ -125,6 +127,7 @@ struct BatchDeidContext<'a> {
     entity_keys: BTreeMap<&'a str, EntityKeyColumn<'a>>,
     date_offsets: BTreeMap<DateOffsetCacheKey<'a>, Zeroizing<Vec<i32>>>,
     linked_fake_seeds: BTreeMap<LinkedFakeSeedCacheKey<'a>, LinkedFakeSeedCache>,
+    categorical_rng: CategoricalCsprngStream,
     #[cfg(test)]
     stats: BatchDeidStats,
 }
@@ -136,6 +139,7 @@ impl<'a> BatchDeidContext<'a> {
             entity_keys: BTreeMap::new(),
             date_offsets: BTreeMap::new(),
             linked_fake_seeds: BTreeMap::new(),
+            categorical_rng: CategoricalCsprngStream::default(),
             #[cfg(test)]
             stats: BatchDeidStats::default(),
         }
@@ -156,6 +160,8 @@ pub struct DeidTransform {
     conditional_semi_structured: Vec<Option<CompiledSemiStructuredPlan>>,
     base_regex_mask: Vec<Option<CompiledRegexMaskPlan>>,
     conditional_regex_mask: Vec<Option<CompiledRegexMaskPlan>>,
+    base_custom_categorical: Vec<Option<WeightedCategoryTable>>,
+    conditional_custom_categorical: Vec<Option<WeightedCategoryTable>>,
     conditional_rules_by_column: Vec<Vec<usize>>,
     bound_schema: RwLock<Option<Arc<BoundSchemaCache>>>,
     bound_excludes: RwLock<Option<Arc<BoundPredicateCache>>>,
@@ -195,10 +201,12 @@ impl DeidTransform {
             let secret = key_provider.get_key(key_ref).await?;
             keys.insert(key_ref.clone(), secret);
         }
+        let table_name = plan.table.to_string();
         let mut output_col_indices: HashMap<&str, usize> =
             HashMap::with_capacity(plan.output_columns.len());
         let mut base_semi_structured = Vec::with_capacity(plan.output_columns.len());
         let mut base_regex_mask = Vec::with_capacity(plan.output_columns.len());
+        let mut base_custom_categorical = Vec::with_capacity(plan.output_columns.len());
         let mut categorical_profilers = BTreeMap::new();
         for (col_idx, col_plan) in plan.output_columns.iter().enumerate() {
             output_col_indices
@@ -214,6 +222,9 @@ impl DeidTransform {
             let compiled_regex =
                 compile_regex_mask_for_rule(&col_plan.name, &col_plan.rule, ent, &keys)?;
             base_regex_mask.push(compiled_regex);
+            let compiled_custom_cat =
+                compile_custom_categorical_for_rule(&table_name, &col_plan.name, &col_plan.rule)?;
+            base_custom_categorical.push(compiled_custom_cat);
             if let ColumnRule::Categorical { max_categories, .. } = &col_plan.rule {
                 let cap = max_categories.unwrap_or(DEFAULT_MAX_CATEGORICAL_DISTINCT);
                 categorical_profilers
@@ -226,6 +237,7 @@ impl DeidTransform {
             vec![Vec::new(); plan.output_columns.len()];
         let mut conditional_semi_structured = Vec::with_capacity(plan.conditional_rules.len());
         let mut conditional_regex_mask = Vec::with_capacity(plan.conditional_rules.len());
+        let mut conditional_custom_categorical = Vec::with_capacity(plan.conditional_rules.len());
         for (cond_idx, cond) in plan.conditional_rules.iter().enumerate() {
             let base_ent = output_col_indices
                 .get(cond.column.as_str())
@@ -247,6 +259,9 @@ impl DeidTransform {
             conditional_semi_structured.push(compiled);
             let compiled_regex = compile_regex_mask_for_rule(&cond.column, &cond.rule, ent, &keys)?;
             conditional_regex_mask.push(compiled_regex);
+            let compiled_custom_cat =
+                compile_custom_categorical_for_rule(&table_name, &cond.column, &cond.rule)?;
+            conditional_custom_categorical.push(compiled_custom_cat);
             if let ColumnRule::Categorical { max_categories, .. } = &cond.rule {
                 let cap = max_categories.unwrap_or(DEFAULT_MAX_CATEGORICAL_DISTINCT);
                 categorical_profilers
@@ -263,6 +278,8 @@ impl DeidTransform {
             conditional_semi_structured,
             base_regex_mask,
             conditional_regex_mask,
+            base_custom_categorical,
+            conditional_custom_categorical,
             conditional_rules_by_column,
             bound_schema: RwLock::new(None),
             bound_excludes: RwLock::new(None),
@@ -503,6 +520,7 @@ impl DeidTransform {
             .map_err(|err| DeidError::arrow("build_output_batch", &err))?;
         #[cfg(test)]
         if let Some(slot) = stats_out {
+            ctx.stats.categorical_rng_seeds = ctx.categorical_rng.seed_count();
             *slot = ctx.stats;
         }
         Ok(out)
@@ -528,6 +546,9 @@ impl DeidTransform {
                 self.conditional_regex_mask
                     .get(cond_idx)
                     .and_then(Option::as_ref),
+                self.conditional_custom_categorical
+                    .get(cond_idx)
+                    .and_then(Option::as_ref),
                 cond.entity_type.as_ref().or(col_plan.entity_type.as_ref()),
                 cond.entity_key_column
                     .as_deref()
@@ -544,6 +565,9 @@ impl DeidTransform {
                     .get(col_idx)
                     .and_then(Option::as_ref),
                 self.base_regex_mask.get(col_idx).and_then(Option::as_ref),
+                self.base_custom_categorical
+                    .get(col_idx)
+                    .and_then(Option::as_ref),
                 col_plan.entity_type.as_ref(),
                 col_plan.entity_key_column.as_deref(),
                 row_indices,
@@ -925,6 +949,7 @@ impl DeidTransform {
         rule: &'a ColumnRule,
         compiled_semi: Option<&'a CompiledSemiStructuredPlan>,
         compiled_regex: Option<&'a CompiledRegexMaskPlan>,
+        compiled_custom_categorical: Option<&'a WeightedCategoryTable>,
         entity_type: Option<&'a EntityType>,
         entity_key_column: Option<&'a str>,
         row_indices: Option<&[usize]>,
@@ -1184,6 +1209,7 @@ impl DeidTransform {
                         entity_keys,
                         row_indices,
                         key,
+                        &mut ctx.categorical_rng,
                     )
                 } else {
                     let cap = max_categories.unwrap_or(DEFAULT_MAX_CATEGORICAL_DISTINCT);
@@ -1198,6 +1224,7 @@ impl DeidTransform {
                         entity_keys,
                         row_indices,
                         key,
+                        &mut ctx.categorical_rng,
                     )
                 }
             }
@@ -1206,11 +1233,6 @@ impl DeidTransform {
                 consistent,
                 key_ref,
             } => {
-                let table = WeightedCategoryTable::from_entries(
-                    &self.plan.table.to_string(),
-                    &col_plan.name,
-                    values,
-                )?;
                 let key = if *consistent {
                     let kr = key_ref.as_deref().unwrap_or("");
                     Some(self.lookup_key(kr)?)
@@ -1229,15 +1251,38 @@ impl DeidTransform {
                 } else {
                     None
                 };
-                custom_categorical_array_with_table(
-                    &col_plan.name,
-                    src_arr.as_ref(),
-                    &table,
-                    ent,
-                    entity_keys,
-                    row_indices,
-                    key,
-                )
+                if let Some(table) = compiled_custom_categorical {
+                    custom_categorical_array_with_table(
+                        &col_plan.name,
+                        src_arr.as_ref(),
+                        table,
+                        ent,
+                        entity_keys,
+                        row_indices,
+                        key,
+                        &mut ctx.categorical_rng,
+                    )
+                } else {
+                    #[cfg(test)]
+                    {
+                        ctx.stats.custom_categorical_runtime_compiles += 1;
+                    }
+                    let table = WeightedCategoryTable::from_entries(
+                        &self.plan.table.to_string(),
+                        &col_plan.name,
+                        values,
+                    )?;
+                    custom_categorical_array_with_table(
+                        &col_plan.name,
+                        src_arr.as_ref(),
+                        &table,
+                        ent,
+                        entity_keys,
+                        row_indices,
+                        key,
+                        &mut ctx.categorical_rng,
+                    )
+                }
             }
         }
     }
@@ -1381,6 +1426,19 @@ fn compile_regex_mask_for_rule(
     match rule {
         ColumnRule::RegexMask { regex_rules, .. } => {
             CompiledRegexMaskPlan::compile(column, regex_rules, entity_type, keys).map(Some)
+        }
+        _ => Ok(None),
+    }
+}
+
+fn compile_custom_categorical_for_rule(
+    table_name: &str,
+    column: &str,
+    rule: &ColumnRule,
+) -> Result<Option<WeightedCategoryTable>> {
+    match rule {
+        ColumnRule::CustomCategorical { values, .. } => {
+            WeightedCategoryTable::from_entries(table_name, column, values).map(Some)
         }
         _ => Ok(None),
     }
@@ -4170,5 +4228,222 @@ mod tests {
             xform.apply_inner(&unshadowed_batch),
             Err(DeidError::ParseError { ref column, .. }) if column == "val"
         ));
+    }
+
+    #[tokio::test]
+    async fn custom_categorical_precompiled_once_for_base_and_conditional_and_fails_fast_on_invalid()
+     {
+        use unbak_policy::CustomCategoryValue;
+
+        let keys = test_keys().await;
+        let meta = make_multi_override_meta("custom_cat_precompile");
+        let base_values = vec![
+            CustomCategoryValue {
+                value: "Gold".to_owned(),
+                weight: Some(7),
+            },
+            CustomCategoryValue {
+                value: "Silver".to_owned(),
+                weight: Some(3),
+            },
+        ];
+        let override_values = vec![
+            CustomCategoryValue {
+                value: "VIP-A".to_owned(),
+                weight: Some(5),
+            },
+            CustomCategoryValue {
+                value: "VIP-B".to_owned(),
+                weight: Some(5),
+            },
+        ];
+        let row_rules = vec![RowRule::ConditionalColumn {
+            when: RowPredicate::parse("bucket = 1").expect("pred"),
+            column: "val".to_owned(),
+            rule: ColumnRule::CustomCategorical {
+                values: override_values,
+                consistent: false,
+                key_ref: None,
+            },
+        }];
+        let cols = vec![
+            ColumnPolicy::new("patient_id", ColumnRule::Drop),
+            ColumnPolicy::new("bucket", ColumnRule::Keep),
+            ColumnPolicy::new(
+                "val",
+                ColumnRule::CustomCategorical {
+                    values: base_values,
+                    consistent: false,
+                    key_ref: None,
+                },
+            ),
+            ColumnPolicy::new("visit_date", ColumnRule::Keep),
+        ];
+        let xform = compile_multi_override_transform(&meta, cols, row_rules, &keys).await;
+
+        assert!(xform.base_custom_categorical[1].is_some());
+        assert!(xform.conditional_custom_categorical[0].is_some());
+
+        let batch = make_multi_override_batch(64);
+        for _ in 0..3 {
+            let (out, stats) = xform.apply_inner_with_stats(&batch).expect("apply");
+            assert_eq!(stats.custom_categorical_runtime_compiles, 0);
+            assert_eq!(stats.categorical_rng_seeds, 1);
+            let out_val = out
+                .column(1)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("val");
+            let buckets = out
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("bucket");
+            for i in 0..out.num_rows() {
+                if !out_val.is_null(i) {
+                    if !buckets.is_null(i) && buckets.value(i) == 1 {
+                        assert!(matches!(out_val.value(i), "VIP-A" | "VIP-B"));
+                    } else {
+                        assert!(matches!(out_val.value(i), "Gold" | "Silver"));
+                    }
+                }
+            }
+        }
+
+        // Invalid CustomCategorical entries in a CompiledTablePlan must fail fast during from_plan.
+        let mut invalid_plan = xform.plan().clone();
+        invalid_plan.output_columns[1].rule = ColumnRule::CustomCategorical {
+            values: vec![CustomCategoryValue {
+                value: "Broken".to_owned(),
+                weight: Some(0),
+            }],
+            consistent: false,
+            key_ref: None,
+        };
+        let err = DeidTransform::from_plan(invalid_plan, &keys)
+            .await
+            .expect_err("invalid CustomCategorical must fail fast in from_plan");
+        assert!(matches!(err, DeidError::Policy(_)));
+    }
+
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn unkeyed_categorical_and_custom_categorical_share_single_batch_csprng_seed() {
+        use unbak_policy::CustomCategoryValue;
+
+        let keys = test_keys().await;
+        let table_id = TableId::new("dbo", "cat_batch_rng_reuse");
+        let meta = TableMeta {
+            id: table_id.clone(),
+            columns: vec![
+                col_meta(0, "id", LogicalType::Int64, false),
+                col_meta(1, "cat_col", LogicalType::Utf8, true),
+                col_meta(2, "custom_col", LogicalType::Utf8, true),
+            ],
+            primary_key: vec!["id".to_owned()],
+            foreign_keys: vec![],
+            estimated_rows: None,
+            estimated_bytes: None,
+        };
+        let policy = PolicySpec {
+            subsetting: None,
+            id: "pol-cat-rng-reuse".to_owned(),
+            version: 1,
+            state: PolicyState::Approved,
+            environment: EnvironmentTag::LowerEnv,
+            tables: vec![TablePolicy {
+                mode: TableMode::DeIdentify,
+                table: table_id,
+                columns: vec![
+                    ColumnPolicy::new("id", ColumnRule::Keep),
+                    ColumnPolicy::new(
+                        "cat_col",
+                        ColumnRule::Categorical {
+                            consistent: false,
+                            key_ref: None,
+                            max_categories: Some(16),
+                        },
+                    ),
+                    ColumnPolicy::new(
+                        "custom_col",
+                        ColumnRule::CustomCategorical {
+                            values: vec![
+                                CustomCategoryValue {
+                                    value: "X".to_owned(),
+                                    weight: Some(2),
+                                },
+                                CustomCategoryValue {
+                                    value: "Y".to_owned(),
+                                    weight: Some(3),
+                                },
+                            ],
+                            consistent: false,
+                            key_ref: None,
+                        },
+                    ),
+                ],
+                row_rules: vec![],
+                entity_binding: None,
+                extra_entity_keys: BTreeMap::new(),
+            }],
+        };
+        let classifications = BTreeMap::from([
+            ("id".to_owned(), ClassificationLabel::Public),
+            ("cat_col".to_owned(), ClassificationLabel::PhiQuasi),
+            ("custom_col".to_owned(), ClassificationLabel::PhiQuasi),
+        ]);
+        let plan = PolicyCompiler::compile(&policy, &meta, &classifications).expect("compile");
+        let mut xform = DeidTransform::from_plan(plan, &keys)
+            .await
+            .expect("from_plan");
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("cat_col", DataType::Utf8, true),
+            Field::new("custom_col", DataType::Utf8, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from((0..128_i64).collect::<Vec<_>>())),
+                Arc::new(StringArray::from(
+                    (0..128)
+                        .map(|i| Some(if i % 2 == 0 { "A" } else { "B" }))
+                        .collect::<Vec<_>>(),
+                )),
+                Arc::new(StringArray::from(
+                    (0..128).map(|_| Some("orig")).collect::<Vec<_>>(),
+                )),
+            ],
+        )
+        .expect("batch");
+
+        xform.profile_batch(&batch).expect("profile");
+        xform.finalize_categorical_profiles();
+        let (_out, stats) = xform.apply_inner_with_stats(&batch).expect("apply");
+        assert_eq!(stats.custom_categorical_runtime_compiles, 0);
+        assert_eq!(
+            stats.categorical_rng_seeds, 1,
+            "categorical and custom_categorical columns in the same batch must share one OS RNG seed"
+        );
+
+        // Single-weight CustomCategorical (total_weight == 1) must skip OS RNG seeding.
+        let mut single_weight_plan = xform.plan().clone();
+        single_weight_plan.output_columns[1].rule = ColumnRule::Keep;
+        single_weight_plan.output_columns[2].rule = ColumnRule::CustomCategorical {
+            values: vec![CustomCategoryValue {
+                value: "ONLY".to_owned(),
+                weight: Some(1),
+            }],
+            consistent: false,
+            key_ref: None,
+        };
+        let single_xform = DeidTransform::from_plan(single_weight_plan, &keys)
+            .await
+            .expect("single weight from_plan");
+        let (_out, single_stats) = single_xform
+            .apply_inner_with_stats(&batch)
+            .expect("apply single weight");
+        assert_eq!(single_stats.categorical_rng_seeds, 0);
     }
 }
