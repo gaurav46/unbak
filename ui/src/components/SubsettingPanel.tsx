@@ -364,9 +364,7 @@ function SubsetVolumeTable({
   const totalHeight = rowVirtualizer.getTotalSize();
   const paddingTop = virtualRows.length > 0 ? virtualRows[0]!.start : 0;
   const paddingBottom =
-    virtualRows.length > 0
-      ? Math.max(0, totalHeight - virtualRows[virtualRows.length - 1]!.end)
-      : 0;
+    virtualRows.length > 0 ? Math.max(0, totalHeight - virtualRows.at(-1)!.end) : 0;
 
   const ariaSortFor = (field: TableSortField): 'ascending' | 'descending' | 'none' => {
     if (sortField !== field) return 'none';

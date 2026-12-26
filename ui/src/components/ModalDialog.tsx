@@ -29,7 +29,7 @@ const FOCUSABLE_SELECTOR =
 const openDialogStack: symbol[] = [];
 
 function isTopmostDialog(id: symbol): boolean {
-  return openDialogStack.length > 0 && openDialogStack[openDialogStack.length - 1] === id;
+  return openDialogStack.length > 0 && openDialogStack.at(-1) === id;
 }
 
 function isElementFocusable(el: HTMLElement, boundary: HTMLElement): boolean {
@@ -231,7 +231,7 @@ export function ModalDialog({
         }
 
         const first = focusable[0]!;
-        const last = focusable[focusable.length - 1]!;
+        const last = focusable.at(-1)!;
         const active = document.activeElement;
         const activeIndex = active instanceof HTMLElement ? focusable.indexOf(active) : -1;
 
