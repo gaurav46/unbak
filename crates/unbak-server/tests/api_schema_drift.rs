@@ -3332,34 +3332,26 @@ async fn schema_changes_summary_endpoint_enforces_rbac_filters_by_connection_and
     let store = Arc::new(InMemoryStore::new());
     let app = build_router(AppState::new(store.clone()));
 
-    let admin_tok = create_and_login(
-        &app,
-        &store,
-        "sum_admin",
-        "SumAdminPass#2026!",
-        vec![Role::Admin],
-    )
-    .await;
-    let op_tok = create_and_login(
-        &app,
-        &store,
-        "sum_operator",
-        "SumOperPass#2026!",
-        vec![Role::Operator],
-    )
-    .await;
+    let admin_pw = format!("SumAdmin-{}!", Uuid::new_v4().simple());
+    let op_pw = format!("SumOper-{}!", Uuid::new_v4().simple());
+    let steward_pw = format!("SumSteward-{}!", Uuid::new_v4().simple());
+    let no_cat_pw = format!("NoCat-{}!", Uuid::new_v4().simple());
+
+    let admin_tok =
+        create_and_login(&app, &store, "sum_admin", &admin_pw, vec![Role::Admin]).await;
+    let op_tok =
+        create_and_login(&app, &store, "sum_operator", &op_pw, vec![Role::Operator]).await;
     let steward_tok = create_and_login(
         &app,
         &store,
         "sum_steward",
-        "SumStewardPass#2026!",
+        &steward_pw,
         vec![Role::DataSteward],
     )
     .await;
 
     // Create an authenticated user with no roles (hence lacking `catalog:read`) to verify 403.
-    let no_cat_tok =
-        create_and_login(&app, &store, "no_cat_user", "NoCatUserPass#2026!", vec![]).await;
+    let no_cat_tok = create_and_login(&app, &store, "no_cat_user", &no_cat_pw, vec![]).await;
 
     // 1. Unauthenticated request -> 401.
     let (status, _) = send_json(&app, Method::GET, "/api/schema-changes/summary", None, None).await;

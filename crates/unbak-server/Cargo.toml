@@ -108,4 +108,3 @@ harness = false
 [[bench]]
 name = "scheduled_pipeline_batch_latency"
 harness = false
-

@@ -655,7 +655,7 @@ export function useRealtimeRetry(): () => void {
   return actions.retryConnection;
 }
 
-/** Refresh the signed-in user profile (`/api/auth/me`) and active screen queries in place. */
+/** Refresh the signed-in user profile (`auth/me` via `apiCall`) and active screen queries in place. */
 export function useRealtimeRefresh(): () => Promise<void> {
   const actions = useContext(RealtimeActionsContext);
   if (!actions) {
