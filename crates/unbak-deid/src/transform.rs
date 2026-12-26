@@ -15,7 +15,7 @@ use arrow_select::zip::zip;
 use unbak_core::{KeyProvider, SecretBytes, Transform};
 use unbak_policy::{
     BoundPredicate, ColumnRule, CompiledColumnPlan, CompiledConditionalRule, CompiledTablePlan,
-    DEFAULT_MAX_CATEGORICAL_DISTINCT, EntityType, RowPredicate, TableMode,
+    DEFAULT_MAX_CATEGORICAL_DISTINCT, EntityType, ParsedConstant, RowPredicate, TableMode,
 };
 use unbak_types::LogicalType;
 use zeroize::Zeroizing;
@@ -26,7 +26,7 @@ use crate::categorical::{
 };
 use crate::character_scramble::character_scramble_array_with_ref;
 use crate::composite_string::CompositeStringExecCtx;
-use crate::constant::constant_array;
+use crate::constant::{constant_array, constant_array_parsed, parse_constant_for_column};
 #[cfg(test)]
 use crate::date_shift::DateShiftLookupStats;
 use crate::date_shift::{
@@ -63,6 +63,7 @@ struct BatchDeidStats {
     conditional_predicate_binds: usize,
     schema_binds: usize,
     custom_categorical_runtime_compiles: usize,
+    constant_runtime_parses: usize,
     categorical_rng_seeds: usize,
 }
 
@@ -164,6 +165,8 @@ pub struct DeidTransform {
     conditional_regex_mask: Vec<Option<CompiledRegexMaskPlan>>,
     base_custom_categorical: Vec<Option<WeightedCategoryTable>>,
     conditional_custom_categorical: Vec<Option<WeightedCategoryTable>>,
+    base_constant: Vec<Option<ParsedConstant>>,
+    conditional_constant: Vec<Option<ParsedConstant>>,
     conditional_rules_by_column: Vec<Vec<usize>>,
     bound_schema: RwLock<Option<Arc<BoundSchemaCache>>>,
     bound_excludes: RwLock<Option<Arc<BoundPredicateCache>>>,
@@ -209,6 +212,7 @@ impl DeidTransform {
         let mut base_semi_structured = Vec::with_capacity(plan.output_columns.len());
         let mut base_regex_mask = Vec::with_capacity(plan.output_columns.len());
         let mut base_custom_categorical = Vec::with_capacity(plan.output_columns.len());
+        let mut base_constant = Vec::with_capacity(plan.output_columns.len());
         let mut categorical_profilers = BTreeMap::new();
         for (col_idx, col_plan) in plan.output_columns.iter().enumerate() {
             output_col_indices
@@ -218,59 +222,49 @@ impl DeidTransform {
                 .entity_type
                 .as_ref()
                 .unwrap_or(&EntityType::Patient);
-            let compiled =
-                compile_semi_structured_for_rule(&col_plan.name, &col_plan.rule, ent, &keys)?;
-            base_semi_structured.push(compiled);
-            let compiled_regex =
-                compile_regex_mask_for_rule(&col_plan.name, &col_plan.rule, ent, &keys)?;
-            base_regex_mask.push(compiled_regex);
-            let compiled_custom_cat =
-                compile_custom_categorical_for_rule(&table_name, &col_plan.name, &col_plan.rule)?;
-            base_custom_categorical.push(compiled_custom_cat);
-            if let ColumnRule::Categorical { max_categories, .. } = &col_plan.rule {
-                let cap = max_categories.unwrap_or(DEFAULT_MAX_CATEGORICAL_DISTINCT);
-                categorical_profilers
-                    .entry(col_plan.name.clone())
-                    .or_insert_with(|| CategoricalProfiler::new(cap));
-            }
+            base_semi_structured.push(compile_semi_structured_for_rule(
+                &col_plan.name,
+                &col_plan.rule,
+                ent,
+                &keys,
+            )?);
+            base_regex_mask.push(compile_regex_mask_for_rule(
+                &col_plan.name,
+                &col_plan.rule,
+                ent,
+                &keys,
+            )?);
+            base_custom_categorical.push(compile_custom_categorical_for_rule(
+                &table_name,
+                &col_plan.name,
+                &col_plan.rule,
+            )?);
+            base_constant.push(compile_constant_for_rule(
+                &table_name,
+                &col_plan.name,
+                &col_plan.source_type,
+                &col_plan.rule,
+            )?);
+            register_categorical_profiler(
+                &mut categorical_profilers,
+                &col_plan.name,
+                &col_plan.rule,
+            );
         }
 
-        let mut conditional_rules_by_column: Vec<Vec<usize>> =
-            vec![Vec::new(); plan.output_columns.len()];
-        let mut conditional_semi_structured = Vec::with_capacity(plan.conditional_rules.len());
-        let mut conditional_regex_mask = Vec::with_capacity(plan.conditional_rules.len());
-        let mut conditional_custom_categorical = Vec::with_capacity(plan.conditional_rules.len());
-        for (cond_idx, cond) in plan.conditional_rules.iter().enumerate() {
-            let base_ent = output_col_indices
-                .get(cond.column.as_str())
-                .copied()
-                .and_then(|col_idx| {
-                    if let Some(rules) = conditional_rules_by_column.get_mut(col_idx) {
-                        rules.push(cond_idx);
-                    }
-                    plan.output_columns
-                        .get(col_idx)
-                        .and_then(|c| c.entity_type.as_ref())
-                });
-            let ent = cond
-                .entity_type
-                .as_ref()
-                .or(base_ent)
-                .unwrap_or(&EntityType::Patient);
-            let compiled = compile_semi_structured_for_rule(&cond.column, &cond.rule, ent, &keys)?;
-            conditional_semi_structured.push(compiled);
-            let compiled_regex = compile_regex_mask_for_rule(&cond.column, &cond.rule, ent, &keys)?;
-            conditional_regex_mask.push(compiled_regex);
-            let compiled_custom_cat =
-                compile_custom_categorical_for_rule(&table_name, &cond.column, &cond.rule)?;
-            conditional_custom_categorical.push(compiled_custom_cat);
-            if let ColumnRule::Categorical { max_categories, .. } = &cond.rule {
-                let cap = max_categories.unwrap_or(DEFAULT_MAX_CATEGORICAL_DISTINCT);
-                categorical_profilers
-                    .entry(cond.column.clone())
-                    .or_insert_with(|| CategoricalProfiler::new(cap));
-            }
-        }
+        let (
+            conditional_rules_by_column,
+            conditional_semi_structured,
+            conditional_regex_mask,
+            conditional_custom_categorical,
+            conditional_constant,
+        ) = compile_conditional_rules(
+            &plan,
+            &table_name,
+            &output_col_indices,
+            &keys,
+            &mut categorical_profilers,
+        )?;
 
         Ok(Self {
             plan,
@@ -282,6 +276,8 @@ impl DeidTransform {
             conditional_regex_mask,
             base_custom_categorical,
             conditional_custom_categorical,
+            base_constant,
+            conditional_constant,
             conditional_rules_by_column,
             bound_schema: RwLock::new(None),
             bound_excludes: RwLock::new(None),
@@ -540,6 +536,9 @@ impl DeidTransform {
                 self.conditional_custom_categorical
                     .get(cond_idx)
                     .and_then(Option::as_ref),
+                self.conditional_constant
+                    .get(cond_idx)
+                    .and_then(Option::as_ref),
                 cond.entity_type.as_ref().or(col_plan.entity_type.as_ref()),
                 cond.entity_key_column
                     .as_deref()
@@ -560,6 +559,7 @@ impl DeidTransform {
                 self.base_custom_categorical
                     .get(col_idx)
                     .and_then(Option::as_ref),
+                self.base_constant.get(col_idx).and_then(Option::as_ref),
                 col_plan.entity_type.as_ref(),
                 col_plan.entity_key_column.as_deref(),
                 col_plan.consistency_key_column.as_deref(),
@@ -943,6 +943,7 @@ impl DeidTransform {
         compiled_semi: Option<&'a CompiledSemiStructuredPlan>,
         compiled_regex: Option<&'a CompiledRegexMaskPlan>,
         compiled_custom_categorical: Option<&'a WeightedCategoryTable>,
+        compiled_constant: Option<&'a ParsedConstant>,
         entity_type: Option<&'a EntityType>,
         entity_key_column: Option<&'a str>,
         consistency_key_column: Option<&'a str>,
@@ -1202,13 +1203,29 @@ impl DeidTransform {
             ColumnRule::Constant {
                 value,
                 preserve_nulls,
-            } => constant_array(
-                &col_plan.name,
-                src_arr.as_ref(),
-                &col_plan.source_type,
-                value,
-                *preserve_nulls,
-            ),
+            } => {
+                if let Some(parsed) = compiled_constant {
+                    constant_array_parsed(
+                        &col_plan.name,
+                        src_arr.as_ref(),
+                        &col_plan.source_type,
+                        parsed,
+                        *preserve_nulls,
+                    )
+                } else {
+                    #[cfg(test)]
+                    {
+                        ctx.stats.constant_runtime_parses += 1;
+                    }
+                    constant_array(
+                        &col_plan.name,
+                        src_arr.as_ref(),
+                        &col_plan.source_type,
+                        value,
+                        *preserve_nulls,
+                    )
+                }
+            }
             ColumnRule::Categorical {
                 consistent,
                 key_ref,
@@ -1484,6 +1501,107 @@ fn compile_custom_categorical_for_rule(
         }
         _ => Ok(None),
     }
+}
+
+fn compile_constant_for_rule(
+    table_name: &str,
+    column: &str,
+    source_type: &LogicalType,
+    rule: &ColumnRule,
+) -> Result<Option<ParsedConstant>> {
+    match rule {
+        ColumnRule::Constant { value, .. } => {
+            parse_constant_for_column(table_name, column, source_type, value).map(Some)
+        }
+        _ => Ok(None),
+    }
+}
+
+fn register_categorical_profiler(
+    profilers: &mut BTreeMap<String, CategoricalProfiler>,
+    column: &str,
+    rule: &ColumnRule,
+) {
+    if let ColumnRule::Categorical { max_categories, .. } = rule {
+        let cap = max_categories.unwrap_or(DEFAULT_MAX_CATEGORICAL_DISTINCT);
+        profilers
+            .entry(column.to_owned())
+            .or_insert_with(|| CategoricalProfiler::new(cap));
+    }
+}
+
+type CompiledConditionalPlans = (
+    Vec<Vec<usize>>,
+    Vec<Option<CompiledSemiStructuredPlan>>,
+    Vec<Option<CompiledRegexMaskPlan>>,
+    Vec<Option<WeightedCategoryTable>>,
+    Vec<Option<ParsedConstant>>,
+);
+
+fn compile_conditional_rules(
+    plan: &CompiledTablePlan,
+    table_name: &str,
+    output_col_indices: &HashMap<&str, usize>,
+    keys: &BTreeMap<String, SecretBytes>,
+    categorical_profilers: &mut BTreeMap<String, CategoricalProfiler>,
+) -> Result<CompiledConditionalPlans> {
+    let mut conditional_rules_by_column: Vec<Vec<usize>> =
+        vec![Vec::new(); plan.output_columns.len()];
+    let mut conditional_semi_structured = Vec::with_capacity(plan.conditional_rules.len());
+    let mut conditional_regex_mask = Vec::with_capacity(plan.conditional_rules.len());
+    let mut conditional_custom_categorical = Vec::with_capacity(plan.conditional_rules.len());
+    let mut conditional_constant = Vec::with_capacity(plan.conditional_rules.len());
+
+    for (cond_idx, cond) in plan.conditional_rules.iter().enumerate() {
+        let base_col = output_col_indices
+            .get(cond.column.as_str())
+            .copied()
+            .and_then(|col_idx| {
+                if let Some(rules) = conditional_rules_by_column.get_mut(col_idx) {
+                    rules.push(cond_idx);
+                }
+                plan.output_columns.get(col_idx)
+            });
+        let base_ent = base_col.and_then(|c| c.entity_type.as_ref());
+        let ent = cond
+            .entity_type
+            .as_ref()
+            .or(base_ent)
+            .unwrap_or(&EntityType::Patient);
+        conditional_semi_structured.push(compile_semi_structured_for_rule(
+            &cond.column,
+            &cond.rule,
+            ent,
+            keys,
+        )?);
+        conditional_regex_mask.push(compile_regex_mask_for_rule(
+            &cond.column,
+            &cond.rule,
+            ent,
+            keys,
+        )?);
+        conditional_custom_categorical.push(compile_custom_categorical_for_rule(
+            table_name,
+            &cond.column,
+            &cond.rule,
+        )?);
+        let compiled_const = base_col
+            .map(|c| {
+                compile_constant_for_rule(table_name, &cond.column, &c.source_type, &cond.rule)
+            })
+            .transpose()?
+            .flatten();
+        conditional_constant.push(compiled_const);
+        register_categorical_profiler(categorical_profilers, &cond.column, &cond.rule);
+    }
+
+    Ok((
+        conditional_rules_by_column,
+        conditional_semi_structured,
+        conditional_regex_mask,
+        conditional_custom_categorical,
+        conditional_constant,
+    ))
 }
 
 fn cast_column(src_arr: &ArrayRef, target_type: &LogicalType) -> Result<ArrayRef> {
@@ -4923,5 +5041,167 @@ mod tests {
             .unwrap();
         assert_ne!(self_amt.value(0), b1_amt.value(0));
         assert_ne!(self_clm.value(0), b1_clm.value(0));
+    }
+
+    fn build_constant_precompile_plan() -> CompiledTablePlan {
+        let table = TableId::new("dbo", "const_precompile");
+        let dec_ty = LogicalType::decimal(10, 2).unwrap();
+        let meta = TableMeta {
+            id: table.clone(),
+            columns: vec![
+                col_meta(0, "flag", LogicalType::Utf8, false),
+                col_meta(1, "amount", dec_ty, true),
+                col_meta(2, "external_id", LogicalType::Uuid, true),
+            ],
+            primary_key: vec!["flag".to_owned()],
+            foreign_keys: vec![],
+            estimated_rows: None,
+            estimated_bytes: None,
+        };
+        let spec = PolicySpec {
+            subsetting: None,
+            id: "pol-const-precompile".to_owned(),
+            version: 1,
+            state: PolicyState::Approved,
+            environment: EnvironmentTag::LowerEnv,
+            tables: vec![TablePolicy {
+                mode: TableMode::DeIdentify,
+                table,
+                columns: vec![
+                    ColumnPolicy::new("flag", ColumnRule::Keep),
+                    ColumnPolicy::new(
+                        "amount",
+                        ColumnRule::Constant {
+                            value: "12.50".to_owned(),
+                            preserve_nulls: true,
+                        },
+                    ),
+                    ColumnPolicy::new(
+                        "external_id",
+                        ColumnRule::Constant {
+                            value: "00112233-4455-6677-8899-aabbccddeeff".to_owned(),
+                            preserve_nulls: false,
+                        },
+                    ),
+                ],
+                row_rules: vec![RowRule::ConditionalColumn {
+                    when: RowPredicate::parse("flag = 'VIP'").unwrap(),
+                    column: "amount".to_owned(),
+                    rule: ColumnRule::Constant {
+                        value: "99.95".to_owned(),
+                        preserve_nulls: false,
+                    },
+                }],
+                entity_binding: None,
+                extra_entity_keys: BTreeMap::new(),
+            }],
+        };
+        let cls = BTreeMap::from([
+            ("flag".to_owned(), ClassificationLabel::Public),
+            ("amount".to_owned(), ClassificationLabel::PhiQuasi),
+            ("external_id".to_owned(), ClassificationLabel::PhiDirect),
+        ]);
+        PolicyCompiler::compile(&spec, &meta, &cls).unwrap()
+    }
+
+    #[tokio::test]
+    async fn constant_base_and_conditional_rules_precompile_without_runtime_parses() {
+        use arrow_array::{Decimal128Array, FixedSizeBinaryArray};
+
+        let compiled = build_constant_precompile_plan();
+        let keys = test_keys().await;
+        let transform = DeidTransform::from_plan(compiled, &keys).await.unwrap();
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("flag", DataType::Utf8, false),
+            Field::new("amount", DataType::Decimal128(10, 2), true),
+            Field::new("external_id", DataType::FixedSizeBinary(16), true),
+        ]));
+        let uuids = FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+            vec![Some([1_u8; 16]), None, Some([2_u8; 16])].into_iter(),
+            16,
+        )
+        .unwrap();
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec!["STD", "STD", "VIP"])),
+                Arc::new(
+                    Decimal128Array::from(vec![Some(100), None, None])
+                        .with_data_type(DataType::Decimal128(10, 2)),
+                ),
+                Arc::new(uuids),
+            ],
+        )
+        .unwrap();
+
+        let (out, stats) = transform.apply_inner_with_stats(&batch).unwrap();
+        assert_eq!(stats.constant_runtime_parses, 0);
+
+        let amt = out
+            .column(1)
+            .as_any()
+            .downcast_ref::<Decimal128Array>()
+            .unwrap();
+        assert_eq!(amt.data_type(), &DataType::Decimal128(10, 2));
+        assert_eq!(amt.value(0), 1250);
+        assert!(amt.is_null(1));
+        assert_eq!(amt.value(2), 9995);
+
+        let ext = out
+            .column(2)
+            .as_any()
+            .downcast_ref::<FixedSizeBinaryArray>()
+            .unwrap();
+        let expected_uuid: [u8; 16] = [
+            0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
+            0xee, 0xff,
+        ];
+        assert_eq!(ext.value(0), &expected_uuid);
+        assert_eq!(ext.value(1), &expected_uuid);
+        assert_eq!(ext.value(2), &expected_uuid);
+    }
+
+    #[tokio::test]
+    async fn from_plan_rejects_invalid_constant_literal() {
+        let table = TableId::new("dbo", "bad_const");
+        let meta = TableMeta {
+            id: table.clone(),
+            columns: vec![col_meta(0, "count", LogicalType::Int32, true)],
+            primary_key: vec!["count".to_owned()],
+            foreign_keys: vec![],
+            estimated_rows: None,
+            estimated_bytes: None,
+        };
+        let spec = PolicySpec {
+            subsetting: None,
+            id: "pol-bad-const".to_owned(),
+            version: 1,
+            state: PolicyState::Approved,
+            environment: EnvironmentTag::LowerEnv,
+            tables: vec![TablePolicy {
+                mode: TableMode::DeIdentify,
+                table,
+                columns: vec![ColumnPolicy::new("count", ColumnRule::Keep)],
+                row_rules: vec![],
+                entity_binding: None,
+                extra_entity_keys: BTreeMap::new(),
+            }],
+        };
+        let classifications = BTreeMap::from([("count".to_owned(), ClassificationLabel::Public)]);
+        let mut plan = PolicyCompiler::compile(&spec, &meta, &classifications).unwrap();
+        plan.output_columns[0].rule = ColumnRule::Constant {
+            value: "not_an_int".to_owned(),
+            preserve_nulls: true,
+        };
+        let keys = test_keys().await;
+        let err = DeidTransform::from_plan(plan, &keys)
+            .await
+            .expect_err("invalid constant literal should fail in from_plan");
+        assert!(matches!(
+            err,
+            DeidError::Policy(unbak_policy::PolicyError::InvalidRule { ref column, .. })
+                if column == "count"
+        ));
     }
 }
