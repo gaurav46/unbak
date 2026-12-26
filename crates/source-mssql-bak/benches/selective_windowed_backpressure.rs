@@ -28,7 +28,7 @@ use common::{
 };
 use futures::TryStreamExt;
 use source_mssql_bak::BakContainer;
-use source_mssql_bak::container::ChunkKind;
+use source_mssql_bak::container::DEFAULT_COALESCED_CHUNK_SPAN_BYTES;
 use source_mssql_bak::lob::{COMPLEX_PTR_ROW_OVERFLOW, ROW_OVERFLOW_POINTER_SIZE};
 use source_mssql_bak::mtf::iter_mqda_pages_with_offsets;
 use source_mssql_bak::page::{PAGE_SIZE, Page, PageLsn, is_zeroed_page};
@@ -327,16 +327,12 @@ fn run_before_full_partition_replan(
         let runs = merge_contiguous_runs(&suffix_chunks);
         let mut total_uncomp = 0usize;
         let mut max_comp_scratch = 0usize;
-        let mut max_uncomp_scratch = 0usize;
         for &c_idx in &suffix_chunks {
             let chunk = &container.chunks[c_idx];
             total_uncomp += chunk.uncompressed_len;
             max_comp_scratch = max_comp_scratch.max(chunk.payload_len);
-            if chunk.kind == ChunkKind::Compressed {
-                max_uncomp_scratch = max_uncomp_scratch.max(chunk.uncompressed_len);
-            }
         }
-        let peak_bytes = total_uncomp + max_comp_scratch + max_uncomp_scratch;
+        let peak_bytes = total_uncomp + max_comp_scratch;
         let permit = budget
             .try_acquire(peak_bytes)
             .expect("budget")
@@ -344,20 +340,24 @@ fn run_before_full_partition_replan(
         let mut xpress = XpressHuffmanDecoder::new();
         let mut zstd = None;
         let mut comp_scratch = Vec::with_capacity(max_comp_scratch);
-        let mut uncomp_scratch = Vec::with_capacity(max_uncomp_scratch);
+        let max_span_bytes = if max_comp_scratch > 0 {
+            max_comp_scratch.min(DEFAULT_COALESCED_CHUNK_SPAN_BYTES)
+        } else {
+            DEFAULT_COALESCED_CHUNK_SPAN_BYTES
+        };
         let mut run_bufs = Vec::with_capacity(runs.len());
         for (run_start, run_end) in runs {
             let mut out = Vec::new();
             container
-                .decompress_chunk_range_from_reader(
+                .decompress_chunk_range_from_reader_with_cap(
                     counting,
                     run_start,
                     run_end,
                     64 * 1024 * 1024,
+                    max_span_bytes,
                     &mut xpress,
                     &mut zstd,
                     &mut comp_scratch,
-                    &mut uncomp_scratch,
                     &mut out,
                     None,
                 )
@@ -367,7 +367,6 @@ fn run_before_full_partition_replan(
         }
         drop(run_bufs);
         drop(comp_scratch);
-        drop(uncomp_scratch);
         drop(permit);
     }
 
