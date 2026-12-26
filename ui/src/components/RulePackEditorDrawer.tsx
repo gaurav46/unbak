@@ -10,6 +10,7 @@ import {
 } from 'react';
 import { QueryClientContext } from '@tanstack/react-query';
 import { AlertTriangle, Plus, RefreshCw, Sparkles, Trash2, X } from 'lucide-react';
+import { errorMessage } from '../api/client';
 import { useCreateTransformPreset, useTransformPresets } from '../api/hooks';
 import type {
   ClassificationLabel,
@@ -21,12 +22,14 @@ import type {
   TransformPresetRecord,
 } from '../api/types';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
+import { useOptionalSession } from '../context/SessionContext';
 import { formatClassificationLabel, formatColumnAction } from '../lib/presentation';
 import { actionSupportsKeyName, formatTransformParamsForDiff } from '../lib/transformParams';
 import { useDismissFocusRestore, useListRemovalFocus } from '../lib/useDismissFocusRestore';
 import {
   ActionButton,
   Checkbox,
+  FieldError,
   FormErrorSummary,
   FormField,
   OutlinedButton,
@@ -265,13 +268,17 @@ export function RulePackEditorDrawer({
       canRescan={canRescan}
       onSubmitAndRescan={onSubmitAndRescan}
       presets={[]}
-      presetsLoading={false}
+      presetsLoaded={false}
+      presetsError={null}
+      presetsFetching={false}
       creatingPreset={false}
     />
   );
 }
 
 function RulePackEditorDrawerWithPresets(props: Omit<RulePackEditorDrawerProps, 'open'>) {
+  const session = useOptionalSession();
+  const canCreatePreset = session ? session.hasPermission('policies:author') : true;
   const presetsQuery = useTransformPresets(true);
   const createPresetMutation = useCreateTransformPreset();
 
@@ -279,16 +286,30 @@ function RulePackEditorDrawerWithPresets(props: Omit<RulePackEditorDrawerProps, 
     <RulePackEditorDrawerContent
       {...props}
       presets={presetsQuery.data ?? []}
-      presetsLoading={presetsQuery.isLoading}
+      presetsLoaded={presetsQuery.isSuccess}
+      presetsError={
+        presetsQuery.isError
+          ? errorMessage(presetsQuery.error, 'Could not load transform presets.')
+          : null
+      }
+      presetsFetching={presetsQuery.isFetching}
+      onRetryPresets={() => {
+        void presetsQuery.refetch();
+      }}
       creatingPreset={createPresetMutation.isPending}
-      onCreatePreset={(body) => createPresetMutation.mutateAsync(body)}
+      onCreatePreset={
+        canCreatePreset ? (body) => createPresetMutation.mutateAsync(body) : undefined
+      }
     />
   );
 }
 
 interface RulePackEditorDrawerContentProps extends Omit<RulePackEditorDrawerProps, 'open'> {
   presets: readonly TransformPresetRecord[];
-  presetsLoading: boolean;
+  presetsLoaded: boolean;
+  presetsError: string | null;
+  presetsFetching: boolean;
+  onRetryPresets?: () => void;
   creatingPreset: boolean;
   onCreatePreset?: (body: CreateTransformPresetRequest) => Promise<TransformPresetRecord>;
 }
@@ -305,7 +326,10 @@ function RulePackEditorDrawerContent({
   canRescan = false,
   onSubmitAndRescan,
   presets,
-  presetsLoading,
+  presetsLoaded,
+  presetsError,
+  presetsFetching,
+  onRetryPresets,
   creatingPreset,
   onCreatePreset,
 }: RulePackEditorDrawerContentProps) {
@@ -602,7 +626,7 @@ function RulePackEditorDrawerContent({
         transform_params: null,
       });
       setLocalCreatedPresets((prev) => [...prev, created]);
-      updateRule(ruleKey, { recommended_preset_id: created.id });
+      updateRule(ruleKey, { recommended_preset_id: created.id }, `${baseId}-${ruleKey}-preset`);
       announce(`Preset "${created.name}" created and bound.`);
       pendingQuickCreateFocusRef.current = { ruleKey, target: 'select' };
       setQuickCreateRuleKey(null);
@@ -730,8 +754,20 @@ function RulePackEditorDrawerContent({
         );
         ruleValid = false;
       }
+      const trimmedPresetId = draft.recommended_preset_id.trim();
+      if (
+        presetsLoaded &&
+        presetsError === null &&
+        trimmedPresetId &&
+        !presetById.has(trimmedPresetId)
+      ) {
+        recordFieldError(
+          `${rulePrefix}-preset`,
+          `${ruleRef}: selected transform preset is no longer available. Choose another preset or clear the selection.`,
+        );
+        ruleValid = false;
+      }
       if (ruleValid) {
-        const trimmedPresetId = draft.recommended_preset_id.trim();
         parsedRules.push({
           id: ruleId,
           description: draft.description.trim(),
@@ -1140,13 +1176,20 @@ function RulePackEditorDrawerContent({
                 </div>
 
                 {(() => {
+                  const presetFieldId = `${rulePrefix}-preset`;
+                  const presetFieldError = fieldErrors[presetFieldId];
                   const selectedPresetId = rule.recommended_preset_id.trim();
                   const selectedPreset = selectedPresetId
                     ? presetById.get(selectedPresetId)
                     : undefined;
                   const isMissingPreset =
-                    Boolean(selectedPresetId) && !presetsLoading && !selectedPreset;
-                  const isQuickCreateOpen = quickCreateRuleKey === rule.key;
+                    Boolean(selectedPresetId) &&
+                    presetsLoaded &&
+                    presetsError === null &&
+                    !selectedPreset;
+                  const hasUnresolvedPreset = Boolean(selectedPresetId) && !selectedPreset;
+                  const isQuickCreateOpen =
+                    Boolean(onCreatePreset) && quickCreateRuleKey === rule.key;
                   const paramSummary = selectedPreset
                     ? formatTransformParamsForDiff(selectedPreset.transform_params)
                     : [];
@@ -1154,7 +1197,7 @@ function RulePackEditorDrawerContent({
                   return (
                     <div className="min-w-0 rounded-lg border border-slate-200 bg-white p-3 space-y-2.5">
                       <label
-                        htmlFor={`${rulePrefix}-preset`}
+                        htmlFor={presetFieldId}
                         className="block text-xs font-semibold text-slate-800"
                       >
                         Recommended Transform Preset
@@ -1168,18 +1211,26 @@ function RulePackEditorDrawerContent({
                               presetSelectRefs.current.delete(rule.key);
                             }
                           }}
-                          id={`${rulePrefix}-preset`}
+                          id={presetFieldId}
                           value={rule.recommended_preset_id}
+                          invalid={Boolean(presetFieldError)}
+                          aria-describedby={presetFieldError ? `${presetFieldId}-error` : undefined}
                           onChange={(e) =>
-                            updateRule(rule.key, { recommended_preset_id: e.target.value })
+                            updateRule(
+                              rule.key,
+                              { recommended_preset_id: e.target.value },
+                              presetFieldId,
+                            )
                           }
                           className="min-w-0 flex-1 rounded-lg px-2.5 py-1.5 text-xs"
                           disabled={saving || creatingPreset}
                         >
                           <option value="">None (use sensitivity label default)</option>
-                          {isMissingPreset && (
+                          {hasUnresolvedPreset && (
                             <option value={selectedPresetId}>
-                              Unavailable preset ({selectedPresetId.slice(0, 8)}…)
+                              {isMissingPreset
+                                ? `Unavailable preset (${selectedPresetId.slice(0, 8)}…)`
+                                : `Saved preset (${selectedPresetId.slice(0, 8)}…)`}
                             </option>
                           )}
                           <TransformPresetOptions presets={availablePresets} />
@@ -1208,6 +1259,41 @@ function RulePackEditorDrawerContent({
                         )}
                       </div>
 
+                      <FieldError id={`${presetFieldId}-error`} error={presetFieldError} />
+
+                      {presetsError && (
+                        <div
+                          role="alert"
+                          data-testid={`rule-preset-error-${index}`}
+                          className="flex items-center justify-between gap-2 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-2 text-[11px] text-rose-900"
+                        >
+                          <div className="flex min-w-0 items-start gap-2">
+                            <AlertTriangle
+                              className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-600"
+                              aria-hidden="true"
+                            />
+                            <span className="min-w-0 leading-snug">
+                              Could not load transform presets.
+                              {selectedPresetId ? ' Your saved preset binding is preserved.' : ''}
+                            </span>
+                          </div>
+                          {onRetryPresets && (
+                            <OutlinedButton
+                              type="button"
+                              onClick={onRetryPresets}
+                              disabled={saving || presetsFetching}
+                              className="inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold"
+                            >
+                              <RefreshCw
+                                className={`h-3 w-3 ${presetsFetching ? 'animate-spin' : ''}`}
+                                aria-hidden="true"
+                              />
+                              {presetsFetching ? 'Retrying…' : 'Retry'}
+                            </OutlinedButton>
+                          )}
+                        </div>
+                      )}
+
                       {selectedPreset && (
                         <div
                           data-testid={`rule-preset-summary-${index}`}
@@ -1233,7 +1319,7 @@ function RulePackEditorDrawerContent({
                         </div>
                       )}
 
-                      {isMissingPreset && (
+                      {isMissingPreset && !presetFieldError && (
                         <div
                           role="alert"
                           className="rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-900"
