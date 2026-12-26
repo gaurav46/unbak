@@ -164,22 +164,6 @@ impl MlKem768Keypair {
         &self.fingerprint_sha256
     }
 
-    /// Encapsulate a fresh 32-byte shared secret against this keypair's public key.
-    ///
-    /// # Errors
-    /// Returns [`KeyError::RngFailed`] if the OS CSPRNG fails.
-    pub fn encapsulate_raw(&self) -> Result<(Vec<u8>, Zeroizing<[u8; 32]>)> {
-        let mut m = Zeroizing::new([0_u8; 32]);
-        getrandom::fill(&mut *m).map_err(|_| KeyError::RngFailed)?;
-        let (ct, ss) = self
-            .decapsulation_key
-            .encapsulation_key()
-            .encapsulate_deterministic(&B32::from(*m));
-        let mut out_ss = Zeroizing::new([0_u8; 32]);
-        out_ss.copy_from_slice(ss.as_slice());
-        Ok((ct.to_vec(), out_ss))
-    }
-
     /// Decapsulate a 1,088-byte ML-KEM-768 ciphertext into a zeroizing 32-byte shared secret.
     ///
     /// # Errors
