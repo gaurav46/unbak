@@ -372,7 +372,7 @@ impl MssqlBakSource {
                 return Err(BakError::Core(CoreError::Cancelled));
             }
 
-            let mut scan_state = Box::new(MetadataScanState::new());
+            let mut scan_state = Box::new(MetadataScanState::new(Arc::clone(&budget)));
             let rt = MetadataScanRuntime {
                 budget: budget.as_ref(),
                 rt_handle: &rt_handle,
@@ -1360,10 +1360,10 @@ fn collect_selective_target_pages(
         return Ok(Vec::new());
     }
     Ok(alloc_index
-        .page_mtf_offsets
-        .range(lower..upper)
-        .take_while(|&(&pid, _)| pid.file_id == fid_i16)
-        .map(|(_, &mtf_off)| mtf_off)
+        .page_mtf_offsets_in_range(lower, upper)
+        .iter()
+        .take_while(|&&(pid, _)| pid.file_id == fid_i16)
+        .map(|&(_, mtf_off)| mtf_off)
         .collect())
 }
 
@@ -4804,11 +4804,11 @@ struct MetadataScanAccumulator {
 }
 
 impl MetadataScanAccumulator {
-    fn new() -> Self {
+    fn new(budget: Arc<ByteBudget>) -> Self {
         Self {
             catalog: CatalogAccumulator::new(),
             fuzzy: StreamingFuzzyLsnAccumulator::new(),
-            alloc_index: AllocationIndexBuilder::new(),
+            alloc_index: AllocationIndexBuilder::with_budget(budget),
             mqda_spans: Vec::new(),
             data_page_offsets_by_au: HashMap::new(),
             lob_page_locations: HashMap::new(),
@@ -4923,10 +4923,10 @@ struct MetadataScanState {
 }
 
 impl MetadataScanState {
-    fn new() -> Self {
+    fn new(budget: Arc<ByteBudget>) -> Self {
         Self {
             mtf_parser: MtfStreamParser::new(),
-            acc: MetadataScanAccumulator::new(),
+            acc: MetadataScanAccumulator::new(budget),
             xpress_decoder: XpressHuffmanDecoder::new(),
             zstd_decoder: None,
         }
@@ -5016,35 +5016,61 @@ impl MetadataV2ScratchBuffers {
     fn prepare_window(
         &mut self,
         plan: &MetadataV2WindowPlan,
+        index_budget_bytes: usize,
         rt: &MetadataScanRuntime<'_>,
-    ) -> BakResult<()> {
+    ) -> BakResult<Option<BudgetPermit>> {
         let retained_comp = self.comp_scratch.capacity().max(plan.comp_scratch_bytes);
         let retained_uncomp = self.uncomp_scratch.capacity().max(plan.max_chunk_uncomp);
         let retained_window = self.window_buf.capacity().max(plan.window_uncomp);
         let retained_permit_bytes = retained_comp
             .checked_add(retained_uncomp)
             .and_then(|v| v.checked_add(retained_window))
-            .and_then(|v| v.checked_add(MTF_CARRY_BUFFER_BYTES));
+            .and_then(|v| v.checked_add(MTF_CARRY_BUFFER_BYTES))
+            .and_then(|v| v.checked_add(index_budget_bytes));
 
         if try_adjust_retained_permit(&mut self.permit, retained_permit_bytes, rt.budget)? {
+            let index_permit = if index_budget_bytes > 0 {
+                let active = self
+                    .permit
+                    .as_mut()
+                    .ok_or_else(|| BakError::Core(CoreError::bug("missing retained permit")))?;
+                Some(active.split(index_budget_bytes).map_err(BakError::Core)?)
+            } else {
+                None
+            };
             ensure_capacity_exact(&mut self.comp_scratch, retained_comp);
             ensure_capacity_exact(&mut self.uncomp_scratch, retained_uncomp);
             ensure_capacity_exact(&mut self.window_buf, retained_window);
-            return Ok(());
+            return Ok(index_permit);
         }
 
         // Release all retained buffers and permit before awaiting `ByteBudget` to prevent
         // hold-and-wait deadlock under contention.
         self.release_all();
-        let new_permit = rt
+        let total_permit_bytes =
+            plan.permit_bytes
+                .checked_add(index_budget_bytes)
+                .ok_or(BakError::Overflow {
+                    context: "v2_metadata_window_index_permit",
+                })?;
+        let mut new_permit = rt
             .rt_handle
-            .block_on(rt.budget.acquire_cancellable(plan.permit_bytes, rt.cancel))
+            .block_on(rt.budget.acquire_cancellable(total_permit_bytes, rt.cancel))
             .map_err(BakError::Core)?;
+        let index_permit = if index_budget_bytes > 0 {
+            Some(
+                new_permit
+                    .split(index_budget_bytes)
+                    .map_err(BakError::Core)?,
+            )
+        } else {
+            None
+        };
         self.permit = Some(new_permit);
         self.comp_scratch = Vec::with_capacity(plan.comp_scratch_bytes);
         self.uncomp_scratch = Vec::with_capacity(plan.max_chunk_uncomp);
         self.window_buf = Vec::with_capacity(plan.window_uncomp);
-        Ok(())
+        Ok(index_permit)
     }
 }
 
@@ -5073,12 +5099,24 @@ impl MetadataUncompressedBuffer {
         &mut self,
         read_len: usize,
         permit_bytes: usize,
+        index_budget_bytes: usize,
         rt: &MetadataScanRuntime<'_>,
-    ) -> BakResult<()> {
+    ) -> BakResult<Option<BudgetPermit>> {
         let retained_window = self.window_buf.capacity().max(read_len);
-        let retained_permit_bytes = retained_window.checked_add(MTF_CARRY_BUFFER_BYTES);
+        let retained_permit_bytes = retained_window
+            .checked_add(MTF_CARRY_BUFFER_BYTES)
+            .and_then(|v| v.checked_add(index_budget_bytes));
 
         if try_adjust_retained_permit(&mut self.permit, retained_permit_bytes, rt.budget)? {
+            let index_permit = if index_budget_bytes > 0 {
+                let active = self
+                    .permit
+                    .as_mut()
+                    .ok_or_else(|| BakError::Core(CoreError::bug("missing retained permit")))?;
+                Some(active.split(index_budget_bytes).map_err(BakError::Core)?)
+            } else {
+                None
+            };
             if self.window_buf.capacity() < retained_window {
                 self.window_buf.clear();
                 self.window_buf.reserve_exact(retained_window);
@@ -5088,17 +5126,32 @@ impl MetadataUncompressedBuffer {
             } else {
                 self.window_buf.resize(read_len, 0);
             }
-            return Ok(());
+            return Ok(index_permit);
         }
 
         self.release_all();
-        let new_permit = rt
+        let total_permit_bytes =
+            permit_bytes
+                .checked_add(index_budget_bytes)
+                .ok_or(BakError::Overflow {
+                    context: "mtf_metadata_window_index_permit",
+                })?;
+        let mut new_permit = rt
             .rt_handle
-            .block_on(rt.budget.acquire_cancellable(permit_bytes, rt.cancel))
+            .block_on(rt.budget.acquire_cancellable(total_permit_bytes, rt.cancel))
             .map_err(BakError::Core)?;
+        let index_permit = if index_budget_bytes > 0 {
+            Some(
+                new_permit
+                    .split(index_budget_bytes)
+                    .map_err(BakError::Core)?,
+            )
+        } else {
+            None
+        };
         self.permit = Some(new_permit);
         self.window_buf = vec![0u8; read_len];
-        Ok(())
+        Ok(index_permit)
     }
 }
 
@@ -5129,7 +5182,18 @@ fn scan_metadata_v2_windows(
             budget_cap,
         )?;
 
-        buffers.prepare_window(&plan, rt)?;
+        let max_pages_in_window =
+            plan.window_uncomp.saturating_add(MTF_CARRY_BUFFER_BYTES) / PAGE_SIZE;
+        let index_budget_bytes = state
+            .acc
+            .alloc_index
+            .additional_budget_bytes_for_pages(max_pages_in_window);
+        if let Some(index_permit) = buffers.prepare_window(&plan, index_budget_bytes, rt)? {
+            state
+                .acc
+                .alloc_index
+                .reserve_with_permit(max_pages_in_window, index_permit)?;
+        }
 
         if rt.cancel.is_cancelled() {
             return Err(BakError::Core(CoreError::Cancelled));
@@ -5204,7 +5268,19 @@ fn scan_metadata_uncompressed_windows(
                     context: "mtf_metadata_window_permit",
                 })?;
 
-        buffer.prepare_window(read_len, permit_bytes, rt)?;
+        let max_pages_in_window = read_len.saturating_add(MTF_CARRY_BUFFER_BYTES) / PAGE_SIZE;
+        let index_budget_bytes = state
+            .acc
+            .alloc_index
+            .additional_budget_bytes_for_pages(max_pages_in_window);
+        if let Some(index_permit) =
+            buffer.prepare_window(read_len, permit_bytes, index_budget_bytes, rt)?
+        {
+            state
+                .acc
+                .alloc_index
+                .reserve_with_permit(max_pages_in_window, index_permit)?;
+        }
 
         if rt.cancel.is_cancelled() {
             return Err(BakError::Core(CoreError::Cancelled));
@@ -5361,61 +5437,77 @@ impl Source for MssqlBakSource {
                 }
                 let target_aus: HashSet<u64> =
                     layout.allocation_unit_ids.iter().copied().collect();
-                let page_set = meta.alloc_index.page_set_for_aus(&target_aus);
-                let extent_ranges = page_set.extent_ranges(config.extents_per_selective_partition);
+                let extent_ranges = meta
+                    .alloc_index
+                    .extent_ranges_for_aus(&target_aus, config.extents_per_selective_partition);
 
-                let (use_selective, per_range_chunks, all_unique_chunks) = match config.read_mode {
-                    Some(ReadMode::Selective) => {
-                        if extent_ranges.is_empty() {
-                            (false, Vec::new(), BTreeSet::new())
-                        } else if matches!(meta.container.format, ContainerFormat::MssqlBakV2 { .. })
-                        {
-                            let mut per_range = Vec::with_capacity(extent_ranges.len());
-                            let mut unique_chunks = BTreeSet::new();
-                            for &range in &extent_ranges {
-                                let chunks = meta.alloc_index.chunks_for_extent_range_cancellable(
-                                    &meta.container,
-                                    range,
-                                    Some(&cancel),
-                                )?;
-                                unique_chunks.extend(chunks.iter().copied());
-                                per_range.push(chunks);
+                let collect_v2_range_chunks =
+                    || -> CoreResult<(Vec<Vec<usize>>, usize, u64)> {
+                        let mut per_range = Vec::with_capacity(extent_ranges.len());
+                        let mut seen_chunks = vec![false; meta.container.chunks.len()];
+                        let mut unique_chunk_count = 0usize;
+                        let mut unique_compressed_bytes = 0u64;
+                        for &range in &extent_ranges {
+                            let chunks = meta.alloc_index.chunks_for_extent_range_cancellable(
+                                &meta.container,
+                                range,
+                                Some(&cancel),
+                            )?;
+                            for &c_idx in &chunks {
+                                if let Some(seen) = seen_chunks.get_mut(c_idx)
+                                    && !*seen
+                                {
+                                    *seen = true;
+                                    unique_chunk_count += 1;
+                                    if let Some(chunk) = meta.container.chunks.get(c_idx) {
+                                        unique_compressed_bytes = unique_compressed_bytes
+                                            .saturating_add(
+                                                u64::try_from(chunk.payload_len).unwrap_or(0),
+                                            );
+                                    }
+                                }
                             }
-                            (true, per_range, unique_chunks)
-                        } else {
-                            (true, Vec::new(), BTreeSet::new())
+                            per_range.push(chunks);
                         }
-                    }
-                    None => {
-                        if matches!(meta.container.format, ContainerFormat::MssqlBakV2 { .. })
-                            && !extent_ranges.is_empty()
-                            && !meta.container.chunks.is_empty()
-                            && config.chunks_per_partition == DEFAULT_CHUNKS_PER_PARTITION
-                        {
-                            let mut per_range = Vec::with_capacity(extent_ranges.len());
-                            let mut unique_chunks = BTreeSet::new();
-                            for &range in &extent_ranges {
-                                let chunks = meta.alloc_index.chunks_for_extent_range_cancellable(
-                                    &meta.container,
-                                    range,
-                                    Some(&cancel),
-                                )?;
-                                unique_chunks.extend(chunks.iter().copied());
-                                per_range.push(chunks);
+                        Ok((per_range, unique_chunk_count, unique_compressed_bytes))
+                    };
+
+                let (use_selective, per_range_chunks, unique_compressed_bytes) =
+                    match config.read_mode {
+                        Some(ReadMode::Selective) => {
+                            if extent_ranges.is_empty() {
+                                (false, Vec::new(), 0)
+                            } else if matches!(
+                                meta.container.format,
+                                ContainerFormat::MssqlBakV2 { .. }
+                            ) {
+                                let (per_range, _, unique_bytes) = collect_v2_range_chunks()?;
+                                (true, per_range, unique_bytes)
+                            } else {
+                                (true, Vec::new(), 0)
                             }
-                            let frac =
-                                unique_chunks.len() as f64 / meta.container.chunks.len() as f64;
-                            let eligible = !unique_chunks.is_empty()
-                                && frac <= config.selective_max_chunk_fraction;
-                            (eligible, per_range, unique_chunks)
-                        } else {
-                            (false, Vec::new(), BTreeSet::new())
                         }
-                    }
-                    Some(ReadMode::Streaming | ReadMode::Columnstore) => {
-                        (false, Vec::new(), BTreeSet::new())
-                    }
-                };
+                        None => {
+                            if matches!(meta.container.format, ContainerFormat::MssqlBakV2 { .. })
+                                && !extent_ranges.is_empty()
+                                && !meta.container.chunks.is_empty()
+                                && config.chunks_per_partition == DEFAULT_CHUNKS_PER_PARTITION
+                            {
+                                let (per_range, unique_count, unique_bytes) =
+                                    collect_v2_range_chunks()?;
+                                let frac = unique_count as f64
+                                    / meta.container.chunks.len() as f64;
+                                let eligible = unique_count > 0
+                                    && frac <= config.selective_max_chunk_fraction;
+                                (eligible, per_range, unique_bytes)
+                            } else {
+                                (false, Vec::new(), 0)
+                            }
+                        }
+                        Some(ReadMode::Streaming | ReadMode::Columnstore) => {
+                            (false, Vec::new(), 0)
+                        }
+                    };
 
                 if use_selective {
                     let mut partitions = Vec::with_capacity(extent_ranges.len());
@@ -5469,14 +5561,12 @@ impl Source for MssqlBakSource {
                     }
 
                     let estimated_bytes = match meta.container.format {
-                        ContainerFormat::MssqlBakV2 { .. } => all_unique_chunks
-                            .iter()
-                            .filter_map(|&idx| meta.container.chunks.get(idx))
-                            .map(|c| u64::try_from(c.payload_len).unwrap_or(0))
-                            .fold(0u64, u64::saturating_add),
-                        ContainerFormat::MtfUncompressed => u64::try_from(page_set.len())
-                            .unwrap_or(0)
-                            .saturating_mul(PAGE_SIZE as u64),
+                        ContainerFormat::MssqlBakV2 { .. } => unique_compressed_bytes,
+                        ContainerFormat::MtfUncompressed => u64::try_from(
+                            meta.alloc_index.allocated_page_count_for_aus(&target_aus),
+                        )
+                        .unwrap_or(0)
+                        .saturating_mul(PAGE_SIZE as u64),
                     };
 
                     return Ok(ReadPlan {
@@ -6860,8 +6950,14 @@ mod tests {
 
             // Locate chunks for data page 0 (pid 48) and data page 2 (pid 50).
             // After page 0 finishes, suffix-only resume skips chunk(pid 48) on all later resumes.
-            let p0_off = meta.alloc_index.page_mtf_offsets[&PageId::new(1, 48)];
-            let p2_off = meta.alloc_index.page_mtf_offsets[&PageId::new(1, 50)];
+            let p0_off = meta
+                .alloc_index
+                .page_mtf_offset(PageId::new(1, 48))
+                .expect("page 48 offset");
+            let p2_off = meta
+                .alloc_index
+                .page_mtf_offset(PageId::new(1, 50))
+                .expect("page 50 offset");
             let c0_idx = chunks_overlapping_page(&meta.container, p0_off)[0];
             let c2_idx = chunks_overlapping_page(&meta.container, p2_off)[0];
             assert_ne!(c0_idx, c2_idx);
@@ -7983,7 +8079,7 @@ mod tests {
                 max_chunk_uncomp: 64 * 1024,
                 permit_bytes: 256 * 1024 + 64 * 1024 + 64 * 1024 + MTF_CARRY_BUFFER_BYTES,
             };
-            buffers.prepare_window(&plan1, &rt).expect("window 1");
+            buffers.prepare_window(&plan1, 0, &rt).expect("window 1");
             let comp_ptr = buffers.comp_scratch.as_ptr();
             let uncomp_ptr = buffers.uncomp_scratch.as_ptr();
             let win_ptr = buffers.window_buf.as_ptr();
@@ -7997,7 +8093,7 @@ mod tests {
                 max_chunk_uncomp: 64 * 1024,
                 permit_bytes: 128 * 1024 + 32 * 1024 + 64 * 1024 + MTF_CARRY_BUFFER_BYTES,
             };
-            buffers.prepare_window(&plan2, &rt).expect("window 2");
+            buffers.prepare_window(&plan2, 0, &rt).expect("window 2");
             let same = buffers.comp_scratch.as_ptr() == comp_ptr
                 && buffers.uncomp_scratch.as_ptr() == uncomp_ptr
                 && buffers.window_buf.as_ptr() == win_ptr;
