@@ -1880,19 +1880,13 @@ async fn update_role(
     let permissions_requested = req.permissions.is_some();
     let updated = state.store.update_role(&user, role_id, req).await?;
     let affected_user_ids = if permissions_requested {
-        match state.store.list_users().await {
-            Ok(users) => Some(
-                users
-                    .into_iter()
-                    .filter(|u| u.roles.iter().any(|r| r == &updated.name))
-                    .map(|u| u.id)
-                    .collect(),
-            ),
+        match state.store.list_user_ids_for_role(&updated.name).await {
+            Ok(user_ids) => Some(user_ids),
             Err(err) => {
                 tracing::warn!(
                     role_id = %updated.id,
                     error = %err,
-                    "failed to list users after role update; falling back to broadcast revalidation"
+                    "failed to list affected users after role update; falling back to broadcast revalidation"
                 );
                 None
             }
