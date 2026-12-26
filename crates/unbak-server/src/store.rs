@@ -1360,6 +1360,20 @@ pub fn validate_notification_channel_name(name: &str) -> Result<String> {
 /// Returns [`ServerError::Validation`] if the URL is empty, exceeds [`MAX_NOTIFICATION_URL_LEN`],
 /// does not use `https://`, embeds credentials, or cannot be parsed.
 pub fn validate_notification_webhook_url(raw: &str) -> Result<String> {
+    validate_notification_webhook_url_with_options(raw, false)
+}
+
+/// Validate an outbound webhook URL, optionally permitting `http://` when `allow_http_for_tests`
+/// is `true` (used by draft-channel test delivery against local loopback servers).
+///
+/// # Errors
+/// Returns [`ServerError::Validation`] if the URL is empty, exceeds [`MAX_NOTIFICATION_URL_LEN`],
+/// contains control characters, cannot be parsed, uses a disallowed scheme, embeds credentials,
+/// or lacks a valid host.
+pub(crate) fn validate_notification_webhook_url_with_options(
+    raw: &str,
+    allow_http_for_tests: bool,
+) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(ServerError::Validation(
@@ -1379,7 +1393,9 @@ pub fn validate_notification_webhook_url(raw: &str) -> Result<String> {
     let parsed = reqwest::Url::parse(trimmed).map_err(|_| {
         ServerError::Validation("notification webhook URL must be a valid https:// URL".to_owned())
     })?;
-    if parsed.scheme() != "https" {
+    let scheme_allowed =
+        parsed.scheme() == "https" || (allow_http_for_tests && parsed.scheme() == "http");
+    if !scheme_allowed {
         return Err(ServerError::Validation(
             "notification webhook URL must use the https:// scheme".to_owned(),
         ));
@@ -3247,23 +3263,6 @@ pub trait MetadataStore: Send + Sync {
         challenge: &str,
         envelope: &PqcEncryptedEnvelope,
     ) -> Result<ZeroizingSecret>;
-
-    /// Mint and persist an `ML-DSA-65` signed bearer token (`unbak_pqt_...`) whose SHA-256 digest
-    /// is recorded for instant revocation.
-    async fn mint_pqc_session_token(
-        &self,
-        user_id: Uuid,
-        name: &str,
-        expires_at: Timestamp,
-    ) -> Result<ZeroizingSecret> {
-        self.mint_pqc_session_token_with_metadata(
-            user_id,
-            name,
-            expires_at,
-            SessionClientMetadata::default(),
-        )
-        .await
-    }
 
     /// Mint and persist an `ML-DSA-65` signed interactive session token (`unbak_pqt_...`) with
     /// sanitized client device and IP metadata for self-service session inventory.
@@ -10418,5 +10417,86 @@ mod tests {
         )
         .expect_err("consistent_with must be rejected for redact");
         assert!(err.to_string().contains("consistent_with"));
+    }
+
+    #[test]
+    fn validate_notification_webhook_url_enforces_scheme_and_trimming() {
+        assert_eq!(
+            validate_notification_webhook_url("  https://hooks.example.com/alerts  ")
+                .expect("trimmed https URL must succeed"),
+            "https://hooks.example.com/alerts"
+        );
+        assert_eq!(
+            validate_notification_webhook_url_with_options("  http://127.0.0.1:8080/hook  ", true)
+                .expect("http URL must succeed when allow_http_for_tests is true"),
+            "http://127.0.0.1:8080/hook"
+        );
+
+        let err = validate_notification_webhook_url("http://hooks.example.com/alerts")
+            .expect_err("http URL must be rejected in production");
+        assert!(err.to_string().contains("must use the https:// scheme"));
+
+        let err = validate_notification_webhook_url_with_options(
+            "http://hooks.example.com/alerts",
+            false,
+        )
+        .expect_err("http URL must be rejected when allow_http_for_tests is false");
+        assert!(err.to_string().contains("must use the https:// scheme"));
+
+        let err =
+            validate_notification_webhook_url_with_options("ftp://hooks.example.com/alerts", true)
+                .expect_err("non-http/https scheme must still be rejected in tests");
+        assert!(err.to_string().contains("must use the https:// scheme"));
+    }
+
+    #[test]
+    fn validate_notification_webhook_url_rejects_all_invalid_inputs() {
+        for allow_http in [false, true] {
+            let err = validate_notification_webhook_url_with_options("   ", allow_http)
+                .expect_err("empty URL must be rejected");
+            assert!(err.to_string().contains("must be non-empty"));
+
+            let prefix = "https://hooks.example.com/";
+            let exact = format!(
+                "{prefix}{}",
+                "a".repeat(MAX_NOTIFICATION_URL_LEN - prefix.len())
+            );
+            assert_eq!(
+                validate_notification_webhook_url_with_options(&exact, allow_http)
+                    .expect("URL at MAX_NOTIFICATION_URL_LEN must succeed"),
+                exact
+            );
+            let too_long = format!("{exact}b");
+            let err = validate_notification_webhook_url_with_options(&too_long, allow_http)
+                .expect_err("overlong URL must be rejected");
+            assert!(err.to_string().contains("must be at most"));
+
+            let err = validate_notification_webhook_url_with_options(
+                "https://hooks.example.com/a\nb",
+                allow_http,
+            )
+            .expect_err("control characters must be rejected");
+            assert!(err.to_string().contains("control characters"));
+
+            let err = validate_notification_webhook_url_with_options("not-a-valid-url", allow_http)
+                .expect_err("unparseable URL must be rejected");
+            assert!(err.to_string().contains("must be a valid https:// URL"));
+
+            for cred_url in [
+                "https://user@hooks.example.com/hook",
+                "https://user:pass@hooks.example.com/hook",
+                "https://:pass@hooks.example.com/hook",
+            ] {
+                let err = validate_notification_webhook_url_with_options(cred_url, allow_http)
+                    .expect_err("embedded credentials must be rejected");
+                assert!(err.to_string().contains("must not embed credentials"));
+            }
+
+            for hostless_url in ["https://", "https://:443/path"] {
+                let err = validate_notification_webhook_url_with_options(hostless_url, allow_http)
+                    .expect_err("hostless URL must be rejected");
+                assert!(matches!(err, ServerError::Validation(_)));
+            }
+        }
     }
 }

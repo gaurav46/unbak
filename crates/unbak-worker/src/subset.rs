@@ -65,7 +65,8 @@ const MAX_MERGE_FAN_IN: usize = 256;
 /// Domain separation prefix mixed into every kept-key HMAC-SHA256 digest.
 const KEPT_KEY_HMAC_DOMAIN: &[u8] = b"unbak-kept-key-v1\0";
 
-type KeyDigest = [u8; KEY_DIGEST_BYTES];
+/// Fixed-width 32-byte per-run keyed HMAC-SHA256 digest of an encoded key.
+pub type KeyDigest = [u8; KEY_DIGEST_BYTES];
 type FenceIndex = Arc<Vec<KeyDigest>>;
 type HmacSha256 = Hmac<Sha256>;
 
@@ -862,7 +863,12 @@ impl KeptKeyStore {
         &self.budget
     }
 
-    fn hash_key(&self, encoded_key: &[u8]) -> KeyDigest {
+    /// Compute the per-run keyed HMAC-SHA256 [`KeyDigest`] for an encoded key.
+    ///
+    /// Digests are bound to this store's per-run random HMAC key and are only valid for insertions
+    /// and lookups against the same [`KeptKeyStore`] instance.
+    #[must_use]
+    pub fn hash_key(&self, encoded_key: &[u8]) -> KeyDigest {
         let mut mac = self.base_mac.clone();
         mac.update(encoded_key);
         let out = mac.finalize().into_bytes();
@@ -871,27 +877,17 @@ impl KeptKeyStore {
         digest
     }
 
-    /// Insert a batch of encoded keys into `key_set`, hashing each key with the per-run HMAC key
-    /// and spilling sorted digest chunks to disk whenever [`ByteBudget`] reservations are full.
+    /// Insert a batch of pre-hashed [`KeyDigest`] values into `key_set`, spilling sorted digest
+    /// chunks to disk whenever [`ByteBudget`] reservations are full.
+    ///
+    /// Deduplicates `digests` outside the store mutex, looks up the target bucket once per chunk
+    /// without per-key [`KeySetId`] clones, reserves [`ByteBudget`] permits in batch chunks, and
+    /// performs spill sorting and disk writes outside the store lock.
     ///
     /// # Errors
-    /// Returns [`unbak_core::Error`] on lock poisoning, budget exhaustion, or spill I/O failure.
-    pub fn insert_batch(&self, key_set: &KeySetId, keys: Vec<Vec<u8>>) -> unbak_core::Result<()> {
-        if keys.is_empty() {
-            return Ok(());
-        }
-        let mut digests = Vec::with_capacity(keys.len());
-        for key in &keys {
-            digests.push(self.hash_key(key));
-        }
-        drop(keys);
-        self.insert_digests(key_set, digests)
-    }
-
-    /// Digest-direct batch insertion: deduplicates `digests` outside the store mutex, looks up the
-    /// target bucket once per chunk without per-key `KeySetId` clones, reserves `ByteBudget`
-    /// permits in batch chunks, and performs spill sorting and disk writes outside the store lock.
-    fn insert_digests(
+    /// Returns [`unbak_core::Error`] on lock poisoning, budget exhaustion, post-seal insertion, or
+    /// spill I/O failure.
+    pub fn insert_digests(
         &self,
         key_set: &KeySetId,
         mut digests: Vec<KeyDigest>,
@@ -1481,7 +1477,7 @@ impl KeptKeyStore {
         Ok(sealed_state)
     }
 
-    /// Check membership for a batch of optional encoded keys against `key_set`.
+    /// Check membership for a batch of optional pre-hashed [`KeyDigest`] values against `key_set`.
     ///
     /// Entries with `None` (SQL NULL key columns) evaluate to `false`.
     ///
@@ -1490,23 +1486,7 @@ impl KeptKeyStore {
     ///
     /// # Errors
     /// Returns [`unbak_core::Error`] on lock poisoning or spill I/O failure.
-    pub fn contains_batch(
-        &self,
-        key_set: &KeySetId,
-        keys: &[Option<Vec<u8>>],
-    ) -> unbak_core::Result<Vec<bool>> {
-        let mut hashed = Vec::with_capacity(keys.len());
-        for opt_key in keys {
-            match opt_key.as_deref() {
-                Some(key) => hashed.push(Some(self.hash_key(key))),
-                None => hashed.push(None),
-            }
-        }
-        self.contains_digests(key_set, &hashed)
-    }
-
-    /// Digest-direct membership check against `key_set`.
-    fn contains_digests(
+    pub fn contains_digests(
         &self,
         key_set: &KeySetId,
         hashed: &[Option<KeyDigest>],
@@ -3640,6 +3620,34 @@ mod tests {
     use unbak_policy::{ClassificationLabel, ColumnRule, CompiledColumnPlan, EnvironmentTag};
     use unbak_types::{LogicalType, NativeType};
 
+    fn insert_test_keys<I, K>(
+        store: &KeptKeyStore,
+        key_set: &KeySetId,
+        keys: I,
+    ) -> unbak_core::Result<()>
+    where
+        I: IntoIterator<Item = K>,
+        K: AsRef<[u8]>,
+    {
+        let digests: Vec<KeyDigest> = keys
+            .into_iter()
+            .map(|key| store.hash_key(key.as_ref()))
+            .collect();
+        store.insert_digests(key_set, digests)
+    }
+
+    fn contains_test_keys<K: AsRef<[u8]>>(
+        store: &KeptKeyStore,
+        key_set: &KeySetId,
+        keys: &[Option<K>],
+    ) -> unbak_core::Result<Vec<bool>> {
+        let digests: Vec<Option<KeyDigest>> = keys
+            .iter()
+            .map(|opt_key| opt_key.as_ref().map(|key| store.hash_key(key.as_ref())))
+            .collect();
+        store.contains_digests(key_set, &digests)
+    }
+
     struct StripHiddenTransform {
         output_schema: SchemaRef,
     }
@@ -3679,7 +3687,7 @@ mod tests {
                 b"MRN-CANARY-333333333".to_vec(),
                 b"MRN-CANARY-444444444".to_vec(),
             ];
-            store.insert_batch(&key_set, keys.clone()).expect("insert");
+            insert_test_keys(&store, &key_set, &keys).expect("insert");
 
             assert!(store.spill_count() > 0, "64B budget must trigger spills");
             assert!(
@@ -3716,9 +3724,7 @@ mod tests {
                 Some(b"MRN-ABSENT-000000000".to_vec()),
                 None,
             ];
-            let matched = store
-                .contains_batch(&key_set, &lookups)
-                .expect("contains_batch");
+            let matched = contains_test_keys(&store, &key_set, &lookups).expect("contains_digests");
             assert_eq!(matched, vec![true, true, false, false]);
         }
 
@@ -3869,7 +3875,7 @@ mod tests {
             keys.push(canary.clone());
             keys.push(b"MRN-SEAL-000005".to_vec());
 
-            store.insert_batch(&key_set, keys).expect("insert");
+            insert_test_keys(&store, &key_set, keys).expect("insert");
             assert!(
                 store.spill_count() > 1,
                 "64B budget with 21 unique keys must create multiple spill chunks"
@@ -3932,9 +3938,7 @@ mod tests {
             lookups.push(Some(b"MRN-ABSENT-000000".to_vec()));
             lookups.push(None);
 
-            let matched = store
-                .contains_batch(&key_set, &lookups)
-                .expect("contains_batch");
+            let matched = contains_test_keys(&store, &key_set, &lookups).expect("contains_digests");
             let mut expected = vec![true; 21];
             expected.push(false);
             expected.push(false);
@@ -3942,9 +3946,8 @@ mod tests {
 
             // Inserting into a sealed key set must return a clear bug error rather than silently
             // losing keys.
-            let insert_err = store
-                .insert_batch(&key_set, vec![b"MRN-LATE-000001".to_vec()])
-                .expect_err("insert_batch after seal must fail");
+            let insert_err = insert_test_keys(&store, &key_set, [b"MRN-LATE-000001"])
+                .expect_err("insert_digests after seal must fail");
             assert!(
                 matches!(insert_err, Error::Invariant { .. }),
                 "expected Error::Invariant when inserting into sealed key set, got {insert_err:?}"
@@ -3978,7 +3981,7 @@ mod tests {
             let keys: Vec<Vec<u8>> = (0..500)
                 .map(|i| format!("ORD-{i:06}").into_bytes())
                 .collect();
-            store.insert_batch(&key_set, keys).expect("insert");
+            insert_test_keys(&store, &key_set, keys).expect("insert");
             assert!(store.spill_count() > 0);
 
             store.seal_key_set(&key_set).expect("seal");
@@ -4001,9 +4004,7 @@ mod tests {
                 .collect();
             lookups.push(None);
 
-            let matched = store
-                .contains_batch(&key_set, &lookups)
-                .expect("contains_batch");
+            let matched = contains_test_keys(&store, &key_set, &lookups).expect("contains_digests");
             assert_eq!(matched.len(), 601);
             assert!(matched[..500].iter().all(|&b| b));
             assert!(matched[500..].iter().all(|&b| !b));
@@ -4017,9 +4018,8 @@ mod tests {
 
             // Querying a single unique key repeated 32 times must issue at most 1 positional read.
             let repeated = vec![Some(b"ORD-000123".to_vec()); 32];
-            let rep_matched = store
-                .contains_batch(&key_set, &repeated)
-                .expect("repeated contains_batch");
+            let rep_matched =
+                contains_test_keys(&store, &key_set, &repeated).expect("repeated contains_digests");
             assert!(rep_matched.iter().all(|&b| b));
             let (_, reads_after_repeat) =
                 sealed_spilled_stats(&store, &key_set).expect("sealed spilled stats");
@@ -4054,7 +4054,7 @@ mod tests {
             let keys_a: Vec<Vec<u8>> = (0..200)
                 .map(|i| format!("CUST-{i:06}").into_bytes())
                 .collect();
-            store.insert_batch(&key_set_a, keys_a).expect("insert a");
+            insert_test_keys(&store, &key_set_a, keys_a).expect("insert a");
             store.seal_key_set(&key_set_a).expect("seal a");
 
             let (fence_len, _) =
@@ -4069,25 +4069,21 @@ mod tests {
             let keys_b: Vec<Vec<u8>> = (0..10)
                 .map(|i| format!("ORD-{i:06}").into_bytes())
                 .collect();
-            store.insert_batch(&key_set_b, keys_b).expect("insert b");
+            insert_test_keys(&store, &key_set_b, keys_b).expect("insert b");
             store.seal_key_set(&key_set_b).expect("seal b");
             assert!(budget.stats().in_use <= 64);
 
             let lookups_a: Vec<Option<Vec<u8>>> = (0..220)
                 .map(|i| Some(format!("CUST-{i:06}").into_bytes()))
                 .collect();
-            let res_a = store
-                .contains_batch(&key_set_a, &lookups_a)
-                .expect("contains a");
+            let res_a = contains_test_keys(&store, &key_set_a, &lookups_a).expect("contains a");
             assert!(res_a[..200].iter().all(|&b| b));
             assert!(res_a[200..].iter().all(|&b| !b));
 
             let lookups_b: Vec<Option<Vec<u8>>> = (0..15)
                 .map(|i| Some(format!("ORD-{i:06}").into_bytes()))
                 .collect();
-            let res_b = store
-                .contains_batch(&key_set_b, &lookups_b)
-                .expect("contains b");
+            let res_b = contains_test_keys(&store, &key_set_b, &lookups_b).expect("contains b");
             assert!(res_b[..10].iter().all(|&b| b));
             assert!(res_b[10..].iter().all(|&b| !b));
         }
@@ -4105,16 +4101,17 @@ mod tests {
         let keys: Vec<Vec<u8>> = (0..1024)
             .map(|i| format!("EVT-{i:06}").into_bytes())
             .collect();
-        store.insert_batch(&key_set, keys).expect("insert");
+        insert_test_keys(&store, &key_set, keys).expect("insert");
         assert!(store.spill_count() > 0);
 
-        let lookups: Arc<Vec<Option<Vec<u8>>>> = Arc::new(
+        let lookups: Arc<Vec<Option<KeyDigest>>> = Arc::new(
             (0..1200)
                 .map(|i| {
                     if i % 100 == 99 {
                         None
                     } else {
-                        Some(format!("EVT-{i:06}").into_bytes())
+                        let key = format!("EVT-{i:06}");
+                        Some(store.hash_key(key.as_bytes()))
                     }
                 })
                 .collect(),
@@ -4129,8 +4126,8 @@ mod tests {
             let lookups = Arc::clone(&lookups);
             handles.push(std::thread::spawn(move || {
                 store
-                    .contains_batch(&key_set, &lookups)
-                    .expect("unsealed contains_batch")
+                    .contains_digests(&key_set, &lookups)
+                    .expect("unsealed contains_digests")
             }));
         }
         for h in handles {
@@ -4146,8 +4143,8 @@ mod tests {
             let lookups = Arc::clone(&lookups);
             handles.push(std::thread::spawn(move || {
                 store
-                    .contains_batch(&key_set, &lookups)
-                    .expect("sealed contains_batch")
+                    .contains_digests(&key_set, &lookups)
+                    .expect("sealed contains_digests")
             }));
         }
         for h in handles {
@@ -4166,8 +4163,7 @@ mod tests {
                 columns: vec!["id".to_owned()],
             };
             store.seal_key_set(&empty_ks).expect("seal missing");
-            let res = store
-                .contains_batch(&empty_ks, &[Some(b"any".to_vec()), None])
+            let res = contains_test_keys(&store, &empty_ks, &[Some(b"any".as_slice()), None])
                 .expect("contains missing");
             assert_eq!(res, vec![false, false]);
 
@@ -4176,9 +4172,7 @@ mod tests {
                 source_table: TableId::new("dbo", "small_a"),
                 columns: vec!["id".to_owned()],
             };
-            store
-                .insert_batch(&ks_a, vec![b"A-1".to_vec(), b"A-2".to_vec()])
-                .expect("insert a");
+            insert_test_keys(&store, &ks_a, [b"A-1", b"A-2"]).expect("insert a");
             assert_eq!(store.spill_count(), 0);
             store.seal_key_set(&ks_a).expect("seal a");
 
@@ -4188,39 +4182,34 @@ mod tests {
                 source_table: TableId::new("dbo", "small_b"),
                 columns: vec!["id".to_owned()],
             };
-            store
-                .insert_batch(
-                    &ks_b,
-                    vec![b"B-1".to_vec(), b"B-2".to_vec(), b"B-3".to_vec()],
-                )
-                .expect("insert b");
+            insert_test_keys(&store, &ks_b, [b"B-1", b"B-2", b"B-3"]).expect("insert b");
             assert!(store.spill_count() > 0);
             assert!(budget.stats().in_use <= 64);
 
             assert_eq!(
-                store
-                    .contains_batch(
-                        &ks_a,
-                        &[
-                            Some(b"A-1".to_vec()),
-                            Some(b"A-2".to_vec()),
-                            Some(b"A-3".to_vec())
-                        ]
-                    )
-                    .expect("contains a"),
+                contains_test_keys(
+                    &store,
+                    &ks_a,
+                    &[
+                        Some(b"A-1".as_slice()),
+                        Some(b"A-2".as_slice()),
+                        Some(b"A-3".as_slice()),
+                    ],
+                )
+                .expect("contains a"),
                 vec![true, true, false]
             );
             assert_eq!(
-                store
-                    .contains_batch(
-                        &ks_b,
-                        &[
-                            Some(b"B-1".to_vec()),
-                            Some(b"B-3".to_vec()),
-                            Some(b"B-9".to_vec())
-                        ]
-                    )
-                    .expect("contains b"),
+                contains_test_keys(
+                    &store,
+                    &ks_b,
+                    &[
+                        Some(b"B-1".as_slice()),
+                        Some(b"B-3".as_slice()),
+                        Some(b"B-9".as_slice()),
+                    ],
+                )
+                .expect("contains b"),
                 vec![true, true, false]
             );
         }
@@ -4245,7 +4234,7 @@ mod tests {
             let keys_a: Vec<Vec<u8>> = (0..512)
                 .map(|i| format!("EVICT-A-{i:06}").into_bytes())
                 .collect();
-            store.insert_batch(&ks_a, keys_a).expect("insert a");
+            insert_test_keys(&store, &ks_a, keys_a).expect("insert a");
             assert_eq!(store.spill_count(), 0);
             store.seal_key_set(&ks_a).expect("seal a");
 
@@ -4253,7 +4242,7 @@ mod tests {
             let keys_b: Vec<Vec<u8>> = (0..16)
                 .map(|i| format!("EVICT-B-{i:06}").into_bytes())
                 .collect();
-            store.insert_batch(&ks_b, keys_b).expect("insert b");
+            insert_test_keys(&store, &ks_b, keys_b).expect("insert b");
             assert_eq!(store.spill_count(), 1);
 
             let expected_pages = 512_usize.div_ceil(DIGESTS_PER_PAGE); // 4 pages
@@ -4277,9 +4266,7 @@ mod tests {
                 .map(|i| Some(format!("EVICT-A-{i:06}").into_bytes()))
                 .collect();
             lookups.push(None);
-            let matched = store
-                .contains_batch(&ks_a, &lookups)
-                .expect("contains_batch");
+            let matched = contains_test_keys(&store, &ks_a, &lookups).expect("contains_digests");
             assert_eq!(matched.len(), 613);
             assert!(matched[..512].iter().all(|&b| b));
             assert!(matched[512..].iter().all(|&b| !b));
@@ -4297,9 +4284,8 @@ mod tests {
 
             // Repeated single-key lookup issues at most 1 page read.
             let repeated = vec![Some(b"EVICT-A-000250".to_vec()); 32];
-            let rep_matched = store
-                .contains_batch(&ks_a, &repeated)
-                .expect("repeated contains_batch");
+            let rep_matched =
+                contains_test_keys(&store, &ks_a, &repeated).expect("repeated contains_digests");
             assert!(rep_matched.iter().all(|&b| b));
             let (_, reads_after_rep) =
                 sealed_spilled_stats(&store, &ks_a).expect("evicted sealed spilled stats");
@@ -4325,13 +4311,9 @@ mod tests {
                 source_table: TableId::new("dbo", "tiny_b"),
                 columns: vec!["id".to_owned()],
             };
-            store
-                .insert_batch(&ks_a, vec![b"ONLY-1".to_vec()])
-                .expect("insert tiny a");
+            insert_test_keys(&store, &ks_a, [b"ONLY-1"]).expect("insert tiny a");
             store.seal_key_set(&ks_a).expect("seal tiny a");
-            store
-                .insert_batch(&ks_b, vec![b"ONLY-2".to_vec()])
-                .expect("insert tiny b");
+            insert_test_keys(&store, &ks_b, [b"ONLY-2"]).expect("insert tiny b");
 
             let (fence_len, _) =
                 sealed_spilled_stats(&store, &ks_a).expect("tiny evicted sealed stats");
@@ -4340,12 +4322,12 @@ mod tests {
                 "32B budget must omit fence index to preserve one-digest headroom"
             );
             assert_eq!(
-                store
-                    .contains_batch(
-                        &ks_a,
-                        &[Some(b"ONLY-1".to_vec()), Some(b"MISS".to_vec()), None]
-                    )
-                    .expect("tiny contains a"),
+                contains_test_keys(
+                    &store,
+                    &ks_a,
+                    &[Some(b"ONLY-1".as_slice()), Some(b"MISS".as_slice()), None],
+                )
+                .expect("tiny contains a"),
                 vec![true, false, false]
             );
         }
@@ -4366,7 +4348,7 @@ mod tests {
             let keys: Vec<Vec<u8>> = (0..500)
                 .map(|i| format!("UNSEALED-{i:06}").into_bytes())
                 .collect();
-            store.insert_batch(&key_set, keys).expect("insert");
+            insert_test_keys(&store, &key_set, keys).expect("insert");
 
             // Snapshot unsealed chunk metadata before any reads.
             struct ChunkStats {
@@ -4418,9 +4400,8 @@ mod tests {
                 lookups.push(Some(b"UNSEALED-999999".to_vec()));
                 lookups.push(None);
             }
-            let matched = store
-                .contains_batch(&key_set, &lookups)
-                .expect("unsealed contains_batch");
+            let matched =
+                contains_test_keys(&store, &key_set, &lookups).expect("unsealed contains_digests");
             assert!(matched[..500].iter().all(|&b| b));
             assert!(matched[500..600].iter().all(|&b| !b));
             for triple in matched[600..].as_chunks::<3>().0 {
@@ -4496,10 +4477,8 @@ mod tests {
             let keys_a: Vec<Vec<u8>> = (0..8)
                 .map(|i| format!("TIGHT-A-{i:04}").into_bytes())
                 .collect();
-            store.insert_batch(&ks_a, keys_a).expect("insert tight a");
-            store
-                .insert_batch(&ks_b, vec![b"TIGHT-B-0000".to_vec()])
-                .expect("insert tight b0");
+            insert_test_keys(&store, &ks_a, keys_a).expect("insert tight a");
+            insert_test_keys(&store, &ks_b, [b"TIGHT-B-0000"]).expect("insert tight b0");
 
             let has_unsealed_fence = |store: &KeptKeyStore| -> bool {
                 let guard = store.inner.lock().expect("lock");
@@ -4520,9 +4499,7 @@ mod tests {
                 .try_acquire(192)
                 .expect("try_acquire")
                 .expect("external permit 192B");
-            store
-                .insert_batch(&ks_b, vec![b"TIGHT-B-0001".to_vec()])
-                .expect("insert tight b1");
+            insert_test_keys(&store, &ks_b, [b"TIGHT-B-0001"]).expect("insert tight b1");
             store.seal_key_set(&ks_b).expect("seal tight b");
             let ext_2 = budget
                 .try_acquire(32)
@@ -4532,8 +4509,7 @@ mod tests {
 
             // Inserting into ks_c must invoke detach_spill_victim Step 3 and drop ks_a's unsealed
             // chunk fence index rather than failing with BudgetExceeded.
-            store
-                .insert_batch(&ks_c, vec![b"TIGHT-C-0000".to_vec()])
+            insert_test_keys(&store, &ks_c, [b"TIGHT-C-0000"])
                 .expect("insert tight c must evict unsealed fence index");
             assert!(
                 !has_unsealed_fence(&store),
@@ -4546,28 +4522,26 @@ mod tests {
             let lookups_a: Vec<Option<Vec<u8>>> = (0..10)
                 .map(|i| Some(format!("TIGHT-A-{i:04}").into_bytes()))
                 .collect();
-            let res_a = store
-                .contains_batch(&ks_a, &lookups_a)
-                .expect("contains tight a");
+            let res_a = contains_test_keys(&store, &ks_a, &lookups_a).expect("contains tight a");
             assert!(res_a[..8].iter().all(|&b| b));
             assert!(res_a[8..].iter().all(|&b| !b));
 
-            let res_b = store
-                .contains_batch(
-                    &ks_b,
-                    &[
-                        Some(b"TIGHT-B-0000".to_vec()),
-                        Some(b"TIGHT-B-0001".to_vec()),
-                        Some(b"TIGHT-B-9999".to_vec()),
-                        None,
-                    ],
-                )
-                .expect("contains tight b");
+            let res_b = contains_test_keys(
+                &store,
+                &ks_b,
+                &[
+                    Some(b"TIGHT-B-0000".as_slice()),
+                    Some(b"TIGHT-B-0001".as_slice()),
+                    Some(b"TIGHT-B-9999".as_slice()),
+                    None,
+                ],
+            )
+            .expect("contains tight b");
             assert_eq!(res_b, vec![true, true, false, false]);
 
-            let res_c = store
-                .contains_batch(&ks_c, &[Some(b"TIGHT-C-0000".to_vec()), None])
-                .expect("contains tight c");
+            let res_c =
+                contains_test_keys(&store, &ks_c, &[Some(b"TIGHT-C-0000".as_slice()), None])
+                    .expect("contains tight c");
             assert_eq!(res_c, vec![true, false]);
         }
         assert_eq!(budget.stats().in_use, 0);
@@ -4593,10 +4567,8 @@ mod tests {
             let keys_a: Vec<Vec<u8>> = (0..8)
                 .map(|i| format!("SHARED-A-{i:04}").into_bytes())
                 .collect();
-            store.insert_batch(&ks_a, keys_a).expect("insert shared a");
-            store
-                .insert_batch(&ks_b, vec![b"SHARED-B-0000".to_vec()])
-                .expect("insert shared b");
+            insert_test_keys(&store, &ks_a, keys_a).expect("insert shared a");
+            insert_test_keys(&store, &ks_b, [b"SHARED-B-0000"]).expect("insert shared b");
 
             // Simulate a concurrent reader holding a SpillChunkSnapshot while ks_a is sealed.
             let snapshot = {
@@ -4644,9 +4616,7 @@ mod tests {
             let lookups: Vec<Option<Vec<u8>>> = (0..10)
                 .map(|i| Some(format!("SHARED-A-{i:04}").into_bytes()))
                 .collect();
-            let res = store
-                .contains_batch(&ks_a, &lookups)
-                .expect("contains sealed ks_a");
+            let res = contains_test_keys(&store, &ks_a, &lookups).expect("contains sealed ks_a");
             assert!(res[..8].iter().all(|&b| b));
             assert!(res[8..].iter().all(|&b| !b));
         }
@@ -4670,7 +4640,7 @@ mod tests {
                 let batch: Vec<Vec<u8>> = (0..64_u32)
                     .map(|k| format!("t{idx}-k{k:04}").into_bytes())
                     .collect();
-                store.insert_batch(ks, batch).expect("insert_batch");
+                insert_test_keys(&store, ks, batch).expect("insert_digests");
             }
             assert!(
                 store.spill_count() >= 4,
@@ -4692,7 +4662,7 @@ mod tests {
                     .collect();
                 queries.push(Some(format!("t{idx}-missing").into_bytes()));
                 queries.push(None);
-                let hits = store.contains_batch(ks, &queries).expect("contains_batch");
+                let hits = contains_test_keys(&store, ks, &queries).expect("contains_digests");
                 assert!(hits[..64].iter().all(|&b| b));
                 assert!(!hits[64]);
                 assert!(!hits[65]);
@@ -4978,20 +4948,10 @@ mod tests {
         // - ks_a contains 0..20 (20 matches)
         // - ks_b contains 0..5 and 20..30 (5 overlap with ks_a)
         // - ks_c contains 0..2 and 30..40 (2 overlap with ks_a & ks_b)
-        store
-            .insert_batch(&ks_a, (0..20_i64).map(encode_i64).collect())
-            .expect("insert a");
-        store
-            .insert_batch(
-                &ks_b,
-                (0..5_i64).chain(20..30_i64).map(encode_i64).collect(),
-            )
+        insert_test_keys(&store, &ks_a, (0..20_i64).map(encode_i64)).expect("insert a");
+        insert_test_keys(&store, &ks_b, (0..5_i64).chain(20..30_i64).map(encode_i64))
             .expect("insert b");
-        store
-            .insert_batch(
-                &ks_c,
-                (0..2_i64).chain(30..40_i64).map(encode_i64).collect(),
-            )
+        insert_test_keys(&store, &ks_c, (0..2_i64).chain(30..40_i64).map(encode_i64))
             .expect("insert c");
         store.seal_key_set(&ks_a).expect("seal a");
         store.seal_key_set(&ks_b).expect("seal b");
@@ -5143,23 +5103,15 @@ mod tests {
             buf
         };
 
-        store
-            .insert_batch(
-                &ks_a,
-                [10_i64, 20, 30, 40, 50]
-                    .into_iter()
-                    .map(encode_i64)
-                    .collect(),
-            )
-            .expect("insert a");
-        store
-            .insert_batch(
-                &ks_b,
-                [20_i64, 30, 50].into_iter().map(encode_i64).collect(),
-            )
+        insert_test_keys(
+            &store,
+            &ks_a,
+            [10_i64, 20, 30, 40, 50].into_iter().map(encode_i64),
+        )
+        .expect("insert a");
+        insert_test_keys(&store, &ks_b, [20_i64, 30, 50].into_iter().map(encode_i64))
             .expect("insert b");
-        store
-            .insert_batch(&ks_c, [30_i64, 50].into_iter().map(encode_i64).collect())
+        insert_test_keys(&store, &ks_c, [30_i64, 50].into_iter().map(encode_i64))
             .expect("insert c");
         store.seal_key_set(&ks_a).expect("seal a");
         store.seal_key_set(&ks_b).expect("seal b");
@@ -5375,7 +5327,7 @@ mod tests {
         let keys: Vec<Vec<u8>> = (0..1_000_u32)
             .map(|i| format!("CHUNK-{i:06}").into_bytes())
             .collect();
-        store.insert_batch(&ks, keys).expect("insert 1000");
+        insert_test_keys(&store, &ks, keys).expect("insert 1000");
         assert_eq!(
             store.budget_acquire_calls.load(Ordering::Relaxed),
             1,
@@ -5388,9 +5340,7 @@ mod tests {
         let keys2: Vec<Vec<u8>> = (0..1_000_u32)
             .map(|i| format!("TIGHT-{i:06}").into_bytes())
             .collect();
-        tight_store
-            .insert_batch(&ks, keys2)
-            .expect("insert 1000 tight");
+        insert_test_keys(&tight_store, &ks, keys2).expect("insert 1000 tight");
         let calls = tight_store.budget_acquire_calls.load(Ordering::Relaxed);
         assert!(
             calls <= 16,
@@ -5427,7 +5377,7 @@ mod tests {
                             let batch: Vec<Vec<u8>> = (0..16_u32)
                                 .map(|i| format!("W{w}-K{:04}", chunk * 16 + i).into_bytes())
                                 .collect();
-                            store.insert_batch(ks, batch).expect("concurrent insert");
+                            insert_test_keys(&store, ks, batch).expect("concurrent insert");
                             assert!(
                                 budget.stats().in_use <= 256,
                                 "ByteBudget exceeded during concurrent spills"
@@ -5449,9 +5399,8 @@ mod tests {
                             None,
                         ];
                         for _ in 0..32 {
-                            let hits = store
-                                .contains_batch(&key_sets[r], &probe)
-                                .expect("concurrent contains_batch");
+                            let hits = contains_test_keys(&store, &key_sets[r], &probe)
+                                .expect("concurrent contains_digests");
                             assert!(!hits[2]);
                             assert!(!hits[3]);
                             if writers_done.load(Ordering::Relaxed) {
@@ -5483,9 +5432,8 @@ mod tests {
                     .collect();
                 queries.push(Some(format!("W{w}-MISSING").into_bytes()));
                 queries.push(None);
-                let hits = store
-                    .contains_batch(ks, &queries)
-                    .expect("post-seal contains_batch");
+                let hits =
+                    contains_test_keys(&store, ks, &queries).expect("post-seal contains_digests");
                 assert!(
                     hits[..256].iter().all(|&b| b),
                     "lost key in bucket {w} after concurrent spills and seal"

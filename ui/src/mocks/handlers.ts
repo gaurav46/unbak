@@ -8485,7 +8485,7 @@ export const handlers: HttpHandler[] = [
             ch.new_logical_type ?? ch.new_native_type ?? 'utf8',
             ch.column_name,
           ),
-          forbidden_actions: getLowerEnvForbiddenActions(policy.environment, classification),
+          forbidden_actions: [...getLowerEnvForbiddenActions(policy.environment, classification)],
           existing_rule: existingRuleFor(ch.schema_name, ch.table_name, ch.column_name),
           editable: true,
         });
@@ -8514,7 +8514,9 @@ export const handlers: HttpHandler[] = [
               change_kind: ch.change_kind,
               classification,
               default_action: defaultAction,
-              forbidden_actions: getLowerEnvForbiddenActions(policy.environment, classification),
+              forbidden_actions: [
+                ...getLowerEnvForbiddenActions(policy.environment, classification),
+              ],
               existing_rule: existing,
               editable: true,
             });
@@ -8585,7 +8587,7 @@ export const handlers: HttpHandler[] = [
           change_kind: ch.change_kind,
           classification,
           default_action: existing?.action ?? null,
-          forbidden_actions: getLowerEnvForbiddenActions(policy.environment, classification),
+          forbidden_actions: [...getLowerEnvForbiddenActions(policy.environment, classification)],
           existing_rule: existing,
           editable: existing !== null,
         });
@@ -9225,6 +9227,24 @@ export const handlers: HttpHandler[] = [
     const conn = state.connections.find((c) => c.id === pipe.connection_id);
     const sink = state.sinks.find((s) => s.id === pipe.sink_id);
     const pol = state.policies.find((p) => p.id === pipe.policy_id);
+    const exportedSchedules =
+      pipe.schedules && pipe.schedules.length > 0
+        ? pipe.schedules.map((s) => ({
+            label: s.label ?? null,
+            cron: s.cron,
+            timezone: s.timezone ?? null,
+            enabled: s.enabled,
+          }))
+        : pipe.schedule_cron
+          ? [
+              {
+                label: null,
+                cron: pipe.schedule_cron,
+                timezone: pipe.schedule_timezone ?? null,
+                enabled: pipe.schedule_enabled,
+              },
+            ]
+          : [];
     const exported: PipelineExport = {
       export_version: '1',
       pipeline: {
@@ -9240,6 +9260,7 @@ export const handlers: HttpHandler[] = [
         schedule_cron: pipe.schedule_cron ?? null,
         schedule_timezone: pipe.schedule_timezone ?? null,
         schedule_enabled: pipe.schedule_enabled,
+        schedules: exportedSchedules,
         failure_warning_count: pipe.failure_warning_count ?? null,
         failure_warning_window_hours: pipe.failure_warning_window_hours,
         failure_auto_disable_count: pipe.failure_auto_disable_count ?? null,
@@ -9373,23 +9394,57 @@ export const handlers: HttpHandler[] = [
         );
       }
 
-      let rawCron = cfg.schedule_cron?.trim() || null;
-      const rawTz = rawCron ? cfg.schedule_timezone?.trim() || null : null;
-      if (rawTz && !isValidTimeZone(rawTz)) {
-        throw badRequest(`invalid IANA timezone \`${rawTz}\``);
-      }
-      let nextRunAt: string | null = null;
       const activateSchedule = Boolean(body.activate_schedule);
-      if (rawCron) {
-        const validated = validateCronExpression(rawCron, new Date(), rawTz);
-        if (!validated.valid) throw badRequest(validated.error);
-        rawCron = validated.normalized;
-        if (activateSchedule) {
-          nextRunAt = validated.nextRunIso;
-        }
-      } else if (activateSchedule) {
+      const rawScheduleInputs = Array.isArray(cfg.schedules)
+        ? cfg.schedules
+        : cfg.schedule_cron?.trim()
+          ? [
+              {
+                label: null,
+                cron: cfg.schedule_cron.trim(),
+                timezone: cfg.schedule_timezone?.trim() || null,
+                enabled: activateSchedule,
+              },
+            ]
+          : [];
+      if (rawScheduleInputs.length === 0 && activateSchedule) {
         throw badRequest('cannot activate schedule when schedule_cron is not set');
       }
+      const allExportedDisabled =
+        rawScheduleInputs.length > 0 && rawScheduleInputs.every((s) => s.enabled === false);
+      const resolvedSchedules: NonNullable<Pipeline['schedules']> = rawScheduleInputs.map(
+        (entry) => {
+          const entryCron = entry.cron.trim();
+          const entryTz = entry.timezone?.trim() || null;
+          if (entryTz && !isValidTimeZone(entryTz)) {
+            throw badRequest(`invalid IANA timezone \`${entryTz}\``);
+          }
+          const validated = validateCronExpression(entryCron, new Date(), entryTz);
+          if (!validated.valid) throw badRequest(validated.error);
+          const entryEnabled = activateSchedule
+            ? allExportedDisabled
+              ? true
+              : (entry.enabled ?? true)
+            : false;
+          return {
+            id: crypto.randomUUID(),
+            label: entry.label?.trim() || null,
+            cron: validated.normalized,
+            timezone: entryTz,
+            enabled: entryEnabled,
+            next_run_at: entryEnabled ? validated.nextRunIso : null,
+            last_scheduled_at: null,
+          };
+        },
+      );
+      const earliestEnabled = resolvedSchedules
+        .filter((s) => s.enabled && s.next_run_at)
+        .sort((a, b) => (a.next_run_at ?? '').localeCompare(b.next_run_at ?? ''))[0];
+      const primarySchedule = earliestEnabled ?? resolvedSchedules[0] ?? null;
+      const rawCron = primarySchedule?.cron ?? null;
+      const rawTz = primarySchedule?.timezone ?? null;
+      const anyScheduleEnabled = Boolean(earliestEnabled);
+      const nextRunAt = earliestEnabled?.next_run_at ?? null;
 
       const requestedTagIds = overrides.tag_ids ?? cfg.tag_ids ?? [];
       const resolvedTags = requestedTagIds.map((tagId) => {
@@ -9424,16 +9479,17 @@ export const handlers: HttpHandler[] = [
         pending_freshness_snapshot_at: null,
         schedule_cron: rawCron,
         schedule_timezone: rawTz,
-        schedule_enabled: activateSchedule,
+        schedule_enabled: anyScheduleEnabled,
         next_run_at: nextRunAt,
         last_scheduled_at: existing?.last_scheduled_at ?? null,
+        schedules: resolvedSchedules,
         consecutive_failures: existing?.consecutive_failures ?? 0,
         first_failure_at: existing?.first_failure_at ?? null,
         failure_warning_sent_at: existing?.failure_warning_sent_at ?? null,
         auto_disabled_at:
-          activateSchedule || !rawCron ? null : (existing?.auto_disabled_at ?? null),
+          anyScheduleEnabled || !rawCron ? null : (existing?.auto_disabled_at ?? null),
         auto_disable_reason:
-          activateSchedule || !rawCron ? null : (existing?.auto_disable_reason ?? null),
+          anyScheduleEnabled || !rawCron ? null : (existing?.auto_disable_reason ?? null),
         failure_warning_count:
           cfg.failure_warning_count === undefined ? 2 : cfg.failure_warning_count,
         failure_warning_window_hours: cfg.failure_warning_window_hours ?? 96,

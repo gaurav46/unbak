@@ -1,4 +1,5 @@
 import { useEffect, useRef, type RefObject } from 'react';
+import { restoreFocusOrFallback } from './useDismissFocusRestore';
 
 export interface UseDismissiblePopoverOptions {
   /** Whether the popover is currently open. */
@@ -51,6 +52,7 @@ export function useDismissiblePopover({
     const handlePointerDown = (ev: MouseEvent) => {
       const target = ev.target;
       if (!(target instanceof Node)) return;
+      if (triggerRef.current?.contains(target)) return;
       if (containerRef.current && !containerRef.current.contains(target)) {
         onDismissRef.current();
       }
@@ -58,8 +60,10 @@ export function useDismissiblePopover({
 
     const handleKeyDown = (ev: KeyboardEvent) => {
       if (ev.key === 'Escape') {
+        ev.preventDefault();
+        ev.stopPropagation();
         onDismissRef.current();
-        triggerRef.current?.focus();
+        restoreFocusOrFallback(triggerRef);
       }
     };
 

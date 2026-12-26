@@ -57,13 +57,12 @@ use crate::models::{
 };
 use crate::probes::{ProbePolicy, validate_probe_hostname, validate_probe_ip};
 use crate::store::{
-    MAX_NOTIFICATION_PAYLOAD_PREVIEW_BYTES, MAX_NOTIFICATION_RESPONSE_SNIPPET_BYTES,
-    MAX_NOTIFICATION_URL_LEN, MetadataStore, sanitize_error_detail, sanitize_text_bounded_bytes,
-    validate_email_address, validate_notification_channel_name,
-    validate_notification_custom_headers, validate_notification_email_recipients,
-    validate_notification_events, validate_notification_payload_properties,
-    validate_notification_webhook_url, validate_smtp_host, validate_smtp_port,
-    validate_smtp_username, validate_webhook_header_name,
+    MAX_NOTIFICATION_PAYLOAD_PREVIEW_BYTES, MAX_NOTIFICATION_RESPONSE_SNIPPET_BYTES, MetadataStore,
+    sanitize_error_detail, sanitize_text_bounded_bytes, validate_email_address,
+    validate_notification_channel_name, validate_notification_custom_headers,
+    validate_notification_email_recipients, validate_notification_events,
+    validate_notification_payload_properties, validate_notification_webhook_url_with_options,
+    validate_smtp_host, validate_smtp_port, validate_smtp_username, validate_webhook_header_name,
 };
 
 type HmacSha256 = Hmac<Sha256>;
@@ -2347,48 +2346,6 @@ pub async fn test_workspace_smtp_settings(
     }
 }
 
-fn validate_draft_webhook_url(raw: &str, allow_http_for_tests: bool) -> Result<String> {
-    if !allow_http_for_tests {
-        return validate_notification_webhook_url(raw);
-    }
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(ServerError::Validation(
-            "notification webhook URL must be non-empty".to_owned(),
-        ));
-    }
-    if trimmed.len() > MAX_NOTIFICATION_URL_LEN {
-        return Err(ServerError::Validation(format!(
-            "notification webhook URL must be at most {MAX_NOTIFICATION_URL_LEN} bytes"
-        )));
-    }
-    if trimmed.chars().any(char::is_control) {
-        return Err(ServerError::Validation(
-            "notification webhook URL must not contain control characters".to_owned(),
-        ));
-    }
-    let parsed = reqwest::Url::parse(trimmed).map_err(|_| {
-        ServerError::Validation("notification webhook URL must be a valid URL".to_owned())
-    })?;
-    if !matches!(parsed.scheme(), "https" | "http") {
-        return Err(ServerError::Validation(
-            "notification webhook URL must use the https:// scheme".to_owned(),
-        ));
-    }
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(ServerError::Validation(
-            "notification webhook URL must not embed credentials; bind a signing secret instead"
-                .to_owned(),
-        ));
-    }
-    if parsed.host_str().is_none_or(str::is_empty) {
-        return Err(ServerError::Validation(
-            "notification webhook URL must include a valid host".to_owned(),
-        ));
-    }
-    Ok(trimmed.to_owned())
-}
-
 /// Execute a single SSRF-checked test delivery against a draft alert channel payload (Slack,
 /// generic HTTPS, or email) without persisting the channel or writing a row to
 /// `notification_deliveries`.
@@ -2424,7 +2381,10 @@ pub async fn test_notification_channel_draft(
                 ));
             }
             (
-                validate_draft_webhook_url(&req.url, config.allow_http_for_tests)?,
+                validate_notification_webhook_url_with_options(
+                    &req.url,
+                    config.allow_http_for_tests,
+                )?,
                 Vec::new(),
             )
         }

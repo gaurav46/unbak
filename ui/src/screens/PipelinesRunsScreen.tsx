@@ -61,7 +61,8 @@ import {
   PipelineRunSparkline,
 } from '../components/PipelineRunSparkline';
 import { PipelineSyncStatusPanel } from '../components/PipelineSyncStatusPanel';
-import { WorkspaceHealthStrip } from '../components/WorkspaceHealthStrip';
+import { DetailPopover } from '../components/DetailPopover';
+import { type HealthQueryState, WorkspaceHealthStrip } from '../components/WorkspaceHealthStrip';
 import { RunTimelinePanel } from '../components/RunTimelinePanel';
 import { WorkerOfflineBanner } from '../components/WorkerFleetStatus';
 import { VirtualizedList } from '../components/VirtualizedList';
@@ -172,7 +173,8 @@ import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useSession } from '../context/SessionContext';
 import { resolveStageSelectHandler, useGovernanceStageReadiness } from '../lib/governanceStages';
 import { summarizeRunPartitions } from '../lib/runPartitions';
-import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
+import { useDismissFocusRestore, useListRemovalFocus } from '../lib/useDismissFocusRestore';
+import { useFocusHandoff } from '../lib/useFocusHandoff';
 import { observeElementRectWithFallback } from '../lib/virtualizer';
 import {
   DEFAULT_PRESET_CRON,
@@ -413,6 +415,18 @@ export function PipelinesRunsScreen({
     const validIds = new Set(workspaceTags.map((t) => t.id));
     return selectedTagIds.filter((id) => validIds.has(id));
   }, [pipelineTagsQuery.isSuccess, selectedTagIds, workspaceTags]);
+  const sinksQuery = useSinks({ enabled: canReadCatalog });
+  const sinks = useMemo(() => sinksQuery.data ?? [], [sinksQuery.data]);
+  const connectionsQuery = useConnections({ enabled: canReadCatalog });
+  const connections = useMemo(() => connectionsQuery.data ?? [], [connectionsQuery.data]);
+  const effectiveConnectionFilter = useMemo(() => {
+    if (!connectionsQuery.isSuccess || !connectionFilter) return connectionFilter;
+    return connections.some((conn) => conn.id === connectionFilter) ? connectionFilter : '';
+  }, [connectionsQuery.isSuccess, connectionFilter, connections]);
+  const effectiveSinkFilter = useMemo(() => {
+    if (!sinksQuery.isSuccess || !sinkFilter) return sinkFilter;
+    return sinks.some((sink) => sink.id === sinkFilter) ? sinkFilter : '';
+  }, [sinksQuery.isSuccess, sinkFilter, sinks]);
   const tagUsageCounts = useMemo(() => computePipelineTagUsageCounts(pipelines), [pipelines]);
   const filteredPipelinesQuery = usePipelines({
     enabled: canReadCatalog,
@@ -420,17 +434,22 @@ export function PipelinesRunsScreen({
     schedule_status: pipelineScheduleFilter || undefined,
     tag_ids: effectiveSelectedTagIds.length > 0 ? effectiveSelectedTagIds : undefined,
     health_status: healthStatusFilter || undefined,
-    connection_id: connectionFilter || undefined,
-    sink_id: sinkFilter || undefined,
+    connection_id: effectiveConnectionFilter || undefined,
+    sink_id: effectiveSinkFilter || undefined,
   });
   const healthSummaryQuery = useWorkspacePipelineHealthSummary({
     enabled: canReadCatalog,
     q: debouncedPipelineSearch || undefined,
     schedule_status: pipelineScheduleFilter || undefined,
     tag_ids: effectiveSelectedTagIds.length > 0 ? effectiveSelectedTagIds : undefined,
-    connection_id: connectionFilter || undefined,
-    sink_id: sinkFilter || undefined,
+    connection_id: effectiveConnectionFilter || undefined,
+    sink_id: effectiveSinkFilter || undefined,
   });
+  const healthQueryState: HealthQueryState = healthSummaryQuery.isError
+    ? 'error'
+    : healthSummaryQuery.isLoading || !healthSummaryQuery.data
+      ? 'loading'
+      : 'ready';
   const healthByPipelineId = useMemo(
     () =>
       new Map((healthSummaryQuery.data?.pipelines ?? []).map((item) => [item.pipeline_id, item])),
@@ -444,8 +463,8 @@ export function PipelinesRunsScreen({
     trimmedPipelineSearch ||
     pipelineScheduleFilter ||
     healthStatusFilter ||
-    connectionFilter ||
-    sinkFilter ||
+    effectiveConnectionFilter ||
+    effectiveSinkFilter ||
     effectiveSelectedTagIds.length > 0,
   );
   const handleClearPipelineFilters = () => {
@@ -497,8 +516,6 @@ export function PipelinesRunsScreen({
 
   const policiesQuery = usePolicies(canReadCatalog);
   const policies = policiesQuery.data ?? [];
-  const sinks = useSinks({ enabled: canReadCatalog }).data ?? [];
-  const connections = useConnections({ enabled: canReadCatalog }).data ?? [];
   const dryRun = useDryRunPipeline();
   const startRun = useStartRun();
   const clearPipeline = useClearPipeline();
@@ -1150,9 +1167,12 @@ export function PipelinesRunsScreen({
 
               <WorkspaceHealthStrip
                 counts={healthSummaryQuery.data?.counts}
+                queryState={healthQueryState}
+                error={healthSummaryQuery.error}
+                isFetching={healthSummaryQuery.isFetching}
+                onRetry={() => void healthSummaryQuery.refetch()}
                 activeStatus={healthStatusFilter}
                 onSelectStatus={setHealthStatusFilter}
-                isLoading={healthSummaryQuery.isLoading}
               />
 
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1175,7 +1195,7 @@ export function PipelinesRunsScreen({
                   <Select
                     aria-label="Filter pipelines by source connection"
                     data-testid="pipeline-connection-filter"
-                    value={connectionFilter}
+                    value={effectiveConnectionFilter}
                     onChange={(e) => setConnectionFilter(e.target.value)}
                     className="rounded-full px-3 py-1.5 text-xs"
                   >
@@ -1189,7 +1209,7 @@ export function PipelinesRunsScreen({
                   <Select
                     aria-label="Filter pipelines by destination sink"
                     data-testid="pipeline-sink-filter"
-                    value={sinkFilter}
+                    value={effectiveSinkFilter}
                     onChange={(e) => setSinkFilter(e.target.value)}
                     className="rounded-full px-3 py-1.5 text-xs"
                   >
@@ -1431,7 +1451,7 @@ export function PipelinesRunsScreen({
               <EmptyState
                 icon={Search}
                 title="No matching pipelines"
-                description="No pipelines match the current search text, schedule status, or tag filters."
+                description="No pipelines match the current health status, source connection, destination sink, schedule status, search text, or tag filters."
                 action={{
                   label: 'Clear Filters',
                   onClick: () => {
@@ -1663,18 +1683,20 @@ export function PipelinesRunsScreen({
                                         {pipe.schedule_cron} ({pipe.schedule_timezone ?? 'UTC'})
                                       </span>
                                       {(pipe.schedules?.length ?? 0) > 1 && (
-                                        <span
-                                          data-testid={`pipeline-extra-schedules-${pipe.id}`}
-                                          title={pipe.schedules
-                                            ?.map(
+                                        <DetailPopover
+                                          heading="All schedules"
+                                          content={(pipe.schedules ?? [])
+                                            .map(
                                               (entry, idx) =>
                                                 `${entry.label || `Schedule ${idx + 1}`}: ${entry.cron} (${entry.timezone ?? 'UTC'})${entry.enabled ? '' : ' [paused]'}`,
                                             )
                                             .join('\n')}
-                                          className="inline-flex items-center rounded-full border border-indigo-200 bg-indigo-50 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-700"
+                                          ariaLabel={`All schedules for ${pipe.name}`}
+                                          triggerTestId={`pipeline-extra-schedules-${pipe.id}`}
+                                          triggerClassName="inline-flex items-center rounded-full border border-indigo-200 bg-indigo-50 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-700 hover:bg-indigo-100 cursor-pointer focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
                                         >
                                           +{(pipe.schedules?.length ?? 1) - 1} more
-                                        </span>
+                                        </DetailPopover>
                                       )}
                                       {pipe.schedule_enabled && pipe.next_run_at ? (
                                         <span className="text-slate-500">
@@ -1759,6 +1781,9 @@ export function PipelinesRunsScreen({
                                     pipelineId={pipe.id}
                                     pipelineName={pipe.name}
                                     healthItem={healthItem}
+                                    queryState={healthQueryState}
+                                    isExpanded={isStatusExpanded}
+                                    controlsId={statusPanelId}
                                     onOpenHistory={() => togglePipelineStatusPanel(pipe.id)}
                                   />
                                 </div>
@@ -1773,9 +1798,12 @@ export function PipelinesRunsScreen({
                             </div>
                             <div className="flex flex-wrap items-center gap-1.5 sm:shrink-0">
                               <OutlinedButton
-                                disabled={!canReadCatalog || exportingPipelineId === pipe.id}
+                                disabled={!canReadCatalog}
                                 disabledReason="Exporting pipeline JSON requires catalog read access."
+                                aria-disabled={exportingPipelineId === pipe.id ? 'true' : undefined}
+                                aria-busy={exportingPipelineId === pipe.id ? 'true' : undefined}
                                 onClick={() => {
+                                  if (exportingPipelineId === pipe.id) return;
                                   setActionError(null);
                                   setExportingPipelineId(pipe.id);
                                   exportPipeline.mutate(pipe.id, {
@@ -3548,17 +3576,23 @@ const QUICK_PICK_PRESETS = SCHEDULE_INTERVAL_PRESETS.filter((preset) => preset.q
 
 function ScheduleEditorFields({
   cronFieldId,
+  presetFieldId,
   mode,
   cron,
   timezone,
+  duplicateError,
+  duplicateErrorId,
   onModeChange,
   onCronChange,
   onTimezoneChange,
 }: {
   cronFieldId: string;
+  presetFieldId?: string;
   mode: ScheduleMode;
   cron: string;
   timezone: string;
+  duplicateError?: string | null;
+  duplicateErrorId?: string;
   onModeChange: (nextMode: ScheduleMode) => void;
   onCronChange: (nextCron: string) => void;
   onTimezoneChange: (nextTimezone: string) => void;
@@ -3566,6 +3600,8 @@ function ScheduleEditorFields({
   const { trimmedCron, validation, cronError } = validateScheduleCron(mode, cron, timezone);
   const tzOptions = getTimeZoneOptions(timezone);
   const selectedPreset = findSchedulePreset(trimmedCron);
+  const hasDuplicateError = Boolean(duplicateError);
+  const duplicateDescribedBy = hasDuplicateError ? duplicateErrorId : undefined;
 
   const handleSelectMode = (nextMode: ScheduleMode) => {
     onModeChange(nextMode);
@@ -3600,6 +3636,9 @@ function ScheduleEditorFields({
                   <label className="block space-y-1">
                     <span className="font-medium text-slate-700">Interval preset</span>
                     <Select
+                      id={presetFieldId}
+                      invalid={hasDuplicateError}
+                      aria-describedby={duplicateDescribedBy}
                       value={selectedPreset?.cron ?? DEFAULT_PRESET_CRON}
                       onChange={(e) => onCronChange(e.target.value)}
                       className="w-full rounded-md px-2.5 py-1.5 text-xs"
@@ -3614,6 +3653,8 @@ function ScheduleEditorFields({
                   <label className="block space-y-1">
                     <span className="font-medium text-slate-700">Time zone</span>
                     <Select
+                      invalid={hasDuplicateError}
+                      aria-describedby={duplicateDescribedBy}
                       value={timezone}
                       onChange={(e) => onTimezoneChange(e.target.value)}
                       className="w-full rounded-md px-2.5 py-1.5 text-xs"
@@ -3663,11 +3704,13 @@ function ScheduleEditorFields({
                 label="Cron expression (5-field)"
                 error={cronError}
                 errorLive="polite"
+                extraDescribedBy={duplicateDescribedBy}
                 labelClassName="font-medium text-slate-700"
               >
                 {(fieldProps) => (
                   <TextInput
                     {...fieldProps}
+                    invalid={fieldProps.invalid || hasDuplicateError}
                     value={cron}
                     onChange={(e) => onCronChange(e.target.value)}
                     placeholder="0 2 * * *"
@@ -3678,6 +3721,8 @@ function ScheduleEditorFields({
               <label className="block space-y-1">
                 <span className="font-medium text-slate-700">Time zone</span>
                 <Select
+                  invalid={hasDuplicateError}
+                  aria-describedby={duplicateDescribedBy}
                   value={timezone}
                   onChange={(e) => onTimezoneChange(e.target.value)}
                   className="w-full rounded-md px-2.5 py-1.5 text-xs"
@@ -4003,6 +4048,7 @@ function ClonePipelineModal({
     ]);
     setExpandedScheduleKey(newKey);
     setError(null);
+    return newKey;
   };
 
   const handleRemoveScheduleRow = (key: string) => {
@@ -4018,18 +4064,23 @@ function ClonePipelineModal({
 
   const handleSubmit = (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (isScheduleInvalid && firstInvalidRow) {
-      setExpandedScheduleKey(firstInvalidRow.row.key);
+    if (isScheduleInvalid && firstInvalidRow && expandedScheduleKey !== firstInvalidRow.row.key) {
+      flushSync(() => {
+        setExpandedScheduleKey(firstInvalidRow.row.key);
+      });
     }
+    const invalidScheduleFieldId = firstInvalidRow
+      ? firstInvalidRow.row.mode === 'scheduled'
+        ? `clone-pipeline-schedule-preset-${firstInvalidRow.row.key}`
+        : `clone-pipeline-schedule-cron-${firstInvalidRow.row.key}`
+      : 'clone-pipeline-schedule-cron';
     if (
       !validatePipelineFormSubmission({
         name,
         setNameError,
         nameFieldId: 'clone-pipeline-name',
         isCronInvalid: isScheduleInvalid,
-        cronFieldId: firstInvalidRow
-          ? `clone-pipeline-schedule-cron-${firstInvalidRow.row.key}`
-          : 'clone-pipeline-schedule-cron',
+        cronFieldId: invalidScheduleFieldId,
         namingValidation,
         namingFormatFieldId: 'clone-pipeline-namespace-format',
         namingPrefixFieldId: 'clone-pipeline-table-prefix',
@@ -4518,6 +4569,7 @@ function EditPipelineForm({
     setExpandedScheduleKey(newKey);
     setConfirmClearSchedules(false);
     setError(null);
+    return newKey;
   };
 
   const handleRemoveScheduleRow = (key: string) => {
@@ -4537,18 +4589,23 @@ function EditPipelineForm({
   const submit = (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
     const idPrefix = `edit-pipeline-${pipeline.id}`;
-    if (isScheduleInvalid && firstInvalidRow) {
-      setExpandedScheduleKey(firstInvalidRow.row.key);
+    if (isScheduleInvalid && firstInvalidRow && expandedScheduleKey !== firstInvalidRow.row.key) {
+      flushSync(() => {
+        setExpandedScheduleKey(firstInvalidRow.row.key);
+      });
     }
+    const invalidScheduleFieldId = firstInvalidRow
+      ? firstInvalidRow.row.mode === 'scheduled'
+        ? `${idPrefix}-schedule-preset-${firstInvalidRow.row.key}`
+        : `${idPrefix}-schedule-cron-${firstInvalidRow.row.key}`
+      : `${idPrefix}-schedule-cron`;
     if (
       !validatePipelineFormSubmission({
         name,
         setNameError,
         nameFieldId: `edit-pipeline-name-${pipeline.id}`,
         isCronInvalid: isScheduleInvalid,
-        cronFieldId: firstInvalidRow
-          ? `${idPrefix}-schedule-cron-${firstInvalidRow.row.key}`
-          : `${idPrefix}-schedule-cron`,
+        cronFieldId: invalidScheduleFieldId,
         namingValidation,
         namingFormatFieldId: `${idPrefix}-namespace-format`,
         namingPrefixFieldId: `${idPrefix}-table-prefix`,
@@ -5049,6 +5106,7 @@ function areScheduleInputsEqual(
 
 function MultiScheduleListEditor({
   idPrefix,
+  idScope,
   rows,
   rowEvaluations,
   expandedKey,
@@ -5059,18 +5117,39 @@ function MultiScheduleListEditor({
   disabled = false,
 }: {
   idPrefix: string;
+  idScope?: string;
   rows: readonly ScheduleRowDraft[];
   rowEvaluations: readonly EvaluatedScheduleRow[];
   expandedKey: string | null;
   onExpandedKeyChange: (key: string | null) => void;
   onUpdateRow: (key: string, updater: (row: ScheduleRowDraft) => ScheduleRowDraft) => void;
-  onAddRow: () => void;
-  onRemoveRow: (key: string) => void;
+  onAddRow: () => string | void;
+  onRemoveRow: (key: string, idx: number, displayLabel: string) => void;
   disabled?: boolean;
 }) {
+  const addConfigBtnRef = useRef<HTMLButtonElement | null>(null);
+  const focusHandoff = useFocusHandoff([expandedKey, rows.length]);
+  const { armRemovalFocus, getItemRef } = useListRemovalFocus({
+    itemCount: rows.length,
+    fallbackRef: addConfigBtnRef,
+  });
+
   const activeConfigurationCount = rowEvaluations.filter(
     (entry) => entry.row.mode !== 'manual' && entry.check.trimmedCron !== '',
   ).length;
+
+  const handleAddClick = () => {
+    const newKey = onAddRow();
+    if (newKey) {
+      focusHandoff.requestFocus([`row-label:${newKey}`]);
+    }
+  };
+
+  const handleRemoveClick = (key: string, idx: number, displayLabel: string) => {
+    focusHandoff.cancelFocus();
+    armRemovalFocus(idx);
+    onRemoveRow(key, idx, displayLabel);
+  };
 
   return (
     <div className="space-y-2.5">
@@ -5084,8 +5163,9 @@ function MultiScheduleListEditor({
           )}
         </div>
         <OutlinedButton
+          ref={addConfigBtnRef}
           type="button"
-          onClick={onAddRow}
+          onClick={handleAddClick}
           disabled={disabled || rows.length >= MAX_PIPELINE_SCHEDULES}
           title={
             rows.length >= MAX_PIPELINE_SCHEDULES
@@ -5111,8 +5191,10 @@ function MultiScheduleListEditor({
             const displayLabel = row.label.trim() || `Schedule ${idx + 1}`;
             const effectiveRowEnabled =
               row.mode !== 'manual' && check.trimmedCron !== '' && row.enabled;
-            const rowCronFieldId = `${idPrefix}-cron-${row.key}`;
-            const rowActiveLabelId = `${idPrefix}-active-label-${row.key}`;
+            const rowKeySuffix = idScope ? `${idScope}-${row.key}` : row.key;
+            const rowCronFieldId = `${idPrefix}-cron-${rowKeySuffix}`;
+            const rowPresetFieldId = `${idPrefix}-preset-${rowKeySuffix}`;
+            const rowDuplicateErrorId = `${idPrefix}-duplicate-error-${rowKeySuffix}`;
             const hasRowError = check.isCronInvalid || isDuplicate;
 
             if (!isExpanded) {
@@ -5157,16 +5239,11 @@ function MultiScheduleListEditor({
 
                   <div className="flex items-center gap-2.5 shrink-0">
                     <div className="flex items-center gap-1.5">
-                      <span
-                        id={rowActiveLabelId}
-                        className="text-[11px] font-medium text-slate-600"
-                      >
-                        Active
-                      </span>
+                      <span className="text-[11px] font-medium text-slate-600">Active</span>
                       <Switch
                         size="sm"
                         checked={effectiveRowEnabled}
-                        aria-labelledby={rowActiveLabelId}
+                        aria-label={`${displayLabel} active`}
                         disabled={disabled || row.mode === 'manual' || check.trimmedCron === ''}
                         onClick={() =>
                           onUpdateRow(row.key, (prev) => ({ ...prev, enabled: !prev.enabled }))
@@ -5174,18 +5251,26 @@ function MultiScheduleListEditor({
                       />
                     </div>
                     <button
+                      ref={focusHandoff.register(`row-edit:${row.key}`)}
                       type="button"
                       disabled={disabled}
-                      onClick={() => onExpandedKeyChange(row.key)}
+                      onClick={() => {
+                        onExpandedKeyChange(row.key);
+                        focusHandoff.requestFocus([
+                          `row-collapse:${row.key}`,
+                          `row-label:${row.key}`,
+                        ]);
+                      }}
                       aria-label={`Edit ${displayLabel}`}
                       className="inline-flex items-center justify-center rounded-md p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-800 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 disabled:opacity-50"
                     >
                       <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
                     </button>
                     <button
+                      ref={getItemRef(idx)}
                       type="button"
                       disabled={disabled}
-                      onClick={() => onRemoveRow(row.key)}
+                      onClick={() => handleRemoveClick(row.key, idx, displayLabel)}
                       aria-label={`Remove ${displayLabel}`}
                       className="inline-flex items-center justify-center rounded-md p-1 text-slate-500 hover:bg-rose-50 hover:text-rose-700 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 disabled:opacity-50"
                     >
@@ -5217,6 +5302,7 @@ function MultiScheduleListEditor({
                       aria-hidden="true"
                     />
                     <TextInput
+                      ref={focusHandoff.register(`row-label:${row.key}`)}
                       type="text"
                       value={row.label}
                       disabled={disabled}
@@ -5231,16 +5317,13 @@ function MultiScheduleListEditor({
                   </div>
                   <div className="flex items-center gap-2.5 shrink-0">
                     <div className="flex items-center gap-1.5">
-                      <span
-                        id={rowActiveLabelId}
-                        className="text-[11px] font-medium text-slate-700"
-                      >
+                      <span className="text-[11px] font-medium text-slate-700">
                         {rows.length === 1 ? 'Schedule active' : 'Active'}
                       </span>
                       <Switch
                         size="sm"
                         checked={effectiveRowEnabled}
-                        aria-labelledby={rowActiveLabelId}
+                        aria-label={`${displayLabel} active`}
                         disabled={disabled || row.mode === 'manual' || check.trimmedCron === ''}
                         onClick={() =>
                           onUpdateRow(row.key, (prev) => ({ ...prev, enabled: !prev.enabled }))
@@ -5249,9 +5332,13 @@ function MultiScheduleListEditor({
                     </div>
                     {rows.length > 1 && (
                       <button
+                        ref={focusHandoff.register(`row-collapse:${row.key}`)}
                         type="button"
                         disabled={disabled}
-                        onClick={() => onExpandedKeyChange(null)}
+                        onClick={() => {
+                          onExpandedKeyChange(null);
+                          focusHandoff.requestFocus([`row-edit:${row.key}`]);
+                        }}
                         aria-label={`Collapse ${displayLabel}`}
                         className="inline-flex items-center justify-center rounded-md p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-800 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 disabled:opacity-50"
                       >
@@ -5259,9 +5346,10 @@ function MultiScheduleListEditor({
                       </button>
                     )}
                     <button
+                      ref={getItemRef(idx)}
                       type="button"
                       disabled={disabled}
-                      onClick={() => onRemoveRow(row.key)}
+                      onClick={() => handleRemoveClick(row.key, idx, displayLabel)}
                       aria-label={`Remove ${displayLabel}`}
                       className="inline-flex items-center justify-center rounded-md p-1 text-slate-500 hover:bg-rose-50 hover:text-rose-700 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 disabled:opacity-50"
                     >
@@ -5272,9 +5360,12 @@ function MultiScheduleListEditor({
 
                 <ScheduleEditorFields
                   cronFieldId={rowCronFieldId}
+                  presetFieldId={rowPresetFieldId}
                   mode={row.mode}
                   cron={row.cron}
                   timezone={row.timezone}
+                  duplicateError={duplicateError}
+                  duplicateErrorId={rowDuplicateErrorId}
                   onModeChange={(nextMode) =>
                     onUpdateRow(row.key, (prev) => ({ ...prev, mode: nextMode }))
                   }
@@ -5288,6 +5379,7 @@ function MultiScheduleListEditor({
 
                 {duplicateError && (
                   <p
+                    id={rowDuplicateErrorId}
                     role="alert"
                     className="rounded-md border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] font-medium text-rose-700"
                   >
@@ -5319,6 +5411,7 @@ function pickNextScheduleDefaultCron(rows: readonly ScheduleRowDraft[]): string 
 
 function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClose: () => void }) {
   const updateSchedule = useUpdatePipelineSchedule();
+  const announce = useLiveAnnounce();
   const nextRowKeyRef = useRef(1);
   const [rows, setRows] = useState<ScheduleRowDraft[]>(() => buildInitialScheduleRows(pipeline));
   const [expandedKey, setExpandedKey] = useState<string | null>(() => {
@@ -5369,47 +5462,96 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
   const parsedRetryMaxDelay = Number.parseInt(retryMaxDelayInput, 10);
   const parsedRetryMultiplier = Number.parseFloat(retryMultiplierInput);
 
+  const formErrorSummaryId = `inline-schedule-error-summary-${pipeline.id}`;
+  const warnCountId = `inline-schedule-warn-count-${pipeline.id}`;
+  const warnDaysId = `inline-schedule-warn-days-${pipeline.id}`;
+  const pauseCountId = `inline-schedule-pause-count-${pipeline.id}`;
+  const pauseDaysId = `inline-schedule-pause-days-${pipeline.id}`;
+  const retryMaxAttemptsId = `inline-schedule-retry-max-attempts-${pipeline.id}`;
+  const retryInitialDelayId = `inline-schedule-retry-initial-delay-${pipeline.id}`;
+  const retryMultiplierId = `inline-schedule-retry-multiplier-${pipeline.id}`;
+  const retryMaxDelayId = `inline-schedule-retry-max-delay-${pipeline.id}`;
+
+  const warnCountInvalidBase = !Number.isInteger(parsedWarnCount) || parsedWarnCount < 1;
+  const warnDaysInvalid = !Number.isInteger(parsedWarnDays) || parsedWarnDays < 1;
+  const pauseCountInvalidBase =
+    autoPauseEnabled && (!Number.isInteger(parsedPauseCount) || parsedPauseCount < 1);
+  const pauseDaysInvalid =
+    autoPauseEnabled && (!Number.isInteger(parsedPauseDays) || parsedPauseDays < 1);
+  const warnPauseOrderInvalid =
+    autoPauseEnabled &&
+    !warnCountInvalidBase &&
+    !pauseCountInvalidBase &&
+    parsedWarnCount >= parsedPauseCount;
+  const warnCountInvalid = warnCountInvalidBase || warnPauseOrderInvalid;
+  const pauseCountInvalid = pauseCountInvalidBase || warnPauseOrderInvalid;
+
   let guardrailError: string | null = null;
-  if (!Number.isInteger(parsedWarnCount) || parsedWarnCount < 1) {
+  if (warnCountInvalidBase) {
     guardrailError = 'Warning failure count must be at least 1.';
-  } else if (!Number.isInteger(parsedWarnDays) || parsedWarnDays < 1) {
+  } else if (warnDaysInvalid) {
     guardrailError = 'Warning window must be at least 1 day.';
-  } else if (autoPauseEnabled) {
-    if (!Number.isInteger(parsedPauseCount) || parsedPauseCount < 1) {
-      guardrailError = 'Auto-pause failure count must be at least 1.';
-    } else if (!Number.isInteger(parsedPauseDays) || parsedPauseDays < 1) {
-      guardrailError = 'Auto-pause window must be at least 1 day.';
-    } else if (parsedWarnCount >= parsedPauseCount) {
-      guardrailError = 'Warning failure count must be strictly less than auto-pause failure count.';
-    }
+  } else if (pauseCountInvalidBase) {
+    guardrailError = 'Auto-pause failure count must be at least 1.';
+  } else if (pauseDaysInvalid) {
+    guardrailError = 'Auto-pause window must be at least 1 day.';
+  } else if (warnPauseOrderInvalid) {
+    guardrailError = 'Warning failure count must be strictly less than auto-pause failure count.';
   }
 
-  let retryPolicyError: string | null = null;
-  if (
+  const retryMaxAttemptsInvalid =
     !Number.isInteger(parsedRetryMaxAttempts) ||
     parsedRetryMaxAttempts < 1 ||
-    parsedRetryMaxAttempts > 20
-  ) {
-    retryPolicyError = 'Max attempts must be an integer between 1 and 20.';
-  } else if (
+    parsedRetryMaxAttempts > 20;
+  const retryInitialDelayInvalidBase =
     !Number.isInteger(parsedRetryInitialDelay) ||
     parsedRetryInitialDelay < 1 ||
-    parsedRetryInitialDelay > 3600
-  ) {
-    retryPolicyError = 'Initial delay must be between 1 and 3600 seconds.';
-  } else if (
+    parsedRetryInitialDelay > 3600;
+  const retryMultiplierInvalid =
     !Number.isFinite(parsedRetryMultiplier) ||
     parsedRetryMultiplier < 1 ||
-    parsedRetryMultiplier > 10
-  ) {
-    retryPolicyError = 'Backoff multiplier must be between 1.0 and 10.0.';
-  } else if (
+    parsedRetryMultiplier > 10;
+  const retryMaxDelayRangeInvalid =
     !Number.isInteger(parsedRetryMaxDelay) ||
-    parsedRetryMaxDelay < parsedRetryInitialDelay ||
-    parsedRetryMaxDelay > 86400
-  ) {
+    parsedRetryMaxDelay < 1 ||
+    parsedRetryMaxDelay > 86400;
+  const retryDelayOrderInvalid =
+    !retryInitialDelayInvalidBase &&
+    !retryMaxDelayRangeInvalid &&
+    parsedRetryMaxDelay < parsedRetryInitialDelay;
+  const retryInitialDelayInvalid = retryInitialDelayInvalidBase || retryDelayOrderInvalid;
+  const retryMaxDelayInvalid = retryMaxDelayRangeInvalid || retryDelayOrderInvalid;
+
+  let retryPolicyError: string | null = null;
+  if (retryMaxAttemptsInvalid) {
+    retryPolicyError = 'Max attempts must be an integer between 1 and 20.';
+  } else if (retryInitialDelayInvalidBase) {
+    retryPolicyError = 'Initial delay must be between 1 and 3600 seconds.';
+  } else if (retryMultiplierInvalid) {
+    retryPolicyError = 'Backoff multiplier must be between 1.0 and 10.0.';
+  } else if (retryMaxDelayInvalid) {
     retryPolicyError = 'Max backoff must be at least the initial delay and at most 86400 seconds.';
   }
+
+  const firstInvalidNumericFieldId = warnCountInvalidBase
+    ? warnCountId
+    : warnDaysInvalid
+      ? warnDaysId
+      : pauseCountInvalidBase
+        ? pauseCountId
+        : pauseDaysInvalid
+          ? pauseDaysId
+          : warnPauseOrderInvalid
+            ? warnCountId
+            : retryMaxAttemptsInvalid
+              ? retryMaxAttemptsId
+              : retryInitialDelayInvalidBase
+                ? retryInitialDelayId
+                : retryMultiplierInvalid
+                  ? retryMultiplierId
+                  : retryMaxDelayInvalid
+                    ? retryMaxDelayId
+                    : null;
 
   const backoffPreview = formatBackoffSchedulePreview(
     parsedRetryMaxAttempts,
@@ -5430,6 +5572,7 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
     if (rows.length >= MAX_PIPELINE_SCHEDULES) return;
     const newKey = `schedule-new-${nextRowKeyRef.current++}`;
     const defaultCron = pickNextScheduleDefaultCron(rows);
+    const nextCount = rows.length + 1;
     setRows((prev) => [
       ...prev,
       {
@@ -5444,9 +5587,20 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
     ]);
     setExpandedKey(newKey);
     setError(null);
+    if (nextCount >= MAX_PIPELINE_SCHEDULES) {
+      announce(
+        `Added Schedule ${nextCount}. Maximum of ${MAX_PIPELINE_SCHEDULES} schedule configurations reached.`,
+      );
+    } else {
+      announce(
+        `Added Schedule ${nextCount}. ${nextCount} schedule ${nextCount === 1 ? 'configuration' : 'configurations'} total.`,
+      );
+    }
+    return newKey;
   };
 
-  const handleRemoveRow = (key: string) => {
+  const handleRemoveRow = (key: string, _idx: number, displayLabel: string) => {
+    const remainingCount = rows.length - 1;
     setRows((prev) => {
       const next = prev.filter((row) => row.key !== key);
       if (expandedKey === key) {
@@ -5455,14 +5609,33 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
       return next;
     });
     setError(null);
+    if (remainingCount === 0) {
+      announce(
+        `Removed ${displayLabel}. No recurring schedules configured. Saving will set this pipeline to Manual only.`,
+      );
+    } else {
+      announce(
+        `Removed ${displayLabel}. ${remainingCount} schedule ${remainingCount === 1 ? 'configuration' : 'configurations'} remaining.`,
+      );
+    }
   };
 
   const handleSubmit = (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
     if (!canSave) {
       if (firstInvalidRow) {
-        setExpandedKey(firstInvalidRow.row.key);
-        focusFieldById(`inline-schedule-${pipeline.id}-cron-${firstInvalidRow.row.key}`);
+        const targetFieldId =
+          firstInvalidRow.row.mode === 'scheduled'
+            ? `inline-schedule-preset-${pipeline.id}-${firstInvalidRow.row.key}`
+            : `inline-schedule-cron-${pipeline.id}-${firstInvalidRow.row.key}`;
+        if (expandedKey !== firstInvalidRow.row.key) {
+          flushSync(() => {
+            setExpandedKey(firstInvalidRow.row.key);
+          });
+        }
+        focusFieldById(targetFieldId);
+      } else if (firstInvalidNumericFieldId) {
+        focusFieldById(firstInvalidNumericFieldId);
       }
       return;
     }
@@ -5492,7 +5665,15 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
         },
       },
       {
-        onSuccess: onClose,
+        onSuccess: () => {
+          const savedCount = serializedSchedules.length;
+          announce(
+            savedCount === 0
+              ? `Saved schedule for ${pipeline.name}. Pipeline set to Manual only.`
+              : `Saved ${savedCount} schedule ${savedCount === 1 ? 'configuration' : 'configurations'} for ${pipeline.name}.`,
+          );
+          onClose();
+        },
         onError: (err) => setError(errorMessage(err)),
       },
     );
@@ -5506,7 +5687,8 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
       className="rounded-lg border border-outline bg-slate-50 p-3.5 space-y-3 text-xs"
     >
       <MultiScheduleListEditor
-        idPrefix={`inline-schedule-${pipeline.id}`}
+        idPrefix="inline-schedule"
+        idScope={pipeline.id}
         rows={rows}
         rowEvaluations={rowEvaluations}
         expandedKey={expandedKey}
@@ -5541,8 +5723,11 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
             <label className="flex flex-col justify-between gap-1">
               <span className="text-slate-600 font-medium">Warn after failures</span>
               <TextInput
+                id={warnCountId}
                 type="number"
                 min={1}
+                invalid={warnCountInvalid}
+                aria-describedby={warnCountInvalid ? formErrorSummaryId : undefined}
                 value={warnCountInput}
                 onChange={(e) => {
                   setWarnCountInput(e.target.value);
@@ -5554,8 +5739,11 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
             <label className="flex flex-col justify-between gap-1">
               <span className="text-slate-600 font-medium">Within days (warning)</span>
               <TextInput
+                id={warnDaysId}
                 type="number"
                 min={1}
+                invalid={warnDaysInvalid}
+                aria-describedby={warnDaysInvalid ? formErrorSummaryId : undefined}
                 value={warnDaysInput}
                 onChange={(e) => {
                   setWarnDaysInput(e.target.value);
@@ -5567,9 +5755,12 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
             <label className="flex flex-col justify-between gap-1">
               <span className="text-slate-600 font-medium">Auto-pause after failures</span>
               <TextInput
+                id={pauseCountId}
                 type="number"
                 min={2}
                 disabled={!autoPauseEnabled}
+                invalid={pauseCountInvalid}
+                aria-describedby={pauseCountInvalid ? formErrorSummaryId : undefined}
                 value={pauseCountInput}
                 onChange={(e) => {
                   setPauseCountInput(e.target.value);
@@ -5581,9 +5772,12 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
             <label className="flex flex-col justify-between gap-1">
               <span className="text-slate-600 font-medium">Within days (auto-pause)</span>
               <TextInput
+                id={pauseDaysId}
                 type="number"
                 min={1}
                 disabled={!autoPauseEnabled}
+                invalid={pauseDaysInvalid}
+                aria-describedby={pauseDaysInvalid ? formErrorSummaryId : undefined}
                 value={pauseDaysInput}
                 onChange={(e) => {
                   setPauseDaysInput(e.target.value);
@@ -5607,9 +5801,12 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
             <label className="flex flex-col justify-between gap-1">
               <span className="text-slate-600 font-medium">Max attempts</span>
               <TextInput
+                id={retryMaxAttemptsId}
                 type="number"
                 min={1}
                 max={20}
+                invalid={retryMaxAttemptsInvalid}
+                aria-describedby={retryMaxAttemptsInvalid ? formErrorSummaryId : undefined}
                 value={retryMaxAttemptsInput}
                 onChange={(e) => {
                   setRetryMaxAttemptsInput(e.target.value);
@@ -5621,9 +5818,12 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
             <label className="flex flex-col justify-between gap-1">
               <span className="text-slate-600 font-medium">Initial delay (sec)</span>
               <TextInput
+                id={retryInitialDelayId}
                 type="number"
                 min={1}
                 max={3600}
+                invalid={retryInitialDelayInvalid}
+                aria-describedby={retryInitialDelayInvalid ? formErrorSummaryId : undefined}
                 value={retryInitialDelayInput}
                 onChange={(e) => {
                   setRetryInitialDelayInput(e.target.value);
@@ -5635,10 +5835,13 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
             <label className="flex flex-col justify-between gap-1">
               <span className="text-slate-600 font-medium">Backoff multiplier</span>
               <TextInput
+                id={retryMultiplierId}
                 type="number"
                 min={1}
                 max={10}
                 step={0.5}
+                invalid={retryMultiplierInvalid}
+                aria-describedby={retryMultiplierInvalid ? formErrorSummaryId : undefined}
                 value={retryMultiplierInput}
                 onChange={(e) => {
                   setRetryMultiplierInput(e.target.value);
@@ -5650,9 +5853,12 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
             <label className="flex flex-col justify-between gap-1">
               <span className="text-slate-600 font-medium">Max backoff (sec)</span>
               <TextInput
+                id={retryMaxDelayId}
                 type="number"
                 min={1}
                 max={86400}
+                invalid={retryMaxDelayInvalid}
+                aria-describedby={retryMaxDelayInvalid ? formErrorSummaryId : undefined}
                 value={retryMaxDelayInput}
                 onChange={(e) => {
                   setRetryMaxDelayInput(e.target.value);
@@ -5671,7 +5877,7 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
         </div>
       </div>
 
-      <FormErrorSummary error={validationError ?? error} />
+      <FormErrorSummary id={formErrorSummaryId} error={validationError ?? error} />
 
       <div className="flex flex-wrap items-center justify-end gap-2 pt-1 border-t border-slate-200">
         <OutlinedButton
@@ -7001,10 +7207,13 @@ function RunDetail({
 
   useEffect(() => {
     if (activeTab !== 'partitions' || !highlightedPartitionKey) return;
-    highlightedPartitionRowRef.current?.scrollIntoView?.({
+    const row = highlightedPartitionRowRef.current;
+    if (!row) return;
+    row.scrollIntoView?.({
       block: 'center',
       behavior: 'smooth',
     });
+    row.focus({ preventScroll: true });
   }, [activeTab, highlightedPartitionKey]);
 
   const currentRunId = run?.id;
@@ -7028,8 +7237,9 @@ function RunDetail({
       setToggledTables((prev) => ({ ...prev, [tableKey]: true }));
       setHighlightedPartitionKey(`${tableKey}::${partitionId}`);
       setActiveTab('partitions');
+      announce(`Jumped to partition ${partitionId} in ${tableKey}.`);
     },
-    [],
+    [announce],
   );
 
   const handleRetryTable = useCallback(
@@ -7814,13 +8024,14 @@ function RunDetail({
                                                         ? highlightedPartitionRowRef
                                                         : undefined
                                                     }
+                                                    tabIndex={isHighlighted ? -1 : undefined}
                                                     data-partition-id={p.partition_id}
                                                     data-highlighted={
                                                       isHighlighted ? 'true' : undefined
                                                     }
                                                     className={
                                                       isHighlighted
-                                                        ? `${display.rowClassName} bg-primary-tint/70 ring-2 ring-inset ring-primary`
+                                                        ? `${display.rowClassName} bg-primary-tint/70 ring-2 ring-inset ring-primary focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-primary`
                                                         : display.rowClassName
                                                     }
                                                   >

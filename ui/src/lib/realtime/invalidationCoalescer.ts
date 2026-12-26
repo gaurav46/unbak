@@ -1,5 +1,6 @@
 import type { InvalidateQueryFilters, QueryClient, QueryKey } from '@tanstack/react-query';
 import type { PolicyExport, RealtimeEvent } from '../../api/types';
+import { createPrivacySummaryQueryPredicate } from '../privacySummary';
 import {
   consumeClassificationReviewEcho,
   hasClassificationReviewEcho,
@@ -54,6 +55,22 @@ function auditTarget(immediate = false): InvalidationTarget {
   };
 }
 
+function privacySummaryTarget(snapshotId?: string | null): InvalidationTarget {
+  const normalizedSnapshotId = snapshotId && snapshotId.length > 0 ? snapshotId : null;
+  const queryKey = ['policies'] as const;
+  const filterTag = normalizedSnapshotId
+    ? `privacy-summary:${normalizedSnapshotId}`
+    : 'privacy-summary:all';
+  return {
+    lane: 'operational',
+    dedupeKey: serializeInvalidationKey(queryKey, false, filterTag),
+    filter: {
+      queryKey,
+      predicate: createPrivacySummaryQueryPredicate(normalizedSnapshotId),
+    },
+  };
+}
+
 /**
  * Pure event-to-invalidation resolver mapping a server-pushed {@link RealtimeEvent}
  * to narrowed React Query invalidation targets and coalesce lanes.
@@ -97,6 +114,7 @@ export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly Inv
       targets.push(
         opTarget(['governance', 'readiness'], { exact: true }),
         opTarget(['schema-changes']),
+        privacySummaryTarget(),
         auditTarget(),
       );
       return targets;
@@ -126,7 +144,11 @@ export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly Inv
       ];
     case 'classification_reviewed': {
       const snapshotId = event.route_context?.snapshot_id;
-      return [opTarget(snapshotId ? ['snapshots', snapshotId] : ['snapshots']), auditTarget()];
+      return [
+        opTarget(snapshotId ? ['snapshots', snapshotId] : ['snapshots']),
+        privacySummaryTarget(snapshotId),
+        auditTarget(),
+      ];
     }
     case 'classification_rule_pack_created':
     case 'classification_rule_pack_updated':
@@ -463,6 +485,7 @@ export class InvalidationCoalescer {
 
     const entries = [...lane.pending.values()];
     lane.pending.clear();
+    const echoIdsToConsume = new Set<string>();
     for (const entry of entries) {
       if (
         entry.echoIds !== null &&
@@ -470,11 +493,14 @@ export class InvalidationCoalescer {
         [...entry.echoIds].every((id) => hasClassificationReviewEcho(id))
       ) {
         for (const id of entry.echoIds) {
-          consumeClassificationReviewEcho(id);
+          echoIdsToConsume.add(id);
         }
         continue;
       }
       void this.queryClient.invalidateQueries(entry.filter);
+    }
+    for (const id of echoIdsToConsume) {
+      consumeClassificationReviewEcho(id);
     }
   }
 

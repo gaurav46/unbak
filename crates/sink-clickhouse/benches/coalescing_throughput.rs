@@ -8,13 +8,17 @@
 #![expect(clippy::expect_used, clippy::unwrap_used, clippy::cast_precision_loss)]
 
 use std::collections::HashMap;
+use std::hint::black_box;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use arrow_array::{Int64Array, RecordBatch, StringArray};
+use arrow_array::{
+    BooleanArray, Decimal128Array, FixedSizeBinaryArray, Int64Array, RecordBatch, StringArray,
+};
 use arrow_schema::Schema;
 use futures::stream;
-use sink_clickhouse::{ClickHouseConfig, ClickHouseSink};
+use sink_clickhouse::native::{AppendBoundedOutcome, CachedNativeSchema};
+use sink_clickhouse::{ClickHouseConfig, ClickHouseSink, PreparedNativeBlock};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -472,6 +476,210 @@ async fn bench_high_batch_count_small_batches_zero_rtt() {
     assert_eq!(budget.stats().in_use, 0);
 }
 
+fn native_bool_uuid_decimal_schema(nullable: bool) -> Arc<Schema> {
+    Arc::new(Schema::new(vec![
+        LogicalType::Boolean
+            .to_arrow_field("flag", nullable)
+            .unwrap(),
+        LogicalType::Uuid.to_arrow_field("uid", nullable).unwrap(),
+        LogicalType::decimal(9, 2)
+            .unwrap()
+            .to_arrow_field("dec32", nullable)
+            .unwrap(),
+        LogicalType::decimal(18, 4)
+            .unwrap()
+            .to_arrow_field("dec64", nullable)
+            .unwrap(),
+    ]))
+}
+
+fn make_native_bool_uuid_decimal_batch(rows: usize, nullable: bool) -> RecordBatch {
+    let schema = native_bool_uuid_decimal_schema(nullable);
+    let bool_arr = if nullable {
+        BooleanArray::from(
+            (0..rows)
+                .map(|i| {
+                    if i % 10 == 0 {
+                        None
+                    } else {
+                        Some((i.wrapping_mul(37) ^ (i >> 3)) & 1 == 0)
+                    }
+                })
+                .collect::<Vec<_>>(),
+        )
+    } else {
+        BooleanArray::from(
+            (0..rows)
+                .map(|i| (i.wrapping_mul(37) ^ (i >> 3)) & 1 == 0)
+                .collect::<Vec<_>>(),
+        )
+    };
+
+    let uuid_bytes: Vec<[u8; 16]> = (0..rows)
+        .map(|i| {
+            let v = u64::try_from(i).expect("u64");
+            let hi = v.wrapping_mul(0x9E37_79B9_7F4A_7C15).to_be_bytes();
+            let lo = v.wrapping_mul(0xBF58_476D_1CE4_E5B9).to_be_bytes();
+            let mut out = [0u8; 16];
+            out[..8].copy_from_slice(&hi);
+            out[8..].copy_from_slice(&lo);
+            out
+        })
+        .collect();
+    let uuid_arr = if nullable {
+        FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+            uuid_bytes.iter().enumerate().map(|(i, b)| {
+                if i % 10 == 0 {
+                    None
+                } else {
+                    Some(b.as_slice())
+                }
+            }),
+            16,
+        )
+        .unwrap()
+    } else {
+        FixedSizeBinaryArray::try_from_iter(uuid_bytes.iter().map(|b| b.as_slice())).unwrap()
+    };
+
+    let dec32_arr = if nullable {
+        Decimal128Array::from(
+            (0..rows)
+                .map(|i| {
+                    if i % 10 == 0 {
+                        None
+                    } else {
+                        Some(i128::from(
+                            i32::try_from((i % 200_000) as isize - 100_000).expect("i32"),
+                        ))
+                    }
+                })
+                .collect::<Vec<_>>(),
+        )
+    } else {
+        Decimal128Array::from(
+            (0..rows)
+                .map(|i| i128::from(i32::try_from((i % 200_000) as isize - 100_000).expect("i32")))
+                .collect::<Vec<_>>(),
+        )
+    }
+    .with_precision_and_scale(9, 2)
+    .unwrap();
+
+    let dec64_arr = if nullable {
+        Decimal128Array::from(
+            (0..rows)
+                .map(|i| {
+                    if i % 10 == 0 {
+                        None
+                    } else {
+                        Some(i128::from(
+                            i64::try_from(i).expect("i64").wrapping_mul(10_007) - 500_000_000,
+                        ))
+                    }
+                })
+                .collect::<Vec<_>>(),
+        )
+    } else {
+        Decimal128Array::from(
+            (0..rows)
+                .map(|i| {
+                    i128::from(i64::try_from(i).expect("i64").wrapping_mul(10_007) - 500_000_000)
+                })
+                .collect::<Vec<_>>(),
+        )
+    }
+    .with_precision_and_scale(18, 4)
+    .unwrap();
+
+    RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(bool_arr),
+            Arc::new(uuid_arr),
+            Arc::new(dec32_arr),
+            Arc::new(dec64_arr),
+        ],
+    )
+    .unwrap()
+}
+
+fn bench_native_bool_uuid_decimal_encoders() {
+    const ROWS: usize = 65_536;
+    const WARMUP: usize = 10;
+    const ITERS: usize = 200;
+
+    for (label, nullable) in [("non-null", false), ("10%-nullable", true)] {
+        let batch = make_native_bool_uuid_decimal_batch(ROWS, nullable);
+        let cached = CachedNativeSchema::prepare(batch.schema_ref(), WriteMode::Raw, &[]).unwrap();
+        let prepared = PreparedNativeBlock::prepare(&batch, WriteMode::Raw, &[]).unwrap();
+        let expected_bytes = prepared.encoded_bytes();
+
+        let mut buf = Vec::with_capacity(expected_bytes);
+
+        // Warmup + measure CachedNativeSchema::append_batch_bounded
+        for _ in 0..WARMUP {
+            buf.clear();
+            let outcome = cached
+                .append_batch_bounded(&batch, &mut buf, expected_bytes)
+                .unwrap();
+            assert_eq!(
+                outcome,
+                AppendBoundedOutcome::Appended {
+                    bytes_written: expected_bytes,
+                    rows: u64::try_from(ROWS).unwrap(),
+                }
+            );
+            black_box(buf.as_slice());
+        }
+        let t0 = Instant::now();
+        let mut bounded_total = 0usize;
+        for _ in 0..ITERS {
+            buf.clear();
+            let outcome = cached
+                .append_batch_bounded(black_box(&batch), &mut buf, expected_bytes)
+                .unwrap();
+            assert_eq!(
+                outcome,
+                AppendBoundedOutcome::Appended {
+                    bytes_written: expected_bytes,
+                    rows: u64::try_from(ROWS).unwrap(),
+                }
+            );
+            bounded_total += expected_bytes;
+            black_box(buf.as_slice());
+        }
+        let bounded_elapsed = t0.elapsed();
+        assert_eq!(bounded_total, expected_bytes * ITERS);
+        let bounded_mib_s =
+            (bounded_total as f64 / (1024.0 * 1024.0)) / bounded_elapsed.as_secs_f64();
+
+        // Warmup + measure PreparedNativeBlock::append_to
+        for _ in 0..WARMUP {
+            buf.clear();
+            let written = prepared.append_to(&mut buf).unwrap();
+            assert_eq!(written, expected_bytes);
+            black_box(buf.as_slice());
+        }
+        let t1 = Instant::now();
+        let mut prepared_total = 0usize;
+        for _ in 0..ITERS {
+            buf.clear();
+            let written = prepared.append_to(&mut buf).unwrap();
+            prepared_total += written;
+            black_box(buf.as_slice());
+        }
+        let prepared_elapsed = t1.elapsed();
+        assert_eq!(prepared_total, expected_bytes * ITERS);
+        let prepared_mib_s =
+            (prepared_total as f64 / (1024.0 * 1024.0)) / prepared_elapsed.as_secs_f64();
+
+        println!(
+            "Native encoder ({label}, {ROWS} rows x {ITERS} iters, {expected_bytes} B/block):\n  CachedNativeSchema::append_batch_bounded: {bounded_elapsed:?} ({bounded_mib_s:.1} MiB/s)\n  PreparedNativeBlock::append_to:           {prepared_elapsed:?} ({prepared_mib_s:.1} MiB/s)"
+        );
+    }
+}
+
 fn main() {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -483,5 +691,6 @@ fn main() {
         bench_pipelined_vs_sequential_with_simulated_rtt().await;
         bench_utf8_small_batches_zero_rtt().await;
         bench_high_batch_count_small_batches_zero_rtt().await;
+        bench_native_bool_uuid_decimal_encoders();
     });
 }

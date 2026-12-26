@@ -3576,4 +3576,80 @@ describe('SubsettingPanel', () => {
     );
     expect(within(preview).getByRole('button', { name: 'Truncate (1)' })).toBeInTheDocument();
   });
+
+  it('keeps Out-of-subset tables accessible name clean and links out-of-subset-count via aria-describedby only when preview is valid', async () => {
+    const user = userEvent.setup();
+    const oosTables: PolicyTableRule[] = [
+      { schema_name: 'dbo', table_name: 'Patients', mode: 'de_identify', columns: [], rows: [] },
+      { schema_name: 'dbo', table_name: 'SessionLogs', mode: 'de_identify', columns: [], rows: [] },
+    ];
+    const oosCatalog: CatalogTable[] = [
+      {
+        id: 't-a11y-1',
+        schema_name: 'dbo',
+        table_name: 'Patients',
+        primary_key: ['patient_id'],
+        columns: [],
+        foreign_keys: [],
+      },
+      {
+        id: 't-a11y-2',
+        schema_name: 'dbo',
+        table_name: 'SessionLogs',
+        primary_key: ['log_id'],
+        columns: [],
+        foreign_keys: [],
+      },
+    ];
+
+    function ControlledPanel({ validTarget }: { validTarget: boolean }) {
+      const [sub, setSub] = useState<PolicySubsettingConfig | null>({
+        targets: validTarget
+          ? [
+              {
+                target_schema: 'dbo',
+                target_table: 'Patients',
+                sample_percent: 10,
+                root_predicate: null,
+              },
+            ]
+          : [],
+        seed_ref: 'seed-oos-a11y',
+        lookup_mode: 'full',
+        out_of_subset_mode: 'full',
+        cycle_break_edges: [],
+      });
+      return (
+        <SubsettingPanel
+          tables={oosTables}
+          catalogTables={oosCatalog}
+          subsetting={sub}
+          editable={true}
+          onChange={setSub}
+        />
+      );
+    }
+
+    const { unmount } = render(<ControlledPanel validTarget={true} />);
+
+    // Exact accessible name must not fold in the status paragraph text.
+    const oosSelect = screen.getByRole('combobox', { name: 'Out-of-subset tables' });
+    const countParagraph = screen.getByTestId('out-of-subset-count');
+    expect(countParagraph.id).toBeTruthy();
+    expect(oosSelect).toHaveAttribute('aria-describedby', countParagraph.id);
+    expect(oosSelect).toHaveAccessibleDescription('1 unconnected table will copy all rows.');
+
+    await user.selectOptions(oosSelect, 'truncate');
+    expect(oosSelect).toHaveAccessibleDescription(
+      '1 unconnected table will emit 0 rows (schemas preserved). Upstream lookups remain protected.',
+    );
+
+    unmount();
+
+    // When preview is invalid (no target selected), omit aria-describedby so it does not dangle.
+    render(<ControlledPanel validTarget={false} />);
+    const invalidPreviewSelect = screen.getByRole('combobox', { name: 'Out-of-subset tables' });
+    expect(screen.queryByTestId('out-of-subset-count')).not.toBeInTheDocument();
+    expect(invalidPreviewSelect).not.toHaveAttribute('aria-describedby');
+  });
 });

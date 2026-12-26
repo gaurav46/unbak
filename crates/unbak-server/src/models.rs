@@ -5076,6 +5076,10 @@ pub struct PipelineExportConfig {
     /// Imported pipelines stay paused by default unless `activate_schedule: true` is passed.
     #[serde(default)]
     pub schedule_enabled: bool,
+    /// Full list of schedule entries exported from the pipeline (optional for backward compatibility
+    /// with legacy v1 bundles that only carry scalar schedule fields).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedules: Option<Vec<PipelineScheduleEntryInput>>,
     /// Consecutive terminal failures required before emitting a warning (`None` disables warnings).
     #[serde(default = "default_failure_warning_count")]
     pub failure_warning_count: Option<u32>,

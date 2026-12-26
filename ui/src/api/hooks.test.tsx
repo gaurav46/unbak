@@ -517,6 +517,29 @@ describe('useReviewClassifications', () => {
     expect(catalogFetchCount).toBe(1);
     const untouchedTableBefore = catalogResult.current.data?.tables[1];
 
+    const policyId = '00000000-0000-4000-8006-000000000301';
+    const otherPolicyId = '00000000-0000-4000-8006-000000000302';
+    queryClient.setQueryData(['policies'], [{ id: policyId }]);
+    queryClient.setQueryData(['policies', policyId, 'versions', 1], { version: { id: 'ver-1' } });
+    queryClient.setQueryData(['policies', policyId, 'subset-estimate', 'hash-1'], {
+      estimated_rows: 100,
+    });
+    queryClient.setQueryData(['policies', policyId, 'privacy-summary', 'hash-target'], {
+      policy_id: policyId,
+      snapshot_id: snapshotId,
+    });
+    queryClient.setQueryData(['policies', policyId, 'privacy-summary', 'hash-null'], {
+      policy_id: policyId,
+      snapshot_id: null,
+    });
+    queryClient.setQueryData(['policies', policyId, 'privacy-summary', 'hash-absent'], {
+      policy_id: policyId,
+    });
+    queryClient.setQueryData(['policies', otherPolicyId, 'privacy-summary', 'hash-other'], {
+      policy_id: otherPolicyId,
+      snapshot_id: otherSnapshotId,
+    });
+
     const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries');
     const { result: reviewResult } = renderHook(() => useReviewClassifications(snapshotId), {
       wrapper,
@@ -541,11 +564,16 @@ describe('useReviewClassifications', () => {
     ]);
     expect(patchedCatalog?.tables[1]).toBe(untouchedTableBefore);
 
-    // Only ['snapshots', snapshotId, 'classifications'] is invalidated; catalog and other snapshots stay fresh with zero catalog refetches.
-    expect(invalidateSpy).toHaveBeenCalledTimes(1);
+    // Invalidates ['snapshots', snapshotId, 'classifications'] and matching privacy-summary queries;
+    // catalog, other snapshots, unrelated policies, versions, and subset-estimate stay fresh with zero catalog refetches.
+    expect(invalidateSpy).toHaveBeenCalledTimes(2);
     expect(invalidateSpy).toHaveBeenCalledWith({
       queryKey: ['snapshots', snapshotId, 'classifications'],
     });
+    const privacySummaryCall = invalidateSpy.mock.calls.find(
+      ([arg]) => JSON.stringify(arg?.queryKey) === JSON.stringify(['policies']),
+    );
+    expect(typeof privacySummaryCall?.[0]?.predicate).toBe('function');
     expect(queryClient.getQueryState(['snapshots', snapshotId, 'catalog'])?.isInvalidated).toBe(
       false,
     );
@@ -558,6 +586,29 @@ describe('useReviewClassifications', () => {
     expect(
       queryClient.getQueryState(['snapshots', otherSnapshotId, 'classifications'])?.isInvalidated,
     ).toBe(false);
+    expect(
+      queryClient.getQueryState(['policies', policyId, 'privacy-summary', 'hash-target'])
+        ?.isInvalidated,
+    ).toBe(true);
+    expect(
+      queryClient.getQueryState(['policies', policyId, 'privacy-summary', 'hash-null'])
+        ?.isInvalidated,
+    ).toBe(true);
+    expect(
+      queryClient.getQueryState(['policies', policyId, 'privacy-summary', 'hash-absent'])
+        ?.isInvalidated,
+    ).toBe(true);
+    expect(
+      queryClient.getQueryState(['policies', otherPolicyId, 'privacy-summary', 'hash-other'])
+        ?.isInvalidated,
+    ).toBe(false);
+    expect(queryClient.getQueryState(['policies'])?.isInvalidated).toBe(false);
+    expect(queryClient.getQueryState(['policies', policyId, 'versions', 1])?.isInvalidated).toBe(
+      false,
+    );
+    expect(
+      queryClient.getQueryState(['policies', policyId, 'subset-estimate', 'hash-1'])?.isInvalidated,
+    ).toBe(false);
     expect(catalogFetchCount).toBe(1);
 
     // Returned ClassificationRecord IDs are recorded in the local echo registry.
@@ -566,8 +617,9 @@ describe('useReviewClassifications', () => {
     expect(hasClassificationReviewEcho('cls-sug-reject')).toBe(true);
   });
 
-  it('skips invalidation when snapshotId is null or when all reviews fail', async () => {
+  it('skips all invalidation when all reviews fail and invalidates privacy-summary without snapshot invalidation when snapshotId is null', async () => {
     const snapshotId = '00000000-0000-4000-8004-000000000303';
+    const policyId = '00000000-0000-4000-8006-000000000303';
     server.use(
       http.post(`${API_BASE}/classifications/:id/review`, () =>
         HttpResponse.json({ error: { code: 'conflict', message: 'stale' } }, { status: 409 }),
@@ -578,6 +630,14 @@ describe('useReviewClassifications', () => {
       defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
     });
     queryClient.setQueryData(['snapshots', snapshotId, 'classifications'], []);
+    queryClient.setQueryData(['policies'], [{ id: policyId }]);
+    queryClient.setQueryData(['policies', policyId, 'privacy-summary', 'hash-1'], {
+      policy_id: policyId,
+      snapshot_id: snapshotId,
+    });
+    queryClient.setQueryData(['policies', policyId, 'subset-estimate', 'hash-1'], {
+      estimated_rows: 100,
+    });
     const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries');
 
     const wrapper = ({ children }: { children: ReactNode }) => (
@@ -594,7 +654,7 @@ describe('useReviewClassifications', () => {
     expect(failedOutcome.failures).toHaveLength(1);
     expect(invalidateSpy).not.toHaveBeenCalled();
 
-    // Null snapshotId with a succeeding review also skips snapshot invalidation.
+    // Null snapshotId with a succeeding review skips snapshot invalidation but still invalidates privacy-summary queries.
     server.use(
       http.post(`${API_BASE}/classifications/:id/review`, ({ params }) =>
         HttpResponse.json({
@@ -616,7 +676,21 @@ describe('useReviewClassifications', () => {
       { suggestionId: 'sug-null', body: { decision: 'accept' } },
     ]);
     expect(nullOutcome.reviewed).toBe(1);
-    expect(invalidateSpy).not.toHaveBeenCalled();
+    expect(invalidateSpy).toHaveBeenCalledTimes(1);
+    const nullPrivacySummaryCall = invalidateSpy.mock.calls.find(
+      ([arg]) => JSON.stringify(arg?.queryKey) === JSON.stringify(['policies']),
+    );
+    expect(typeof nullPrivacySummaryCall?.[0]?.predicate).toBe('function');
+    expect(
+      queryClient.getQueryState(['snapshots', snapshotId, 'classifications'])?.isInvalidated,
+    ).toBe(false);
+    expect(
+      queryClient.getQueryState(['policies', policyId, 'privacy-summary', 'hash-1'])?.isInvalidated,
+    ).toBe(true);
+    expect(queryClient.getQueryState(['policies'])?.isInvalidated).toBe(false);
+    expect(
+      queryClient.getQueryState(['policies', policyId, 'subset-estimate', 'hash-1'])?.isInvalidated,
+    ).toBe(false);
   });
 });
 

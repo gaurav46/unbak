@@ -509,6 +509,11 @@ export interface ActionButtonProps extends ComponentPropsWithRef<'button'> {
   tone?: ActionButtonTone;
   /** True while the mutation or async action triggered by this button is in flight. */
   pending?: boolean;
+  /**
+   * When `true`, keeps the button focusable while `pending` (using `aria-disabled="true"`
+   * instead of native `disabled`) so activating the button does not drop keyboard focus.
+   */
+  preserveFocusWhenPending?: boolean;
   /** Replacement label shown alongside the spinner while `pending` is true. */
   pendingLabel?: string;
   /** Optional leading icon rendered when not pending. */
@@ -536,33 +541,48 @@ export function ActionButton({
   tone = 'primary',
   type = 'button',
   pending = false,
+  preserveFocusWhenPending = false,
   pendingLabel,
   icon,
   disabled,
   disabledReason,
   title,
   'aria-describedby': ariaDescribedBy,
+  'aria-disabled': ariaDisabledProp,
+  onClick,
   children,
   className,
   ...props
 }: ActionButtonProps) {
   const reasonId = useId();
+  const isSoftDisabled = Boolean(preserveFocusWhenPending && pending && !disabled);
+  const isNativeDisabled = Boolean(disabled || (pending && !preserveFocusWhenPending));
   const showReason = Boolean(disabled && disabledReason);
   const describedBy = showReason
     ? [ariaDescribedBy, reasonId].filter(Boolean).join(' ')
     : ariaDescribedBy;
+
+  const handleClick: ComponentPropsWithRef<'button'>['onClick'] = (event) => {
+    if (isSoftDisabled) {
+      event.preventDefault();
+      return;
+    }
+    onClick?.(event);
+  };
 
   return (
     <>
       <button
         {...props}
         type={type}
-        disabled={Boolean(disabled || pending)}
+        disabled={isNativeDisabled}
+        aria-disabled={isSoftDisabled ? true : ariaDisabledProp}
         aria-busy={pending ? true : undefined}
+        onClick={onClick || isSoftDisabled ? handleClick : undefined}
         title={showReason ? (title ?? disabledReason) : title}
         aria-describedby={describedBy}
         className={cx(
-          'inline-flex items-center justify-center gap-1.5 transition-colors disabled:cursor-not-allowed disabled:opacity-50',
+          'inline-flex items-center justify-center gap-1.5 transition-colors disabled:cursor-not-allowed disabled:opacity-50 aria-disabled:cursor-not-allowed aria-disabled:opacity-50',
           ACTION_BUTTON_TONES[tone],
           className,
         )}

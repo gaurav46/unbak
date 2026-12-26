@@ -5762,6 +5762,14 @@ fn build_schemas() -> Value {
         [
             ("schedule_enabled", json!({ "type": "boolean" })),
             (
+                "schedules",
+                json!({
+                    "type": ["array", "null"],
+                    "items": ref_schema("PipelineScheduleEntryInput"),
+                    "maxItems": 10
+                }),
+            ),
+            (
                 "post_job_scripts",
                 json!({ "type": "array", "items": ref_schema("PostJobScriptInput") }),
             ),
