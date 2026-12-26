@@ -192,10 +192,21 @@ export function useConnectionsOverview(options?: {
         overview.map((entry) => entry.connection),
       );
       for (const entry of overview) {
-        queryClient.setQueryData(
-          ['connections', entry.connection.id, 'snapshots'],
-          entry.snapshots,
-        );
+        const existingSnapshots = queryClient.getQueryData<SourceSnapshot[]>([
+          'connections',
+          entry.connection.id,
+          'snapshots',
+        ]);
+        if (
+          !existingSnapshots ||
+          !entry.has_more_snapshots ||
+          existingSnapshots.length <= entry.snapshots.length
+        ) {
+          queryClient.setQueryData(
+            ['connections', entry.connection.id, 'snapshots'],
+            entry.snapshots,
+          );
+        }
         queryClient.setQueryData(
           ['connections', entry.connection.id, 'discovery-jobs'],
           entry.discovery_jobs,

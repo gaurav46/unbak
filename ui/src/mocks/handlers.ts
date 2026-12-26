@@ -4550,7 +4550,7 @@ export const handlers: HttpHandler[] = [
         .filter((s) => s.connection_id === connection.id)
         .sort((a, b) => a.discovered_at.localeCompare(b.discovered_at) || a.id.localeCompare(b.id));
       const snapshots = allSnapshots.slice(-snapshotLimit);
-      const latest = allSnapshots[allSnapshots.length - 1];
+      const latest = allSnapshots.at(-1);
       const discoveryJobs = state.discoveryJobs
         .filter((j) => j.connection_id === connection.id)
         .sort((a, b) => b.created_at.localeCompare(a.created_at) || b.id.localeCompare(a.id))

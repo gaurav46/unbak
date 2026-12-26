@@ -2749,7 +2749,15 @@ async fn run_channel_worker(
                             tokio::select! {
                                 biased;
                                 () = cancel.cancelled() => break,
-                                _ = in_flight.join_next() => {}
+                                Some(res) = in_flight.join_next() => {
+                                    if let Err(err) = res {
+                                        tracing::warn!(
+                                            channel_id = %channel_id,
+                                            error = %err,
+                                            "notification delivery task failed during idle drain"
+                                        );
+                                    }
+                                }
                             }
                         }
                         if cancel.is_cancelled() {
