@@ -40,3 +40,30 @@ export function formatTimestamp(iso: string): string {
 export function formatQualifiedTableName(schemaName: string, tableName: string): string {
   return schemaName ? `${schemaName}.${tableName}` : tableName;
 }
+
+interface FormatRelativeTimeOptions {
+  /** Current epoch timestamp in ms. When `null`, returns `subSecondLabel`. Defaults to `Date.now()`. */
+  nowMs?: number | null;
+  /** Label returned when `nowMs` is `null` or elapsed time is under 1 second. Defaults to `'just now'`. */
+  subSecondLabel?: string;
+  /** Value returned when `iso` cannot be parsed. Defaults to `subSecondLabel`. */
+  invalidFallback?: string;
+}
+
+export function formatRelativeTime(iso: string, options: FormatRelativeTimeOptions = {}): string {
+  const { nowMs, subSecondLabel = 'just now', invalidFallback = subSecondLabel } = options;
+  const ts = Date.parse(iso);
+  if (Number.isNaN(ts)) return invalidFallback;
+  if (nowMs === null) return subSecondLabel;
+  const effectiveNowMs = nowMs ?? Date.now();
+  const diffMs = effectiveNowMs - ts;
+  if (diffMs < 1_000) return subSecondLabel;
+  const secs = Math.floor(diffMs / 1_000);
+  if (secs < 60) return `${secs}s ago`;
+  const mins = Math.floor(secs / 60);
+  if (mins < 60) return `${mins}m ago`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return `${hours}h ago`;
+  const days = Math.floor(hours / 24);
+  return `${days}d ago`;
+}
