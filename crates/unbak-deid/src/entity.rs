@@ -227,27 +227,6 @@ pub fn hmac_sha256_framed(key: &SecretBytes, domain: &[u8], parts: &[&[u8]]) -> 
     out
 }
 
-/// Compute length-prefixed `HMAC-SHA256` over a sequence of byte slices using canonical `u32`
-/// big-endian length prefixes (no raw delimiter characters).
-///
-/// Prefer [`hmac_sha256_framed`] with an explicit technique domain tag at all call sites.
-///
-/// # Panics
-/// Never panics: RFC 2104 HMAC-SHA256 accepts keys of any length.
-#[must_use]
-pub fn hmac_sha256_delimited(key: &SecretBytes, parts: &[&[u8]]) -> [u8; 32] {
-    #[expect(clippy::expect_used)]
-    let mut mac =
-        HmacSha256::new_from_slice(key.expose_secret()).expect("HMAC-SHA256 accepts any key size");
-    for part in parts {
-        update_len_prefixed(&mut mac, part);
-    }
-    let result = mac.finalize().into_bytes();
-    let mut out = [0_u8; 32];
-    out.copy_from_slice(&result);
-    out
-}
-
 /// Pre-keyed, domain-separated `HMAC-SHA256` prefix state with canonical `u32` big-endian
 /// length-prefixed framing.
 ///
