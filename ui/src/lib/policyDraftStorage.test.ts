@@ -8,6 +8,7 @@ import {
   POLICY_DRAFT_STORAGE_PREFIX,
   savePolicyDraft,
   subscribePolicyDrafts,
+  transferPolicyDraft,
   type PolicyDraftState,
 } from './policyDraftStorage';
 
@@ -108,5 +109,27 @@ describe('policyDraftStorage', () => {
     } finally {
       unsubscribe();
     }
+  });
+
+  it('transfers a draft to a cloned policy and clears the source policy draft', () => {
+    const source = sampleDraft('pol-source', 3, 'Source Policy');
+    savePolicyDraft('user-a', source);
+
+    const transferred = transferPolicyDraft(
+      'user-a',
+      'pol-source',
+      'pol-clone',
+      'Cloned Policy',
+      source.draft,
+    );
+
+    expect(transferred.policyId).toBe('pol-clone');
+    expect(transferred.policyName).toBe('Cloned Policy');
+    expect(transferred.baseVersionId).toBeNull();
+    expect(transferred.baseVersionNumber).toBe(0);
+    expect(transferred.draft).toEqual(source.draft);
+    expect(loadPolicyDraft('user-a', 'pol-source')).toBeNull();
+    expect(loadPolicyDraft('user-a', 'pol-clone')).toEqual(transferred);
+    expect(getUserPolicyDraftSummary('user-a')).toBe('named:Cloned Policy');
   });
 });
