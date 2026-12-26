@@ -28,4 +28,3 @@ unbak-testkit = { path = "../unbak-testkit" }
 [[bench]]
 name = "classify_wide_table"
 harness = false
-

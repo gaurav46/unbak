@@ -890,14 +890,14 @@ mod tests {
     #[test]
     fn regex_set_evaluation_matches_linear_regex_for_builtin_custom_and_fallback_packs() {
         let hipaa = RulePack::hipaa_18().compile().expect("compile hipaa18");
-        let secrets = RulePack::secrets().compile().expect("compile secrets");
+        let builtin_pack_b = RulePack::secrets().compile().expect("compile secrets");
         let (custom, oversized) = build_custom_and_oversized_packs();
         assert!(
             hipaa.regex_set.is_some(),
             "built-in HIPAA-18 pack must compile into a RegexSet"
         );
         assert!(
-            secrets.regex_set.is_some(),
+            builtin_pack_b.regex_set.is_some(),
             "built-in Secrets pack must compile into a RegexSet"
         );
         assert!(custom.regex_set.is_some());
@@ -934,7 +934,7 @@ mod tests {
             LogicalType::Uuid,
         ];
 
-        for pack in [&hipaa, &secrets, &custom, &oversized] {
+        for pack in [&hipaa, &builtin_pack_b, &custom, &oversized] {
             for name in sample_names {
                 for lt in &sample_types {
                     let meta = col(name, lt.clone());
