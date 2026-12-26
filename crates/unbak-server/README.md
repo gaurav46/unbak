@@ -206,9 +206,10 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   `is_lower_env_action_forbidden`, and `PolicyCompiler::compile_preview` (used by
   `POST /api/policies/{id}/preview`) require every selected column in a `lower-env` policy to carry a
   classification, treat reviewed catalog classifications as authoritative (rejecting conflicting
-  caller-supplied labels), and forbid `keep`, `cast`, and `generalize` on `phi.direct` and
-  `free_text_possible_phi` columns as well as `keep`, `cast`, `redact`, and `generalize` on
-  `secret` columns — both on base column rules and in row-rule `column_overrides`. Policy validation
+  caller-supplied labels), and forbid `keep`, `cast`, `generalize`, `categorical`, and `noise` on
+  `phi.direct` and `free_text_possible_phi` columns as well as `keep`, `cast`, `redact`,
+  `generalize`, `categorical`, and `noise` on `secret` columns — both on base column rules and in
+  row-rule `column_overrides`. Policy validation
   also enforces `json_mask` / `xml_mask` `path_rules` and `on_parse_error` bounds (including
   lower-env restrictions and rejecting `json_mask`/`xml_mask` inside row-rule overrides),
   intra-table `fake` `link_group` consistency (matching `key_name` and effective `entity_type`), and
