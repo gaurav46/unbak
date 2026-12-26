@@ -5082,4 +5082,149 @@ describe('TransformPresetDrawer', () => {
     await user.click(manageLink);
     expect(onManagePresets).toHaveBeenCalledTimes(1);
   });
+
+  it('restores focus when removing custom_categorical rows and uses an accessible 24px+ high-contrast remove button', async () => {
+    const user = userEvent.setup();
+    renderHarness({
+      canPreview: false,
+      initialColumnRule: {
+        column: 'tier',
+        action: 'custom_categorical',
+        classification: 'public',
+        transform_params: {
+          values: [
+            { value: 'Gold', weight: 5 },
+            { value: 'Silver', weight: 3 },
+            { value: 'Bronze', weight: 2 },
+          ],
+        },
+      },
+    });
+
+    await user.click(screen.getByRole('button', { name: /configure parameters for mrn/i }));
+    const dialog = screen.getByRole('dialog');
+
+    const removeBtn3 = within(dialog).getByRole('button', { name: 'Remove category 3' });
+    expect(removeBtn3).toHaveClass(
+      'inline-flex',
+      'min-h-6',
+      'min-w-6',
+      'items-center',
+      'justify-center',
+      'text-slate-600',
+      'hover:text-slate-800',
+    );
+    expect(removeBtn3).not.toHaveClass('text-slate-400');
+    const glyph = removeBtn3.querySelector('span[aria-hidden="true"]');
+    expect(glyph).not.toBeNull();
+    expect(glyph).toHaveTextContent('×');
+
+    // Removing the last row (3 -> 2) moves focus to the preceding surviving remove button.
+    await user.click(removeBtn3);
+    const removeBtn2 = within(dialog).getByRole('button', { name: 'Remove category 2' });
+    expect(removeBtn2).toHaveFocus();
+
+    // Removing the last removable row (2 -> 1, unmounting all remove buttons) moves focus to the first category value input.
+    await user.click(removeBtn2);
+    expect(
+      within(dialog).queryByRole('button', { name: /remove category/i }),
+    ).not.toBeInTheDocument();
+    const firstValueInput = within(dialog).getByLabelText('Category value 1');
+    expect(firstValueInput).toHaveFocus();
+  });
+
+  it('restores focus to the first category value input after clicking Load default categories', async () => {
+    const user = userEvent.setup();
+    renderHarness({
+      canPreview: false,
+      initialColumnRule: {
+        column: 'tier',
+        action: 'custom_categorical',
+        classification: 'public',
+        transform_params: {
+          values: [],
+        },
+      },
+    });
+
+    await user.click(screen.getByRole('button', { name: /configure parameters for mrn/i }));
+    const dialog = screen.getByRole('dialog');
+
+    const loadDefaultsBtn = within(dialog).getByRole('button', {
+      name: /load default categories/i,
+    });
+    await user.click(loadDefaultsBtn);
+
+    expect(
+      within(dialog).queryByRole('button', { name: /load default categories/i }),
+    ).not.toBeInTheDocument();
+    const firstValueInput = within(dialog).getByLabelText('Category value 1');
+    expect(firstValueInput).toHaveFocus();
+  });
+
+  it('links ConsistentWithSelector helper text to the select via aria-describedby without polluting its accessible name', async () => {
+    const user = userEvent.setup();
+    const queryClient = createQueryClient();
+    const session = issueMockSession('alex.steward');
+
+    function ConsistentSelectHarness() {
+      const [colRule, setColRule] = useState<PolicyColumnRule>({
+        column: 'billing_amount',
+        action: 'noise',
+        classification: 'public',
+        transform_params: {
+          noise_mode: 'additive',
+          scale: 5,
+          consistent: true,
+        },
+      });
+      return (
+        <QueryClientProvider client={queryClient}>
+          <LiveAnnouncerProvider>
+            <SessionProvider initialSession={session}>
+              <TransformPresetDrawer
+                policyId={POLICY_CLINICAL}
+                snapshotId={SNAP_CLINICAL_FULL}
+                environment="lower-env"
+                tableRule={{
+                  schema_name: 'dbo',
+                  table_name: 'Invoices',
+                  columns: [colRule],
+                  rows: [],
+                }}
+                columnRule={colRule}
+                catalogColumns={[
+                  { name: 'account_id', dataType: 'Int64' },
+                  { name: 'billing_amount', dataType: 'Decimal128(10, 2)' },
+                ]}
+                presets={SAMPLE_PRESETS}
+                editable
+                canAuthor
+                canPreview={false}
+                onUpdateColumn={(patch) => setColRule((prev) => ({ ...prev, ...patch }))}
+                onClose={() => {}}
+              />
+            </SessionProvider>
+          </LiveAnnouncerProvider>
+        </QueryClientProvider>
+      );
+    }
+
+    render(<ConsistentSelectHarness />);
+    const dialog = screen.getByRole('dialog');
+
+    const refSelect = within(dialog).getByRole('combobox', { name: 'Consistent with' });
+    const describedById = refSelect.getAttribute('aria-describedby');
+    expect(describedById).toBeTruthy();
+    const descriptionEl = document.getElementById(describedById!);
+    expect(descriptionEl).not.toBeNull();
+    expect(refSelect).toHaveAccessibleDescription(
+      /derives deterministic noise from this column's own value/i,
+    );
+
+    await user.selectOptions(refSelect, 'account_id');
+    expect(refSelect).toHaveAccessibleDescription(
+      /derives deterministic noise from account_id instead of this column's own value/i,
+    );
+  });
 });
