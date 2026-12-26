@@ -272,7 +272,94 @@ describe('TokenPasswordSetupScreen', () => {
         <TokenPasswordSetupScreen {...props} isRetryingValidation={true} />
       </ThemeProvider>,
     );
-    expect(screen.getByRole('button', { name: /retrying…/i })).toBeDisabled();
+    const retryingButton = screen.getByRole('button', { name: /retrying…/i });
+    expect(retryingButton).not.toBeDisabled();
+    expect(retryingButton).toHaveAttribute('aria-disabled', 'true');
+    expect(retryingButton).toHaveAttribute('aria-busy', 'true');
+  });
+
+  it('preserves keyboard focus on Try again during pending retries and repeat failures, and focuses New password on recovery', async () => {
+    const user = userEvent.setup();
+    const onRetryValidation = vi.fn();
+
+    const { rerender, props } = renderScreen({
+      isTransientError: true,
+      isRetryingValidation: false,
+      onRetryValidation,
+    });
+
+    const tryAgainButton = screen.getByRole('button', { name: 'Try again' });
+    tryAgainButton.focus();
+    expect(tryAgainButton).toHaveFocus();
+
+    await user.keyboard('{Enter}');
+    expect(onRetryValidation).toHaveBeenCalledTimes(1);
+
+    // Pending retry keeps focus on the soft-disabled button and blocks duplicate activations.
+    rerender(
+      <ThemeProvider>
+        <TokenPasswordSetupScreen {...props} isTransientError={true} isRetryingValidation={true} />
+      </ThemeProvider>,
+    );
+    const retryingButton = screen.getByRole('button', { name: 'Retrying…' });
+    expect(retryingButton).toHaveFocus();
+    expect(document.activeElement).not.toBe(document.body);
+    expect(retryingButton).not.toBeDisabled();
+    expect(retryingButton).toHaveAttribute('aria-disabled', 'true');
+    expect(retryingButton).toHaveAttribute('aria-busy', 'true');
+
+    await user.keyboard('{Enter}');
+    expect(onRetryValidation).toHaveBeenCalledTimes(1);
+
+    // Repeat failure keeps focus on Try again so the user can retry again.
+    rerender(
+      <ThemeProvider>
+        <TokenPasswordSetupScreen {...props} isTransientError={true} isRetryingValidation={false} />
+      </ThemeProvider>,
+    );
+    const retryAfterFailure = screen.getByRole('button', { name: 'Try again' });
+    expect(retryAfterFailure).toHaveFocus();
+    expect(document.activeElement).not.toBe(document.body);
+    expect(retryAfterFailure).not.toHaveAttribute('aria-disabled');
+    expect(retryAfterFailure).not.toHaveAttribute('aria-busy');
+
+    // Successful recovery clears isTransientError and moves focus to the New password input.
+    rerender(
+      <ThemeProvider>
+        <TokenPasswordSetupScreen
+          {...props}
+          isTransientError={false}
+          isRetryingValidation={false}
+        />
+      </ThemeProvider>,
+    );
+    expect(document.activeElement).not.toBe(document.body);
+    expect(screen.getByLabelText('New password')).toHaveFocus();
+  });
+
+  it('falls back focus to main when transient error recovers while completionCard replaces the form', () => {
+    const { rerender, props } = renderScreen({
+      isTransientError: true,
+      isRetryingValidation: true,
+    });
+
+    rerender(
+      <ThemeProvider>
+        <TokenPasswordSetupScreen
+          {...props}
+          isTransientError={false}
+          isRetryingValidation={false}
+          completionCard={
+            <section aria-label="Password reset complete">
+              <h2>Password updated</h2>
+            </section>
+          }
+        />
+      </ThemeProvider>,
+    );
+
+    expect(document.activeElement).not.toBe(document.body);
+    expect(screen.getByRole('main')).toHaveFocus();
   });
 
   it('focuses the transient-error heading when transitioning from loading and the invalid heading when transitioning to invalid', () => {

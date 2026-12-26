@@ -32,14 +32,13 @@ export function PasswordResetScreen({ token, onBackToSignIn }: PasswordResetScre
   }, [completedUsername]);
 
   const resetInfo = resetQuery.data;
-  const isTransientError = resetQuery.isError && isTransientQueryError(resetQuery.error);
-  const isInvalid = !isTransientError && (resetQuery.isError || !resetInfo);
+  const hasTransientQueryError = resetQuery.isError && isTransientQueryError(resetQuery.error);
 
   const setup = useTokenPasswordSetup({
     passwordFieldId: 'reset-password',
     confirmPasswordFieldId: 'reset-confirm-password',
     isTokenReady: Boolean(resetInfo),
-    hasTransientTokenError: isTransientError,
+    hasTransientTokenError: hasTransientQueryError,
     onRefetchToken: () => resetQuery.refetch(),
     getAadPrefix: () => (resetInfo ? `auth.password-reset.confirm:${resetInfo.reset_id}` : null),
     onSubmitSealedPassword: async (pqcEncryptedPassword) => {
@@ -52,6 +51,9 @@ export function PasswordResetScreen({ token, onBackToSignIn }: PasswordResetScre
     fallbackErrorMessage: 'Unable to reset password.',
     resetPendingOnSuccess: true,
   });
+
+  const isTransientError = hasTransientQueryError || setup.isRetryingToken;
+  const isInvalid = !isTransientError && (resetQuery.isError || !resetInfo);
 
   return (
     <TokenPasswordSetupScreen
@@ -99,7 +101,7 @@ export function PasswordResetScreen({ token, onBackToSignIn }: PasswordResetScre
           </section>
         ) : undefined
       }
-      isLoading={resetQuery.isLoading}
+      isLoading={resetQuery.isLoading && !setup.isRetryingToken}
       loadingAriaLabel="Validating password reset link"
       loadingMessage="Verifying reset link…"
       isTransientError={isTransientError}
