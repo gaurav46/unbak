@@ -533,7 +533,9 @@ describe('LoginScreen', () => {
 
     const resetSection = screen.getByRole('region', { name: /reset password/i });
     await waitFor(() => {
-      expect(within(resetSection).getByRole('alert')).toHaveTextContent(/unable to check password reset availability/i);
+      expect(within(resetSection).getByRole('alert')).toHaveTextContent(
+        /unable to check password reset availability/i,
+      );
     });
     expect(
       within(resetSection).queryByRole('form', { name: /request password reset/i }),
@@ -563,7 +565,9 @@ describe('LoginScreen', () => {
 
     const reopenedSection = screen.getByRole('region', { name: /reset password/i });
     await waitFor(() => {
-      expect(within(reopenedSection).getByRole('alert')).toHaveTextContent(/unable to check password reset availability/i);
+      expect(within(reopenedSection).getByRole('alert')).toHaveTextContent(
+        /unable to check password reset availability/i,
+      );
     });
 
     statusResponse = 'smtp_disabled';
@@ -738,6 +742,7 @@ describe('LoginScreen', () => {
       expect(disabledStatus).toHaveAttribute('aria-atomic', 'true');
       expect(disabledStatus).toHaveTextContent(/self-service email reset is not enabled/i);
     });
+  });
 
   it('shows an error banner with Retry when password reset status lookup fails and recovers on Retry', async () => {
     const user = userEvent.setup();
@@ -805,3 +810,4 @@ describe('LoginScreen', () => {
     expect(warningBanner).toHaveTextContent(/contact a workspace administrator/i);
     expect(within(resetForm).queryByRole('status')).not.toBeInTheDocument();
   });
+});

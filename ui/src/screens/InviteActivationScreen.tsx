@@ -29,7 +29,7 @@ export function InviteActivationScreen({
     passwordFieldId: 'invite-password',
     confirmPasswordFieldId: 'invite-confirm-password',
     isTokenReady: Boolean(invite),
-    getAadPrefix: () => (invite ? `auth.invite.accept:${invite.id}:` : null),
+    getAadPrefix: () => (invite ? `auth.invite.accept:${invite.invitation_id}` : null),
     onSubmitSealedPassword: async (pqcEncryptedPassword) => {
       const loginResponse = await acceptMutation.mutateAsync({
         token,
@@ -59,7 +59,7 @@ export function InviteActivationScreen({
         inviteQuery.error,
         'This invitation may have expired, been revoked, or already been used.',
       )}
-      formAriaLabel="Set password and activate account"
+      formAriaLabel="Activate account"
       summaryCard={
         invite ? (
           <div className="rounded-lg border border-slate-200 bg-slate-50 p-3.5 text-xs text-slate-700 space-y-2">
@@ -112,7 +112,7 @@ export function InviteActivationScreen({
       pending={setup.pending}
       canSubmit={setup.canSubmit}
       pendingLabel="Activating…"
-      submitLabel="Set password & sign in"
+      submitLabel="Activate account & sign in"
       submitIcon={<CheckCircle2 className="h-4 w-4" aria-hidden="true" />}
       onPasswordChange={setup.handlePasswordChange}
       onConfirmPasswordChange={setup.handleConfirmPasswordChange}

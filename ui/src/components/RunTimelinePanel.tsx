@@ -316,7 +316,7 @@ export function RunTimelinePanel({ run, onInspectPartition }: RunTimelinePanelPr
         pinnedByFocus,
       });
     },
-    [],
+    [cancelHoverClose],
   );
 
   const clearHoverTooltip = useCallback(
@@ -548,7 +548,7 @@ export function RunTimelinePanel({ run, onInspectPartition }: RunTimelinePanelPr
               </span>
             )}
           </div>
-          <div className=\"flex-1 relative isolate h-full\">
+          <div className="flex-1 relative isolate h-full">
             {renderGridlines()}
             {row.bar && renderBarButton(row.bar, 'h-5', row.isBottleneck)}
           </div>
@@ -605,7 +605,7 @@ export function RunTimelinePanel({ run, onInspectPartition }: RunTimelinePanelPr
               </span>
             )}
           </div>
-          <div className=\"flex-1 relative isolate h-full\">
+          <div className="flex-1 relative isolate h-full">
             {renderGridlines()}
             {row.segments.map((segment) => renderBarButton(segment, 'h-4', false))}
           </div>
@@ -657,7 +657,7 @@ export function RunTimelinePanel({ run, onInspectPartition }: RunTimelinePanelPr
               </span>
             )}
           </div>
-          <div className=\"flex-1 relative isolate h-full\">
+          <div className="flex-1 relative isolate h-full">
             {renderGridlines()}
             {renderBarButton(row.bar, 'h-5', row.isBottleneck || row.hasFailure)}
           </div>
@@ -695,7 +695,7 @@ export function RunTimelinePanel({ run, onInspectPartition }: RunTimelinePanelPr
             </span>
           )}
         </div>
-        <div className=\"flex-1 relative isolate h-full\">
+        <div className="flex-1 relative isolate h-full">
           {renderGridlines()}
           {renderBarButton(row.bar, 'h-5', row.isBottleneck)}
         </div>

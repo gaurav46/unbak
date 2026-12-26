@@ -107,8 +107,8 @@ describe('ConnectorSetupGuidePanel', () => {
 
     const guide = screen.getByRole('complementary', { name: /setup guide: postgresql/i });
     expect(within(guide).getByRole('button', { name: /^tls$/i })).toHaveAttribute(
-      'aria-pressed',
-      'true',
+      'aria-current',
+      'location',
     );
 
     // Keyboard activation of jump pill selects Permissions section
@@ -133,8 +133,8 @@ describe('ConnectorSetupGuidePanel', () => {
       </LiveAnnouncerProvider>,
     );
     expect(within(guide).getByRole('button', { name: /^permissions$/i })).toHaveAttribute(
-      'aria-pressed',
-      'true',
+      'aria-current',
+      'location',
     );
 
     // Copy PostgreSQL SQL grant snippet
@@ -195,8 +195,8 @@ describe('ConnectorSetupGuidePanel', () => {
     // Change SSL Mode to verify-full -> highlights TLS section and updates guidance
     await user.selectOptions(within(connForm).getByLabelText(/ssl mode/i), 'verify-full');
     expect(within(pgGuide).getByRole('button', { name: /^tls$/i })).toHaveAttribute(
-      'aria-pressed',
-      'true',
+      'aria-current',
+      'location',
     );
     expect(pgGuide).toHaveTextContent(/required for verify-full/i);
 
@@ -204,16 +204,16 @@ describe('ConnectorSetupGuidePanel', () => {
     const sshMethodSelect = within(connForm).getByLabelText(/ssh tunnel method/i);
     await user.click(sshMethodSelect);
     expect(within(pgGuide).getByRole('button', { name: /ssh tunnel/i })).toHaveAttribute(
-      'aria-pressed',
-      'true',
+      'aria-current',
+      'location',
     );
 
     // Focus Secret Key -> syncs highlight to Permissions section
     const secretSelect = within(connForm).getByLabelText(/^secret key$/i);
     await user.click(secretSelect);
     expect(within(pgGuide).getByRole('button', { name: /^permissions$/i })).toHaveAttribute(
-      'aria-pressed',
-      'true',
+      'aria-current',
+      'location',
     );
 
     // Hide Guide collapses the panel and persists in localStorage
@@ -234,9 +234,15 @@ describe('ConnectorSetupGuidePanel', () => {
     ).toBeInTheDocument();
     expect(window.localStorage.getItem('unbak.connectorSetupGuide.visible.v1')).toBe('true');
 
-    // Close Add Source
+    // Close Add Source (dirty after changing SSL mode, so confirm discard dialog from #955)
     await user.click(within(connForm).getByRole('button', { name: /^cancel$/i }));
-    expect(sourcesSection.className).not.toContain('xl:col-span-2');
+    const discardDialog = await screen.findByRole('dialog', {
+      name: /unsaved connection changes/i,
+    });
+    await user.click(within(discardDialog).getByRole('button', { name: /discard/i }));
+    await waitFor(() => {
+      expect(sourcesSection.className).not.toContain('xl:col-span-2');
+    });
 
     // Open Add Sink -> shows ClickHouse guide, then switches to Apache Iceberg
     const sinksSection = screen.getByRole('region', { name: /target sinks/i });
@@ -619,7 +625,7 @@ describe('ConnectorSetupGuidePanel', () => {
     );
 
     const nav = screen.getByRole('navigation', { name: /setup guide sections/i });
-    const tlsPill = within(nav).getByRole('button', { name: /^tls & mtls$/i });
+    const tlsPill = within(nav).getByRole('button', { name: /^tls$/i });
     const permsPill = within(nav).getByRole('button', { name: /^permissions$/i });
     expect(tlsPill).toHaveAttribute('aria-current', 'location');
     expect(permsPill).not.toHaveAttribute('aria-current');

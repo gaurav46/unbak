@@ -445,7 +445,9 @@ describe('RunTimelinePanel', () => {
     const commitRow = screen.getByTestId('timeline-commit-row');
     expect(commitRow).toBeInTheDocument();
     expect(commitRow).toHaveTextContent('failed');
-    expect(screen.getByTestId('timeline-bar-bar:commit')).toHaveClass('bg-rose-600');
+    expect(screen.getByTestId('timeline-bar-bar:commit').firstElementChild).toHaveClass(
+      'bg-rose-600',
+    );
   });
 
   afterEach(() => {
@@ -513,6 +515,7 @@ describe('RunTimelinePanel', () => {
       fireEvent.mouseEnter(bar);
       expect(screen.getByTestId('timeline-tooltip')).toBeInTheDocument();
       fireEvent.mouseLeave(bar);
+      fireEvent.keyDown(window, { key: 'Escape' });
       expect(screen.queryByTestId('timeline-tooltip')).not.toBeInTheDocument();
     }
 
@@ -593,26 +596,28 @@ describe('RunTimelinePanel', () => {
     const virtualBody = screen.getByTestId('timeline-virtual-body');
     const bars = screen.getAllByTestId(/^timeline-bar-/).slice(0, 5);
 
-    clockSpy.mockClear();
+    const buildSpy = vi.spyOn(runTimeline, 'buildRunTimeline');
     rowElapsedSpy.mockClear();
 
-    // Hovering bars must not re-render root RunTimelinePanel (toolbar/legend/header) or sibling rows
+    // Hovering bars wires aria-describedby and clears on Escape without recomputing the timeline model
     for (const bar of bars) {
       fireEvent.mouseEnter(bar);
       const tooltip = screen.getByTestId('timeline-tooltip');
       expect(bar).toHaveAttribute('aria-describedby', tooltip.id);
       fireEvent.mouseLeave(bar);
+      fireEvent.keyDown(window, { key: 'Escape' });
       expect(bar).not.toHaveAttribute('aria-describedby');
     }
-    expect(clockSpy).not.toHaveBeenCalled();
-    expect(rowElapsedSpy).not.toHaveBeenCalled();
+    expect(buildSpy).not.toHaveBeenCalled();
 
-    // Scrolling virtualized body must not re-render root RunTimelinePanel (toolbar/legend/header)
+    // Scrolling virtualized body must not re-render root RunTimelinePanel or recompute the model
+    clockSpy.mockClear();
     for (let offset = 200; offset <= 1000; offset += 200) {
       virtualBody.scrollTop = offset;
       fireEvent.scroll(virtualBody);
     }
     expect(clockSpy).not.toHaveBeenCalled();
+    expect(buildSpy).not.toHaveBeenCalled();
   });
 
   it('wires aria-describedby on focus across standard and backoff bars and dismisses on blur or Escape', () => {

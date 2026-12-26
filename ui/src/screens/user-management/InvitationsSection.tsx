@@ -125,18 +125,6 @@ export function PendingInvitationsCard({
   fallbackFocusRef,
 }: PendingInvitationsCardProps) {
   const [copiedId, setCopiedId] = useState<string | null>(null);
-  const [nowMs] = useState(() => Date.now());
-  const announce = useLiveAnnounce();
-  const headingRef = useRef<HTMLHeadingElement | null>(null);
-  const armFreshLinkDismissFocus = useDismissFocusRestore({
-    isVisible: Boolean(latestFreshLink),
-    returnFocusRef: headingRef,
-    restoreOnUnmount: true,
-  });
-
-  const pendingInvitations = useMemo(
-    () => invitations.filter((inv) => inv.status === 'pending'),
-    [invitations],
   const [copyFailedKey, setCopyFailedKey] = useState<string | null>(null);
   const [confirmingRevokeIds, setConfirmingRevokeIds] = useState<ReadonlySet<string>>(
     () => new Set(),
@@ -815,8 +803,6 @@ export function InviteUserForm({
                     aria-describedby={
                       !ungrantable && fieldErrors.roles ? 'invite-user-roles-error' : undefined
                     }
-                    aria-invalid={!ungrantable && fieldErrors.roles ? true : undefined}
-                    aria-describedby={!ungrantable && fieldErrors.roles ? 'invite-user-roles-error' : undefined}
                     onChange={() => rbac.toggleRole(role.name)}
                     className="mt-0.5"
                   />

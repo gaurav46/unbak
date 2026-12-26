@@ -33,7 +33,7 @@ export function PasswordResetScreen({ token, onBackToSignIn }: PasswordResetScre
     passwordFieldId: 'reset-password',
     confirmPasswordFieldId: 'reset-confirm-password',
     isTokenReady: Boolean(resetInfo),
-    getAadPrefix: () => (resetInfo ? `auth.password-reset.confirm:${resetInfo.id}:` : null),
+    getAadPrefix: () => (resetInfo ? `auth.password-reset.confirm:${resetInfo.reset_id}` : null),
     onSubmitSealedPassword: async (pqcEncryptedPassword) => {
       const result = await confirmMutation.mutateAsync({
         token,
@@ -101,7 +101,7 @@ export function PasswordResetScreen({ token, onBackToSignIn }: PasswordResetScre
         resetQuery.error,
         'This password reset link may have expired or already been used.',
       )}
-      formAriaLabel="Set new password"
+      formAriaLabel="Confirm password reset"
       summaryCard={
         resetInfo ? (
           <div className="rounded-lg border border-slate-200 bg-slate-50 p-3.5 text-xs text-slate-700 space-y-1.5">

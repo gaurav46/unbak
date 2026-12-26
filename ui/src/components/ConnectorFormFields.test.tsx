@@ -2220,3 +2220,4 @@ describe('ConnectorFormFields Azure account contract and S3 Iceberg region', () 
       /failed to copy ssh-keyscan command/i,
     );
   });
+});

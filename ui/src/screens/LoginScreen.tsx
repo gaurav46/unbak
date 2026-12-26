@@ -265,35 +265,6 @@ export function LoginScreen({
                 <span>Checking workspace email configuration…</span>
               </LoadingStatus>
             ) : resetStatusQuery.isError ? (
-              <div className="flex items-center justify-between gap-3 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-900">
-                <div role="alert" className="flex items-start gap-2.5 min-w-0">
-                  <AlertTriangle
-                    className="mt-0.5 h-4 w-4 shrink-0 text-rose-700"
-                    aria-hidden="true"
-                  />
-                  <div className="min-w-0">
-                    <div className="font-semibold leading-snug text-rose-900">
-                      Server unreachable
-                    </div>
-                    <div className="mt-0.5 text-[11px] leading-tight text-rose-700">
-                      {resetStatusErrorDetail(resetStatusQuery.error)}
-                    </div>
-                  </div>
-                </div>
-                <OutlinedButton
-                  tone="danger"
-                  disabled={resetStatusQuery.isFetching}
-                  onClick={() => void resetStatusQuery.refetch()}
-                  className="inline-flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition-colors"
-                >
-                  <RefreshCw
-                    className={`h-3 w-3 ${resetStatusQuery.isFetching ? 'animate-spin' : ''}`}
-                    aria-hidden="true"
-                  />
-                  <span>{resetStatusQuery.isFetching ? 'Retrying…' : 'Retry'}</span>
-                </OutlinedButton>
-              </div>
-            ) : resetStatusQuery.isError ? (
               <QueryErrorBanner
                 error={resetStatusQuery.error}
                 title="Unable to check password reset availability"

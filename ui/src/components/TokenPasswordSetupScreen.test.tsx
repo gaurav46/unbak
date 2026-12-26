@@ -73,7 +73,7 @@ describe('TokenPasswordSetupScreen', () => {
     const confirmInput = screen.getByLabelText('Confirm password');
     expect(passwordInput).toHaveAttribute('id', 'invite-password');
     expect(confirmInput).toHaveAttribute('id', 'invite-confirm-password');
-    expect(screen.queryByRole('region', { name: 'Activation security status' })).toBeNull();
+    expect(screen.getByRole('region', { name: 'Activation security status' })).toBeInTheDocument();
   });
 
   it('shows SecureContextBanner when WebCrypto is unavailable and hides ML-KEM-768 notice when key is missing', () => {
@@ -103,7 +103,7 @@ describe('TokenPasswordSetupScreen', () => {
     const user = userEvent.setup();
     const { props } = renderScreen({ isInvalid: true });
 
-    expect(screen.getByRole('region', { name: 'Invitation unavailable' })).toBeInTheDocument();
+    expect(screen.getByRole('alert', { name: 'Invitation unavailable' })).toBeInTheDocument();
     expect(
       screen.getByRole('heading', { name: 'Invitation link is no longer valid' }),
     ).toBeInTheDocument();

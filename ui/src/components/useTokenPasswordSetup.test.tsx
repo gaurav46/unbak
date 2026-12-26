@@ -85,7 +85,7 @@ describe('useTokenPasswordSetup', () => {
   it('calls usePqcKeys with retry: false and derives readiness flags', () => {
     const { result } = renderHook(() => useTokenPasswordSetup(defaultOptions()));
 
-    expect(mockUsePqcKeys).toHaveBeenCalledWith({ retry: false });
+    expect(mockUsePqcKeys).toHaveBeenCalledWith({ retry: false, refetchOnWindowFocus: true });
     expect(result.current.webCryptoAvailable).toBe(true);
     expect(result.current.hasKemKey).toBe(true);
     expect(result.current.canSubmit).toBe(true);

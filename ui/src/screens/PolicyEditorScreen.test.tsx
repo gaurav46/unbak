@@ -5053,7 +5053,6 @@ describe('PolicyEditorScreen', () => {
     expect(maxInput).not.toHaveAttribute('aria-describedby');
   });
 
-
   it('links row-rule validation errors to the invalid control and moves focus on submit failure', async () => {
     const user = userEvent.setup();
     renderAppAs('alex.steward', 'policies');

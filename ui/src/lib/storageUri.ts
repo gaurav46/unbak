@@ -134,7 +134,7 @@ export function parseStorageUri(
 
   const schemeMatch = STORAGE_SCHEME_RE.exec(trimmed);
   if (!schemeMatch || !schemeMatch[1]) {
-    const hasScheme = trimmed.includes('://') || /^file:/i.test(trimmed);
+    const hasScheme = trimmed.includes('://') || /^[a-zA-Z][a-zA-Z0-9+.-]+:/.test(trimmed);
     if (!options.allowRelative || hasScheme || trimmed.includes('?') || trimmed.includes('#')) {
       return { kind: 'invalid' };
     }
