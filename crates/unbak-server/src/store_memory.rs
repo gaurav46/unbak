@@ -15697,20 +15697,21 @@ impl MetadataStore for InMemoryStore {
                         (updated, prev.post_job_scripts)
                     }
                     None => {
-                        let schedules = resolved_schedule
-                            .cron
-                            .as_ref()
-                            .map_or_else(Vec::new, |cron| {
-                                vec![PipelineScheduleEntry {
-                                    id: Uuid::new_v4(),
-                                    label: None,
-                                    cron: cron.clone(),
-                                    timezone: resolved_schedule.timezone.clone(),
-                                    enabled: resolved_schedule.enabled,
-                                    next_run_at: resolved_schedule.next_run_at,
-                                    last_scheduled_at: None,
-                                }]
-                            });
+                        let schedules =
+                            resolved_schedule
+                                .cron
+                                .as_ref()
+                                .map_or_else(Vec::new, |cron| {
+                                    vec![PipelineScheduleEntry {
+                                        id: Uuid::new_v4(),
+                                        label: None,
+                                        cron: cron.clone(),
+                                        timezone: resolved_schedule.timezone.clone(),
+                                        enabled: resolved_schedule.enabled,
+                                        next_run_at: resolved_schedule.next_run_at,
+                                        last_scheduled_at: None,
+                                    }]
+                                });
                         let mut created = Pipeline {
                             id: Uuid::new_v4(),
                             name: next_name.clone(),
