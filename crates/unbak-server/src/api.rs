@@ -164,6 +164,10 @@ pub struct AppState {
     pub store: Arc<dyn MetadataStore>,
     /// Explicit CORS origin allow-list (empty = same-origin only; never wildcard `*`).
     pub allowed_origins: Vec<HeaderValue>,
+    /// Optional canonical public console origin (normalized `http://` or `https://` origin
+    /// without path, query, fragment, or userinfo) preferred over request `Origin` headers when
+    /// building emailed password-reset and user-invitation links.
+    pub public_console_url: Option<String>,
     /// Real-time control-plane broadcast hub backing `GET /api/events/ws`.
     pub events: EventHub,
     /// Maximum simultaneous in-flight `POST /api/auth/login` requests before load shedding.
@@ -209,6 +213,7 @@ impl AppState {
         Self {
             store,
             allowed_origins: Vec::new(),
+            public_console_url: None,
             events: EventHub::new().with_notification_filter(notification_filter),
             login_concurrency_limit,
             login_semaphore: Arc::new(Semaphore::new(login_concurrency_limit)),
@@ -361,6 +366,32 @@ impl AppState {
             .collect();
         self
     }
+
+    /// Configure an explicit canonical public console origin (for example
+    /// `https://console.example.com`) used when building emailed password-reset and
+    /// user-invitation links.
+    ///
+    /// When set, this origin takes precedence over request `Origin` headers. Invalid origins
+    /// (missing `http://`/`https://` scheme, or containing a path, query, fragment, userinfo,
+    /// whitespace, or control characters) are ignored.
+    #[must_use]
+    pub fn with_public_console_url(mut self, origin: impl AsRef<str>) -> Self {
+        self.public_console_url = normalize_console_origin(origin.as_ref());
+        self
+    }
+}
+
+/// Validate and normalize a public console origin (`http://` or `https://` without path, query,
+/// fragment, or userinfo).
+///
+/// Returns the canonical lowercase origin with default ports (`:80` for `http`, `:443` for
+/// `https`) omitted, or `None` if the input is malformed or exceeds 256 bytes.
+#[must_use]
+pub fn normalize_console_origin(raw: &str) -> Option<String> {
+    if raw.len() > 256 {
+        return None;
+    }
+    crate::events::parse_origin(raw).map(|origin| origin.to_normalized_string())
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -1334,19 +1365,32 @@ async fn create_user(
     Ok((StatusCode::CREATED, Json(created)))
 }
 
-fn extract_console_origin(headers: &HeaderMap) -> Option<String> {
-    let raw = headers.get(header::ORIGIN)?.to_str().ok()?.trim();
-    if raw.len() > 256 || raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+fn extract_console_origin(headers: &HeaderMap, state: &AppState) -> Option<String> {
+    if let Some(public_url) = state.public_console_url.as_deref() {
+        return normalize_console_origin(public_url);
+    }
+
+    let mut origin_headers = headers.get_all(header::ORIGIN).iter();
+    let origin_hv = origin_headers.next()?;
+    if origin_headers.next().is_some() {
         return None;
     }
-    let normalized = raw.trim_end_matches('/');
-    let rest = normalized
-        .strip_prefix("https://")
-        .or_else(|| normalized.strip_prefix("http://"))?;
-    if rest.is_empty() || rest.contains('/') || rest.contains('?') || rest.contains('#') {
+    let raw = origin_hv.to_str().ok()?;
+    if raw.len() > 256 {
         return None;
     }
-    Some(normalized.to_owned())
+    let origin = crate::events::parse_origin(raw)?;
+    let is_allowed = state.allowed_origins.iter().any(|allowed| {
+        allowed
+            .to_str()
+            .ok()
+            .and_then(crate::events::parse_origin)
+            .is_some_and(|parsed| origin.matches_origin(&parsed))
+    });
+    if !is_allowed {
+        return None;
+    }
+    Some(origin.to_normalized_string())
 }
 
 async fn deliver_invitation_email(
@@ -1441,7 +1485,7 @@ async fn create_user_invitation(
 ) -> Result<(StatusCode, Json<CreateUserInvitationResponse>)> {
     user.require_permission(Permission::UsersManage)?;
     let created = state.store.create_user_invitation(&user, req).await?;
-    let origin = extract_console_origin(&headers);
+    let origin = extract_console_origin(&headers, &state);
     let response = deliver_invitation_email(&state, created, origin.as_deref()).await?;
     emit_event(
         &state,
@@ -1471,7 +1515,7 @@ async fn resend_user_invitation(
         .store
         .resend_user_invitation(&user, invitation_id)
         .await?;
-    let origin = extract_console_origin(&headers);
+    let origin = extract_console_origin(&headers, &state);
     let response = deliver_invitation_email(&state, created, origin.as_deref()).await?;
     emit_event(
         &state,
@@ -1609,7 +1653,7 @@ async fn request_password_reset(
         .create_password_reset_for_identifier(&req.identifier)
         .await?
     {
-        let origin = extract_console_origin(&headers);
+        let origin = extract_console_origin(&headers, &state);
         let reset_path = format!(
             "/reset-password/{}",
             created.raw_token.expose_secret().as_str()

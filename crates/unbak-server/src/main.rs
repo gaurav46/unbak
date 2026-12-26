@@ -21,7 +21,7 @@ use unbak_server::notifications::{NotificationDispatcherConfig, spawn_notificati
 use unbak_server::{
     AppState, DEFAULT_SCHEDULER_TICK_INTERVAL, DEFAULT_WORKER_SWEEP_INTERVAL, EventHub,
     InMemoryStore, MetadataStore, NewUser, ProbePolicy, build_router, dummy_password_hash_async,
-    secret_string, spawn_scheduler, spawn_worker_fleet_sweeper,
+    normalize_console_origin, secret_string, spawn_scheduler, spawn_worker_fleet_sweeper,
 };
 
 /// Default timeout for reading HTTP/1 request headers before closing stalled connections.
@@ -59,6 +59,12 @@ struct ServerArgs {
     /// Explicit allowed CORS origins (repeatable; empty = same-origin only).
     #[arg(long = "cors-origin")]
     cors_origins: Vec<String>,
+
+    /// Optional canonical public console origin (`http://` or `https://` without path, query,
+    /// fragment, or userinfo) preferred over request `Origin` headers when building emailed
+    /// password-reset and user-invitation links.
+    #[arg(long)]
+    public_console_url: Option<String>,
 
     /// Optional local dev bootstrap admin username; requires `--bootstrap-admin-password-file`
     /// (both flags must be provided together; never use static dev credentials in prod).
@@ -258,6 +264,15 @@ async fn build_app_components_with_store_init_and_env<F>(
 where
     F: FnOnce() -> unbak_keys::Result<InMemoryStore>,
 {
+    let public_console_url = match args.public_console_url.as_deref() {
+        Some(raw) => Some(normalize_console_origin(raw).ok_or_else(|| {
+            anyhow::anyhow!(
+                "--public-console-url must be a valid http:// or https:// origin without path, query, fragment, or userinfo"
+            )
+        })?),
+        None => None,
+    };
+
     let mut store = init_store()
         .context("failed to initialize metadata store KEK provider from UNBAK_KEK_FILE")?;
     if let Some(ref dir) = args.allowed_backup_dir {
@@ -426,16 +441,18 @@ where
             "DEV-ONLY: --probe-allow-loopback is enabled; control-plane pre-flight checks and outbound notification webhooks may target loopback addresses (127.0.0.0/8, ::1, localhost). Never enable this flag in production."
         );
     }
-    let router = build_router(
-        AppState::new(Arc::clone(&store_dyn))
-            .with_argon2_limiter(argon2_limiter)
-            .with_events(events.clone())
-            .with_allowed_origins(args.cors_origins.clone())
-            .with_probe_policy(probe_policy)
-            .with_storage_status(SystemStatusResponse::in_memory(
-                env_presence.database_url_set,
-            )),
-    );
+    let mut app_state = AppState::new(Arc::clone(&store_dyn))
+        .with_argon2_limiter(argon2_limiter)
+        .with_events(events.clone())
+        .with_allowed_origins(args.cors_origins.clone())
+        .with_probe_policy(probe_policy)
+        .with_storage_status(SystemStatusResponse::in_memory(
+            env_presence.database_url_set,
+        ));
+    if let Some(public_console_url) = public_console_url {
+        app_state = app_state.with_public_console_url(public_console_url);
+    }
+    let router = build_router(app_state);
 
     Ok(BuiltApp {
         router,
@@ -762,6 +779,7 @@ mod tests {
         let make_base = || ServerArgs {
             bind: "127.0.0.1:0".parse().expect("addr"),
             cors_origins: Vec::new(),
+            public_console_url: None,
             bootstrap_admin_user: None,
             bootstrap_admin_password_file: None,
             bootstrap_approver_user: None,
@@ -1707,6 +1725,127 @@ mod tests {
         assert_eq!(conns.len(), 1);
         assert_eq!(conns[0]["name"], "sample-clinical-bak");
         assert_eq!(conns[0]["is_sample"], true);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn public_console_url_flag_validates_origin_at_startup() {
+        for invalid in [
+            "ftp://console.acme.example",
+            "https://console.acme.example/path",
+            "https://console.acme.example/",
+            "https://console.acme.example?a=1",
+            "https://console.acme.example#frag",
+            "https://user:pass@console.acme.example",
+            "https://console.acme.example:0",
+            "not-a-url",
+            "",
+        ] {
+            let args = ServerArgs::try_parse_from([
+                "unbak-server",
+                "--bind",
+                "127.0.0.1:0",
+                "--public-console-url",
+                invalid,
+            ])
+            .expect("parse args");
+            let err = build_app(&args, CancellationToken::new())
+                .await
+                .expect_err(&format!(
+                    "expected invalid --public-console-url `{invalid}` to fail"
+                ));
+            assert!(
+                err.to_string().contains("--public-console-url"),
+                "unexpected error for `{invalid}`: {err}"
+            );
+        }
+
+        let tmp = std::env::temp_dir().join(format!("unbak-public-url-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+        let admin_pw_path = tmp.join("admin.pw");
+        let bootstrap_pw = format!("syn-{}", uuid::Uuid::new_v4());
+        std::fs::write(&admin_pw_path, format!("{bootstrap_pw}\n")).expect("write pw");
+
+        let args = ServerArgs::try_parse_from([
+            "unbak-server",
+            "--bind",
+            "127.0.0.1:0",
+            "--public-console-url",
+            "HTTPS://Console.Acme.Example:443",
+            "--bootstrap-admin-user",
+            "urladmin",
+            "--bootstrap-admin-password-file",
+            admin_pw_path.to_str().expect("str"),
+        ])
+        .expect("parse valid --public-console-url args");
+        let router = build_app(&args, CancellationToken::new())
+            .await
+            .expect("build_app with valid --public-console-url should succeed");
+
+        let login_resp = router
+            .clone()
+            .oneshot(
+                http::Request::builder()
+                    .method(http::Method::POST)
+                    .uri("/api/auth/login")
+                    .header(http::header::CONTENT_TYPE, "application/json")
+                    .body(axum::body::Body::from(
+                        serde_json::json!({
+                            "username": "urladmin",
+                            "password": bootstrap_pw
+                        })
+                        .to_string(),
+                    ))
+                    .expect("build login request"),
+            )
+            .await
+            .expect("login response");
+        assert_eq!(login_resp.status(), http::StatusCode::OK);
+        let login_bytes = axum::body::to_bytes(login_resp.into_body(), 1024 * 64)
+            .await
+            .expect("read login body");
+        let login_json: serde_json::Value =
+            serde_json::from_slice(&login_bytes).expect("parse login json");
+        let token = login_json["access_token"].as_str().expect("access token");
+
+        let invite_resp = router
+            .oneshot(
+                http::Request::builder()
+                    .method(http::Method::POST)
+                    .uri("/api/users/invitations")
+                    .header(http::header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(http::header::CONTENT_TYPE, "application/json")
+                    .header(
+                        http::header::ORIGIN,
+                        "https://untrusted-origin-marker.example",
+                    )
+                    .body(axum::body::Body::from(
+                        serde_json::json!({
+                            "username": "invited.user",
+                            "display_name": "Invited User",
+                            "email": "invited.user@acme.example",
+                            "roles": ["viewer"]
+                        })
+                        .to_string(),
+                    ))
+                    .expect("build invite request"),
+            )
+            .await
+            .expect("invite response");
+        assert_eq!(invite_resp.status(), http::StatusCode::CREATED);
+        let invite_bytes = axum::body::to_bytes(invite_resp.into_body(), 1024 * 64)
+            .await
+            .expect("read invite body");
+        let invite_json: serde_json::Value =
+            serde_json::from_slice(&invite_bytes).expect("parse invite json");
+        let invite_url = invite_json["invite_url"]
+            .as_str()
+            .expect("invite_url should be populated from --public-console-url");
+        assert!(
+            invite_url.starts_with("https://console.acme.example/invite/"),
+            "expected normalized --public-console-url, got: {invite_url}"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

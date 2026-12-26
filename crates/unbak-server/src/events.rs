@@ -1138,7 +1138,7 @@ pub fn can_receive_event(user: &AuthUser, event: &RealtimeEvent) -> bool {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct ParsedOrigin {
+pub(crate) struct ParsedOrigin {
     is_https: bool,
     host: String,
     explicit_port: Option<u16>,
@@ -1149,14 +1149,25 @@ impl ParsedOrigin {
         if self.is_https { 443 } else { 80 }
     }
 
-    fn effective_port(&self) -> u16 {
+    pub(crate) fn effective_port(&self) -> u16 {
         self.explicit_port.unwrap_or_else(|| self.default_port())
     }
 
-    fn matches_origin(&self, other: &Self) -> bool {
+    pub(crate) fn matches_origin(&self, other: &Self) -> bool {
         self.is_https == other.is_https
             && self.host.eq_ignore_ascii_case(&other.host)
             && self.effective_port() == other.effective_port()
+    }
+
+    pub(crate) fn to_normalized_string(&self) -> String {
+        let scheme = if self.is_https { "https" } else { "http" };
+        let host = self.host.to_ascii_lowercase();
+        let port = self.effective_port();
+        if port == self.default_port() {
+            format!("{scheme}://{host}")
+        } else {
+            format!("{scheme}://{host}:{port}")
+        }
     }
 }
 
@@ -1165,8 +1176,8 @@ struct ParsedHost {
     port: Option<u16>,
 }
 
-fn parse_origin(raw: &str) -> Option<ParsedOrigin> {
-    if raw.is_empty() || raw.bytes().any(|b| b.is_ascii_whitespace()) {
+pub(crate) fn parse_origin(raw: &str) -> Option<ParsedOrigin> {
+    if raw.is_empty() || raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return None;
     }
     let (scheme, rest) = raw.split_once("://")?;
@@ -1193,10 +1204,14 @@ fn parse_origin(raw: &str) -> Option<ParsedOrigin> {
     if authority.port().is_some() && authority.port_u16().is_none() {
         return None;
     }
+    let explicit_port = authority.port_u16();
+    if explicit_port == Some(0) {
+        return None;
+    }
     Some(ParsedOrigin {
         is_https,
         host: authority.host().to_owned(),
-        explicit_port: authority.port_u16(),
+        explicit_port,
     })
 }
 
