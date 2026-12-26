@@ -60,9 +60,10 @@ struct ServerArgs {
     #[arg(long = "cors-origin")]
     cors_origins: Vec<String>,
 
-    /// Explicit public console origin (e.g. `https://console.example.com`) used to build absolute
-    /// links in transactional emails (invitations and password resets). Falls back to
-    /// `UNBAK_PUBLIC_URL` when omitted.
+    /// Explicit canonical public console origin (e.g. `https://console.example.com`, without path,
+    /// query, fragment, trailing slash, or userinfo) preferred over request `Origin` headers when
+    /// building absolute links in transactional emails (invitations and password resets). Falls
+    /// back to `UNBAK_PUBLIC_URL` when omitted.
     #[arg(long)]
     public_url: Option<String>,
 
@@ -1765,13 +1766,13 @@ mod tests {
 
     #[tokio::test]
     async fn public_url_cli_and_env_resolution_normalizes_and_fails_closed_on_invalid_values() {
-        // 1. CLI --public-url strips trailing slashes and populates BuiltApp.public_url.
+        // 1. CLI --public-url canonicalizes scheme/host/default port and populates BuiltApp.public_url.
         let cli_args = ServerArgs::try_parse_from([
             "unbak-server",
             "--bind",
             "127.0.0.1:0",
             "--public-url",
-            "https://console.example.com///",
+            "HTTPS://Console.Example.COM:443",
         ])
         .expect("parse --public-url");
         let built = build_app_components_with_store_init_and_env(
@@ -1795,7 +1796,7 @@ mod tests {
             CancellationToken::new(),
             || Ok(InMemoryStore::new()),
             StorageEnvPresence {
-                public_url: Some(std::ffi::OsString::from("http://localhost:5173/")),
+                public_url: Some(std::ffi::OsString::from("http://localhost:5173")),
                 ..StorageEnvPresence::default()
             },
         )
@@ -1839,13 +1840,14 @@ mod tests {
             assert_eq!(blank_built.public_url, None);
         }
 
-        // 4b. Valid host:port and IPv6 origins are accepted and normalized.
+        // 4b. Valid host:port, default port, and IPv6 origins are accepted and normalized.
         for (input, expected) in [
             (
-                "https://console.example.com:8443/",
+                "https://console.example.com:8443",
                 "https://console.example.com:8443",
             ),
-            ("http://[::1]:5173///", "http://[::1]:5173"),
+            ("http://CONSOLE.EXAMPLE.COM:80", "http://console.example.com"),
+            ("http://[::1]:5173", "http://[::1]:5173"),
         ] {
             let ok_args = ServerArgs::try_parse_from([
                 "unbak-server",
@@ -1866,7 +1868,7 @@ mod tests {
             assert_eq!(ok_built.public_url.as_deref(), Some(expected));
         }
 
-        // 5. Invalid --public-url values fail closed at startup.
+        // 5. Invalid --public-url values fail closed at startup (including trailing slashes and port 0).
         for bad in [
             "",
             "   ",
@@ -1875,8 +1877,11 @@ mod tests {
             "https://",
             "https://:8080",
             "https://console.example.com:",
+            "https://console.example.com:0",
             "https://console.example.com:notaport",
             "https://console.example.com:99999",
+            "https://console.example.com/",
+            "https://console.example.com///",
             "https://console.example.com\\evil",
             "https://console.example.com\"x",
             "https://console.example.com/app",
@@ -2050,5 +2055,96 @@ mod tests {
             !logged_with.contains("without --public-url or UNBAK_PUBLIC_URL"),
             "unexpected missing public URL warning when --public-url is configured:\n{logged_with}"
         );
+    }
+
+    #[tokio::test]
+    async fn public_url_flag_normalizes_and_overrides_untrusted_origin_end_to_end() {
+        let tmp = std::env::temp_dir().join(format!("unbak-public-url-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+        let admin_pw_path = tmp.join("admin.pw");
+        let bootstrap_pw = format!("syn-{}", uuid::Uuid::new_v4());
+        std::fs::write(&admin_pw_path, format!("{bootstrap_pw}\n")).expect("write pw");
+
+        let args = ServerArgs::try_parse_from([
+            "unbak-server",
+            "--bind",
+            "127.0.0.1:0",
+            "--public-url",
+            "HTTPS://Console.Acme.Example:443",
+            "--bootstrap-admin-user",
+            "urladmin",
+            "--bootstrap-admin-password-file",
+            admin_pw_path.to_str().expect("str"),
+        ])
+        .expect("parse valid --public-url args");
+        let router = build_app(&args, CancellationToken::new())
+            .await
+            .expect("build_app with valid --public-url should succeed");
+
+        let login_resp = router
+            .clone()
+            .oneshot(
+                http::Request::builder()
+                    .method(http::Method::POST)
+                    .uri("/api/auth/login")
+                    .header(http::header::CONTENT_TYPE, "application/json")
+                    .body(axum::body::Body::from(
+                        serde_json::json!({
+                            "username": "urladmin",
+                            "password": bootstrap_pw
+                        })
+                        .to_string(),
+                    ))
+                    .expect("build login request"),
+            )
+            .await
+            .expect("login response");
+        assert_eq!(login_resp.status(), http::StatusCode::OK);
+        let login_bytes = axum::body::to_bytes(login_resp.into_body(), 1024 * 64)
+            .await
+            .expect("read login body");
+        let login_json: serde_json::Value =
+            serde_json::from_slice(&login_bytes).expect("parse login json");
+        let token = login_json["access_token"].as_str().expect("access token");
+
+        let invite_resp = router
+            .oneshot(
+                http::Request::builder()
+                    .method(http::Method::POST)
+                    .uri("/api/users/invitations")
+                    .header(http::header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(http::header::CONTENT_TYPE, "application/json")
+                    .header(
+                        http::header::ORIGIN,
+                        "https://untrusted-origin-marker.example",
+                    )
+                    .body(axum::body::Body::from(
+                        serde_json::json!({
+                            "username": "invited.user",
+                            "display_name": "Invited User",
+                            "email": "invited.user@acme.example",
+                            "roles": ["viewer"]
+                        })
+                        .to_string(),
+                    ))
+                    .expect("build invite request"),
+            )
+            .await
+            .expect("invite response");
+        assert_eq!(invite_resp.status(), http::StatusCode::CREATED);
+        let invite_bytes = axum::body::to_bytes(invite_resp.into_body(), 1024 * 64)
+            .await
+            .expect("read invite body");
+        let invite_json: serde_json::Value =
+            serde_json::from_slice(&invite_bytes).expect("parse invite json");
+        let invite_url = invite_json["invite_url"]
+            .as_str()
+            .expect("invite_url should be populated from --public-url");
+        assert!(
+            invite_url.starts_with("https://console.acme.example/invite/"),
+            "expected normalized --public-url, got: {invite_url}"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
