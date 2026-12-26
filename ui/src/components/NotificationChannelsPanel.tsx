@@ -66,6 +66,7 @@ import { EmptyState } from './EmptyState';
 import {
   ActionButton,
   Checkbox,
+  CheckboxGroup,
   ClearableTextInput,
   FieldError,
   FormField,
@@ -74,6 +75,7 @@ import {
   Switch,
   TextInput,
   focusFieldById,
+  focusFirstCheckbox,
 } from './FormControls';
 import { InlineConfirmAction } from './InlineConfirmAction';
 import { InlineDisclosure } from './InlineDisclosure';
@@ -787,6 +789,7 @@ export function NotificationChannelsPanel({
   }, [focusRequestSeq, webhookEditorTab]);
 
   const [fieldErrors, setFieldErrors] = useState<ChannelFieldErrors>({});
+  const eventsGroupRef = useRef<HTMLFieldSetElement | null>(null);
   const [formFeedback, setFormFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(
     null,
   );
@@ -1453,7 +1456,9 @@ export function NotificationChannelsPanel({
             requestFieldFocus(firstEventId, 'settings');
           } else {
             cancelPendingFieldFocus();
-            focusFieldById(firstEventId);
+            if (!focusFirstCheckbox(eventsGroupRef.current)) {
+              focusFieldById(firstEventId);
+            }
           }
           return {
             error: nextFieldErrors.events,
@@ -3297,12 +3302,14 @@ export function NotificationChannelsPanel({
 
             {(kind !== 'generic_webhook' || webhookEditorTab === 'settings') && (
               <>
-                <fieldset
+                <CheckboxGroup
+                  ref={eventsGroupRef}
+                  legend="Events"
+                  legendClassName="text-xs font-semibold text-slate-700"
+                  error={fieldErrors.events}
+                  errorId="notif-events-error"
                   className="space-y-2"
-                  aria-invalid={fieldErrors.events ? true : undefined}
-                  aria-describedby={fieldErrors.events ? 'notif-events-error' : undefined}
                 >
-                  <legend className="text-xs font-semibold text-slate-700">Events</legend>
                   <div
                     className={`space-y-2 rounded-xl border bg-slate-50/60 p-3 ${
                       fieldErrors.events
@@ -3351,8 +3358,7 @@ export function NotificationChannelsPanel({
                       )}
                     </InlineDisclosure>
                   </div>
-                  <FieldError id="notif-events-error" error={fieldErrors.events} />
-                </fieldset>
+                </CheckboxGroup>
 
                 <fieldset className="space-y-2">
                   <legend className="text-xs font-semibold text-slate-700">

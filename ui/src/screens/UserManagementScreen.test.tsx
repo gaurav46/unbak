@@ -2814,5 +2814,81 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     });
     expect(roleFilter).toBeEnabled();
     expect(roleFilter).toHaveFocus();
+
+  it('CreateUserForm and EditUserAccessPanel omit fieldset aria-invalid, focus the first enabled role checkbox, and bind aria-invalid/aria-describedby only on enabled checkboxes', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'users');
+
+    await screen.findByText('Casey Morales');
+
+    // 1. CreateUserForm with zero roles selected.
+    await user.click(screen.getByRole('button', { name: /create manually/i }));
+    const createForm = screen.getByRole('form', { name: /create user/i });
+    await user.type(within(createForm).getByLabelText(/^username$/i), 'roleless.user');
+    await user.type(within(createForm).getByLabelText(/display name/i), 'Roleless User');
+    await user.type(within(createForm).getByLabelText(/initial password/i), 'StrongPass123!');
+
+    const createRolesGroup = within(createForm).getByRole('group', { name: /assign roles/i });
+    const createViewer = within(createRolesGroup).getByRole('checkbox', { name: /viewer/i });
+    expect(createViewer).toBeChecked();
+    await user.click(createViewer);
+    await user.click(within(createForm).getByRole('button', { name: /^create user$/i }));
+
+    const createAlert = within(createRolesGroup).getByRole('alert');
+    expect(createAlert).toHaveAttribute('id', 'create-user-roles-error');
+    expect(createAlert).toHaveTextContent(/select at least one role/i);
+    expect(createRolesGroup).not.toHaveAttribute('aria-invalid');
+    expect(createRolesGroup).toHaveAttribute('aria-describedby', 'create-user-roles-error');
+
+    const createBoxes = within(createRolesGroup).getAllByRole('checkbox');
+    const createEnabled = createBoxes.filter((cb) => !cb.hasAttribute('disabled'));
+    const createDisabled = createBoxes.filter((cb) => cb.hasAttribute('disabled'));
+    expect(createEnabled.length).toBeGreaterThan(0);
+    expect(createEnabled[0]).toHaveFocus();
+    for (const cb of createEnabled) {
+      expect(cb).toHaveAttribute('aria-invalid', 'true');
+      expect(cb).toHaveAttribute('aria-describedby', 'create-user-roles-error');
+    }
+    for (const cb of createDisabled) {
+      expect(cb).not.toHaveAttribute('aria-invalid');
+      expect(cb).not.toHaveAttribute('aria-describedby');
+    }
+
+    // Close Create form before editing an existing user.
+    await user.click(within(createForm).getByRole('button', { name: /^cancel$/i }));
+
+    // 2. EditUserAccessPanel on casey.admin (self-edit has disabled Approver checkbox due to SoD).
+    const caseyCard = screen.getByRole('article', { name: /user casey\.admin/i });
+    await user.click(within(caseyCard).getByRole('button', { name: /edit access/i }));
+    const editForm = screen.getByRole('form', { name: /edit access for casey\.admin/i });
+    const editRolesGroup = within(editForm).getByRole('group', { name: /assigned roles/i });
+
+    const editBoxes = within(editRolesGroup).getAllByRole('checkbox');
+    for (const cb of editBoxes) {
+      if ((cb as HTMLInputElement).checked) {
+        await user.click(cb);
+      }
+    }
+    await user.click(within(editForm).getByRole('button', { name: /save user access/i }));
+
+    const editAlert = within(editRolesGroup).getByRole('alert');
+    expect(editAlert).toHaveTextContent(/user must retain at least one role/i);
+    expect(editAlert.id).toMatch(/^edit-roles-error-/);
+    expect(editRolesGroup).not.toHaveAttribute('aria-invalid');
+    expect(editRolesGroup).toHaveAttribute('aria-describedby', editAlert.id);
+
+    const editEnabled = editBoxes.filter((cb) => !cb.hasAttribute('disabled'));
+    const editDisabled = editBoxes.filter((cb) => cb.hasAttribute('disabled'));
+    expect(editEnabled.length).toBeGreaterThan(0);
+    expect(editDisabled.length).toBeGreaterThan(0);
+    expect(editEnabled[0]).toHaveFocus();
+    for (const cb of editEnabled) {
+      expect(cb).toHaveAttribute('aria-invalid', 'true');
+      expect(cb).toHaveAttribute('aria-describedby', editAlert.id);
+    }
+    for (const cb of editDisabled) {
+      expect(cb).not.toHaveAttribute('aria-invalid');
+      expect(cb).not.toHaveAttribute('aria-describedby');
+    }
   });
 });

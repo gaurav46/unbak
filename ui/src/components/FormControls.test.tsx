@@ -6,6 +6,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   ActionButton,
   Checkbox,
+  CheckboxGroup,
   ClearableTextInput,
   FieldError,
   FormErrorSummary,
@@ -16,6 +17,7 @@ import {
   TextArea,
   TextInput,
   focusFieldById,
+  focusFirstCheckbox,
 } from './FormControls';
 
 describe('FormControls', () => {
@@ -769,5 +771,190 @@ describe('FormControls', () => {
       />,
     );
     expect(callbackRefNode).toBe(screen.getByLabelText('Callback ref input'));
+  });
+
+  it('CheckboxGroup omits aria-invalid on fieldset, propagates error attributes to enabled checkboxes, skips disabled checkboxes, and preserves custom aria-describedby', () => {
+    const groupRef = createRef<HTMLFieldSetElement>();
+    const { rerender } = render(
+      <div>
+        <CheckboxGroup
+          ref={groupRef}
+          legend="Assign roles"
+          error="Select at least one role."
+          errorId="roles-error"
+        >
+          <p id="viewer-hint">Read-only access</p>
+          <label>
+            <Checkbox aria-describedby="viewer-hint" /> Viewer
+          </label>
+          <label>
+            <Checkbox disabled aria-describedby="viewer-hint" /> Admin
+          </label>
+          <fieldset>
+            <legend>Nested subgroup</legend>
+            <label>
+              <Checkbox /> Operator
+            </label>
+          </fieldset>
+        </CheckboxGroup>
+        <label>
+          <Checkbox aria-describedby="standalone-hint" /> Standalone
+        </label>
+        <p id="standalone-hint">Outside group</p>
+      </div>,
+    );
+
+    const group = screen.getByRole('group', { name: 'Assign roles' });
+    expect(groupRef.current).toBe(group);
+    expect(group.tagName).toBe('FIELDSET');
+    expect(group).not.toHaveAttribute('aria-invalid');
+    expect(group).toHaveAttribute('aria-describedby', 'roles-error');
+
+    const alert = screen.getByRole('alert');
+    expect(alert).toHaveAttribute('id', 'roles-error');
+    expect(alert).toHaveTextContent('Select at least one role.');
+
+    const viewer = screen.getByRole('checkbox', { name: 'Viewer' });
+    expect(viewer).toHaveAttribute('aria-invalid', 'true');
+    expect(viewer).toHaveAttribute('aria-describedby', 'viewer-hint roles-error');
+
+    const admin = screen.getByRole('checkbox', { name: 'Admin' });
+    expect(admin).toBeDisabled();
+    expect(admin).not.toHaveAttribute('aria-invalid');
+    expect(admin).toHaveAttribute('aria-describedby', 'viewer-hint');
+
+    const operator = screen.getByRole('checkbox', { name: 'Operator' });
+    expect(operator).toHaveAttribute('aria-invalid', 'true');
+    expect(operator).toHaveAttribute('aria-describedby', 'roles-error');
+
+    const standalone = screen.getByRole('checkbox', { name: 'Standalone' });
+    expect(standalone).not.toHaveAttribute('aria-invalid');
+    expect(standalone).toHaveAttribute('aria-describedby', 'standalone-hint');
+
+    // Clearing the error removes group error attributes while keeping custom descriptions.
+    rerender(
+      <div>
+        <CheckboxGroup ref={groupRef} legend="Assign roles" error={null} errorId="roles-error">
+          <p id="viewer-hint">Read-only access</p>
+          <label>
+            <Checkbox aria-describedby="viewer-hint" /> Viewer
+          </label>
+          <label>
+            <Checkbox disabled aria-describedby="viewer-hint" /> Admin
+          </label>
+          <fieldset>
+            <legend>Nested subgroup</legend>
+            <label>
+              <Checkbox /> Operator
+            </label>
+          </fieldset>
+        </CheckboxGroup>
+        <label>
+          <Checkbox aria-describedby="standalone-hint" /> Standalone
+        </label>
+        <p id="standalone-hint">Outside group</p>
+      </div>,
+    );
+
+    expect(group).not.toHaveAttribute('aria-invalid');
+    expect(group).not.toHaveAttribute('aria-describedby');
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(viewer).not.toHaveAttribute('aria-invalid');
+    expect(viewer).toHaveAttribute('aria-describedby', 'viewer-hint');
+    expect(operator).not.toHaveAttribute('aria-invalid');
+    expect(operator).not.toHaveAttribute('aria-describedby');
+  });
+
+  it('CheckboxGroup generates a stable default errorId, supports top error placement with header, and suppresses errors when disabled', () => {
+    const { rerender } = render(
+      <CheckboxGroup
+        legend="Permission scopes"
+        header={<button type="button">Preset</button>}
+        error="Select at least one permission scope."
+        errorPlacement="top"
+      >
+        <div data-testid="scope-list">
+          <label>
+            <Checkbox /> Read catalog
+          </label>
+        </div>
+      </CheckboxGroup>,
+    );
+
+    const group = screen.getByRole('group', { name: 'Permission scopes' });
+    const alert = screen.getByRole('alert');
+    const presetBtn = screen.getByRole('button', { name: 'Preset' });
+    const scopeList = screen.getByTestId('scope-list');
+    const scopeCheckbox = screen.getByRole('checkbox', { name: 'Read catalog' });
+
+    expect(alert.id).not.toBe('');
+    expect(group).not.toHaveAttribute('aria-invalid');
+    expect(group).toHaveAttribute('aria-describedby', alert.id);
+    expect(scopeCheckbox).toHaveAttribute('aria-invalid', 'true');
+    expect(scopeCheckbox).toHaveAttribute('aria-describedby', alert.id);
+    // Order: preset button -> alert -> scope list
+    expect(
+      presetBtn.compareDocumentPosition(alert) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(
+      alert.compareDocumentPosition(scopeList) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+
+    // When the entire group is disabled, descendant checkboxes do not get aria-invalid or error description.
+    rerender(
+      <CheckboxGroup
+        legend="Permission scopes"
+        disabled
+        error="Select at least one permission scope."
+        errorPlacement="top"
+      >
+        <div data-testid="scope-list">
+          <label>
+            <Checkbox /> Read catalog
+          </label>
+        </div>
+      </CheckboxGroup>,
+    );
+    const disabledScopeCheckbox = screen.getByRole('checkbox', { name: 'Read catalog' });
+    expect(disabledScopeCheckbox).not.toHaveAttribute('aria-invalid');
+    expect(disabledScopeCheckbox).not.toHaveAttribute('aria-describedby');
+  });
+
+  it('focusFirstCheckbox focuses the first enabled checkbox and skips preset buttons and disabled checkboxes', () => {
+    const groupRef = createRef<HTMLFieldSetElement>();
+    render(
+      <CheckboxGroup
+        ref={groupRef}
+        id="scopes-group"
+        legend="Permission scopes"
+        header={
+          <div>
+            <button type="button">Worker</button>
+            <button type="button">Read-only</button>
+          </div>
+        }
+      >
+        <label>
+          <Checkbox disabled /> Disabled scope
+        </label>
+        <label>
+          <Checkbox /> First enabled scope
+        </label>
+        <label>
+          <Checkbox /> Second enabled scope
+        </label>
+      </CheckboxGroup>,
+    );
+
+    expect(focusFirstCheckbox(groupRef.current)).toBe(true);
+    expect(screen.getByRole('checkbox', { name: 'First enabled scope' })).toHaveFocus();
+
+    // Also works when passed an element ID string.
+    screen.getByRole('button', { name: 'Worker' }).focus();
+    expect(focusFirstCheckbox('scopes-group')).toBe(true);
+    expect(screen.getByRole('checkbox', { name: 'First enabled scope' })).toHaveFocus();
+
+    expect(focusFirstCheckbox(null)).toBe(false);
+    expect(focusFirstCheckbox('does-not-exist')).toBe(false);
   });
 });

@@ -51,12 +51,13 @@ import { EmptyState } from '../../components/EmptyState';
 import {
   ActionButton,
   Checkbox,
-  FieldError,
+  CheckboxGroup,
   FormField,
   OutlinedButton,
   Select,
   TextInput,
   focusFieldById,
+  focusFirstCheckbox,
 } from '../../components/FormControls';
 import { InlineDisclosure } from '../../components/InlineDisclosure';
 import { LiveStatusRegion, LoadingStatus } from '../../components/LiveStatusRegion';
@@ -1521,9 +1522,7 @@ function CreateUserForm({
       } else if (nextFieldErrors.password) {
         focusFieldById('new-user-password');
       } else if (nextFieldErrors.roles) {
-        rolesFieldsetRef.current
-          ?.querySelector<HTMLInputElement>('input[type="checkbox"]:not(:disabled)')
-          ?.focus();
+        focusFirstCheckbox(rolesFieldsetRef.current);
       } else if (nextFieldErrors.highRisk) {
         focusFieldById('create-user-high-risk-confirm');
       }
@@ -1676,15 +1675,16 @@ function CreateUserForm({
         </FormField>
       </div>
 
-      <fieldset
+      <CheckboxGroup
         ref={rolesFieldsetRef}
-        aria-invalid={fieldErrors.roles ? true : undefined}
-        aria-describedby={fieldErrors.roles ? 'create-user-roles-error' : undefined}
+        legend="Assign roles"
+        legendClassName="px-1.5 text-xs font-medium text-slate-700"
+        error={fieldErrors.roles}
+        errorId="create-user-roles-error"
         className={`rounded-xl border bg-white px-3.5 pb-3 pt-2 ${
           fieldErrors.roles ? 'border-rose-600 ring-2 ring-rose-600/20' : 'border-slate-200'
         }`}
       >
-        <legend className="px-1.5 text-xs font-medium text-slate-700">Assign roles</legend>
         {rolesError ? (
           <QueryErrorBanner
             error={rolesError}
@@ -1745,8 +1745,7 @@ function CreateUserForm({
             })}
           </div>
         )}
-        <FieldError id="create-user-roles-error" error={fieldErrors.roles} />
-      </fieldset>
+      </CheckboxGroup>
 
       <PermissionOverridesEditor
         overrides={rbac.overrides}
@@ -1989,9 +1988,7 @@ function EditUserAccessPanel({
           return nextFieldErrors.displayName;
         }
         if (nextFieldErrors.roles) {
-          rolesFieldsetRef.current
-            ?.querySelector<HTMLInputElement>('input[type="checkbox"]:not(:disabled)')
-            ?.focus();
+          focusFirstCheckbox(rolesFieldsetRef.current);
           return nextFieldErrors.roles;
         }
         focusFieldById(`edit-high-risk-confirm-${user.id}`);
@@ -2213,15 +2210,16 @@ function EditUserAccessPanel({
             )}
           </FormField>
         </div>
-        <fieldset
+        <CheckboxGroup
           ref={rolesFieldsetRef}
-          aria-invalid={fieldErrors.roles ? true : undefined}
-          aria-describedby={fieldErrors.roles ? `edit-roles-error-${user.id}` : undefined}
+          legend="Assigned roles"
+          legendClassName="px-1.5 text-xs font-medium text-slate-700"
+          error={fieldErrors.roles}
+          errorId={`edit-roles-error-${user.id}`}
           className={`rounded-xl border bg-white px-3.5 pb-3 pt-2 ${
             fieldErrors.roles ? 'border-rose-600 ring-2 ring-rose-600/20' : 'border-slate-200'
           }`}
         >
-          <legend className="px-1.5 text-xs font-medium text-slate-700">Assigned roles</legend>
           {rolesError ? (
             <QueryErrorBanner
               error={rolesError}
@@ -2291,8 +2289,7 @@ function EditUserAccessPanel({
               own account.
             </p>
           )}
-          <FieldError id={`edit-roles-error-${user.id}`} error={fieldErrors.roles} />
-        </fieldset>
+        </CheckboxGroup>
       </div>
 
       <PermissionOverridesEditor
