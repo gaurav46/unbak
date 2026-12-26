@@ -1347,6 +1347,214 @@ describe('TestResultBox', () => {
     expect(alert).toHaveTextContent(/verification failed: tls & credentials — auth failed/i);
     expect(screen.getByTestId('live-announcer')).toHaveTextContent('');
   });
+
+  it('keeps focus on Save without live verification while saving, blocks duplicates, and native-disables during sibling retry', async () => {
+    const user = userEvent.setup();
+    const onSave = vi.fn();
+
+    function Harness({ retrying = false }: { retrying?: boolean }) {
+      const [saving, setSaving] = useState(false);
+      return (
+        <TestResultBox
+          result={{
+            ok: false,
+            status: 'warning',
+            total_latency_ms: 20,
+            steps: [
+              { name: 'Config Validation', status: 'pass', message: 'Valid', latency_ms: 4 },
+              {
+                name: 'Worker verification',
+                status: 'warning',
+                message: 'Queued for worker execution',
+                latency_ms: 16,
+              },
+            ],
+          }}
+          retrying={retrying}
+          onSaveWithoutLiveVerification={() => {
+            onSave();
+            setSaving(true);
+          }}
+          savingWithoutLiveVerification={saving}
+        />
+      );
+    }
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const { rerender } = render(
+      <QueryClientProvider client={queryClient}>
+        <LiveAnnouncerProvider>
+          <Harness />
+        </LiveAnnouncerProvider>
+      </QueryClientProvider>,
+    );
+
+    const saveButton = screen.getByRole('button', { name: /save without live verification/i });
+    saveButton.focus();
+    await user.keyboard('{Enter}');
+
+    expect(onSave).toHaveBeenCalledTimes(1);
+    expect(saveButton).toHaveFocus();
+    expect(saveButton).toHaveTextContent('Saving…');
+    expect(saveButton).toHaveAttribute('aria-disabled', 'true');
+    expect(saveButton).toHaveAttribute('aria-busy', 'true');
+    expect(saveButton).not.toBeDisabled();
+
+    await user.keyboard('{Enter}');
+    await user.click(saveButton);
+    expect(onSave).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <QueryClientProvider client={queryClient}>
+        <LiveAnnouncerProvider>
+          <Harness retrying={true} />
+        </LiveAnnouncerProvider>
+      </QueryClientProvider>,
+    );
+    expect(saveButton).toBeDisabled();
+  });
+
+  it('keeps focus on Retry check while re-checking and blocks duplicate activations', async () => {
+    const user = userEvent.setup();
+    const jobId = '00000000-0000-4000-8099-000000000414';
+    let pollCount = 0;
+    const deferred: { release?: () => void } = {};
+
+    server.use(
+      http.get(`${API_BASE}/probe-jobs/${jobId}`, async () => {
+        pollCount += 1;
+        if (pollCount === 1) {
+          return HttpResponse.json({
+            id: jobId,
+            target_kind: 'connection',
+            connector_kind: 'postgres',
+            status: 'leased',
+            lease_owner: 'worker-01',
+            steps: [{ name: 'Config Validation', status: 'pass', message: 'Valid', latency_ms: 4 }],
+            created_at: '2026-12-21T00:00:00Z',
+          });
+        }
+        if (pollCount === 2) {
+          return HttpResponse.json(
+            { error: { code: 'not_found', message: 'Probe job not found' } },
+            { status: 404 },
+          );
+        }
+        await new Promise<void>((resolve) => {
+          deferred.release = resolve;
+        });
+        return HttpResponse.json(
+          { error: { code: 'not_found', message: 'Probe job not found' } },
+          { status: 404 },
+        );
+      }),
+    );
+
+    const result: ConnectionTestResponse = {
+      ok: false,
+      status: 'warning',
+      total_latency_ms: 18,
+      job_id: jobId,
+      worker_id: 'worker-01',
+      steps: [
+        { name: 'Config Validation', status: 'pass', message: 'Valid', latency_ms: 4 },
+        {
+          name: 'Worker verification',
+          status: 'warning',
+          message: 'Queued for worker execution',
+          latency_ms: 14,
+        },
+      ],
+    };
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <LiveAnnouncerProvider>
+          <TestResultBox result={result} onRetry={vi.fn()} retrying={false} />
+        </LiveAnnouncerProvider>
+      </QueryClientProvider>,
+    );
+
+    const retryCheckButton = await screen.findByRole('button', { name: /retry check/i });
+    retryCheckButton.focus();
+    await user.keyboard('{Enter}');
+
+    await waitFor(() => {
+      expect(retryCheckButton).toHaveAttribute('aria-busy', 'true');
+    });
+    expect(pollCount).toBe(3);
+    expect(retryCheckButton).toHaveFocus();
+    expect(retryCheckButton).toHaveTextContent('Checking…');
+    expect(retryCheckButton).toHaveAttribute('aria-disabled', 'true');
+    expect(retryCheckButton).not.toBeDisabled();
+
+    await user.keyboard('{Enter}');
+    await user.click(retryCheckButton);
+    expect(pollCount).toBe(3);
+
+    deferred.release?.();
+    await waitFor(() => {
+      expect(retryCheckButton).not.toHaveAttribute('aria-busy');
+    });
+    expect(retryCheckButton).not.toHaveAttribute('aria-disabled');
+    expect(retryCheckButton).toHaveTextContent('Retry check');
+  });
+
+  it('keeps focus on Retry on Worker while retrying and blocks duplicate activations', async () => {
+    const user = userEvent.setup();
+    const onRetry = vi.fn();
+
+    function Harness() {
+      const [retrying, setRetrying] = useState(false);
+      return (
+        <TestResultBox
+          result={{
+            ok: false,
+            status: 'fatal',
+            total_latency_ms: 30,
+            steps: [
+              { name: 'Config Validation', status: 'pass', message: 'Valid', latency_ms: 2 },
+              {
+                name: 'TLS & Credentials',
+                status: 'fatal',
+                message: 'Auth failed',
+                latency_ms: 28,
+              },
+            ],
+          }}
+          onRetry={() => {
+            onRetry();
+            setRetrying(true);
+          }}
+          retrying={retrying}
+        />
+      );
+    }
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <LiveAnnouncerProvider>
+          <Harness />
+        </LiveAnnouncerProvider>
+      </QueryClientProvider>,
+    );
+
+    const retryWorkerButton = screen.getByRole('button', { name: /retry on worker/i });
+    retryWorkerButton.focus();
+    await user.keyboard('{Enter}');
+
+    expect(onRetry).toHaveBeenCalledTimes(1);
+    expect(retryWorkerButton).toHaveFocus();
+    expect(retryWorkerButton).toHaveAttribute('aria-disabled', 'true');
+    expect(retryWorkerButton).toHaveAttribute('aria-busy', 'true');
+    expect(retryWorkerButton).not.toBeDisabled();
+
+    await user.keyboard('{Enter}');
+    await user.click(retryWorkerButton);
+    expect(onRetry).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe('UrlAliasConflictNotice focus restoration', () => {
