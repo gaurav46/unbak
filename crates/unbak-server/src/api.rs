@@ -164,6 +164,10 @@ pub struct AppState {
     pub store: Arc<dyn MetadataStore>,
     /// Explicit CORS origin allow-list (empty = same-origin only; never wildcard `*`).
     pub allowed_origins: Vec<HeaderValue>,
+    /// Explicit normalized canonical public console origin (e.g. `https://console.example.com`,
+    /// without path, query, fragment, trailing slash, or userinfo) preferred over request `Origin`
+    /// headers when building absolute links in transactional emails.
+    pub public_url: Option<String>,
     /// Real-time control-plane broadcast hub backing `GET /api/events/ws`.
     pub events: EventHub,
     /// Maximum simultaneous in-flight `POST /api/auth/login` requests before load shedding.
@@ -209,6 +213,7 @@ impl AppState {
         Self {
             store,
             allowed_origins: Vec::new(),
+            public_url: None,
             events: EventHub::new().with_notification_filter(notification_filter),
             login_concurrency_limit,
             login_semaphore: Arc::new(Semaphore::new(login_concurrency_limit)),
@@ -361,6 +366,34 @@ impl AppState {
             .collect();
         self
     }
+
+    /// Configure an explicit canonical public console origin (for example
+    /// `https://console.example.com`) used when building emailed password-reset and
+    /// user-invitation links.
+    ///
+    /// When set, this origin takes precedence over request `Origin` headers. The origin is
+    /// validated via [`normalize_console_origin`]; malformed values leave `public_url` unset (the
+    /// `unbak-server` binary validates CLI/env values eagerly at startup and fails closed on
+    /// invalid input).
+    #[must_use]
+    pub fn with_public_url(mut self, public_url: impl Into<String>) -> Self {
+        let raw = public_url.into();
+        self.public_url = normalize_console_origin(&raw);
+        self
+    }
+}
+
+/// Validate and normalize a public console origin (`http://` or `https://` without path, query,
+/// fragment, trailing slash, backslash, userinfo, whitespace, control characters, or port `0`).
+///
+/// Returns the canonical lowercase origin with default ports (`:80` for `http`, `:443` for
+/// `https`) omitted, or `None` if the input is malformed or exceeds 256 bytes.
+#[must_use]
+pub fn normalize_console_origin(raw: &str) -> Option<String> {
+    if raw.len() > 256 {
+        return None;
+    }
+    crate::events::parse_origin(raw).map(|origin| origin.to_normalized_string())
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -1334,19 +1367,32 @@ async fn create_user(
     Ok((StatusCode::CREATED, Json(created)))
 }
 
-fn extract_console_origin(headers: &HeaderMap) -> Option<String> {
-    let raw = headers.get(header::ORIGIN)?.to_str().ok()?.trim();
-    if raw.len() > 256 || raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+fn extract_console_origin(headers: &HeaderMap, state: &AppState) -> Option<String> {
+    if let Some(public_url) = state.public_url.as_deref() {
+        return normalize_console_origin(public_url);
+    }
+
+    let mut origin_headers = headers.get_all(header::ORIGIN).iter();
+    let origin_hv = origin_headers.next()?;
+    if origin_headers.next().is_some() {
         return None;
     }
-    let normalized = raw.trim_end_matches('/');
-    let rest = normalized
-        .strip_prefix("https://")
-        .or_else(|| normalized.strip_prefix("http://"))?;
-    if rest.is_empty() || rest.contains('/') || rest.contains('?') || rest.contains('#') {
+    let raw = origin_hv.to_str().ok()?;
+    if raw.len() > 256 {
         return None;
     }
-    Some(normalized.to_owned())
+    let origin = crate::events::parse_origin(raw)?;
+    let is_allowed = state.allowed_origins.iter().any(|allowed| {
+        allowed
+            .to_str()
+            .ok()
+            .and_then(crate::events::parse_origin)
+            .is_some_and(|parsed| origin.matches_origin(&parsed))
+    });
+    if !is_allowed {
+        return None;
+    }
+    Some(origin.to_normalized_string())
 }
 
 async fn deliver_invitation_email(
@@ -1441,7 +1487,7 @@ async fn create_user_invitation(
 ) -> Result<(StatusCode, Json<CreateUserInvitationResponse>)> {
     user.require_permission(Permission::UsersManage)?;
     let created = state.store.create_user_invitation(&user, req).await?;
-    let origin = extract_console_origin(&headers);
+    let origin = extract_console_origin(&headers, &state);
     let response = deliver_invitation_email(&state, created, origin.as_deref()).await?;
     emit_event(
         &state,
@@ -1471,7 +1517,7 @@ async fn resend_user_invitation(
         .store
         .resend_user_invitation(&user, invitation_id)
         .await?;
-    let origin = extract_console_origin(&headers);
+    let origin = extract_console_origin(&headers, &state);
     let response = deliver_invitation_email(&state, created, origin.as_deref()).await?;
     emit_event(
         &state,
@@ -1609,7 +1655,7 @@ async fn request_password_reset(
         .create_password_reset_for_identifier(&req.identifier)
         .await?
     {
-        let origin = extract_console_origin(&headers);
+        let origin = extract_console_origin(&headers, &state);
         let reset_path = format!(
             "/reset-password/{}",
             created.raw_token.expose_secret().as_str()
@@ -1830,19 +1876,13 @@ async fn update_role(
     let permissions_requested = req.permissions.is_some();
     let updated = state.store.update_role(&user, role_id, req).await?;
     let affected_user_ids = if permissions_requested {
-        match state.store.list_users().await {
-            Ok(users) => Some(
-                users
-                    .into_iter()
-                    .filter(|u| u.roles.iter().any(|r| r == &updated.name))
-                    .map(|u| u.id)
-                    .collect(),
-            ),
+        match state.store.list_user_ids_for_role(&updated.name).await {
+            Ok(user_ids) => Some(user_ids),
             Err(err) => {
                 tracing::warn!(
                     role_id = %updated.id,
                     error = %err,
-                    "failed to list users after role update; falling back to broadcast revalidation"
+                    "failed to list affected users after role update; falling back to broadcast revalidation"
                 );
                 None
             }
