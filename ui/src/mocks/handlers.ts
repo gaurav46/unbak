@@ -65,6 +65,10 @@ import type {
   DeleteSampleDatasetResponse,
   DiscoveryJob,
   EventSeverity,
+  ExportedTransformPreset,
+  ImportTransformPresetItemResult,
+  ImportTransformPresetsRequest,
+  ImportTransformPresetsResponse,
   LoginRequest,
   NotificationChannel,
   NotificationDelivery,
@@ -103,6 +107,9 @@ import type {
   PreviewSamplePair,
   PreviewSampleSource,
   ProbeStepResult,
+  PropagatePolicyDraftResult,
+  PropagateTransformPresetRequest,
+  PropagateTransformPresetResponse,
   RealtimeEvent,
   RealtimeEventKind,
   RealtimeEventRouteContext,
@@ -139,7 +146,10 @@ import type {
   TestConnectionRequest,
   TestSinkRequest,
   TransformParams,
+  TransformPresetExportBundle,
+  TransformPresetOccurrence,
   TransformPresetRecord,
+  TransformPresetUsage,
   UnmaskSampleRequest,
   UpdateClassificationRulePackRequest,
   UpdateConnectionRequest,
@@ -7444,6 +7454,471 @@ export const handlers: HttpHandler[] = [
       transform_params: p.transform_params ? { ...p.transform_params } : null,
     }));
   }),
+  route('get', '/transform-presets/usage', ({ caller }) => {
+    requirePermission(caller, 'catalog:read');
+    const normalizeKey = (value: string | null | undefined) => value?.trim() || null;
+    const paramsEqual = (
+      a: TransformParams | null | undefined,
+      b: TransformParams | null | undefined,
+    ) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+    const configMatches = (
+      preset: {
+        action: ColumnAction;
+        key_name?: string | null;
+        transform_params?: TransformParams | null;
+      },
+      action: ColumnAction,
+      keyName: string | null | undefined,
+      params: TransformParams | null | undefined,
+    ) =>
+      preset.action === action &&
+      normalizeKey(preset.key_name) === normalizeKey(keyName) &&
+      paramsEqual(preset.transform_params, params);
+
+    const activePolicies = state.policies.filter((p) => !p.archived_at);
+    const latestByPolicy = activePolicies
+      .map((policy) => {
+        const versions = state.policyVersions
+          .filter((v) => v.policy_id === policy.id)
+          .sort((a, b) => b.version - a.version);
+        const latest = versions[0];
+        return latest ? { policy, latest } : null;
+      })
+      .filter(
+        (
+          entry,
+        ): entry is {
+          policy: (typeof state.policies)[number];
+          latest: (typeof state.policyVersions)[number];
+        } => Boolean(entry),
+      );
+
+    return state.transformPresets.map((preset): TransformPresetUsage => {
+      const occurrences: TransformPresetOccurrence[] = [];
+      for (const { policy, latest } of latestByPolicy) {
+        for (const table of latest.definition.tables) {
+          for (const col of table.columns) {
+            if (col.preset_id === preset.id) {
+              occurrences.push({
+                policy_id: policy.id,
+                policy_name: policy.name,
+                policy_version: latest.version,
+                policy_version_state: latest.state,
+                schema: table.schema_name,
+                table: table.table_name,
+                column: col.column,
+                is_row_override: false,
+                row_rule_when: null,
+                is_override: !configMatches(preset, col.action, col.key_name, col.transform_params),
+                action: col.action,
+                key_name: col.key_name ?? null,
+                transform_params: col.transform_params ? { ...col.transform_params } : null,
+              });
+            }
+          }
+          for (const row of table.rows ?? []) {
+            for (const [colName, rawOv] of Object.entries(row.column_overrides ?? {})) {
+              const ov = normalizeRowOverride(rawOv);
+              if (ov.preset_id === preset.id) {
+                occurrences.push({
+                  policy_id: policy.id,
+                  policy_name: policy.name,
+                  policy_version: latest.version,
+                  policy_version_state: latest.state,
+                  schema: table.schema_name,
+                  table: table.table_name,
+                  column: colName,
+                  is_row_override: true,
+                  row_rule_when: row.when ?? null,
+                  is_override: !configMatches(preset, ov.action, ov.key_name, ov.transform_params),
+                  action: ov.action,
+                  key_name: ov.key_name ?? null,
+                  transform_params: ov.transform_params ? { ...ov.transform_params } : null,
+                });
+              }
+            }
+          }
+        }
+      }
+      const baseline_count = occurrences.filter((o) => !o.is_override).length;
+      const override_count = occurrences.filter((o) => o.is_override).length;
+      const affected_policy_count = new Set(occurrences.map((o) => o.policy_id)).size;
+      return {
+        preset_id: preset.id,
+        baseline_count,
+        override_count,
+        affected_policy_count,
+        occurrences,
+      };
+    });
+  }),
+  route('get', '/transform-presets/export', ({ caller }) => {
+    requirePermission(caller, 'catalog:read');
+    const presets: ExportedTransformPreset[] = state.transformPresets
+      .filter((p) => !p.built_in)
+      .map((p) => ({
+        name: p.name,
+        description: p.description,
+        action: p.action,
+        key_name: p.key_name ?? null,
+        transform_params: p.transform_params ? { ...p.transform_params } : null,
+      }));
+    const bundle: TransformPresetExportBundle = {
+      schema_version: 1,
+      exported_at: new Date().toISOString(),
+      presets,
+    };
+    return bundle;
+  }),
+  route('post', '/transform-presets/import', async ({ request, caller }) => {
+    requirePermission(caller, 'policies:author');
+    const body = await jsonBody<ImportTransformPresetsRequest>(request);
+    if (body.schema_version !== 1) {
+      throw validation(`unsupported transform preset bundle schema_version ${body.schema_version}`);
+    }
+    const conflictMode = body.on_conflict ?? 'skip';
+    const items = body.presets ?? [];
+    if (items.length === 0) {
+      throw validation('import payload must include at least one transform preset');
+    }
+    const results: ImportTransformPresetItemResult[] = [];
+    const imported: TransformPresetRecord[] = [];
+    let createdCount = 0;
+    let renamedCount = 0;
+    let skippedCount = 0;
+    let errorCount = 0;
+
+    for (let index = 0; index < items.length; index += 1) {
+      const item = items[index]!;
+      const rawName = item.name?.trim() ?? '';
+      if (!rawName) {
+        errorCount += 1;
+        results.push({
+          index,
+          original_name: item.name ?? '',
+          status: 'error',
+          final_name: null,
+          preset_id: null,
+          error: 'transform preset name must be non-empty',
+        });
+        continue;
+      }
+      if (rawName.length > 128) {
+        errorCount += 1;
+        results.push({
+          index,
+          original_name: rawName,
+          status: 'error',
+          final_name: null,
+          preset_id: null,
+          error: 'transform preset name exceeds 128 characters',
+        });
+        continue;
+      }
+      const description = item.description?.trim() ?? '';
+      const keyName = item.key_name?.trim() || null;
+      const paramProblem = validateTransformParams(
+        item.action,
+        null,
+        null,
+        item.transform_params,
+        `transform preset \`${rawName}\``,
+      );
+      if (paramProblem) {
+        errorCount += 1;
+        results.push({
+          index,
+          original_name: rawName,
+          status: 'error',
+          final_name: null,
+          preset_id: null,
+          error: paramProblem,
+        });
+        continue;
+      }
+
+      const nameTaken = (candidate: string) =>
+        state.transformPresets.some((p) => p.name.toLowerCase() === candidate.toLowerCase());
+      let resolvedName = rawName;
+      let status: ImportTransformPresetItemResult['status'] = 'created';
+      if (nameTaken(resolvedName)) {
+        if (conflictMode === 'skip') {
+          skippedCount += 1;
+          results.push({
+            index,
+            original_name: rawName,
+            status: 'skipped',
+            final_name: null,
+            preset_id: null,
+            error: `transform preset \`${rawName}\` already exists`,
+          });
+          continue;
+        }
+        let suffix = 2;
+        while (suffix < 1000) {
+          const candidate = `${rawName} (${suffix})`;
+          if (!nameTaken(candidate)) {
+            resolvedName = candidate;
+            status = 'renamed';
+            break;
+          }
+          suffix += 1;
+        }
+      }
+
+      const now = new Date().toISOString();
+      const created: TransformPresetRecord = {
+        id: nextMockId(MOCK_ID_KIND.transformPreset),
+        name: resolvedName,
+        description,
+        action: item.action,
+        key_name: keyName,
+        transform_params: item.transform_params ? { ...item.transform_params } : null,
+        built_in: false,
+        created_by: caller.id,
+        updated_by: caller.id,
+        created_at: now,
+        updated_at: now,
+      };
+      state.transformPresets.push(created);
+      imported.push({
+        ...created,
+        transform_params: created.transform_params ? { ...created.transform_params } : null,
+      });
+      if (status === 'renamed') renamedCount += 1;
+      else createdCount += 1;
+      results.push({
+        index,
+        original_name: rawName,
+        status,
+        final_name: created.name,
+        preset_id: created.id,
+        error: null,
+      });
+    }
+
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: primaryRoleOf(caller),
+      action: 'transform_preset.import',
+      resource_kind: 'transform_preset',
+      resource_id: imported[0]?.id ?? 'import',
+      metadata: {
+        created_count: createdCount,
+        renamed_count: renamedCount,
+        skipped_count: skippedCount,
+        error_count: errorCount,
+        on_conflict: conflictMode,
+      },
+    });
+    if (imported.length > 0 && imported[0]) {
+      emitMockEvent(caller, {
+        kind: 'transform_preset_created',
+        resourceKind: 'transform_preset',
+        resourceId: imported[0].id,
+        summary: `${caller.username} imported ${imported.length} transform preset(s)`,
+        severity: 'info',
+      });
+    }
+    const response: ImportTransformPresetsResponse = {
+      created_count: createdCount,
+      renamed_count: renamedCount,
+      skipped_count: skippedCount,
+      error_count: errorCount,
+      imported,
+      results,
+    };
+    return response;
+  }),
+  route('post', '/transform-presets/{id}/propagate', async ({ params, request, caller }) => {
+    requirePermission(caller, 'policies:author');
+    const id = params.id ?? '';
+    const preset = state.transformPresets.find((p) => p.id === id);
+    if (!preset) throw notFound('transform_preset', id);
+    const body = await jsonBody<PropagateTransformPresetRequest>(request);
+    const includeOverrides = Boolean(body.include_overrides);
+    const filterPolicyIds =
+      body.policy_ids && body.policy_ids.length > 0 ? new Set(body.policy_ids) : null;
+
+    const normalizeKey = (value: string | null | undefined) => value?.trim() || null;
+    const paramsEqual = (
+      a: TransformParams | null | undefined,
+      b: TransformParams | null | undefined,
+    ) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+    const configMatches = (
+      cfg: {
+        action: ColumnAction;
+        key_name?: string | null;
+        transform_params?: TransformParams | null;
+      },
+      action: ColumnAction,
+      keyName: string | null | undefined,
+      tParams: TransformParams | null | undefined,
+    ) =>
+      cfg.action === action &&
+      normalizeKey(cfg.key_name) === normalizeKey(keyName) &&
+      paramsEqual(cfg.transform_params, tParams);
+
+    const prevConfigs = state.previousTransformPresetConfigs.get(preset.id) ?? [];
+    const policiesResults: PropagatePolicyDraftResult[] = [];
+    let draftsCreated = 0;
+    let draftsUpdated = 0;
+    let totalColumnsUpdated = 0;
+
+    for (const policy of state.policies.filter((p) => !p.archived_at)) {
+      if (filterPolicyIds && !filterPolicyIds.has(policy.id)) continue;
+      const versions = state.policyVersions
+        .filter((v) => v.policy_id === policy.id)
+        .sort((a, b) => b.version - a.version);
+      const latest = versions[0];
+      if (!latest) continue;
+
+      const nextDef: PolicyDefinition = structuredClone(latest.definition);
+      let updatedCols = 0;
+
+      for (const table of nextDef.tables) {
+        for (const col of table.columns) {
+          if (col.preset_id !== preset.id) continue;
+          const alreadyMatches = configMatches(
+            preset,
+            col.action,
+            col.key_name,
+            col.transform_params,
+          );
+          if (alreadyMatches) continue;
+          const matchesPrev = prevConfigs.some((prev) =>
+            configMatches(prev, col.action, col.key_name, col.transform_params),
+          );
+          if (!includeOverrides && !matchesPrev) {
+            continue;
+          }
+          col.action = preset.action;
+          col.key_name = preset.key_name ?? null;
+          col.transform_params = preset.transform_params ? { ...preset.transform_params } : null;
+          updatedCols += 1;
+        }
+        for (const row of table.rows ?? []) {
+          for (const [colName, rawOv] of Object.entries(row.column_overrides ?? {})) {
+            const ov = normalizeRowOverride(rawOv);
+            if (ov.preset_id !== preset.id) continue;
+            const alreadyMatches = configMatches(
+              preset,
+              ov.action,
+              ov.key_name,
+              ov.transform_params,
+            );
+            if (alreadyMatches) continue;
+            const matchesPrev = prevConfigs.some((prev) =>
+              configMatches(prev, ov.action, ov.key_name, ov.transform_params),
+            );
+            if (!includeOverrides && !matchesPrev) {
+              continue;
+            }
+            row.column_overrides = {
+              ...(row.column_overrides ?? {}),
+              [colName]: {
+                action: preset.action,
+                key_name: preset.key_name ?? null,
+                transform_params: preset.transform_params ? { ...preset.transform_params } : null,
+                preset_id: preset.id,
+              },
+            };
+            updatedCols += 1;
+          }
+        }
+      }
+
+      if (updatedCols === 0) {
+        policiesResults.push({
+          policy_id: policy.id,
+          policy_name: policy.name,
+          version_id: null,
+          version: null,
+          outcome: 'skipped',
+          updated_columns: 0,
+        });
+        continue;
+      }
+      const problem = validatePolicyDefinition(policy.environment, nextDef);
+      if (problem) throw validation(problem);
+
+      const now = new Date().toISOString();
+      if (latest.state === 'draft') {
+        latest.definition = nextDef;
+        latest.definition_hash = definitionHash(nextDef);
+        latest.author_id = caller.id;
+        draftsUpdated += 1;
+        policiesResults.push({
+          policy_id: policy.id,
+          policy_name: policy.name,
+          version_id: latest.id,
+          version: latest.version,
+          outcome: 'updated_draft',
+          updated_columns: updatedCols,
+        });
+      } else {
+        const createdVersion = {
+          id: nextMockId(MOCK_ID_KIND.policyVersion),
+          policy_id: policy.id,
+          version: latest.version + 1,
+          state: 'draft' as const,
+          definition: nextDef,
+          definition_hash: definitionHash(nextDef),
+          author_id: caller.id,
+          created_at: now,
+          submitted_at: null,
+          approved_at: null,
+        };
+        state.policyVersions.push(createdVersion);
+        draftsCreated += 1;
+        policiesResults.push({
+          policy_id: policy.id,
+          policy_name: policy.name,
+          version_id: createdVersion.id,
+          version: createdVersion.version,
+          outcome: 'created_draft',
+          updated_columns: updatedCols,
+        });
+      }
+      totalColumnsUpdated += updatedCols;
+    }
+
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: primaryRoleOf(caller),
+      action: 'transform_preset.propagate',
+      resource_kind: 'transform_preset',
+      resource_id: preset.id,
+      metadata: {
+        preset_name: preset.name,
+        include_overrides: includeOverrides,
+        drafts_created: draftsCreated,
+        drafts_updated: draftsUpdated,
+        total_columns_updated: totalColumnsUpdated,
+      },
+    });
+    for (const r of policiesResults) {
+      if (r.outcome === 'skipped' || !r.version_id || !r.version) continue;
+      emitMockEvent(caller, {
+        kind: 'policy_version_created',
+        resourceKind: 'policy_version',
+        resourceId: r.version_id,
+        parentId: r.policy_id,
+        summary: `${caller.username} propagated "${preset.name}" to ${r.policy_name} v${r.version} draft`,
+        severity: 'info',
+      });
+    }
+    const response: PropagateTransformPresetResponse = {
+      preset_id: preset.id,
+      preset_name: preset.name,
+      include_overrides: includeOverrides,
+      drafts_created: draftsCreated,
+      drafts_updated: draftsUpdated,
+      total_columns_updated: totalColumnsUpdated,
+      policies: policiesResults,
+    };
+    return response;
+  }),
   route(
     'post',
     '/transform-presets',
@@ -7551,6 +8026,21 @@ export const handlers: HttpHandler[] = [
     ) {
       throw conflict(`transform preset \`${nextName}\` already exists`);
     }
+    const prevConfig = {
+      action: existing.action,
+      key_name: existing.key_name ?? null,
+      transform_params: existing.transform_params ? { ...existing.transform_params } : null,
+    };
+    if (
+      prevConfig.action !== nextAction ||
+      (prevConfig.key_name?.trim() || null) !== (nextKeyName?.trim() || null) ||
+      JSON.stringify(prevConfig.transform_params) !== JSON.stringify(nextParams)
+    ) {
+      const history = state.previousTransformPresetConfigs.get(existing.id) ?? [];
+      history.push(prevConfig);
+      if (history.length > 10) history.shift();
+      state.previousTransformPresetConfigs.set(existing.id, history);
+    }
     existing.name = nextName;
     existing.description = nextDesc;
     existing.action = nextAction;
@@ -7589,6 +8079,7 @@ export const handlers: HttpHandler[] = [
       throw forbidden(`built-in transform preset \`${existing.name}\` cannot be deleted`);
     }
     state.transformPresets.splice(idx, 1);
+    state.previousTransformPresetConfigs.delete(existing.id);
     await appendMockAuditEntry(state, {
       actor_id: caller.id,
       actor_role: primaryRoleOf(caller),

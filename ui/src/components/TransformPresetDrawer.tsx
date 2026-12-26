@@ -15,6 +15,7 @@ import {
   AlertTriangle,
   ArrowDown,
   ArrowUp,
+  ArrowUpRight,
   BookmarkPlus,
   CheckCircle2,
   ChevronDown,
@@ -52,6 +53,7 @@ import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useSession } from '../context/SessionContext';
 import { diffPathRules } from '../lib/policyDiff';
 import { POLICY_COLUMN_ACTIONS, POLICY_ROW_OVERRIDE_ACTIONS } from '../lib/policyJson';
+import { isModifiedClick, serializeRoute } from '../lib/router';
 import { useDismissFocusRestore, useListRemovalFocus } from '../lib/useDismissFocusRestore';
 import {
   actionSupportsKeyName,
@@ -122,6 +124,8 @@ export interface TransformPresetDrawerProps {
   canPreview: boolean;
   onUpdateColumn: (patch: Partial<PolicyColumnRule>) => void;
   onClose: () => void;
+  /** Optional navigation handler to open the top-level Transform Presets screen (`/presets`). */
+  onManagePresets?: () => void;
   /** Optional fallback element to focus on close when the original trigger is unavailable. */
   returnFocusRef?: RefObject<HTMLElement | null>;
   /** When provided, opens the drawer in conditional row override mode. */
@@ -275,6 +279,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
   canPreview,
   onUpdateColumn,
   onClose,
+  onManagePresets,
   returnFocusRef,
   conditionalOverride,
   docked = false,
@@ -1803,9 +1808,23 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
 
       {/* Workspace Preset */}
       <div className="space-y-1.5">
-        <label htmlFor={presetSelectId} className="block text-xs font-medium text-slate-700">
-          Workspace preset
-        </label>
+        <div className="flex items-center justify-between gap-2">
+          <label htmlFor={presetSelectId} className="block text-xs font-medium text-slate-700">
+            Workspace preset
+          </label>
+          <a
+            href={serializeRoute({ screen: 'presets', params: {} })}
+            onClick={(event) => {
+              if (!onManagePresets || isModifiedClick(event)) return;
+              event.preventDefault();
+              onManagePresets();
+            }}
+            className="inline-flex items-center gap-0.5 text-[11px] font-medium text-indigo-700 hover:text-indigo-900 hover:underline"
+          >
+            Manage all presets
+            <ArrowUpRight className="h-3 w-3" aria-hidden="true" />
+          </a>
+        </div>
         <div className="flex items-start gap-2">
           <QueryBackedSelect
             ref={presetSelectRef}

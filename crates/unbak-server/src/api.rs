@@ -53,7 +53,8 @@ use crate::models::{
     DeleteSecretResponse, DeleteSinkResponse, DeleteTransformPresetResponse, DeleteUserResponse,
     DiscoveryJob, DocEntry, DryRunResponse, FailDiscoveryJobRequest, FailPartitionRequest,
     FailProbeJobRequest, GovernanceReadiness, HealthResponse, HeartbeatDiscoveryJobRequest,
-    HeartbeatRequest, InvitationDeliveryStatus, KeyMetadataResponse, LeaseDiscoveryJobRequest,
+    HeartbeatRequest, ImportTransformPresetsRequest, ImportTransformPresetsResponse,
+    InvitationDeliveryStatus, KeyMetadataResponse, LeaseDiscoveryJobRequest,
     LeaseDiscoveryJobResponse, LeasePartitionRequest, LeasePartitionResponse, LeaseProbeJobRequest,
     LeaseProbeJobResponse, LeaseWorkRequest, LeasedWork, LineageEdge, ListUserInvitationsResponse,
     LoginRequest, LoginResponse, LogoutOtherSessionsResponse, LogoutResponse, NotificationChannel,
@@ -64,6 +65,7 @@ use crate::models::{
     PqcChallengeResponse, PqcEncryptedEnvelope, PqcPublicKeysResponse,
     PreviewSchemaChangesForDraftRequest, PreviewSchemaChangesForDraftResponse, ProbeJob,
     ProbeJobStatus, ProbeJobTargetKind, ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus,
+    PropagatePolicyDraftOutcome, PropagateTransformPresetRequest, PropagateTransformPresetResponse,
     PushPartitionLogsRequest, PushPartitionLogsResponse, RecordPostJobResultRequest,
     ReportProbeProgressRequest, RequestPasswordResetRequest, RequestPasswordResetResponse,
     ResetPasswordRequest, ResolveSchemaChangeRequest, RetryFailedPartitionsRequest,
@@ -74,14 +76,14 @@ use crate::models::{
     SeedSampleDatasetResponse, SinkPolicyTablesEntry, SinkRecord, SourceSnapshot,
     StartPostJobRequest, StartRunRequest, SystemStatusResponse, TestConnectionRequest,
     TestNotificationChannelDraftRequest, TestNotificationChannelDraftResponse, TestSinkRequest,
-    TestWorkspaceSmtpSettingsRequest, TestWorkspaceSmtpSettingsResponse, TransformPresetRecord,
-    UnmaskSampleRequest, UnmaskSampleResponse, UpdateClassificationRulePackRequest,
-    UpdateConnectionRequest, UpdateNotificationChannelRequest, UpdatePipelineRequest,
-    UpdatePipelineScheduleRequest, UpdatePipelineTagRequest, UpdatePolicyRequest,
-    UpdateRoleRequest, UpdateSecretRequest, UpdateSinkRequest, UpdateTransformPresetRequest,
-    UpdateUserRequest, UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UserProfile,
-    ValidateInvitationResponse, ValidatePasswordResetResponse, WorkerActivityKind, WorkerStatus,
-    WorkspaceSmtpSettings,
+    TestWorkspaceSmtpSettingsRequest, TestWorkspaceSmtpSettingsResponse,
+    TransformPresetExportBundle, TransformPresetRecord, TransformPresetUsage, UnmaskSampleRequest,
+    UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
+    UpdateNotificationChannelRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
+    UpdatePipelineTagRequest, UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest,
+    UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
+    UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UserProfile, ValidateInvitationResponse,
+    ValidatePasswordResetResponse, WorkerActivityKind, WorkerStatus, WorkspaceSmtpSettings,
 };
 use crate::notifications::{
     NotificationDispatcherConfig, TransactionalEmailOutcome, build_invitation_email_content,
@@ -653,8 +655,24 @@ pub fn build_router(mut state: AppState) -> Router {
             get(list_transform_presets).post(create_transform_preset),
         )
         .route(
+            "/api/transform-presets/usage",
+            get(list_transform_preset_usage),
+        )
+        .route(
+            "/api/transform-presets/export",
+            get(export_transform_presets),
+        )
+        .route(
+            "/api/transform-presets/import",
+            post(import_transform_presets),
+        )
+        .route(
             "/api/transform-presets/{id}",
             patch(update_transform_preset).delete(delete_transform_preset),
+        )
+        .route(
+            "/api/transform-presets/{id}/propagate",
+            post(propagate_transform_preset),
         )
         .route("/api/samples/{id}/unmask", post(unmask_sample))
         .route("/api/policies", get(list_policies).post(create_policy))
@@ -3134,6 +3152,131 @@ async fn delete_transform_preset(
         EventSeverity::Warning,
     );
     Ok(Json(deleted))
+}
+
+async fn list_transform_preset_usage(
+    user: AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<Vec<TransformPresetUsage>>> {
+    user.require_permission(Permission::CatalogRead)?;
+    Ok(Json(state.store.list_transform_preset_usage().await?))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ExportTransformPresetsQuery {
+    ids: Option<String>,
+}
+
+async fn export_transform_presets(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiQuery(query): ApiQuery<ExportTransformPresetsQuery>,
+) -> Result<Json<TransformPresetExportBundle>> {
+    user.require_permission(Permission::CatalogRead)?;
+    let parsed_ids = match query.ids {
+        Some(raw) if !raw.trim().is_empty() => {
+            let mut ids = Vec::new();
+            for part in raw.split(',') {
+                let trimmed = part.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let id = Uuid::parse_str(trimmed).map_err(|_| {
+                    ServerError::Validation(format!(
+                        "invalid preset UUID `{trimmed}` in `ids` query parameter"
+                    ))
+                })?;
+                ids.push(id);
+            }
+            if ids.is_empty() { None } else { Some(ids) }
+        }
+        _ => None,
+    };
+    Ok(Json(
+        state.store.export_transform_presets(parsed_ids).await?,
+    ))
+}
+
+async fn import_transform_presets(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiJson(req): ApiJson<ImportTransformPresetsRequest>,
+) -> Result<Json<ImportTransformPresetsResponse>> {
+    user.require_permission(Permission::PoliciesAuthor)?;
+    let response = state.store.import_transform_presets(&user, req).await?;
+    let total_imported = response.created_count + response.renamed_count;
+    if total_imported > 0 {
+        emit_event(
+            &state,
+            &user,
+            RealtimeEventKind::TransformPresetCreated,
+            "transform_preset",
+            "batch".to_owned(),
+            None,
+            format!(
+                "{} imported {total_imported} transform preset(s)",
+                user.profile.username
+            ),
+            None,
+            EventSeverity::Info,
+        );
+    }
+    Ok(Json(response))
+}
+
+async fn propagate_transform_preset(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(preset_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<PropagateTransformPresetRequest>,
+) -> Result<Json<PropagateTransformPresetResponse>> {
+    user.require_permission(Permission::PoliciesAuthor)?;
+    let response = state
+        .store
+        .propagate_transform_preset(&user, preset_id, req)
+        .await?;
+    if response.drafts_created > 0 || response.drafts_updated > 0 {
+        emit_event(
+            &state,
+            &user,
+            RealtimeEventKind::TransformPresetUpdated,
+            "transform_preset",
+            response.preset_id.to_string(),
+            None,
+            format!(
+                "{} propagated transform preset `{}` to {} policy draft(s)",
+                user.profile.username,
+                response.preset_name,
+                response.drafts_created + response.drafts_updated
+            ),
+            None,
+            EventSeverity::Info,
+        );
+        for item in &response.policies {
+            if matches!(
+                item.outcome,
+                PropagatePolicyDraftOutcome::CreatedDraft
+                    | PropagatePolicyDraftOutcome::UpdatedDraft
+            ) && let (Some(version), Some(version_id)) = (item.version, item.version_id)
+            {
+                emit_event(
+                    &state,
+                    &user,
+                    RealtimeEventKind::PolicyVersionCreated,
+                    "policy_version",
+                    version_id.to_string(),
+                    Some(item.policy_id.to_string()),
+                    format!(
+                        "{} propagated preset `{}` into policy `{}` v{version} draft",
+                        user.profile.username, response.preset_name, item.policy_name
+                    ),
+                    None,
+                    EventSeverity::Info,
+                );
+            }
+        }
+    }
+    Ok(Json(response))
 }
 
 async fn unmask_sample(

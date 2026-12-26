@@ -44,6 +44,7 @@ export interface TablePreviewPanelProps {
   canAuthor: boolean;
   canPreview: boolean;
   onUpdateColumn: (columnName: string, patch: Partial<PolicyColumnRule>) => void;
+  onManagePresets?: () => void;
 }
 
 interface UnmaskReasonFormProps {
@@ -123,6 +124,7 @@ export function TablePreviewPanel({
   canAuthor,
   canPreview,
   onUpdateColumn,
+  onManagePresets,
 }: TablePreviewPanelProps) {
   const { hasPermission } = useSession();
   const canUnmask = hasPermission('samples:unmask');
@@ -756,6 +758,7 @@ export function TablePreviewPanel({
           canPreview={canPreview}
           onUpdateColumn={handleUpdateActiveColumn}
           onClose={handleCloseDrawer}
+          onManagePresets={onManagePresets}
           returnFocusRef={drawerReturnFocusRef}
         />
       )}

@@ -34,6 +34,7 @@ const SCREEN_LABELS: Record<ScreenId, string> = {
   catalog: 'Catalog',
   classifications: 'Classification',
   policies: 'Policy Editor',
+  presets: 'Transform Presets',
   approvals: 'Approvals',
   pipelines: 'Pipelines & Runs',
   keys: 'Keys & Secrets',

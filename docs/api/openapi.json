@@ -3028,6 +3028,40 @@
         ],
         "type": "string"
       },
+      "ExportedTransformPreset": {
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/ColumnAction"
+          },
+          "description": {
+            "type": "string"
+          },
+          "key_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "transform_params": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TransformParams"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "action"
+        ],
+        "type": "object"
+      },
       "FailDiscoveryJobRequest": {
         "properties": {
           "error_detail": {
@@ -3217,6 +3251,117 @@
         },
         "required": [
           "worker_id"
+        ],
+        "type": "object"
+      },
+      "ImportTransformPresetItemResult": {
+        "properties": {
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "final_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "index": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "original_name": {
+            "type": "string"
+          },
+          "preset_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "$ref": "#/components/schemas/ImportTransformPresetStatus"
+          }
+        },
+        "required": [
+          "index",
+          "original_name",
+          "status"
+        ],
+        "type": "object"
+      },
+      "ImportTransformPresetStatus": {
+        "enum": [
+          "created",
+          "renamed",
+          "skipped",
+          "error"
+        ],
+        "type": "string"
+      },
+      "ImportTransformPresetsRequest": {
+        "properties": {
+          "on_conflict": {
+            "$ref": "#/components/schemas/PresetImportConflictMode"
+          },
+          "presets": {
+            "items": {
+              "$ref": "#/components/schemas/ExportedTransformPreset"
+            },
+            "type": "array"
+          },
+          "schema_version": {
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "schema_version",
+          "presets"
+        ],
+        "type": "object"
+      },
+      "ImportTransformPresetsResponse": {
+        "properties": {
+          "created_count": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "error_count": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "imported": {
+            "items": {
+              "$ref": "#/components/schemas/TransformPresetRecord"
+            },
+            "type": "array"
+          },
+          "renamed_count": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "results": {
+            "items": {
+              "$ref": "#/components/schemas/ImportTransformPresetItemResult"
+            },
+            "type": "array"
+          },
+          "skipped_count": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "imported",
+          "results",
+          "created_count",
+          "renamed_count",
+          "skipped_count",
+          "error_count"
         ],
         "type": "object"
       },
@@ -5931,6 +6076,13 @@
         ],
         "type": "object"
       },
+      "PresetImportConflictMode": {
+        "enum": [
+          "skip",
+          "rename"
+        ],
+        "type": "string"
+      },
       "PreviewRow": {
         "properties": {
           "cells": {
@@ -6269,6 +6421,113 @@
           "fatal"
         ],
         "type": "string"
+      },
+      "PropagatePolicyDraftOutcome": {
+        "enum": [
+          "created_draft",
+          "updated_draft",
+          "skipped"
+        ],
+        "type": "string"
+      },
+      "PropagatePolicyDraftResult": {
+        "properties": {
+          "outcome": {
+            "$ref": "#/components/schemas/PropagatePolicyDraftOutcome"
+          },
+          "policy_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "policy_name": {
+            "type": "string"
+          },
+          "updated_columns": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "version": {
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "version_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "policy_id",
+          "policy_name",
+          "outcome",
+          "updated_columns"
+        ],
+        "type": "object"
+      },
+      "PropagateTransformPresetRequest": {
+        "properties": {
+          "include_overrides": {
+            "type": "boolean"
+          },
+          "policy_ids": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "policy_ids"
+        ],
+        "type": "object"
+      },
+      "PropagateTransformPresetResponse": {
+        "properties": {
+          "drafts_created": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "drafts_updated": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "include_overrides": {
+            "type": "boolean"
+          },
+          "policies": {
+            "items": {
+              "$ref": "#/components/schemas/PropagatePolicyDraftResult"
+            },
+            "type": "array"
+          },
+          "preset_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "preset_name": {
+            "type": "string"
+          },
+          "total_columns_updated": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "preset_id",
+          "preset_name",
+          "include_overrides",
+          "drafts_created",
+          "drafts_updated",
+          "total_columns_updated",
+          "policies"
+        ],
+        "type": "object"
       },
       "PushPartitionLogItem": {
         "properties": {
@@ -8986,6 +9245,101 @@
         },
         "type": "object"
       },
+      "TransformPresetExportBundle": {
+        "properties": {
+          "exported_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "presets": {
+            "items": {
+              "$ref": "#/components/schemas/ExportedTransformPreset"
+            },
+            "type": "array"
+          },
+          "schema_version": {
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "schema_version",
+          "exported_at",
+          "presets"
+        ],
+        "type": "object"
+      },
+      "TransformPresetOccurrence": {
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/ColumnAction"
+          },
+          "column": {
+            "type": "string"
+          },
+          "is_override": {
+            "type": "boolean"
+          },
+          "is_row_override": {
+            "type": "boolean"
+          },
+          "key_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "policy_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "policy_name": {
+            "type": "string"
+          },
+          "policy_version": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "policy_version_state": {
+            "$ref": "#/components/schemas/PolicyVersionState"
+          },
+          "row_rule_when": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "schema": {
+            "type": "string"
+          },
+          "table": {
+            "type": "string"
+          },
+          "transform_params": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TransformParams"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "policy_id",
+          "policy_name",
+          "policy_version",
+          "policy_version_state",
+          "schema",
+          "table",
+          "column",
+          "is_row_override",
+          "is_override",
+          "action"
+        ],
+        "type": "object"
+      },
       "TransformPresetRecord": {
         "properties": {
           "action": {
@@ -9051,6 +9405,40 @@
           "built_in",
           "created_at",
           "updated_at"
+        ],
+        "type": "object"
+      },
+      "TransformPresetUsage": {
+        "properties": {
+          "affected_policy_count": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "baseline_count": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "occurrences": {
+            "items": {
+              "$ref": "#/components/schemas/TransformPresetOccurrence"
+            },
+            "type": "array"
+          },
+          "override_count": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "preset_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "preset_id",
+          "baseline_count",
+          "override_count",
+          "affected_policy_count",
+          "occurrences"
         ],
         "type": "object"
       },
@@ -22646,6 +23034,267 @@
         ]
       }
     },
+    "/api/transform-presets/export": {
+      "get": {
+        "operationId": "exportTransformPresets",
+        "parameters": [
+          {
+            "description": "Optional comma-separated custom preset UUIDs to export",
+            "in": "query",
+            "name": "ids",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TransformPresetExportBundle"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Export custom workspace transform presets as portable JSON without raw key material (catalog:read)",
+        "tags": [
+          "policies"
+        ]
+      }
+    },
+    "/api/transform-presets/import": {
+      "post": {
+        "operationId": "importTransformPresets",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ImportTransformPresetsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ImportTransformPresetsResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Validate and import custom transform presets from JSON with conflict handling (policies:author)",
+        "tags": [
+          "policies"
+        ]
+      }
+    },
+    "/api/transform-presets/usage": {
+      "get": {
+        "operationId": "listTransformPresetUsage",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/TransformPresetUsage"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Compute baseline and override occurrence counts per preset across active policies (catalog:read)",
+        "tags": [
+          "policies"
+        ]
+      }
+    },
     "/api/transform-presets/{id}": {
       "delete": {
         "operationId": "deleteTransformPreset",
@@ -22829,6 +23478,106 @@
           }
         ],
         "summary": "Validate and update a custom workspace transform preset (policies:author)",
+        "tags": [
+          "policies"
+        ]
+      }
+    },
+    "/api/transform-presets/{id}/propagate": {
+      "post": {
+        "operationId": "propagateTransformPreset",
+        "parameters": [
+          {
+            "description": "Resource UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PropagateTransformPresetRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PropagateTransformPresetResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Propagate a transform preset into draft versions for selected policies without mutating approved versions (policies:author)",
         "tags": [
           "policies"
         ]

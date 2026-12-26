@@ -3,6 +3,7 @@ export type ScreenId =
   | 'catalog'
   | 'classifications'
   | 'policies'
+  | 'presets'
   | 'approvals'
   | 'pipelines'
   | 'keys'
@@ -52,6 +53,12 @@ export const NAV_SCREEN_META: readonly NavScreenMeta[] = [
     label: 'Policy Editor',
     shortLabel: 'Policy',
     description: 'Deny-by-default allow-list, entity bindings, and row rules',
+  },
+  {
+    id: 'presets',
+    label: 'Transform Presets',
+    shortLabel: 'Presets',
+    description: 'Reusable masking presets, policy usage audit, and draft-safe propagation',
   },
   {
     id: 'approvals',

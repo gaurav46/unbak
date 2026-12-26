@@ -904,6 +904,59 @@ fn build_paths() -> Value {
         }),
     );
     add(
+        "/api/transform-presets/usage",
+        json!({
+            "get": op(
+                "listTransformPresetUsage",
+                "policies",
+                "Compute baseline and override occurrence counts per preset across active policies (catalog:read)",
+                true,
+                json!([]),
+                None,
+                "200",
+                json!({ "type": "array", "items": ref_schema("TransformPresetUsage") })
+            )
+        }),
+    );
+    add(
+        "/api/transform-presets/export",
+        json!({
+            "get": op(
+                "exportTransformPresets",
+                "policies",
+                "Export custom workspace transform presets as portable JSON without raw key material (catalog:read)",
+                true,
+                json!([
+                    {
+                        "name": "ids",
+                        "in": "query",
+                        "required": false,
+                        "description": "Optional comma-separated custom preset UUIDs to export",
+                        "schema": { "type": "string" }
+                    }
+                ]),
+                None,
+                "200",
+                ref_schema("TransformPresetExportBundle")
+            )
+        }),
+    );
+    add(
+        "/api/transform-presets/import",
+        json!({
+            "post": op(
+                "importTransformPresets",
+                "policies",
+                "Validate and import custom transform presets from JSON with conflict handling (policies:author)",
+                true,
+                json!([]),
+                Some(req_body("ImportTransformPresetsRequest")),
+                "200",
+                ref_schema("ImportTransformPresetsResponse")
+            )
+        }),
+    );
+    add(
         "/api/transform-presets/{id}",
         json!({
             "patch": op(
@@ -925,6 +978,21 @@ fn build_paths() -> Value {
                 None,
                 "200",
                 ref_schema("DeleteTransformPresetResponse")
+            )
+        }),
+    );
+    add(
+        "/api/transform-presets/{id}/propagate",
+        json!({
+            "post": op(
+                "propagateTransformPreset",
+                "policies",
+                "Propagate a transform preset into draft versions for selected policies without mutating approved versions (policies:author)",
+                true,
+                json!([id_param.clone()]),
+                Some(req_body("PropagateTransformPresetRequest")),
+                "200",
+                ref_schema("PropagateTransformPresetResponse")
             )
         }),
     );
@@ -4017,6 +4085,205 @@ fn build_schemas() -> Value {
             "properties": {
                 "id": { "type": "string", "format": "uuid" },
                 "deleted": { "type": "boolean" }
+            }
+        }),
+    );
+    add(
+        "TransformPresetOccurrence",
+        json!({
+            "type": "object",
+            "required": [
+                "policy_id",
+                "policy_name",
+                "policy_version",
+                "policy_version_state",
+                "schema",
+                "table",
+                "column",
+                "is_row_override",
+                "is_override",
+                "action"
+            ],
+            "properties": {
+                "policy_id": { "type": "string", "format": "uuid" },
+                "policy_name": { "type": "string" },
+                "policy_version": { "type": "integer", "minimum": 1 },
+                "policy_version_state": ref_schema("PolicyVersionState"),
+                "schema": { "type": "string" },
+                "table": { "type": "string" },
+                "column": { "type": "string" },
+                "is_row_override": { "type": "boolean" },
+                "row_rule_when": { "type": ["string", "null"] },
+                "is_override": { "type": "boolean" },
+                "action": ref_schema("ColumnAction"),
+                "key_name": { "type": ["string", "null"] },
+                "transform_params": { "oneOf": [ref_schema("TransformParams"), { "type": "null" }] }
+            }
+        }),
+    );
+    add(
+        "TransformPresetUsage",
+        json!({
+            "type": "object",
+            "required": [
+                "preset_id",
+                "baseline_count",
+                "override_count",
+                "affected_policy_count",
+                "occurrences"
+            ],
+            "properties": {
+                "preset_id": { "type": "string", "format": "uuid" },
+                "baseline_count": { "type": "integer", "minimum": 0 },
+                "override_count": { "type": "integer", "minimum": 0 },
+                "affected_policy_count": { "type": "integer", "minimum": 0 },
+                "occurrences": { "type": "array", "items": ref_schema("TransformPresetOccurrence") }
+            }
+        }),
+    );
+    add(
+        "PropagateTransformPresetRequest",
+        json!({
+            "type": "object",
+            "required": ["policy_ids"],
+            "properties": {
+                "policy_ids": { "type": "array", "items": { "type": "string", "format": "uuid" } },
+                "include_overrides": { "type": "boolean" }
+            }
+        }),
+    );
+    add(
+        "PropagatePolicyDraftOutcome",
+        json!({
+            "type": "string",
+            "enum": ["created_draft", "updated_draft", "skipped"]
+        }),
+    );
+    add(
+        "PropagatePolicyDraftResult",
+        json!({
+            "type": "object",
+            "required": ["policy_id", "policy_name", "outcome", "updated_columns"],
+            "properties": {
+                "policy_id": { "type": "string", "format": "uuid" },
+                "policy_name": { "type": "string" },
+                "outcome": ref_schema("PropagatePolicyDraftOutcome"),
+                "version": { "type": ["integer", "null"], "minimum": 1 },
+                "version_id": { "type": ["string", "null"], "format": "uuid" },
+                "updated_columns": { "type": "integer", "minimum": 0 }
+            }
+        }),
+    );
+    add(
+        "PropagateTransformPresetResponse",
+        json!({
+            "type": "object",
+            "required": [
+                "preset_id",
+                "preset_name",
+                "include_overrides",
+                "drafts_created",
+                "drafts_updated",
+                "total_columns_updated",
+                "policies"
+            ],
+            "properties": {
+                "preset_id": { "type": "string", "format": "uuid" },
+                "preset_name": { "type": "string" },
+                "include_overrides": { "type": "boolean" },
+                "drafts_created": { "type": "integer", "minimum": 0 },
+                "drafts_updated": { "type": "integer", "minimum": 0 },
+                "total_columns_updated": { "type": "integer", "minimum": 0 },
+                "policies": { "type": "array", "items": ref_schema("PropagatePolicyDraftResult") }
+            }
+        }),
+    );
+    add(
+        "ExportedTransformPreset",
+        json!({
+            "type": "object",
+            "required": ["name", "action"],
+            "properties": {
+                "name": { "type": "string" },
+                "description": { "type": "string" },
+                "action": ref_schema("ColumnAction"),
+                "key_name": { "type": ["string", "null"] },
+                "transform_params": { "oneOf": [ref_schema("TransformParams"), { "type": "null" }] }
+            }
+        }),
+    );
+    add(
+        "TransformPresetExportBundle",
+        json!({
+            "type": "object",
+            "required": ["schema_version", "exported_at", "presets"],
+            "properties": {
+                "schema_version": { "type": "integer", "minimum": 1 },
+                "exported_at": { "type": "string", "format": "date-time" },
+                "presets": { "type": "array", "items": ref_schema("ExportedTransformPreset") }
+            }
+        }),
+    );
+    add(
+        "PresetImportConflictMode",
+        json!({
+            "type": "string",
+            "enum": ["skip", "rename"]
+        }),
+    );
+    add(
+        "ImportTransformPresetsRequest",
+        json!({
+            "type": "object",
+            "required": ["schema_version", "presets"],
+            "properties": {
+                "schema_version": { "type": "integer", "minimum": 1 },
+                "on_conflict": ref_schema("PresetImportConflictMode"),
+                "presets": { "type": "array", "items": ref_schema("ExportedTransformPreset") }
+            }
+        }),
+    );
+    add(
+        "ImportTransformPresetStatus",
+        json!({
+            "type": "string",
+            "enum": ["created", "renamed", "skipped", "error"]
+        }),
+    );
+    add(
+        "ImportTransformPresetItemResult",
+        json!({
+            "type": "object",
+            "required": ["index", "original_name", "status"],
+            "properties": {
+                "index": { "type": "integer", "minimum": 0 },
+                "original_name": { "type": "string" },
+                "final_name": { "type": ["string", "null"] },
+                "status": ref_schema("ImportTransformPresetStatus"),
+                "preset_id": { "type": ["string", "null"], "format": "uuid" },
+                "error": { "type": ["string", "null"] }
+            }
+        }),
+    );
+    add(
+        "ImportTransformPresetsResponse",
+        json!({
+            "type": "object",
+            "required": [
+                "imported",
+                "results",
+                "created_count",
+                "renamed_count",
+                "skipped_count",
+                "error_count"
+            ],
+            "properties": {
+                "imported": { "type": "array", "items": ref_schema("TransformPresetRecord") },
+                "results": { "type": "array", "items": ref_schema("ImportTransformPresetItemResult") },
+                "created_count": { "type": "integer", "minimum": 0 },
+                "renamed_count": { "type": "integer", "minimum": 0 },
+                "skipped_count": { "type": "integer", "minimum": 0 },
+                "error_count": { "type": "integer", "minimum": 0 }
             }
         }),
     );
