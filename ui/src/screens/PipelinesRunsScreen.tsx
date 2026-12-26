@@ -293,6 +293,7 @@ export interface PipelinesRunsScreenProps {
   selectedPolicyId?: string | null;
   onSelectRun?: (runId: string | null) => void;
   onSelectPipeline?: (pipelineId: string | null) => void;
+  onClearPolicy?: () => void;
   onSelectScreen?: (screen: ScreenId) => void;
   onNavigate?: (route: AppRoute) => boolean;
 }
@@ -358,6 +359,7 @@ export function PipelinesRunsScreen({
   selectedPolicyId = null,
   onSelectRun,
   onSelectPipeline,
+  onClearPolicy,
   onSelectScreen,
   onNavigate,
 }: PipelinesRunsScreenProps = {}) {
@@ -552,6 +554,15 @@ export function PipelinesRunsScreen({
       setShowCreate(true);
     }
   }
+  const handleCreateOpenChange = useCallback(
+    (nextOpen: boolean) => {
+      setShowCreate(nextOpen);
+      if (!nextOpen && selectedPolicyId) {
+        onClearPolicy?.();
+      }
+    },
+    [selectedPolicyId, onClearPolicy],
+  );
   const [editingPipelineId, setEditingPipelineId] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<{ id: string; name: string } | null>(null);
   const [deleteError, setDeleteError] = useState<string | null>(null);
@@ -1164,7 +1175,7 @@ export function PipelinesRunsScreen({
         </PermissionNotice>
       )}
       <section aria-labelledby="pipelines-heading" className="space-y-3 print:hidden">
-        <InlineDisclosure open={showCreate} onOpenChange={setShowCreate}>
+        <InlineDisclosure open={showCreate} onOpenChange={handleCreateOpenChange}>
           {({ open, triggerProps, panelProps, toggle }) => (
             <>
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1349,7 +1360,7 @@ export function PipelinesRunsScreen({
                     onOpenManageTags={canCreate ? handleOpenManageTags : undefined}
                     onNavigate={onNavigate}
                     onSelectScreen={onSelectScreen}
-                    onDone={() => setShowCreate(false)}
+                    onDone={() => handleCreateOpenChange(false)}
                   />
                 </div>
               )}
