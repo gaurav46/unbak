@@ -12,6 +12,7 @@ import {
   type ReactElement,
   type ReactNode,
 } from 'react';
+import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   Activity,
   AlertTriangle,
@@ -42,6 +43,7 @@ import type { RealtimeConnectionState } from '../lib/realtime/types';
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 import { useHoverFocusTooltip } from '../lib/useHoverFocusTooltip';
 import { refreshLiveClock, useLiveClock } from '../lib/useLiveClock';
+import { observeElementRectWithFallback } from '../lib/virtualizer';
 import { LoadingStatus } from './LiveStatusRegion';
 import { OutlinedButton } from './FormControls';
 import { QueryErrorBanner } from './QueryErrorBanner';
@@ -122,7 +124,7 @@ function formatRowsRange(runs: PipelineSyncRunPoint[]): string {
   return `${formatCompactCount(min)} – ${formatCompactCount(max)} rows`;
 }
 
-function formatLastSynced(iso: string | null | undefined): string {
+function formatLastSynced(iso: string | null | undefined, nowMs: number = Date.now()): string {
   if (!iso) return 'Never committed';
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return iso;
@@ -130,7 +132,7 @@ function formatLastSynced(iso: string | null | undefined): string {
   const mm = String(date.getUTCMinutes()).padStart(2, '0');
   const utcTime = `${hh}:${mm} UTC`;
 
-  const diffMs = Date.now() - date.getTime();
+  const diffMs = nowMs - date.getTime();
   if (diffMs < 0) {
     return `${formatShortUtcDate(iso)} (${utcTime})`;
   }
@@ -905,6 +907,11 @@ const RowsLoadedChart = memo(function RowsLoadedChart({
   );
 });
 
+const TABLE_FRESHNESS_ROW_ESTIMATE_PX = 44;
+const TABLE_FRESHNESS_HEADER_HEIGHT_PX = 36;
+const TABLE_FRESHNESS_OVERSCAN = 8;
+const TABLE_FRESHNESS_INITIAL_RECT = { width: 720, height: 420 } as const;
+
 interface TableFreshnessSectionProps {
   pipelineName: string;
   tables: PipelineTableFreshness[];
@@ -923,6 +930,29 @@ const TableFreshnessSection = memo(function TableFreshnessSection({
   onClearTable,
 }: TableFreshnessSectionProps) {
   const onSectionRender = useContext(SyncPanelProfilerContext);
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+
+  // eslint-disable-next-line react-hooks/incompatible-library -- TanStack Virtual returns imperative accessors; React Compiler is not enabled.
+  const rowVirtualizer = useVirtualizer({
+    count: tables.length,
+    getScrollElement: () => scrollContainerRef.current,
+    estimateSize: () => TABLE_FRESHNESS_ROW_ESTIMATE_PX,
+    overscan: TABLE_FRESHNESS_OVERSCAN,
+    initialRect: TABLE_FRESHNESS_INITIAL_RECT,
+    getItemKey: (index) => {
+      const table = tables[index];
+      return table ? `${table.table_schema}\0${table.table_name}` : index;
+    },
+    observeElementRect: observeElementRectWithFallback,
+  });
+
+  const virtualRows = rowVirtualizer.getVirtualItems();
+  const totalHeight = rowVirtualizer.getTotalSize();
+  const paddingTop = virtualRows.length > 0 ? virtualRows[0]!.start : 0;
+  const paddingBottom =
+    virtualRows.length > 0 ? Math.max(0, totalHeight - virtualRows.at(-1)!.end) : 0;
+  const columnCount = onClearTable ? 6 : 5;
+  const nowMs = Date.now();
 
   return wrapWithSectionProfiler(
     'table-freshness-section',
@@ -935,13 +965,20 @@ const TableFreshnessSection = memo(function TableFreshnessSection({
         </p>
       ) : (
         <div className="rounded-lg border border-outline bg-white overflow-hidden">
-          <ScrollableRegion ariaLabel={`Table freshness for ${pipelineName}`}>
+          <ScrollableRegion
+            ref={scrollContainerRef}
+            axis="both"
+            ariaLabel={`Table freshness for ${pipelineName}`}
+            scrollPaddingTop={TABLE_FRESHNESS_HEADER_HEIGHT_PX}
+            className="max-h-[420px]"
+          >
             <table
+              aria-rowcount={tables.length + 1}
               className="min-w-full text-left text-xs border-collapse"
               aria-label={`Table freshness for ${pipelineName}`}
             >
-              <thead className="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold uppercase tracking-wider text-slate-600">
-                <tr>
+              <thead className="sticky top-0 z-10 bg-slate-50 border-b border-slate-200 text-[11px] font-semibold uppercase tracking-wider text-slate-600">
+                <tr aria-rowindex={1}>
                   <th scope="col" className="px-4 py-2.5">
                     Table
                   </th>
@@ -965,13 +1002,24 @@ const TableFreshnessSection = memo(function TableFreshnessSection({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200/80">
-                {tables.map((table) => {
+                {paddingTop > 0 && (
+                  <tr aria-hidden="true" className="border-0">
+                    <td
+                      colSpan={columnCount}
+                      style={{ height: `${paddingTop}px`, padding: 0, border: 0 }}
+                    />
+                  </tr>
+                )}
+                {virtualRows.map((virtualRow) => {
+                  const table = tables[virtualRow.index];
+                  if (!table) return null;
                   const badge = statusBadgeStyle(table.latest_status);
                   const fullTableName = formatTableName(table.table_schema, table.table_name);
                   const errorLabel = formatErrorKind(table.error_kind);
                   return (
                     <tr
                       key={`${table.table_schema}\0${table.table_name}`}
+                      aria-rowindex={virtualRow.index + 2}
                       className="hover:bg-indigo-50/40 transition-colors"
                     >
                       <td className="px-4 py-2.5 font-mono text-xs text-slate-900 whitespace-nowrap">
@@ -995,7 +1043,7 @@ const TableFreshnessSection = memo(function TableFreshnessSection({
                         </div>
                       </td>
                       <td className="px-4 py-2.5 text-xs text-slate-600 whitespace-nowrap">
-                        {formatLastSynced(table.last_committed_at)}
+                        {formatLastSynced(table.last_committed_at, nowMs)}
                       </td>
                       <td className="px-4 py-2.5 font-mono text-xs text-slate-900 text-right tabular-nums whitespace-nowrap">
                         {table.rows_out.toLocaleString()}
@@ -1029,6 +1077,14 @@ const TableFreshnessSection = memo(function TableFreshnessSection({
                     </tr>
                   );
                 })}
+                {paddingBottom > 0 && (
+                  <tr aria-hidden="true" className="border-0">
+                    <td
+                      colSpan={columnCount}
+                      style={{ height: `${paddingBottom}px`, padding: 0, border: 0 }}
+                    />
+                  </tr>
+                )}
               </tbody>
             </table>
           </ScrollableRegion>
