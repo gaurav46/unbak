@@ -207,7 +207,7 @@ export function SystemStatusPanel({ onNavigate }: SystemStatusPanelProps = {}) {
               fleet.
             </p>
           </div>
-          <OutlinedButton onClick={handleRefresh} disabled={isRetrying}>
+          <OutlinedButton onClick={handleRefresh} pending={isRetrying}>
             <RefreshCw
               className={`h-3.5 w-3.5 ${isRetrying ? 'animate-spin' : ''}`}
               aria-hidden="true"
