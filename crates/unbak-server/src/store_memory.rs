@@ -17128,6 +17128,10 @@ impl MetadataStore for InMemoryStore {
         let now = Timestamp::now();
         let schedule_inputs: Vec<PipelineScheduleEntryInput> = match cfg.schedules {
             Some(mut inputs) => {
+                // Imported bundles must never dictate persisted schedule UUIDs (exports emit id: None).
+                for entry in &mut inputs {
+                    entry.id = None;
+                }
                 if req.activate_schedule {
                     if inputs.is_empty() {
                         return Err(ServerError::BadRequest(
