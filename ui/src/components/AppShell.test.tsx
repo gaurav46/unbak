@@ -311,14 +311,38 @@ describe('AppShell', () => {
     expect(within(drawer).getByText('Workflow')).toBeInTheDocument();
     expect(within(drawer).getByText('Administration')).toBeInTheDocument();
 
+    // Background content wrapper and skip link are hidden from assistive technology while modal drawer is open.
+    expect(screen.queryByRole('main')).not.toBeInTheDocument();
+    expect(screen.queryByRole('banner')).not.toBeInTheDocument();
+    expect(document.getElementById('main-content')?.parentElement).toHaveAttribute(
+      'aria-hidden',
+      'true',
+    );
+
     // Only one Primary navigation landmark is exposed while the drawer is open.
     expect(screen.getAllByRole('navigation')).toHaveLength(1);
     const drawerNav = within(drawer).getByRole('navigation', { name: 'Primary navigation' });
-    expect(within(drawerNav).getAllByRole('link')).toHaveLength(12);
+    const drawerLinks = within(drawerNav).getAllByRole('link');
+    expect(drawerLinks).toHaveLength(12);
 
-    // Escape closes the drawer and restores focus to the trigger button.
+    // Tab and Shift+Tab trap focus within the drawer between the close button and the last nav link.
+    const closeDrawerBtn = within(drawer).getByRole('button', { name: /close navigation menu/i });
+    const lastDrawerLink = drawerLinks.at(-1)!;
+    expect(drawer).toHaveFocus();
+    await user.tab();
+    expect(closeDrawerBtn).toHaveFocus();
+    await user.tab({ shift: true });
+    expect(lastDrawerLink).toHaveFocus();
+    await user.tab();
+    expect(closeDrawerBtn).toHaveFocus();
+
+    // Escape closes the drawer, restores background visibility, and restores focus to the trigger button.
     await user.keyboard('{Escape}');
     expect(screen.queryByRole('dialog', { name: /navigation menu/i })).not.toBeInTheDocument();
+    expect(screen.getByRole('main')).toBeInTheDocument();
+    expect(document.getElementById('main-content')?.parentElement).not.toHaveAttribute(
+      'aria-hidden',
+    );
     expect(openDrawerBtn).toHaveAttribute('aria-expanded', 'false');
     expect(openDrawerBtn).toHaveFocus();
 

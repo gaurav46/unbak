@@ -29,6 +29,7 @@ import { ThemeSwitcher } from './ThemeSwitcher';
 import { UserAvatar } from './UserAvatar';
 import { WorkerFleetHeaderControl } from './WorkerFleetStatus';
 import { formatRoleLabel, useCurrentUser, useSession } from '../context/SessionContext';
+import { trapTabFocus } from '../lib/focusTrap';
 import { lazyWithRetry } from '../lib/lazyWithRetry';
 import { isModifiedClick, serializeRoute, type AppRoute } from '../lib/router';
 import { canAccessScreen } from '../lib/screenAccess';
@@ -209,6 +210,10 @@ export function AppShell({
         event.preventDefault();
         setNavDrawerOpen(false);
         navDrawerButtonRef.current?.focus();
+        return;
+      }
+      if (event.key === 'Tab' && navDrawerPanelRef.current) {
+        trapTabFocus(event, navDrawerPanelRef.current);
       }
     };
     window.addEventListener('keydown', handleKeyDown);
@@ -408,6 +413,7 @@ export function AppShell({
     <div className="min-h-screen bg-surface text-on-surface flex flex-col lg:flex-row">
       <a
         href="#main-content"
+        aria-hidden={navDrawerOpen || undefined}
         onClick={() => mainRef.current?.focus()}
         className="sr-only print:hidden focus:not-sr-only focus:fixed focus:left-4 focus:top-4 focus:z-50 focus:rounded-full focus:bg-primary focus:px-4 focus:py-2 focus:text-sm focus:font-semibold focus:text-on-primary"
       >
@@ -498,7 +504,7 @@ export function AppShell({
         </div>
       )}
 
-      <div className="flex-1 flex flex-col min-w-0">
+      <div aria-hidden={navDrawerOpen || undefined} className="flex-1 flex flex-col min-w-0">
         <header
           ref={headerRef}
           className="sm:sticky sm:top-0 z-20 bg-surface/95 backdrop-blur border-b border-slate-200 px-3.5 py-2.5 sm:px-6 sm:py-3 print:hidden"
