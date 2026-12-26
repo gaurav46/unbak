@@ -33,7 +33,7 @@ pub use api::{
     AppState, DEFAULT_AUDIT_EXPORT_CONCURRENCY_LIMIT, DEFAULT_HTTP_REQUEST_TIMEOUT,
     DEFAULT_LOGIN_REQUEST_TIMEOUT, DEFAULT_PQC_CHALLENGE_CONCURRENCY_LIMIT,
     DEFAULT_PROBE_MAX_CONCURRENCY, LOGIN_MAX_BODY_BYTES, PQC_CHALLENGE_MAX_BODY_BYTES,
-    build_router,
+    build_router, normalize_console_origin,
 };
 pub use audit::{
     AuditEvent, GENESIS_PREV_HASH, build_entry, build_signed_entry, compute_entry_hash,

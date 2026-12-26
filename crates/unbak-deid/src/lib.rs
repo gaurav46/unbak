@@ -1,12 +1,20 @@
 //! Arrow-native deterministic de-identification engine for unbak (plan §3.4).
 //!
-//! Implements [`unbak_core::Transform`] via [`DeidTransform`] with all four v1 techniques:
+//! Implements [`unbak_core::Transform`] via [`DeidTransform`] with all ten de-identification
+//! techniques:
 //! - Deterministic HMAC-SHA256 tokenization and Feistel format-preserving encryption ([`tokenize`]).
-//! - Deterministic entity-consistent synthetic fakes ([`fake`]).
+//! - Deterministic entity-consistent synthetic fakes with optional `link_group` personas ([`fake`]).
 //! - Per-entity date/timestamp shifting with Safe Harbor DOB > 89 bucketing and `patient ↔ member`
 //!   link inheritance ([`date_shift`]).
 //! - Null, partial redaction, Safe Harbor ZIP3 generalization, year-only dates, numeric bucketing,
 //!   and casting ([`redact`]).
+//! - Semi-structured `JSONPath` and `XPath` leaf masking ([`semi_structured`]).
+//! - In-place character-class scrambling ([`character_scramble`]).
+//! - Ordered capture-group regex masking ([`regex_mask`]).
+//! - Additive and multiplicative numeric noise perturbation ([`noise`]).
+//! - Typed constant literal replacement ([`constant`]).
+//! - Frequency-preserving categorical resampling and weighted custom categorical sampling
+//!   ([`categorical`]).
 
 #![forbid(unsafe_code)]
 #![warn(clippy::pedantic)]

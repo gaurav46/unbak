@@ -5,6 +5,7 @@ import {
   Check,
   CheckCircle2,
   Circle,
+  CircleDot,
   Copy,
   Database,
   KeyRound,
@@ -201,26 +202,36 @@ function GuideSectionCard({
       {section.checklist && section.checklist.length > 0 && (
         <ul className="space-y-1.5 text-xs text-slate-700">
           {section.checklist.map((item) => (
-            <li key={item.id} className="flex items-start gap-2">
-              {item.checked ? (
-                <CheckCircle2
+            <li
+              key={item.id}
+              data-prerequisite-status={item.status}
+              className="flex items-start gap-2"
+            >
+              {item.status === 'configured' ? (
+                <CircleDot
                   className="mt-0.5 h-3.5 w-3.5 shrink-0 text-indigo-600"
                   aria-hidden="true"
                 />
               ) : (
                 <Circle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-slate-400" aria-hidden="true" />
               )}
-              <span className="min-w-0 wrap-break-word">
-                {item.label}
+              <div className="min-w-0 flex flex-wrap items-center gap-1.5 wrap-break-word">
+                <span>{item.label}</span>
                 {item.code && (
-                  <>
-                    {' '}
-                    <code className="rounded border border-slate-200 bg-slate-50 px-1 py-0.5 font-mono text-[11px] text-indigo-800">
-                      {item.code}
-                    </code>
-                  </>
+                  <code className="rounded border border-slate-200 bg-white px-1.5 py-0.5 font-mono text-[11px] text-slate-800 wrap-anywhere">
+                    {item.code}
+                  </code>
                 )}
-              </span>
+                {item.status === 'configured' ? (
+                  <span className="rounded-full bg-indigo-100 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-800">
+                    Provided
+                  </span>
+                ) : item.status === 'optional' ? (
+                  <span className="text-[10px] text-slate-500">Optional</span>
+                ) : (
+                  <span className="text-[10px] text-slate-500">Unverified</span>
+                )}
+              </div>
             </li>
           ))}
         </ul>

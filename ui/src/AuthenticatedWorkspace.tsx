@@ -9,6 +9,7 @@ import { RealtimeProvider } from './context/RealtimeContext';
 import { useSession } from './context/SessionContext';
 import { lazyWithRetry, type ResettableLazyHandle } from './lib/lazyWithRetry';
 import {
+  parsePublicAuthRoute,
   parseRoute,
   resolveInitialRoute,
   routesEqual,
@@ -105,6 +106,7 @@ export interface AuthenticatedWorkspaceProps {
   resetToDefaultOnMount?: boolean;
   user: UserProfile;
   onActiveScreenChange: (screen: ScreenId) => void;
+  onActiveRouteChange?: (route: AppRoute) => void;
 }
 
 export function AuthenticatedWorkspace({
@@ -112,6 +114,7 @@ export function AuthenticatedWorkspace({
   resetToDefaultOnMount = false,
   user,
   onActiveScreenChange,
+  onActiveRouteChange,
 }: AuthenticatedWorkspaceProps) {
   return (
     <RealtimeProvider>
@@ -120,6 +123,7 @@ export function AuthenticatedWorkspace({
         resetToDefaultOnMount={resetToDefaultOnMount}
         user={user}
         onActiveScreenChange={onActiveScreenChange}
+        onActiveRouteChange={onActiveRouteChange}
       />
     </RealtimeProvider>
   );
@@ -130,6 +134,7 @@ function AuthenticatedWorkspaceContent({
   resetToDefaultOnMount = false,
   user,
   onActiveScreenChange,
+  onActiveRouteChange,
 }: AuthenticatedWorkspaceProps) {
   const { logout } = useSession();
   const [route, setRoute] = useState<AppRoute>(() =>
@@ -183,6 +188,10 @@ function AuthenticatedWorkspaceContent({
   useEffect(() => {
     onActiveScreenChange(activeScreen);
   }, [activeScreen, onActiveScreenChange]);
+
+  useEffect(() => {
+    onActiveRouteChange?.(route);
+  }, [route, onActiveRouteChange]);
 
   // Reset a failed screen loader when navigating away so returning later fetches fresh.
   useEffect(() => {
@@ -276,6 +285,7 @@ function AuthenticatedWorkspaceContent({
   // Sync browser Back/Forward (popstate) into React state, guarding unsaved drafts.
   useEffect(() => {
     const handlePopState = () => {
+      if (parsePublicAuthRoute(window.location.pathname) !== null) return;
       const nextRoute = parseRoute(window.location.pathname, window.location.search, initialScreen);
       if (routesEqual(nextRoute, routeRef.current)) return;
 
