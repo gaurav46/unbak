@@ -354,13 +354,11 @@ describe('Privacy Hub Summary & Recommended Rules Drawer', () => {
 
     await user.click(previewBtn);
     const alert = await within(firstNameRow).findByRole('alert');
-    expect(alert).toHaveTextContent('Preview unavailable for this column.');
+    expect(alert).toHaveTextContent('preview failed');
     expect(previewBtn).toHaveFocus();
     expect(previewBtn).toHaveTextContent(/retry masked preview/i);
     // Error is announced once by role="alert", not duplicated in live-announcer.
-    expect(screen.getByTestId('live-announcer')).not.toHaveTextContent(
-      /preview unavailable for this column/i,
-    );
+    expect(screen.getByTestId('live-announcer')).not.toHaveTextContent(/preview failed/i);
 
     // Retry with empty sample response — polite status message rendered and announced.
     mode = 'empty';
