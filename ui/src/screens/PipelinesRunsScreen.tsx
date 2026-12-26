@@ -1688,7 +1688,9 @@ export function PipelinesRunsScreen({
                                       setActionError(errorMessage(err));
                                     },
                                     onSettled: () => {
-                                      setExportingPipelineId((cur) => (cur === pipe.id ? null : cur));
+                                      setExportingPipelineId((cur) =>
+                                        cur === pipe.id ? null : cur,
+                                      );
                                     },
                                   });
                                 }}
