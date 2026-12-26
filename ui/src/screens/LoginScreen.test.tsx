@@ -810,4 +810,104 @@ describe('LoginScreen', () => {
     expect(warningBanner).toHaveTextContent(/contact a workspace administrator/i);
     expect(within(resetForm).queryByRole('status')).not.toBeInTheDocument();
   });
+
+  it('exposes #main-content on the login main landmark and restores focus to the reset heading after password reset retry recovers', async () => {
+    const user = userEvent.setup();
+    let statusResponse: 'error' | 'smtp_enabled' | 'smtp_disabled' = 'error';
+
+    server.use(
+      http.get(`${API_BASE}/auth/password-reset/status`, () => {
+        if (statusResponse === 'error') {
+          return new HttpResponse('Service Unavailable', {
+            status: 503,
+            headers: { 'Content-Type': 'text/plain' },
+          });
+        }
+        return HttpResponse.json({
+          smtp_configured: statusResponse === 'smtp_enabled',
+          available: statusResponse === 'smtp_enabled',
+        });
+      }),
+    );
+
+    render(<App />);
+
+    const main = await screen.findByRole('main');
+    expect(main).toHaveAttribute('id', 'main-content');
+    expect(main).toHaveAttribute('tabindex', '-1');
+
+    await user.click(await screen.findByRole('button', { name: /forgot password/i }));
+
+    // 1. SMTP-enabled recovery moves focus to the "Reset your password" heading, never document.body.
+    const resetSection = screen.getByRole('region', { name: /reset password/i });
+    await within(resetSection).findByRole('alert');
+
+    statusResponse = 'smtp_enabled';
+    await user.click(within(resetSection).getByRole('button', { name: /^retry$/i }));
+
+    await within(resetSection).findByRole('form', { name: /request password reset/i });
+    expect(document.activeElement).not.toBe(document.body);
+    expect(screen.getByRole('heading', { name: /reset your password/i })).toHaveFocus();
+
+    // 2. SMTP-disabled recovery also moves focus to the "Reset your password" heading, never document.body.
+    statusResponse = 'error';
+    await user.click(within(resetSection).getByRole('button', { name: /back to sign in/i }));
+    await user.click(screen.getByRole('button', { name: /forgot password/i }));
+
+    const reopenedSection = screen.getByRole('region', { name: /reset password/i });
+    await within(reopenedSection).findByRole('alert');
+
+    statusResponse = 'smtp_disabled';
+    await user.click(within(reopenedSection).getByRole('button', { name: /^retry$/i }));
+
+    await waitFor(() => {
+      expect(
+        within(reopenedSection).getByText(/self-service email reset is not enabled/i),
+      ).toBeInTheDocument();
+    });
+    expect(document.activeElement).not.toBe(document.body);
+    expect(screen.getByRole('heading', { name: /reset your password/i })).toHaveFocus();
+  });
+
+  it('keeps user focus undisturbed if focus moves elsewhere while a password reset status retry is in flight', async () => {
+    const user = userEvent.setup();
+    let offline = true;
+    let releaseRetry: (() => void) | null = null;
+
+    server.use(
+      http.get(`${API_BASE}/auth/password-reset/status`, async () => {
+        if (offline) {
+          return new HttpResponse('Service Unavailable', {
+            status: 503,
+            headers: { 'Content-Type': 'text/plain' },
+          });
+        }
+        await new Promise<void>((resolve) => {
+          releaseRetry = resolve;
+        });
+        return HttpResponse.json({ smtp_configured: true, available: true });
+      }),
+    );
+
+    render(<App />);
+    await user.click(await screen.findByRole('button', { name: /forgot password/i }));
+
+    const resetSection = screen.getByRole('region', { name: /reset password/i });
+    await within(resetSection).findByRole('alert');
+
+    offline = false;
+    await user.click(within(resetSection).getByRole('button', { name: /^retry$/i }));
+    await waitFor(() => {
+      expect(releaseRetry).not.toBeNull();
+    });
+
+    const backButton = within(resetSection).getByRole('button', { name: /back to sign in/i });
+    backButton.focus();
+    expect(backButton).toHaveFocus();
+
+    releaseRetry!();
+
+    await within(resetSection).findByRole('form', { name: /request password reset/i });
+    expect(backButton).toHaveFocus();
+  });
 });
