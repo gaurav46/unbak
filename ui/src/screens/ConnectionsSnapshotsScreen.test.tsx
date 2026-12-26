@@ -3896,11 +3896,13 @@ describe('ConnectionsSnapshotsScreen', () => {
       </QueryClientProvider>,
     );
 
-    // Initially hydrated with leased job -> Scan for Snapshots shows Scanning… and DiscoveryStatusStrip is visible.
+    // Initially hydrated with leased job -> Scan for Snapshots shows Scanning… with focus-preserving aria-disabled.
     const scanBtn = await screen.findByRole('button', {
       name: /scan for snapshots on polling-error-source/i,
     });
-    expect(scanBtn).toBeDisabled();
+    expect(scanBtn).not.toBeDisabled();
+    expect(scanBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(scanBtn).toHaveAttribute('aria-busy', 'true');
     expect(scanBtn).toHaveTextContent('Scanning…');
     expect(screen.getByRole('button', { name: /cancel scan/i })).toBeInTheDocument();
 
@@ -3910,13 +3912,17 @@ describe('ConnectionsSnapshotsScreen', () => {
     expect(alert).toHaveTextContent('Discovery polling failed');
     expect(screen.queryByRole('button', { name: /cancel scan/i })).not.toBeInTheDocument();
     expect(scanBtn).toBeEnabled();
+    expect(scanBtn).not.toHaveAttribute('aria-disabled', 'true');
     expect(scanBtn).toHaveTextContent('Scan for Snapshots');
 
-    // Retry shows pending feedback ("Retrying…") while refetching and recovers once resolved.
+    // Retry shows pending feedback ("Retrying…") while refetching via aria-disabled and recovers once resolved.
     failPoll = false;
     await user.click(within(alert).getByRole('button', { name: /^retry$/i }));
     await waitFor(() => {
-      expect(within(alert).getByRole('button', { name: /retrying…/i })).toBeDisabled();
+      const retryingBtn = within(alert).getByRole('button', { name: /retrying…/i });
+      expect(retryingBtn).not.toBeDisabled();
+      expect(retryingBtn).toHaveAttribute('aria-disabled', 'true');
+      expect(retryingBtn).toHaveAttribute('aria-busy', 'true');
     });
 
     act(() => {
@@ -6830,5 +6836,219 @@ describe('ConnectionsSnapshotsScreen', () => {
     await user.click(within(editSinkForm).getByRole('button', { name: /save changes/i }));
     expect(networkUpdateCalls).toBe(0);
     expect(secretSelect).toHaveFocus();
+  });
+
+  it('preserves focus on Scan for Snapshots while pending and restores focus to DiscoveryStatusStrip on pendingTimedOut', async () => {
+    const user = userEvent.setup();
+    const connId = '00000000-0000-4000-8002-000000000961';
+    const createdAt = new Date().toISOString();
+    let resolveDiscover!: () => void;
+    const discoverGate = new Promise<void>((resolve) => {
+      resolveDiscover = resolve;
+    });
+    let currentJob: Record<string, unknown> | null = null;
+
+    server.use(
+      http.get(`${API_BASE}/connections/overview`, () =>
+        HttpResponse.json([
+          {
+            connection: {
+              id: connId,
+              name: 'focus-timeout-source',
+              kind: 'mssql-bak',
+              config: { uri: 's3://synthetic-backups/mssql/focus-timeout/' },
+              secret_id: null,
+              created_by: '00000000-0000-4000-8001-000000000001',
+              created_at: createdAt,
+            },
+            snapshots: [],
+            discovery_jobs: [],
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/connections/${connId}/discovery-jobs`, () =>
+        HttpResponse.json(currentJob ? [currentJob] : []),
+      ),
+      http.post(`${API_BASE}/connections/${connId}/discover`, async () => {
+        await discoverGate;
+        currentJob = {
+          id: '00000000-0000-4000-8019-000000000961',
+          connection_id: connId,
+          status: 'pending',
+          trigger_source: 'manual',
+          requested_by: '00000000-0000-4000-8001-000000000002',
+          lease_owner: null,
+          lease_expires_at: null,
+          snapshot_id: null,
+          tables_discovered: 0,
+          suggestions_registered: 0,
+          error_detail: null,
+          created_at: new Date(Date.now() - 30_000).toISOString(),
+          started_at: null,
+          finished_at: null,
+        };
+        return HttpResponse.json(currentJob, { status: 202 });
+      }),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <SessionProvider initialSession={issueMockSession('riley.operator')}>
+          <RealtimeProvider>
+            <ConnectionsSnapshotsScreen onInspectSnapshot={() => {}} />
+          </RealtimeProvider>
+        </SessionProvider>
+      </QueryClientProvider>,
+    );
+
+    const scanBtn = await screen.findByRole('button', {
+      name: /scan for snapshots on focus-timeout-source/i,
+    });
+    await user.click(scanBtn);
+
+    // While pending, focus stays on the Scan button via aria-disabled + aria-busy.
+    await waitFor(() => {
+      expect(scanBtn).toHaveTextContent('Scanning…');
+    });
+    expect(scanBtn).toHaveFocus();
+    expect(scanBtn).not.toBeDisabled();
+    expect(scanBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(scanBtn).toHaveAttribute('aria-busy', 'true');
+
+    // Resolve with a timed-out pending job -> swaps to disabled Queued (no worker) and restores focus to DiscoveryStatusStrip.
+    resolveDiscover();
+
+    const queuedBtn = await screen.findByRole('button', {
+      name: /scan queued \(no worker\) on focus-timeout-source/i,
+    });
+    expect(queuedBtn).toBeDisabled();
+
+    const timeoutMessage = await screen.findByText(/no active/i);
+    const statusStrip = timeoutMessage.closest('[tabindex="-1"]');
+    expect(statusStrip).not.toBeNull();
+    await waitFor(() => {
+      expect(statusStrip).toHaveFocus();
+    });
+  });
+
+  it('preserves focus on discovery error Retry while refetching and restores focus to Scan for Snapshots on recovery', async () => {
+    const user = userEvent.setup();
+    const connId = '00000000-0000-4000-8002-000000000962';
+    const createdAt = new Date().toISOString();
+    let shouldFail = true;
+    let fetchCount = 0;
+    let resolveRetry!: () => void;
+    const retryGate = new Promise<void>((resolve) => {
+      resolveRetry = resolve;
+    });
+
+    server.use(
+      http.get(`${API_BASE}/connections/${connId}/snapshots`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/connections/${connId}/discovery-jobs`, async () => {
+        fetchCount += 1;
+        if (shouldFail) {
+          return HttpResponse.json(
+            { error: { code: 'unavailable', message: 'Discovery API temporarily offline' } },
+            { status: 503 },
+          );
+        }
+        await retryGate;
+        return HttpResponse.json([
+          {
+            id: '00000000-0000-4000-8019-000000000962',
+            connection_id: connId,
+            status: 'completed',
+            trigger_source: 'manual',
+            requested_by: '00000000-0000-4000-8001-000000000002',
+            lease_owner: 'worker-01',
+            lease_expires_at: null,
+            snapshot_id: null,
+            tables_discovered: 3,
+            suggestions_registered: 1,
+            error_detail: null,
+            created_at: createdAt,
+            started_at: createdAt,
+            finished_at: createdAt,
+          },
+        ]);
+      }),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        queries: { retry: false, staleTime: Infinity },
+        mutations: { retry: false },
+      },
+    });
+    queryClient.setQueryData(['connections', 'overview'], []);
+    queryClient.setQueryData(
+      ['connections'],
+      [
+        {
+          id: connId,
+          name: 'retry-focus-source',
+          kind: 'mssql-bak',
+          config: { uri: 's3://synthetic-backups/mssql/retry-focus/' },
+          secret_id: null,
+          created_by: '00000000-0000-4000-8001-000000000001',
+          created_at: createdAt,
+        } satisfies Connection,
+      ],
+    );
+    // Seed stale cached data so a failed background fetch keeps `data` defined alongside `error`,
+    // matching the live polling-error path where QueryErrorBanner stays mounted showing "Retrying…".
+    queryClient.setQueryData(['connections', connId, 'discovery-jobs'], [], {
+      updatedAt: 0,
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <SessionProvider initialSession={issueMockSession('riley.operator')}>
+          <RealtimeProvider>
+            <ConnectionsSnapshotsScreen onInspectSnapshot={() => {}} />
+          </RealtimeProvider>
+        </SessionProvider>
+      </QueryClientProvider>,
+    );
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('Unable to check discovery scan status:');
+    expect(alert).toHaveTextContent('Discovery API temporarily offline');
+
+    const scanBtn = screen.getByRole('button', {
+      name: /scan for snapshots on retry-focus-source/i,
+    });
+    const retryBtn = within(alert).getByRole('button', { name: /^retry$/i });
+
+    shouldFail = false;
+    await user.click(retryBtn);
+
+    await waitFor(() => {
+      expect(fetchCount).toBe(2);
+    });
+
+    // Focus stays on Retry while refetching via aria-disabled + aria-busy.
+    await waitFor(() => {
+      expect(retryBtn).toHaveTextContent('Retrying…');
+    });
+    expect(retryBtn).toHaveFocus();
+    expect(retryBtn).not.toBeDisabled();
+    expect(retryBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(retryBtn).toHaveAttribute('aria-busy', 'true');
+
+    // On recovery, QueryErrorBanner unmounts and restores focus to Scan for Snapshots.
+    act(() => {
+      resolveRetry();
+    });
+
+    await screen.findByText(/last scan completed by/i);
+    expect(screen.queryByText(/unable to check discovery scan status/i)).not.toBeInTheDocument();
+    await waitFor(() => {
+      expect(scanBtn).toHaveFocus();
+    });
   });
 });

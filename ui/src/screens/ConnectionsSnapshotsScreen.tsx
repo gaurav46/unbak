@@ -8,7 +8,6 @@ import {
   GitBranch,
   HardDrive,
   Layers,
-  RefreshCw,
   Server,
   Sparkles,
   Trash2,
@@ -78,6 +77,7 @@ import { EmptyState } from '../components/EmptyState';
 import { PermissionNotice } from '../components/PermissionNotice';
 import { ActionButton, OutlinedButton } from '../components/FormControls';
 import { PermissionGateNotice } from '../components/PermissionGateNotice';
+import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import type { SnapshotSelection } from '../components/SnapshotPicker';
 import { StageHandoffBar } from '../components/StageHandoffBar';
 import { SampleBadge } from '../components/StatusBadge';
@@ -87,7 +87,7 @@ import { useSession } from '../context/SessionContext';
 import type { RegisterDirtyGuard, RequestNavigation } from '../lib/dirtyGuard';
 import { formatShortHash } from '../lib/format';
 import { resolveStageSelectHandler, useGovernanceStageReadiness } from '../lib/governanceStages';
-import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
+import { restoreFocusOrFallback, useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 import {
   computeOnboardingState,
   dismissOnboarding,
@@ -1702,9 +1702,27 @@ function ConnectionSnapshots({
   const nowMs = liveNowMs ?? undefined;
 
   const pendingTimedOut = isActiveJob && isDiscoveryPendingTimedOut(latestJob, liveNowMs);
+  const isQueuedNoWorker = pendingTimedOut && !triggerDiscovery.isPending;
 
   const headingRef = useRef<HTMLHeadingElement | null>(null);
   const scanTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const statusStripRef = useRef<HTMLDivElement | null>(null);
+  const scanButtonFocusedRef = useRef(false);
+  const prevQueuedNoWorkerRef = useRef(isQueuedNoWorker);
+
+  useEffect(() => {
+    const wasQueued = prevQueuedNoWorkerRef.current;
+    prevQueuedNoWorkerRef.current = isQueuedNoWorker;
+    if (!wasQueued && isQueuedNoWorker && scanButtonFocusedRef.current) {
+      scanButtonFocusedRef.current = false;
+      const active = document.activeElement;
+      const activeIsDisabledScan =
+        active === scanTriggerRef.current && Boolean(scanTriggerRef.current?.disabled);
+      if (active === null || active === document.body || activeIsDisabledScan) {
+        restoreFocusOrFallback(statusStripRef.current ? statusStripRef : headingRef);
+      }
+    }
+  }, [isQueuedNoWorker]);
 
   return (
     <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-4">
@@ -1719,8 +1737,9 @@ function ConnectionSnapshots({
             ({snapshots.length} snapshot{snapshots.length === 1 ? '' : 's'})
           </span>
         </div>
-        {pendingTimedOut && !triggerDiscovery.isPending ? (
+        {isQueuedNoWorker ? (
           <ActionButton
+            ref={scanTriggerRef}
             data-scan-trigger="true"
             tone="outlined"
             disabled
@@ -1741,7 +1760,16 @@ function ConnectionSnapshots({
                 : 'Scanning sources requires the Operator or Admin role.'
             }
             pending={isActiveJob || triggerDiscovery.isPending}
+            preserveFocusWhenPending
             pendingLabel="Scanning…"
+            onFocus={() => {
+              scanButtonFocusedRef.current = true;
+            }}
+            onBlur={(event) => {
+              if (!event.currentTarget.disabled) {
+                scanButtonFocusedRef.current = false;
+              }
+            }}
             onClick={() => triggerDiscovery.mutate()}
             aria-label={`Scan for snapshots on ${connection.name}`}
             className="rounded-full px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
@@ -1761,25 +1789,15 @@ function ConnectionSnapshots({
         </div>
       )}
       {discoveryJobsQuery.error ? (
-        <div
-          role="alert"
-          className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800"
-        >
-          <span className="min-w-0 wrap-break-word">
-            <strong className="font-semibold">Unable to check discovery scan status:</strong>{' '}
-            {errorMessage(discoveryJobsQuery.error)}
-          </span>
-          <ActionButton
-            tone="outlined-danger"
-            pending={discoveryJobsQuery.isFetching}
-            pendingLabel="Retrying…"
-            onClick={() => void discoveryJobsQuery.refetch()}
-            icon={<RefreshCw className="h-3 w-3" aria-hidden="true" />}
-            className="rounded-full px-2.5 py-1 text-xs font-semibold whitespace-nowrap shrink-0"
-          >
-            Retry
-          </ActionButton>
-        </div>
+        <QueryErrorBanner
+          compact
+          error={discoveryJobsQuery.error}
+          title="Unable to check discovery scan status:"
+          onRetry={() => void discoveryJobsQuery.refetch()}
+          isRetrying={discoveryJobsQuery.isFetching}
+          returnFocusRef={scanTriggerRef}
+          className="mb-3"
+        />
       ) : (
         latestJob && (
           <DiscoveryStatusStrip
@@ -1793,6 +1811,7 @@ function ConnectionSnapshots({
             onCancel={() => cancelDiscovery.mutate(latestJob.id)}
             primaryFocusRef={scanTriggerRef}
             fallbackFocusRef={headingRef}
+            stripRef={statusStripRef}
             showTriggerBadge
             keepEmptyStatusRegion
             bannerSpacingClassName="mb-3 px-3 py-2"
