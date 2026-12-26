@@ -85,7 +85,7 @@ record_path() {
             ;;
     esac
     case "$path" in
-        deploy/helm/*|crates/unbak-server/src/main.rs|crates/unbak-worker/src/main.rs)
+        deploy/helm/*|crates/unbak-server/src/main.rs|crates/unbak-worker/src/main.rs|.github/scripts/clap_flags.py)
             check_helm=1
             ;;
     esac
