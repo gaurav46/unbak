@@ -3220,6 +3220,92 @@
         ],
         "type": "object"
       },
+      "ImportPipelineOverrides": {
+        "additionalProperties": false,
+        "properties": {
+          "connection_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "policy_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "policy_version": {
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "sink_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tag_ids": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "maxItems": 10,
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "ImportPipelineRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "activate_schedule": {
+            "type": "boolean"
+          },
+          "export": {
+            "$ref": "#/components/schemas/PipelineExport"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/PipelineImportMode"
+          },
+          "overrides": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ImportPipelineOverrides"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "target_pipeline_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "export"
+        ],
+        "type": "object"
+      },
       "InvitationDeliveryStatus": {
         "enum": [
           "email_sent",
@@ -4344,6 +4430,13 @@
               "null"
             ]
           },
+          "schedules": {
+            "items": {
+              "$ref": "#/components/schemas/PipelineScheduleEntry"
+            },
+            "maxItems": 10,
+            "type": "array"
+          },
           "sink_id": {
             "format": "uuid",
             "type": "string"
@@ -4382,6 +4475,213 @@
           "tags",
           "created_by",
           "created_at"
+        ],
+        "type": "object"
+      },
+      "PipelineExport": {
+        "additionalProperties": false,
+        "properties": {
+          "export_version": {
+            "enum": [
+              "1"
+            ],
+            "type": "string"
+          },
+          "pipeline": {
+            "$ref": "#/components/schemas/PipelineExportConfig"
+          },
+          "references": {
+            "$ref": "#/components/schemas/PipelineExportReferences"
+          }
+        },
+        "required": [
+          "export_version",
+          "pipeline"
+        ],
+        "type": "object"
+      },
+      "PipelineExportConfig": {
+        "additionalProperties": false,
+        "properties": {
+          "connection_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "destination_namespace_format": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "destination_namespace_mode": {
+            "$ref": "#/components/schemas/DestinationNamespaceMode"
+          },
+          "destination_table_prefix": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "drift_policy": {
+            "$ref": "#/components/schemas/DriftPolicy"
+          },
+          "failure_auto_disable_count": {
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "failure_auto_disable_window_hours": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "failure_warning_count": {
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "failure_warning_window_hours": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "policy_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "policy_version": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "post_job_scripts": {
+            "items": {
+              "$ref": "#/components/schemas/PostJobScriptInput"
+            },
+            "type": "array"
+          },
+          "pre_run_freshness_check_enabled": {
+            "type": "boolean"
+          },
+          "pre_run_freshness_limit_secs": {
+            "maximum": 86400,
+            "minimum": 60,
+            "type": "integer"
+          },
+          "retry_backoff_multiplier": {
+            "maximum": 10.0,
+            "minimum": 1.0,
+            "type": "number"
+          },
+          "retry_initial_delay_secs": {
+            "maximum": 3600,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "retry_max_attempts": {
+            "maximum": 20,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "retry_max_delay_secs": {
+            "maximum": 86400,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "schedule_cron": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "schedule_enabled": {
+            "type": "boolean"
+          },
+          "schedule_timezone": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sink_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "tag_ids": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "maxItems": 10,
+            "type": "array"
+          },
+          "target_mode": {
+            "$ref": "#/components/schemas/TargetMode"
+          }
+        },
+        "required": [
+          "name",
+          "connection_id",
+          "sink_id",
+          "policy_id",
+          "policy_version",
+          "target_mode",
+          "drift_policy"
+        ],
+        "type": "object"
+      },
+      "PipelineExportReferences": {
+        "additionalProperties": false,
+        "properties": {
+          "connection_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "policy_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sink_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tags": {
+            "items": {
+              "$ref": "#/components/schemas/PipelineExportTagRef"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "PipelineExportTagRef": {
+        "additionalProperties": false,
+        "properties": {
+          "color": {
+            "$ref": "#/components/schemas/PipelineTagColor"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "color"
         ],
         "type": "object"
       },
@@ -4510,6 +4810,94 @@
           "never_run"
         ],
         "type": "string"
+      },
+      "PipelineImportMode": {
+        "enum": [
+          "create",
+          "update"
+        ],
+        "type": "string"
+      },
+      "PipelineScheduleEntry": {
+        "properties": {
+          "cron": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "label": {
+            "maxLength": 120,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_scheduled_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "next_run_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "timezone": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "cron",
+          "enabled"
+        ],
+        "type": "object"
+      },
+      "PipelineScheduleEntryInput": {
+        "properties": {
+          "cron": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "label": {
+            "maxLength": 120,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "timezone": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "cron"
+        ],
+        "type": "object"
       },
       "PipelineScheduleStatus": {
         "enum": [
@@ -5480,8 +5868,8 @@
           },
           "sample_percent": {
             "maximum": 100,
-            "minimum": 1,
-            "type": "integer"
+            "minimum": 0.01,
+            "type": "number"
           },
           "target_schema": {
             "type": "string"
@@ -9531,6 +9919,13 @@
               "string",
               "null"
             ]
+          },
+          "schedules": {
+            "items": {
+              "$ref": "#/components/schemas/PipelineScheduleEntryInput"
+            },
+            "maxItems": 10,
+            "type": "array"
           }
         },
         "type": "object"
@@ -17143,6 +17538,115 @@
         ]
       }
     },
+    "/api/pipelines/import": {
+      "post": {
+        "operationId": "importPipeline",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ImportPipelineRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Pipeline"
+                }
+              }
+            },
+            "description": "Existing pipeline updated via JSON import"
+          },
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Pipeline"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unsupported export_version, unknown schema fields, invalid mode/target_pipeline_id, or invalid cron schedule"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unapproved policy version, invalid failure thresholds, invalid retry settings, or invalid post-job SQL"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Import a versioned pipeline JSON bundle (v1) to create a new pipeline or update an existing pipeline; schedules stay paused unless activate_schedule is true (pipelines:manage)",
+        "tags": [
+          "pipelines"
+        ]
+      }
+    },
     "/api/pipelines/{id}": {
       "delete": {
         "operationId": "deletePipeline",
@@ -17626,6 +18130,96 @@
           }
         ],
         "summary": "Compute deterministic read plan and cost estimates (pipelines:dry_run)",
+        "tags": [
+          "pipelines"
+        ]
+      }
+    },
+    "/api/pipelines/{id}/export": {
+      "get": {
+        "operationId": "exportPipeline",
+        "parameters": [
+          {
+            "description": "Resource UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PipelineExport"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Export a pipeline's portable configuration as a versioned v1 JSON bundle with human-readable reference names (catalog:read)",
         "tags": [
           "pipelines"
         ]

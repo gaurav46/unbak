@@ -1,6 +1,8 @@
+import { useRef, useState } from 'react';
 import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
+import { ModalDialog } from './ModalDialog';
 import { PickerQueryState, QueryBackedSelect } from './PickerQueryState';
 
 describe('PickerQueryState', () => {
@@ -52,6 +54,51 @@ describe('PickerQueryState', () => {
     const retryButton = screen.getByRole('button', { name: 'Retry' });
     await user.click(retryButton);
     expect(onRetry).toHaveBeenCalledTimes(1);
+  });
+
+  it('omits the Retry button when onRetry is undefined', () => {
+    render(
+      <PickerQueryState
+        isLoading={false}
+        error={new Error('Backend unavailable')}
+        errorTitle="Could not load pipelines"
+      >
+        <p>Ready picker</p>
+      </PickerQueryState>,
+    );
+
+    expect(screen.getByRole('alert')).toHaveTextContent('Could not load pipelines');
+    expect(screen.queryByRole('button', { name: /retry/i })).not.toBeInTheDocument();
+  });
+
+  it('forwards returnFocusRef to QueryErrorBanner for post-retry focus restoration', async () => {
+    const user = userEvent.setup();
+
+    function PickerRetryHarness() {
+      const [hasError, setHasError] = useState(true);
+      const targetRef = useRef<HTMLInputElement | null>(null);
+
+      return (
+        <main id="main-content" tabIndex={-1}>
+          <PickerQueryState
+            isLoading={false}
+            error={hasError ? new Error('Timeout') : undefined}
+            onRetry={() => setHasError(false)}
+            errorTitle="Could not load pipelines"
+            returnFocusRef={targetRef}
+          >
+            <input ref={targetRef} type="checkbox" aria-label="Primary pipeline" />
+          </PickerQueryState>
+        </main>
+      );
+    }
+
+    render(<PickerRetryHarness />);
+    const retryButton = screen.getByRole('button', { name: 'Retry' });
+    retryButton.focus();
+    await user.keyboard('{Enter}');
+
+    expect(document.activeElement).toBe(screen.getByRole('checkbox', { name: 'Primary pipeline' }));
   });
 
   it('renders fallbackContent alongside the error banner when provided and disables Retry while isFetching', () => {
@@ -113,50 +160,218 @@ describe('PickerQueryState', () => {
 });
 
 describe('QueryBackedSelect', () => {
-  it('renders loading, error with Retry, and Select states cleanly', async () => {
+  it('keeps external label bound without duplicate IDs across loading, error (with and without fallbackContent), and ready states', async () => {
     const user = userEvent.setup();
     const onRetry = vi.fn();
-    const { rerender } = render(
-      <QueryBackedSelect
-        aria-label="Signing secret"
-        isLoading
-        loadingLabel="Loading signing secrets…"
-      >
-        <option value="">None</option>
-      </QueryBackedSelect>,
+    const { container, rerender } = render(
+      <div>
+        <label htmlFor="signing-secret-select">Signing secret</label>
+        <QueryBackedSelect
+          id="signing-secret-select"
+          isLoading
+          loadingLabel="Loading signing secrets…"
+        >
+          <option value="">None</option>
+        </QueryBackedSelect>
+      </div>,
     );
 
     expect(screen.getByRole('status')).toHaveTextContent('Loading signing secrets…');
-    expect(screen.queryByLabelText('Signing secret')).not.toBeInTheDocument();
+    const loadingSelect = screen.getByLabelText('Signing secret');
+    expect(loadingSelect.tagName).toBe('SELECT');
+    expect(loadingSelect).toBeDisabled();
+    expect(loadingSelect).toHaveAttribute('aria-busy', 'true');
+    expect(loadingSelect).toHaveTextContent('Loading signing secrets…');
+    expect(container.querySelectorAll('#signing-secret-select')).toHaveLength(1);
 
+    // Error without fallbackContent and without onRetry: keeps labeled disabled <Select>, links aria-describedby, omits Retry.
     rerender(
-      <QueryBackedSelect
-        aria-label="Signing secret"
-        isLoading={false}
-        error={new Error('Key service down')}
-        onRetry={onRetry}
-        errorTitle="Could not load signing secrets"
-      >
-        <option value="">None</option>
-      </QueryBackedSelect>,
+      <div>
+        <label htmlFor="signing-secret-select">Signing secret</label>
+        <QueryBackedSelect
+          id="signing-secret-select"
+          aria-describedby="signing-secret-hint"
+          isLoading={false}
+          error={new Error('Key service down')}
+          errorTitle="Could not load signing secrets"
+        >
+          <option value="">None</option>
+        </QueryBackedSelect>
+      </div>,
     );
 
-    expect(screen.getByRole('alert')).toHaveTextContent('Could not load signing secrets');
+    const errorAlertNoRetry = screen.getByRole('alert');
+    expect(errorAlertNoRetry).toHaveTextContent('Could not load signing secrets');
+    expect(screen.queryByRole('button', { name: /retry/i })).not.toBeInTheDocument();
+    const errorSelect = screen.getByLabelText('Signing secret');
+    expect(errorSelect.tagName).toBe('SELECT');
+    expect(errorSelect).toBeDisabled();
+    expect(errorSelect).toHaveAttribute(
+      'aria-describedby',
+      `signing-secret-hint ${errorAlertNoRetry.id}`,
+    );
+    expect(container.querySelectorAll('#signing-secret-select')).toHaveLength(1);
+
+    // Error with fallbackContent carrying the same id: renders fallbackContent only (no duplicate id).
+    rerender(
+      <div>
+        <label htmlFor="signing-secret-select">Signing secret</label>
+        <QueryBackedSelect
+          id="signing-secret-select"
+          isLoading={false}
+          error={new Error('Key service down')}
+          onRetry={onRetry}
+          errorTitle="Could not load signing secrets"
+          fallbackContent={
+            <input id="signing-secret-select" type="text" defaultValue="sec-existing" />
+          }
+        >
+          <option value="">None</option>
+        </QueryBackedSelect>
+      </div>,
+    );
+
+    const fallbackInput = screen.getByLabelText('Signing secret');
+    expect(fallbackInput.tagName).toBe('INPUT');
+    expect(fallbackInput).toHaveValue('sec-existing');
+    expect(container.querySelectorAll('#signing-secret-select')).toHaveLength(1);
     await user.click(screen.getByRole('button', { name: 'Retry' }));
     expect(onRetry).toHaveBeenCalledTimes(1);
 
+    // Ready state: renders enabled <Select> bound to the external label.
     rerender(
-      <QueryBackedSelect
-        aria-label="Signing secret"
-        isLoading={false}
-        value="sec-1"
-        onChange={vi.fn()}
-      >
-        <option value="">None</option>
-        <option value="sec-1">prod-hmac (v1)</option>
-      </QueryBackedSelect>,
+      <div>
+        <label htmlFor="signing-secret-select">Signing secret</label>
+        <QueryBackedSelect
+          id="signing-secret-select"
+          isLoading={false}
+          value="sec-1"
+          onChange={vi.fn()}
+        >
+          <option value="">None</option>
+          <option value="sec-1">prod-hmac (v1)</option>
+        </QueryBackedSelect>
+      </div>,
     );
 
-    expect(screen.getByLabelText('Signing secret')).toHaveValue('sec-1');
+    const readySelect = screen.getByLabelText('Signing secret');
+    expect(readySelect.tagName).toBe('SELECT');
+    expect(readySelect).toBeEnabled();
+    expect(readySelect).toHaveValue('sec-1');
+    expect(container.querySelectorAll('#signing-secret-select')).toHaveLength(1);
+  });
+
+  it('restores keyboard focus to the recovered Select after Retry outside ModalDialog and merges caller ref', async () => {
+    const user = userEvent.setup();
+    const observedRefs: (HTMLSelectElement | null)[] = [];
+
+    function PageSelectRetryHarness({ withFallback }: { withFallback: boolean }) {
+      const [hasError, setHasError] = useState(true);
+      const externalRef = useRef<HTMLSelectElement | null>(null);
+
+      return (
+        <main id="main-content" tabIndex={-1}>
+          <label htmlFor="connector-secret">Connector secret</label>
+          <QueryBackedSelect
+            id="connector-secret"
+            ref={
+              withFallback
+                ? (node) => {
+                    observedRefs.push(node);
+                  }
+                : externalRef
+            }
+            isLoading={false}
+            error={hasError ? new Error('Upstream timeout') : undefined}
+            onRetry={() => setHasError(false)}
+            errorTitle="Could not load secrets"
+            fallbackContent={
+              withFallback ? (
+                <input id="connector-secret" type="text" defaultValue="sec-existing" />
+              ) : undefined
+            }
+            value="sec-1"
+            onChange={() => {}}
+          >
+            <option value="">None</option>
+            <option value="sec-1">prod-secret</option>
+          </QueryBackedSelect>
+        </main>
+      );
+    }
+
+    const withoutFallback = render(<PageSelectRetryHarness withFallback={false} />);
+    const retryBtn = screen.getByRole('button', { name: 'Retry' });
+    retryBtn.focus();
+    await user.keyboard('{Enter}');
+
+    const recoveredSelect = screen.getByLabelText('Connector secret');
+    expect(recoveredSelect.tagName).toBe('SELECT');
+    expect(recoveredSelect).toBeEnabled();
+    expect(document.activeElement).toBe(recoveredSelect);
+    withoutFallback.unmount();
+
+    const withFallback = render(<PageSelectRetryHarness withFallback />);
+    const fallbackRetryBtn = screen.getByRole('button', { name: 'Retry' });
+    fallbackRetryBtn.focus();
+    await user.keyboard('{Enter}');
+
+    const recoveredFallbackSelect = screen.getByLabelText('Connector secret');
+    expect(recoveredFallbackSelect.tagName).toBe('SELECT');
+    expect(recoveredFallbackSelect).toBeEnabled();
+    expect(document.activeElement).toBe(recoveredFallbackSelect);
+    expect(observedRefs[observedRefs.length - 1]).toBe(recoveredFallbackSelect);
+    withFallback.unmount();
+  });
+
+  it('restores keyboard focus to the recovered Select after Retry inside ModalDialog', async () => {
+    const user = userEvent.setup();
+
+    function ModalSelectRetryHarness() {
+      const [hasError, setHasError] = useState(true);
+      const closeBtnRef = useRef<HTMLButtonElement | null>(null);
+
+      return (
+        <main id="main-content" tabIndex={-1}>
+          <ModalDialog
+            open
+            onClose={() => {}}
+            labelledBy="secret-modal-title"
+            initialFocusRef={closeBtnRef}
+          >
+            <h2 id="secret-modal-title">Edit Connector</h2>
+            <button ref={closeBtnRef} type="button">
+              Close
+            </button>
+            <label htmlFor="modal-secret-select">Signing secret</label>
+            <QueryBackedSelect
+              id="modal-secret-select"
+              isLoading={false}
+              error={hasError ? new Error('Upstream timeout') : undefined}
+              onRetry={() => setHasError(false)}
+              errorTitle="Could not load signing secrets"
+              value="sec-1"
+              onChange={() => {}}
+            >
+              <option value="">None</option>
+              <option value="sec-1">prod-hmac</option>
+            </QueryBackedSelect>
+          </ModalDialog>
+        </main>
+      );
+    }
+
+    render(<ModalSelectRetryHarness />);
+    const retryBtn = screen.getByRole('button', { name: 'Retry' });
+    retryBtn.focus();
+    await user.keyboard('{Enter}');
+
+    const recoveredSelect = screen.getByLabelText('Signing secret');
+    expect(recoveredSelect.tagName).toBe('SELECT');
+    expect(recoveredSelect).toBeEnabled();
+    expect(document.activeElement).toBe(recoveredSelect);
+    expect(document.activeElement).not.toBe(screen.getByRole('button', { name: 'Close' }));
+    expect(document.activeElement).not.toBe(document.getElementById('main-content'));
+    expect(document.activeElement).not.toBe(document.body);
   });
 });

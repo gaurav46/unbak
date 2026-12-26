@@ -1,7 +1,35 @@
-import { useCallback, useMemo, useState } from 'react';
-import { FolderTree, GitCompareArrows } from 'lucide-react';
-import { useCatalog, useConnections, useSchemaChanges, useSnapshots } from '../api/hooks';
-import type { CatalogTable } from '../api/types';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FocusEvent,
+  type ReactNode,
+  type RefObject,
+} from 'react';
+import { useQueryClient } from '@tanstack/react-query';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  FolderTree,
+  GitCompareArrows,
+  Loader2,
+  RefreshCw,
+  X,
+} from 'lucide-react';
+import { errorMessage } from '../api/client';
+import {
+  useCancelDiscovery,
+  useCatalog,
+  useConnections,
+  useDiscoveryJobs,
+  useSchemaChanges,
+  useSnapshots,
+  useTriggerDiscovery,
+} from '../api/hooks';
+import type { CatalogTable, DiscoveryJob } from '../api/types';
+import { ActionButton } from '../components/FormControls';
 import { PermissionGateNotice } from '../components/PermissionGateNotice';
 import { SchemaChangesPanel, type CatalogEmptyContext } from '../components/SchemaChangesPanel';
 import {
@@ -16,10 +44,297 @@ import { resolveStageSelectHandler, useGovernanceStageReadiness } from '../lib/g
 import type { AppRoute, CatalogView } from '../lib/router';
 import { buildDefaultScreenAction } from '../lib/screenAccess';
 import type { ScreenId } from '../lib/screenMeta';
+import { restoreFocusOrFallback, useDismissFocusRestore } from '../lib/useDismissFocusRestore';
+import { useLiveClock } from '../lib/useLiveClock';
 import { CatalogColumnPanel } from './CatalogColumnPanel';
 import { CatalogSchemaSidebar, computeUnsupportedCountByTableId } from './CatalogSchemaSidebar';
 
 export const FILTER_ANNOUNCE_DEBOUNCE_MS = 300;
+const WORKER_PENDING_TIMEOUT_MS = 15_000;
+
+interface TrackedCatalogScan {
+  connectionId: string;
+  jobId: string | null;
+  previousJobId: string | null;
+  action: 'refresh' | 'cancel';
+}
+
+function formatRelativeTime(iso: string, nowMs: number | null): string {
+  if (nowMs === null) return 'Just now';
+  const diffMs = nowMs - Date.parse(iso);
+  if (Number.isNaN(diffMs) || diffMs < 1_000) return 'Just now';
+  const secs = Math.floor(diffMs / 1_000);
+  if (secs < 60) return `${secs}s ago`;
+  const mins = Math.floor(secs / 60);
+  if (mins < 60) return `${mins}m ago`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return `${hours}h ago`;
+  const days = Math.floor(hours / 24);
+  return `${days}d ago`;
+}
+
+function CatalogDiscoveryStatusStrip({
+  job,
+  nowMs,
+  pendingTimedOut,
+  canManageConnections,
+  isTriggering,
+  isCancelling,
+  onRetry,
+  onCancel,
+  refreshButtonRef,
+}: {
+  job: DiscoveryJob;
+  nowMs: number | null;
+  pendingTimedOut: boolean;
+  canManageConnections: boolean;
+  isTriggering: boolean;
+  isCancelling: boolean;
+  onRetry: () => void;
+  onCancel: () => void;
+  refreshButtonRef: RefObject<HTMLButtonElement | null>;
+}) {
+  const isFailed = job.status === 'failed';
+  const cancelButtonRef = useRef<HTMLButtonElement | null>(null);
+  const scanAgainButtonRef = useRef<HTMLButtonElement | null>(null);
+  const retryButtonRef = useRef<HTMLButtonElement | null>(null);
+  const focusInStripRef = useRef(false);
+  const prevStatusRef = useRef<DiscoveryJob['status']>(job.status);
+
+  const armUnmountFocusRestore = useDismissFocusRestore({
+    isVisible: true,
+    returnFocusRef: refreshButtonRef,
+    restoreOnUnmount: true,
+  });
+
+  const handleStripFocus = () => {
+    focusInStripRef.current = true;
+    armUnmountFocusRestore();
+  };
+
+  const handleStripBlur = (event: FocusEvent<HTMLDivElement>) => {
+    const nextTarget = event.relatedTarget;
+    if (nextTarget instanceof Node && !event.currentTarget.contains(nextTarget)) {
+      focusInStripRef.current = false;
+    }
+  };
+
+  useEffect(() => {
+    const prevStatus = prevStatusRef.current;
+    prevStatusRef.current = job.status;
+    if (prevStatus === job.status) return;
+    if (!focusInStripRef.current) return;
+
+    const active = document.activeElement;
+    if (active !== null && active !== document.body) return;
+
+    focusInStripRef.current = false;
+
+    const targets: readonly RefObject<HTMLElement | null>[] =
+      job.status === 'failed'
+        ? [retryButtonRef, refreshButtonRef]
+        : job.status === 'cancelled'
+          ? [scanAgainButtonRef, refreshButtonRef]
+          : job.status === 'pending' || job.status === 'leased'
+            ? [cancelButtonRef, refreshButtonRef]
+            : [refreshButtonRef];
+
+    for (const target of targets) {
+      const element = target.current;
+      if (!element || !element.isConnected) continue;
+      if (element instanceof HTMLButtonElement && element.disabled) continue;
+      restoreFocusOrFallback(target);
+      if (document.activeElement === element) return;
+    }
+    restoreFocusOrFallback(refreshButtonRef);
+  }, [job.status, refreshButtonRef]);
+
+  let statusClassName: string | undefined;
+  let statusIcon: ReactNode = null;
+  let statusMessage: ReactNode = null;
+  let statusTrailing: ReactNode = null;
+
+  if (job.status === 'pending') {
+    if (pendingTimedOut) {
+      statusClassName =
+        'flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2 text-xs text-amber-900';
+      statusIcon = (
+        <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600" aria-hidden="true" />
+      );
+      statusMessage = (
+        <>
+          No active <code className="font-mono font-semibold">unbak-worker</code> has picked up this
+          scan yet. Start <code className="font-mono font-semibold">unbak-worker</code> against this
+          server to run discovery.
+        </>
+      );
+      statusTrailing = (
+        <span className="inline-flex items-center gap-2.5 shrink-0">
+          <span className="font-mono tabular-nums text-amber-800 whitespace-nowrap">
+            Queued {formatRelativeTime(job.created_at, nowMs)}
+          </span>
+          {canManageConnections && (
+            <ActionButton
+              ref={cancelButtonRef}
+              tone="outlined"
+              pending={isCancelling}
+              pendingLabel="Cancelling…"
+              onClick={onCancel}
+              icon={<X className="h-3 w-3" aria-hidden="true" />}
+              className="rounded-full px-2.5 py-1 text-xs font-semibold whitespace-nowrap shrink-0"
+            >
+              Cancel Scan
+            </ActionButton>
+          )}
+        </span>
+      );
+    } else {
+      statusClassName =
+        'flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs text-slate-700';
+      statusIcon = (
+        <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-600 shrink-0" aria-hidden="true" />
+      );
+      statusMessage = 'Discovery scan queued — waiting for an active unbak-worker…';
+      statusTrailing = (
+        <span className="inline-flex items-center gap-2.5 shrink-0">
+          <span className="font-mono tabular-nums text-slate-600 whitespace-nowrap">
+            {formatRelativeTime(job.created_at, nowMs)}
+          </span>
+          {canManageConnections && (
+            <ActionButton
+              ref={cancelButtonRef}
+              tone="outlined"
+              pending={isCancelling}
+              pendingLabel="Cancelling…"
+              onClick={onCancel}
+              icon={<X className="h-3 w-3" aria-hidden="true" />}
+              className="rounded-full px-2.5 py-1 text-xs font-semibold whitespace-nowrap shrink-0"
+            >
+              Cancel Scan
+            </ActionButton>
+          )}
+        </span>
+      );
+    }
+  } else if (job.status === 'leased') {
+    statusClassName =
+      'flex flex-wrap items-center justify-between gap-2 rounded-lg border border-indigo-200 bg-indigo-50/70 px-3.5 py-2 text-xs text-indigo-900';
+    statusIcon = (
+      <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-600 shrink-0" aria-hidden="true" />
+    );
+    statusMessage = (
+      <>
+        Scanning source via{' '}
+        <span className="font-mono font-semibold">{job.lease_owner ?? 'worker'}</span>…
+      </>
+    );
+    statusTrailing = (
+      <span className="inline-flex items-center gap-2.5 shrink-0">
+        <span className="font-mono tabular-nums text-indigo-700 whitespace-nowrap">
+          {formatRelativeTime(job.started_at ?? job.created_at, nowMs)}
+        </span>
+        {canManageConnections && (
+          <ActionButton
+            ref={cancelButtonRef}
+            tone="outlined"
+            pending={isCancelling}
+            pendingLabel="Cancelling…"
+            onClick={onCancel}
+            icon={<X className="h-3 w-3" aria-hidden="true" />}
+            className="rounded-full px-2.5 py-1 text-xs font-semibold whitespace-nowrap shrink-0"
+          >
+            Cancel Scan
+          </ActionButton>
+        )}
+      </span>
+    );
+  } else if (job.status === 'cancelled') {
+    statusClassName =
+      'flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs text-slate-700';
+    statusMessage = 'Discovery scan cancelled.';
+    statusTrailing = (
+      <span className="inline-flex items-center gap-2.5 shrink-0">
+        <span className="text-slate-600 whitespace-nowrap">
+          {formatRelativeTime(job.finished_at ?? job.created_at, nowMs)}
+        </span>
+        {canManageConnections && (
+          <ActionButton
+            ref={scanAgainButtonRef}
+            tone="outlined"
+            pending={isTriggering}
+            pendingLabel="Starting…"
+            onClick={onRetry}
+            icon={<RefreshCw className="h-3 w-3" aria-hidden="true" />}
+            className="rounded-full px-2.5 py-1 text-xs font-semibold whitespace-nowrap shrink-0"
+          >
+            Scan Again
+          </ActionButton>
+        )}
+      </span>
+    );
+  } else if (!isFailed) {
+    statusClassName =
+      'flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-emerald-50/80 px-3.5 py-2 text-xs text-emerald-900';
+    statusIcon = (
+      <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-700" aria-hidden="true" />
+    );
+    statusMessage = (
+      <>
+        Last scan completed by{' '}
+        <span className="font-mono font-medium">{job.lease_owner ?? 'worker'}</span> ·{' '}
+        {job.tables_discovered} {job.tables_discovered === 1 ? 'table' : 'tables'} discovered ·{' '}
+        {job.suggestions_registered} classification{' '}
+        {job.suggestions_registered === 1 ? 'suggestion' : 'suggestions'} ready
+      </>
+    );
+    statusTrailing = (
+      <span className="text-emerald-800 whitespace-nowrap">
+        {formatRelativeTime(job.finished_at ?? job.created_at, nowMs)}
+      </span>
+    );
+  }
+
+  return (
+    <div
+      data-testid="catalog-discovery-status-strip"
+      onFocus={handleStripFocus}
+      onBlur={handleStripBlur}
+    >
+      {statusMessage && (
+        <div className={statusClassName}>
+          <div className="inline-flex flex-wrap items-center gap-2 min-w-0">
+            {statusIcon}
+            <div role="status" aria-live="polite" aria-atomic="true" className="min-w-0">
+              {statusMessage}
+            </div>
+          </div>
+          {statusTrailing}
+        </div>
+      )}
+      {isFailed && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2 text-xs text-rose-800">
+          <span role="alert" className="min-w-0 wrap-break-word">
+            <strong className="font-semibold">Discovery scan failed:</strong>{' '}
+            {job.error_detail ?? 'Worker reported an error while scanning this source.'}
+          </span>
+          {canManageConnections && (
+            <ActionButton
+              ref={retryButtonRef}
+              tone="outlined-danger"
+              pending={isTriggering}
+              pendingLabel="Retrying…"
+              onClick={onRetry}
+              icon={<RefreshCw className="h-3 w-3" aria-hidden="true" />}
+              className="rounded-full px-2.5 py-1 text-xs font-semibold whitespace-nowrap shrink-0"
+            >
+              Retry Scan
+            </ActionButton>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
 
 interface CatalogExplorerScreenProps {
   selection: SnapshotSelection;
@@ -51,6 +366,7 @@ export function CatalogExplorerScreen({
   onSelectScreen,
   onNavigate,
 }: CatalogExplorerScreenProps) {
+  const queryClient = useQueryClient();
   const { user, hasPermission } = useSession();
   const canReadCatalog = hasPermission('catalog:read');
   const canManageConnections = hasPermission('connections:manage');
@@ -65,10 +381,209 @@ export function CatalogExplorerScreen({
     enabled: canReadCatalog && Boolean(selection.connectionId || selection.snapshotId),
   });
 
+  const activeConnection = useMemo(
+    () => (connectionsQuery.data ?? []).find((c) => c.id === selection.connectionId) ?? null,
+    [connectionsQuery.data, selection.connectionId],
+  );
+  const discoveryConnectionId =
+    canReadCatalog && snapshotsQuery.isSuccess ? selection.connectionId : null;
+  const discoveryJobsQuery = useDiscoveryJobs(discoveryConnectionId);
+  const triggerDiscovery = useTriggerDiscovery(selection.connectionId ?? '');
+  const cancelDiscovery = useCancelDiscovery(selection.connectionId ?? '');
+
+  const latestJob = discoveryJobsQuery.data?.[0];
+  const isActiveJob =
+    !discoveryJobsQuery.error &&
+    (latestJob?.status === 'pending' || latestJob?.status === 'leased');
+
+  const [trackedScan, setTrackedScan] = useState<TrackedCatalogScan | null>(null);
+  const pendingAutoLoadRef = useRef<{
+    connectionId: string;
+    jobId: string | null;
+    previousJobId: string | null;
+  } | null>(null);
+  const loadedJobIdsRef = useRef<Set<string>>(new Set());
+  const activeConnectionIdRef = useRef<string | null>(selection.connectionId);
+  const refreshButtonRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    activeConnectionIdRef.current = selection.connectionId;
+    if (
+      pendingAutoLoadRef.current &&
+      pendingAutoLoadRef.current.connectionId !== selection.connectionId
+    ) {
+      pendingAutoLoadRef.current = null;
+    }
+  }, [selection.connectionId]);
+
+  const isTrackedLatestJob = Boolean(
+    latestJob &&
+    trackedScan &&
+    trackedScan.connectionId === selection.connectionId &&
+    latestJob.connection_id === selection.connectionId &&
+    (trackedScan.jobId !== null
+      ? latestJob.id === trackedScan.jobId
+      : latestJob.id !== trackedScan.previousJobId),
+  );
+
+  const shouldShowStatusStrip = Boolean(
+    discoveryConnectionId &&
+    !discoveryJobsQuery.error &&
+    latestJob &&
+    (latestJob.status === 'pending' ||
+      latestJob.status === 'leased' ||
+      latestJob.status === 'failed' ||
+      (isTrackedLatestJob &&
+        (latestJob.status === 'completed' || latestJob.status === 'cancelled'))),
+  );
+
+  const liveNowMs = useLiveClock(
+    isActiveJob || (shouldShowStatusStrip && latestJob?.status === 'completed'),
+    isActiveJob ? 1_000 : 30_000,
+  );
+
+  const pendingTimedOut = Boolean(
+    isActiveJob &&
+    latestJob?.status === 'pending' &&
+    !Number.isNaN(Date.parse(latestJob.created_at)) &&
+    liveNowMs !== null &&
+    liveNowMs - Date.parse(latestJob.created_at) >= WORKER_PENDING_TIMEOUT_MS,
+  );
+
+  useEffect(() => {
+    const connId = selection.connectionId;
+    if (
+      !connId ||
+      !latestJob ||
+      latestJob.status !== 'completed' ||
+      !latestJob.snapshot_id ||
+      latestJob.connection_id !== connId
+    ) {
+      return;
+    }
+    const pending = pendingAutoLoadRef.current;
+    if (!pending || pending.connectionId !== connId) return;
+    const matchesJob =
+      pending.jobId !== null
+        ? latestJob.id === pending.jobId
+        : latestJob.id !== pending.previousJobId;
+    if (!matchesJob || loadedJobIdsRef.current.has(latestJob.id)) return;
+
+    const completedSnapshotId = latestJob.snapshot_id;
+    loadedJobIdsRef.current.add(latestJob.id);
+    pendingAutoLoadRef.current = null;
+
+    void (async () => {
+      await Promise.all([
+        queryClient.invalidateQueries({
+          queryKey: ['connections', connId, 'snapshots'],
+          exact: true,
+        }),
+        queryClient.invalidateQueries({
+          queryKey: ['connections'],
+          exact: true,
+        }),
+        queryClient.invalidateQueries({
+          queryKey: ['snapshots', completedSnapshotId],
+        }),
+        queryClient.invalidateQueries({
+          queryKey: ['schema-changes'],
+        }),
+      ]);
+      if (activeConnectionIdRef.current !== connId) return;
+      onChangeSelection({ connectionId: connId, snapshotId: completedSnapshotId });
+    })();
+  }, [selection.connectionId, latestJob, queryClient, onChangeSelection]);
+
+  const refreshDisabledReason = !activeConnection
+    ? 'Select a source connection before refreshing its schema.'
+    : activeConnection.is_sample === true
+      ? 'Sample dataset snapshots are pre-populated locally and do not run worker discovery.'
+      : !canManageConnections
+        ? 'Refreshing source schemas requires the Operator or Admin role.'
+        : undefined;
+  const canRefreshSchema = refreshDisabledReason === undefined;
+
+  const handleRefreshSchema = useCallback(() => {
+    if (!selection.connectionId || !canRefreshSchema || isActiveJob || triggerDiscovery.isPending) {
+      return;
+    }
+    const targetConnectionId = selection.connectionId;
+    const previousJobId = latestJob?.id ?? null;
+    pendingAutoLoadRef.current = {
+      connectionId: targetConnectionId,
+      jobId: null,
+      previousJobId,
+    };
+    setTrackedScan({
+      connectionId: targetConnectionId,
+      jobId: null,
+      previousJobId,
+      action: 'refresh',
+    });
+    triggerDiscovery.mutate(undefined, {
+      onSuccess: (createdJob) => {
+        if (pendingAutoLoadRef.current?.connectionId === createdJob.connection_id) {
+          pendingAutoLoadRef.current = {
+            ...pendingAutoLoadRef.current,
+            jobId: createdJob.id,
+          };
+        }
+        setTrackedScan((prev) =>
+          prev && prev.connectionId === createdJob.connection_id
+            ? { ...prev, jobId: createdJob.id }
+            : prev,
+        );
+      },
+      onError: () => {
+        if (pendingAutoLoadRef.current?.connectionId === targetConnectionId) {
+          pendingAutoLoadRef.current = null;
+        }
+      },
+    });
+  }, [selection.connectionId, canRefreshSchema, isActiveJob, triggerDiscovery, latestJob?.id]);
+
+  const handleCancelScan = useCallback(() => {
+    if (
+      !selection.connectionId ||
+      !latestJob ||
+      !canManageConnections ||
+      cancelDiscovery.isPending
+    ) {
+      return;
+    }
+    const targetConnectionId = selection.connectionId;
+    if (pendingAutoLoadRef.current?.connectionId === targetConnectionId) {
+      pendingAutoLoadRef.current = null;
+    }
+    setTrackedScan({
+      connectionId: targetConnectionId,
+      jobId: latestJob.id,
+      previousJobId: null,
+      action: 'cancel',
+    });
+    cancelDiscovery.mutate(latestJob.id);
+  }, [selection.connectionId, latestJob, canManageConnections, cancelDiscovery]);
+
+  const showTriggerError =
+    Boolean(triggerDiscovery.error) &&
+    trackedScan?.connectionId === selection.connectionId &&
+    trackedScan?.action === 'refresh';
+  const showCancelError =
+    Boolean(cancelDiscovery.error) &&
+    trackedScan?.connectionId === selection.connectionId &&
+    trackedScan?.action === 'cancel';
+  const showDiscoveryQueryError =
+    Boolean(discoveryConnectionId) && Boolean(discoveryJobsQuery.error);
+
   const emptyContext: CatalogEmptyContext = useMemo(() => {
     if (
       connectionsQuery.isLoading ||
-      (Boolean(selection.connectionId) && snapshotsQuery.isLoading)
+      (Boolean(selection.connectionId) && snapshotsQuery.isLoading) ||
+      (connectionsQuery.isSuccess &&
+        (connectionsQuery.data?.length ?? 0) > 0 &&
+        !selection.connectionId &&
+        !selection.snapshotId)
     ) {
       return { kind: 'loading' };
     }
@@ -92,6 +607,7 @@ export function CatalogExplorerScreen({
     connectionsQuery.isSuccess,
     connectionsQuery.data,
     selection.connectionId,
+    selection.snapshotId,
     snapshotsQuery.isLoading,
     snapshotsQuery.error,
     snapshotsQuery.isSuccess,
@@ -261,29 +777,128 @@ export function CatalogExplorerScreen({
         className="space-y-4"
         tabListClassName="flex flex-wrap items-center gap-2"
         renderHeader={(tabList) => (
-          <div className="rounded-xl border border-slate-200 bg-white px-5 py-3.5 flex flex-wrap items-center justify-between gap-4 shadow-xs">
-            <div className="flex min-w-0 max-w-full flex-wrap items-center gap-3">
-              <SnapshotPicker idPrefix="catalog" value={selection} onChange={onChangeSelection} />
-              {activeView === 'changes' && baselineSnapshot && (
-                <span
-                  data-testid="baseline-snapshot-label"
-                  className="inline-flex max-w-full min-w-0 flex-wrap items-center gap-1.5 rounded-md bg-slate-100 px-2.5 py-1 text-xs text-slate-600"
-                >
-                  Compared to{' '}
-                  <span className="min-w-0 break-all font-mono font-semibold text-slate-800">
-                    {baselineSnapshot.snapshot_key}
+          <div className="space-y-3">
+            <div className="rounded-xl border border-slate-200 bg-white px-5 py-3.5 flex flex-wrap items-center justify-between gap-4 shadow-xs">
+              <div className="flex min-w-0 max-w-full flex-wrap items-center gap-3">
+                <SnapshotPicker idPrefix="catalog" value={selection} onChange={onChangeSelection} />
+                {pendingTimedOut && !triggerDiscovery.isPending ? (
+                  <ActionButton
+                    ref={refreshButtonRef}
+                    tone="outlined"
+                    disabled
+                    disabledReason="Scan is queued waiting for an active unbak-worker. Cancel the scan to start a new one."
+                    className="rounded-full px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
+                  >
+                    Queued (no worker)
+                  </ActionButton>
+                ) : (
+                  <ActionButton
+                    ref={refreshButtonRef}
+                    tone="outlined-primary"
+                    disabled={!canRefreshSchema}
+                    disabledReason={refreshDisabledReason}
+                    pending={isActiveJob || triggerDiscovery.isPending}
+                    pendingLabel="Refreshing…"
+                    onClick={handleRefreshSchema}
+                    icon={<RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />}
+                    className="rounded-full px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
+                  >
+                    Refresh Source Schema
+                  </ActionButton>
+                )}
+                {activeView === 'changes' && baselineSnapshot && (
+                  <span
+                    data-testid="baseline-snapshot-label"
+                    className="inline-flex max-w-full min-w-0 flex-wrap items-center gap-1.5 rounded-md bg-slate-100 px-2.5 py-1 text-xs text-slate-600"
+                  >
+                    Compared to{' '}
+                    <span className="min-w-0 break-all font-mono font-semibold text-slate-800">
+                      {baselineSnapshot.snapshot_key}
+                    </span>
                   </span>
+                )}
+              </div>
+
+              <div className="flex min-w-0 max-w-full flex-wrap items-center gap-3">
+                {tabList}
+
+                {activeView === 'tree' &&
+                  Boolean(selection.snapshotId) &&
+                  catalogQuery.isSuccess && (
+                    <div className="text-xs text-slate-500">{tables.length} tables discovered</div>
+                  )}
+              </div>
+            </div>
+
+            {showTriggerError && triggerDiscovery.error && (
+              <div
+                role="alert"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2 text-xs text-rose-800"
+              >
+                <span className="min-w-0 wrap-break-word">
+                  <strong className="font-semibold">Unable to refresh source schema:</strong>{' '}
+                  {errorMessage(triggerDiscovery.error)}
                 </span>
-              )}
-            </div>
+                {canRefreshSchema && (
+                  <ActionButton
+                    tone="outlined-danger"
+                    pending={triggerDiscovery.isPending}
+                    pendingLabel="Retrying…"
+                    onClick={handleRefreshSchema}
+                    icon={<RefreshCw className="h-3 w-3" aria-hidden="true" />}
+                    className="rounded-full px-2.5 py-1 text-xs font-semibold whitespace-nowrap shrink-0"
+                  >
+                    Retry Scan
+                  </ActionButton>
+                )}
+              </div>
+            )}
 
-            <div className="flex min-w-0 max-w-full flex-wrap items-center gap-3">
-              {tabList}
+            {showCancelError && cancelDiscovery.error && (
+              <div
+                role="alert"
+                className="rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2 text-xs text-rose-800"
+              >
+                {errorMessage(cancelDiscovery.error)}
+              </div>
+            )}
 
-              {activeView === 'tree' && Boolean(selection.snapshotId) && catalogQuery.isSuccess && (
-                <div className="text-xs text-slate-500">{tables.length} tables discovered</div>
-              )}
-            </div>
+            {showDiscoveryQueryError && discoveryJobsQuery.error ? (
+              <div
+                role="alert"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2 text-xs text-rose-800"
+              >
+                <span className="min-w-0 wrap-break-word">
+                  <strong className="font-semibold">Unable to check discovery scan status:</strong>{' '}
+                  {errorMessage(discoveryJobsQuery.error)}
+                </span>
+                <ActionButton
+                  tone="outlined-danger"
+                  pending={discoveryJobsQuery.isFetching}
+                  pendingLabel="Retrying…"
+                  onClick={() => void discoveryJobsQuery.refetch()}
+                  icon={<RefreshCw className="h-3 w-3" aria-hidden="true" />}
+                  className="rounded-full px-2.5 py-1 text-xs font-semibold whitespace-nowrap shrink-0"
+                >
+                  Retry
+                </ActionButton>
+              </div>
+            ) : (
+              shouldShowStatusStrip &&
+              latestJob && (
+                <CatalogDiscoveryStatusStrip
+                  job={latestJob}
+                  nowMs={liveNowMs}
+                  pendingTimedOut={pendingTimedOut}
+                  canManageConnections={canManageConnections}
+                  isTriggering={triggerDiscovery.isPending}
+                  isCancelling={cancelDiscovery.isPending}
+                  onRetry={handleRefreshSchema}
+                  onCancel={handleCancelScan}
+                  refreshButtonRef={refreshButtonRef}
+                />
+              )
+            )}
           </div>
         )}
         renderPanel={(tabId) =>
@@ -295,6 +910,8 @@ export function CatalogExplorerScreen({
               onOpenPolicy={onOpenPolicy}
               emptyContext={emptyContext}
               onGoToConnections={handleGoToConnections}
+              onRefreshSchema={canRefreshSchema ? handleRefreshSchema : undefined}
+              isRefreshingSchema={isActiveJob || triggerDiscovery.isPending}
             />
           ) : (
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">

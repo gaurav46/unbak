@@ -465,4 +465,83 @@ describe('RulePackEditorDrawer', () => {
     expect(deletedBanner).toHaveTextContent(/this pack was deleted since you opened it/i);
     expect(within(deletedBanner).queryByRole('button', { name: /reload latest/i })).toBeNull();
   });
+
+  it('renders Save & Re-scan only when canRescan and onSubmitAndRescan are provided and validates before submitting', async () => {
+    const user = userEvent.setup();
+    const onSubmit = vi.fn();
+    const onSubmitAndRescan = vi.fn();
+    const initialPack = makeRulePack();
+
+    const { rerender } = render(
+      <RulePackEditorDrawer
+        open
+        mode="edit"
+        initialPack={initialPack}
+        saving={false}
+        serverError={null}
+        onClose={() => {}}
+        onSubmit={onSubmit}
+        canRescan={false}
+        onSubmitAndRescan={onSubmitAndRescan}
+      />,
+    );
+
+    expect(screen.queryByRole('button', { name: /save & re-scan/i })).not.toBeInTheDocument();
+
+    rerender(
+      <RulePackEditorDrawer
+        open
+        mode="edit"
+        initialPack={initialPack}
+        saving={false}
+        serverError={null}
+        onClose={() => {}}
+        onSubmit={onSubmit}
+        canRescan
+        onSubmitAndRescan={onSubmitAndRescan}
+      />,
+    );
+
+    const saveAndRescanBtn = screen.getByRole('button', { name: /save & re-scan/i });
+    expect(saveAndRescanBtn).toBeEnabled();
+
+    // Invalid regex blocks onSubmitAndRescan just like standard submit.
+    const patternInput = screen.getByLabelText(/regex pattern/i);
+    await user.clear(patternInput);
+    await user.type(patternInput, '[[broken');
+    await user.click(saveAndRescanBtn);
+    expect(onSubmitAndRescan).not.toHaveBeenCalled();
+    expect(screen.getByText(/invalid regular expression/i)).toBeInTheDocument();
+
+    // Fix regex and click Save & Re-scan.
+    await user.clear(patternInput);
+    await user.type(patternInput, '(?:^|_)mrn(?:$|_)');
+    await user.click(saveAndRescanBtn);
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(onSubmitAndRescan).toHaveBeenCalledTimes(1);
+    expect(onSubmitAndRescan).toHaveBeenCalledWith(
+      expect.objectContaining({
+        name: 'clinical-custom-ids',
+        rules: [expect.objectContaining({ name_pattern: '(?:^|_)mrn(?:$|_)' })],
+      }),
+    );
+
+    // While saving, all footer actions are disabled.
+    rerender(
+      <RulePackEditorDrawer
+        open
+        mode="edit"
+        initialPack={initialPack}
+        saving
+        serverError={null}
+        onClose={() => {}}
+        onSubmit={onSubmit}
+        canRescan
+        onSubmitAndRescan={onSubmitAndRescan}
+      />,
+    );
+    expect(screen.getByRole('button', { name: /^cancel$/i })).toBeDisabled();
+    expect(screen.getByRole('button', { name: /save rule pack/i })).toBeDisabled();
+    expect(screen.getByRole('button', { name: /saving…/i })).toBeDisabled();
+  });
 });

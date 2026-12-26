@@ -77,22 +77,17 @@ import { formatTimestamp } from '../../lib/format';
 import { InviteUserForm, PendingInvitationsCard, type FreshInviteLink } from './InvitationsSection';
 import {
   ConcurrentUpdateBanner,
-  DELEGABLE_APPROVER_PERMISSIONS,
-  HIGH_RISK_PERMISSIONS,
   HighRiskConfirmationBanner,
   InlineErrorAlert,
   KpiCard,
   PendingOverridePrompt,
   PermissionOverridesEditor,
-  canApplyOverrideDraft,
-  computeLocalEffectivePermissions,
   groupPermissions,
-  hasFullAdminPermissions,
   isDelegatedApproverRole,
   missingGrantablePermissions,
-  usePermissionOverrideDraft,
   type FeedbackMessage,
 } from './shared';
+import { SEPARATION_OF_DUTIES_NOTE, useUserAccessRbacState } from './useUserAccessRbacState';
 
 interface UserBaseline {
   display_name: string;
@@ -193,8 +188,10 @@ export function UsersTab({
   const [showInviteForm, setShowInviteForm] = useState(false);
   const [freshLinksById, setFreshLinksById] = useState<Record<string, string>>({});
   const [latestFreshLink, setLatestFreshLink] = useState<FreshInviteLink | null>(null);
-  const [resendingInviteId, setResendingInviteId] = useState<string | null>(null);
-  const [revokingInviteId, setRevokingInviteId] = useState<string | null>(null);
+  const [resendingInviteIds, setResendingInviteIds] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const [revokingInviteIds, setRevokingInviteIds] = useState<ReadonlySet<string>>(() => new Set());
   const [editingUserId, setEditingUserId] = useState<string | null>(null);
   const [isEditingDirty, setIsEditingDirty] = useState(false);
   const [lastEditingUser, setLastEditingUser] = useState<UserProfile | null>(null);
@@ -404,7 +401,7 @@ export function UsersTab({
 
   const handleResendInvitation = async (inv: UserInvitation) => {
     setFeedback(null);
-    setResendingInviteId(inv.id);
+    setResendingInviteIds((prev) => new Set(prev).add(inv.id));
     try {
       const res = await resendInvitation.mutateAsync(inv.id);
       setFreshLinksById((prev) => ({ ...prev, [res.invitation.id]: res.invite_path }));
@@ -427,13 +424,18 @@ export function UsersTab({
     } catch (err) {
       setFeedback({ kind: 'err', text: errorMessage(err, 'Failed to resend invitation.') });
     } finally {
-      setResendingInviteId(null);
+      setResendingInviteIds((prev) => {
+        if (!prev.has(inv.id)) return prev;
+        const next = new Set(prev);
+        next.delete(inv.id);
+        return next;
+      });
     }
   };
 
   const handleRevokeInvitation = async (inv: UserInvitation) => {
     setFeedback(null);
-    setRevokingInviteId(inv.id);
+    setRevokingInviteIds((prev) => new Set(prev).add(inv.id));
     try {
       await revokeInvitation.mutateAsync(inv.id);
       setFreshLinksById((prev) => {
@@ -451,7 +453,12 @@ export function UsersTab({
     } catch (err) {
       setFeedback({ kind: 'err', text: errorMessage(err, 'Failed to revoke invitation.') });
     } finally {
-      setRevokingInviteId(null);
+      setRevokingInviteIds((prev) => {
+        if (!prev.has(inv.id)) return prev;
+        const next = new Set(prev);
+        next.delete(inv.id);
+        return next;
+      });
     }
   };
 
@@ -584,201 +591,218 @@ export function UsersTab({
 
         <InlineDisclosure open={showCreateForm} onOpenChange={setShowCreateForm}>
           {({ open, triggerProps, panelProps, toggle }) => (
-            <>
-              <div>
-                {/* Filter & Actions Bar */}
-                <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white p-4">
-                  <div className="flex flex-wrap items-center gap-2 flex-1 min-w-0">
-                    <TextInput
-                      ref={searchInputRef}
-                      type="search"
-                      aria-label="Search users"
-                      placeholder="Search username, name, email, or role…"
-                      value={search}
-                      onChange={(e) => handleSearchChange(e.target.value)}
-                      className="w-full sm:w-64 rounded-lg px-3 py-2 text-sm"
-                    />
-                    <Select
-                      aria-label="Filter by status"
-                      value={statusFilter}
-                      onChange={(e) =>
-                        handleStatusFilterChange(e.target.value as 'all' | 'active' | 'inactive')
-                      }
-                      className="rounded-lg px-3 py-2 text-sm"
-                    >
-                      <option value="all">All statuses</option>
-                      <option value="active">Active only</option>
-                      <option value="inactive">Inactive only</option>
-                    </Select>
-                    <Select
-                      aria-label="Filter by role"
-                      value={effectiveRoleFilter}
-                      disabled={Boolean(rolesQuery.error || rolesQuery.isLoading)}
-                      title={
-                        rolesQuery.error
-                          ? 'Role filter is unavailable while roles fail to load'
-                          : rolesQuery.isLoading
-                            ? 'Loading roles…'
-                            : undefined
-                      }
-                      onChange={(e) => handleRoleFilterChange(e.target.value)}
-                      className="rounded-lg px-3 py-2 text-sm disabled:cursor-not-allowed disabled:opacity-60"
-                    >
-                      <option value="all">
-                        {rolesQuery.error
-                          ? 'Roles unavailable'
-                          : rolesQuery.isLoading
-                            ? 'Loading roles…'
-                            : 'All roles'}
-                      </option>
-                      {!rolesQuery.error &&
-                        !rolesQuery.isLoading &&
-                        roles.map((r) => (
-                          <option key={r.id} value={r.name}>
-                            {r.display_name}
-                          </option>
-                        ))}
-                    </Select>
-                    {rolesQuery.error && (
-                      <div
-                        data-testid="role-filter-error-controls"
-                        className="inline-flex flex-wrap items-center gap-2 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-xs text-rose-900"
-                      >
-                        <AlertCircle
-                          className="h-3.5 w-3.5 text-rose-700 shrink-0"
-                          aria-hidden="true"
+            <InlineDisclosure open={showInviteForm} onOpenChange={setShowInviteForm}>
+              {({
+                open: inviteOpen,
+                triggerProps: inviteTriggerProps,
+                panelProps: invitePanelProps,
+                toggle: toggleInvite,
+              }) => (
+                <>
+                  <div>
+                    {/* Filter & Actions Bar */}
+                    <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white p-4">
+                      <div className="flex flex-wrap items-center gap-2 flex-1 min-w-0">
+                        <TextInput
+                          ref={searchInputRef}
+                          type="search"
+                          aria-label="Search users"
+                          placeholder="Search username, name, email, or role…"
+                          value={search}
+                          onChange={(e) => handleSearchChange(e.target.value)}
+                          className="w-full sm:w-64 rounded-lg px-3 py-2 text-sm"
                         />
-                        <span className="font-medium">
-                          {hasPausedRoleFilter ? 'Role filter paused' : 'Roles unavailable'}
-                        </span>
-                        <div className="inline-flex items-center gap-1.5">
-                          <OutlinedButton
-                            tone="danger"
-                            disabled={rolesQuery.isFetching}
-                            onClick={() => void rolesQuery.refetch()}
-                            className="min-h-7 rounded-full bg-white! px-2.5 py-0.5 text-xs font-medium"
+                        <Select
+                          aria-label="Filter by status"
+                          value={statusFilter}
+                          onChange={(e) =>
+                            handleStatusFilterChange(
+                              e.target.value as 'all' | 'active' | 'inactive',
+                            )
+                          }
+                          className="rounded-lg px-3 py-2 text-sm"
+                        >
+                          <option value="all">All statuses</option>
+                          <option value="active">Active only</option>
+                          <option value="inactive">Inactive only</option>
+                        </Select>
+                        <Select
+                          aria-label="Filter by role"
+                          value={effectiveRoleFilter}
+                          disabled={Boolean(rolesQuery.error || rolesQuery.isLoading)}
+                          title={
+                            rolesQuery.error
+                              ? 'Role filter is unavailable while roles fail to load'
+                              : rolesQuery.isLoading
+                                ? 'Loading roles…'
+                                : undefined
+                          }
+                          onChange={(e) => handleRoleFilterChange(e.target.value)}
+                          className="rounded-lg px-3 py-2 text-sm disabled:cursor-not-allowed disabled:opacity-60"
+                        >
+                          <option value="all">
+                            {rolesQuery.error
+                              ? 'Roles unavailable'
+                              : rolesQuery.isLoading
+                                ? 'Loading roles…'
+                                : 'All roles'}
+                          </option>
+                          {!rolesQuery.error &&
+                            !rolesQuery.isLoading &&
+                            roles.map((r) => (
+                              <option key={r.id} value={r.name}>
+                                {r.display_name}
+                              </option>
+                            ))}
+                        </Select>
+                        {rolesQuery.error && (
+                          <div
+                            data-testid="role-filter-error-controls"
+                            className="inline-flex flex-wrap items-center gap-2 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-xs text-rose-900"
                           >
-                            {rolesQuery.isFetching ? 'Retrying…' : 'Retry'}
-                          </OutlinedButton>
-                          {hasPausedRoleFilter && (
-                            <OutlinedButton
-                              tone="neutral"
-                              onClick={handleClearPausedRoleFilter}
-                              className="min-h-7 rounded-full bg-white! px-2.5 py-0.5 text-xs font-medium"
-                            >
-                              Clear filter
-                            </OutlinedButton>
-                          )}
-                        </div>
+                            <AlertCircle
+                              className="h-3.5 w-3.5 text-rose-700 shrink-0"
+                              aria-hidden="true"
+                            />
+                            <span className="font-medium">
+                              {hasPausedRoleFilter ? 'Role filter paused' : 'Roles unavailable'}
+                            </span>
+                            <div className="inline-flex items-center gap-1.5">
+                              <OutlinedButton
+                                tone="danger"
+                                disabled={rolesQuery.isFetching}
+                                onClick={() => void rolesQuery.refetch()}
+                                className="min-h-7 rounded-full bg-white! px-2.5 py-0.5 text-xs font-medium"
+                              >
+                                {rolesQuery.isFetching ? 'Retrying…' : 'Retry'}
+                              </OutlinedButton>
+                              {hasPausedRoleFilter && (
+                                <OutlinedButton
+                                  tone="neutral"
+                                  onClick={handleClearPausedRoleFilter}
+                                  className="min-h-7 rounded-full bg-white! px-2.5 py-0.5 text-xs font-medium"
+                                >
+                                  Clear filter
+                                </OutlinedButton>
+                              )}
+                            </div>
+                          </div>
+                        )}
                       </div>
-                    )}
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        <OutlinedButton
+                          {...triggerProps}
+                          onClick={() => {
+                            setShowInviteForm(false);
+                            toggle();
+                            setFeedback(null);
+                          }}
+                          className="inline-flex min-h-10 items-center gap-1.5 rounded-full px-4 py-2 text-sm font-semibold"
+                        >
+                          <UserPlus className="h-4 w-4" aria-hidden="true" />
+                          <span>{open ? 'Close form' : 'Create manually'}</span>
+                        </OutlinedButton>
+                        <ActionButton
+                          {...inviteTriggerProps}
+                          type="button"
+                          tone="primary"
+                          icon={<Mail className="h-4 w-4" aria-hidden="true" />}
+                          onClick={() => {
+                            setShowCreateForm(false);
+                            toggleInvite();
+                            setFeedback(null);
+                          }}
+                          className="min-h-10 rounded-full px-4 py-2 text-sm font-semibold"
+                        >
+                          {inviteOpen ? 'Close invite' : 'Invite user'}
+                        </ActionButton>
+                      </div>
+                    </div>
+
+                    <LiveStatusRegion
+                      message={feedback?.text ?? null}
+                      tone={feedback?.kind === 'err' ? 'error' : 'success'}
+                      onDismiss={() => setFeedback(null)}
+                      statusRef={feedbackRef}
+                      testId="users-status-region"
+                      alertTestId="users-alert-region"
+                      className="mt-4"
+                    />
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-2">
-                    <OutlinedButton
-                      {...triggerProps}
-                      onClick={() => {
-                        setShowInviteForm(false);
-                        toggle();
-                        setFeedback(null);
-                      }}
-                      className="inline-flex min-h-10 items-center gap-1.5 rounded-full px-4 py-2 text-sm font-semibold"
-                    >
-                      <UserPlus className="h-4 w-4" aria-hidden="true" />
-                      <span>{open ? 'Close form' : 'Create manually'}</span>
-                    </OutlinedButton>
-                    <ActionButton
-                      type="button"
-                      tone="primary"
-                      aria-expanded={showInviteForm}
-                      icon={<Mail className="h-4 w-4" aria-hidden="true" />}
-                      onClick={() => {
-                        setShowCreateForm(false);
-                        setShowInviteForm((prev) => !prev);
-                        setFeedback(null);
-                      }}
-                      className="min-h-10 rounded-full px-4 py-2 text-sm font-semibold"
-                    >
-                      {showInviteForm ? 'Close invite' : 'Invite user'}
-                    </ActionButton>
-                  </div>
-                </div>
+                  {inviteOpen && (
+                    <div {...invitePanelProps}>
+                      <InviteUserForm
+                        roles={roles}
+                        rolesError={rolesQuery.error}
+                        rolesLoading={rolesQuery.isLoading}
+                        rolesFetching={rolesQuery.isFetching}
+                        onRetryRoles={() => void rolesQuery.refetch()}
+                        permissions={permissions}
+                        callerPermissions={callerPermissions}
+                        smtpConfigured={smtpConfigured}
+                        pending={createInvitation.isPending}
+                        onSubmit={async (payload) => {
+                          const res = await createInvitation.mutateAsync(payload);
+                          setShowInviteForm(false);
+                          setFreshLinksById((prev) => ({
+                            ...prev,
+                            [res.invitation.id]: res.invite_path,
+                          }));
+                          setLatestFreshLink({
+                            invitationId: res.invitation.id,
+                            email: res.invitation.email,
+                            displayName: res.invitation.display_name,
+                            deliveryStatus: res.invitation.delivery_status,
+                            deliveryError: res.invitation.delivery_error ?? null,
+                            invitePath: res.invite_path,
+                          });
+                          shouldFocusFeedbackRef.current = true;
+                          setFeedback({
+                            kind: 'ok',
+                            text:
+                              res.invitation.delivery_status === 'email_sent'
+                                ? `Sent invitation email to ${res.invitation.email}.`
+                                : `Created one-time activation link for ${res.invitation.email}.`,
+                          });
+                        }}
+                        onCancel={() => setShowInviteForm(false)}
+                      />
+                    </div>
+                  )}
 
-                <LiveStatusRegion
-                  message={feedback?.text ?? null}
-                  tone={feedback?.kind === 'err' ? 'error' : 'success'}
-                  onDismiss={() => setFeedback(null)}
-                  statusRef={feedbackRef}
-                  testId="users-status-region"
-                  alertTestId="users-alert-region"
-                  className="mt-4"
-                />
-              </div>
-
-              {showInviteForm && (
-                <InviteUserForm
-                  roles={roles}
-                  permissions={permissions}
-                  callerPermissions={callerPermissions}
-                  smtpConfigured={smtpConfigured}
-                  pending={createInvitation.isPending}
-                  onSubmit={async (payload) => {
-                    const res = await createInvitation.mutateAsync(payload);
-                    setShowInviteForm(false);
-                    setFreshLinksById((prev) => ({
-                      ...prev,
-                      [res.invitation.id]: res.invite_path,
-                    }));
-                    setLatestFreshLink({
-                      invitationId: res.invitation.id,
-                      email: res.invitation.email,
-                      displayName: res.invitation.display_name,
-                      deliveryStatus: res.invitation.delivery_status,
-                      deliveryError: res.invitation.delivery_error ?? null,
-                      invitePath: res.invite_path,
-                    });
-                    shouldFocusFeedbackRef.current = true;
-                    setFeedback({
-                      kind: 'ok',
-                      text:
-                        res.invitation.delivery_status === 'email_sent'
-                          ? `Sent invitation email to ${res.invitation.email}.`
-                          : `Created one-time activation link for ${res.invitation.email}.`,
-                    });
-                  }}
-                  onCancel={() => setShowInviteForm(false)}
-                />
+                  {open && (
+                    <div {...panelProps}>
+                      <CreateUserForm
+                        roles={roles}
+                        rolesError={rolesQuery.error}
+                        rolesLoading={rolesQuery.isLoading}
+                        rolesFetching={rolesQuery.isFetching}
+                        onRetryRoles={() => void rolesQuery.refetch()}
+                        permissions={permissions}
+                        callerPermissions={callerPermissions}
+                        pqcKeys={pqcKeys}
+                        pqcKeysError={pqcKeysQuery.error}
+                        pqcKeysLoading={pqcKeysQuery.isLoading}
+                        pqcKeysFetching={pqcKeysQuery.isFetching}
+                        onRetryPqcKeys={() => void pqcKeysQuery.refetch()}
+                        pending={createUser.isPending}
+                        onSubmit={async (payload) => {
+                          const created = await createUser.mutateAsync(payload);
+                          setShowCreateForm(false);
+                          setFeedback({
+                            kind: 'ok',
+                            text: `Created user ${created.username}.`,
+                          });
+                        }}
+                        onCancel={() => setShowCreateForm(false)}
+                      />
+                    </div>
+                  )}
+                </>
               )}
-
-              {open && (
-                <div {...panelProps}>
-                  <CreateUserForm
-                    roles={roles}
-                    rolesError={rolesQuery.error}
-                    rolesLoading={rolesQuery.isLoading}
-                    rolesFetching={rolesQuery.isFetching}
-                    onRetryRoles={() => void rolesQuery.refetch()}
-                    permissions={permissions}
-                    callerPermissions={callerPermissions}
-                    pqcKeys={pqcKeys}
-                    pqcKeysError={pqcKeysQuery.error}
-                    pqcKeysLoading={pqcKeysQuery.isLoading}
-                    pqcKeysFetching={pqcKeysQuery.isFetching}
-                    onRetryPqcKeys={() => void pqcKeysQuery.refetch()}
-                    pending={createUser.isPending}
-                    onSubmit={async (payload) => {
-                      const created = await createUser.mutateAsync(payload);
-                      setShowCreateForm(false);
-                      setFeedback({
-                        kind: 'ok',
-                        text: `Created user ${created.username}.`,
-                      });
-                    }}
-                    onCancel={() => setShowCreateForm(false)}
-                  />
-                </div>
-              )}
-            </>
+            </InlineDisclosure>
           )}
         </InlineDisclosure>
 
@@ -788,10 +812,11 @@ export function UsersTab({
           freshLinksById={freshLinksById}
           latestFreshLink={latestFreshLink}
           onDismissFreshLink={() => setLatestFreshLink(null)}
-          resendingId={resendingInviteId}
-          revokingId={revokingInviteId}
+          resendingIds={resendingInviteIds}
+          revokingIds={revokingInviteIds}
           onResend={handleResendInvitation}
           onRevoke={handleRevokeInvitation}
+          fallbackFocusRef={feedbackRef}
         />
 
         {/* Users List */}
@@ -1409,11 +1434,6 @@ function CreateUserForm({
   const [displayName, setDisplayName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
-  const [selectedRoles, setSelectedRoles] = useState<string[]>(['viewer']);
-  const [overrides, setOverrides] = useState<PermissionOverride[]>([]);
-  const overrideDraft = usePermissionOverrideDraft('grant');
-  const [showPendingOverridePrompt, setShowPendingOverridePrompt] = useState(false);
-  const [highRiskConfirmed, setHighRiskConfirmed] = useState(false);
   const [fieldErrors, setFieldErrors] = useState<{
     username?: string;
     displayName?: string;
@@ -1426,54 +1446,27 @@ function CreateUserForm({
   const webCryptoAvailable = isWebCryptoAvailable();
   const rolesUnavailable = Boolean(rolesError || rolesLoading);
 
-  const canApplyDraft = canApplyOverrideDraft(
-    callerPermissions,
-    overrideDraft.permission,
-    overrideDraft.effect,
-    false,
-  );
-
-  const effectiveMap = useMemo(
-    () => computeLocalEffectivePermissions(selectedRoles, overrides, roles),
-    [selectedRoles, overrides, roles],
-  );
-  const grantedHighRisk = useMemo(
-    () =>
-      [...effectiveMap.entries()]
-        .filter(([perm, src]) => src !== 'deny' && HIGH_RISK_PERMISSIONS.has(perm))
-        .map(([perm]) => perm),
-    [effectiveMap],
-  );
-  const includesDelegatedApprover = useMemo(
-    () =>
-      hasFullAdminPermissions(callerPermissions) &&
-      [...effectiveMap.entries()].some(
-        ([perm, src]) =>
-          src !== 'deny' &&
-          DELEGABLE_APPROVER_PERMISSIONS.has(perm) &&
-          !callerPermissions.includes(perm),
-      ),
-    [callerPermissions, effectiveMap],
-  );
-
-  const toggleRole = (roleName: string) => {
+  const clearRoleError = useCallback(() => {
     setFieldErrors((prev) => (prev.roles ? { ...prev, roles: undefined } : prev));
-    setSelectedRoles((prev) =>
-      prev.includes(roleName) ? prev.filter((r) => r !== roleName) : [...prev, roleName],
-    );
-  };
+  }, []);
+  const clearHighRiskError = useCallback(() => {
+    setFieldErrors((prev) => (prev.highRisk ? { ...prev, highRisk: undefined } : prev));
+  }, []);
+
+  const rbac = useUserAccessRbacState({
+    initialRoles: ['viewer'],
+    defaultOverrideEffect: 'grant',
+    roles,
+    callerPermissions,
+    rolesUnavailable,
+    onClearRoleError: clearRoleError,
+    onClearHighRiskError: clearHighRiskError,
+  });
 
   const submitCreateUser = async (effectiveOverrides: PermissionOverride[]) => {
     setError(null);
     if (!webCryptoAvailable || rolesUnavailable) return;
-    const nextEffective = computeLocalEffectivePermissions(
-      selectedRoles,
-      effectiveOverrides,
-      roles,
-    );
-    const nextGrantedHighRisk = [...nextEffective.entries()]
-      .filter(([perm, src]) => src !== 'deny' && HIGH_RISK_PERMISSIONS.has(perm))
-      .map(([perm]) => perm);
+    const nextGrantedHighRisk = rbac.evaluateHighRiskForOverrides(effectiveOverrides);
     const nextFieldErrors: {
       username?: string;
       displayName?: string;
@@ -1490,10 +1483,10 @@ function CreateUserForm({
     if (password.length < 8) {
       nextFieldErrors.password = 'Initial password must be at least 8 characters.';
     }
-    if (selectedRoles.length === 0) {
+    if (rbac.selectedRoles.length === 0) {
       nextFieldErrors.roles = 'Select at least one role.';
     }
-    if (nextGrantedHighRisk.length > 0 && !highRiskConfirmed) {
+    if (nextGrantedHighRisk.length > 0 && !rbac.highRiskConfirmed) {
       nextFieldErrors.highRisk =
         'Confirm granting high-risk permissions before creating this user.';
     }
@@ -1537,7 +1530,7 @@ function CreateUserForm({
         display_name: displayName.trim(),
         email: email.trim() ? email.trim().toLowerCase() : undefined,
         pqc_encrypted_password: envelope,
-        roles: selectedRoles,
+        roles: rbac.selectedRoles,
         permission_overrides: effectiveOverrides,
       });
     } catch (err) {
@@ -1545,38 +1538,16 @@ function CreateUserForm({
     }
   };
 
-  const handleSubmit = async (e: SubmitEvent<HTMLFormElement>) => {
+  const handleSubmit = (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
     setError(null);
-    if (overrideDraft.hasPendingDraft) {
-      setShowPendingOverridePrompt(true);
-      return;
-    }
-    setShowPendingOverridePrompt(false);
-    await submitCreateUser(overrides);
-  };
-
-  const handleApplyPendingOverrideAndSave = async () => {
-    if (!canApplyDraft) return;
-    const nextOverrides = [
-      ...overrides.filter((ov) => ov.permission !== overrideDraft.permission),
-      overrideDraft.buildOverride(),
-    ];
-    setOverrides(nextOverrides);
-    overrideDraft.clearDraft();
-    setShowPendingOverridePrompt(false);
-    await submitCreateUser(nextOverrides);
-  };
-
-  const handleClearPendingOverride = () => {
-    overrideDraft.clearDraft();
-    setShowPendingOverridePrompt(false);
+    rbac.guardSubmitWithPendingOverride(submitCreateUser);
   };
 
   return (
     <form
       noValidate
-      onSubmit={(e) => void handleSubmit(e)}
+      onSubmit={handleSubmit}
       aria-label="Create user"
       className="rounded-xl border border-indigo-200 bg-white p-5 space-y-4"
     >
@@ -1710,7 +1681,7 @@ function CreateUserForm({
         ) : (
           <div className="flex flex-wrap gap-2 pt-1">
             {roles.map((r) => {
-              const checked = selectedRoles.includes(r.name);
+              const checked = rbac.selectedRoles.includes(r.name);
               const missing = missingGrantablePermissions(callerPermissions, r.permissions, false);
               const disabled = !checked && missing.length > 0;
               const delegated = isDelegatedApproverRole(r, callerPermissions, false);
@@ -1733,7 +1704,7 @@ function CreateUserForm({
                     <Checkbox
                       checked={checked}
                       disabled={disabled}
-                      onChange={() => toggleRole(r.name)}
+                      onChange={() => rbac.toggleRole(r.name)}
                     />
                     <span>{r.display_name}</span>
                     {!r.built_in && (
@@ -1756,14 +1727,14 @@ function CreateUserForm({
       </fieldset>
 
       <PermissionOverridesEditor
-        overrides={overrides}
+        overrides={rbac.overrides}
         permissions={permissions}
         callerPermissions={callerPermissions}
         isSelf={false}
         defaultEffect="grant"
-        draft={overrideDraft}
-        onChange={setOverrides}
-        onDraftApplied={() => setShowPendingOverridePrompt(false)}
+        draft={rbac.overrideDraft}
+        onChange={rbac.setOverrides}
+        onDraftApplied={rbac.dismissPendingOverridePrompt}
         heading="Optional per-user permission overrides (deny always overrides grant)"
         permissionAriaLabel="Override permission"
         effectAriaLabel="Override effect"
@@ -1773,32 +1744,23 @@ function CreateUserForm({
         removeAriaLabel={(permission) => `Remove override ${permission}`}
       />
 
-      {showPendingOverridePrompt && overrideDraft.hasPendingDraft && (
+      {rbac.showPendingOverridePrompt && rbac.overrideDraft.hasPendingDraft && (
         <PendingOverridePrompt
-          draft={overrideDraft}
-          canApply={canApplyDraft}
+          draft={rbac.overrideDraft}
+          canApply={rbac.canApplyDraft}
           pending={pending}
-          onApplyAndSave={() => void handleApplyPendingOverrideAndSave()}
-          onClearDraft={handleClearPendingOverride}
+          onApplyAndSave={() => void rbac.applyPendingOverrideAndSubmit(submitCreateUser)}
+          onClearDraft={rbac.clearPendingOverride}
         />
       )}
 
       <HighRiskConfirmationBanner
-        permissions={grantedHighRisk}
+        permissions={rbac.grantedHighRisk}
         headingPrefix="High-risk permissions selected"
         confirmationLabel="I confirm granting these high-risk permissions (recorded in the signed audit log)."
-        note={
-          includesDelegatedApprover
-            ? 'Separation of duties enforced: you cannot assign Approver to yourself, and policy authors cannot approve their own versions.'
-            : undefined
-        }
-        confirmed={highRiskConfirmed}
-        onConfirmedChange={(next) => {
-          setHighRiskConfirmed(next);
-          if (next && fieldErrors.highRisk) {
-            setFieldErrors((prev) => ({ ...prev, highRisk: undefined }));
-          }
-        }}
+        note={rbac.includesDelegatedApprover ? SEPARATION_OF_DUTIES_NOTE : undefined}
+        confirmed={rbac.highRiskConfirmed}
+        onConfirmedChange={rbac.setHighRiskConfirmed}
         checkboxId="create-user-high-risk-confirm"
         error={fieldErrors.highRisk}
       />
@@ -1873,13 +1835,6 @@ function EditUserAccessPanel({
   const [baseline, setBaseline] = useState<UserBaseline>(() => snapshotUser(user));
   const [displayName, setDisplayName] = useState(user.display_name);
   const [email, setEmail] = useState(user.email ?? '');
-  const [selectedRoles, setSelectedRoles] = useState<string[]>([...user.roles]);
-  const [overrides, setOverrides] = useState<PermissionOverride[]>(
-    user.permission_overrides.map((ov) => ({ ...ov })),
-  );
-  const overrideDraft = usePermissionOverrideDraft('deny');
-  const [showPendingOverridePrompt, setShowPendingOverridePrompt] = useState(false);
-  const [highRiskConfirmed, setHighRiskConfirmed] = useState(false);
   const [fieldErrors, setFieldErrors] = useState<{
     displayName?: string;
     roles?: string;
@@ -1892,12 +1847,32 @@ function EditUserAccessPanel({
   const announcedDeletedRef = useRef(false);
   const rolesUnavailable = Boolean(rolesError || rolesLoading);
 
+  const clearRoleError = useCallback(() => {
+    setFieldErrors((prev) => (prev.roles ? { ...prev, roles: undefined } : prev));
+  }, []);
+  const clearHighRiskError = useCallback(() => {
+    setFieldErrors((prev) => (prev.highRisk ? { ...prev, highRisk: undefined } : prev));
+  }, []);
+
+  const rbac = useUserAccessRbacState({
+    initialRoles: user.roles,
+    initialOverrides: user.permission_overrides,
+    defaultOverrideEffect: 'deny',
+    roles,
+    callerPermissions,
+    isSelf,
+    rolesUnavailable,
+    existingPermissions: user.permissions,
+    onClearRoleError: clearRoleError,
+    onClearHighRiskError: clearHighRiskError,
+  });
+
   const isDirty =
     displayName !== baseline.display_name ||
     email !== baseline.email ||
-    !sameStringSet(selectedRoles, baseline.roles) ||
-    !sameOverrides(overrides, baseline.permission_overrides) ||
-    overrideDraft.hasPendingDraft;
+    !sameStringSet(rbac.selectedRoles, baseline.roles) ||
+    !sameOverrides(rbac.overrides, baseline.permission_overrides) ||
+    rbac.overrideDraft.hasPendingDraft;
 
   const serverDiffersFromBaseline =
     !deletedByOtherAdmin &&
@@ -1910,52 +1885,11 @@ function EditUserAccessPanel({
     setBaseline(snapshotUser(user));
     setDisplayName(user.display_name);
     setEmail(user.email ?? '');
-    setSelectedRoles([...user.roles]);
-    setOverrides(user.permission_overrides.map((ov) => ({ ...ov })));
-    setHighRiskConfirmed(false);
+    rbac.resetAccessState(user.roles, user.permission_overrides);
     setFieldErrors({});
   }
 
   const hasConflict = isDirty && serverDiffersFromBaseline;
-
-  const canApplyDraft = canApplyOverrideDraft(
-    callerPermissions,
-    overrideDraft.permission,
-    overrideDraft.effect,
-    isSelf,
-  );
-
-  const effectiveMap = useMemo(
-    () =>
-      rolesUnavailable
-        ? new Map<Permission, 'role' | 'grant' | 'deny'>()
-        : computeLocalEffectivePermissions(selectedRoles, overrides, roles),
-    [rolesUnavailable, selectedRoles, overrides, roles],
-  );
-
-  const newlyGrantedHighRisk = useMemo(
-    () =>
-      rolesUnavailable
-        ? []
-        : [...effectiveMap.entries()]
-            .filter(
-              ([perm, src]) =>
-                src !== 'deny' &&
-                HIGH_RISK_PERMISSIONS.has(perm) &&
-                !user.permissions.includes(perm),
-            )
-            .map(([perm]) => perm),
-    [rolesUnavailable, effectiveMap, user.permissions],
-  );
-  const newlyGrantsApprover = useMemo(
-    () =>
-      !isSelf &&
-      hasFullAdminPermissions(callerPermissions) &&
-      newlyGrantedHighRisk.some(
-        (perm) => DELEGABLE_APPROVER_PERMISSIONS.has(perm) && !callerPermissions.includes(perm),
-      ),
-    [isSelf, callerPermissions, newlyGrantedHighRisk],
-  );
 
   const grouped = useMemo(() => groupPermissions(permissions), [permissions]);
 
@@ -1978,18 +1912,15 @@ function EditUserAccessPanel({
     }
   }, [deletedByOtherAdmin, announce, user.display_name]);
 
+  const { resetAccessState } = rbac;
   const reloadLatest = useCallback(() => {
     setBaseline(snapshotUser(user));
     setDisplayName(user.display_name);
     setEmail(user.email ?? '');
-    setSelectedRoles([...user.roles]);
-    setOverrides(user.permission_overrides.map((ov) => ({ ...ov })));
-    overrideDraft.clearDraft();
-    setShowPendingOverridePrompt(false);
-    setHighRiskConfirmed(false);
+    resetAccessState(user.roles, user.permission_overrides);
     setFieldErrors({});
     setError(null);
-  }, [user, overrideDraft]);
+  }, [user, resetAccessState]);
 
   const keepMyEdits = useCallback(() => {
     setBaseline(snapshotUser(user));
@@ -2003,36 +1934,27 @@ function EditUserAccessPanel({
         ? 'Wait for roles to finish loading before saving.'
         : displayName.trim().length === 0
           ? 'Display name is required before saving.'
-          : selectedRoles.length === 0
+          : rbac.selectedRoles.length === 0
             ? 'User must retain at least one role.'
-            : overrideDraft.hasPendingDraft
+            : rbac.overrideDraft.hasPendingDraft
               ? 'Apply or clear the uncommitted permission override before saving.'
-              : newlyGrantedHighRisk.length > 0 && !highRiskConfirmed
+              : rbac.grantedHighRisk.length > 0 && !rbac.highRiskConfirmed
                 ? 'Confirm granting new high-risk permissions before saving.'
                 : undefined;
   const canSave = saveDisabledReason === undefined;
 
+  const { evaluateHighRiskForOverrides } = rbac;
   const validateEditFields = useCallback(
     (effectiveOverrides: PermissionOverride[]): string | null => {
-      const nextEffective = computeLocalEffectivePermissions(
-        selectedRoles,
-        effectiveOverrides,
-        roles,
-      );
-      const nextNewlyGrantedHighRisk = [...nextEffective.entries()]
-        .filter(
-          ([perm, src]) =>
-            src !== 'deny' && HIGH_RISK_PERMISSIONS.has(perm) && !user.permissions.includes(perm),
-        )
-        .map(([perm]) => perm);
+      const nextNewlyGrantedHighRisk = evaluateHighRiskForOverrides(effectiveOverrides);
       const nextFieldErrors: { displayName?: string; roles?: string; highRisk?: string } = {};
       if (!displayName.trim()) {
         nextFieldErrors.displayName = 'Display name is required.';
       }
-      if (selectedRoles.length === 0) {
+      if (rbac.selectedRoles.length === 0) {
         nextFieldErrors.roles = 'User must retain at least one role.';
       }
-      if (nextNewlyGrantedHighRisk.length > 0 && !highRiskConfirmed) {
+      if (nextNewlyGrantedHighRisk.length > 0 && !rbac.highRiskConfirmed) {
         nextFieldErrors.highRisk = 'Confirm granting new high-risk permissions before saving.';
       }
       if (Object.keys(nextFieldErrors).length > 0) {
@@ -2053,7 +1975,13 @@ function EditUserAccessPanel({
       setFieldErrors({});
       return null;
     },
-    [displayName, selectedRoles, roles, user.permissions, user.id, highRiskConfirmed],
+    [
+      displayName,
+      rbac.selectedRoles,
+      evaluateHighRiskForOverrides,
+      user.id,
+      rbac.highRiskConfirmed,
+    ],
   );
 
   const persistUserAccess = useCallback(
@@ -2081,7 +2009,7 @@ function EditUserAccessPanel({
       await onSave({
         display_name: displayName.trim(),
         email: email.trim(),
-        roles: selectedRoles,
+        roles: rbac.selectedRoles,
         permission_overrides: effectiveOverrides,
       });
     },
@@ -2092,7 +2020,7 @@ function EditUserAccessPanel({
       validateEditFields,
       displayName,
       email,
-      selectedRoles,
+      rbac.selectedRoles,
       onSave,
     ],
   );
@@ -2101,13 +2029,13 @@ function EditUserAccessPanel({
     reloadLatest();
   }, [reloadLatest]);
 
-  const saveRef = useRef(() => persistUserAccess(overrides));
+  const saveRef = useRef(() => persistUserAccess(rbac.overrides));
   const discardRef = useRef(discardChanges);
 
   useEffect(() => {
-    saveRef.current = () => persistUserAccess(overrides);
+    saveRef.current = () => persistUserAccess(rbac.overrides);
     discardRef.current = discardChanges;
-  }, [persistUserAccess, overrides, discardChanges]);
+  }, [persistUserAccess, rbac.overrides, discardChanges]);
 
   useEffect(() => {
     if (!onRegisterDirtyGuard) return;
@@ -2140,55 +2068,30 @@ function EditUserAccessPanel({
     saveDisabledReason,
   ]);
 
-  const handleSubmit = async (e: SubmitEvent<HTMLFormElement>) => {
+  const submitEdit = async (effectiveOverrides: PermissionOverride[]) => {
+    if (validateEditFields(effectiveOverrides)) {
+      return;
+    }
+    try {
+      await persistUserAccess(effectiveOverrides);
+    } catch (err) {
+      setError(errorMessage(err, 'Could not save user changes.'));
+    }
+  };
+
+  const handleSubmit = (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
     setError(null);
     if (deletedByOtherAdmin || rolesUnavailable) {
       return;
     }
-    if (overrideDraft.hasPendingDraft) {
-      setShowPendingOverridePrompt(true);
-      return;
-    }
-    setShowPendingOverridePrompt(false);
-    if (validateEditFields(overrides)) {
-      return;
-    }
-    try {
-      await persistUserAccess(overrides);
-    } catch (err) {
-      setError(errorMessage(err, 'Could not save user changes.'));
-    }
-  };
-
-  const handleApplyPendingOverrideAndSave = async () => {
-    if (!canApplyDraft) return;
-    const nextOverrides = [
-      ...overrides.filter((ov) => ov.permission !== overrideDraft.permission),
-      overrideDraft.buildOverride(),
-    ];
-    setOverrides(nextOverrides);
-    overrideDraft.clearDraft();
-    setShowPendingOverridePrompt(false);
-    if (validateEditFields(nextOverrides)) {
-      return;
-    }
-    try {
-      await persistUserAccess(nextOverrides);
-    } catch (err) {
-      setError(errorMessage(err, 'Could not save user changes.'));
-    }
-  };
-
-  const handleClearPendingOverride = () => {
-    overrideDraft.clearDraft();
-    setShowPendingOverridePrompt(false);
+    rbac.guardSubmitWithPendingOverride(submitEdit);
   };
 
   return (
     <form
       noValidate
-      onSubmit={(e) => void handleSubmit(e)}
+      onSubmit={handleSubmit}
       aria-label={`Edit access for ${user.username}`}
       className="border-t border-slate-200 pt-4 space-y-4"
     >
@@ -2312,7 +2215,7 @@ function EditUserAccessPanel({
           ) : (
             <div className="flex flex-wrap gap-1.5 pt-1">
               {roles.map((r) => {
-                const checked = selectedRoles.includes(r.name);
+                const checked = rbac.selectedRoles.includes(r.name);
                 const missing = missingGrantablePermissions(
                   callerPermissions,
                   r.permissions,
@@ -2343,16 +2246,7 @@ function EditUserAccessPanel({
                       <Checkbox
                         checked={checked}
                         disabled={disabled}
-                        onChange={() => {
-                          setFieldErrors((prev) =>
-                            prev.roles ? { ...prev, roles: undefined } : prev,
-                          );
-                          setSelectedRoles((prev) =>
-                            prev.includes(r.name)
-                              ? prev.filter((item) => item !== r.name)
-                              : [...prev, r.name],
-                          );
-                        }}
+                        onChange={() => rbac.toggleRole(r.name)}
                       />
                       <span>{r.display_name}</span>
                     </label>
@@ -2377,15 +2271,15 @@ function EditUserAccessPanel({
       </div>
 
       <PermissionOverridesEditor
-        overrides={overrides}
+        overrides={rbac.overrides}
         permissions={permissions}
         callerPermissions={callerPermissions}
         isSelf={isSelf}
         disabled={deletedByOtherAdmin}
         defaultEffect="deny"
-        draft={overrideDraft}
-        onChange={setOverrides}
-        onDraftApplied={() => setShowPendingOverridePrompt(false)}
+        draft={rbac.overrideDraft}
+        onChange={rbac.setOverrides}
+        onDraftApplied={rbac.dismissPendingOverridePrompt}
         heading="Per-user permission overrides (deny overrides role & grant)"
         permissionAriaLabel="Edit override permission"
         effectAriaLabel="Edit override effect"
@@ -2395,15 +2289,17 @@ function EditUserAccessPanel({
         removeAriaLabel={(permission) => `Remove ${permission} override`}
       />
 
-      {!deletedByOtherAdmin && showPendingOverridePrompt && overrideDraft.hasPendingDraft && (
-        <PendingOverridePrompt
-          draft={overrideDraft}
-          canApply={canApplyDraft}
-          pending={pending}
-          onApplyAndSave={() => void handleApplyPendingOverrideAndSave()}
-          onClearDraft={handleClearPendingOverride}
-        />
-      )}
+      {!deletedByOtherAdmin &&
+        rbac.showPendingOverridePrompt &&
+        rbac.overrideDraft.hasPendingDraft && (
+          <PendingOverridePrompt
+            draft={rbac.overrideDraft}
+            canApply={rbac.canApplyDraft}
+            pending={pending}
+            onApplyAndSave={() => void rbac.applyPendingOverrideAndSubmit(submitEdit)}
+            onClearDraft={rbac.clearPendingOverride}
+          />
+        )}
 
       {/* Live Effective Permissions Inspector */}
       <div
@@ -2413,7 +2309,7 @@ function EditUserAccessPanel({
         <div className="text-xs font-semibold text-slate-700">
           {rolesUnavailable
             ? 'Effective permissions preview'
-            : `Effective permissions preview (${[...effectiveMap.values()].filter((s) => s !== 'deny').length} granted)`}
+            : `Effective permissions preview (${[...rbac.effectiveMap.values()].filter((s) => s !== 'deny').length} granted)`}
         </div>
         {rolesUnavailable ? (
           <p data-testid="effective-permissions-unavailable" className="text-xs text-slate-600">
@@ -2430,7 +2326,7 @@ function EditUserAccessPanel({
                 </div>
                 <ul className="space-y-1">
                   {items.map((item) => {
-                    const source = effectiveMap.get(item.permission);
+                    const source = rbac.effectiveMap.get(item.permission);
                     return (
                       <li
                         key={item.permission}
@@ -2471,22 +2367,13 @@ function EditUserAccessPanel({
       </div>
 
       <HighRiskConfirmationBanner
-        permissions={newlyGrantedHighRisk}
+        permissions={rbac.grantedHighRisk}
         headingPrefix="New high-risk permissions"
         confirmationLabel={`I confirm granting elevated high-risk permissions to ${user.username}.`}
-        note={
-          !isSelf && newlyGrantsApprover
-            ? 'Separation of duties enforced: you cannot assign Approver to yourself, and policy authors cannot approve their own versions.'
-            : undefined
-        }
-        confirmed={highRiskConfirmed}
+        note={rbac.includesDelegatedApprover ? SEPARATION_OF_DUTIES_NOTE : undefined}
+        confirmed={rbac.highRiskConfirmed}
         disabled={deletedByOtherAdmin}
-        onConfirmedChange={(next) => {
-          setHighRiskConfirmed(next);
-          if (next && fieldErrors.highRisk) {
-            setFieldErrors((prev) => ({ ...prev, highRisk: undefined }));
-          }
-        }}
+        onConfirmedChange={rbac.setHighRiskConfirmed}
         checkboxId={`edit-high-risk-confirm-${user.id}`}
         error={fieldErrors.highRisk}
       />

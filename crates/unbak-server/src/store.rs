@@ -50,32 +50,32 @@ use crate::models::{
     DeleteTransformPresetResponse, DeleteUserResponse, DiscoveryJob, DocEntry, DryRunResponse,
     FailDiscoveryJobRequest, FailPartitionOutcome, FailPartitionRequest, FailProbeJobRequest,
     FakeKind, GeneralizeMode, GovernanceReadiness, HeartbeatDiscoveryJobRequest, HeartbeatRequest,
-    InvitationDeliveryStatus, LeaseDiscoveryJobRequest, LeasePartitionRequest,
-    LeaseProbeJobRequest, LeaseWorkRequest, LeasedDiscoveryJob, LeasedProbeJob, LeasedWork,
-    LineageEdge, LoginResponse, LogoutOtherSessionsResponse, LogoutResponse, NotificationChannel,
-    NotificationChannelKind, NotificationDelivery, Permission, PermissionOverride, Pipeline,
-    PipelineHealthStatus, PipelineScheduleStatus, PipelineSyncSummaryResponse, PipelineTag,
-    PipelineTimelineCategory, PipelineTimelineResponse, Policy, PolicyDecisionResponse,
-    PolicyDefinition, PolicyEnvironment, PolicyExport, PolicyVersion, PolicyVersionState,
-    PolicyVersionSummary, PqcChallengeResponse, PqcEncryptedEnvelope, PqcPublicKeysResponse,
-    PreviewSchemaChangesForDraftRequest, PreviewSchemaChangesForDraftResponse, ProbeJob,
-    ProbeJobTargetKind, ProbeJobTargetSpec, ProbeStepResult, PushPartitionLogsRequest,
-    PushPartitionLogsResponse, RecordPostJobResultRequest, ReportProbeProgressRequest,
-    ResolveSchemaChangeRequest, RetryFailedPartitionsRequest, ReviewClassificationRequest,
-    RevokeApiTokenResponse, RevokeSessionResponse, RevokeSessionsResponse, Role, RoleRecord,
-    RotatePqcKeysRequest, RotateSecretRequest, RulePack, Run, RunListResponse, RunLogEntry,
-    RunLogLevel, RunLogsResponse, RunPartition, RunStatus, ScheduledTickOutcome, SchemaChange,
-    SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus, SecretRef,
-    SeedSampleDatasetResponse, SinkPolicyTablesEntry, SinkRecord, SourceSnapshot,
-    StartPostJobRequest, StartRunRequest, TransformParams, TransformPresetRecord,
-    UnmaskSampleRequest, UnmaskSampleResponse, UpdateClassificationRulePackRequest,
-    UpdateConnectionRequest, UpdateNotificationChannelRequest, UpdatePipelineRequest,
-    UpdatePipelineScheduleRequest, UpdatePipelineTagRequest, UpdatePolicyRequest,
-    UpdateRoleRequest, UpdateSecretRequest, UpdateSinkRequest, UpdateTransformPresetRequest,
-    UpdateUserRequest, UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UserInvitation,
-    UserProfile, ValidateInvitationResponse, ValidatePasswordResetResponse, WorkerActivityKind,
-    WorkerFleetSummary, WorkerFleetTransition, WorkerStatus,
-    WorkspacePipelineHealthSummaryResponse, WorkspaceSmtpSettings,
+    ImportPipelineRequest, InvitationDeliveryStatus, LeaseDiscoveryJobRequest,
+    LeasePartitionRequest, LeaseProbeJobRequest, LeaseWorkRequest, LeasedDiscoveryJob,
+    LeasedProbeJob, LeasedWork, LineageEdge, LoginResponse, LogoutOtherSessionsResponse,
+    LogoutResponse, NotificationChannel, NotificationChannelKind, NotificationDelivery, Permission,
+    PermissionOverride, Pipeline, PipelineExport, PipelineHealthStatus, PipelineScheduleStatus,
+    PipelineSyncSummaryResponse, PipelineTag, PipelineTimelineCategory, PipelineTimelineResponse,
+    Policy, PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment, PolicyExport,
+    PolicyVersion, PolicyVersionState, PolicyVersionSummary, PqcChallengeResponse,
+    PqcEncryptedEnvelope, PqcPublicKeysResponse, PreviewSchemaChangesForDraftRequest,
+    PreviewSchemaChangesForDraftResponse, ProbeJob, ProbeJobTargetKind, ProbeJobTargetSpec,
+    ProbeStepResult, PushPartitionLogsRequest, PushPartitionLogsResponse,
+    RecordPostJobResultRequest, ReportProbeProgressRequest, ResolveSchemaChangeRequest,
+    RetryFailedPartitionsRequest, ReviewClassificationRequest, RevokeApiTokenResponse,
+    RevokeSessionResponse, RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest,
+    RotateSecretRequest, RulePack, Run, RunListResponse, RunLogEntry, RunLogLevel, RunLogsResponse,
+    RunPartition, RunStatus, ScheduledTickOutcome, SchemaChange, SchemaChangeKind,
+    SchemaChangeSeverity, SchemaChangeStatus, SecretRef, SeedSampleDatasetResponse,
+    SinkPolicyTablesEntry, SinkRecord, SourceSnapshot, StartPostJobRequest, StartRunRequest,
+    TransformParams, TransformPresetRecord, UnmaskSampleRequest, UnmaskSampleResponse,
+    UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
+    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePipelineTagRequest,
+    UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest, UpdateSinkRequest,
+    UpdateTransformPresetRequest, UpdateUserRequest, UpdateWorkspaceSmtpSettingsRequest,
+    UpsertDocRequest, UserInvitation, UserProfile, ValidateInvitationResponse,
+    ValidatePasswordResetResponse, WorkerActivityKind, WorkerFleetSummary, WorkerFleetTransition,
+    WorkerStatus, WorkspacePipelineHealthSummaryResponse, WorkspaceSmtpSettings,
 };
 use crate::notifications::ResolvedEventScope;
 
@@ -2689,6 +2689,17 @@ pub trait MetadataStore: Send + Sync {
         req: UpdatePipelineRequest,
     ) -> Result<Pipeline>;
 
+    /// Export a pipeline's portable configuration as a versioned JSON bundle.
+    async fn export_pipeline(&self, pipeline_id: Uuid) -> Result<PipelineExport>;
+
+    /// Import a versioned pipeline JSON bundle to create or update a pipeline atomically
+    /// and append an audit entry.
+    async fn import_pipeline(
+        &self,
+        actor: &AuthUser,
+        req: ImportPipelineRequest,
+    ) -> Result<Pipeline>;
+
     /// Delete an idle pipeline while preserving historical runs, compliance reports, and lineage.
     async fn delete_pipeline(
         &self,
@@ -3235,6 +3246,9 @@ pub trait MetadataStore: Send + Sync {
     /// List all built-in and custom RBAC roles with assigned permissions and user counts.
     async fn list_roles(&self) -> Result<Vec<RoleRecord>>;
 
+    /// List the IDs of all users currently assigned to the given RBAC role name.
+    async fn list_user_ids_for_role(&self, role_name: &str) -> Result<Vec<Uuid>>;
+
     /// Create a custom RBAC role with granular permissions.
     ///
     /// # Security invariants
@@ -3457,8 +3471,9 @@ pub fn has_full_admin_permissions(permissions: &[Permission]) -> bool {
 /// Returns `true` when `action` is forbidden for `label` in `lower-env`.
 ///
 /// Mirrors `unbak_policy::PolicyCompiler`'s lower-env guardrails:
-/// - `phi.direct` and `free_text_possible_phi` forbid `keep`, `cast`, and `generalize`.
-/// - `secret` forbids `keep`, `cast`, `redact`, and `generalize`.
+/// - `phi.direct` and `free_text_possible_phi` forbid `keep`, `cast`, `generalize`,
+///   `categorical`, and `noise`.
+/// - `secret` forbids `keep`, `cast`, `redact`, `generalize`, `categorical`, and `noise`.
 pub(crate) const fn is_lower_env_action_forbidden(
     label: ClassificationLabel,
     action: ColumnAction,
@@ -3470,6 +3485,7 @@ pub(crate) const fn is_lower_env_action_forbidden(
                 | ColumnAction::Cast
                 | ColumnAction::Generalize
                 | ColumnAction::Categorical
+                | ColumnAction::Noise
         ),
         ClassificationLabel::Secret => matches!(
             action,
@@ -3478,6 +3494,7 @@ pub(crate) const fn is_lower_env_action_forbidden(
                 | ColumnAction::Redact
                 | ColumnAction::Generalize
                 | ColumnAction::Categorical
+                | ColumnAction::Noise
         ),
         ClassificationLabel::PhiQuasi
         | ClassificationLabel::Pii
@@ -3488,7 +3505,7 @@ pub(crate) const fn is_lower_env_action_forbidden(
 
 /// Canonical ordering of [`ColumnAction`] variants used when computing deterministic
 /// `forbidden_actions` lists for drift preview responses.
-const ALL_COLUMN_ACTIONS: [ColumnAction; 13] = [
+const ALL_COLUMN_ACTIONS: [ColumnAction; 17] = [
     ColumnAction::Keep,
     ColumnAction::Drop,
     ColumnAction::Null,
@@ -3502,6 +3519,10 @@ const ALL_COLUMN_ACTIONS: [ColumnAction; 13] = [
     ColumnAction::XmlMask,
     ColumnAction::CharacterScramble,
     ColumnAction::RegexMask,
+    ColumnAction::Noise,
+    ColumnAction::Constant,
+    ColumnAction::Categorical,
+    ColumnAction::CustomCategorical,
 ];
 
 /// Return the authoritative list of [`ColumnAction`] values forbidden for a column with `label`
@@ -3534,9 +3555,10 @@ pub(crate) fn forbidden_actions_for_column(
 ///   [`ColumnAction::Drop`], or uses [`ColumnAction::Drop`] as an override action.
 /// - `environment == PolicyEnvironment::LowerEnv` and any selected column lacks a classification,
 ///   any `phi.direct` or `free_text_possible_phi` column uses [`ColumnAction::Keep`],
-///   [`ColumnAction::Cast`], or [`ColumnAction::Generalize`], or any `secret` column uses
-///   [`ColumnAction::Keep`], [`ColumnAction::Cast`], [`ColumnAction::Redact`], or
-///   [`ColumnAction::Generalize`] (directly or via `column_overrides`).
+///   [`ColumnAction::Cast`], [`ColumnAction::Generalize`], [`ColumnAction::Categorical`], or
+///   [`ColumnAction::Noise`], or any `secret` column uses [`ColumnAction::Keep`],
+///   [`ColumnAction::Cast`], [`ColumnAction::Redact`], [`ColumnAction::Generalize`],
+///   [`ColumnAction::Categorical`], or [`ColumnAction::Noise`] (directly or via `column_overrides`).
 pub fn validate_policy_definition(
     environment: PolicyEnvironment,
     definition: &PolicyDefinition,
@@ -3808,10 +3830,10 @@ pub(crate) fn validate_policy_definition_with_lookup(
                             override_action,
                             override_spec.transform_params(),
                         ) {
-                            return Err(ServerError::Validation(format!(
-                                "row rule override `{table_key}.{col_name}` `key_name` is only supported for `tokenize`, `fake`, `date_shift`, or `character_scramble` with `consistent: true` (got `{}`)",
-                                override_action.as_str()
-                            )));
+                            return Err(unsupported_key_name_error(
+                                &format!("row rule override `{table_key}.{col_name}`"),
+                                override_action,
+                            ));
                         }
                         if trimmed_key.len() > MAX_TRANSFORM_PRESET_KEY_NAME_LEN {
                             return Err(ServerError::Validation(format!(
@@ -3862,9 +3884,11 @@ pub(crate) fn validate_policy_definition_with_lookup(
         }
         let mut seen_targets: BTreeSet<String> = BTreeSet::new();
         for target in &sub.targets {
-            if !(1..=100).contains(&target.sample_percent) {
+            if !target.sample_percent.is_finite()
+                || !(0.01..=100.0).contains(&target.sample_percent)
+            {
                 return Err(ServerError::Validation(format!(
-                    "subsetting sample_percent must be between 1 and 100 (got {})",
+                    "subsetting sample_percent must be a finite number between 0.01 and 100 (got {})",
                     target.sample_percent
                 )));
             }
@@ -4252,10 +4276,7 @@ pub fn validate_transform_params(
                     sub.action,
                     sub.transform_params.as_deref(),
                 ) {
-                    return Err(ServerError::Validation(format!(
-                        "{sub_desc} `key_name` is only supported for `tokenize`, `fake`, `date_shift`, or `character_scramble` with `consistent: true` (got `{}`)",
-                        sub.action.as_str()
-                    )));
+                    return Err(unsupported_key_name_error(&sub_desc, sub.action));
                 }
                 if key.len() > MAX_TRANSFORM_PRESET_KEY_NAME_LEN {
                     return Err(ServerError::Validation(format!(
@@ -4330,10 +4351,7 @@ pub fn validate_transform_params(
                         group.action,
                         group.transform_params.as_deref(),
                     ) {
-                        return Err(ServerError::Validation(format!(
-                            "{sub_desc} `key_name` is only supported for `tokenize`, `fake`, `date_shift`, or `character_scramble` with `consistent: true` (got `{}`)",
-                            group.action.as_str()
-                        )));
+                        return Err(unsupported_key_name_error(&sub_desc, group.action));
                     }
                     if key.len() > MAX_TRANSFORM_PRESET_KEY_NAME_LEN {
                         return Err(ServerError::Validation(format!(
@@ -4400,7 +4418,7 @@ const fn semi_structured_leaf_action(
         ColumnAction::XmlMask => SemiStructuredLeafAction::XmlMask,
         ColumnAction::CharacterScramble => SemiStructuredLeafAction::CharacterScramble,
         ColumnAction::RegexMask => SemiStructuredLeafAction::RegexMask,
-        ColumnAction::Noise => SemiStructuredLeafAction::Noise { zero_scale: false },
+        ColumnAction::Noise => SemiStructuredLeafAction::Noise,
         ColumnAction::Constant => SemiStructuredLeafAction::Constant,
         ColumnAction::Categorical => SemiStructuredLeafAction::Categorical,
         ColumnAction::CustomCategorical => SemiStructuredLeafAction::CustomCategorical,
@@ -6284,10 +6302,20 @@ pub fn is_builtin_transform_preset_name(name: &str) -> bool {
         .any(|reserved| trimmed.eq_ignore_ascii_case(reserved))
 }
 
+const KEY_NAME_SUPPORTED_ACTIONS_DESC: &str = "`tokenize`, `fake`, `date_shift`, and `character_scramble`, `noise`, `categorical`, or `custom_categorical` with `consistent: true`";
+
+fn unsupported_key_name_error(target_desc: &str, action: ColumnAction) -> ServerError {
+    ServerError::Validation(format!(
+        "{target_desc} `key_name` is only supported for {KEY_NAME_SUPPORTED_ACTIONS_DESC} (got `{}`)",
+        action.as_str()
+    ))
+}
+
 /// Returns `true` when `(action, params)` accepts a logical `key_name` reference.
 ///
-/// In addition to `tokenize`, `fake`, and `date_shift`, `character_scramble` accepts a `key_name`
-/// only when `transform_params.consistent == Some(true)`.
+/// In addition to `tokenize`, `fake`, and `date_shift`, `character_scramble`, `noise`,
+/// `categorical`, and `custom_categorical` accept a `key_name` only when
+/// `transform_params.consistent == Some(true)`.
 #[must_use]
 pub const fn action_supports_key_name_with_params(
     action: ColumnAction,
@@ -6467,10 +6495,7 @@ pub fn validate_custom_transform_preset(
     }
     if let Some(key) = key_name {
         if !action_supports_key_name_with_params(action, transform_params) {
-            return Err(ServerError::Validation(format!(
-                "transform preset `key_name` is only supported for `tokenize`, `fake`, `date_shift`, or `character_scramble` with `consistent: true` (got `{}`)",
-                action.as_str()
-            )));
+            return Err(unsupported_key_name_error("transform preset", action));
         }
         if key.len() > MAX_TRANSFORM_PRESET_KEY_NAME_LEN {
             return Err(ServerError::Validation(format!(
@@ -7111,7 +7136,7 @@ mod tests {
                     targets: vec![crate::models::PolicySubsetTarget {
                         target_schema: "dbo".to_owned(),
                         target_table: "customers".to_owned(),
-                        sample_percent: 10,
+                        sample_percent: 10.0,
                         root_predicate: None,
                     }],
                     seed_ref: "staging-seed".to_owned(),
@@ -7122,11 +7147,29 @@ mod tests {
             };
             assert!(validate_policy_definition(PolicyEnvironment::LowerEnv, &sub_def).is_ok());
 
-            sub_def.subsetting.as_mut().unwrap().targets[0].sample_percent = 0;
-            assert!(validate_policy_definition(PolicyEnvironment::LowerEnv, &sub_def).is_err());
-            sub_def.subsetting.as_mut().unwrap().targets[0].sample_percent = 101;
-            assert!(validate_policy_definition(PolicyEnvironment::LowerEnv, &sub_def).is_err());
-            sub_def.subsetting.as_mut().unwrap().targets[0].sample_percent = 10;
+            for valid in [0.01, 0.25, 0.5, 33.33, 100.0] {
+                sub_def.subsetting.as_mut().unwrap().targets[0].sample_percent = valid;
+                assert!(
+                    validate_policy_definition(PolicyEnvironment::LowerEnv, &sub_def).is_ok(),
+                    "expected {valid} to be valid"
+                );
+            }
+            for invalid in [
+                0.0,
+                0.009,
+                -1.0,
+                100.1,
+                f64::NAN,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+            ] {
+                sub_def.subsetting.as_mut().unwrap().targets[0].sample_percent = invalid;
+                assert!(
+                    validate_policy_definition(PolicyEnvironment::LowerEnv, &sub_def).is_err(),
+                    "expected {invalid} to be rejected"
+                );
+            }
+            sub_def.subsetting.as_mut().unwrap().targets[0].sample_percent = 10.0;
 
             sub_def.subsetting.as_mut().unwrap().seed_ref = "   ".to_owned();
             assert!(validate_policy_definition(PolicyEnvironment::LowerEnv, &sub_def).is_err());
@@ -9632,5 +9675,123 @@ mod tests {
         assert!(err.to_string().contains(&format!(
             "at most {MAX_POLICY_COLUMN_COMMENT_LEN} characters"
         )));
+    }
+
+    #[test]
+    fn key_name_validation_errors_list_all_supported_actions() {
+        let assert_lists_all = |msg: &str| {
+            for expected in [
+                "`tokenize`",
+                "`fake`",
+                "`date_shift`",
+                "`character_scramble`",
+                "`noise`",
+                "`categorical`",
+                "`custom_categorical`",
+                "`consistent: true`",
+            ] {
+                assert!(
+                    msg.contains(expected),
+                    "expected key_name error to mention {expected}, got: {msg}"
+                );
+            }
+        };
+
+        // 1. Transform preset site
+        let preset_err = validate_custom_transform_preset(
+            "bad-key-preset",
+            "test",
+            ColumnAction::Redact,
+            Some("my-key"),
+            None,
+        )
+        .expect_err("redact preset with key_name must fail");
+        assert_lists_all(&preset_err.to_string());
+
+        // 2. Row rule override site
+        let row_override_def = PolicyDefinition {
+            tables: vec![PolicyTableRule {
+                schema_name: "dbo".to_owned(),
+                table_name: "Patients".to_owned(),
+                mode: crate::models::TableMode::DeIdentify,
+                entity_type: None,
+                entity_key_column: None,
+                columns: vec![PolicyColumnRule {
+                    column: "status".to_owned(),
+                    classification: None,
+                    action: ColumnAction::Keep,
+                    entity_type: None,
+                    key_name: None,
+                    transform_params: None,
+                    preset_id: None,
+                    comment: None,
+                }],
+                rows: vec![crate::models::PolicyRowRule {
+                    when: Some("status = 'VIP'".to_owned()),
+                    exclude_when: None,
+                    column_overrides: std::collections::BTreeMap::from([(
+                        "status".to_owned(),
+                        crate::models::RowColumnOverride::Detailed(Box::new(
+                            crate::models::RowColumnOverrideSpec {
+                                action: ColumnAction::Redact,
+                                key_name: Some("my-key".to_owned()),
+                                transform_params: None,
+                                preset_id: None,
+                            },
+                        )),
+                    )]),
+                }],
+            }],
+            subsetting: None,
+        };
+        let row_err =
+            validate_policy_definition(PolicyEnvironment::ProdAnalytics, &row_override_def)
+                .expect_err("row override redact with key_name must fail");
+        assert_lists_all(&row_err.to_string());
+
+        // 3. JSON/XML path rule site
+        let path_rule_params = TransformParams {
+            path_rules: Some(vec![crate::models::PathRuleParam {
+                path: "$.tier".to_owned(),
+                action: ColumnAction::Redact,
+                key_name: Some("my-key".to_owned()),
+                transform_params: None,
+            }]),
+            on_parse_error: Some(unbak_policy::ParseErrorFallback::Null),
+            ..TransformParams::default()
+        };
+        let path_err = validate_transform_params(
+            ColumnAction::JsonMask,
+            &path_rule_params,
+            Some(PolicyEnvironment::ProdAnalytics),
+            None,
+            "column `dbo.Patients.payload`",
+        )
+        .expect_err("path rule redact with key_name must fail");
+        assert_lists_all(&path_err.to_string());
+
+        // 4. Regex capture group site
+        let regex_params = TransformParams {
+            regex_rules: Some(vec![crate::models::RegexRuleParam {
+                pattern: "Tier:([A-Z]+)".to_owned(),
+                groups: vec![crate::models::RegexCaptureGroupParam {
+                    action: ColumnAction::Redact,
+                    key_name: Some("my-key".to_owned()),
+                    transform_params: None,
+                }],
+            }]),
+            replace_all: Some(true),
+            on_no_match: Some(unbak_policy::NoMatchFallback::Null),
+            ..TransformParams::default()
+        };
+        let regex_err = validate_transform_params(
+            ColumnAction::RegexMask,
+            &regex_params,
+            Some(PolicyEnvironment::ProdAnalytics),
+            None,
+            "column `dbo.Patients.note`",
+        )
+        .expect_err("regex group redact with key_name must fail");
+        assert_lists_all(&regex_err.to_string());
     }
 }

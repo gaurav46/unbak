@@ -13,6 +13,7 @@ import { issueMockSession } from '../mocks/handlers';
 import { server } from '../mocks/server';
 import { API_BASE, apiCall, setBearerToken } from './client';
 import {
+  CONNECTIONS_HYDRATION_STALE_TIME_MS,
   DEFAULT_PROBE_POLL_INTERVAL_MS,
   DEFAULT_PROBE_POLL_TIMEOUT_MS,
   PRIVACY_SUMMARY_GC_TIME_MS,
@@ -43,6 +44,7 @@ import {
   usePolicyDecision,
   usePolicyPrivacySummary,
   usePolicySubsetEstimate,
+  usePolicyVersion,
   usePolicyVersionSummaries,
   useProbeJob,
   useRetryFailedPartitions,
@@ -64,8 +66,10 @@ import * as privacySummaryLib from '../lib/privacySummary';
 import type {
   CatalogResponse,
   Pipeline,
+  PolicyExport,
   PolicyPrivacySummaryRequest,
   PolicyPrivacySummaryResponse,
+  PolicyVersionState,
 } from './types';
 
 function ActiveRunProbe({ runId }: { runId: string }) {
@@ -2975,5 +2979,222 @@ describe('useSiblingPolicyTables', () => {
       await result.current.mutateAsync('pipe-created');
       expect(qc.getQueryState(['sinks', sinkId, 'policy-tables'])?.isInvalidated).toBe(true);
     }
+  });
+});
+
+function makePolicyExportFixture(
+  policyId: string,
+  version: number,
+  state: PolicyVersionState,
+  versionId = `00000000-0000-4000-8009-${String(version).padStart(12, '0')}`,
+): PolicyExport {
+  return {
+    export_version: '1',
+    policy: {
+      id: policyId,
+      name: 'clinical-policy',
+      description: 'Clinical de-id policy',
+      environment: 'lower-env',
+      target_mode: 'lake',
+      connection_id: '00000000-0000-4000-8002-000000000001',
+      sink_id: '00000000-0000-4000-8003-000000000001',
+      latest_version: version,
+      latest_version_state: state,
+      created_by: '00000000-0000-4000-8001-000000000002',
+      created_at: '2026-12-14T00:00:00Z',
+    },
+    version: {
+      id: versionId,
+      policy_id: policyId,
+      version,
+      state,
+      author_id: '00000000-0000-4000-8001-000000000002',
+      definition: { tables: [] },
+      definition_hash: `hash-v${version}`,
+      created_at: '2026-12-14T00:00:00Z',
+      submitted_at: state === 'draft' ? null : '2026-12-14T00:01:00Z',
+      finalized_at:
+        state === 'approved' || state === 'rejected' || state === 'retired'
+          ? '2026-12-14T00:02:00Z'
+          : null,
+    },
+    approvals: [],
+  };
+}
+
+describe('usePolicyVersion staleTime and usePolicyDecision approval retirement invalidation', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('expires approved, draft, and in_review exports after CONNECTIONS_HYDRATION_STALE_TIME_MS while keeping rejected and retired exports immutable', async () => {
+    vi.useFakeTimers();
+    const policyId = '00000000-0000-4000-8008-000000000951';
+    const statesByVersion: Record<number, PolicyVersionState> = {
+      1: 'approved',
+      2: 'draft',
+      3: 'in_review',
+      4: 'rejected',
+      5: 'retired',
+    };
+    const fetchCounts: Record<number, number> = { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 };
+
+    server.use(
+      http.get(`${API_BASE}/policies/${policyId}/export`, ({ request }) => {
+        const version = Number(new URL(request.url).searchParams.get('version'));
+        fetchCounts[version] = (fetchCounts[version] ?? 0) + 1;
+        const state = statesByVersion[version] ?? 'draft';
+        return HttpResponse.json(makePolicyExportFixture(policyId, version, state));
+      }),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    );
+
+    const initialHooks = [1, 2, 3, 4, 5].map((version) =>
+      renderHook(() => usePolicyVersion(policyId, version), { wrapper }),
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10);
+    });
+    expect(fetchCounts).toEqual({ 1: 1, 2: 1, 3: 1, 4: 1, 5: 1 });
+    expect(initialHooks[0]!.result.current.data?.version.state).toBe('approved');
+    for (const hook of initialHooks) {
+      hook.unmount();
+    }
+
+    // Simulate a server-side retirement missed while the tab was backgrounded.
+    statesByVersion[1] = 'retired';
+
+    // Advance past CONNECTIONS_HYDRATION_STALE_TIME_MS and remount each version query.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(CONNECTIONS_HYDRATION_STALE_TIME_MS + 1_000);
+    });
+
+    const remountedHooks = [1, 2, 3, 4, 5].map((version) =>
+      renderHook(() => usePolicyVersion(policyId, version), { wrapper }),
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10);
+    });
+
+    // Non-terminal states ('approved', 'draft', 'in_review') refetched; terminal states did not.
+    expect(fetchCounts).toEqual({ 1: 2, 2: 2, 3: 2, 4: 1, 5: 1 });
+    expect(remountedHooks[0]!.result.current.data?.version.state).toBe('retired');
+    for (const hook of remountedHooks) {
+      hook.unmount();
+    }
+  });
+
+  it('usePolicyDecision approval invalidates the decided version and cached approved predecessors while leaving rejected, retired, and other policies untouched', async () => {
+    const targetPolicyId = '00000000-0000-4000-8008-000000000952';
+    const otherPolicyId = '00000000-0000-4000-8008-000000000953';
+    let v3State: PolicyVersionState = 'approved';
+
+    server.use(
+      http.get(`${API_BASE}/policies/${targetPolicyId}/export`, ({ request }) => {
+        const version = Number(new URL(request.url).searchParams.get('version'));
+        if (version === 3) {
+          return HttpResponse.json(makePolicyExportFixture(targetPolicyId, 3, v3State));
+        }
+        return HttpResponse.json(makePolicyExportFixture(targetPolicyId, version, 'approved'));
+      }),
+      http.post(`${API_BASE}/policies/${targetPolicyId}/versions/4/approve`, () => {
+        v3State = 'retired';
+        return HttpResponse.json(makePolicyExportFixture(targetPolicyId, 4, 'approved').version);
+      }),
+    );
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    qc.setQueryData(
+      ['policies', targetPolicyId, 'versions', 1],
+      makePolicyExportFixture(targetPolicyId, 1, 'retired'),
+    );
+    qc.setQueryData(
+      ['policies', targetPolicyId, 'versions', 2],
+      makePolicyExportFixture(targetPolicyId, 2, 'rejected'),
+    );
+    qc.setQueryData(
+      ['policies', targetPolicyId, 'versions', 4],
+      makePolicyExportFixture(targetPolicyId, 4, 'in_review'),
+    );
+    qc.setQueryData(
+      ['policies', otherPolicyId, 'versions', 1],
+      makePolicyExportFixture(otherPolicyId, 1, 'approved'),
+    );
+
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={qc}>{children}</QueryClientProvider>
+    );
+
+    const { result: v3Hook } = renderHook(() => usePolicyVersion(targetPolicyId, 3), { wrapper });
+    await waitFor(() => {
+      expect(v3Hook.current.data?.version.state).toBe('approved');
+    });
+
+    const { result: decisionHook } = renderHook(() => usePolicyDecision(), { wrapper });
+    await decisionHook.current.mutateAsync({
+      policyId: targetPolicyId,
+      version: 4,
+      decision: 'approve',
+      body: { comment: 'Approved v4' },
+    });
+
+    await waitFor(() => {
+      expect(v3Hook.current.data?.version.state).toBe('retired');
+    });
+    expect(qc.getQueryState(['policies', targetPolicyId, 'versions', 4])?.isInvalidated).toBe(true);
+    expect(qc.getQueryState(['policies', targetPolicyId, 'versions', 1])?.isInvalidated).toBe(
+      false,
+    );
+    expect(qc.getQueryState(['policies', targetPolicyId, 'versions', 2])?.isInvalidated).toBe(
+      false,
+    );
+    expect(qc.getQueryState(['policies', otherPolicyId, 'versions', 1])?.isInvalidated).toBe(false);
+  });
+
+  it('usePolicyDecision rejection invalidates only the rejected version and preserves cached approved versions', async () => {
+    const targetPolicyId = '00000000-0000-4000-8008-000000000954';
+
+    server.use(
+      http.post(`${API_BASE}/policies/${targetPolicyId}/versions/4/reject`, () =>
+        HttpResponse.json(makePolicyExportFixture(targetPolicyId, 4, 'rejected').version),
+      ),
+    );
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    qc.setQueryData(
+      ['policies', targetPolicyId, 'versions', 3],
+      makePolicyExportFixture(targetPolicyId, 3, 'approved'),
+    );
+    qc.setQueryData(
+      ['policies', targetPolicyId, 'versions', 4],
+      makePolicyExportFixture(targetPolicyId, 4, 'in_review'),
+    );
+
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={qc}>{children}</QueryClientProvider>
+    );
+
+    const { result } = renderHook(() => usePolicyDecision(), { wrapper });
+    await result.current.mutateAsync({
+      policyId: targetPolicyId,
+      version: 4,
+      decision: 'reject',
+      body: { comment: 'Needs revisions' },
+    });
+
+    expect(qc.getQueryState(['policies', targetPolicyId, 'versions', 4])?.isInvalidated).toBe(true);
+    expect(qc.getQueryState(['policies', targetPolicyId, 'versions', 3])?.isInvalidated).toBe(
+      false,
+    );
   });
 });

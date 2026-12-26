@@ -147,9 +147,15 @@ export type PipelineHealthRunOutcome = Schemas['PipelineHealthRunOutcome'];
 export type PipelineHealthItem = Schemas['PipelineHealthItem'];
 export type WorkspacePipelineHealthSummaryResponse =
   Schemas['WorkspacePipelineHealthSummaryResponse'];
+export type PipelineScheduleEntry = Schemas['PipelineScheduleEntry'];
+export type PipelineScheduleEntryInput = Schemas['PipelineScheduleEntryInput'];
 export type CreatePipelineRequest = Schemas['CreatePipelineRequest'];
 export type ClonePipelineRequest = Schemas['ClonePipelineRequest'];
 export type UpdatePipelineRequest = Schemas['UpdatePipelineRequest'];
+export type PipelineExport = Schemas['PipelineExport'];
+export type PipelineImportMode = Schemas['PipelineImportMode'];
+export type ImportPipelineOverrides = Schemas['ImportPipelineOverrides'];
+export type ImportPipelineRequest = Schemas['ImportPipelineRequest'];
 export type UpdatePipelineScheduleRequest = Schemas['UpdatePipelineScheduleRequest'];
 export type BulkPipelineScheduleRequest = Schemas['BulkPipelineScheduleRequest'];
 export type BulkPipelineScheduleSkipped = Schemas['BulkPipelineScheduleSkipped'];
