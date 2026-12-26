@@ -448,7 +448,15 @@ export function ClassificationQueueScreen({
   } | null>(null);
   const loadedJobIdsRef = useRef<Set<string>>(new Set());
   const activeConnectionIdRef = useRef<string | null>(activeConnectionId);
+  const isMountedRef = useRef(true);
   const rescanButtonRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     activeConnectionIdRef.current = activeConnectionId;
@@ -835,7 +843,7 @@ export function ClassificationQueueScreen({
         );
       }
       await Promise.all(invalidations);
-      if (activeConnectionIdRef.current !== connId) return;
+      if (!isMountedRef.current || activeConnectionIdRef.current !== connId) return;
       setQueueRescanNotice((prevNotice) =>
         prevNotice?.connectionId === connId ? null : prevNotice,
       );

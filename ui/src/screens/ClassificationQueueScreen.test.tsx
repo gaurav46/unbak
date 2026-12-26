@@ -3172,4 +3172,139 @@ describe('ClassificationQueueScreen', () => {
       /failed to update clinical-custom-ids: rule store temporarily locked/i,
     );
   });
+
+  it('does not overwrite shared snapshot selection if unmounted while completion invalidations are in flight', async () => {
+    const user = userEvent.setup();
+    const connId = '00000000-0000-4000-8002-000000000001';
+    const oldSnapId = '00000000-0000-4000-8004-000000000001';
+    const newSnapId = '00000000-0000-4000-8004-000000000095';
+    const jobId = '00000000-0000-4000-8013-000000000995';
+    let jobStatus: 'none' | 'pending' | 'completed' = 'none';
+    let snapshotsRefetchStarted = false;
+    let releaseSnapshotsRefetch: (() => void) | null = null;
+
+    server.use(
+      http.get(`${API_BASE}/connections/:id/snapshots`, async () => {
+        if (jobStatus === 'completed' && !snapshotsRefetchStarted) {
+          snapshotsRefetchStarted = true;
+          await new Promise<void>((resolve) => {
+            releaseSnapshotsRefetch = resolve;
+          });
+        }
+        return HttpResponse.json([
+          ...(jobStatus === 'completed'
+            ? [
+                {
+                  id: newSnapId,
+                  connection_id: connId,
+                  snapshot_key: 'snap-new-unmount',
+                  database_name: 'EHR_Prod',
+                  backup_lsn: '00000024:000001a8:0095',
+                  content_hash: 'sha256:new-unmount',
+                  discovered_at: '2026-12-25T10:15:00Z',
+                },
+              ]
+            : []),
+          {
+            id: oldSnapId,
+            connection_id: connId,
+            snapshot_key: 'snap-old',
+            database_name: 'EHR_Prod',
+            backup_lsn: '00000024:000001a8:0001',
+            content_hash: 'sha256:old',
+            discovered_at: '2026-12-25T09:00:00Z',
+          },
+        ]);
+      }),
+      http.get(`${API_BASE}/connections/:id/discovery-jobs`, ({ params }) => {
+        if (jobStatus === 'none') return HttpResponse.json([]);
+        return HttpResponse.json([
+          {
+            id: jobId,
+            connection_id: String(params.id),
+            status: jobStatus,
+            trigger_source: 'manual',
+            requested_by: '00000000-0000-4000-8001-000000000006',
+            lease_owner: jobStatus === 'completed' ? 'worker-sync-1' : null,
+            lease_expires_at: null,
+            snapshot_id: jobStatus === 'completed' ? newSnapId : null,
+            tables_discovered: jobStatus === 'completed' ? 3 : 0,
+            suggestions_registered: jobStatus === 'completed' ? 1 : 0,
+            error_detail: null,
+            created_at: new Date().toISOString(),
+            started_at: jobStatus === 'completed' ? new Date().toISOString() : null,
+            finished_at: jobStatus === 'completed' ? new Date().toISOString() : null,
+          },
+        ]);
+      }),
+      http.post(`${API_BASE}/connections/:id/discover`, ({ params }) => {
+        jobStatus = 'pending';
+        return HttpResponse.json(
+          {
+            id: jobId,
+            connection_id: String(params.id),
+            status: 'pending',
+            trigger_source: 'manual',
+            requested_by: '00000000-0000-4000-8001-000000000006',
+            lease_owner: null,
+            lease_expires_at: null,
+            snapshot_id: null,
+            tables_discovered: 0,
+            suggestions_registered: 0,
+            error_detail: null,
+            created_at: new Date().toISOString(),
+            started_at: null,
+            finished_at: null,
+          },
+          { status: 202 },
+        );
+      }),
+    );
+
+    renderAppAs('casey.admin', 'classifications');
+    await waitFor(() => {
+      expect(screen.getByLabelText(/^snapshot$/i)).toHaveValue(oldSnapId);
+    });
+
+    await user.click(screen.getByRole('button', { name: /re-scan sensitivity/i }));
+    await waitFor(() => expect(jobStatus).toBe('pending'));
+
+    // Complete scan and wait until invalidations start awaiting the snapshots refetch.
+    jobStatus = 'completed';
+    act(() => {
+      emitSimulatedRemotePacket({
+        event: {
+          id: '00000000-0000-4000-8fff-000000000995',
+          seq: 9995,
+          occurred_at: new Date().toISOString(),
+          kind: 'discovery_job_updated',
+          screen: 'connections',
+          actor_id: '00000000-0000-4000-8001-000000000006',
+          actor_username: 'casey.admin',
+          actor_role: 'admin',
+          resource_kind: 'discovery_job',
+          resource_id: jobId,
+          parent_id: connId,
+          summary: 'Sensitivity re-scan completed',
+          affected_user_ids: null,
+          severity: 'success',
+        },
+      });
+    });
+
+    await waitFor(() => expect(snapshotsRefetchStarted).toBe(true));
+
+    // Navigate away to Catalog Explorer, unmounting ClassificationQueueScreen mid-invalidation.
+    await user.click(screen.getByRole('link', { name: /catalog explorer/i }));
+    await screen.findByRole('heading', { name: /catalog explorer/i });
+
+    // Release the held invalidation refetch; unmounted screen must not call onChangeSelection.
+    act(() => {
+      releaseSnapshotsRefetch?.();
+    });
+    await waitFor(() => {
+      expect(screen.getByLabelText(/^snapshot$/i)).toHaveValue(oldSnapId);
+    });
+    expect(window.location.search).toContain(`snapshotId=${oldSnapId}`);
+  });
 });
