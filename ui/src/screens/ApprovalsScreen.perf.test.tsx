@@ -4,7 +4,13 @@ import { http, HttpResponse } from 'msw';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { API_BASE } from '../api/client';
 import type { ApprovalQueueEntry } from '../api/hooks';
-import type { Policy, PolicyColumnRule, PolicyTableRule, PolicyVersion } from '../api/types';
+import type {
+  Policy,
+  PolicyColumnRule,
+  PolicyExport,
+  PolicyTableRule,
+  PolicyVersion,
+} from '../api/types';
 import { PolicyDiffTable, type PolicyDiffTableProps } from '../components/PolicyDiffTable';
 import type * as PolicyDiffTableModule from '../components/PolicyDiffTable';
 import type * as StatusBadgeModule from '../components/StatusBadge';
@@ -74,7 +80,7 @@ function buildSyntheticWideApprovalEntry(
     versionId?: string;
     policyName?: string;
   },
-): ApprovalQueueEntry {
+): ApprovalQueueEntry & { current: PolicyExport } {
   const policyId = options?.policyId ?? POLICY_CLINICAL;
   const versionId = options?.versionId ?? '00000000-0000-4000-8710-000000000001';
   const policyName = options?.policyName ?? 'Synthetic Wide 5x200 Policy';

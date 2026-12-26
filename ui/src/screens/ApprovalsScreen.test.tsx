@@ -1,4 +1,4 @@
-import { screen, waitFor, within } from '@testing-library/react';
+import { act, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { describe, expect, it, vi } from 'vitest';
@@ -278,6 +278,8 @@ describe('ApprovalsScreen', () => {
       const peer = await screen.findByRole('article', {
         name: /approval review for Lower-Env Clinical De-ID version 3/i,
       });
+      // Wait for initial lazy exports to settle before measuring reject-triggered requests.
+      await within(peer).findByRole('table');
 
       queueGets.length = 0;
       exportGets.length = 0;
@@ -534,8 +536,8 @@ describe('ApprovalsScreen', () => {
       expect(within(peer).getByText(/submitted 2026-12-03 14:00:00 utc/i)).toBeInTheDocument();
       expect(peer.textContent).not.toMatch(/user 0000/i);
 
-      // Plain-language classification labels appear in the diff table.
-      expect(within(peer).getByText(/Redact · Direct PHI/)).toBeInTheDocument();
+      // Plain-language classification labels appear in the diff table once lazy exports resolve.
+      expect(await within(peer).findByText(/Redact · Direct PHI/)).toBeInTheDocument();
       expect(within(peer).getAllByText(/Quasi-Identifier/).length).toBeGreaterThan(0);
 
       // Verification hash is hidden by default inside the collapsible Audit details disclosure.
@@ -928,7 +930,7 @@ describe('ApprovalsScreen', () => {
     );
 
     // 1. Click Preview on a changed column in the Changes tab (dbo.Patients.zip_code).
-    const diffPreviewBtn = within(peer).getByRole('button', {
+    const diffPreviewBtn = await within(peer).findByRole('button', {
       name: /preview dbo\.Patients\.zip_code/i,
     });
     await user.click(diffPreviewBtn);
@@ -1695,5 +1697,287 @@ describe('ApprovalsScreen', () => {
       .closest('[role="cell"]');
     expect(emptyColsCell).toHaveAttribute('aria-colindex', '1');
     expect(emptyColsCell).toHaveAttribute('aria-colspan', '4');
+  });
+
+  it('requests include_definitions=false, renders summary headers immediately, and defers off-screen exports until intersecting or expanded', async () => {
+    const user = userEvent.setup();
+    const queueUrls: string[] = [];
+    const exportUrls: string[] = [];
+
+    const observed = new Map<Element, IntersectionObserverCallback>();
+    const originalIO = globalThis.IntersectionObserver;
+    class MockIntersectionObserver implements IntersectionObserver {
+      readonly root = null;
+      readonly rootMargin = '200px 0px';
+      readonly thresholds = [0];
+      private readonly cb: IntersectionObserverCallback;
+      constructor(cb: IntersectionObserverCallback) {
+        this.cb = cb;
+      }
+      observe(target: Element) {
+        observed.set(target, this.cb);
+      }
+      unobserve(target: Element) {
+        observed.delete(target);
+      }
+      disconnect() {
+        for (const [el, fn] of observed.entries()) {
+          if (fn === this.cb) observed.delete(el);
+        }
+      }
+      takeRecords(): IntersectionObserverEntry[] {
+        return [];
+      }
+    }
+    vi.stubGlobal('IntersectionObserver', MockIntersectionObserver);
+
+    const makeSummaryPolicy = (index: number) => {
+      const id = `00000000-0000-4000-8008-00000000080${index}`;
+      const v1Id = `00000000-0000-4000-8009-0000000008${index}1`;
+      const policy = {
+        id,
+        name: `Lazy Summary Policy ${index}`,
+        description: '',
+        environment: 'lower-env' as const,
+        target_mode: 'lake' as const,
+        connection_id: '00000000-0000-4000-8002-000000000001',
+        sink_id: '00000000-0000-4000-8003-000000000001',
+        latest_version: 1,
+        latest_version_state: 'in_review' as const,
+        latest_approved_version: null,
+        created_by: '00000000-0000-4000-8001-000000000002',
+        created_at: '2026-12-01T09:00:00Z',
+      };
+      const summary = {
+        policy,
+        current: {
+          export_version: '1',
+          version: {
+            id: v1Id,
+            policy_id: id,
+            version: 1,
+            state: 'in_review' as const,
+            author_id: '00000000-0000-4000-8001-000000000002',
+            author_display_name: 'Alex Chen',
+            author_username: 'alex.steward',
+            definition_hash: `sha256:lazy-${index}-v1`,
+            created_at: '2026-12-02T09:00:00Z',
+            submitted_at: '2026-12-02T10:00:00Z',
+            finalized_at: null,
+          },
+          approvals: [],
+          table_count: 2,
+        },
+        previous: null,
+      };
+      const fullExport = {
+        export_version: '1',
+        policy,
+        version: {
+          ...summary.current.version,
+          definition: {
+            tables: [
+              {
+                schema_name: 'dbo',
+                table_name: `LazyTableA_${index}`,
+                columns: [
+                  { column: 'id', classification: 'public' as const, action: 'keep' as const },
+                ],
+                rows: [],
+              },
+              {
+                schema_name: 'dbo',
+                table_name: `LazyTableB_${index}`,
+                columns: [
+                  { column: 'code', classification: 'public' as const, action: 'keep' as const },
+                ],
+                rows: [],
+              },
+            ],
+          },
+        },
+        approvals: [],
+      };
+      return { id, policy, summary, fullExport };
+    };
+
+    const p1 = makeSummaryPolicy(1);
+    const p2 = makeSummaryPolicy(2);
+    const exportsByPolicy = new Map([
+      [p1.id, p1.fullExport],
+      [p2.id, p2.fullExport],
+    ]);
+
+    server.use(
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json([p1.policy, p2.policy])),
+      http.get(`${API_BASE}/approvals/queue`, ({ request }) => {
+        queueUrls.push(request.url);
+        return HttpResponse.json([p1.summary, p2.summary]);
+      }),
+      http.get(`${API_BASE}/policies/:id/export`, ({ params, request }) => {
+        exportUrls.push(request.url);
+        const found = exportsByPolicy.get(String(params.id));
+        return found ? HttpResponse.json(found) : new HttpResponse(null, { status: 404 });
+      }),
+    );
+
+    try {
+      renderAppAs('morgan.approver', 'approvals');
+      const card1 = await screen.findByRole('article', {
+        name: /approval review for Lazy Summary Policy 1 version 1/i,
+      });
+      const card2 = await screen.findByRole('article', {
+        name: /approval review for Lazy Summary Policy 2 version 1/i,
+      });
+
+      // Summary request includes `include_definitions=false` and renders table_count immediately.
+      expect(queueUrls[0]).toContain('include_definitions=false');
+      expect(
+        within(card1).getByRole('tab', { name: 'Full policy (2 tables)' }),
+      ).toBeInTheDocument();
+      expect(
+        within(card2).getByRole('tab', { name: 'Full policy (2 tables)' }),
+      ).toBeInTheDocument();
+
+      // Neither card has intersected the viewport yet -> 0 export calls.
+      expect(exportUrls).toHaveLength(0);
+      expect(within(card1).getByRole('button', { name: /load policy diff/i })).toBeInTheDocument();
+
+      // Card 1 enters the viewport -> only card 1 fetches /export.
+      const cb1 = observed.get(card1);
+      expect(cb1).toBeDefined();
+      act(() => {
+        cb1?.(
+          [{ target: card1, isIntersecting: true } as unknown as IntersectionObserverEntry],
+          {} as IntersectionObserver,
+        );
+      });
+      expect((await within(card1).findAllByText(/dbo\.LazyTableA_1/i)).length).toBeGreaterThan(0);
+      expect(exportUrls).toHaveLength(1);
+      expect(exportUrls[0]).toContain(`/policies/${p1.id}/export`);
+
+      // Card 2 is expanded explicitly via button -> fetches /export on demand.
+      await user.click(within(card2).getByRole('button', { name: /load policy diff/i }));
+      expect((await within(card2).findAllByText(/dbo\.LazyTableA_2/i)).length).toBeGreaterThan(0);
+      expect(exportUrls).toHaveLength(2);
+      expect(exportUrls[1]).toContain(`/policies/${p2.id}/export`);
+    } finally {
+      if (originalIO === undefined) {
+        vi.unstubAllGlobals();
+      } else {
+        vi.stubGlobal('IntersectionObserver', originalIO);
+      }
+    }
+  });
+
+  it('bounds concurrent lazy export fetches across many visible summary cards', async () => {
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const pendingResolvers: (() => void)[] = [];
+
+    const items = Array.from({ length: 7 }, (_, i) => {
+      const idx = i + 1;
+      const id = `00000000-0000-4000-8008-00000000090${idx}`;
+      const v1Id = `00000000-0000-4000-8009-0000000009${idx}1`;
+      const policy = {
+        id,
+        name: `Bounded Policy ${idx}`,
+        description: '',
+        environment: 'lower-env' as const,
+        target_mode: 'lake' as const,
+        connection_id: '00000000-0000-4000-8002-000000000001',
+        sink_id: '00000000-0000-4000-8003-000000000001',
+        latest_version: 1,
+        latest_version_state: 'in_review' as const,
+        latest_approved_version: null,
+        created_by: '00000000-0000-4000-8001-000000000002',
+        created_at: '2026-12-01T09:00:00Z',
+      };
+      const versionMeta = {
+        id: v1Id,
+        policy_id: id,
+        version: 1,
+        state: 'in_review' as const,
+        author_id: '00000000-0000-4000-8001-000000000002',
+        author_display_name: 'Alex Chen',
+        author_username: 'alex.steward',
+        definition_hash: `sha256:bounded-${idx}-v1`,
+        created_at: '2026-12-02T09:00:00Z',
+        submitted_at: '2026-12-02T10:00:00Z',
+        finalized_at: null,
+      };
+      return {
+        id,
+        policy,
+        summary: {
+          policy,
+          current: {
+            export_version: '1',
+            version: versionMeta,
+            approvals: [],
+            table_count: 1,
+          },
+          previous: null,
+        },
+        fullExport: {
+          export_version: '1',
+          policy,
+          version: {
+            ...versionMeta,
+            definition: {
+              tables: [
+                {
+                  schema_name: 'dbo',
+                  table_name: `BoundedTable_${idx}`,
+                  columns: [
+                    { column: 'id', classification: 'public' as const, action: 'keep' as const },
+                  ],
+                  rows: [],
+                },
+              ],
+            },
+          },
+          approvals: [],
+        },
+      };
+    });
+    const exportsByPolicy = new Map(items.map((x) => [x.id, x.fullExport]));
+
+    server.use(
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json(items.map((x) => x.policy))),
+      http.get(`${API_BASE}/approvals/queue`, () => HttpResponse.json(items.map((x) => x.summary))),
+      http.get(`${API_BASE}/policies/:id/export`, async ({ params }) => {
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        await new Promise<void>((resolve) => {
+          pendingResolvers.push(resolve);
+        });
+        inFlight -= 1;
+        const found = exportsByPolicy.get(String(params.id));
+        return found ? HttpResponse.json(found) : new HttpResponse(null, { status: 404 });
+      }),
+    );
+
+    renderAppAs('morgan.approver', 'approvals');
+    await screen.findByRole('article', {
+      name: /approval review for Bounded Policy 7 version 1/i,
+    });
+
+    // Wait until the first batch of 4 concurrent export requests is in flight.
+    await waitFor(() => expect(pendingResolvers.length).toBe(4));
+    expect(maxInFlight).toBeLessThanOrEqual(4);
+
+    // Release the first batch -> remaining 3 cards acquire slots and finish.
+    while (pendingResolvers.length > 0) {
+      pendingResolvers.shift()?.();
+    }
+    await waitFor(() => expect(pendingResolvers.length).toBe(3));
+    expect(maxInFlight).toBeLessThanOrEqual(4);
+
+    while (pendingResolvers.length > 0) {
+      pendingResolvers.shift()?.();
+    }
+    expect((await screen.findAllByText(/dbo\.BoundedTable_7/i)).length).toBeGreaterThan(0);
+    expect(maxInFlight).toBeLessThanOrEqual(4);
   });
 });
