@@ -79,15 +79,19 @@ export const MODAL_DIALOG_SURFACE_CLASS = 'rounded-2xl border border-outline bg-
 
 const DEFAULT_DIALOG_CLASS = `flex max-h-[calc(100dvh-2rem)] w-full max-w-md flex-col ${MODAL_DIALOG_SURFACE_CLASS}`;
 
-const FULL_HEIGHT_CLASS_RE = /\b(?:h-full|h-screen|h-dvh)\b/;
-const MAX_HEIGHT_CLASS_RE = /\bmax-h-\S+/;
-const OVERFLOW_CLASS_RE = /\boverflow(?:-[xy])?-\S+/;
-const FLEX_CLASS_RE = /\bflex\b/;
-const FLEX_COL_CLASS_RE = /\bflex-col\b/;
-const ROUNDED_CLASS_RE = /\brounded(?:-\S+)?\b/;
-const BORDER_CLASS_RE = /\bborder(?:-[trblxyse])?(?:-\S+)?\b/;
-const BG_CLASS_RE = /\bbg-\S+/;
-const SHADOW_CLASS_RE = /\bshadow(?:-\S+)?\b/;
+const FULL_HEIGHT_CLASS_RE = /^!?(?:h-full|h-screen|h-dvh)$/;
+const MAX_HEIGHT_CLASS_RE = /^!?max-h-\S+$/;
+const OVERFLOW_CLASS_RE = /^!?overflow(?:-[xy])?-\S+$/;
+const FLEX_CLASS_RE = /^!?flex$/;
+const FLEX_COL_CLASS_RE = /^!?flex-col$/;
+const ROUNDED_CLASS_RE = /^!?rounded(?:-\S+)?$/;
+const BORDER_CLASS_RE = /^!?border(?:-[trblxyse])?(?:-\S+)?$/;
+const BG_CLASS_RE = /^!?bg-\S+$/;
+const SHADOW_CLASS_RE = /^!?shadow(?:-\S+)?$/;
+
+function hasBaseClassToken(tokens: readonly string[], pattern: RegExp): boolean {
+  return tokens.some((token) => pattern.test(token));
+}
 
 function joinClasses(...classes: readonly (string | false | null | undefined)[]): string {
   return classes.filter(Boolean).join(' ');
@@ -248,20 +252,21 @@ export function ModalDialog({
 
   if (!open) return null;
 
+  const classTokens = className.trim().split(/\s+/).filter(Boolean);
   const hasSlots = header !== undefined || footer !== undefined;
-  const isFullHeight = FULL_HEIGHT_CLASS_RE.test(className);
-  const hasMaxHeight = MAX_HEIGHT_CLASS_RE.test(className);
-  const hasExplicitOverflow = OVERFLOW_CLASS_RE.test(className);
+  const isFullHeight = hasBaseClassToken(classTokens, FULL_HEIGHT_CLASS_RE);
+  const hasMaxHeight = hasBaseClassToken(classTokens, MAX_HEIGHT_CLASS_RE);
+  const hasExplicitOverflow = hasBaseClassToken(classTokens, OVERFLOW_CLASS_RE);
 
   const resolvedDialogClassName = joinClasses(
-    !isFullHeight && !ROUNDED_CLASS_RE.test(className) && 'rounded-2xl',
-    !isFullHeight && !BORDER_CLASS_RE.test(className) && 'border border-outline',
-    !isFullHeight && !BG_CLASS_RE.test(className) && 'bg-white',
-    !isFullHeight && !SHADOW_CLASS_RE.test(className) && 'shadow-xl',
+    !isFullHeight && !hasBaseClassToken(classTokens, ROUNDED_CLASS_RE) && 'rounded-2xl',
+    !isFullHeight && !hasBaseClassToken(classTokens, BORDER_CLASS_RE) && 'border border-outline',
+    !isFullHeight && !hasBaseClassToken(classTokens, BG_CLASS_RE) && 'bg-white',
+    !isFullHeight && !hasBaseClassToken(classTokens, SHADOW_CLASS_RE) && 'shadow-xl',
     className,
     !isFullHeight && !hasMaxHeight && 'max-h-[calc(100dvh-2rem)]',
-    hasSlots && !FLEX_CLASS_RE.test(className) && 'flex',
-    hasSlots && !FLEX_COL_CLASS_RE.test(className) && 'flex-col',
+    hasSlots && !hasBaseClassToken(classTokens, FLEX_CLASS_RE) && 'flex',
+    hasSlots && !hasBaseClassToken(classTokens, FLEX_COL_CLASS_RE) && 'flex-col',
     hasSlots && !hasExplicitOverflow && 'overflow-hidden',
     !hasSlots && !isFullHeight && !hasExplicitOverflow && 'overflow-y-auto',
     'focus-ring-visible',

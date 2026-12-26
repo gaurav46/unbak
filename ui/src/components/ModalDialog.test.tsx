@@ -809,4 +809,56 @@ describe('ModalDialog', () => {
     expect(drawerDialog).not.toHaveClass('shadow-xl');
     expect(drawerDialog).toHaveClass('h-full', 'border-l', 'border-outline', 'shadow-2xl');
   });
+
+  it('does not treat variant-prefixed surface utilities as base surface overrides', () => {
+    const expectedSurfaceClasses = MODAL_DIALOG_SURFACE_CLASS.split(' ');
+
+    const { rerender } = render(
+      <ModalDialog
+        open
+        onClose={() => {}}
+        labelledBy="variant-surface-title"
+        className="w-full max-w-md p-5 hover:bg-slate-50 dark:bg-surface-container hover:shadow-2xl focus:border-primary sm:rounded-3xl"
+      >
+        <h2 id="variant-surface-title">Variant Surface Modal</h2>
+        <button type="button">Close</button>
+      </ModalDialog>,
+    );
+
+    const variantOnlyDialog = screen.getByRole('dialog', { name: 'Variant Surface Modal' });
+    expect(variantOnlyDialog).toHaveClass(
+      ...expectedSurfaceClasses,
+      'hover:bg-slate-50',
+      'dark:bg-surface-container',
+      'hover:shadow-2xl',
+      'focus:border-primary',
+      'sm:rounded-3xl',
+    );
+
+    rerender(
+      <ModalDialog
+        open
+        onClose={() => {}}
+        labelledBy="variant-surface-title"
+        className="w-full max-w-md rounded-xl border-slate-300 bg-slate-50 shadow-md"
+      >
+        <h2 id="variant-surface-title">Variant Surface Modal</h2>
+        <button type="button">Close</button>
+      </ModalDialog>,
+    );
+
+    const customBaseDialog = screen.getByRole('dialog', { name: 'Variant Surface Modal' });
+    expect(customBaseDialog).toHaveClass(
+      'rounded-xl',
+      'border-slate-300',
+      'bg-slate-50',
+      'shadow-md',
+    );
+    expect(customBaseDialog).not.toHaveClass(
+      'rounded-2xl',
+      'border-outline',
+      'bg-white',
+      'shadow-xl',
+    );
+  });
 });
