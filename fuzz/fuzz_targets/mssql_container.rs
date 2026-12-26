@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 use libfuzzer_sys::fuzz_target;
+use source_mssql_bak::container::DEFAULT_COALESCED_CHUNK_SPAN_BYTES;
 use source_mssql_bak::{
     BakContainer, ContainerFormat, SliceReader, XpressHuffmanDecoder, discover_catalog,
     extract_mqda_pages,
@@ -27,18 +28,17 @@ fuzz_target!(|data: &[u8]| {
             let mut xpress = XpressHuffmanDecoder::new();
             let mut zstd = None;
             let mut comp_scratch = Vec::new();
-            let mut uncomp_scratch = Vec::new();
             let mut mtf = Vec::new();
             if container
-                .decompress_chunk_range_from_reader(
+                .decompress_chunk_range_from_reader_with_cap(
                     &SliceReader(data),
                     0,
                     container.chunks.len(),
                     FUZZ_MAX_DECOMPRESSED,
+                    DEFAULT_COALESCED_CHUNK_SPAN_BYTES,
                     &mut xpress,
                     &mut zstd,
                     &mut comp_scratch,
-                    &mut uncomp_scratch,
                     &mut mtf,
                     None,
                 )
