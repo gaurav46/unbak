@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef } from 'react';
-import { AlertCircle, RefreshCw } from 'lucide-react';
+import { CircleExclamationPoint, RefreshCw } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import { latestSnapshot, useCatalog, useConnections, useSnapshots } from '../api/hooks';
 import { useOptionalSession } from '../context/SessionContext';
@@ -317,7 +317,10 @@ export function SnapshotPicker({ idPrefix, value, onChange }: SnapshotPickerProp
           role="alert"
           className="flex flex-wrap items-center gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800"
         >
-          <AlertCircle className="h-3.5 w-3.5 text-rose-600 shrink-0" aria-hidden="true" />
+          <CircleExclamationPoint
+            className="h-3.5 w-3.5 text-rose-600 shrink-0"
+            aria-hidden="true"
+          />
           <span className="min-w-0 flex-1 wrap-break-word">
             <strong className="font-semibold text-rose-900">{pickerError.label}</strong>{' '}
             {pickerError.detail}

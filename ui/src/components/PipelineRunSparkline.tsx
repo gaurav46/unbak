@@ -1,4 +1,4 @@
-import { AlertTriangle } from 'lucide-react';
+import { TriangleExclamationPoint } from 'lucide-react';
 import type { PipelineHealthItem, PipelineHealthStatus, RunStatus } from '../api/types';
 import { formatRelativeTime } from '../lib/format';
 import type { HealthQueryState } from './WorkspaceHealthStrip';
@@ -196,7 +196,7 @@ export function PipelineRunSparkline({
           data-testid={`pipeline-sparkline-caption-${pipelineId}`}
           className="inline-flex items-center gap-1 font-mono text-xs text-rose-700 whitespace-nowrap"
         >
-          <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+          <TriangleExclamationPoint className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
           Health unavailable
         </span>
       </button>

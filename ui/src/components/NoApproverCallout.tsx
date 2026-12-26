@@ -1,4 +1,4 @@
-import { AlertTriangle, UserPlus } from 'lucide-react';
+import { TriangleExclamationPoint, UserPlus } from 'lucide-react';
 import { OutlinedButton } from './FormControls';
 
 export interface NoApproverCalloutProps {
@@ -40,7 +40,10 @@ export function NoApproverCallout({
       className={`rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-950 flex flex-wrap items-start justify-between gap-3 ${className}`.trim()}
     >
       <div className="flex items-start gap-2.5 min-w-0">
-        <AlertTriangle className="h-4 w-4 text-amber-700 shrink-0 mt-0.5" aria-hidden="true" />
+        <TriangleExclamationPoint
+          className="h-4 w-4 text-amber-700 shrink-0 mt-0.5"
+          aria-hidden="true"
+        />
         <div className="space-y-0.5 min-w-0">
           <p className="font-semibold text-amber-950">No active Approver account exists</p>
           <p className="text-amber-900 leading-relaxed">

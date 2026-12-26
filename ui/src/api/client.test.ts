@@ -5,6 +5,7 @@ import { server } from '../mocks/server';
 import {
   API_BASE,
   ApiClientError,
+  INVALID_RESPONSE_MESSAGE,
   SERVER_UNREACHABLE_MESSAGE,
   apiCall,
   apiDownload,
@@ -246,6 +247,153 @@ describe('API client', () => {
       code: 'unauthorized',
     });
     expect(listener).toHaveBeenCalledTimes(1);
+  });
+
+  it('returns undefined for 204 and 205 responses without reading a body', async () => {
+    for (const status of [204, 205] as const) {
+      server.use(http.get(CONNECTIONS_URL, () => new HttpResponse(null, { status })));
+      await expect(apiCall('get', '/connections')).resolves.toBeUndefined();
+    }
+  });
+
+  it('rejects non-JSON 2xx responses with a structured INVALID_RESPONSE error', async () => {
+    const cases: Array<{ body: string; contentType: string }> = [
+      { body: '<!doctype html><html><body>Login</body></html>', contentType: 'text/html' },
+      { body: '<html>proxy fallback</html>', contentType: 'text/html; charset=utf-8' },
+      { body: 'ok', contentType: 'text/plain' },
+    ];
+
+    for (const { body, contentType } of cases) {
+      server.use(
+        http.get(
+          CONNECTIONS_URL,
+          () =>
+            new HttpResponse(body, {
+              status: 200,
+              headers: { 'Content-Type': contentType },
+            }),
+        ),
+      );
+      const err = await apiCall('get', '/connections').catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(ApiClientError);
+      expect(err).toMatchObject({
+        status: 200,
+        code: 'INVALID_RESPONSE',
+        message: INVALID_RESPONSE_MESSAGE,
+      });
+    }
+  });
+
+  it('rejects malformed 2xx JSON bodies with INVALID_RESPONSE', async () => {
+    const cases: Array<{ body: string; contentType?: string }> = [
+      { body: '{not-valid-json', contentType: 'application/json' },
+      { body: '', contentType: 'application/json; charset=utf-8' },
+      { body: '<html>fallback without content-type</html>' },
+    ];
+
+    for (const { body, contentType } of cases) {
+      server.use(
+        http.get(CONNECTIONS_URL, () => {
+          const response = new HttpResponse(body, {
+            status: 200,
+            headers: contentType ? { 'Content-Type': contentType } : undefined,
+          });
+          if (!contentType) {
+            response.headers.delete('Content-Type');
+          }
+          return response;
+        }),
+      );
+      await expect(apiCall('get', '/connections')).rejects.toMatchObject({
+        status: 200,
+        code: 'INVALID_RESPONSE',
+        message: INVALID_RESPONSE_MESSAGE,
+      });
+    }
+  });
+
+  it('accepts JSON media types with parameters, +json suffixes, or missing Content-Type headers', async () => {
+    const cases: Array<{ contentType?: string }> = [
+      { contentType: 'application/json; charset=utf-8' },
+      { contentType: 'application/problem+json' },
+      { contentType: 'application/vnd.api+json; charset=utf-8' },
+      {},
+    ];
+
+    for (const { contentType } of cases) {
+      server.use(
+        http.get(CONNECTIONS_URL, () => {
+          const response = new HttpResponse('[]', {
+            status: 200,
+            headers: contentType ? { 'Content-Type': contentType } : undefined,
+          });
+          if (!contentType) {
+            response.headers.delete('Content-Type');
+          }
+          return response;
+        }),
+      );
+      await expect(apiCall('get', '/connections')).resolves.toEqual([]);
+    }
+  });
+
+  it('honors bearerTokenOverride and skipUnauthorizedHandler in apiDownload', async () => {
+    const seenAuthHeaders: Array<string | null> = [];
+    const listener = vi.fn();
+    setUnauthorizedListener(listener);
+
+    server.use(
+      http.get(AUDIT_EXPORT_URL, ({ request }) => {
+        seenAuthHeaders.push(request.headers.get('Authorization'));
+        return new HttpResponse('id,action\n', {
+          status: 200,
+          headers: { 'Content-Type': 'text/csv' },
+        });
+      }),
+    );
+
+    // Override works even when no module-level token is set.
+    await apiDownload('get', '/audit/export', { bearerTokenOverride: 'override-only-token' });
+    // Override takes precedence over the module-level token.
+    setBearerToken('module-token');
+    await apiDownload('get', '/audit/export', { bearerTokenOverride: 'override-token' });
+    expect(seenAuthHeaders).toEqual(['Bearer override-only-token', 'Bearer override-token']);
+
+    server.use(
+      http.get(AUDIT_EXPORT_URL, () =>
+        HttpResponse.json(
+          { error: { code: 'unauthorized', message: 'Expired token' } },
+          { status: 401 },
+        ),
+      ),
+    );
+
+    // skipUnauthorizedHandler suppresses the global 401 listener.
+    await expect(
+      apiDownload('get', '/audit/export', { skipUnauthorizedHandler: true }),
+    ).rejects.toMatchObject({ status: 401, code: 'unauthorized' });
+    expect(listener).not.toHaveBeenCalled();
+
+    // Authenticated 401 without skipUnauthorizedHandler invokes the listener.
+    await expect(apiDownload('get', '/audit/export')).rejects.toMatchObject({
+      status: 401,
+      code: 'unauthorized',
+    });
+    expect(listener).toHaveBeenCalledTimes(1);
+
+    // bearerTokenOverride counts as an active token for 401 handling when module token is cleared.
+    setBearerToken(null);
+    await expect(
+      apiDownload('get', '/audit/export', { bearerTokenOverride: 'expired-override' }),
+    ).rejects.toMatchObject({ status: 401, code: 'unauthorized' });
+    expect(listener).toHaveBeenCalledTimes(2);
+
+    // Unauthenticated 401 does not invoke the listener.
+    await expect(apiDownload('get', '/audit/export')).rejects.toMatchObject({
+      status: 401,
+      code: 'unauthorized',
+    });
+    expect(listener).toHaveBeenCalledTimes(2);
   });
 
   it('describes unknown errors with a fallback message and formats fetch network errors', () => {

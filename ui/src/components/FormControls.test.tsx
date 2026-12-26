@@ -185,11 +185,34 @@ describe('FormControls', () => {
     expect(nativeDisabledPendingBtn).not.toHaveAttribute('aria-disabled');
     expect(nativeDisabledPendingBtn).toHaveAttribute('aria-busy', 'true');
 
-    // Explicit disabled applies native disabled and preserves disabledReason even when pending.
+    // Pending with preserveFocusWhenPending={true} takes precedence over disabled so focus stays on the button.
     rerender(
       <OutlinedButton
         disabled
         pending
+        disabledReason="Requires valid date range."
+        onClick={onClick}
+        size="sm"
+      >
+        Export CSV
+      </OutlinedButton>,
+    );
+
+    const pendingWithDisabledBtn = screen.getByRole('button', { name: 'Export CSV' });
+    pendingWithDisabledBtn.focus();
+    expect(pendingWithDisabledBtn).toHaveFocus();
+    expect(pendingWithDisabledBtn).not.toBeDisabled();
+    expect(pendingWithDisabledBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(pendingWithDisabledBtn).toHaveAttribute('aria-busy', 'true');
+    expect(pendingWithDisabledBtn).not.toHaveAttribute('title');
+    expect(pendingWithDisabledBtn).not.toHaveAttribute('aria-describedby');
+
+    // Passing preserveFocusWhenPending={false} alongside disabled and pending applies native disabled and preserves disabledReason.
+    rerender(
+      <OutlinedButton
+        disabled
+        pending
+        preserveFocusWhenPending={false}
         disabledReason="Requires valid date range."
         onClick={onClick}
         size="sm"

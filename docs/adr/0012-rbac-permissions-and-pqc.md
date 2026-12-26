@@ -105,7 +105,7 @@ Subsequent server hardening in `crates/unbak-server` extends the accepted design
 
 ## Implementation Updates (2026-12-21 · Wave 7 Outbound Notifications Addendum)
 
-- **`notifications:manage` permission (`Permission::ALL` expanded to 18):** `Permission::ALL` (`crates/unbak-server/src/models.rs`) expanded from 17 to **18** colon-namespaced permissions with `notifications:manage` (`Permission::NotificationsManage`), categorized under **Keys & Audit** and granted by default to built-in `operator` and `admin` roles. It governs outbound Slack and signed HTTPS webhook alert channel configuration, synchronous SSRF-checked test alerts, and delivery log inspection in the **Alert Channels & Webhooks** tab on `Security & Audit`.
+- **`notifications:manage` permission (`Permission::ALL` expanded to 18):** `Permission::ALL` (`crates/unbak-server/src/models.rs`) expanded from 17 to **18** colon-namespaced permissions with `notifications:manage` (`Permission::NotificationsManage`), categorized under **Keys & Audit** and granted by default to built-in `operator` and `admin` roles. It governs outbound Slack, signed HTTPS webhook, and Email/SMTP alert channel configuration, synchronous SSRF-checked test alerts, and delivery log inspection — originally in the **Alert Channels & Webhooks** tab on `Security & Audit`, and as of Wave 49 gating the standalone **Alerts & Webhooks** screen at `/alerts` (`ui/src/screens/AlertsScreen.tsx`, `ui/src/lib/router.ts`), with legacy `/security?tab=notifications` URLs redirecting to `/alerts`.
 
 ## Implementation Updates (2026-12-22 · Secret Lifecycle, Credential-Key Discovery & Webhook Signing Addendum)
 

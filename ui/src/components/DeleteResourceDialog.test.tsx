@@ -108,4 +108,51 @@ describe('DeleteResourceDialog', () => {
     fireEvent.mouseDown(screen.getByRole('presentation'));
     expect(screen.getByRole('dialog')).toBeInTheDocument();
   });
+
+  it('renders optional impactNotice above the confirmation input and keeps default width when omitted', async () => {
+    const user = userEvent.setup();
+    const { rerender } = render(
+      <DeleteResourceDialog
+        open={true}
+        resourceLabel="source connection"
+        resourceName="prod-orders-pg"
+        deleting={false}
+        error={null}
+        onCancel={vi.fn()}
+        onConfirm={vi.fn()}
+      />,
+    );
+
+    const defaultDialog = screen.getByRole('dialog');
+    expect(defaultDialog).toHaveClass('max-w-md');
+    expect(within(defaultDialog).queryByTestId('custom-impact')).not.toBeInTheDocument();
+
+    rerender(
+      <DeleteResourceDialog
+        open={true}
+        resourceLabel="source connection"
+        resourceName="prod-orders-pg"
+        impactNotice={
+          <div data-testid="custom-impact">Blocking dependencies (3): orders-to-clickhouse</div>
+        }
+        deleting={false}
+        error={null}
+        onCancel={vi.fn()}
+        onConfirm={vi.fn()}
+      />,
+    );
+
+    const dialogWithImpact = screen.getByRole('dialog');
+    expect(dialogWithImpact).toHaveClass('max-w-lg');
+    const impact = within(dialogWithImpact).getByTestId('custom-impact');
+    const input = within(dialogWithImpact).getByLabelText(/type prod-orders-pg to confirm/i);
+    expect(
+      impact.compareDocumentPosition(input) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeGreaterThan(0);
+
+    await user.type(input, 'prod-orders-pg');
+    expect(
+      within(dialogWithImpact).getByRole('button', { name: /delete source connection/i }),
+    ).toBeEnabled();
+  });
 });

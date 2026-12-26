@@ -1,5 +1,12 @@
 import { useId, useMemo, useRef } from 'react';
-import { AlertCircle, CheckCircle2, GitCompare, Loader2, Send, X } from 'lucide-react';
+import {
+  CircleCheck,
+  CircleExclamationPoint,
+  GitCompare,
+  LoaderCircle,
+  Send,
+  X,
+} from 'lucide-react';
 import { usePolicyVersion } from '../api/hooks';
 import type { Policy, PolicyVersion } from '../api/types';
 import { diffPolicyDefinitions } from '../lib/policyDiff';
@@ -133,7 +140,7 @@ export function PreSubmitDiffDialog({
               data-testid="pre-submit-footer-status"
               className="flex items-center gap-1.5 text-xs text-slate-600"
             >
-              <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" aria-hidden="true" />
+              <LoaderCircle className="h-3.5 w-3.5 shrink-0 animate-spin" aria-hidden="true" />
               <span>Wait for the baseline diff to finish loading before submitting.</span>
             </p>
           ) : baselineError ? (
@@ -141,7 +148,7 @@ export function PreSubmitDiffDialog({
               data-testid="pre-submit-footer-status"
               className="flex items-center gap-1.5 text-xs font-medium text-rose-700"
             >
-              <AlertCircle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <CircleExclamationPoint className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
               <span>Retry loading the baseline diff before submitting.</span>
             </p>
           ) : baselineInfo.version !== null ? (
@@ -149,7 +156,7 @@ export function PreSubmitDiffDialog({
               data-testid="pre-submit-footer-status"
               className="flex items-center gap-1.5 text-xs text-slate-600"
             >
-              <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-primary" aria-hidden="true" />
+              <CircleCheck className="h-3.5 w-3.5 shrink-0 text-primary" aria-hidden="true" />
               <span>Baseline v{baselineInfo.version} diff verified</span>
             </p>
           ) : null}

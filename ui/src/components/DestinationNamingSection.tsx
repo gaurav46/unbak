@@ -1,14 +1,14 @@
 import {
-  AlertCircle,
-  AlertTriangle,
   Check,
-  CheckCircle2,
   ChevronDown,
   ChevronUp,
+  CircleCheck,
+  CircleExclamationPoint,
   Info,
   ListChecks,
-  Loader2,
+  LoaderCircle,
   RefreshCw,
+  TriangleExclamationPoint,
 } from 'lucide-react';
 import { type KeyboardEvent, useMemo, useRef, useState } from 'react';
 
@@ -428,13 +428,16 @@ export function DestinationNamingSection({
         </h3>
         {isSinkUnavailable ? (
           <span className="inline-flex items-center gap-1 rounded-full border border-amber-300 bg-amber-50 px-2.5 py-0.5 font-mono text-[11px] font-medium text-amber-900">
-            <AlertTriangle className="h-3 w-3 shrink-0 text-amber-700" aria-hidden="true" />
+            <TriangleExclamationPoint
+              className="h-3 w-3 shrink-0 text-amber-700"
+              aria-hidden="true"
+            />
             <span>sink: unavailable</span>
           </span>
         ) : (
           <span className="inline-flex items-center gap-1 rounded-full border border-slate-200 bg-slate-50 px-2.5 py-0.5 font-mono text-[11px] text-slate-700">
             {isSinkMetadataLoading && (
-              <Loader2
+              <LoaderCircle
                 className="h-3 w-3 shrink-0 animate-spin text-slate-500"
                 aria-hidden="true"
               />
@@ -648,7 +651,7 @@ export function DestinationNamingSection({
                           <td className="px-3 py-2 wrap-break-word">
                             {row.error ? (
                               <div className="flex items-start gap-1.5 font-sans text-rose-700">
-                                <AlertCircle
+                                <CircleExclamationPoint
                                   className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-700"
                                   aria-hidden="true"
                                 />
@@ -721,7 +724,7 @@ export function DestinationNamingSection({
               role="alert"
               className="flex items-start gap-2 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-2 text-[11px] text-rose-800"
             >
-              <AlertCircle
+              <CircleExclamationPoint
                 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-700"
                 aria-hidden="true"
               />
@@ -769,7 +772,7 @@ export function DestinationNamingSection({
               </div>
             ) : isChecking ? (
               <div className="flex items-center gap-1.5 text-[11px] text-slate-600">
-                <Loader2
+                <LoaderCircle
                   className="h-3.5 w-3.5 shrink-0 animate-spin text-slate-500"
                   aria-hidden="true"
                 />
@@ -789,7 +792,7 @@ export function DestinationNamingSection({
               <div className="space-y-1.5">
                 {hasCollisions && (
                   <div className="flex items-start gap-2 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-2 text-[11px] text-amber-900">
-                    <AlertTriangle
+                    <TriangleExclamationPoint
                       className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700"
                       aria-hidden="true"
                     />
@@ -875,7 +878,7 @@ export function DestinationNamingSection({
                 {hasIncompleteCheck ? (
                   <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-2 text-[11px] text-amber-900">
                     <div className="flex items-start gap-2 min-w-0">
-                      <AlertTriangle
+                      <TriangleExclamationPoint
                         className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700"
                         aria-hidden="true"
                       />
@@ -961,7 +964,7 @@ export function DestinationNamingSection({
                   )
                 ) : isVerifiedClean ? (
                   <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-emerald-800">
-                    <CheckCircle2
+                    <CircleCheck
                       className="h-3.5 w-3.5 shrink-0 text-emerald-700"
                       aria-hidden="true"
                     />

@@ -143,9 +143,7 @@ test.describe('Admin User, Role & Permission Management with End-to-End NIST PQC
       page.getByRole('region', { name: /signed-in user/i }).getByRole('list', { name: 'Roles' }),
     ).toContainText('Compliance Auditor');
     await page.keyboard.press('Escape');
-    await expect(
-      page.getByRole('heading', { name: 'Connections & Snapshots', level: 1 }),
-    ).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Catalog Explorer', level: 1 })).toBeVisible();
 
     // Verify `taylor.auditor` sees the permission gate on Users & Access (without crypto banner),
     // and can verify the audit log on Security & Audit (audit:read).
