@@ -112,14 +112,8 @@ where
 {
     let n = array.len();
     let key_col = entity_keys.map(EntityKeyColumn::from_slice);
-    if let Some(ref ek) = key_col
-        && ek.len() != n
-    {
-        return Err(DeidError::LengthMismatch {
-            column: column.to_owned(),
-            expected: n,
-            actual: ek.len(),
-        });
+    if let Some(ref ek) = key_col {
+        ek.validate_len(column, n, None)?;
     }
 
     let compiled = compile()?;
@@ -165,18 +159,8 @@ pub(crate) fn run_composite_string_array<'a, F>(
 where
     F: FnMut(usize, &str, &mut RowTransformCtx<'a, '_>, &mut dyn StringRowSink) -> Result<()>,
 {
-    let n = array.len();
     if let Some(ek) = exec_ctx.entity_keys {
-        let actual = exec_ctx
-            .row_indices
-            .map_or_else(|| ek.len(), <[usize]>::len);
-        if actual != n {
-            return Err(DeidError::LengthMismatch {
-                column: column.to_owned(),
-                expected: n,
-                actual,
-            });
-        }
+        ek.validate_len(column, array.len(), exec_ctx.row_indices)?;
     }
 
     match array.data_type() {
