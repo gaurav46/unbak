@@ -2,6 +2,7 @@ import {
   memo,
   useCallback,
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
@@ -10,7 +11,6 @@ import {
   type SubmitEvent,
 } from 'react';
 import {
-  AlertCircle,
   AlertTriangle,
   Archive,
   ArchiveRestore,
@@ -92,6 +92,7 @@ import { EmptyState } from '../components/EmptyState';
 import {
   ActionButton,
   Checkbox,
+  FieldError,
   FormErrorSummary,
   FormField,
   OutlinedButton,
@@ -4513,8 +4514,14 @@ function TableRuleEditor({
   const [ruleExpr, setRuleExpr] = useState('');
   const [ruleColumn, setRuleColumn] = useState('');
   const [ruleAction, setRuleAction] = useState<ColumnAction>('null');
-  const [ruleError, setRuleError] = useState<string | null>(null);
+  const [ruleError, setRuleError] = useState<{
+    field: 'expr' | 'column';
+    message: string;
+  } | null>(null);
+  const ruleErrorId = useId();
   const rowRuleKindSelectRef = useRef<HTMLSelectElement | null>(null);
+  const rowRuleExprInputRef = useRef<HTMLInputElement | null>(null);
+  const rowRuleColumnSelectRef = useRef<HTMLSelectElement | null>(null);
   const { armRemovalFocus: armRowRuleRemovalFocus, getItemRef: getRowRuleDeleteBtnRef } =
     useListRemovalFocus({
       itemCount: (rule.rows ?? []).length,
@@ -4840,11 +4847,13 @@ function TableRuleEditor({
   const addRowRule = () => {
     const expr = ruleExpr.trim();
     if (!expr) {
-      setRuleError('Enter a row rule expression.');
+      setRuleError({ field: 'expr', message: 'Enter a row rule expression.' });
+      rowRuleExprInputRef.current?.focus();
       return;
     }
     if (ruleKind === 'when' && !effectiveRuleColumn) {
-      setRuleError('Select an allowed column to override.');
+      setRuleError({ field: 'column', message: 'Select an allowed column to override.' });
+      rowRuleColumnSelectRef.current?.focus();
       return;
     }
     setRuleError(null);
@@ -5438,7 +5447,10 @@ function TableRuleEditor({
                       <option value="when">override a column when</option>
                     </Select>
                     <TextInput
+                      ref={rowRuleExprInputRef}
                       aria-label="Row rule expression"
+                      invalid={ruleError?.field === 'expr'}
+                      aria-describedby={ruleError?.field === 'expr' ? ruleErrorId : undefined}
                       value={ruleExpr}
                       onChange={(e) => {
                         setRuleExpr(e.target.value);
@@ -5450,7 +5462,10 @@ function TableRuleEditor({
                     {ruleKind === 'when' && (
                       <>
                         <Select
+                          ref={rowRuleColumnSelectRef}
                           aria-label="Override column"
+                          invalid={ruleError?.field === 'column'}
+                          aria-describedby={ruleError?.field === 'column' ? ruleErrorId : undefined}
                           value={effectiveRuleColumn}
                           onChange={(e) => {
                             setRuleColumn(e.target.value);
@@ -5487,18 +5502,7 @@ function TableRuleEditor({
                       Add Rule
                     </button>
                   </div>
-                  {ruleError && (
-                    <div
-                      role="alert"
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-rose-600 bg-rose-50 px-3 py-1.5 text-xs font-medium text-rose-900"
-                    >
-                      <AlertCircle
-                        className="h-3.5 w-3.5 shrink-0 text-rose-700"
-                        aria-hidden="true"
-                      />
-                      <span>{ruleError}</span>
-                    </div>
-                  )}
+                  <FieldError id={ruleErrorId} error={ruleError?.message} />
                 </div>
               )}
             </section>

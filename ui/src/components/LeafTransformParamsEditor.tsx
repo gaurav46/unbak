@@ -1,8 +1,10 @@
 import {
   useEffect,
   useId,
+  useRef,
   useState,
   type ComponentProps,
+  type KeyboardEvent,
   type ReactNode,
   type RefObject,
 } from 'react';
@@ -22,7 +24,7 @@ import {
   formatFakeKind,
   SIMPLE_CAST_TYPES,
 } from '../lib/transformParams';
-import { Checkbox, FormField, Select, TextInput } from './FormControls';
+import { Checkbox, FieldError, FormField, Select, TextInput } from './FormControls';
 import { QueryBackedSelect, type PickerQueryStatus } from './PickerQueryState';
 
 type GeneralizeModeKey = '' | 'zip3_safe_harbor' | 'year_only' | 'bucket';
@@ -192,6 +194,7 @@ export interface LeafTransformParamsEditorProps {
 }
 
 const MAX_SHIFT_DAYS = 3650;
+const NOISE_MODE_OPTIONS = ['additive', 'multiplicative'] as const satisfies readonly NoiseMode[];
 
 export function LeafTransformParamsEditor({
   action,
@@ -214,6 +217,9 @@ export function LeafTransformParamsEditor({
   const [noiseScaleDraft, setNoiseScaleDraft] = useState<NumericDraft | null>(null);
   const [noiseMinDraft, setNoiseMinDraft] = useState<NumericDraft | null>(null);
   const [noiseMaxDraft, setNoiseMaxDraft] = useState<NumericDraft | null>(null);
+  const noiseModeLabelId = useId();
+  const noiseBoundsErrorId = useId();
+  const noiseModeRadioRefs = useRef<Map<NoiseMode, HTMLButtonElement>>(new Map());
 
   const gModeKey = generalizeModeKey(params?.mode);
   const cTypeKey = castTypeKey(params?.target_type);
@@ -1137,23 +1143,62 @@ export function LeafTransformParamsEditor({
       />
     );
 
+    const handleNoiseModeKeyDown = (
+      event: KeyboardEvent<HTMLButtonElement>,
+      currentIndex: number,
+    ) => {
+      if (!editable) return;
+      let nextIndex: number;
+      switch (event.key) {
+        case 'ArrowRight':
+        case 'ArrowDown':
+          nextIndex = (currentIndex + 1) % NOISE_MODE_OPTIONS.length;
+          break;
+        case 'ArrowLeft':
+        case 'ArrowUp':
+          nextIndex = (currentIndex - 1 + NOISE_MODE_OPTIONS.length) % NOISE_MODE_OPTIONS.length;
+          break;
+        default:
+          return;
+      }
+
+      event.preventDefault();
+      const nextMode = NOISE_MODE_OPTIONS[nextIndex];
+      if (!nextMode) return;
+      onChange({
+        ...params,
+        noise_mode: nextMode,
+      });
+      noiseModeRadioRefs.current.get(nextMode)?.focus();
+    };
+
     return (
       <div className={compact ? 'space-y-2' : 'space-y-3'}>
         <div className="space-y-1.5">
-          <span className={labelClass}>Noise Mode</span>
+          <span id={noiseModeLabelId} className={labelClass}>
+            Noise Mode
+          </span>
           <div
             role="radiogroup"
-            aria-label="Noise Mode"
+            aria-labelledby={noiseModeLabelId}
             className="grid grid-cols-2 gap-1 rounded-lg bg-slate-100 p-1"
           >
-            {(['additive', 'multiplicative'] as const).map((modeOption) => {
+            {NOISE_MODE_OPTIONS.map((modeOption, index) => {
               const active = noiseMode === modeOption;
               return (
                 <button
                   key={modeOption}
+                  ref={(el) => {
+                    if (el) {
+                      noiseModeRadioRefs.current.set(modeOption, el);
+                    } else {
+                      noiseModeRadioRefs.current.delete(modeOption);
+                    }
+                  }}
                   type="button"
                   role="radio"
                   aria-checked={active}
+                  tabIndex={active ? 0 : -1}
                   disabled={!editable}
                   onClick={() =>
                     onChange({
@@ -1161,6 +1206,7 @@ export function LeafTransformParamsEditor({
                       noise_mode: modeOption,
                     })
                   }
+                  onKeyDown={(event) => handleNoiseModeKeyDown(event, index)}
                   className={
                     active
                       ? 'rounded-md bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-900 shadow-xs transition-colors'
@@ -1189,18 +1235,20 @@ export function LeafTransformParamsEditor({
           <div className="grid grid-cols-2 gap-2">
             <label className={labelClass}>
               Min bound
-              {minInput()}
+              {minInput({
+                invalid: Boolean(boundsError),
+                'aria-describedby': boundsError ? noiseBoundsErrorId : undefined,
+              })}
             </label>
             <label className={labelClass}>
               Max bound
-              {maxInput()}
+              {maxInput({
+                invalid: Boolean(boundsError),
+                'aria-describedby': boundsError ? noiseBoundsErrorId : undefined,
+              })}
             </label>
           </div>
-          {boundsError && (
-            <p role="alert" className="text-[11px] text-rose-600">
-              {boundsError}
-            </p>
-          )}
+          <FieldError id={noiseBoundsErrorId} error={boundsError} live="polite" />
         </div>
 
         <label
