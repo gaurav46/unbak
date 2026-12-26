@@ -224,6 +224,17 @@ describe('FormControls', () => {
       </ActionButton>,
     );
     expect(screen.getByRole('button', { name: 'Dry Run' })).toHaveClass('border', 'border-outline');
+
+    rerender(
+      <ActionButton tone="outlined-warning" className="rounded-lg px-3 py-1.5 text-xs">
+        Retry Check
+      </ActionButton>,
+    );
+    expect(screen.getByRole('button', { name: 'Retry Check' })).toHaveClass(
+      'border',
+      'border-amber-600',
+      'text-amber-900',
+    );
   });
 
   it('wires title, sr-only span, and aria-describedby when ActionButton or OutlinedButton is disabled with disabledReason', () => {
