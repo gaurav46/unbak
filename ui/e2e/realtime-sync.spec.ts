@@ -83,6 +83,7 @@ test.describe('Real-time concurrent multi-tab sync and live notifications', () =
 
     await signIn(operatorPage, 'riley.operator');
     await signIn(viewerPage, 'pat.viewer');
+    await viewerPage.getByRole('link', { name: /connections/i }).click();
 
     // Operator adds a source connection in Tab 1.
     await operatorPage.getByRole('button', { name: /add source/i }).click();
