@@ -3469,6 +3469,107 @@ impl StoreInner {
         Ok(validated_scopes)
     }
 
+    fn resolve_pending_user_invitation_locked(
+        &self,
+        raw_token: &str,
+        now: Timestamp,
+    ) -> Result<&StoredUserInvitation> {
+        let Some(invitation_id) = parse_salted_token_id(raw_token, INVITE_TOKEN_PREFIX) else {
+            return Err(ServerError::NotFound {
+                resource: "user_invitation",
+                id: "invalid".to_owned(),
+            });
+        };
+        let Some(inv) = self.user_invitations.get(&invitation_id) else {
+            return Err(ServerError::NotFound {
+                resource: "user_invitation",
+                id: "invalid".to_owned(),
+            });
+        };
+        if !verify_salted_token(
+            INVITE_HASH_DOMAIN,
+            &inv.token_salt,
+            &inv.token_hash,
+            raw_token,
+        ) {
+            return Err(ServerError::NotFound {
+                resource: "user_invitation",
+                id: "invalid".to_owned(),
+            });
+        }
+        match inv.effective_status(now) {
+            InvitationStatus::Pending => Ok(inv),
+            InvitationStatus::Redeemed => Err(ServerError::Conflict(
+                "this invitation link has already been used; sign in with your password instead"
+                    .to_owned(),
+            )),
+            InvitationStatus::Revoked => Err(ServerError::Conflict(
+                "this invitation was revoked by an administrator; request a new invitation"
+                    .to_owned(),
+            )),
+            InvitationStatus::Expired => Err(ServerError::Conflict(
+                "this invitation link has expired; ask an administrator to resend it".to_owned(),
+            )),
+        }
+    }
+
+    fn resolve_active_password_reset_locked(
+        &self,
+        raw_token: &str,
+        now: Timestamp,
+    ) -> Result<(&StoredPasswordReset, &StoredUser)> {
+        let Some(reset_id) = parse_salted_token_id(raw_token, RESET_TOKEN_PREFIX) else {
+            return Err(ServerError::NotFound {
+                resource: "password_reset",
+                id: "invalid".to_owned(),
+            });
+        };
+        let Some(reset) = self.password_resets.get(&reset_id) else {
+            return Err(ServerError::NotFound {
+                resource: "password_reset",
+                id: "invalid".to_owned(),
+            });
+        };
+        if !verify_salted_token(
+            RESET_HASH_DOMAIN,
+            &reset.token_salt,
+            &reset.token_hash,
+            raw_token,
+        ) {
+            return Err(ServerError::NotFound {
+                resource: "password_reset",
+                id: "invalid".to_owned(),
+            });
+        }
+        if reset.redeemed_at.is_some() {
+            return Err(ServerError::Conflict(
+                "this password reset link has already been used".to_owned(),
+            ));
+        }
+        if reset.revoked_at.is_some() {
+            return Err(ServerError::Conflict(
+                "this password reset link is no longer valid; request a new reset email".to_owned(),
+            ));
+        }
+        if reset.expires_at <= now {
+            return Err(ServerError::Conflict(
+                "this password reset link has expired; request a new reset email".to_owned(),
+            ));
+        }
+        let Some(user) = self.users.get(&reset.user_id) else {
+            return Err(ServerError::NotFound {
+                resource: "user",
+                id: reset.user_id.to_string(),
+            });
+        };
+        if !user.active {
+            return Err(ServerError::Conflict(
+                "this account is deactivated; contact an administrator".to_owned(),
+            ));
+        }
+        Ok((reset, user))
+    }
+
     fn prune_inactive_personal_tokens_locked(&mut self, user_id: Uuid, now: Timestamp) {
         let Some(ids) = self.user_personal_tokens.get_mut(&user_id) else {
             return;
@@ -19893,53 +19994,18 @@ impl MetadataStore for InMemoryStore {
         raw_token: &str,
     ) -> Result<ValidateInvitationResponse> {
         let now = Timestamp::now();
-        let Some(invitation_id) = parse_salted_token_id(raw_token, INVITE_TOKEN_PREFIX) else {
-            return Err(ServerError::NotFound {
-                resource: "user_invitation",
-                id: "invalid".to_owned(),
-            });
-        };
         let guard = self.read()?;
-        let Some(inv) = guard.user_invitations.get(&invitation_id) else {
-            return Err(ServerError::NotFound {
-                resource: "user_invitation",
-                id: "invalid".to_owned(),
-            });
-        };
-        if !verify_salted_token(
-            INVITE_HASH_DOMAIN,
-            &inv.token_salt,
-            &inv.token_hash,
-            raw_token,
-        ) {
-            return Err(ServerError::NotFound {
-                resource: "user_invitation",
-                id: "invalid".to_owned(),
-            });
-        }
-        match inv.effective_status(now) {
-            InvitationStatus::Pending => Ok(ValidateInvitationResponse {
-                valid: true,
-                invitation_id: inv.id,
-                email: inv.email.clone(),
-                username: inv.username.clone(),
-                display_name: inv.display_name.clone(),
-                roles: inv.roles.clone(),
-                expires_at: inv.expires_at,
-                invited_by_username: inv.invited_by_username.clone(),
-            }),
-            InvitationStatus::Redeemed => Err(ServerError::Conflict(
-                "this invitation link has already been used; sign in with your password instead"
-                    .to_owned(),
-            )),
-            InvitationStatus::Revoked => Err(ServerError::Conflict(
-                "this invitation was revoked by an administrator; request a new invitation"
-                    .to_owned(),
-            )),
-            InvitationStatus::Expired => Err(ServerError::Conflict(
-                "this invitation link has expired; ask an administrator to resend it".to_owned(),
-            )),
-        }
+        let inv = guard.resolve_pending_user_invitation_locked(raw_token, now)?;
+        Ok(ValidateInvitationResponse {
+            valid: true,
+            invitation_id: inv.id,
+            email: inv.email.clone(),
+            username: inv.username.clone(),
+            display_name: inv.display_name.clone(),
+            roles: inv.roles.clone(),
+            expires_at: inv.expires_at,
+            invited_by_username: inv.invited_by_username.clone(),
+        })
     }
 
     async fn accept_user_invitation(
@@ -19950,52 +20016,13 @@ impl MetadataStore for InMemoryStore {
         device: &str,
     ) -> Result<LoginResponse> {
         let now = Timestamp::now();
-        let Some(invitation_id) = parse_salted_token_id(raw_token, INVITE_TOKEN_PREFIX) else {
-            return Err(ServerError::NotFound {
-                resource: "user_invitation",
-                id: "invalid".to_owned(),
-            });
-        };
 
         let profile = self
             .audited_write(|guard| {
-                let (username, display_name, email, roles, overrides) = {
-                    let Some(inv) = guard.user_invitations.get(&invitation_id) else {
-                        return Err(ServerError::NotFound {
-                            resource: "user_invitation",
-                            id: "invalid".to_owned(),
-                        });
-                    };
-                    if !verify_salted_token(
-                        INVITE_HASH_DOMAIN,
-                        &inv.token_salt,
-                        &inv.token_hash,
-                        raw_token,
-                    ) {
-                        return Err(ServerError::NotFound {
-                            resource: "user_invitation",
-                            id: "invalid".to_owned(),
-                        });
-                    }
-                    match inv.effective_status(now) {
-                        InvitationStatus::Pending => {}
-                        InvitationStatus::Redeemed => {
-                            return Err(ServerError::Conflict(
-                                "this invitation link has already been used".to_owned(),
-                            ));
-                        }
-                        InvitationStatus::Revoked => {
-                            return Err(ServerError::Conflict(
-                                "this invitation was revoked by an administrator".to_owned(),
-                            ));
-                        }
-                        InvitationStatus::Expired => {
-                            return Err(ServerError::Conflict(
-                                "this invitation link has expired".to_owned(),
-                            ));
-                        }
-                    }
+                let (invitation_id, username, display_name, email, roles, overrides) = {
+                    let inv = guard.resolve_pending_user_invitation_locked(raw_token, now)?;
                     (
+                        inv.id,
                         inv.username.clone(),
                         inv.display_name.clone(),
                         inv.email.clone(),
@@ -20181,56 +20208,8 @@ impl MetadataStore for InMemoryStore {
         raw_token: &str,
     ) -> Result<ValidatePasswordResetResponse> {
         let now = Timestamp::now();
-        let Some(reset_id) = parse_salted_token_id(raw_token, RESET_TOKEN_PREFIX) else {
-            return Err(ServerError::NotFound {
-                resource: "password_reset",
-                id: "invalid".to_owned(),
-            });
-        };
         let guard = self.read()?;
-        let Some(reset) = guard.password_resets.get(&reset_id) else {
-            return Err(ServerError::NotFound {
-                resource: "password_reset",
-                id: "invalid".to_owned(),
-            });
-        };
-        if !verify_salted_token(
-            RESET_HASH_DOMAIN,
-            &reset.token_salt,
-            &reset.token_hash,
-            raw_token,
-        ) {
-            return Err(ServerError::NotFound {
-                resource: "password_reset",
-                id: "invalid".to_owned(),
-            });
-        }
-        if reset.redeemed_at.is_some() {
-            return Err(ServerError::Conflict(
-                "this password reset link has already been used".to_owned(),
-            ));
-        }
-        if reset.revoked_at.is_some() {
-            return Err(ServerError::Conflict(
-                "this password reset link is no longer valid; request a new reset email".to_owned(),
-            ));
-        }
-        if reset.expires_at <= now {
-            return Err(ServerError::Conflict(
-                "this password reset link has expired; request a new reset email".to_owned(),
-            ));
-        }
-        let Some(user) = guard.users.get(&reset.user_id) else {
-            return Err(ServerError::NotFound {
-                resource: "user",
-                id: reset.user_id.to_string(),
-            });
-        };
-        if !user.active {
-            return Err(ServerError::Conflict(
-                "this account is deactivated; contact an administrator".to_owned(),
-            ));
-        }
+        let (reset, user) = guard.resolve_active_password_reset_locked(raw_token, now)?;
         Ok(ValidatePasswordResetResponse {
             valid: true,
             reset_id: reset.id,
@@ -20247,48 +20226,11 @@ impl MetadataStore for InMemoryStore {
         pqc_transport: &str,
     ) -> Result<ConfirmPasswordResetResponse> {
         let now = Timestamp::now();
-        let Some(reset_id) = parse_salted_token_id(raw_token, RESET_TOKEN_PREFIX) else {
-            return Err(ServerError::NotFound {
-                resource: "password_reset",
-                id: "invalid".to_owned(),
-            });
-        };
 
         self.audited_write(|guard| {
-            let user_id = {
-                let Some(reset) = guard.password_resets.get(&reset_id) else {
-                    return Err(ServerError::NotFound {
-                        resource: "password_reset",
-                        id: "invalid".to_owned(),
-                    });
-                };
-                if !verify_salted_token(
-                    RESET_HASH_DOMAIN,
-                    &reset.token_salt,
-                    &reset.token_hash,
-                    raw_token,
-                ) {
-                    return Err(ServerError::NotFound {
-                        resource: "password_reset",
-                        id: "invalid".to_owned(),
-                    });
-                }
-                if reset.redeemed_at.is_some() {
-                    return Err(ServerError::Conflict(
-                        "this password reset link has already been used".to_owned(),
-                    ));
-                }
-                if reset.revoked_at.is_some() {
-                    return Err(ServerError::Conflict(
-                        "this password reset link is no longer valid".to_owned(),
-                    ));
-                }
-                if reset.expires_at <= now {
-                    return Err(ServerError::Conflict(
-                        "this password reset link has expired".to_owned(),
-                    ));
-                }
-                reset.user_id
+            let (reset_id, user_id) = {
+                let (reset, user) = guard.resolve_active_password_reset_locked(raw_token, now)?;
+                (reset.id, user.id)
             };
 
             let (username, actor_role) = {
@@ -20296,11 +20238,6 @@ impl MetadataStore for InMemoryStore {
                     resource: "user",
                     id: user_id.to_string(),
                 })?;
-                if !user.active {
-                    return Err(ServerError::Conflict(
-                        "this account is deactivated; contact an administrator".to_owned(),
-                    ));
-                }
                 user.password_hash = secret_string(password_hash);
                 (
                     user.username.clone(),
@@ -46274,6 +46211,249 @@ mod tests {
                 .expect_err("inactive user must fail");
             assert!(
                 matches!(err, ServerError::Unauthorized(ref m) if m == "authenticated user account is inactive"),
+                "unexpected error: {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_pending_user_invitation_locked_enforces_all_checks() {
+        let store = InMemoryStore::new();
+        let inviter = mk_fast_user(&store, "invite_helper_admin", vec![Role::Admin]).await;
+        let now = Timestamp::now();
+        let inv_id = Uuid::new_v4();
+        let (raw_token, token_salt, token_hash) =
+            generate_salted_token(inv_id, INVITE_TOKEN_PREFIX, INVITE_HASH_DOMAIN)
+                .expect("generate invite token");
+        let valid_input = raw_token.expose_secret().as_str().to_owned();
+        let (other_token, _, _) =
+            generate_salted_token(Uuid::new_v4(), INVITE_TOKEN_PREFIX, INVITE_HASH_DOMAIN)
+                .expect("generate unknown invite token");
+        let tampered_input = format!("{valid_input}x");
+
+        {
+            let mut guard = store.write().expect("write store");
+            guard.user_invitations.insert(
+                inv_id,
+                StoredUserInvitation {
+                    id: inv_id,
+                    email: "invitee@example.com".to_owned(),
+                    username: "invitee".to_owned(),
+                    display_name: "Invitee".to_owned(),
+                    roles: vec!["viewer".to_owned()],
+                    permission_overrides: Vec::new(),
+                    token_salt,
+                    token_hash,
+                    delivery_status: InvitationDeliveryStatus::EmailSent,
+                    delivery_error: None,
+                    invited_by_user_id: inviter.id(),
+                    invited_by_username: inviter.profile.username.clone(),
+                    created_at: now,
+                    expires_at: now + SignedDuration::from_hours(24),
+                    last_sent_at: Some(now),
+                    redeemed_at: None,
+                    revoked_at: None,
+                },
+            );
+
+            // Valid pending invitation.
+            let resolved = guard
+                .resolve_pending_user_invitation_locked(&valid_input, now)
+                .expect("valid pending invitation should resolve");
+            assert_eq!(resolved.id, inv_id);
+
+            // Malformed, unknown ID, and tampered tokens -> NotFound.
+            for bad in [
+                "not_a_token",
+                other_token.expose_secret().as_str(),
+                &tampered_input,
+            ] {
+                let err = guard
+                    .resolve_pending_user_invitation_locked(bad, now)
+                    .map(|inv| inv.id)
+                    .expect_err("invalid token must fail");
+                assert!(
+                    matches!(err, ServerError::NotFound { resource: "user_invitation", ref id } if id == "invalid"),
+                    "unexpected error: {err:?}"
+                );
+            }
+
+            // Expired (including exact boundary expires_at == now) -> Conflict.
+            guard
+                .user_invitations
+                .get_mut(&inv_id)
+                .expect("invitation exists")
+                .expires_at = now;
+            let err = guard
+                .resolve_pending_user_invitation_locked(&valid_input, now)
+                .map(|inv| inv.id)
+                .expect_err("expired invitation must fail");
+            assert!(
+                matches!(err, ServerError::Conflict(ref m) if m == "this invitation link has expired; ask an administrator to resend it"),
+                "unexpected error: {err:?}"
+            );
+
+            // Revoked -> Conflict (takes precedence over expired).
+            guard
+                .user_invitations
+                .get_mut(&inv_id)
+                .expect("invitation exists")
+                .revoked_at = Some(now);
+            let err = guard
+                .resolve_pending_user_invitation_locked(&valid_input, now)
+                .map(|inv| inv.id)
+                .expect_err("revoked invitation must fail");
+            assert!(
+                matches!(err, ServerError::Conflict(ref m) if m == "this invitation was revoked by an administrator; request a new invitation"),
+                "unexpected error: {err:?}"
+            );
+
+            // Redeemed -> Conflict (takes precedence over revoked/expired).
+            guard
+                .user_invitations
+                .get_mut(&inv_id)
+                .expect("invitation exists")
+                .redeemed_at = Some(now);
+            let err = guard
+                .resolve_pending_user_invitation_locked(&valid_input, now)
+                .map(|inv| inv.id)
+                .expect_err("redeemed invitation must fail");
+            assert!(
+                matches!(err, ServerError::Conflict(ref m) if m == "this invitation link has already been used; sign in with your password instead"),
+                "unexpected error: {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_active_password_reset_locked_enforces_all_checks() {
+        let store = InMemoryStore::new();
+        let actor = mk_fast_user(&store, "reset_helper_user", vec![Role::Operator]).await;
+        let user_id = actor.id();
+        let now = Timestamp::now();
+        let reset_id = Uuid::new_v4();
+        let (raw_token, token_salt, token_hash) =
+            generate_salted_token(reset_id, RESET_TOKEN_PREFIX, RESET_HASH_DOMAIN)
+                .expect("generate reset token");
+        let valid_input = raw_token.expose_secret().as_str().to_owned();
+        let (other_token, _, _) =
+            generate_salted_token(Uuid::new_v4(), RESET_TOKEN_PREFIX, RESET_HASH_DOMAIN)
+                .expect("generate unknown reset token");
+        let tampered_input = format!("{valid_input}x");
+
+        {
+            let mut guard = store.write().expect("write store");
+            guard.password_resets.insert(
+                reset_id,
+                StoredPasswordReset {
+                    id: reset_id,
+                    user_id,
+                    token_salt,
+                    token_hash,
+                    expires_at: now + SignedDuration::from_hours(1),
+                    redeemed_at: None,
+                    revoked_at: None,
+                },
+            );
+
+            // Valid reset token and active user.
+            let (reset, user) = guard
+                .resolve_active_password_reset_locked(&valid_input, now)
+                .expect("valid active reset should resolve");
+            assert_eq!(reset.id, reset_id);
+            assert_eq!(user.id, user_id);
+
+            // Malformed, unknown ID, and tampered tokens -> NotFound.
+            for bad in [
+                "not_a_token",
+                other_token.expose_secret().as_str(),
+                &tampered_input,
+            ] {
+                let err = guard
+                    .resolve_active_password_reset_locked(bad, now)
+                    .map(|(reset, user)| (reset.id, user.id))
+                    .expect_err("invalid token must fail");
+                assert!(
+                    matches!(err, ServerError::NotFound { resource: "password_reset", ref id } if id == "invalid"),
+                    "unexpected error: {err:?}"
+                );
+            }
+
+            // Inactive user -> Conflict.
+            guard.users.get_mut(&user_id).expect("user exists").active = false;
+            let err = guard
+                .resolve_active_password_reset_locked(&valid_input, now)
+                .map(|(reset, user)| (reset.id, user.id))
+                .expect_err("inactive user must fail");
+            assert!(
+                matches!(err, ServerError::Conflict(ref m) if m == "this account is deactivated; contact an administrator"),
+                "unexpected error: {err:?}"
+            );
+            guard.users.get_mut(&user_id).expect("user exists").active = true;
+
+            // Missing user -> NotFound.
+            let missing_user_id = Uuid::new_v4();
+            guard
+                .password_resets
+                .get_mut(&reset_id)
+                .expect("reset exists")
+                .user_id = missing_user_id;
+            let err = guard
+                .resolve_active_password_reset_locked(&valid_input, now)
+                .map(|(reset, user)| (reset.id, user.id))
+                .expect_err("missing user must fail");
+            assert!(
+                matches!(err, ServerError::NotFound { resource: "user", ref id } if id == &missing_user_id.to_string()),
+                "unexpected error: {err:?}"
+            );
+            guard
+                .password_resets
+                .get_mut(&reset_id)
+                .expect("reset exists")
+                .user_id = user_id;
+
+            // Expired (including boundary expires_at == now) -> Conflict.
+            guard
+                .password_resets
+                .get_mut(&reset_id)
+                .expect("reset exists")
+                .expires_at = now;
+            let err = guard
+                .resolve_active_password_reset_locked(&valid_input, now)
+                .map(|(reset, user)| (reset.id, user.id))
+                .expect_err("expired reset must fail");
+            assert!(
+                matches!(err, ServerError::Conflict(ref m) if m == "this password reset link has expired; request a new reset email"),
+                "unexpected error: {err:?}"
+            );
+
+            // Revoked -> Conflict.
+            guard
+                .password_resets
+                .get_mut(&reset_id)
+                .expect("reset exists")
+                .revoked_at = Some(now);
+            let err = guard
+                .resolve_active_password_reset_locked(&valid_input, now)
+                .map(|(reset, user)| (reset.id, user.id))
+                .expect_err("revoked reset must fail");
+            assert!(
+                matches!(err, ServerError::Conflict(ref m) if m == "this password reset link is no longer valid; request a new reset email"),
+                "unexpected error: {err:?}"
+            );
+
+            // Redeemed -> Conflict.
+            guard
+                .password_resets
+                .get_mut(&reset_id)
+                .expect("reset exists")
+                .redeemed_at = Some(now);
+            let err = guard
+                .resolve_active_password_reset_locked(&valid_input, now)
+                .map(|(reset, user)| (reset.id, user.id))
+                .expect_err("redeemed reset must fail");
+            assert!(
+                matches!(err, ServerError::Conflict(ref m) if m == "this password reset link has already been used"),
                 "unexpected error: {err:?}"
             );
         }
