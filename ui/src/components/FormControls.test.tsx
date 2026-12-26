@@ -434,11 +434,12 @@ describe('FormControls', () => {
     expect(nativeDisabledPendingBtn).not.toHaveAttribute('aria-disabled');
     expect(nativeDisabledPendingBtn).toHaveAttribute('aria-busy', 'true');
 
-    // Explicit disabled still applies native disabled even when preserveFocusWhenPending is true.
+    // Pending with preserveFocusWhenPending={true} takes precedence over disabled so focus stays on the button.
     rerender(
       <ActionButton
         tone="outlined-primary"
         disabled
+        disabledReason="Precondition not met."
         pending
         pendingLabel="Refreshing…"
         onClick={onClick}
@@ -447,9 +448,37 @@ describe('FormControls', () => {
       </ActionButton>,
     );
 
-    const disabledBtn = screen.getByRole('button', { name: 'Refreshing…' });
-    expect(disabledBtn).toBeDisabled();
-    expect(disabledBtn).not.toHaveAttribute('aria-disabled');
+    const pendingWithDisabledBtn = screen.getByRole('button', { name: 'Refreshing…' });
+    pendingWithDisabledBtn.focus();
+    expect(pendingWithDisabledBtn).toHaveFocus();
+    expect(pendingWithDisabledBtn).not.toBeDisabled();
+    expect(pendingWithDisabledBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(pendingWithDisabledBtn).toHaveAttribute('aria-busy', 'true');
+    expect(pendingWithDisabledBtn).not.toHaveAttribute('title');
+    expect(pendingWithDisabledBtn).not.toHaveAttribute('aria-describedby');
+    fireEvent.click(pendingWithDisabledBtn);
+    expect(onClick).not.toHaveBeenCalled();
+
+    // Passing preserveFocusWhenPending={false} alongside disabled and pending applies native disabled.
+    rerender(
+      <ActionButton
+        tone="outlined-primary"
+        disabled
+        disabledReason="Precondition not met."
+        pending
+        preserveFocusWhenPending={false}
+        pendingLabel="Refreshing…"
+        onClick={onClick}
+      >
+        Refresh
+      </ActionButton>,
+    );
+
+    const nativeDisabledBothBtn = screen.getByRole('button', { name: 'Refreshing…' });
+    expect(nativeDisabledBothBtn).toBeDisabled();
+    expect(nativeDisabledBothBtn).not.toHaveAttribute('aria-disabled');
+    expect(nativeDisabledBothBtn).toHaveAttribute('aria-busy', 'true');
+    expect(nativeDisabledBothBtn).toHaveAttribute('title', 'Precondition not met.');
 
     // Caller-supplied aria-busy is preserved when pending is false/omitted.
     rerender(
@@ -627,21 +656,47 @@ describe('FormControls', () => {
     expect(nativeDisabledPendingToggle).not.toHaveAttribute('aria-disabled');
     expect(nativeDisabledPendingToggle).toHaveAttribute('aria-busy', 'true');
 
-    // Explicit disabled still applies native disabled even when preserveFocusWhenPending is true.
+    // Pending with preserveFocusWhenPending={true} takes precedence over disabled so focus stays on the switch.
     rerender(
       <Switch
         checked={false}
         disabled
+        disabledReason="Precondition not met."
         pending
         aria-label="Enable Slack channel"
         onClick={onClick}
       />,
     );
 
-    const disabledToggle = screen.getByRole('switch', { name: 'Enable Slack channel' });
-    expect(disabledToggle).toBeDisabled();
-    expect(disabledToggle).not.toHaveAttribute('aria-disabled');
-    expect(disabledToggle).toHaveAttribute('aria-busy', 'true');
+    const pendingWithDisabledToggle = screen.getByRole('switch', { name: 'Enable Slack channel' });
+    pendingWithDisabledToggle.focus();
+    expect(pendingWithDisabledToggle).toHaveFocus();
+    expect(pendingWithDisabledToggle).not.toBeDisabled();
+    expect(pendingWithDisabledToggle).toHaveAttribute('aria-disabled', 'true');
+    expect(pendingWithDisabledToggle).toHaveAttribute('aria-busy', 'true');
+    expect(pendingWithDisabledToggle).not.toHaveAttribute('title');
+    expect(pendingWithDisabledToggle).not.toHaveAttribute('aria-describedby');
+    await user.click(pendingWithDisabledToggle);
+    expect(onClick).not.toHaveBeenCalled();
+
+    // Passing preserveFocusWhenPending={false} alongside disabled and pending applies native disabled.
+    rerender(
+      <Switch
+        checked={false}
+        disabled
+        disabledReason="Precondition not met."
+        pending
+        preserveFocusWhenPending={false}
+        aria-label="Enable Slack channel"
+        onClick={onClick}
+      />,
+    );
+
+    const nativeDisabledBothToggle = screen.getByRole('switch', { name: 'Enable Slack channel' });
+    expect(nativeDisabledBothToggle).toBeDisabled();
+    expect(nativeDisabledBothToggle).not.toHaveAttribute('aria-disabled');
+    expect(nativeDisabledBothToggle).toHaveAttribute('aria-busy', 'true');
+    expect(nativeDisabledBothToggle).toHaveAttribute('title', 'Precondition not met.');
 
     // Caller-supplied aria-busy is preserved when pending is false/omitted.
     rerender(

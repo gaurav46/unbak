@@ -6972,7 +6972,9 @@ const RunPartitionRow = memo(function RunPartitionRow({
         {display.canRetryRow ? (
           <ActionButton
             tone="outlined-primary"
-            disabled={!canExecute || !hasActiveStage || isRetryPending}
+            disabled={
+              !canExecute || !hasActiveStage || (isRetryPending && !isRetryingThisPartition)
+            }
             disabledReason={retryDisabledReason}
             pending={isRetryPending && isRetryingThisPartition}
             pendingLabel="Retrying…"
@@ -8363,7 +8365,10 @@ function RunDetail({
                                       <ActionButton
                                         tone="outlined-primary"
                                         disabled={
-                                          !canExecute || !hasActiveStage || isRetryFailedPending
+                                          !canExecute ||
+                                          !hasActiveStage ||
+                                          (isRetryFailedPending &&
+                                            retryingTableKey !== table.tableKey)
                                         }
                                         disabledReason={retryDisabledReason}
                                         pending={
@@ -8535,7 +8540,9 @@ function RunDetail({
                                                           disabled={
                                                             !canExecute ||
                                                             !hasActiveStage ||
-                                                            isRetryFailedPending
+                                                            (isRetryFailedPending &&
+                                                              retryingPartitionId !==
+                                                                p.partition_id)
                                                           }
                                                           disabledReason={retryDisabledReason}
                                                           pending={

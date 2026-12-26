@@ -539,7 +539,7 @@ describe('RulePackEditorDrawer', () => {
       }),
     );
 
-    // While saving, all footer actions are disabled.
+    // While saving, sibling actions are natively disabled and the pending button stays focusable via aria-disabled.
     rerender(
       <RulePackEditorDrawer
         open
@@ -555,7 +555,10 @@ describe('RulePackEditorDrawer', () => {
     );
     expect(screen.getByRole('button', { name: /^cancel$/i })).toBeDisabled();
     expect(screen.getByRole('button', { name: /save rule pack/i })).toBeDisabled();
-    expect(screen.getByRole('button', { name: /saving…/i })).toBeDisabled();
+    const savingButton = screen.getByRole('button', { name: /saving…/i });
+    expect(savingButton).not.toBeDisabled();
+    expect(savingButton).toHaveAttribute('aria-disabled', 'true');
+    expect(savingButton).toHaveAttribute('aria-busy', 'true');
   });
 
   it('binds existing presets, allows clearing, and creates and auto-binds a preset inline', async () => {

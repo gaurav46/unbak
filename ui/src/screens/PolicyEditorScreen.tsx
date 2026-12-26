@@ -1004,14 +1004,9 @@ function BulkTableActionBar({
           />
           Auto-include excluded tables
         </label>
-        <button
-          type="button"
-          disabled={!canApplyMode}
-          onClick={onBulkApplyMode}
-          className="rounded-md bg-indigo-600 px-3 py-1 text-xs font-semibold text-white hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50"
-        >
+        <ActionButton tone="primary" size="sm" disabled={!canApplyMode} onClick={onBulkApplyMode}>
           Apply
-        </button>
+        </ActionButton>
       </div>
       <LiveStatusRegion
         message={
@@ -1898,16 +1893,6 @@ function PolicyVersionEditor({
   }, [pendingUndo, armUndoFocusRestore]);
 
   const editable = canAuthor && !isViewingHistory && !isArchived;
-
-  // Warn before closing or reloading the browser tab while edits are unsaved on an editable policy.
-  useEffect(() => {
-    if (!editable || !dirty) return;
-    const handleBeforeUnload = (event: BeforeUnloadEvent) => {
-      event.preventDefault();
-    };
-    window.addEventListener('beforeunload', handleBeforeUnload);
-    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
-  }, [editable, dirty]);
 
   const [atRiskOnly, setAtRiskOnly] = useState(false);
   const [recommendationsOpen, setRecommendationsOpen] = useState(false);
@@ -5008,14 +4993,14 @@ export function BulkColumnActionBar({
         />
       )}
       {beforeApplyControls}
-      <button
-        type="button"
+      <ActionButton
+        tone="primary"
+        size="sm"
         disabled={!editable || !canApplyBulkAttributes}
         onClick={onBulkApply}
-        className="rounded-md bg-indigo-600 px-3 py-1 text-xs font-semibold text-white hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50"
       >
         Apply
-      </button>
+      </ActionButton>
       {extraControls}
       {bulkAlertMessage && (
         <p id={bulkAlertId} role="alert" className="w-full text-[11px] font-medium text-rose-800">
@@ -6126,13 +6111,9 @@ function TableRuleEditor({
                         />
                       </>
                     )}
-                    <button
-                      type="button"
-                      onClick={addRowRule}
-                      className="rounded-full bg-indigo-600 px-3 py-1 font-semibold text-white hover:bg-indigo-700"
-                    >
+                    <ActionButton tone="primary" size="sm" onClick={addRowRule}>
                       Add Rule
-                    </button>
+                    </ActionButton>
                   </div>
                   {ruleKind === 'when' && (
                     <LowerEnvGuardrailNotice
