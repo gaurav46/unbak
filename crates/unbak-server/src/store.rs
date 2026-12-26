@@ -1514,13 +1514,30 @@ pub fn validate_notification_email_recipients(recipients: &[String]) -> Result<V
     Ok(deduped)
 }
 
-/// Returns `true` if `name` is a reserved HTTP header name that custom webhook headers must not
-/// override (`Host`, `Content-Length`, `Content-Type`, or any `X-Unbak-*` header).
+/// Returns `true` if `name` is a reserved, hop-by-hop, framing, or sensitive HTTP header name
+/// that custom webhook headers must not override (`Host`, `Content-Length`, `Content-Type`,
+/// `Transfer-Encoding`, `Connection`, `Keep-Alive`, `Proxy-Connection`, `Proxy-Authorization`,
+/// `TE`, `Trailer`, `Upgrade`, `Expect`, `Cookie`, `Set-Cookie`, or any `X-Unbak-*` header).
 #[must_use]
 pub fn is_reserved_webhook_header_name(name: &str) -> bool {
     let lower = name.trim().to_ascii_lowercase();
-    matches!(lower.as_str(), "host" | "content-length" | "content-type")
-        || lower.starts_with("x-unbak-")
+    matches!(
+        lower.as_str(),
+        "host"
+            | "content-length"
+            | "content-type"
+            | "transfer-encoding"
+            | "connection"
+            | "keep-alive"
+            | "proxy-connection"
+            | "proxy-authorization"
+            | "te"
+            | "trailer"
+            | "upgrade"
+            | "expect"
+            | "cookie"
+            | "set-cookie"
+    ) || lower.starts_with("x-unbak-")
 }
 
 /// Validate a single custom HTTP header name (RFC 7230 token, bounded length, non-reserved).
@@ -1528,7 +1545,7 @@ pub fn is_reserved_webhook_header_name(name: &str) -> bool {
 /// # Errors
 /// Returns [`ServerError::Validation`] if the header name is empty, exceeds
 /// [`MAX_WEBHOOK_HEADER_NAME_LEN`], contains control/whitespace characters, is not a valid HTTP
-/// header name, or targets a reserved header (`Host`, `Content-Length`, `Content-Type`, `X-Unbak-*`).
+/// header name, or targets a reserved, hop-by-hop, framing, or cookie header.
 pub fn validate_webhook_header_name(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -1554,7 +1571,7 @@ pub fn validate_webhook_header_name(raw: &str) -> Result<String> {
     }
     if is_reserved_webhook_header_name(trimmed) {
         return Err(ServerError::Validation(format!(
-            "custom header `{trimmed}` is reserved and cannot be overridden (`Host`, `Content-Length`, `Content-Type`, and `X-Unbak-*` are managed by unbak)"
+            "custom header `{trimmed}` is reserved and cannot be overridden (transport, hop-by-hop, cookie, and `X-Unbak-*` headers are managed by unbak)"
         )));
     }
     Ok(trimmed.to_owned())
@@ -1723,6 +1740,11 @@ pub fn validate_notification_payload_properties(
             return Err(ServerError::Validation(
                 "custom payload property key must not contain control characters".to_owned(),
             ));
+        }
+        if matches!(key, "__proto__" | "constructor" | "prototype") {
+            return Err(ServerError::Validation(format!(
+                "custom payload property key `{key}` is reserved and not permitted"
+            )));
         }
         if !seen_keys.insert(key.to_owned()) {
             return Err(ServerError::Validation(format!(
@@ -3614,8 +3636,8 @@ pub trait MetadataStore: Send + Sync {
     ) -> Result<()>;
 
     /// Validate that `actor` is authorized to bind or reuse `secret_id` and any
-    /// `header_secret_ids` for a draft notification channel test targeting `(kind, url)` without
-    /// persisting any changes.
+    /// secret-backed `custom_headers` for a draft notification channel test targeting `(kind, url)`
+    /// without persisting any changes.
     async fn validate_notification_channel_secret_binding(
         &self,
         actor: &AuthUser,
@@ -3623,7 +3645,7 @@ pub trait MetadataStore: Send + Sync {
         kind: NotificationChannelKind,
         url: &str,
         secret_id: Option<Uuid>,
-        header_secret_ids: &[Uuid],
+        custom_headers: &[WebhookCustomHeader],
     ) -> Result<()>;
 }
 

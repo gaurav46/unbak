@@ -623,21 +623,43 @@ fn collect_channel_secret_ids(
     ids
 }
 
+fn collect_header_secret_bindings(
+    custom_headers: &[crate::models::WebhookCustomHeader],
+) -> BTreeSet<(String, Uuid, Option<String>)> {
+    custom_headers
+        .iter()
+        .filter_map(|header| {
+            header.secret_id.map(|id| {
+                (
+                    header.name.trim().to_ascii_lowercase(),
+                    id,
+                    header.value_prefix.clone().filter(|p| !p.is_empty()),
+                )
+            })
+        })
+        .collect()
+}
+
+struct NotificationSecretBindingState<'a> {
+    signing_secret_id: Option<Uuid>,
+    custom_headers: &'a [crate::models::WebhookCustomHeader],
+}
+
 fn validate_notification_secret_references(
     guard: &StoreInner,
     actor: &AuthUser,
     channel_kind: NotificationChannelKind,
-    next_signing_secret_id: Option<Uuid>,
-    next_header_secret_ids: &[Uuid],
-    existing_secret_ids: &BTreeSet<Uuid>,
+    next: NotificationSecretBindingState<'_>,
+    existing: NotificationSecretBindingState<'_>,
     url_changed: bool,
 ) -> Result<()> {
+    let next_header_bindings = collect_header_secret_bindings(next.custom_headers);
     let mut next_secret_ids = BTreeSet::new();
-    if let Some(id) = next_signing_secret_id {
+    if let Some(id) = next.signing_secret_id {
         next_secret_ids.insert(id);
     }
-    for &id in next_header_secret_ids {
-        next_secret_ids.insert(id);
+    for (_, id, _) in &next_header_bindings {
+        next_secret_ids.insert(*id);
     }
     if next_secret_ids.is_empty() {
         return Ok(());
@@ -648,9 +670,13 @@ fn validate_notification_secret_references(
                 .to_owned(),
         ));
     }
-    let added_or_changed = next_secret_ids
+    let existing_header_bindings = collect_header_secret_bindings(existing.custom_headers);
+    let signing_secret_added_or_changed =
+        next.signing_secret_id.is_some() && next.signing_secret_id != existing.signing_secret_id;
+    let header_binding_added_or_changed = next_header_bindings
         .iter()
-        .any(|id| !existing_secret_ids.contains(id));
+        .any(|binding| !existing_header_bindings.contains(binding));
+    let added_or_changed = signing_secret_added_or_changed || header_binding_added_or_changed;
     if !actor.has_permission(Permission::KeysManage) {
         if added_or_changed {
             return Err(ServerError::Forbidden(
@@ -21189,8 +21215,6 @@ impl MetadataStore for InMemoryStore {
         let custom_headers = validate_notification_custom_headers(req.kind, &req.custom_headers)?;
         let payload_properties =
             validate_notification_payload_properties(req.kind, &req.payload_properties)?;
-        let header_secret_ids: Vec<Uuid> =
-            custom_headers.iter().filter_map(|h| h.secret_id).collect();
 
         self.audited_write(|guard| {
             if guard.notification_channels.len() >= MAX_NOTIFICATION_CHANNELS {
@@ -21202,9 +21226,14 @@ impl MetadataStore for InMemoryStore {
                 guard,
                 actor,
                 req.kind,
-                req.secret_id,
-                &header_secret_ids,
-                &BTreeSet::new(),
+                NotificationSecretBindingState {
+                    signing_secret_id: req.secret_id,
+                    custom_headers: &custom_headers,
+                },
+                NotificationSecretBindingState {
+                    signing_secret_id: None,
+                    custom_headers: &[],
+                },
                 false,
             )?;
             for &pipeline_id in &pipeline_ids {
@@ -21373,20 +21402,19 @@ impl MetadataStore for InMemoryStore {
                 None if next_kind == NotificationChannelKind::GenericWebhook => existing_secret_id,
                 None => None,
             };
-            let next_header_secret_ids: Vec<Uuid> = validated_custom_headers
-                .iter()
-                .filter_map(|h| h.secret_id)
-                .collect();
-            let existing_secret_ids =
-                collect_channel_secret_ids(existing_secret_id, &existing_custom_headers);
             let url_changed = validated_url != existing_url;
             validate_notification_secret_references(
                 guard,
                 actor,
                 next_kind,
-                next_secret_id,
-                &next_header_secret_ids,
-                &existing_secret_ids,
+                NotificationSecretBindingState {
+                    signing_secret_id: next_secret_id,
+                    custom_headers: &validated_custom_headers,
+                },
+                NotificationSecretBindingState {
+                    signing_secret_id: existing_secret_id,
+                    custom_headers: &existing_custom_headers,
+                },
                 url_changed,
             )?;
             if let Some(ref pipeline_ids) = next_pipeline_ids {
@@ -21715,21 +21743,25 @@ impl MetadataStore for InMemoryStore {
         kind: NotificationChannelKind,
         url: &str,
         secret_id: Option<Uuid>,
-        header_secret_ids: &[Uuid],
+        custom_headers: &[crate::models::WebhookCustomHeader],
     ) -> Result<()> {
         let guard = self.read()?;
         let existing = channel_id.and_then(|id| guard.notification_channels.get(&id));
-        let existing_secret_ids = existing
-            .map(|c| collect_channel_secret_ids(c.secret_id, &c.custom_headers))
-            .unwrap_or_default();
+        let existing_signing_secret_id = existing.and_then(|c| c.secret_id);
+        let existing_custom_headers = existing.map(|c| c.custom_headers.as_slice()).unwrap_or(&[]);
         let url_changed = existing.is_none_or(|c| c.url != url);
         validate_notification_secret_references(
             &guard,
             actor,
             kind,
-            secret_id,
-            header_secret_ids,
-            &existing_secret_ids,
+            NotificationSecretBindingState {
+                signing_secret_id: secret_id,
+                custom_headers,
+            },
+            NotificationSecretBindingState {
+                signing_secret_id: existing_signing_secret_id,
+                custom_headers: existing_custom_headers,
+            },
             url_changed,
         )
     }

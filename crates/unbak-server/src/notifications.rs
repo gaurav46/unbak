@@ -2499,7 +2499,6 @@ pub async fn test_notification_channel_draft(
     let custom_headers = validate_notification_custom_headers(req.kind, &req.custom_headers)?;
     let payload_properties =
         validate_notification_payload_properties(req.kind, &req.payload_properties)?;
-    let header_secret_ids: Vec<Uuid> = custom_headers.iter().filter_map(|h| h.secret_id).collect();
 
     store
         .validate_notification_channel_secret_binding(
@@ -2508,7 +2507,7 @@ pub async fn test_notification_channel_draft(
             req.kind,
             &url,
             req.secret_id,
-            &header_secret_ids,
+            &custom_headers,
         )
         .await?;
 
@@ -6645,11 +6644,22 @@ mod tests {
         assert!(dbg_str.contains("<redacted>"));
         assert!(!dbg_str.contains("prod-ops"));
 
-        // Reserved headers rejected (case-insensitive).
+        // Reserved, hop-by-hop, framing, and cookie headers rejected (case-insensitive).
         for reserved in [
             "Host",
             "content-length",
             "Content-Type",
+            "Transfer-Encoding",
+            "Connection",
+            "Keep-Alive",
+            "Proxy-Connection",
+            "Proxy-Authorization",
+            "TE",
+            "Trailer",
+            "Upgrade",
+            "Expect",
+            "Cookie",
+            "Set-Cookie",
             "X-Unbak-Event",
             "x-unbak-signature-256",
             "X-Unbak-Custom",
@@ -6786,7 +6796,7 @@ mod tests {
             );
         }
 
-        // Payload properties: empty key, duplicate key, >32 cap.
+        // Payload properties: empty key, reserved prototype keys, duplicate key, >32 cap.
         assert!(
             validate_notification_payload_properties(
                 NotificationChannelKind::GenericWebhook,
@@ -6797,6 +6807,20 @@ mod tests {
             )
             .is_err()
         );
+        for forbidden_key in ["__proto__", "constructor", "prototype"] {
+            let err = validate_notification_payload_properties(
+                NotificationChannelKind::GenericWebhook,
+                &[WebhookPayloadProperty {
+                    key: forbidden_key.to_owned(),
+                    value_template: "val".to_owned(),
+                }],
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, ServerError::Validation(ref m) if m.contains("reserved")),
+                "expected reserved key validation error for {forbidden_key}, got {err:?}"
+            );
+        }
         assert!(
             validate_notification_payload_properties(
                 NotificationChannelKind::GenericWebhook,
@@ -7118,5 +7142,244 @@ mod tests {
         }
 
         server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn non_admin_cannot_rebind_or_exfiltrate_webhook_secrets_without_keys_manage() {
+        use crate::models::{
+            CreateNotificationChannelRequest, UpdateNotificationChannelRequest,
+            WebhookCustomHeader, WebhookPayloadProperty,
+        };
+
+        let store = Arc::new(InMemoryStore::new());
+        let (admin, signing_secret_id, _) = create_admin_and_secret(&store).await;
+        let header_secret_id = store
+            .create_secret(
+                &admin,
+                CreateSecretRequest {
+                    name: "webhook-header-token".to_owned(),
+                    purpose: "webhook_signing".to_owned(),
+                    kek_id: None,
+                    ciphertext_hex: Some("aa".repeat(32)),
+                    wrapped_dek_hex: Some("bb".repeat(32)),
+                    pqc_encrypted_secret: None,
+                },
+            )
+            .await
+            .expect("create header secret")
+            .id;
+
+        let op_profile = store
+            .create_user(NewUser {
+                username: "webhook.rebind.ops".to_owned(),
+                display_name: "Webhook Rebind Operator".to_owned(),
+                password_hash: "$argon2id$v=19$m=19456,t=2,p=1$dummy$dummy".to_owned(),
+                roles: vec![Role::Operator],
+            })
+            .await
+            .expect("create operator");
+        let op = AuthUser::interactive(op_profile);
+
+        let channel_url = "https://hooks.example.com/v1/alerts".to_owned();
+        let initial_headers = vec![WebhookCustomHeader {
+            name: "Authorization".to_owned(),
+            value: None,
+            secret_id: Some(header_secret_id),
+            value_prefix: Some("Bearer ".to_owned()),
+        }];
+        let saved = store
+            .create_notification_channel(
+                &admin,
+                CreateNotificationChannelRequest {
+                    name: "Signed Webhook".to_owned(),
+                    kind: NotificationChannelKind::GenericWebhook,
+                    url: channel_url.clone(),
+                    recipients: Vec::new(),
+                    events: vec![RealtimeEventKind::RunFailed],
+                    pipeline_ids: Vec::new(),
+                    environments: Vec::new(),
+                    enabled: true,
+                    secret_id: Some(signing_secret_id),
+                    custom_headers: initial_headers.clone(),
+                    payload_properties: Vec::new(),
+                },
+            )
+            .await
+            .expect("create signed channel");
+
+        // 1. Operator cannot copy the HMAC signing secret into custom_headers via update.
+        let copy_to_header_err = store
+            .update_notification_channel(
+                &op,
+                saved.id,
+                UpdateNotificationChannelRequest {
+                    name: None,
+                    kind: None,
+                    url: None,
+                    recipients: None,
+                    events: None,
+                    pipeline_ids: None,
+                    environments: None,
+                    enabled: None,
+                    secret_id: None,
+                    custom_headers: Some(vec![WebhookCustomHeader {
+                        name: "X-Leak".to_owned(),
+                        value: None,
+                        secret_id: Some(signing_secret_id),
+                        value_prefix: None,
+                    }]),
+                    payload_properties: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(copy_to_header_err, ServerError::Forbidden(_)));
+
+        // 2. Operator cannot copy the HMAC signing secret into custom_headers via draft test.
+        let draft_copy_err = test_notification_channel_draft(
+            store.as_ref(),
+            &op,
+            TestNotificationChannelDraftRequest {
+                name: saved.name.clone(),
+                kind: NotificationChannelKind::GenericWebhook,
+                url: channel_url.clone(),
+                recipients: Vec::new(),
+                events: vec![RealtimeEventKind::RunFailed],
+                secret_id: Some(signing_secret_id),
+                channel_id: Some(saved.id),
+                custom_headers: vec![WebhookCustomHeader {
+                    name: "X-Leak".to_owned(),
+                    value: None,
+                    secret_id: Some(signing_secret_id),
+                    value_prefix: None,
+                }],
+                payload_properties: Vec::new(),
+            },
+            fast_loopback_config(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(draft_copy_err, ServerError::Forbidden(_)));
+
+        // 3. Operator cannot rename an existing secret-backed header.
+        let rename_header_err = store
+            .update_notification_channel(
+                &op,
+                saved.id,
+                UpdateNotificationChannelRequest {
+                    name: None,
+                    kind: None,
+                    url: None,
+                    recipients: None,
+                    events: None,
+                    pipeline_ids: None,
+                    environments: None,
+                    enabled: None,
+                    secret_id: None,
+                    custom_headers: Some(vec![WebhookCustomHeader {
+                        name: "X-Renamed".to_owned(),
+                        value: None,
+                        secret_id: Some(header_secret_id),
+                        value_prefix: Some("Bearer ".to_owned()),
+                    }]),
+                    payload_properties: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(rename_header_err, ServerError::Forbidden(_)));
+
+        // 4. Operator cannot change value_prefix on an existing secret-backed header.
+        let prefix_change_err = store
+            .update_notification_channel(
+                &op,
+                saved.id,
+                UpdateNotificationChannelRequest {
+                    name: None,
+                    kind: None,
+                    url: None,
+                    recipients: None,
+                    events: None,
+                    pipeline_ids: None,
+                    environments: None,
+                    enabled: None,
+                    secret_id: None,
+                    custom_headers: Some(vec![WebhookCustomHeader {
+                        name: "Authorization".to_owned(),
+                        value: None,
+                        secret_id: Some(header_secret_id),
+                        value_prefix: None,
+                    }]),
+                    payload_properties: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(prefix_change_err, ServerError::Forbidden(_)));
+
+        // 5. Operator cannot copy a header secret into the signing secret slot.
+        let header_to_signing_err = store
+            .update_notification_channel(
+                &op,
+                saved.id,
+                UpdateNotificationChannelRequest {
+                    name: None,
+                    kind: None,
+                    url: None,
+                    recipients: None,
+                    events: None,
+                    pipeline_ids: None,
+                    environments: None,
+                    enabled: None,
+                    secret_id: Some(Some(header_secret_id)),
+                    custom_headers: None,
+                    payload_properties: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(header_to_signing_err, ServerError::Forbidden(_)));
+
+        // 6. Operator CAN update non-secret settings (plain headers, payload properties) when
+        // keeping existing secret bindings identical (header name comparison is case-insensitive).
+        let updated = store
+            .update_notification_channel(
+                &op,
+                saved.id,
+                UpdateNotificationChannelRequest {
+                    name: Some("Signed Webhook Updated".to_owned()),
+                    kind: None,
+                    url: None,
+                    recipients: None,
+                    events: None,
+                    pipeline_ids: None,
+                    environments: None,
+                    enabled: None,
+                    secret_id: Some(Some(signing_secret_id)),
+                    custom_headers: Some(vec![
+                        WebhookCustomHeader {
+                            name: "authorization".to_owned(),
+                            value: None,
+                            secret_id: Some(header_secret_id),
+                            value_prefix: Some("Bearer ".to_owned()),
+                        },
+                        WebhookCustomHeader {
+                            name: "X-Team".to_owned(),
+                            value: Some("secops".to_owned()),
+                            secret_id: None,
+                            value_prefix: None,
+                        },
+                    ]),
+                    payload_properties: Some(vec![WebhookPayloadProperty {
+                        key: "summary".to_owned(),
+                        value_template: "{summary}".to_owned(),
+                    }]),
+                },
+            )
+            .await
+            .expect("operator can edit non-secret fields with unchanged secret bindings");
+        assert_eq!(updated.name, "Signed Webhook Updated");
+        assert_eq!(updated.custom_headers.len(), 2);
+        assert_eq!(updated.payload_properties.len(), 1);
     }
 }

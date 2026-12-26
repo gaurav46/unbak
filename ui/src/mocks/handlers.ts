@@ -10654,15 +10654,29 @@ export const handlers: HttpHandler[] = [
         if (customHeaders.length > 16) {
           throw validation('notification channel supports at most 16 custom headers');
         }
+        const reservedHeaders = new Set([
+          'host',
+          'content-length',
+          'content-type',
+          'transfer-encoding',
+          'connection',
+          'keep-alive',
+          'proxy-connection',
+          'proxy-authorization',
+          'te',
+          'trailer',
+          'upgrade',
+          'expect',
+          'cookie',
+          'set-cookie',
+        ]);
         const seenHeaders = new Set<string>();
         for (const h of customHeaders) {
           const lower = h.name.toLowerCase();
           if (
             !h.name ||
             !/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(h.name) ||
-            lower === 'host' ||
-            lower === 'content-length' ||
-            lower === 'content-type' ||
+            reservedHeaders.has(lower) ||
             lower.startsWith('x-unbak-')
           ) {
             throw validation(`custom header \`${h.name}\` is invalid or reserved`);
@@ -10682,9 +10696,10 @@ export const handlers: HttpHandler[] = [
         if (payloadProperties.length > 32) {
           throw validation('notification channel supports at most 32 payload properties');
         }
+        const reservedKeys = new Set(['__proto__', 'constructor', 'prototype']);
         const seenKeys = new Set<string>();
         for (const p of payloadProperties) {
-          if (!p.key || seenKeys.has(p.key)) {
+          if (!p.key || reservedKeys.has(p.key) || seenKeys.has(p.key)) {
             throw validation(`invalid or duplicate payload property key \`${p.key}\``);
           }
           seenKeys.add(p.key);
