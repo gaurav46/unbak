@@ -29,7 +29,7 @@ includes it can be approved.
 A policy version is immutable once approved. It holds:
 
 - **Table and column selection.** An allow-list. Anything not listed is excluded.
-- **Column rules**: `keep | drop | null | redact(mask) | tokenize | fake | date_shift | generalize | cast`.
+- **Column rules**: `keep | drop | null | redact(mask) | character_scramble | tokenize | fake | date_shift | generalize | cast | json_mask | xml_mask | regex_mask | noise | constant | categorical | custom_categorical`.
 - **Row rules**: an exclusion predicate, or a conditional column rule. Example for a feature-key table:
 
 ```yaml
@@ -49,17 +49,26 @@ columns:
   be added. A table can carry both, for example a claim with `patient_id` and `member_id`. Each
   de-identified column then says which entity it follows (default: the table's primary entity).
 - **Target**: sink, database/namespace, RAW or LAKE type mode, environment tag (`prod-analytics`,
-  `lower-env`). Lower-env policies must not contain `keep` on any `phi.direct` column. That is a
-  validation error, not a warning.
+  `lower-env`). Lower-env policies forbid `keep`, `cast`, `generalize`, `categorical`, `noise` with
+  `scale <= 0.0`, and `redact` with `keep_last > 4` on `phi.direct` / `free_text_possible_phi`
+  columns (and additionally forbid any `redact` on `secret` columns), as well as unsafe
+  `on_parse_error` / `on_no_match` fallbacks or leaf rules inside `json_mask`, `xml_mask`, and
+  `regex_mask`. Violations are compile-time validation errors, not warnings.
 
-## 3.4 De-identification techniques (all four in v1)
+## 3.4 De-identification techniques
 
 | Technique | How | Keeps |
 |---|---|---|
 | Deterministic tokenize | HMAC-SHA256(key, normalized value), encoded to the column's type and length. For format-preserving values (SSN, MRN, phone) the option is 8-round mixed-radix Feistel FPE (`crates/unbak-deid/src/tokenize.rs`) preserving character classes and skeleton delimiters | Joins and FKs across tables and runs, uniqueness, length/format |
-| Realistic fake | A seeded generator. The seed is HMAC(key, entity key, column). Locale-aware fake names, addresses, phone numbers and emails that still pass validators | Consistency per entity (the same patient gets the same fake name everywhere), plausible UI data |
+| Realistic fake | A seeded generator (`HMAC(key, entity key, column)` or shared `link_group` persona) across 16 `FakeKind` categories (`first_name`, `last_name`, `full_name`, `email`, `phone`, `address`, `mrn`, `city`, `company`, `ssn`, `credit_card`, `ip_address`, `uuid`, `state`, `zip`, `country`) producing validator-friendly synthetic data | Consistency per entity (the same patient gets the same fake persona everywhere), plausible UI data |
 | Date shift | Offset = HMAC(key, entity key) mod ±N days (default ±180), applied to all date/datetime columns tagged for the entity. Optional generalize-to-year for DOB, and ages over 89 bucketed | Intervals within an entity, day-of-week optional |
-| Null / redact / generalize | Null, constant, partial mask (`***-**-1234`), ZIP→3 digits (with the Safe Harbor low-population ZIP3 list → `000`), numeric bucketing, truncate timestamps | Schema shape |
+| Null / redact / generalize / cast | All-null, partial mask (`***-**-1234`), ZIP→3 digits (with the 17 Safe Harbor low-population ZIP3 prefixes → `000`), year-only date generalization, numeric floor-bucketing, and Arrow type casting | Schema shape |
+| Semi-structured path masking (`json_mask`, `xml_mask`) | Ordered `JSONPath` / `XPath` leaf transforms compiled into a single-pass path trie automaton (`path_automaton.rs`) with bounded traversal (`MAX_PATH_TRAVERSAL_STEPS`) and configurable `ParseErrorFallback` | Document structure and unselected fields |
+| Character-class scrambling (`character_scramble`) | Replaces ASCII/Unicode letters with letters and digits with digits in place (optional `preserve_case`), using unkeyed OS CSPRNG by default or keyed HMAC-SHA256 when `consistent == true` | Punctuation, whitespace, symbols, and length |
+| Capture-group regex masking (`regex_mask`) | Evaluates ordered linear-time `regex` patterns, applies per-capture-group leaf rules on the first matching pattern (`replace_all` or first match), with `NoMatchFallback` | Surrounding non-sensitive text structure |
+| Numeric noise perturbation (`noise`) | Additive or multiplicative perturbation on integer, floating-point, and `Decimal128` columns with optional `[min, max]` clamping (unkeyed CSPRNG or keyed deterministic HMAC-SHA256) | Approximate numeric distributions and schema types |
+| Typed constant replacement (`constant`) | Parses a typed literal via `unbak_policy::parse_constant_literal` once per batch and fills the column (optionally preserving `NULL`s) | Schema type and optional `NULL` pattern |
+| Categorical & custom categorical sampling (`categorical`, `custom_categorical`) | Two-pass frequency-preserving resampling with `max_categories` cap (`categorical`) or single-pass weighted sampling from approved custom values (`custom_categorical`), unkeyed or entity-consistent | Category distributions and `NULL` rates |
 
 Key management ([ADR 0008](../adr/0008-keys-in-metadata-db.md)): tokenization, date-shift and fake-seed
 keys are generated by unbak and stored **encrypted in the metadata DB** (envelope encryption: a

@@ -7,13 +7,20 @@ for unbak ([ADR 0006](../../docs/adr/0006-deny-by-default.md),
 ## Purpose
 
 - Defines the canonical policy model (`PolicySpec`, `TablePolicy`, `TableMode` (`de_identify`,
-  `truncate`, `preserve_destination` / `TableMode::PreserveDestination`), `ColumnPolicy`,
-  `ColumnRule` including `ColumnRule::CharacterScramble`, `ColumnRule::Fake { link_group, .. }`,
-  `ColumnRule::JsonMask`, `ColumnRule::XmlMask`, and `ColumnRule::RegexMask`, `PathMaskRule`,
-  `ParseErrorFallback`, `RegexMaskRule`, `NoMatchFallback`, `RowRule`, `EntityBinding`,
-  `EnvironmentTag`, `EntityType`, `PolicyState`, `SubsettingConfig`, `LookupTableMode` (`full`,
-  `referenced_only`), `CycleBreakEdge`, and `VirtualForeignKey`) and re-exports
-  `ClassificationLabel` from `unbak-core`, with deterministic JSON and YAML serialization.
+  `truncate`, `preserve_destination` / `TableMode::PreserveDestination`), `ColumnPolicy` (including
+  optional `comment` for steward/reviewer masking rationale), `ColumnRule` including
+  `ColumnRule::CharacterScramble`, `ColumnRule::Fake { link_group, .. }`, `ColumnRule::JsonMask`,
+  `ColumnRule::XmlMask`, `ColumnRule::RegexMask`, `ColumnRule::Noise`, `ColumnRule::Constant`,
+  `ColumnRule::Categorical`, and `ColumnRule::CustomCategorical`, `PathMaskRule`,
+  `ParseErrorFallback`, `RegexMaskRule`, `NoMatchFallback`, `NoiseMode`, `FiniteF64`,
+  `CustomCategoryValue`, `RowRule`, `EntityBinding`, `EnvironmentTag`, `EntityType`, `PolicyState`,
+  `SubsettingConfig`, `LookupTableMode` (`full`, `referenced_only`), `CycleBreakEdge`, and
+  `VirtualForeignKey`) and re-exports `ClassificationLabel` from `unbak-core`, with deterministic
+  JSON and YAML serialization.
+- Implements shared typed constant literal parsing and validation (`constant_literal.rs`:
+  `ParsedConstant` and `parse_constant_literal`, re-exported from `lib.rs`) shared between
+  `unbak-policy` compile-time validation and `unbak-deid` runtime Arrow materialization for
+  `ColumnRule::Constant`.
 - Implements bounded semi-structured path parsing (`path.rs`: `JsonPath` and `XPath`, capping
   recursive descent at `MAX_RECURSIVE_DESCENT_SEGMENTS` (`3`) and rejecting consecutive recursive
   wildcards — `..*..*` in `JsonPath::parse` and `//*//*` in `XPath::parse`) and shared stateless
@@ -44,10 +51,12 @@ for unbak ([ADR 0006](../../docs/adr/0006-deny-by-default.md),
   (re-exported from `unbak-core`).
 - **Lower-env guard**: when `environment == EnvironmentTag::LowerEnv`, `enforce_lower_env_rule`
   returns a hard compile error for `ColumnRule::Keep`, `ColumnRule::Cast(_)`,
-  `ColumnRule::Generalize { .. }`, and `ColumnRule::Redact` with
+  `ColumnRule::Generalize { .. }`, `ColumnRule::Categorical { .. }`, `ColumnRule::Noise` with
+  `scale <= 0.0`, and `ColumnRule::Redact` with
   `keep_last > MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST` (`4`) on `ClassificationLabel::PhiDirect` and
   `ClassificationLabel::FreeTextPossiblePhi` columns, and rejects `ColumnRule::Keep`,
-  `ColumnRule::Cast(_)`, `ColumnRule::Redact { .. }`, and `ColumnRule::Generalize { .. }` on
+  `ColumnRule::Cast(_)`, `ColumnRule::Redact { .. }`, `ColumnRule::Generalize { .. }`,
+  `ColumnRule::Categorical { .. }`, and `ColumnRule::Noise` with `scale <= 0.0` on
   `ClassificationLabel::Secret` columns — both directly and inside `RowRule::ConditionalColumn`.
   For `ColumnRule::JsonMask` and `ColumnRule::XmlMask`, `is_lower_env_semi_structured_forbidden`
   enforces the same posture on `on_parse_error` (`ParseErrorFallback::Keep` forbidden on
