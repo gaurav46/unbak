@@ -1324,7 +1324,8 @@ fn try_chunk_range_at(
 /// Resolve the overlapping chunk range using `hint_idx` (and `hint_idx + 1`) as an O(1) fast path
 /// before falling back to binary search via [`chunk_range_overlapping_page`].
 #[inline]
-fn chunk_range_overlapping_page_with_hint(
+#[must_use]
+pub(crate) fn chunk_range_overlapping_page_with_hint(
     container: &BakContainer,
     page_mtf_offset: u64,
     hint_idx: Option<usize>,
@@ -1408,13 +1409,17 @@ impl SelectedChunksPlan {
     }
 }
 
-/// Reusable decoders and `ByteBudget`-accounted compressed-read scratch buffer for selective
-/// `MSSQLBAK` v2 chunk decompression across streaming windows.
+/// Maximum number of pooled run buffers retained across selective v2 windows.
+const MAX_POOLED_RUN_BUFFERS: usize = 32;
+
+/// Reusable decoders and `ByteBudget`-accounted compressed-read scratch and pooled run buffers
+/// for selective `MSSQLBAK` v2 chunk decompression across streaming windows.
 ///
-/// Fields are ordered so `comp_scratch` drops before `scratch_permit` is released back to
-/// `ByteBudget`.
+/// Fields are ordered so `comp_scratch` and `run_buf_pool` drop before `scratch_permit` releases
+/// bytes back to `ByteBudget`.
 pub(crate) struct SelectiveDecompressScratch {
     comp_scratch: Vec<u8>,
+    run_buf_pool: Vec<Vec<u8>>,
     xpress_decoder: XpressHuffmanDecoder,
     zstd_decoder: Option<ZstdChunkDecoder>,
     scratch_permit: Option<BudgetPermit>,
@@ -1424,16 +1429,18 @@ impl SelectiveDecompressScratch {
     pub(crate) fn new() -> Self {
         Self {
             comp_scratch: Vec::new(),
+            run_buf_pool: Vec::new(),
             xpress_decoder: XpressHuffmanDecoder::new(),
             zstd_decoder: None,
             scratch_permit: None,
         }
     }
 
-    /// Release the scratch buffer and any retained `ByteBudget` scratch permit while keeping
-    /// the XPRESS and ZSTD decoders warm for subsequent windows.
+    /// Release all scratch and pooled run buffers and any retained `ByteBudget` scratch permit
+    /// while keeping the XPRESS and ZSTD decoders warm for subsequent windows.
     pub(crate) fn release_scratch_buffers(&mut self) {
         self.comp_scratch = Vec::new();
+        self.run_buf_pool = Vec::new();
         self.scratch_permit = None;
     }
 
@@ -1452,8 +1459,18 @@ impl SelectiveDecompressScratch {
     }
 
     #[must_use]
+    pub(crate) fn run_buf_pool_capacity(&self) -> usize {
+        self.run_buf_pool
+            .iter()
+            .map(Vec::capacity)
+            .fold(0usize, usize::saturating_add)
+    }
+
+    #[must_use]
     pub(crate) fn scratch_capacity_bytes(&self) -> usize {
-        self.comp_scratch.capacity()
+        self.comp_scratch
+            .capacity()
+            .saturating_add(self.run_buf_pool_capacity())
     }
 
     #[must_use]
@@ -1469,9 +1486,145 @@ impl SelectiveDecompressScratch {
         self.scratch_permit = Some(permit);
     }
 
+    /// Drop any pooled run buffers not matched by `plan` (freeing their `Vec<u8>` allocations
+    /// before releasing their bytes from `scratch_permit`) and return the exact combined capacity
+    /// of active run buffers required for `plan`.
+    pub(crate) fn trim_unused_and_plan_run_bytes(
+        &mut self,
+        container: &BakContainer,
+        plan: &SelectedChunksPlan,
+    ) -> BakResult<usize> {
+        let pool_len = self.run_buf_pool.len().min(MAX_POOLED_RUN_BUFFERS);
+        let mut used = [false; MAX_POOLED_RUN_BUFFERS];
+        let mut total = 0usize;
+
+        for &(start, end) in &plan.runs {
+            let slice = container
+                .chunks
+                .get(start..end)
+                .ok_or(BakError::InvalidContainer {
+                    offset: 0,
+                    detail: "selective chunk run out of bounds",
+                })?;
+            let mut run_uncomp = 0usize;
+            for c in slice {
+                run_uncomp =
+                    run_uncomp
+                        .checked_add(c.uncompressed_len)
+                        .ok_or(BakError::Overflow {
+                            context: "selective_run_uncomp_len",
+                        })?;
+            }
+            let mut best_idx: Option<usize> = None;
+            let mut best_cap = usize::MAX;
+            for (idx, buf) in self.run_buf_pool.iter().take(pool_len).enumerate() {
+                let cap = buf.capacity();
+                if !used[idx] && cap >= run_uncomp && cap < best_cap {
+                    best_idx = Some(idx);
+                    best_cap = cap;
+                }
+            }
+            if let Some(idx) = best_idx {
+                used[idx] = true;
+                total = total.checked_add(best_cap).ok_or(BakError::Overflow {
+                    context: "selective_planned_run_pool_bytes",
+                })?;
+            } else {
+                total = total.checked_add(run_uncomp).ok_or(BakError::Overflow {
+                    context: "selective_planned_run_pool_bytes",
+                })?;
+            }
+        }
+
+        let mut released_bytes = 0usize;
+        let mut idx = 0usize;
+        self.run_buf_pool.retain(|buf| {
+            let keep = idx < MAX_POOLED_RUN_BUFFERS && used[idx];
+            if !keep {
+                released_bytes = released_bytes.saturating_add(buf.capacity());
+            }
+            idx += 1;
+            keep
+        });
+        if released_bytes > 0
+            && let Some(permit) = self.scratch_permit.as_mut()
+        {
+            let release = released_bytes.min(permit.bytes());
+            if release == permit.bytes() {
+                self.scratch_permit = None;
+            } else if release > 0 {
+                permit.release(release).map_err(BakError::Core)?;
+            }
+        }
+        Ok(total)
+    }
+
+    /// Take the smallest pooled run buffer with capacity `>= min_capacity`, or allocate a fresh
+    /// buffer with `min_capacity`.
+    fn take_run_buf(&mut self, min_capacity: usize) -> Vec<u8> {
+        let mut best_idx: Option<usize> = None;
+        let mut best_cap = usize::MAX;
+        for (idx, buf) in self.run_buf_pool.iter().enumerate() {
+            let cap = buf.capacity();
+            if cap >= min_capacity && cap < best_cap {
+                best_idx = Some(idx);
+                best_cap = cap;
+            }
+        }
+        if let Some(idx) = best_idx {
+            let mut buf = self.run_buf_pool.swap_remove(idx);
+            buf.clear();
+            buf
+        } else {
+            Vec::with_capacity(min_capacity)
+        }
+    }
+
+    /// Recycle finished window run buffers into `self.run_buf_pool` up to `max_pool_bytes`
+    /// total retained capacity, merging each retained run's `BudgetPermit` into `scratch_permit`.
+    /// Any run that exceeds the cap drops its `Vec<u8>` before releasing its `BudgetPermit`.
+    pub(crate) fn recycle_runs(&mut self, runs: Vec<DecompressedChunkRun>, max_pool_bytes: usize) {
+        let mut pooled_bytes = self.run_buf_pool_capacity();
+        for DecompressedChunkRun {
+            mut bytes, permit, ..
+        } in runs
+        {
+            bytes.clear();
+            let cap = bytes.capacity();
+            let fits_cap = cap > 0
+                && self.run_buf_pool.len() < MAX_POOLED_RUN_BUFFERS
+                && pooled_bytes
+                    .checked_add(cap)
+                    .is_some_and(|next| next <= max_pool_bytes);
+            let budget_compatible = self.scratch_permit.is_none() || permit.is_some();
+            if fits_cap && budget_compatible {
+                if let Some(run_permit) = permit {
+                    if let Some(existing) = self.scratch_permit.as_mut() {
+                        if existing.merge(run_permit).is_err() {
+                            drop(bytes);
+                            continue;
+                        }
+                    } else {
+                        self.scratch_permit = Some(run_permit);
+                    }
+                }
+                self.run_buf_pool.push(bytes);
+                pooled_bytes = pooled_bytes.saturating_add(cap);
+            } else {
+                drop(bytes);
+                drop(permit);
+            }
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn comp_scratch_ptr(&self) -> *const u8 {
         self.comp_scratch.as_ptr()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn run_buf_pool_len(&self) -> usize {
+        self.run_buf_pool.len()
     }
 
     #[cfg(test)]
@@ -1480,22 +1633,18 @@ impl SelectiveDecompressScratch {
     }
 }
 
-/// Compute the deduplicated contiguous chunk runs and exact `ByteBudget` requirements for
-/// `chunk_indices` without performing any I/O.
-pub(crate) fn plan_selected_chunks(
+/// Compute exact `ByteBudget` requirements for pre-merged, sorted, disjoint half-open chunk runs
+/// `(start, end)` without cloning or re-sorting chunk indices.
+pub(crate) fn plan_selected_chunk_runs(
     container: &BakContainer,
-    chunk_indices: &[usize],
+    runs: Vec<(usize, usize)>,
     max_output_bytes: usize,
     budget_capacity: Option<usize>,
     total_compressed_bytes: u64,
 ) -> BakResult<SelectedChunksPlan> {
-    let mut unique: Vec<usize> = chunk_indices.to_vec();
-    unique.sort_unstable();
-    unique.dedup();
-
-    if unique.is_empty() {
+    if runs.is_empty() {
         return Ok(SelectedChunksPlan {
-            runs: Vec::new(),
+            runs,
             unique_count: 0,
             total_uncomp: 0,
             comp_scratch_bytes: 0,
@@ -1504,7 +1653,7 @@ pub(crate) fn plan_selected_chunks(
         });
     }
 
-    let runs = merge_contiguous_chunk_runs(&unique)?;
+    let mut unique_count = 0usize;
     let mut total_uncomp = 0usize;
 
     for &(start, end) in &runs {
@@ -1514,6 +1663,11 @@ pub(crate) fn plan_selected_chunks(
             .ok_or(BakError::InvalidContainer {
                 offset: 0,
                 detail: "selective chunk run out of bounds",
+            })?;
+        unique_count = unique_count
+            .checked_add(slice.len())
+            .ok_or(BakError::Overflow {
+                context: "selective_unique_chunk_count",
             })?;
         for c in slice {
             total_uncomp =
@@ -1553,7 +1707,7 @@ pub(crate) fn plan_selected_chunks(
 
     Ok(SelectedChunksPlan {
         runs,
-        unique_count: unique.len(),
+        unique_count,
         total_uncomp,
         comp_scratch_bytes,
         scratch_bytes: comp_scratch_bytes,
@@ -1561,8 +1715,53 @@ pub(crate) fn plan_selected_chunks(
     })
 }
 
+/// Compute contiguous chunk runs and exact `ByteBudget` requirements for strictly increasing
+/// (already sorted and deduplicated) `sorted_unique_chunks` without cloning or re-sorting.
+pub(crate) fn plan_selected_sorted_chunks(
+    container: &BakContainer,
+    sorted_unique_chunks: &[usize],
+    max_output_bytes: usize,
+    budget_capacity: Option<usize>,
+    total_compressed_bytes: u64,
+) -> BakResult<SelectedChunksPlan> {
+    debug_assert!(
+        sorted_unique_chunks.windows(2).all(|w| w[0] < w[1]),
+        "plan_selected_sorted_chunks requires strictly increasing unique chunk indices"
+    );
+    let runs = merge_contiguous_chunk_runs(sorted_unique_chunks)?;
+    plan_selected_chunk_runs(
+        container,
+        runs,
+        max_output_bytes,
+        budget_capacity,
+        total_compressed_bytes,
+    )
+}
+
+/// Compute the deduplicated contiguous chunk runs and exact `ByteBudget` requirements for
+/// `chunk_indices` without performing any I/O.
+pub(crate) fn plan_selected_chunks(
+    container: &BakContainer,
+    chunk_indices: &[usize],
+    max_output_bytes: usize,
+    budget_capacity: Option<usize>,
+    total_compressed_bytes: u64,
+) -> BakResult<SelectedChunksPlan> {
+    let mut unique: Vec<usize> = chunk_indices.to_vec();
+    unique.sort_unstable();
+    unique.dedup();
+    plan_selected_sorted_chunks(
+        container,
+        &unique,
+        max_output_bytes,
+        budget_capacity,
+        total_compressed_bytes,
+    )
+}
+
 /// Decompress a pre-planned set of chunks using a caller-held [`BudgetPermit`] (containing at least
-/// `plan.peak_bytes()`), splitting each run's permit off `permit` without calling `ByteBudget::acquire`.
+/// `plan.peak_bytes()` plus any retained/pooled buffer headroom), splitting each run's permit off
+/// `permit` without calling `ByteBudget::acquire`.
 pub(crate) fn decompress_selected_chunks_with_permit<R: BakReadAt + ?Sized>(
     reader: &R,
     container: &BakContainer,
@@ -1613,13 +1812,14 @@ pub(crate) fn decompress_selected_chunks_with_permit<R: BakReadAt + ?Sized>(
                 compressed_bytes_read.saturating_add(u64::try_from(c.payload_len).unwrap_or(0));
         }
 
+        let mut buf = scratch.take_run_buf(run_uncomp);
+        let permit_bytes = buf.capacity().max(run_uncomp);
         let run_permit = if let Some(p) = permit.as_deref_mut() {
-            Some(p.split(run_uncomp)?)
+            Some(p.split(permit_bytes)?)
         } else {
             None
         };
 
-        let mut buf = Vec::with_capacity(run_uncomp);
         container.decompress_chunk_range_from_reader_with_cap(
             reader,
             start,
@@ -1666,6 +1866,8 @@ pub struct SelectiveWindowBenchMetrics {
     pub total_compressed_bytes: u64,
     /// Number of scratch buffer allocations across all windows.
     pub scratch_allocations: usize,
+    /// Number of run buffer allocations across all windows.
+    pub run_buffer_allocations: usize,
 }
 
 /// Plan and decompress `windows` against `container` and `reader`, optionally repeating
@@ -1691,29 +1893,39 @@ pub fn bench_plan_and_decompress_windows<R: BakReadAt + ?Sized>(
 
     let mut scratch = SelectiveDecompressScratch::new();
     let mut prev_comp: Option<(*const u8, usize)> = None;
+    let mut seen_run_bufs: Vec<(*const u8, usize)> = Vec::new();
     let mut chunks_decompressed = 0usize;
     let mut compressed_bytes_read = 0u64;
     let mut total_compressed_bytes = 0u64;
     let mut scratch_allocations = 0usize;
+    let mut run_buffer_allocations = 0usize;
+
+    let plan_window = |chunks: &[usize]| {
+        if chunks.windows(2).all(|w| w[0] < w[1]) {
+            plan_selected_sorted_chunks(
+                container,
+                chunks,
+                max_output_bytes,
+                budget_capacity,
+                cached_total_compressed,
+            )
+        } else {
+            plan_selected_chunks(
+                container,
+                chunks,
+                max_output_bytes,
+                budget_capacity,
+                cached_total_compressed,
+            )
+        }
+    };
 
     for window in windows {
-        let mut plan = plan_selected_chunks(
-            container,
-            window,
-            max_output_bytes,
-            budget_capacity,
-            cached_total_compressed,
-        )?;
+        let mut plan = plan_window(window)?;
         for step in 1..=shrink_steps_per_window {
             let trimmed_len = window.len().saturating_sub(step).max(1);
             if let Some(sub) = window.get(..trimmed_len) {
-                plan = plan_selected_chunks(
-                    container,
-                    sub,
-                    max_output_bytes,
-                    budget_capacity,
-                    cached_total_compressed,
-                )?;
+                plan = plan_window(sub)?;
             }
         }
         let (runs, stats) = decompress_selected_chunks_with_permit(
@@ -1724,7 +1936,15 @@ pub fn bench_plan_and_decompress_windows<R: BakReadAt + ?Sized>(
             None,
             None,
         )?;
-        std::hint::black_box(runs);
+        for run in &runs {
+            let run_buf_key = (run.bytes.as_ptr(), run.bytes.capacity());
+            if run_buf_key.1 > 0 && !seen_run_bufs.contains(&run_buf_key) {
+                run_buffer_allocations += 1;
+                seen_run_bufs.push(run_buf_key);
+            }
+        }
+        std::hint::black_box(&runs);
+        scratch.recycle_runs(runs, max_output_bytes);
         chunks_decompressed = chunks_decompressed.saturating_add(stats.chunks_decompressed);
         compressed_bytes_read = compressed_bytes_read.saturating_add(stats.compressed_bytes_read);
         total_compressed_bytes = stats.total_compressed_bytes;
@@ -1744,6 +1964,7 @@ pub fn bench_plan_and_decompress_windows<R: BakReadAt + ?Sized>(
         compressed_bytes_read,
         total_compressed_bytes,
         scratch_allocations,
+        run_buffer_allocations,
     })
 }
 
@@ -2759,5 +2980,198 @@ mod tests {
             index.chunks_for_extent_range_cancellable(&container, range, Some(&cancel)),
             Err(CoreError::Cancelled)
         ));
+    }
+
+    #[test]
+    fn plan_selected_sorted_and_runs_match_plan_selected_chunks() {
+        let (container, _bak_bytes, _raws, expected_total_comp) =
+            build_zstd_scratch_test_container();
+
+        let cases: &[(&[usize], Option<usize>)] = &[
+            (&[], None),
+            (&[0], None),
+            (&[0, 1], Some(65_536)),
+            (&[0, 2], Some(16_384)),
+            (&[0, 1, 2], Some(32_768)),
+        ];
+        for &(sorted, budget_cap) in cases {
+            let mut unsorted = sorted.to_vec();
+            unsorted.reverse();
+            if let Some(&first) = sorted.first() {
+                unsorted.push(first);
+            }
+            let expected = plan_selected_chunks(
+                &container,
+                &unsorted,
+                65_536,
+                budget_cap,
+                expected_total_comp,
+            )
+            .expect("reference plan");
+            let from_sorted = plan_selected_sorted_chunks(
+                &container,
+                sorted,
+                65_536,
+                budget_cap,
+                expected_total_comp,
+            )
+            .expect("sorted plan");
+            let from_runs = plan_selected_chunk_runs(
+                &container,
+                expected.runs.clone(),
+                65_536,
+                budget_cap,
+                expected_total_comp,
+            )
+            .expect("runs plan");
+
+            for actual in [&from_sorted, &from_runs] {
+                assert_eq!(actual.runs, expected.runs);
+                assert_eq!(actual.unique_count, expected.unique_count);
+                assert_eq!(actual.total_uncomp, expected.total_uncomp);
+                assert_eq!(actual.comp_scratch_bytes, expected.comp_scratch_bytes);
+                assert_eq!(actual.scratch_bytes, expected.scratch_bytes);
+                assert_eq!(
+                    actual.total_compressed_bytes,
+                    expected.total_compressed_bytes
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[expect(clippy::too_many_lines)]
+    fn selective_decompress_scratch_pools_reuses_caps_and_releases_run_buffers() {
+        use crate::reader::SliceReader;
+        use unbak_core::ByteBudget;
+
+        let (container, bak_bytes, [raw0, raw1, raw2], expected_total_comp) =
+            build_zstd_scratch_test_container();
+        let reader = SliceReader(&bak_bytes);
+        let budget = ByteBudget::new(1024 * 1024).expect("budget");
+        let mut scratch = SelectiveDecompressScratch::new();
+
+        // Window 1: chunk 0 (4096 B). Recycle run buffer with its ByteBudget permit.
+        let p0 = plan_selected_sorted_chunks(&container, &[0], 65_536, None, expected_total_comp)
+            .expect("p0");
+        let mut permit0 = budget
+            .try_acquire(p0.peak_bytes().expect("peak0"))
+            .expect("try_acquire")
+            .expect("permit0");
+        let (runs0, _) = decompress_selected_chunks_with_permit(
+            &reader,
+            &container,
+            &p0,
+            &mut scratch,
+            Some(&mut permit0),
+            None,
+        )
+        .expect("w0");
+        assert_eq!(runs0[0].bytes, raw0);
+        let run_ptr_0 = runs0[0].bytes.as_ptr();
+        let comp_cap = scratch.comp_scratch_capacity();
+        let comp_permit = permit0.split(comp_cap).expect("comp permit");
+        scratch.set_scratch_permit(comp_permit);
+        drop(permit0);
+
+        scratch.recycle_runs(runs0, 65_536);
+        assert_eq!(scratch.run_buf_pool_len(), 1);
+        assert!(scratch.run_buf_pool_capacity() >= raw0.len());
+        assert_eq!(scratch.permit_bytes(), scratch.scratch_capacity_bytes());
+        assert_eq!(budget.stats().in_use, scratch.permit_bytes());
+
+        // Window 2: chunk 1 (4096 B) reuses the pooled run buffer pointer with zero new allocation.
+        let p1 = plan_selected_sorted_chunks(&container, &[1], 65_536, None, expected_total_comp)
+            .expect("p1");
+        let planned_runs = scratch
+            .trim_unused_and_plan_run_bytes(&container, &p1)
+            .expect("plan runs");
+        assert_eq!(planned_runs, raw1.len());
+        let mut permit1 = scratch.take_scratch_permit().expect("reused permit");
+        let needed1 = planned_runs + scratch.comp_scratch_capacity().max(p1.comp_scratch_bytes);
+        if permit1.bytes() < needed1 {
+            let extra = budget
+                .try_acquire(needed1 - permit1.bytes())
+                .expect("try_acquire")
+                .expect("extra");
+            permit1.merge(extra).expect("merge");
+        }
+        let (runs1, _) = decompress_selected_chunks_with_permit(
+            &reader,
+            &container,
+            &p1,
+            &mut scratch,
+            Some(&mut permit1),
+            None,
+        )
+        .expect("w1");
+        assert_eq!(runs1[0].bytes, raw1);
+        assert_eq!(
+            runs1[0].bytes.as_ptr(),
+            run_ptr_0,
+            "expected pooled run buffer pointer reuse across consecutive same-size windows"
+        );
+        drop((runs1, permit1));
+
+        // Oversized run (chunk 2 = 8192 B) is NOT retained when max_pool_bytes = 4096.
+        let p2 = plan_selected_sorted_chunks(&container, &[2], 65_536, None, expected_total_comp)
+            .expect("p2");
+        let mut permit2 = budget
+            .try_acquire(p2.peak_bytes().expect("peak2"))
+            .expect("try_acquire")
+            .expect("permit2");
+        let (runs2, _) = decompress_selected_chunks_with_permit(
+            &reader,
+            &container,
+            &p2,
+            &mut scratch,
+            Some(&mut permit2),
+            None,
+        )
+        .expect("w2");
+        assert_eq!(runs2[0].bytes, raw2);
+        drop(permit2);
+        scratch.recycle_runs(runs2, 4096);
+        assert_eq!(scratch.run_buf_pool_len(), 0);
+        assert_eq!(scratch.run_buf_pool_capacity(), 0);
+        assert_eq!(budget.stats().in_use, 0);
+
+        // release_scratch_buffers drops pooled run buffers + permits while keeping ZSTD decoder warm.
+        let mut permit3 = budget
+            .try_acquire(p0.peak_bytes().expect("peak0"))
+            .expect("try_acquire")
+            .expect("permit3");
+        let (runs3, _) = decompress_selected_chunks_with_permit(
+            &reader,
+            &container,
+            &p0,
+            &mut scratch,
+            Some(&mut permit3),
+            None,
+        )
+        .expect("w3");
+        drop(permit3);
+        scratch.recycle_runs(runs3, 65_536);
+        assert_eq!(scratch.run_buf_pool_len(), 1);
+        assert!(budget.stats().in_use >= raw0.len());
+        scratch.release_scratch_buffers();
+        assert_eq!(scratch.run_buf_pool_len(), 0);
+        assert_eq!(scratch.run_buf_pool_capacity(), 0);
+        assert_eq!(scratch.permit_bytes(), 0);
+        assert_eq!(budget.stats().in_use, 0);
+        assert!(scratch.has_zstd_decoder());
+
+        // bench_plan_and_decompress_windows reuses the single pooled run buffer across windows.
+        let metrics = bench_plan_and_decompress_windows(
+            &reader,
+            &container,
+            &[vec![0], vec![1], vec![0], vec![1]],
+            65_536,
+            None,
+            0,
+        )
+        .expect("bench windows");
+        assert_eq!(metrics.chunks_decompressed, 4);
+        assert_eq!(metrics.run_buffer_allocations, 1);
     }
 }

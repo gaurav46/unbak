@@ -181,9 +181,10 @@ fn bench_multi_window_v2(
         .unwrap_or(0);
     let metrics = last_metrics.expect("at least one iteration");
     println!(
-        "{label:<36} median={median_ms:7.3} ms ({:6.2} us/win)  scratch_allocs={:<4}  chunks={}  median_minflt={median_minflt}",
+        "{label:<36} median={median_ms:7.3} ms ({:6.2} us/win)  scratch_allocs={:<4}  run_allocs={:<4}  chunks={}  median_minflt={median_minflt}",
         (median_ms * 1_000.0) / (MULTI_WINDOW_COUNT as f64),
         metrics.scratch_allocations,
+        metrics.run_buffer_allocations,
         metrics.chunks_decompressed,
     );
 }
