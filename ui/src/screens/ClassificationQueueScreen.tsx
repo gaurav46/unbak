@@ -7,6 +7,7 @@ import {
   useRef,
   useState,
   type Ref,
+  type RefObject,
 } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { useVirtualizer } from '@tanstack/react-virtual';
@@ -46,6 +47,7 @@ import type {
   ClassificationRulePackRecord,
   ClassificationSuggestion,
   Connection,
+  DiscoveryJob,
   ReviewDecision,
   SuggestionStatus,
   UnmaskSampleResponse,
@@ -330,6 +332,48 @@ interface TrackedQueueScan {
   action: 'rescan' | 'cancel';
 }
 
+const QueueDiscoveryStatusStrip = memo(function QueueDiscoveryStatusStrip({
+  job,
+  canScan,
+  isTriggering,
+  isCancelling,
+  onRetry,
+  onCancel,
+  primaryFocusRef,
+}: {
+  job: DiscoveryJob;
+  canScan: boolean;
+  isTriggering: boolean;
+  isCancelling: boolean;
+  onRetry: () => void;
+  onCancel: () => void;
+  primaryFocusRef: RefObject<HTMLButtonElement | null>;
+}) {
+  const isActiveJob = job.status === 'pending' || job.status === 'leased';
+  const nowMs = useLiveClock(
+    isActiveJob || job.status === 'completed',
+    isActiveJob ? 1_000 : 30_000,
+  );
+  const pendingTimedOut = isDiscoveryPendingTimedOut(job, nowMs);
+
+  return (
+    <DiscoveryStatusStrip
+      testId="queue-discovery-status-strip"
+      job={job}
+      nowMs={nowMs}
+      pendingTimedOut={pendingTimedOut}
+      canScan={canScan}
+      isTriggering={isTriggering}
+      isCancelling={isCancelling}
+      onRetry={onRetry}
+      onCancel={onCancel}
+      primaryFocusRef={primaryFocusRef}
+      showCompletedIcon
+      subSecondLabel="Just now"
+    />
+  );
+});
+
 const EMPTY_FAILED_REVIEWS: ReadonlyMap<string, FailedReviewItem> = new Map();
 
 function formatFailureBanner(
@@ -489,14 +533,6 @@ export function ClassificationQueueScreen({
       (isTrackedLatestJob &&
         (latestDiscoveryJob.status === 'completed' || latestDiscoveryJob.status === 'cancelled'))),
   );
-
-  const liveNowMs = useLiveClock(
-    isDiscoveryActive || (shouldShowStatusStrip && latestDiscoveryJob?.status === 'completed'),
-    isDiscoveryActive ? 1_000 : 30_000,
-  );
-
-  const pendingTimedOut =
-    isDiscoveryActive && isDiscoveryPendingTimedOut(latestDiscoveryJob, liveNowMs);
 
   const showCancelError =
     Boolean(cancelDiscovery.error) &&
@@ -1588,19 +1624,14 @@ export function ClassificationQueueScreen({
                   ) : (
                     shouldShowStatusStrip &&
                     latestDiscoveryJob && (
-                      <DiscoveryStatusStrip
-                        testId="queue-discovery-status-strip"
+                      <QueueDiscoveryStatusStrip
                         job={latestDiscoveryJob}
-                        nowMs={liveNowMs}
-                        pendingTimedOut={pendingTimedOut}
                         canScan={!rescanDisabled}
                         isTriggering={triggerDiscovery.isPending}
                         isCancelling={isCancelDiscoveryPending}
                         onRetry={handleQueueRescan}
                         onCancel={handleCancelScan}
                         primaryFocusRef={rescanButtonRef}
-                        showCompletedIcon
-                        subSecondLabel="Just now"
                       />
                     )
                   )}
