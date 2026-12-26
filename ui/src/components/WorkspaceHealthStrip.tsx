@@ -19,35 +19,35 @@ const STATUS_PILLS: readonly StatusPillConfig[] = [
   {
     status: 'failing',
     label: 'Failing',
-    barClass: 'bg-rose-600 hover:bg-rose-700',
+    barClass: 'bg-rose-600',
     dotClass: 'bg-rose-600',
     activePillClass: 'border-rose-600 bg-rose-50 text-rose-800 font-semibold',
   },
   {
     status: 'running',
     label: 'Running',
-    barClass: 'bg-sky-600 hover:bg-sky-700',
+    barClass: 'bg-sky-600',
     dotClass: 'bg-sky-600',
     activePillClass: 'border-sky-600 bg-sky-50 text-sky-800 font-semibold',
   },
   {
     status: 'healthy',
     label: 'Healthy',
-    barClass: 'bg-indigo-600 hover:bg-indigo-700',
+    barClass: 'bg-indigo-600',
     dotClass: 'bg-indigo-600',
     activePillClass: 'border-indigo-600 bg-indigo-50 text-indigo-800 font-semibold',
   },
   {
     status: 'paused',
     label: 'Paused',
-    barClass: 'bg-amber-600 hover:bg-amber-700',
+    barClass: 'bg-amber-600',
     dotClass: 'bg-amber-600',
     activePillClass: 'border-amber-600 bg-amber-50 text-amber-800 font-semibold',
   },
   {
     status: 'never_run',
     label: 'Never run',
-    barClass: 'bg-slate-300 hover:bg-slate-400',
+    barClass: 'bg-slate-400',
     dotClass: 'bg-slate-400',
     activePillClass: 'border-slate-500 bg-slate-100 text-slate-900 font-semibold',
   },
@@ -92,7 +92,7 @@ export function WorkspaceHealthStrip({
           </span>
         </div>
         <div
-          role="group"
+          role="img"
           aria-label={
             total > 0
               ? `${total} pipelines: ${resolved.failing} failing, ${resolved.running} running, ${resolved.healthy} healthy, ${resolved.paused} paused, ${resolved.never_run} never run`
@@ -107,15 +107,12 @@ export function WorkspaceHealthStrip({
               if (value <= 0) return null;
               const widthPct = (value / total) * 100;
               return (
-                <button
+                <div
                   key={pill.status}
-                  type="button"
-                  onClick={() => handleToggle(pill.status)}
                   title={`${pill.label}: ${value}`}
-                  aria-label={`Filter by ${pill.label.toLowerCase()} pipelines (${value})`}
                   data-testid={`workspace-health-segment-${pill.status}`}
                   style={{ width: `${widthPct}%` }}
-                  className={`h-full transition-opacity first:border-l-0 border-l border-white focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-indigo-600 cursor-pointer ${pill.barClass} ${
+                  className={`h-full transition-opacity first:border-l-0 border-l border-white ${pill.barClass} ${
                     activeStatus && activeStatus !== pill.status ? 'opacity-45' : 'opacity-100'
                   }`}
                 />
@@ -125,17 +122,16 @@ export function WorkspaceHealthStrip({
       </div>
 
       <div
-        role="tablist"
+        role="group"
         aria-label="Filter pipelines by health status"
         className="flex flex-wrap items-center gap-1.5"
       >
         <button
           type="button"
-          role="tab"
-          aria-selected={activeStatus === ''}
+          aria-pressed={activeStatus === ''}
           data-testid="workspace-health-pill-all"
           onClick={() => onSelectStatus('')}
-          className={`px-3 py-1 rounded-full border text-xs transition-colors tabular-nums cursor-pointer focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 ${
+          className={`min-h-6 px-3 py-1 rounded-full border text-xs transition-colors inline-flex items-center tabular-nums cursor-pointer focus-ring-visible ${
             activeStatus === ''
               ? 'border-indigo-600 bg-indigo-50 text-indigo-800 font-semibold'
               : 'border-outline bg-white text-slate-700 hover:bg-slate-50 font-medium'
@@ -150,11 +146,10 @@ export function WorkspaceHealthStrip({
             <button
               key={pill.status}
               type="button"
-              role="tab"
-              aria-selected={isSelected}
+              aria-pressed={isSelected}
               data-testid={`workspace-health-pill-${pill.status}`}
               onClick={() => handleToggle(pill.status)}
-              className={`px-3 py-1 rounded-full border text-xs transition-colors flex items-center gap-1.5 tabular-nums cursor-pointer focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 ${
+              className={`min-h-6 px-3 py-1 rounded-full border text-xs transition-colors flex items-center gap-1.5 tabular-nums cursor-pointer focus-ring-visible ${
                 isSelected
                   ? pill.activePillClass
                   : 'border-outline bg-white text-slate-700 hover:bg-slate-50 font-medium'
