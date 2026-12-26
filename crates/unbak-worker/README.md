@@ -32,8 +32,12 @@ Partition-aware execution engine and control-plane lease loop for unbak (ADR 001
   cancellation, so upload failures never abort partition execution or delay heartbeats.
 - **Multi-table FK-graph subsetting execution (`subset.rs`):** `WorkerRunner::run_policy_plan`
   executes a compiled `CompiledPolicyPlan` in topological wave order while preserving deterministic
-  `PartitionId` commit ordering via `WorkerRunner::run_coordinated_pool`. Root and dependent tables
-  pass compact kept-key sets across waves through a memory-bounded, disk-spilling `KeptKeyStore`.
+  `PartitionId` commit ordering via `WorkerRunner::run_coordinated_pool`. Root table sampling via
+  `RootSampleTransform::row_in_sample` hashes keys into `BUCKETS = 1_000_000` deterministic buckets
+  to support sub-1% decimal `sample_percent` targets (`0.01..=100.0`). Root and dependent tables
+  pass compact kept-key sets across waves through a memory-bounded, disk-spilling `KeptKeyStore`
+  that indexes spilled digest files with 4 KiB sparse fence-key pages (`SPILL_PAGE_BYTES`,
+  `DIGESTS_PER_PAGE`) and performs page-coalesced spill reads.
   Tables configured with `TableMode::Truncate` skip `source.plan` and `source.read` entirely,
   preparing the sink with the exact compiled Arrow output schema and committing zero rows. Tables
   configured with `TableMode::PreserveDestination` skip `source.plan`, `source.read`,
