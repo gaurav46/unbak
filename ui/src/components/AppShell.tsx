@@ -24,6 +24,7 @@ import { Suspense, useEffect, useLayoutEffect, useRef, useState, type ReactNode 
 import { useSchemaChanges, useSystemStatus } from '../api/hooks';
 import { CountBadge } from './CountBadge';
 import { DialogErrorBoundary } from './DialogErrorBoundary';
+import { ModalDialog } from './ModalDialog';
 import { RealtimeHeaderControls, RealtimeToastStack } from './RealtimeNotifications';
 import { ThemeSwitcher } from './ThemeSwitcher';
 import { UserAvatar } from './UserAvatar';
@@ -161,7 +162,11 @@ export function AppShell({
   const headerRef = useRef<HTMLElement | null>(null);
   const [navDrawerOpen, setNavDrawerOpen] = useState(false);
   const navDrawerButtonRef = useRef<HTMLButtonElement | null>(null);
-  const navDrawerPanelRef = useRef<HTMLDivElement | null>(null);
+  const navDrawerRestoreFocusRef = useRef(true);
+  const armNavDrawerFocusRestore = useDismissFocusRestore({
+    isVisible: navDrawerOpen,
+    returnFocusRef: mainRef,
+  });
 
   const {
     open: desktopMenuOpen,
@@ -202,20 +207,20 @@ export function AppShell({
   }, [passwordNotice]);
 
   useEffect(() => {
-    if (!navDrawerOpen) return;
-    navDrawerPanelRef.current?.focus();
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        event.preventDefault();
+    if (!navDrawerOpen || typeof window.matchMedia !== 'function') return;
+    const mediaQuery = window.matchMedia('(min-width: 1024px)');
+    const handleChange = (event: MediaQueryListEvent) => {
+      if (event.matches) {
+        navDrawerRestoreFocusRef.current = false;
+        armNavDrawerFocusRestore();
         setNavDrawerOpen(false);
-        navDrawerButtonRef.current?.focus();
       }
     };
-    window.addEventListener('keydown', handleKeyDown);
+    mediaQuery.addEventListener('change', handleChange);
     return () => {
-      window.removeEventListener('keydown', handleKeyDown);
+      mediaQuery.removeEventListener('change', handleChange);
     };
-  }, [navDrawerOpen]);
+  }, [navDrawerOpen, armNavDrawerFocusRestore]);
 
   useDismissiblePopover({
     open: mobileMenuOpen,
@@ -261,17 +266,17 @@ export function AppShell({
     };
   }, []);
 
-  const renderGroupedNavigation = (onNavigateItem?: () => void) => (
+  const renderGroupedNavigation = (isDrawer = false) => (
     <nav aria-label="Primary navigation" className="flex flex-col gap-5">
       {NAV_GROUPS.map((group) => (
         <div
           key={group.id}
           role="group"
-          aria-labelledby={`nav-group-${group.id}${onNavigateItem ? '-drawer' : ''}`}
+          aria-labelledby={`nav-group-${group.id}${isDrawer ? '-drawer' : ''}`}
           className="flex flex-col gap-1"
         >
           <span
-            id={`nav-group-${group.id}${onNavigateItem ? '-drawer' : ''}`}
+            id={`nav-group-${group.id}${isDrawer ? '-drawer' : ''}`}
             className="px-3 text-[11px] font-semibold uppercase tracking-wider text-slate-500"
           >
             {group.label}
@@ -301,7 +306,11 @@ export function AppShell({
                 onClick={(event) => {
                   if (isModifiedClick(event)) return;
                   event.preventDefault();
-                  onNavigateItem?.();
+                  if (isDrawer) {
+                    navDrawerRestoreFocusRef.current = false;
+                    armNavDrawerFocusRestore();
+                    setNavDrawerOpen(false);
+                  }
                   onSelectScreen(item.id);
                 }}
                 className={`group flex items-center gap-2.5 rounded-full px-3 py-2 text-sm leading-5 transition-colors ${
@@ -408,6 +417,8 @@ export function AppShell({
     <div className="min-h-screen bg-surface text-on-surface flex flex-col lg:flex-row">
       <a
         href="#main-content"
+        inert={navDrawerOpen}
+        aria-hidden={navDrawerOpen || undefined}
         onClick={() => mainRef.current?.focus()}
         className="sr-only print:hidden focus:not-sr-only focus:fixed focus:left-4 focus:top-4 focus:z-50 focus:rounded-full focus:bg-primary focus:px-4 focus:py-2 focus:text-sm focus:font-semibold focus:text-on-primary"
       >
@@ -416,6 +427,7 @@ export function AppShell({
 
       {/* Grouped left sidebar on lg+ viewports */}
       <div
+        inert={navDrawerOpen}
         aria-hidden={navDrawerOpen || undefined}
         className="hidden lg:flex lg:w-56 lg:shrink-0 bg-surface-container-low border-r border-slate-200 print:hidden"
       >
@@ -443,62 +455,58 @@ export function AppShell({
       </div>
 
       {/* Grouped slide-over navigation drawer below lg viewports */}
-      {navDrawerOpen && (
-        <div className="lg:hidden fixed inset-0 z-50 flex print:hidden">
-          <div
-            aria-hidden="true"
-            onClick={() => {
-              setNavDrawerOpen(false);
-              navDrawerButtonRef.current?.focus();
-            }}
-            className="fixed inset-0 bg-scrim/40 backdrop-blur-[1px]"
-          />
-          <div
-            ref={navDrawerPanelRef}
-            id="mobile-nav-drawer"
-            role="dialog"
-            aria-modal="true"
-            aria-label="Navigation menu"
-            tabIndex={-1}
-            className="relative z-10 flex w-72 max-w-[calc(100vw-3rem)] h-full flex-col justify-between bg-surface-container-low border-r border-slate-200 px-3 py-4 shadow-xl focus-ring-visible"
-          >
-            <div className="flex flex-col gap-5 overflow-y-auto pr-0.5">
-              <div className="flex items-center justify-between gap-2 px-2">
-                <div className="flex items-center gap-2.5 min-w-0">
-                  <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-primary text-on-primary">
-                    <Shield className="h-4 w-4" aria-hidden="true" />
-                  </div>
-                  <div className="flex flex-col min-w-0">
-                    <span className="text-base font-semibold tracking-tight leading-none text-on-surface">
-                      unbak
-                    </span>
-                    <span className="text-[11px] font-medium text-on-surface-variant">
-                      Governance Console
-                    </span>
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  aria-label="Close navigation menu"
-                  onClick={() => {
-                    setNavDrawerOpen(false);
-                    navDrawerButtonRef.current?.focus();
-                  }}
-                  className="inline-flex h-9 w-9 items-center justify-center rounded-full text-on-surface-variant hover:bg-surface-container hover:text-on-surface transition-colors"
-                >
-                  <X className="h-4 w-4" aria-hidden="true" />
-                </button>
+      <ModalDialog
+        open={navDrawerOpen}
+        onClose={() => setNavDrawerOpen(false)}
+        dialogId="mobile-nav-drawer"
+        labelledBy="mobile-nav-drawer-title"
+        returnFocusRef={navDrawerButtonRef}
+        restoreFocusRef={navDrawerRestoreFocusRef}
+        backdropClassName="lg:hidden fixed inset-0 z-50 flex bg-scrim/40 backdrop-blur-[1px] print:hidden"
+        className="relative z-10 flex w-72 max-w-[calc(100vw-3rem)] h-full flex-col justify-between bg-surface-container-low border-r border-slate-200 px-3 py-4 shadow-xl"
+      >
+        <div className="flex flex-col gap-5 overflow-y-auto pr-0.5">
+          <div className="flex items-center justify-between gap-2 px-2">
+            <h2 id="mobile-nav-drawer-title" className="sr-only">
+              Navigation menu
+            </h2>
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-primary text-on-primary">
+                <Shield className="h-4 w-4" aria-hidden="true" />
               </div>
-
-              {renderGroupedNavigation(() => setNavDrawerOpen(false))}
+              <div className="flex flex-col min-w-0">
+                <span className="text-base font-semibold tracking-tight leading-none text-on-surface">
+                  unbak
+                </span>
+                <span className="text-[11px] font-medium text-on-surface-variant">
+                  Governance Console
+                </span>
+              </div>
             </div>
-
-            {renderStatusFooter(false)}
+            <button
+              type="button"
+              aria-label="Close navigation menu"
+              onClick={() => {
+                navDrawerRestoreFocusRef.current = true;
+                setNavDrawerOpen(false);
+              }}
+              className="inline-flex h-9 w-9 items-center justify-center rounded-full text-on-surface-variant hover:bg-surface-container hover:text-on-surface transition-colors"
+            >
+              <X className="h-4 w-4" aria-hidden="true" />
+            </button>
           </div>
-        </div>
-      )}
 
-      <div className="flex-1 flex flex-col min-w-0">
+          {renderGroupedNavigation(true)}
+        </div>
+
+        {renderStatusFooter(false)}
+      </ModalDialog>
+
+      <div
+        inert={navDrawerOpen}
+        aria-hidden={navDrawerOpen || undefined}
+        className="flex-1 flex flex-col min-w-0"
+      >
         <header
           ref={headerRef}
           className="sm:sticky sm:top-0 z-20 bg-surface/95 backdrop-blur border-b border-slate-200 px-3.5 py-2.5 sm:px-6 sm:py-3 print:hidden"
@@ -568,19 +576,8 @@ export function AppShell({
                     </button>
 
                     {desktopMenuOpen && (
-                      <div
-                        ref={desktopMenuPanelRef}
-                        id="desktop-user-menu"
-                        role="menu"
-                        aria-label="Account menu"
-                        tabIndex={-1}
-                        onKeyDown={handleDesktopMenuKeyDown}
-                        className="absolute right-0 top-full mt-2 z-40 w-60 rounded-xl border border-outline bg-white shadow-lg p-1.5 space-y-0.5 focus-ring-visible"
-                      >
-                        <div
-                          role="presentation"
-                          className="border-b border-slate-200 px-2.5 py-2 mb-1 space-y-1.5"
-                        >
+                      <div className="absolute right-0 top-full mt-2 z-40 w-60 rounded-xl border border-outline bg-white shadow-lg p-1.5">
+                        <div className="border-b border-slate-200 px-2.5 py-2 mb-1 space-y-1.5">
                           <p className="text-xs font-semibold text-on-surface truncate">
                             {user.username}
                           </p>
@@ -595,56 +592,66 @@ export function AppShell({
                             ))}
                           </ul>
                         </div>
-                        <a
-                          href={accountHref}
-                          role="menuitem"
-                          aria-current={activeScreen === 'account' ? 'page' : undefined}
-                          onClick={(event) => {
-                            if (isModifiedClick(event)) return;
-                            event.preventDefault();
-                            closeDesktopMenu();
-                            onSelectScreen('account');
-                          }}
-                          className={`w-full inline-flex h-9 items-center gap-2 rounded-lg px-2.5 text-xs font-medium whitespace-nowrap transition-colors ${
-                            activeScreen === 'account'
-                              ? 'bg-indigo-50 text-primary font-semibold'
-                              : 'text-on-surface hover:bg-surface-container'
-                          }`}
+                        <div
+                          ref={desktopMenuPanelRef}
+                          id="desktop-user-menu"
+                          role="menu"
+                          aria-label="Account menu"
+                          tabIndex={-1}
+                          onKeyDown={handleDesktopMenuKeyDown}
+                          className="space-y-0.5 focus-ring-visible"
                         >
-                          <UserCog
-                            className="h-3.5 w-3.5 text-on-surface-variant"
-                            aria-hidden="true"
-                          />
-                          Account &amp; API Tokens
-                        </a>
-                        <button
-                          type="button"
-                          role="menuitem"
-                          onClick={() => {
-                            closeDesktopMenu();
-                            setChangePasswordOrigin('desktop');
-                            setChangePasswordOpen(true);
-                          }}
-                          className="w-full inline-flex h-9 items-center gap-2 rounded-lg px-2.5 text-xs font-medium text-on-surface hover:bg-surface-container whitespace-nowrap"
-                        >
-                          <KeyRound
-                            className="h-3.5 w-3.5 text-on-surface-variant"
-                            aria-hidden="true"
-                          />
-                          Change password
-                        </button>
-                        <button
-                          type="button"
-                          role="menuitem"
-                          onClick={() => {
-                            closeDesktopMenu();
-                            handleSignOut();
-                          }}
-                          className="w-full inline-flex h-9 items-center gap-2 rounded-lg px-2.5 text-xs font-semibold text-primary hover:bg-indigo-50 whitespace-nowrap"
-                        >
-                          <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
-                          Sign out
-                        </button>
+                          <a
+                            href={accountHref}
+                            role="menuitem"
+                            aria-current={activeScreen === 'account' ? 'page' : undefined}
+                            onClick={(event) => {
+                              if (isModifiedClick(event)) return;
+                              event.preventDefault();
+                              closeDesktopMenu();
+                              onSelectScreen('account');
+                            }}
+                            className={`w-full inline-flex h-9 items-center gap-2 rounded-lg px-2.5 text-xs font-medium whitespace-nowrap transition-colors ${
+                              activeScreen === 'account'
+                                ? 'bg-indigo-50 text-primary font-semibold'
+                                : 'text-on-surface hover:bg-surface-container'
+                            }`}
+                          >
+                            <UserCog
+                              className="h-3.5 w-3.5 text-on-surface-variant"
+                              aria-hidden="true"
+                            />
+                            Account &amp; API Tokens
+                          </a>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              closeDesktopMenu();
+                              setChangePasswordOrigin('desktop');
+                              setChangePasswordOpen(true);
+                            }}
+                            className="w-full inline-flex h-9 items-center gap-2 rounded-lg px-2.5 text-xs font-medium text-on-surface hover:bg-surface-container whitespace-nowrap"
+                          >
+                            <KeyRound
+                              className="h-3.5 w-3.5 text-on-surface-variant"
+                              aria-hidden="true"
+                            />
+                            Change password
+                          </button>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              closeDesktopMenu();
+                              handleSignOut();
+                            }}
+                            className="w-full inline-flex h-9 items-center gap-2 rounded-lg px-2.5 text-xs font-semibold text-primary hover:bg-indigo-50 whitespace-nowrap"
+                          >
+                            <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
+                            Sign out
+                          </button>
+                        </div>
                       </div>
                     )}
                   </div>
