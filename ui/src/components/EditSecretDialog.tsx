@@ -415,7 +415,7 @@ export function EditSecretDialog({
             <OutlinedButton
               disabled={isSubmitting}
               onClick={handleClose}
-              className="rounded-full px-3.5 py-1.5 text-xs font-medium hover:bg-slate-100"
+              className="hover:bg-slate-100"
             >
               {isRemoved ? 'Close' : 'Cancel'}
             </OutlinedButton>
@@ -425,7 +425,6 @@ export function EditSecretDialog({
               disabled={isRemoved}
               pending={isSubmitting}
               pendingLabel={sealing ? 'Encrypting…' : 'Saving…'}
-              className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
             >
               {secret && !isServerGenerated ? 'Save & Encrypt' : 'Save Changes'}
             </ActionButton>

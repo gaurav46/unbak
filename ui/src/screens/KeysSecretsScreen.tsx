@@ -28,6 +28,7 @@ import {
   Select,
   TextInput,
   focusFieldById,
+  Heading,
 } from '../components/FormControls';
 import { KekMetadataStatus } from '../components/KekMetadataStatus';
 import { LiveStatusRegion } from '../components/LiveStatusRegion';
@@ -544,9 +545,9 @@ export function KeysSecretsScreen({
           <div className="flex items-start gap-3">
             <ShieldAlert className="h-5 w-5 text-amber-700 shrink-0 mt-0.5" aria-hidden="true" />
             <div className="space-y-1">
-              <h2 id="keys-denied-heading" className="text-base font-semibold text-slate-900">
+              <Heading level="section" id="keys-denied-heading">
                 Key Metadata Access Restricted
-              </h2>
+              </Heading>
               <p role="note" className="text-sm text-slate-600">
                 Inspecting envelope-encrypted key metadata requires the{' '}
                 <code className="font-mono text-xs">keys:read</code> permission (Approver or Admin
@@ -591,14 +592,15 @@ export function KeysSecretsScreen({
               <div className="flex items-center gap-2.5 min-w-0">
                 <KeyRound className="h-5 w-5 text-indigo-600 shrink-0" aria-hidden="true" />
                 <div className="min-w-0">
-                  <h2
+                  <Heading
+                    level="section"
                     id="keys-heading"
                     ref={keysHeadingRef}
                     tabIndex={-1}
-                    className="text-base font-semibold text-slate-900 focus-ring-visible"
+                    className="focus-ring-visible"
                   >
                     Envelope-Encrypted Keys &amp; Secrets
-                  </h2>
+                  </Heading>
                   <p className="text-xs text-slate-500">
                     Metadata references only (ADR 0008). Secret plaintext is never returned or
                     logged.
@@ -615,7 +617,7 @@ export function KeysSecretsScreen({
                     setCreateDefaultPurpose('tokenization');
                     setCreateOpen(true);
                   }}
-                  className="rounded-full px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
+                  className="whitespace-nowrap shrink-0"
                 >
                   New Key / Secret
                 </ActionButton>
@@ -729,7 +731,8 @@ export function KeysSecretsScreen({
                   <OutlinedButton
                     tone="primary"
                     onClick={handleClearFilters}
-                    className="rounded-full px-3 py-1 text-xs font-semibold whitespace-nowrap"
+                    size="sm"
+                    className="whitespace-nowrap"
                   >
                     Show secret
                   </OutlinedButton>
@@ -882,7 +885,8 @@ export function KeysSecretsScreen({
                                   disabledReason="Editing keys and secrets requires the Admin role."
                                   onClick={() => openEditModal(secret)}
                                   aria-label={`Edit secret ${secret.name}`}
-                                  className="inline-flex items-center gap-1 rounded-full px-2 py-1 text-[11px] font-semibold whitespace-nowrap"
+                                  size="sm"
+                                  className="whitespace-nowrap"
                                 >
                                   <Pencil className="h-3 w-3" aria-hidden="true" />
                                   Edit
@@ -892,7 +896,8 @@ export function KeysSecretsScreen({
                                   disabledReason="Rotating keys requires the Admin role."
                                   onClick={() => openRotateModal(secret)}
                                   aria-label={`Rotate key ${secret.name}`}
-                                  className="inline-flex items-center gap-1 rounded-full px-2 py-1 text-[11px] font-semibold whitespace-nowrap"
+                                  size="sm"
+                                  className="whitespace-nowrap"
                                 >
                                   <RefreshCw className="h-3 w-3" aria-hidden="true" />
                                   Rotate
@@ -902,7 +907,8 @@ export function KeysSecretsScreen({
                                   disabledReason="Deleting keys and secrets requires the Admin role."
                                   onClick={() => openDeleteModal(secret)}
                                   aria-label={`Delete secret ${secret.name}`}
-                                  className="inline-flex items-center gap-1 rounded-full border-rose-200! px-2 py-1 text-[11px] font-semibold text-rose-700! hover:bg-rose-50! whitespace-nowrap"
+                                  size="sm"
+                                  className="border-rose-200! text-rose-700! hover:bg-rose-50! whitespace-nowrap"
                                 >
                                   <Trash2 className="h-3 w-3" aria-hidden="true" />
                                   Delete
@@ -1282,7 +1288,7 @@ export function KeysSecretsScreen({
                       ref={deleteCancelBtnRef}
                       disabled={deleteKey.isPending}
                       onClick={closeDeleteModal}
-                      className="rounded-full px-3.5 py-1.5 text-xs font-medium hover:bg-slate-100"
+                      className="hover:bg-slate-100"
                     >
                       {!deletingSecret || (deletingSecret.used_by ?? []).length > 0
                         ? 'Close'

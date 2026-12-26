@@ -166,7 +166,7 @@ export function PrivacyHubSummaryStrip({
             disabledReason={exportDisabledReason}
             aria-label="Export CSV privacy report"
             data-testid="privacy-hub-export-csv"
-            className="inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-semibold"
+            size="sm"
           >
             <Download className="h-3.5 w-3.5" aria-hidden="true" />
             Export CSV
@@ -177,7 +177,7 @@ export function PrivacyHubSummaryStrip({
             disabledReason={exportDisabledReason}
             aria-label="Export JSON privacy report"
             data-testid="privacy-hub-export-json"
-            className="inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-semibold"
+            size="sm"
           >
             <Download className="h-3.5 w-3.5" aria-hidden="true" />
             Export JSON
@@ -224,7 +224,7 @@ export function PrivacyHubSummaryStrip({
             disabled={isSyncing}
             disabledReason={isSyncing ? syncingDisabledReason : undefined}
             data-testid="privacy-hub-review-apply-btn"
-            className="rounded-lg px-3 py-1.5 text-xs font-semibold shrink-0"
+            className="shrink-0"
           >
             {canAuthor ? 'Review & Apply' : 'Review Recommendations'}
           </ActionButton>

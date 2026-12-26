@@ -7,6 +7,7 @@ import {
   FormField,
   OutlinedButton,
   TextInput,
+  Heading,
 } from './FormControls';
 import { LoadingStatus } from './LiveStatusRegion';
 import { PqcKeyStatusBanner } from './PqcKeyStatusBanner';
@@ -176,7 +177,9 @@ export function TokenPasswordSetupScreen({
             <Shield className="h-5 w-5" aria-hidden="true" />
           </div>
           <div>
-            <h1 className="text-[22px] leading-7 font-medium text-slate-900">{title}</h1>
+            <Heading as="h1" level="page">
+              {title}
+            </Heading>
             <p className="text-xs text-slate-600">{subtitle}</p>
           </div>
         </div>
@@ -226,13 +229,14 @@ export function TokenPasswordSetupScreen({
                 aria-hidden="true"
               />
               <div className="space-y-1">
-                <h2
+                <Heading
+                  level="card"
                   ref={transientErrorHeadingRef}
                   tabIndex={-1}
-                  className="focus-ring-visible text-sm font-semibold text-slate-900 rounded-sm"
+                  className="focus-ring-visible rounded-sm"
                 >
                   {transientErrorHeading}
-                </h2>
+                </Heading>
                 <p className="text-xs text-slate-600 leading-relaxed">{transientErrorMessage}</p>
               </div>
             </div>
@@ -245,7 +249,8 @@ export function TokenPasswordSetupScreen({
                 pendingLabel="Retrying…"
                 onClick={() => onRetryValidation?.()}
                 icon={<RefreshCw className="h-4 w-4" aria-hidden="true" />}
-                className="w-full rounded-full px-4 py-2.5 text-sm font-semibold"
+                size="lg"
+                className="w-full"
               >
                 Try again
               </ActionButton>
@@ -268,21 +273,18 @@ export function TokenPasswordSetupScreen({
             <div className="flex items-start gap-2.5 text-rose-900">
               <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-rose-700" aria-hidden="true" />
               <div className="space-y-1">
-                <h2
+                <Heading
+                  level="card"
                   ref={invalidHeadingRef}
                   tabIndex={-1}
-                  className="focus-ring-visible text-sm font-semibold rounded-sm"
+                  className="focus-ring-visible rounded-sm"
                 >
                   {invalidHeading}
-                </h2>
+                </Heading>
                 <p className="text-xs text-slate-600 leading-relaxed">{invalidMessage}</p>
               </div>
             </div>
-            <OutlinedButton
-              type="button"
-              onClick={() => onBackToSignIn()}
-              className="inline-flex items-center gap-1.5 rounded-full px-4 py-2 text-xs font-semibold"
-            >
+            <OutlinedButton type="button" onClick={() => onBackToSignIn()}>
               <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
               <span>Return to sign in</span>
             </OutlinedButton>
@@ -344,7 +346,8 @@ export function TokenPasswordSetupScreen({
                 pendingLabel={pendingLabel}
                 disabled={!canSubmit}
                 icon={submitIcon}
-                className="w-full rounded-full px-4 py-2 text-sm font-semibold"
+                size="lg"
+                className="w-full"
               >
                 {submitLabel}
               </ActionButton>

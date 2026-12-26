@@ -694,7 +694,8 @@ export function UsersTab({
                                 pendingLabel="Retrying…"
                                 preserveFocusWhenPending
                                 onClick={handleRetryRoleFilter}
-                                className="min-h-7 rounded-full bg-white! px-2.5 py-0.5 text-xs font-medium"
+                                size="sm"
+                                className="bg-white!"
                               >
                                 Retry
                               </ActionButton>
@@ -702,7 +703,8 @@ export function UsersTab({
                                 <OutlinedButton
                                   tone="neutral"
                                   onClick={handleClearPausedRoleFilter}
-                                  className="min-h-7 rounded-full bg-white! px-2.5 py-0.5 text-xs font-medium"
+                                  size="sm"
+                                  className="bg-white!"
                                 >
                                   Clear filter
                                 </OutlinedButton>
@@ -720,7 +722,7 @@ export function UsersTab({
                             toggle();
                             setFeedback(null);
                           }}
-                          className="inline-flex min-h-10 items-center gap-1.5 rounded-full px-4 py-2 text-sm font-semibold"
+                          size="lg"
                         >
                           <UserPlus className="h-4 w-4" aria-hidden="true" />
                           <span>{open ? 'Close form' : 'Create manually'}</span>
@@ -735,7 +737,7 @@ export function UsersTab({
                             toggleInvite();
                             setFeedback(null);
                           }}
-                          className="min-h-10 rounded-full px-4 py-2 text-sm font-semibold"
+                          size="lg"
                         >
                           {inviteOpen ? 'Close invite' : 'Invite user'}
                         </ActionButton>
@@ -999,9 +1001,7 @@ export function UsersTab({
                               {...editDisclosure.triggerProps}
                               tone={isEditing ? 'primary' : 'neutral'}
                               onClick={editDisclosure.toggle}
-                              className={`inline-flex min-h-9 items-center gap-1 rounded-full px-3.5 py-1.5 text-xs font-semibold ${
-                                isEditing ? 'bg-indigo-50! text-indigo-900' : ''
-                              }`}
+                              className={`${isEditing ? 'bg-indigo-50! text-indigo-900' : ''}`}
                             >
                               {isEditing && (
                                 <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
@@ -1237,9 +1237,7 @@ function UserRowActionMenu({
         aria-controls={open ? menuId : undefined}
         onClick={handleTriggerClick}
         onKeyDown={handleTriggerKeyDown}
-        className={`inline-flex min-h-9 items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold ${
-          open ? 'bg-slate-100!' : ''
-        }`}
+        className={`${open ? 'bg-slate-100!' : ''}`}
       >
         <MoreVertical className="h-3.5 w-3.5" aria-hidden="true" />
         More
@@ -1394,15 +1392,10 @@ function UserActionConfirmationBar({
           pending={pending}
           pendingLabel={current.pendingLabel}
           onClick={onConfirm}
-          className="min-h-9 rounded-full px-3.5 py-1.5 text-xs font-semibold"
         >
           {current.confirmLabel}
         </ActionButton>
-        <OutlinedButton
-          ref={cancelRef}
-          onClick={onCancel}
-          className="min-h-9 rounded-full px-3 py-1.5 text-xs font-medium"
-        >
+        <OutlinedButton ref={cancelRef} onClick={onCancel}>
           Cancel
         </OutlinedButton>
       </div>
@@ -1798,14 +1791,11 @@ function CreateUserForm({
           pendingLabel="Creating user…"
           disabled={!webCryptoAvailable || rolesUnavailable}
           icon={<UserPlus className="h-4 w-4" aria-hidden="true" />}
-          className="min-h-10 rounded-full px-4 py-2 text-sm font-semibold"
+          size="lg"
         >
           Create user
         </ActionButton>
-        <OutlinedButton
-          onClick={onCancel}
-          className="min-h-10 rounded-full px-4 py-2 text-sm font-medium"
-        >
+        <OutlinedButton onClick={onCancel} size="lg">
           Cancel
         </OutlinedButton>
       </div>
@@ -2139,7 +2129,8 @@ function EditUserAccessPanel({
           {onDismissDeletedUser && (
             <OutlinedButton
               onClick={onDismissDeletedUser}
-              className="min-h-8 rounded-full border-amber-400! bg-white! px-3.5 py-1 text-xs font-semibold text-amber-950! hover:bg-amber-100!"
+              size="sm"
+              className="border-amber-400! bg-white! text-amber-950! hover:bg-amber-100!"
             >
               Return to users
             </OutlinedButton>
@@ -2411,16 +2402,10 @@ function EditUserAccessPanel({
           disabled={deletedByOtherAdmin || rolesUnavailable}
           pending={pending}
           pendingLabel="Saving…"
-          className="min-h-9 rounded-full px-4 py-1.5 text-xs font-semibold"
         >
           Save user access
         </ActionButton>
-        <OutlinedButton
-          onClick={onCancel}
-          className="min-h-9 rounded-full px-4 py-1.5 text-xs font-medium"
-        >
-          Cancel
-        </OutlinedButton>
+        <OutlinedButton onClick={onCancel}>Cancel</OutlinedButton>
       </div>
     </form>
   );
@@ -2545,13 +2530,10 @@ function ResetPasswordPanel({
           pending={pending}
           pendingLabel="Setting password…"
           disabled={!webCryptoAvailable || !pqcKeys}
-          className="min-h-9 rounded-full px-4 py-1.5 text-xs font-semibold"
         >
           Set password
         </ActionButton>
-        <OutlinedButton onClick={onCancel} className="min-h-9 rounded-full px-3 py-1.5 text-xs">
-          Cancel
-        </OutlinedButton>
+        <OutlinedButton onClick={onCancel}>Cancel</OutlinedButton>
       </div>
       {error && (
         <div className="w-full">

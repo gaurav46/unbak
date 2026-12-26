@@ -325,6 +325,7 @@ export function SnapshotPicker({ idPrefix, value, onChange }: SnapshotPickerProp
           <div className="flex flex-wrap items-center gap-2 shrink-0">
             <ActionButton
               tone="outlined-danger"
+              size="sm"
               pending={pickerError.isRetrying}
               pendingLabel="Retrying…"
               icon={<RefreshCw className="h-3 w-3" aria-hidden="true" />}
@@ -332,7 +333,7 @@ export function SnapshotPicker({ idPrefix, value, onChange }: SnapshotPickerProp
                 armRetryFocusRestore();
                 pickerError.onRetry();
               }}
-              className="gap-1 rounded-md px-2.5 py-1 text-xs font-medium shrink-0"
+              className="shrink-0"
             >
               Retry
             </ActionButton>
@@ -340,7 +341,8 @@ export function SnapshotPicker({ idPrefix, value, onChange }: SnapshotPickerProp
               <OutlinedButton
                 tone="neutral"
                 onClick={handleSwitchToFirstConnection}
-                className="inline-flex items-center rounded-md px-2.5 py-1 text-xs font-medium shrink-0"
+                size="sm"
+                className="shrink-0"
               >
                 Switch Connection
               </OutlinedButton>

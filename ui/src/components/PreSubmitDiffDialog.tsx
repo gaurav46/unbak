@@ -3,7 +3,7 @@ import { AlertCircle, CheckCircle2, GitCompare, Loader2, Send, X } from 'lucide-
 import { usePolicyVersion } from '../api/hooks';
 import type { Policy, PolicyVersion } from '../api/types';
 import { diffPolicyDefinitions } from '../lib/policyDiff';
-import { ActionButton, OutlinedButton } from './FormControls';
+import { ActionButton, OutlinedButton, Heading } from './FormControls';
 import { LoadingStatus } from './LiveStatusRegion';
 import { ModalDialog } from './ModalDialog';
 import { NoApproverCallout } from './NoApproverCallout';
@@ -108,13 +108,10 @@ export function PreSubmitDiffDialog({
       header={
         <div className="flex items-start justify-between gap-3 border-b border-slate-200 px-5 py-4">
           <div className="min-w-0">
-            <h2
-              id={titleId}
-              className="flex items-center gap-2 text-base font-semibold text-slate-900"
-            >
+            <Heading level="dialog" id={titleId} className="flex items-center gap-2">
               <GitCompare className="h-4 w-4 text-primary shrink-0" aria-hidden="true" />
               Review changes before submitting v{candidate.version}
-            </h2>
+            </Heading>
             <p id={descriptionId} className="mt-0.5 text-xs text-slate-600">
               {policy.name} · {subtitle}
             </p>

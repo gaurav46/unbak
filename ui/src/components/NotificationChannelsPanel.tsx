@@ -77,6 +77,7 @@ import {
   TextInput,
   focusFieldById,
   focusFirstCheckbox,
+  Heading,
 } from './FormControls';
 import { InlineConfirmAction } from './InlineConfirmAction';
 import { InlineDisclosure } from './InlineDisclosure';
@@ -2131,7 +2132,7 @@ export function NotificationChannelsPanel({
                     ? 'Waiting for workspace SMTP relay settings to load'
                     : undefined
               }
-              className="shrink-0 rounded-lg px-3 py-1.5 text-xs font-semibold disabled:cursor-not-allowed"
+              className="shrink-0"
             >
               Configure SMTP
             </OutlinedButton>
@@ -2155,22 +2156,20 @@ export function NotificationChannelsPanel({
         >
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div>
-              <h2
+              <Heading
+                level="section"
                 ref={configuredChannelsHeadingRef}
                 tabIndex={-1}
-                className="text-base font-semibold text-slate-900 focus-ring-visible"
+                className="focus-ring-visible"
               >
                 Configured Channels
-              </h2>
+              </Heading>
               <p className="text-xs text-slate-600 mt-0.5">
                 Outbound email, Slack, and HTTPS webhook targets dispatched even when no browser is
                 open.
               </p>
             </div>
-            <OutlinedButton
-              onClick={resetFormToNew}
-              className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs"
-            >
+            <OutlinedButton onClick={resetFormToNew}>
               <Plus className="h-3.5 w-3.5" aria-hidden="true" />
               Add channel
             </OutlinedButton>
@@ -2397,7 +2396,7 @@ export function NotificationChannelsPanel({
                         </ActionButton>
                         <OutlinedButton
                           aria-label={`Edit ${channel.name}`}
-                          className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs"
+                          size="sm"
                           disabled={isRowLockedForDelete}
                           onClick={() => loadChannelForEdit(channel)}
                         >
@@ -2442,16 +2441,16 @@ export function NotificationChannelsPanel({
         >
           <div className="flex items-start justify-between gap-2">
             <div>
-              <h2 className="text-base font-semibold text-slate-900">
+              <Heading level="section">
                 {editingId ? 'Edit Alert Channel' : 'New Alert Channel'}
-              </h2>
+              </Heading>
               <p className="text-xs text-slate-600 mt-0.5">
                 Route governance alerts to email, Slack, or HTTPS webhooks with SSRF protection and
                 metadata-only payloads.
               </p>
             </div>
             {editingId && (
-              <OutlinedButton className="px-2.5 py-1 text-xs" onClick={resetFormToNew}>
+              <OutlinedButton size="sm" onClick={resetFormToNew}>
                 Cancel edit
               </OutlinedButton>
             )}
@@ -2617,7 +2616,7 @@ export function NotificationChannelsPanel({
                                     ? 'Create a new envelope-encrypted webhook signing secret'
                                     : 'Creating secrets requires keys:manage (Admin role)'
                                 }
-                                className="shrink-0 rounded-lg px-3 py-1.5 text-xs font-semibold whitespace-nowrap disabled:cursor-not-allowed"
+                                className="shrink-0 whitespace-nowrap"
                               >
                                 + New Secret
                               </OutlinedButton>
@@ -3016,7 +3015,6 @@ export function NotificationChannelsPanel({
                             ref={webhookRowFocusHandoff.register('hdr:add')}
                             onClick={addCustomHeaderRow}
                             disabled={customHeaders.length >= MAX_CUSTOM_HEADERS}
-                            className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold disabled:cursor-not-allowed"
                           >
                             <Plus className="h-3.5 w-3.5" aria-hidden="true" />
                             Add header
@@ -3172,7 +3170,6 @@ export function NotificationChannelsPanel({
                               id="notif-add-payload-property"
                               onClick={() => addPayloadPropertyRow()}
                               disabled={payloadProperties.length >= MAX_PAYLOAD_PROPERTIES}
-                              className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold disabled:cursor-not-allowed"
                             >
                               <Plus className="h-3.5 w-3.5" aria-hidden="true" />
                               Add property
@@ -3701,7 +3698,7 @@ export function NotificationChannelsPanel({
       >
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h2 className="text-base font-semibold text-slate-900">Recent Deliveries</h2>
+            <Heading level="section">Recent Deliveries</Heading>
             <p className="text-xs text-slate-600 mt-0.5">
               Bounded delivery audit of recent webhook, Slack, and SMTP email dispatches (up to 3
               exponential retries on transient errors).
@@ -3899,7 +3896,7 @@ export function NotificationChannelsPanel({
                         <td className="px-4 py-3 text-right whitespace-nowrap">
                           <div className="inline-flex items-center justify-end gap-1.5">
                             <OutlinedButton
-                              className="rounded-lg px-2.5 py-1 text-xs"
+                              size="sm"
                               aria-expanded={isExpanded}
                               aria-controls={isExpanded ? detailRowId : undefined}
                               aria-label={
@@ -3917,7 +3914,7 @@ export function NotificationChannelsPanel({
                             </OutlinedButton>
                             {canRetry && (
                               <OutlinedButton
-                                className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs"
+                                size="sm"
                                 disabled={isRetrying}
                                 aria-label={
                                   isRetrying
@@ -4019,12 +4016,9 @@ export function NotificationChannelsPanel({
         header={
           <div className="flex items-start justify-between gap-3 border-b border-slate-200 px-5 py-4">
             <div>
-              <h2
-                id="smtp-settings-dialog-title"
-                className="text-base font-semibold text-slate-900"
-              >
+              <Heading level="dialog" id="smtp-settings-dialog-title">
                 Configure Workspace SMTP Relay
-              </h2>
+              </Heading>
               <p className="text-xs text-slate-600 mt-0.5">
                 Used by all email alert channels. Relay hostnames are SSRF-checked before every
                 connection.
@@ -4075,12 +4069,7 @@ export function NotificationChannelsPanel({
               )}
             </div>
             <div className="flex flex-wrap items-center gap-2">
-              <OutlinedButton
-                onClick={() => setSmtpDialogOpen(false)}
-                className="rounded-lg px-3.5 py-1.5 text-xs"
-              >
-                Cancel
-              </OutlinedButton>
+              <OutlinedButton onClick={() => setSmtpDialogOpen(false)}>Cancel</OutlinedButton>
               <OutlinedButton
                 onClick={() => void handleTestDraftSmtp()}
                 disabled={
@@ -4088,7 +4077,6 @@ export function NotificationChannelsPanel({
                   updateSmtpSettings.isPending ||
                   clearSmtpSettings.isPending
                 }
-                className="inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold"
               >
                 <Send className="h-3.5 w-3.5" aria-hidden="true" />
                 {testSmtpSettings.isPending ? 'Testing…' : 'Test SMTP'}
@@ -4100,7 +4088,6 @@ export function NotificationChannelsPanel({
                   clearSmtpSettings.isPending ||
                   testSmtpSettings.isPending
                 }
-                className="rounded-lg px-4 py-1.5 text-xs"
               >
                 {updateSmtpSettings.isPending ? 'Saving…' : 'Save SMTP settings'}
               </ActionButton>
@@ -4283,7 +4270,8 @@ export function NotificationChannelsPanel({
                       ? 'Create a new envelope-encrypted SMTP relay credential secret'
                       : 'Creating secrets requires keys:manage (Admin role)'
                   }
-                  className="shrink-0 rounded-lg px-2.5 py-1 text-xs font-semibold whitespace-nowrap disabled:cursor-not-allowed"
+                  size="sm"
+                  className="shrink-0 whitespace-nowrap"
                 >
                   + New Secret
                 </OutlinedButton>

@@ -1,5 +1,6 @@
 import { Fragment } from 'react';
 import { Lock } from 'lucide-react';
+import { Heading } from './FormControls';
 
 interface PermissionGateNoticeAction {
   label: string;
@@ -30,7 +31,7 @@ export function PermissionGateNotice({
           <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-amber-200 bg-amber-50 text-amber-700">
             <Lock className="h-4 w-4" aria-hidden="true" />
           </div>
-          <h2 className="text-base font-semibold text-slate-900">{title}</h2>
+          <Heading level="section">{title}</Heading>
         </div>
         <p className="text-sm leading-relaxed text-slate-600">
           {actionDescription} requires{' '}

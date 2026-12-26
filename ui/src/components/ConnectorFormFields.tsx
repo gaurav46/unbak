@@ -1170,7 +1170,7 @@ function SecretKeyField({
                   ? 'Create a new envelope-encrypted secret'
                   : 'Ask an Admin to create a new secret'
               }
-              className="shrink-0 rounded-md px-3 py-1.5 text-xs font-semibold whitespace-nowrap disabled:cursor-not-allowed"
+              className="shrink-0 whitespace-nowrap"
             >
               + New Secret
             </OutlinedButton>
@@ -1728,7 +1728,7 @@ function PostgresTlsPanel({
                           ? 'Create a new envelope-encrypted mTLS client certificate secret'
                           : 'Ask an Admin to create a new mTLS secret'
                       }
-                      className="shrink-0 rounded-md px-3 py-1.5 text-xs font-semibold whitespace-nowrap disabled:cursor-not-allowed"
+                      className="shrink-0 whitespace-nowrap"
                     >
                       + New mTLS Secret
                     </OutlinedButton>
@@ -3298,7 +3298,7 @@ export function TestResultBox({
               disabled={retrying}
               pending={savingWithoutLiveVerification}
               pendingLabel="Saving…"
-              className="rounded-md px-2.5 py-1 text-xs font-medium"
+              size="sm"
             >
               Save without live verification
             </ActionButton>
@@ -3312,7 +3312,8 @@ export function TestResultBox({
                   disabled={retrying}
                   pending={isCheckingAgain}
                   pendingLabel="Checking…"
-                  className="rounded-md px-2.5 py-1 text-xs font-medium text-slate-800"
+                  size="sm"
+                  className="text-slate-800"
                 >
                   Retry check
                 </ActionButton>
@@ -3324,7 +3325,7 @@ export function TestResultBox({
                   disabled={isCheckingAgain}
                   pending={retrying}
                   pendingLabel="Re-running…"
-                  className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-semibold"
+                  size="sm"
                 >
                   Re-run connection test
                 </ActionButton>
@@ -3336,7 +3337,8 @@ export function TestResultBox({
                 tone="outlined"
                 onClick={onRetry}
                 pending={retrying}
-                className="rounded-md px-2.5 py-1 text-xs font-semibold text-slate-800"
+                size="sm"
+                className="text-slate-800"
               >
                 Retry on Worker
               </ActionButton>

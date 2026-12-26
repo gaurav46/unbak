@@ -19,6 +19,7 @@ import {
   OutlinedButton,
   TextInput,
   focusFieldById,
+  Heading,
 } from '../../components/FormControls';
 import { InlineConfirmAction } from '../../components/InlineConfirmAction';
 import { InlineDisclosure } from '../../components/InlineDisclosure';
@@ -141,13 +142,14 @@ export function RolesTab({
               <div>
                 <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white p-4">
                   <div>
-                    <h2
+                    <Heading
+                      level="section"
                       ref={rolesHeadingRef}
                       tabIndex={-1}
-                      className="text-base font-semibold text-slate-900 focus-ring-visible"
+                      className="focus-ring-visible"
                     >
                       Role Definitions &amp; Permission Matrix
-                    </h2>
+                    </Heading>
                     <p className="text-xs text-slate-500">
                       Customize built-in roles or create custom roles. Shrinking permissions
                       immediately revokes active sessions for affected users.
@@ -161,7 +163,7 @@ export function RolesTab({
                       toggle();
                       setFeedback(null);
                     }}
-                    className="min-h-10 rounded-full px-4 py-2 text-sm font-semibold"
+                    size="lg"
                   >
                     {open ? 'Close role form' : 'New custom role'}
                   </ActionButton>
@@ -498,11 +500,11 @@ function CreateRoleForm({ permissions, pending, onSubmit, onCancel }: CreateRole
           tone="primary"
           pending={pending}
           pendingLabel="Creating role…"
-          className="min-h-10 rounded-full px-4 py-2 text-sm font-semibold"
+          size="lg"
         >
           Create role
         </ActionButton>
-        <OutlinedButton onClick={onCancel} className="min-h-10 rounded-full px-4 py-2 text-sm">
+        <OutlinedButton onClick={onCancel} size="lg">
           Cancel
         </OutlinedButton>
       </div>
@@ -849,7 +851,8 @@ function RolePermissionEditor({
                 armDeletedBannerFocus();
                 onDismissDeletedRole();
               }}
-              className="min-h-8 rounded-full border-amber-400! bg-white! px-3.5 py-1 text-xs font-semibold text-amber-950! hover:bg-amber-100!"
+              size="sm"
+              className="border-amber-400! bg-white! text-amber-950! hover:bg-amber-100!"
             >
               Return to roles
             </OutlinedButton>
@@ -941,16 +944,12 @@ function RolePermissionEditor({
           disabled={!isDirty || deletedByOtherAdmin}
           pending={saving}
           pendingLabel="Saving permissions…"
-          className="min-h-10 rounded-full px-5 py-2 text-sm font-semibold"
+          size="lg"
         >
           Save role permissions
         </ActionButton>
         {isDirty && !deletedByOtherAdmin && (
-          <OutlinedButton
-            onClick={discardEdits}
-            disabled={saving}
-            className="min-h-10 rounded-full px-4 py-2 text-sm font-medium"
-          >
+          <OutlinedButton onClick={discardEdits} disabled={saving} size="lg">
             Discard edits
           </OutlinedButton>
         )}

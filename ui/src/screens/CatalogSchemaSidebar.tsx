@@ -3,7 +3,7 @@ import { AlertTriangle, FolderTree, Search, Table2 } from 'lucide-react';
 import type { CatalogTable } from '../api/types';
 import { AsyncSection } from '../components/AsyncSection';
 import { EmptyState } from '../components/EmptyState';
-import { OutlinedButton, TextInput } from '../components/FormControls';
+import { OutlinedButton, TextInput, Heading } from '../components/FormControls';
 import type { CatalogEmptyContext } from '../components/SchemaChangesPanel';
 import { SkeletonListRows } from '../components/Skeleton';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
@@ -111,7 +111,9 @@ export function CatalogSchemaSidebar({
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0">
             <FolderTree className="h-4 w-4 shrink-0 text-indigo-600" aria-hidden="true" />
-            <h2 className="text-sm font-semibold text-slate-900 truncate">Schemas &amp; Tables</h2>
+            <Heading level="card" className="truncate">
+              Schemas &amp; Tables
+            </Heading>
           </div>
           {tables.length > 0 && (
             <button
@@ -235,11 +237,7 @@ export function CatalogSchemaSidebar({
             {filteredTables.length === 0 ? (
               <div className="px-2 py-4 flex flex-col items-start gap-2 text-xs text-slate-500">
                 <span>No tables match &ldquo;{tableFilter.trim()}&rdquo;.</span>
-                <OutlinedButton
-                  tone="neutral"
-                  onClick={handleClearTableFilter}
-                  className="rounded-md px-2.5 py-1 text-xs font-medium"
-                >
+                <OutlinedButton tone="neutral" onClick={handleClearTableFilter} size="sm">
                   Clear filter
                 </OutlinedButton>
               </div>
