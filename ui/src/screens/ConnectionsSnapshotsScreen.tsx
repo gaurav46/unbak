@@ -42,7 +42,7 @@ import {
 import type { Connection, SecretRef } from '../api/types';
 import { useLiveClock } from '../lib/useLiveClock';
 import type { ScreenId } from '../components/AppShell';
-import type { PickerQueryStatus } from '../components/PickerQueryState';
+import { usePickerQueryStatus } from '../components/PickerQueryState';
 import {
   CONNECTION_FIELD_ID_SUFFIX,
   ConnectionStructuredFields,
@@ -147,21 +147,7 @@ export function ConnectionsSnapshotsScreen({
   const keysQuery = useKeys(canReadCatalog && canReadKeys);
   const credentialKeysQuery = useCredentialKeys(canReadCatalog && canRegister && !canReadKeys);
   const activeKeysQuery = canReadKeys ? keysQuery : credentialKeysQuery;
-  const {
-    isLoading: keysLoading,
-    error: keysError,
-    isFetching: keysFetching,
-    refetch: refetchKeys,
-  } = activeKeysQuery;
-  const keysQueryStatus = useMemo<PickerQueryStatus>(
-    () => ({
-      isLoading: keysLoading,
-      error: keysError,
-      isFetching: keysFetching,
-      onRetry: () => void refetchKeys(),
-    }),
-    [keysLoading, keysError, keysFetching, refetchKeys],
-  );
+  const keysQueryStatus = usePickerQueryStatus(activeKeysQuery);
   const connectorKeys = useMemo(
     () => (canReadKeys ? (keysQuery.data ?? []) : (credentialKeysQuery.data ?? [])),
     [canReadKeys, keysQuery.data, credentialKeysQuery.data],
