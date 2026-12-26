@@ -23,8 +23,11 @@ use crate::duckdb::{
     CliDuckDbExecutor, DuckDbSqlExecutor, DuckDbViewSpec, render_duckdb_views_sql,
 };
 use crate::metadata::{
-    DataFileEntry, SnapshotCommitParams, SnapshotManifest, TableMetadataV2, current_timestamp_ms,
-    deterministic_snapshot_id, deterministic_table_uuid,
+    DEFAULT_MAX_SNAPSHOT_LOG, DEFAULT_MAX_SNAPSHOTS, DEFAULT_METADATA_PREVIOUS_VERSIONS_MAX,
+    DataFileEntry, DeltaManifest, ICEBERG_FORMAT_VERSION, ManifestFileRef, PROP_MAX_SNAPSHOT_LOG,
+    PROP_MAX_SNAPSHOTS, PROP_METADATA_PREVIOUS_VERSIONS_MAX, SnapshotCommitParams,
+    SnapshotManifest, SnapshotTotals, TableMetadataV2, current_timestamp_ms,
+    deterministic_snapshot_id, deterministic_table_uuid, parse_snapshot_totals, sum_file_stats,
 };
 use crate::type_mapper::{
     IcebergSchema, IcebergTypeMapper, sanitize_run_id_segment, validate_ident,
@@ -50,6 +53,10 @@ pub const MAX_TARGET_FILE_SIZE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// `(channel_capacity + 1) * max_batch_bytes + max_row_group_bytes + PARQUET_WRITER_OVERHEAD_BYTES + max_batch_bytes <= worker_byte_budget`
 /// (`36 MiB + 16 MiB + 4 KiB + 4 MiB = 56 MiB + 4 KiB <= 64 MiB`) with ~8 MiB headroom.
 pub const DEFAULT_MAX_ROW_GROUP_BYTES: usize = 16 * 1024 * 1024;
+
+/// Default maximum number of immutable delta manifest references in a [`SnapshotManifest`]
+/// before triggering periodic manifest-list compaction.
+pub const DEFAULT_MAX_DELTA_MANIFESTS: usize = 64;
 
 /// Maximum number of blocking worker tasks used to inspect uncached Parquet artifacts
 /// concurrently during distributed [`IcebergSink::commit`].
@@ -93,11 +100,22 @@ pub struct IcebergConfig {
     /// Optional path to the `duckdb` CLI binary used when `duckdb_post_job_enabled` is `true` and
     /// no custom [`DuckDbSqlExecutor`] is installed.
     pub duckdb_binary_path: Option<PathBuf>,
+    /// Maximum number of delta manifests referenced by a snapshot manifest list before periodic
+    /// compaction merges them into a single compacted manifest (`>= 1`, default `64`).
+    pub max_delta_manifests: usize,
+    /// Maximum number of previous metadata file entries retained in `metadata-log` (written to
+    /// table property `write.metadata.previous-versions-max`, default `100`).
+    pub metadata_previous_versions_max: usize,
+    /// Maximum number of snapshots retained in `snapshots` (`>= 1`, default `100`).
+    pub max_snapshots_retained: usize,
+    /// Maximum number of entries retained in `snapshot-log` (`>= 1`, default `100`).
+    pub max_snapshot_log_entries: usize,
 }
 
 impl IcebergConfig {
     /// Construct an [`IcebergConfig`] with default ZSTD level (`3`), 64 MiB batch budget, 128 MiB
-    /// target file size, 16 MiB max row-group size, and `DuckDB` post-commit execution disabled.
+    /// target file size, 16 MiB max row-group size, `DuckDB` post-commit execution disabled, and
+    /// default manifest/metadata retention bounds.
     pub fn new(warehouse_root: impl Into<PathBuf>, default_namespace: impl Into<String>) -> Self {
         Self {
             warehouse_root: warehouse_root.into(),
@@ -108,6 +126,10 @@ impl IcebergConfig {
             max_row_group_bytes: DEFAULT_MAX_ROW_GROUP_BYTES,
             duckdb_post_job_enabled: false,
             duckdb_binary_path: None,
+            max_delta_manifests: DEFAULT_MAX_DELTA_MANIFESTS,
+            metadata_previous_versions_max: DEFAULT_METADATA_PREVIOUS_VERSIONS_MAX,
+            max_snapshots_retained: DEFAULT_MAX_SNAPSHOTS,
+            max_snapshot_log_entries: DEFAULT_MAX_SNAPSHOT_LOG,
         }
     }
 
@@ -150,6 +172,34 @@ impl IcebergConfig {
     #[must_use]
     pub const fn with_max_row_group_bytes(mut self, bytes: usize) -> Self {
         self.max_row_group_bytes = bytes;
+        self
+    }
+
+    /// Override the delta manifest count threshold that triggers periodic manifest compaction.
+    #[must_use]
+    pub const fn with_max_delta_manifests(mut self, max: usize) -> Self {
+        self.max_delta_manifests = max;
+        self
+    }
+
+    /// Override the maximum number of previous metadata entries retained in `metadata-log`.
+    #[must_use]
+    pub const fn with_metadata_previous_versions_max(mut self, max: usize) -> Self {
+        self.metadata_previous_versions_max = max;
+        self
+    }
+
+    /// Override the maximum number of snapshots retained in `snapshots` (`>= 1`).
+    #[must_use]
+    pub const fn with_max_snapshots_retained(mut self, max: usize) -> Self {
+        self.max_snapshots_retained = max;
+        self
+    }
+
+    /// Override the maximum number of entries retained in `snapshot-log` (`>= 1`).
+    #[must_use]
+    pub const fn with_max_snapshot_log_entries(mut self, max: usize) -> Self {
+        self.max_snapshot_log_entries = max;
         self
     }
 }
@@ -252,6 +302,24 @@ impl IcebergSink {
                     "max_row_group_bytes ({}) must be in 1..={MAX_BUDGET_CAPACITY}",
                     config.max_row_group_bytes
                 ),
+            ));
+        }
+        if config.max_delta_manifests == 0 {
+            return Err(Error::data(
+                "IcebergSink::new",
+                "max_delta_manifests must be at least 1",
+            ));
+        }
+        if config.max_snapshots_retained == 0 {
+            return Err(Error::data(
+                "IcebergSink::new",
+                "max_snapshots_retained must be at least 1",
+            ));
+        }
+        if config.max_snapshot_log_entries == 0 {
+            return Err(Error::data(
+                "IcebergSink::new",
+                "max_snapshot_log_entries must be at least 1",
             ));
         }
 
@@ -434,12 +502,24 @@ impl IcebergSink {
 
         let table_uuid = deterministic_table_uuid(self.catalog.catalog_name(), namespace, table);
         let location_str = path_to_utf8(table_location, "IcebergSink::prepare")?;
-        let v0 = TableMetadataV2::new_empty(
+        let mut v0 = TableMetadataV2::new_empty(
             table_uuid,
             location_str,
             iceberg_schema.clone(),
             current_timestamp_ms(),
         )?;
+        v0.properties.insert(
+            PROP_METADATA_PREVIOUS_VERSIONS_MAX.to_owned(),
+            self.config.metadata_previous_versions_max.to_string(),
+        );
+        v0.properties.insert(
+            PROP_MAX_SNAPSHOTS.to_owned(),
+            self.config.max_snapshots_retained.to_string(),
+        );
+        v0.properties.insert(
+            PROP_MAX_SNAPSHOT_LOG.to_owned(),
+            self.config.max_snapshot_log_entries.to_string(),
+        );
         let meta_dir_clone = metadata_dir.to_path_buf();
         let v0_path = tokio::task::spawn_blocking(move || v0.write_atomic(&meta_dir_clone))
             .await
@@ -750,22 +830,23 @@ impl Sink for IcebergSink {
         let meta_for_build = Arc::clone(&meta);
         let run_for_build = run_segment;
         let partitions_committed = writes.len();
+        let max_delta_manifests = self.config.max_delta_manifests;
 
-        let (snapshot_id, manifest_path, new_meta_path, new_meta_location) =
-            tokio::task::spawn_blocking(move || {
-                write_snapshot_files_blocking(
-                    &meta_for_build,
-                    &added_files,
-                    partitions_committed,
-                    &run_for_build,
-                    &metadata_dir,
-                    &base_meta_path,
-                )
-            })
-            .await
-            .map_err(|_| {
-                Error::transient("IcebergSink::commit", "metadata commit build task aborted")
-            })??;
+        let committed = tokio::task::spawn_blocking(move || {
+            write_snapshot_files_blocking(
+                &meta_for_build,
+                &added_files,
+                partitions_committed,
+                &run_for_build,
+                &metadata_dir,
+                &base_meta_path,
+                max_delta_manifests,
+            )
+        })
+        .await
+        .map_err(|_| {
+            Error::transient("IcebergSink::commit", "metadata commit build task aborted")
+        })??;
 
         let cas_result = self
             .catalog
@@ -773,17 +854,20 @@ impl Sink for IcebergSink {
                 &meta.namespace,
                 &meta.table,
                 &meta.base_metadata_location,
-                &new_meta_location,
+                &committed.new_meta_location,
             )
             .await;
 
         if let Err(err) = cas_result {
-            // Best-effort cleanup of orphaned metadata/manifest written by this losing commit.
-            let _ = tokio::fs::remove_file(&new_meta_path).await;
-            let _ = tokio::fs::remove_file(&manifest_path).await;
+            // Best-effort cleanup of orphaned metadata, manifest list, and delta manifest written
+            // by this losing commit.
+            let _ = tokio::fs::remove_file(&committed.new_meta_path).await;
+            let _ = tokio::fs::remove_file(&committed.manifest_path).await;
+            let _ = tokio::fs::remove_file(&committed.delta_manifest_path).await;
             return Err(err.into());
         }
 
+        let snapshot_id = committed.snapshot_id;
         let _ = self.remove_stage(&handle.stage_id)?;
 
         tracing::info!(
@@ -1070,6 +1154,97 @@ async fn inspect_uncached_artifacts(
     Ok(inspected)
 }
 
+struct CommittedSnapshotFiles {
+    snapshot_id: i64,
+    delta_manifest_path: PathBuf,
+    manifest_path: PathBuf,
+    new_meta_path: PathBuf,
+    new_meta_location: String,
+}
+
+fn write_compacted_delta_manifest(
+    base_meta: &TableMetadataV2,
+    added_files: &[DataFileEntry],
+    overwrites_existing: bool,
+    snap_id: i64,
+    next_seq: i64,
+    metadata_dir: &Path,
+) -> Result<(PathBuf, Vec<ManifestFileRef>, Option<SnapshotTotals>)> {
+    let mut prior_files = base_meta
+        .load_current_manifest()?
+        .map_or_else(Vec::new, |manifest| manifest.data_files);
+    if overwrites_existing {
+        // Replace any file path overwritten idempotently, preserving all other prior files.
+        let added_path_set: BTreeSet<&str> =
+            added_files.iter().map(|f| f.file_path.as_str()).collect();
+        prior_files.retain(|f| !added_path_set.contains(f.file_path.as_str()));
+    }
+    prior_files.extend(added_files.iter().cloned());
+
+    let total_file_count = u64::try_from(prior_files.len())
+        .map_err(|_| Error::data("IcebergSink::commit", "total data file count overflow"))?;
+    let (total_records, total_bytes) = sum_file_stats(&prior_files)?;
+
+    let compacted_delta = DeltaManifest {
+        format_version: ICEBERG_FORMAT_VERSION,
+        snapshot_id: snap_id,
+        sequence_number: next_seq,
+        schema_id: base_meta.current_schema_id,
+        data_files: prior_files,
+    };
+    let delta_path = compacted_delta.write_atomic(metadata_dir)?;
+    let delta_path_str = path_to_utf8(&delta_path, "IcebergSink::commit")?;
+    let manifest_ref = ManifestFileRef {
+        manifest_path: delta_path_str,
+        sequence_number: next_seq,
+        added_files_count: total_file_count,
+        added_rows_count: total_records,
+        added_bytes_count: total_bytes,
+    };
+    Ok((
+        delta_path,
+        vec![manifest_ref],
+        Some(SnapshotTotals {
+            total_data_files: total_file_count,
+            total_records,
+            total_files_size: total_bytes,
+        }),
+    ))
+}
+
+fn write_incremental_delta_manifest(
+    parent_manifest_list: Option<SnapshotManifest>,
+    added_files: &[DataFileEntry],
+    schema_id: i32,
+    snap_id: i64,
+    next_seq: i64,
+    metadata_dir: &Path,
+) -> Result<(PathBuf, Vec<ManifestFileRef>, Option<SnapshotTotals>)> {
+    let added_file_count = u64::try_from(added_files.len())
+        .map_err(|_| Error::data("IcebergSink::commit", "added data file count overflow"))?;
+    let (added_records, added_bytes) = sum_file_stats(added_files)?;
+
+    let delta = DeltaManifest {
+        format_version: ICEBERG_FORMAT_VERSION,
+        snapshot_id: snap_id,
+        sequence_number: next_seq,
+        schema_id,
+        data_files: added_files.to_vec(),
+    };
+    let delta_path = delta.write_atomic(metadata_dir)?;
+    let delta_path_str = path_to_utf8(&delta_path, "IcebergSink::commit")?;
+
+    let mut manifests = parent_manifest_list.map_or_else(Vec::new, |parent| parent.manifests);
+    manifests.push(ManifestFileRef {
+        manifest_path: delta_path_str,
+        sequence_number: next_seq,
+        added_files_count: added_file_count,
+        added_rows_count: added_records,
+        added_bytes_count: added_bytes,
+    });
+    Ok((delta_path, manifests, None))
+}
+
 fn write_snapshot_files_blocking(
     meta: &StageMeta,
     added_files: &[DataFileEntry],
@@ -1077,47 +1252,101 @@ fn write_snapshot_files_blocking(
     run_id: &str,
     metadata_dir: &Path,
     base_meta_path: &Path,
-) -> Result<(i64, PathBuf, PathBuf, String)> {
+    max_delta_manifests: usize,
+) -> Result<CommittedSnapshotFiles> {
     let base_meta = TableMetadataV2::load_from_file(base_meta_path)?;
-    let mut prior_files: Vec<DataFileEntry> = base_meta
-        .load_current_manifest()?
-        .map_or_else(Vec::new, |manifest| manifest.data_files);
+    let parent_manifest_list = base_meta.load_current_manifest_list()?;
 
-    // Replace any file path overwritten idempotently, preserving all other prior files.
-    let added_path_set: BTreeSet<&str> = added_files.iter().map(|f| f.file_path.as_str()).collect();
-    prior_files.retain(|f| !added_path_set.contains(f.file_path.as_str()));
-
-    let mut total_files = prior_files;
-    total_files.extend(added_files.iter().cloned());
+    let overwrites_existing = added_files
+        .iter()
+        .any(|f| meta.committed_paths.contains(&f.file_path));
+    let parent_is_legacy = parent_manifest_list
+        .as_ref()
+        .is_some_and(|m| m.manifests.is_empty() && !m.data_files.is_empty());
+    let needs_compaction = parent_manifest_list
+        .as_ref()
+        .is_some_and(|m| m.manifests.len() >= max_delta_manifests);
+    let parent_missing_totals = base_meta
+        .current_snapshot()
+        .is_some_and(|snap| parse_snapshot_totals(snap).is_none());
 
     let next_seq = base_meta.next_sequence_number()?;
     let snap_id = deterministic_snapshot_id(&base_meta.table_uuid, next_seq, run_id, added_files);
+
+    let (delta_manifest_path, manifest_refs, explicit_totals) =
+        if overwrites_existing || parent_is_legacy || needs_compaction || parent_missing_totals {
+            write_compacted_delta_manifest(
+                &base_meta,
+                added_files,
+                overwrites_existing,
+                snap_id,
+                next_seq,
+                metadata_dir,
+            )?
+        } else {
+            write_incremental_delta_manifest(
+                parent_manifest_list,
+                added_files,
+                base_meta.current_schema_id,
+                snap_id,
+                next_seq,
+                metadata_dir,
+            )?
+        };
+
     let manifest = SnapshotManifest {
-        format_version: crate::metadata::ICEBERG_FORMAT_VERSION,
+        format_version: ICEBERG_FORMAT_VERSION,
         snapshot_id: snap_id,
         sequence_number: next_seq,
         schema_id: base_meta.current_schema_id,
-        data_files: total_files.clone(),
+        data_files: Vec::new(),
+        manifests: manifest_refs,
     };
-    let manifest_path = manifest.write_atomic(metadata_dir)?;
+    let manifest_path = match manifest.write_atomic(metadata_dir) {
+        Ok(path) => path,
+        Err(err) => {
+            let _ = std::fs::remove_file(&delta_manifest_path);
+            return Err(err);
+        }
+    };
     let manifest_path_str = path_to_utf8(&manifest_path, "IcebergSink::commit")?;
 
     let timestamp_ms = current_timestamp_ms();
-    let (next_meta, _snap) = base_meta.with_appended_snapshot(&SnapshotCommitParams {
+    let (next_meta, _snap) = match base_meta.with_appended_snapshot(&SnapshotCommitParams {
         previous_metadata_file: &meta.base_metadata_location,
         snapshot_id: snap_id,
         sequence_number: next_seq,
         manifest_list_path: &manifest_path_str,
         added_files,
-        total_files: &total_files,
+        totals: explicit_totals,
         run_id,
         partitions_committed,
         timestamp_ms,
-    })?;
+    }) {
+        Ok(res) => res,
+        Err(err) => {
+            let _ = std::fs::remove_file(&manifest_path);
+            let _ = std::fs::remove_file(&delta_manifest_path);
+            return Err(err);
+        }
+    };
 
-    let new_meta_path = next_meta.write_atomic(metadata_dir)?;
+    let new_meta_path = match next_meta.write_atomic(metadata_dir) {
+        Ok(path) => path,
+        Err(err) => {
+            let _ = std::fs::remove_file(&manifest_path);
+            let _ = std::fs::remove_file(&delta_manifest_path);
+            return Err(err);
+        }
+    };
     let new_meta_location = path_to_utf8(&new_meta_path, "IcebergSink::commit")?;
-    Ok((snap_id, manifest_path, new_meta_path, new_meta_location))
+    Ok(CommittedSnapshotFiles {
+        snapshot_id: snap_id,
+        delta_manifest_path,
+        manifest_path,
+        new_meta_path,
+        new_meta_location,
+    })
 }
 
 fn path_to_utf8(path: &Path, context: &'static str) -> Result<String> {
