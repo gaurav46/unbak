@@ -1,7 +1,6 @@
-//! Regression tests verifying batched KEK resolution in `EnvelopeCipher::rewrap_deks`,
-//! `EnvelopeCipher::rewrap_deks_pqc`, and `EnvelopeKeyProvider::rotate_all`, as well as
-//! single-fetch / concurrent-fetch optimization in `EnvelopeCipher::rewrap_dek` and
-//! `EnvelopeCipher::rewrap_dek_pqc`.
+//! Regression tests verifying batched KEK resolution in `EnvelopeCipher::rewrap_deks`
+//! and `EnvelopeKeyProvider::rotate_all`, as well as single-fetch / concurrent-fetch
+//! optimization in `EnvelopeCipher::rewrap_dek`.
 
 #![forbid(unsafe_code)]
 #![expect(clippy::expect_used)]
@@ -15,7 +14,7 @@ use async_trait::async_trait;
 use unbak_core::KeyProvider;
 use unbak_keys::{
     EnvelopeCipher, EnvelopeKeyProvider, FileKekProvider, KekMaterial, KekProvider, KeyError,
-    MlKem768Keypair, Result, WrappedSecret,
+    Result, WrappedSecret,
 };
 
 struct InFlightGuard<'a>(&'a AtomicUsize);
@@ -374,76 +373,4 @@ async fn rewrap_dek_same_kek_fetches_once_and_different_keks_fetch_concurrently(
     assert_eq!(mock_kek_new.active_calls(), 1);
     assert_eq!(mock_kek_new.get_calls(), 2);
     assert_eq!(mock_kek_new.peak_in_flight(), 2);
-}
-
-#[tokio::test]
-async fn rewrap_deks_pqc_and_rewrap_dek_pqc_batch_and_concurrent_fetches() {
-    let kem1 = MlKem768Keypair::generate("pqc-k1").expect("kem1");
-    let kem2 = MlKem768Keypair::generate("pqc-k2").expect("kem2");
-
-    let cipher_old_1 = EnvelopeCipher::new(Arc::new(build_file_keks("kek-old-1")));
-    let cipher_old_2 = EnvelopeCipher::new(Arc::new(build_file_keks("kek-old-2")));
-
-    let mut envelopes = Vec::with_capacity(10);
-    let mut plaintexts = Vec::with_capacity(10);
-    for idx in 0..10_u32 {
-        let pt = format!("pqc-secret-{idx:02}").into_bytes();
-        let cipher = if idx % 2 == 0 {
-            &cipher_old_1
-        } else {
-            &cipher_old_2
-        };
-        let env = cipher
-            .wrap_secret_pqc(&kem1, format!("pqc-sec-{idx:02}"), "tokenize", &pt)
-            .await
-            .expect("wrap pqc");
-        envelopes.push(env);
-        plaintexts.push(pt);
-    }
-
-    let mock_kek = Arc::new(CountingLatencyKekProvider::new(
-        build_file_keks("kek-new"),
-        Duration::from_millis(20),
-    ));
-    let cipher = EnvelopeCipher::new(Arc::clone(&mock_kek) as Arc<dyn KekProvider>);
-
-    // Batch v2 PQC rotation across U=2 source KEKs + 1 distinct target KEK.
-    let rotated = cipher
-        .rewrap_deks_pqc(&kem1, &kem2, &envelopes, Some("kek-new"))
-        .await
-        .expect("rewrap_deks_pqc");
-    assert_eq!(rotated.len(), 10);
-    assert_eq!(mock_kek.active_calls(), 0);
-    assert_eq!(mock_kek.get_calls(), 3);
-    assert!(mock_kek.peak_in_flight() >= 2);
-
-    let verify_cipher = EnvelopeCipher::new(Arc::new(build_file_keks("kek-new")));
-    for ((orig, rot), expected_pt) in envelopes.iter().zip(rotated.iter()).zip(plaintexts.iter()) {
-        assert_eq!(rot.kek_id, "kek-new");
-        assert_eq!(rot.pqc_key_id.as_deref(), Some("pqc-k2"));
-        assert_eq!(rot.ciphertext, orig.ciphertext);
-        assert_eq!(rot.data_nonce, orig.data_nonce);
-        assert_ne!(rot.dek_nonce, orig.dek_nonce);
-        let unwrapped = verify_cipher
-            .unwrap_secret_pqc(&kem2, rot)
-            .await
-            .expect("unwrap pqc");
-        assert_eq!(unwrapped.expose_secret(), expected_pt.as_slice());
-    }
-
-    // Single-secret rewrap_dek_pqc: same KEK fetches once; different KEK fetches concurrently.
-    mock_kek.reset_counters();
-    let _ = cipher
-        .rewrap_dek_pqc(&kem2, &kem1, &rotated[0], Some("kek-new"))
-        .await
-        .expect("rewrap_dek_pqc same");
-    assert_eq!(mock_kek.get_calls(), 1);
-
-    mock_kek.reset_counters();
-    let _ = cipher
-        .rewrap_dek_pqc(&kem2, &kem1, &rotated[0], Some("kek-old-1"))
-        .await
-        .expect("rewrap_dek_pqc diff");
-    assert_eq!(mock_kek.get_calls(), 2);
-    assert_eq!(mock_kek.peak_in_flight(), 2);
 }
