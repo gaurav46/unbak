@@ -4393,6 +4393,19 @@ pub fn validate_transform_params(
                 .then_some("consistent")
             })
             .or_else(|| {
+                (params.consistent_with.is_some()
+                    && !matches!(
+                        allowed,
+                        ParamGroup::CharacterScramble
+                            | ParamGroup::Noise
+                            | ParamGroup::Categorical
+                            | ParamGroup::CustomCategorical
+                            | ParamGroup::DateShift
+                            | ParamGroup::Fake
+                    ))
+                .then_some("consistent_with")
+            })
+            .or_else(|| {
                 (params.preserve_nulls.is_some()
                     && !matches!(allowed, ParamGroup::Noise | ParamGroup::Constant))
                 .then_some("preserve_nulls")
@@ -4472,6 +4485,27 @@ pub fn validate_transform_params(
         return Err(ServerError::Validation(format!(
             "{target_desc} `generalize(bucket)` width must be at least 2 (got {width})"
         )));
+    }
+
+    if let Some(raw_col) = params.consistent_with.as_deref() {
+        if raw_col.trim().is_empty() {
+            return Err(ServerError::Validation(format!(
+                "{target_desc} `consistent_with` must be a non-empty column name"
+            )));
+        }
+        if matches!(
+            action,
+            ColumnAction::CharacterScramble
+                | ColumnAction::Noise
+                | ColumnAction::Categorical
+                | ColumnAction::CustomCategorical
+        ) && params.consistent != Some(true)
+        {
+            return Err(ServerError::Validation(format!(
+                "{target_desc} `consistent_with` requires `consistent: true` for `{}`",
+                action.as_str()
+            )));
+        }
     }
 
     if let Some(raw_group) = params.link_group.as_deref()
@@ -7445,6 +7479,7 @@ mod tests {
                     }],
                     seed_ref: "staging-seed".to_owned(),
                     lookup_mode: LookupTableMode::Full,
+                    out_of_subset_mode: crate::models::OutOfSubsetTableMode::Full,
                     cycle_break_edges: vec![],
                     virtual_foreign_keys: vec![],
                 }),
@@ -9655,6 +9690,7 @@ mod tests {
             preserve_nulls: None,
             values: None,
             max_categories: None,
+            consistent_with: None,
         };
 
         // For JsonMask, peel off each preceding disallowed group in exact precedence order.
@@ -10241,5 +10277,102 @@ mod tests {
         let err = validate_rule_pack_preset_references(&mut malformed_rules, &custom_presets)
             .expect_err("malformed preset UUID must fail");
         assert!(err.to_string().contains("must be a valid UUID"));
+    }
+
+    #[test]
+    fn validate_transform_params_checks_consistent_with_rules() {
+        use crate::models::TransformParams;
+        use unbak_policy::{FakeKind, FiniteF64, NoiseMode};
+
+        // Allowed for character_scramble when consistent is true.
+        assert!(
+            validate_transform_params(
+                ColumnAction::CharacterScramble,
+                &TransformParams {
+                    consistent: Some(true),
+                    consistent_with: Some("account_id".to_owned()),
+                    ..Default::default()
+                },
+                None,
+                None,
+                "column `public.t.c`",
+            )
+            .is_ok()
+        );
+
+        // Allowed for date_shift and fake without explicit `consistent` flag.
+        assert!(
+            validate_transform_params(
+                ColumnAction::DateShift,
+                &TransformParams {
+                    max_days: Some(30),
+                    consistent_with: Some("patient_id".to_owned()),
+                    ..Default::default()
+                },
+                None,
+                None,
+                "column `public.t.c`",
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_transform_params(
+                ColumnAction::Fake,
+                &TransformParams {
+                    kind: Some(FakeKind::FullName),
+                    consistent_with: Some("patient_id".to_owned()),
+                    ..Default::default()
+                },
+                None,
+                None,
+                "column `public.t.c`",
+            )
+            .is_ok()
+        );
+
+        // Rejected when consistent is false/omitted for toggleable actions.
+        let err = validate_transform_params(
+            ColumnAction::Noise,
+            &TransformParams {
+                noise_mode: Some(NoiseMode::Additive),
+                scale: Some(FiniteF64::new(1.0).unwrap()),
+                consistent: Some(false),
+                consistent_with: Some("account_id".to_owned()),
+                ..Default::default()
+            },
+            None,
+            None,
+            "column `public.t.c`",
+        )
+        .expect_err("consistent_with must require consistent: true for noise");
+        assert!(err.to_string().contains("consistent"));
+
+        // Rejected for blank reference column name.
+        let err = validate_transform_params(
+            ColumnAction::DateShift,
+            &TransformParams {
+                consistent_with: Some("   ".to_owned()),
+                ..Default::default()
+            },
+            None,
+            None,
+            "column `public.t.c`",
+        )
+        .expect_err("blank consistent_with must be rejected");
+        assert!(err.to_string().contains("consistent_with"));
+
+        // Rejected for disallowed actions (e.g., redact).
+        let err = validate_transform_params(
+            ColumnAction::Redact,
+            &TransformParams {
+                consistent_with: Some("account_id".to_owned()),
+                ..Default::default()
+            },
+            None,
+            None,
+            "column `public.t.c`",
+        )
+        .expect_err("consistent_with must be rejected for redact");
+        assert!(err.to_string().contains("consistent_with"));
     }
 }

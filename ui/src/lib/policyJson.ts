@@ -95,6 +95,7 @@ const ALLOWED_TRANSFORM_PARAM_KEYS: ReadonlySet<string> = new Set([
   'on_parse_error',
   'preserve_case',
   'consistent',
+  'consistent_with',
   'regex_rules',
   'replace_all',
   'on_no_match',
@@ -374,6 +375,15 @@ function validateTransformParams(
       };
     }
     params.consistent = raw.consistent;
+  }
+  if (raw.consistent_with !== undefined && raw.consistent_with !== null) {
+    if (typeof raw.consistent_with !== 'string' || raw.consistent_with.trim().length === 0) {
+      return {
+        ok: false,
+        error: `Invalid transform_params.consistent_with for ${context}: expected a non-empty column name.`,
+      };
+    }
+    params.consistent_with = raw.consistent_with.trim();
   }
   if (raw.max_categories !== undefined && raw.max_categories !== null) {
     if (
@@ -1268,6 +1278,18 @@ export function parsePolicyImportJson(raw: string): ParsePolicyImportResult {
         error: 'Invalid subsetting: lookup_mode must be "full" or "referenced_only".',
       };
     }
+    const outOfSubsetMode =
+      rawSub.out_of_subset_mode === undefined
+        ? 'full'
+        : rawSub.out_of_subset_mode === 'full' || rawSub.out_of_subset_mode === 'truncate'
+          ? rawSub.out_of_subset_mode
+          : null;
+    if (outOfSubsetMode === null) {
+      return {
+        ok: false,
+        error: 'Invalid subsetting: out_of_subset_mode must be "full" or "truncate".',
+      };
+    }
     const cycleBreakEdges: NonNullable<
       NonNullable<PolicyDefinition['subsetting']>['cycle_break_edges']
     > = [];
@@ -1353,6 +1375,7 @@ export function parsePolicyImportJson(raw: string): ParsePolicyImportResult {
       targets,
       seed_ref: rawSub.seed_ref.trim(),
       lookup_mode: lookupMode,
+      out_of_subset_mode: outOfSubsetMode,
       cycle_break_edges: cycleBreakEdges,
       ...(rawSub.virtual_foreign_keys !== undefined
         ? { virtual_foreign_keys: virtualForeignKeys }

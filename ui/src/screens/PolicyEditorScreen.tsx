@@ -4241,6 +4241,9 @@ function PolicyVersionEditor({
           environment={policy.environment}
           tableRule={paramRule}
           columnRule={activeParamColumn}
+          catalogColumns={catalogTableByKey
+            .get(tableKey(paramRule))
+            ?.columns.map((c) => ({ name: c.name, dataType: c.logical_type }))}
           presets={transformPresets}
           presetsQueryStatus={presetsQueryStatus}
           editable={editable && paramRule.mode !== 'preserve_destination'}
@@ -4279,6 +4282,9 @@ function PolicyVersionEditor({
             environment={policy.environment}
             tableRule={overrideRule}
             columnRule={activeOverrideColumn}
+            catalogColumns={catalogTableByKey
+              .get(tableKey(overrideRule))
+              ?.columns.map((c) => ({ name: c.name, dataType: c.logical_type }))}
             presets={transformPresets}
             presetsQueryStatus={presetsQueryStatus}
             editable={editable && overrideRule.mode !== 'preserve_destination'}
@@ -5077,6 +5083,10 @@ function TableRuleEditor({
             snapshotId={snapshotId}
             environment={environment}
             tableRule={rule}
+            catalogColumns={catalog?.columns.map((c) => ({
+              name: c.name,
+              dataType: c.logical_type,
+            }))}
             presets={transformPresets}
             presetsQueryStatus={presetsQueryStatus}
             editable={rulesEditable}

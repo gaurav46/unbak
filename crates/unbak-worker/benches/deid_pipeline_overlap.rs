@@ -383,6 +383,7 @@ async fn build_deid_transform() -> Arc<dyn Transform> {
                         key_ref: KEY_FAKE.to_owned(),
                         kind: FakeKind::FirstName,
                         link_group: None,
+                        consistent_with: None,
                     },
                 ),
                 ColumnPolicy::new(
@@ -391,6 +392,7 @@ async fn build_deid_transform() -> Arc<dyn Transform> {
                         key_ref: KEY_FAKE.to_owned(),
                         kind: FakeKind::LastName,
                         link_group: None,
+                        consistent_with: None,
                     },
                 ),
                 ColumnPolicy::new(
@@ -407,6 +409,7 @@ async fn build_deid_transform() -> Arc<dyn Transform> {
                         max_days: 180,
                         entity_type: None,
                         generalize_over_89: true,
+                        consistent_with: None,
                     },
                 ),
             ],

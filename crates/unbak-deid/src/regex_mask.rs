@@ -353,6 +353,7 @@ mod tests {
                     preserve_case: true,
                     consistent: true,
                     key_ref: Some("k1".to_owned()),
+                    consistent_with: None,
                 },
                 ColumnRule::Redact {
                     mask_char: '*',
@@ -705,6 +706,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines)]
     fn regex_mask_leaf_rules_reuse_scratch_and_zeroize_buffers() {
         let mut keys = BTreeMap::new();
         keys.insert("k1".to_owned(), random_test_key());
@@ -727,12 +729,14 @@ mod tests {
                     preserve_case: true,
                     consistent: true,
                     key_ref: Some("k1".to_owned()),
+                    consistent_with: None,
                 },
                 ColumnRule::DateShift {
                     key_ref: "k-shift".to_owned(),
                     max_days: 30,
                     entity_type: None,
                     generalize_over_89: false,
+                    consistent_with: None,
                 },
             ],
         }];
@@ -1090,6 +1094,7 @@ mod tests {
                     preserve_case: true,
                     consistent: true,
                     key_ref: Some("k1".to_owned()),
+                    consistent_with: None,
                 }],
             },
         ];

@@ -23,7 +23,10 @@ use unbak_policy::EntityType;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::downcast;
-use crate::entity::{DOMAIN_CHAR_SCRAMBLE, FramedHmacPrefix};
+use crate::entity::{
+    DOMAIN_CHAR_SCRAMBLE, DOMAIN_CHAR_SCRAMBLE_REF, ENTITY_KEY_ABSENT_TAG, ENTITY_KEY_PRESENT_TAG,
+    EntityKeyColumn, FramedHmacPrefix,
+};
 use crate::error::{DeidError, Result};
 
 const UPPER_ALPHABET: &[u8; 26] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ";
@@ -213,6 +216,17 @@ impl<'a> DeterministicByteStream<'a> {
         }
     }
 
+    fn from_value_prefix(prefix: &'a FramedHmacPrefix, value_prefix: FramedHmacPrefix) -> Self {
+        Self {
+            prefix,
+            value_bytes: &[],
+            value_prefix: Some(value_prefix),
+            counter: 0,
+            block: Zeroizing::new([0_u8; 32]),
+            pos: 32,
+        }
+    }
+
     fn next_byte(&mut self) -> u8 {
         if self.pos >= 32 {
             let value_prefix = self
@@ -328,25 +342,95 @@ pub fn character_scramble_str(
     Ok(out)
 }
 
+fn character_scramble_str_with_stream(
+    value: &str,
+    preserve_case: bool,
+    mut stream: DeterministicByteStream<'_>,
+    scratch: &mut ScrambleScratch,
+) -> Result<()> {
+    scratch.out.clear();
+    scratch.out.reserve(value.len());
+    let mut next = || -> Result<u8> { Ok(stream.next_byte()) };
+    for ch in value.chars() {
+        let mapped = scramble_char(ch, preserve_case, &mut next)?;
+        scratch.out.push(mapped);
+    }
+    Ok(())
+}
+
 /// Apply character-class scrambling to an Arrow `Utf8` or `LargeUtf8` column.
 ///
+/// When `ref_keys` and `key` are both `Some`, derives deterministic bytes from the reference
+/// column cell using [`DOMAIN_CHAR_SCRAMBLE_REF`] and [`ENTITY_KEY_PRESENT_TAG`] /
+/// [`ENTITY_KEY_ABSENT_TAG`] framing instead of hashing each target cell's own value.
+///
 /// # Errors
-/// Returns [`DeidError::UnsupportedType`] for non-UTF-8 columns or [`DeidError::RngFailed`] if
-/// unkeyed CSPRNG fails.
+/// Returns [`DeidError::UnsupportedType`] for non-UTF-8 columns, [`DeidError::LengthMismatch`] if
+/// `ref_keys` length mismatches `array.len()`, or [`DeidError::RngFailed`] if unkeyed CSPRNG fails.
 pub fn character_scramble_array(
     column: &str,
     array: &dyn Array,
     preserve_case: bool,
     entity_type: &EntityType,
     key: Option<&SecretBytes>,
+    ref_keys: Option<&[Option<Sensitive<String>>]>,
 ) -> Result<ArrayRef> {
+    let ek_col = ref_keys.map(EntityKeyColumn::from_slice);
+    character_scramble_array_with_ref(
+        column,
+        array,
+        preserve_case,
+        entity_type,
+        key,
+        ek_col.as_ref(),
+        None,
+    )
+}
+
+/// Apply character-class scrambling to an Arrow `Utf8` or `LargeUtf8` column with an optional
+/// borrowed [`EntityKeyColumn`] reference array and optional conditional-override row index map.
+///
+/// # Errors
+/// Returns [`DeidError::UnsupportedType`] for non-UTF-8 columns, [`DeidError::LengthMismatch`] if
+/// `ref_keys` length mismatches `array.len()`, or [`DeidError::RngFailed`] if unkeyed CSPRNG fails.
+pub(crate) fn character_scramble_array_with_ref(
+    column: &str,
+    array: &dyn Array,
+    preserve_case: bool,
+    entity_type: &EntityType,
+    key: Option<&SecretBytes>,
+    ref_keys: Option<&EntityKeyColumn<'_>>,
+    row_indices: Option<&[usize]>,
+) -> Result<ArrayRef> {
+    if let Some(keys) = ref_keys {
+        let expected_len = row_indices.map_or(array.len(), <[usize]>::len);
+        if row_indices.is_none() && keys.len() != expected_len {
+            return Err(DeidError::LengthMismatch {
+                column: column.to_owned(),
+                expected: expected_len,
+                actual: keys.len(),
+            });
+        }
+    }
     match array.data_type() {
-        DataType::Utf8 => {
-            character_scramble_utf8_array::<i32>(column, array, preserve_case, entity_type, key)
-        }
-        DataType::LargeUtf8 => {
-            character_scramble_utf8_array::<i64>(column, array, preserve_case, entity_type, key)
-        }
+        DataType::Utf8 => character_scramble_utf8_array::<i32>(
+            column,
+            array,
+            preserve_case,
+            entity_type,
+            key,
+            ref_keys,
+            row_indices,
+        ),
+        DataType::LargeUtf8 => character_scramble_utf8_array::<i64>(
+            column,
+            array,
+            preserve_case,
+            entity_type,
+            key,
+            ref_keys,
+            row_indices,
+        ),
         other => Err(DeidError::UnsupportedType {
             column: column.to_owned(),
             operation: "character_scramble",
@@ -361,15 +445,53 @@ fn character_scramble_utf8_array<O: OffsetSizeTrait>(
     preserve_case: bool,
     entity_type: &EntityType,
     key: Option<&SecretBytes>,
+    ref_keys: Option<&EntityKeyColumn<'_>>,
+    row_indices: Option<&[usize]>,
 ) -> Result<ArrayRef> {
     let n = array.len();
     let typed = downcast::<GenericStringArray<O>>(array, column, "character_scramble")?;
     let mut builder = GenericStringBuilder::<O>::with_capacity(n, n.saturating_mul(16));
+    let mut scratch = ScrambleScratch::with_capacity(64);
+
+    if let (Some(k), Some(keys)) = (key, ref_keys) {
+        let ref_base = FramedHmacPrefix::new(k, DOMAIN_CHAR_SCRAMBLE_REF)
+            .with_part(entity_type.domain_tag().as_bytes())
+            .with_part(column.as_bytes());
+        let present_prefix = ref_base.with_part(ENTITY_KEY_PRESENT_TAG);
+        let absent_prefix = ref_base.with_part(ENTITY_KEY_ABSENT_TAG);
+
+        for i in 0..n {
+            if typed.is_null(i) {
+                builder.append_null();
+            } else {
+                let val = Sensitive::new(typed.value(i));
+                let row_idx = row_indices.map_or(i, |idxs| idxs[i]);
+                let stream = match keys.get(row_idx) {
+                    Some(ref_val) => {
+                        DeterministicByteStream::new(&present_prefix, ref_val.as_bytes())
+                    }
+                    None => DeterministicByteStream::from_value_prefix(
+                        &absent_prefix,
+                        absent_prefix.clone(),
+                    ),
+                };
+                character_scramble_str_with_stream(
+                    val.expose_secret(),
+                    preserve_case,
+                    stream,
+                    &mut scratch,
+                )?;
+                builder.append_value(scratch.as_str());
+                scratch.clear_output_and_zeroize();
+            }
+        }
+        return Ok(Arc::new(builder.finish()));
+    }
+
     let prefix = key.map(|k| {
         FramedHmacPrefix::new(k, DOMAIN_CHAR_SCRAMBLE)
             .with_part(entity_type.domain_tag().as_bytes())
     });
-    let mut scratch = ScrambleScratch::with_capacity(64);
 
     for i in 0..n {
         if typed.is_null(i) {
@@ -413,16 +535,18 @@ mod tests {
             None,
         ];
         let utf8 = StringArray::from(values.clone());
-        let out_utf8 = character_scramble_array("code", &utf8, true, &EntityType::Patient, None)
-            .expect("utf8 scramble");
+        let out_utf8 =
+            character_scramble_array("code", &utf8, true, &EntityType::Patient, None, None)
+                .expect("utf8 scramble");
         let out_utf8 = out_utf8
             .as_any()
             .downcast_ref::<StringArray>()
             .expect("utf8");
 
         let large = LargeStringArray::from(values.clone());
-        let out_large = character_scramble_array("code", &large, true, &EntityType::Patient, None)
-            .expect("large utf8 scramble");
+        let out_large =
+            character_scramble_array("code", &large, true, &EntityType::Patient, None, None)
+                .expect("large utf8 scramble");
         let out_large = out_large
             .as_any()
             .downcast_ref::<LargeStringArray>()
@@ -661,10 +785,12 @@ mod tests {
         assert_ne!(out1, out2);
 
         let arr = StringArray::from(vec![Some(input.as_str()), Some(input.as_str())]);
-        let arr_out1 = character_scramble_array("code", &arr, true, &EntityType::Patient, None)
-            .expect("array scramble 1");
-        let arr_out2 = character_scramble_array("code", &arr, true, &EntityType::Patient, None)
-            .expect("array scramble 2");
+        let arr_out1 =
+            character_scramble_array("code", &arr, true, &EntityType::Patient, None, None)
+                .expect("array scramble 1");
+        let arr_out2 =
+            character_scramble_array("code", &arr, true, &EntityType::Patient, None, None)
+                .expect("array scramble 2");
         let a1 = arr_out1
             .as_any()
             .downcast_ref::<StringArray>()

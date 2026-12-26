@@ -4953,4 +4953,92 @@ describe('TransformPresetDrawer', () => {
     await user.click(within(dialog).getByRole('button', { name: 'Use tokenize' }));
     expect(onUpdateColumn).toHaveBeenCalledWith(expect.objectContaining({ action: 'tokenize' }));
   });
+
+  it('shows the Consistent with reference selector for keyed noise, includes hidden catalog columns, and clears on uncheck', async () => {
+    const user = userEvent.setup();
+    const updates: Partial<PolicyColumnRule>[] = [];
+    const queryClient = createQueryClient();
+    const session = issueMockSession('alex.steward');
+
+    function NoiseConsistentHarness() {
+      const [colRule, setColRule] = useState<PolicyColumnRule>({
+        column: 'billing_amount',
+        action: 'noise',
+        classification: 'phi.direct',
+        key_name: 'finance-noise-key',
+        transform_params: {
+          noise_mode: 'multiplicative',
+          scale: 0.05,
+          min: 0,
+          max: 50000,
+          consistent: true,
+          preserve_nulls: true,
+        },
+      });
+      return (
+        <QueryClientProvider client={queryClient}>
+          <LiveAnnouncerProvider>
+            <SessionProvider initialSession={session}>
+              <TransformPresetDrawer
+                policyId={POLICY_CLINICAL}
+                snapshotId={SNAP_CLINICAL_FULL}
+                environment="lower-env"
+                tableRule={{
+                  schema_name: 'dbo',
+                  table_name: 'Invoices',
+                  columns: [colRule],
+                  rows: [],
+                }}
+                columnRule={colRule}
+                catalogColumns={[
+                  { name: 'account_id', dataType: 'Int64' },
+                  { name: 'billing_amount', dataType: 'Decimal128(10, 2)' },
+                  { name: 'claim_code', dataType: 'Utf8' },
+                ]}
+                presets={SAMPLE_PRESETS}
+                editable
+                canAuthor
+                canPreview={false}
+                onUpdateColumn={(patch) => {
+                  updates.push(patch);
+                  setColRule((prev) => ({ ...prev, ...patch }));
+                }}
+                onClose={() => {}}
+              />
+            </SessionProvider>
+          </LiveAnnouncerProvider>
+        </QueryClientProvider>
+      );
+    }
+
+    render(<NoiseConsistentHarness />);
+    const dialog = screen.getByRole('dialog');
+
+    const refSelect = within(dialog).getByLabelText(/^consistent with$/i);
+    expect(refSelect).toHaveValue('');
+    // Includes hidden catalog column `account_id` with type, excludes self (`billing_amount`).
+    expect(
+      within(refSelect).getByRole('option', { name: 'Self (this column)' }),
+    ).toBeInTheDocument();
+    expect(
+      within(refSelect).getByRole('option', { name: 'account_id (Int64)' }),
+    ).toBeInTheDocument();
+    expect(
+      within(refSelect).queryByRole('option', { name: /billing_amount/i }),
+    ).not.toBeInTheDocument();
+
+    await user.selectOptions(refSelect, 'account_id');
+    expect(refSelect).toHaveValue('account_id');
+    expect(
+      within(dialog).getByText(/hidden columns are projected automatically/i),
+    ).toBeInTheDocument();
+    expect(updates.at(-1)?.transform_params?.consistent_with).toBe('account_id');
+
+    // Unchecking Consistent hides the selector and clears consistent_with.
+    const consistentCheckbox = within(dialog).getByLabelText(/consistent output \(keyed\)/i);
+    await user.click(consistentCheckbox);
+    expect(within(dialog).queryByLabelText(/^consistent with$/i)).not.toBeInTheDocument();
+    expect(updates.at(-1)?.transform_params?.consistent).toBe(false);
+    expect(updates.at(-1)?.transform_params?.consistent_with).toBeUndefined();
+  });
 });

@@ -501,6 +501,31 @@ pub(crate) fn collect_preview_accessed_columns(
         columns.insert(entity_key_col.to_owned());
     }
 
+    for col in &req.table_rule.columns {
+        if let Some(ref_col) = col
+            .transform_params
+            .as_ref()
+            .and_then(|p| p.consistent_with.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            columns.insert(ref_col.to_owned());
+        }
+    }
+
+    for rr in &req.table_rule.rows {
+        for override_spec in rr.column_overrides.values() {
+            if let Some(ref_col) = override_spec
+                .transform_params()
+                .and_then(|p| p.consistent_with.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                columns.insert(ref_col.to_owned());
+            }
+        }
+    }
+
     Ok(columns)
 }
 
@@ -1624,6 +1649,11 @@ fn to_policy_scalar_rule(
     entity_type: &EntityType,
     key_ref: String,
 ) -> ColumnRule {
+    let consistent_with = params
+        .and_then(|p| p.consistent_with.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     match action {
         ColumnAction::Keep => ColumnRule::Keep,
         ColumnAction::Drop => ColumnRule::Drop,
@@ -1655,6 +1685,7 @@ fn to_policy_scalar_rule(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned),
+            consistent_with,
         },
         ColumnAction::DateShift => ColumnRule::DateShift {
             key_ref,
@@ -1665,6 +1696,7 @@ fn to_policy_scalar_rule(
             generalize_over_89: params
                 .and_then(|p| p.generalize_over_89)
                 .unwrap_or_else(|| is_dob_column(hint_name)),
+            consistent_with,
         },
         ColumnAction::Generalize => ColumnRule::Generalize {
             mode: params
@@ -1683,6 +1715,7 @@ fn to_policy_scalar_rule(
                 preserve_case: params.and_then(|p| p.preserve_case).unwrap_or(true),
                 consistent,
                 key_ref: consistent.then_some(key_ref),
+                consistent_with: if consistent { consistent_with } else { None },
             }
         }
         ColumnAction::Noise => {
@@ -1699,6 +1732,7 @@ fn to_policy_scalar_rule(
                 max: params.and_then(|p| p.max),
                 consistent,
                 key_ref: consistent.then_some(key_ref),
+                consistent_with: if consistent { consistent_with } else { None },
                 preserve_nulls: params.and_then(|p| p.preserve_nulls).unwrap_or(true),
             }
         }
@@ -1714,6 +1748,7 @@ fn to_policy_scalar_rule(
             ColumnRule::Categorical {
                 consistent,
                 key_ref: consistent.then_some(key_ref),
+                consistent_with: if consistent { consistent_with } else { None },
                 max_categories: params.and_then(|p| p.max_categories),
             }
         }
@@ -1723,6 +1758,7 @@ fn to_policy_scalar_rule(
                 values: params.and_then(|p| p.values.clone()).unwrap_or_default(),
                 consistent,
                 key_ref: consistent.then_some(key_ref),
+                consistent_with: if consistent { consistent_with } else { None },
             }
         }
         ColumnAction::JsonMask | ColumnAction::XmlMask | ColumnAction::RegexMask => {
@@ -2540,6 +2576,7 @@ fn apply_preview_transform_with_entity_keys(
             preserve_case,
             consistent: _,
             key_ref,
+            ..
         } => {
             let key = match key_ref.as_deref() {
                 Some(kr) => Some(derive_ephemeral_preview_key(
@@ -2554,6 +2591,7 @@ fn apply_preview_transform_with_entity_keys(
                 *preserve_case,
                 entity_type,
                 key.as_ref(),
+                None,
             ) {
                 Ok(out) => Ok(pair_inputs_and_outputs(inputs, out.as_ref())),
                 Err(err) => {
@@ -2650,6 +2688,7 @@ fn apply_preview_transform_with_entity_keys(
             consistent: _,
             key_ref,
             preserve_nulls,
+            ..
         } => {
             let key = match key_ref.as_deref() {
                 Some(kr) => Some(derive_ephemeral_preview_key(
@@ -2668,6 +2707,7 @@ fn apply_preview_transform_with_entity_keys(
                 *preserve_nulls,
                 entity_type,
                 key.as_ref(),
+                None,
             ) {
                 Ok(out) => Ok(pair_inputs_and_outputs(inputs, out.as_ref())),
                 Err(err) => {
@@ -2705,6 +2745,7 @@ fn apply_preview_transform_with_entity_keys(
             consistent: _,
             key_ref,
             max_categories,
+            ..
         } => {
             let key = match key_ref.as_deref() {
                 Some(kr) => Some(derive_ephemeral_preview_key(
@@ -2752,6 +2793,7 @@ fn apply_preview_transform_with_entity_keys(
             values,
             consistent: _,
             key_ref,
+            ..
         } => {
             let key = match key_ref.as_deref() {
                 Some(kr) => Some(derive_ephemeral_preview_key(

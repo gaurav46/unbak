@@ -141,6 +141,7 @@ fn deny_by_default_excludes_unlisted_tables_and_columns_and_tracks_hidden_helper
                         max_days: 180,
                         entity_type: None,
                         generalize_over_89: true,
+                        consistent_with: None,
                     },
                 ),
                 ColumnPolicy::new(
@@ -284,6 +285,7 @@ fn policy_spec_round_trips_json_and_yaml() {
                         key_ref: "fake-2026".to_owned(),
                         kind: FakeKind::FirstName,
                         link_group: None,
+                        consistent_with: None,
                     },
                 ),
                 ColumnPolicy::new(
@@ -300,6 +302,7 @@ fn policy_spec_round_trips_json_and_yaml() {
                         max_days: 180,
                         entity_type: Some(EntityType::Patient),
                         generalize_over_89: true,
+                        consistent_with: None,
                     },
                 ),
                 ColumnPolicy::new(
@@ -574,6 +577,7 @@ fn conditional_null_propagates_nullability_and_3vl_coalesce_and_entity_binding_c
                     key_ref: "fake-k".to_owned(),
                     kind: FakeKind::FirstName,
                     link_group: None,
+                    consistent_with: None,
                 },
             )],
             row_rules: vec![

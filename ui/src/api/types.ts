@@ -83,6 +83,7 @@ export type RowColumnOverride = Schemas['RowColumnOverride'];
 export type PolicyRowRule = Schemas['PolicyRowRule'];
 export type TableMode = Schemas['TableMode'];
 export type LookupTableMode = Schemas['LookupTableMode'];
+export type OutOfSubsetTableMode = Schemas['OutOfSubsetTableMode'];
 export type PolicyCycleBreakEdge = Schemas['PolicyCycleBreakEdge'];
 export type PolicyVirtualForeignKey = Schemas['PolicyVirtualForeignKey'];
 export type PolicySubsetTarget = Schemas['PolicySubsetTarget'];

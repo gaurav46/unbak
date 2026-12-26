@@ -296,6 +296,7 @@ async fn date_shift_supports_patient_member_link_inheritance_and_dob_over_89_buc
                             max_days: 180,
                             entity_type: Some(EntityType::Patient),
                             generalize_over_89: true,
+                            consistent_with: None,
                         },
                     ),
                     ColumnPolicy::new(
@@ -305,6 +306,7 @@ async fn date_shift_supports_patient_member_link_inheritance_and_dob_over_89_buc
                             max_days: 180,
                             entity_type: Some(EntityType::Patient),
                             generalize_over_89: false,
+                            consistent_with: None,
                         },
                     ),
                 ],
@@ -327,6 +329,7 @@ async fn date_shift_supports_patient_member_link_inheritance_and_dob_over_89_buc
                         max_days: 180,
                         entity_type: Some(EntityType::Member),
                         generalize_over_89: false,
+                        consistent_with: None,
                     },
                 )],
                 row_rules: vec![],
@@ -640,6 +643,7 @@ async fn p0_synthetic_patients_end_to_end_zero_canaries_and_fk_joins_preserved()
                         key_ref: "fake-lowerenv-2026".to_owned(),
                         kind: FakeKind::FirstName,
                         link_group: None,
+                        consistent_with: None,
                     },
                 ),
                 ColumnPolicy::new(
@@ -648,6 +652,7 @@ async fn p0_synthetic_patients_end_to_end_zero_canaries_and_fk_joins_preserved()
                         key_ref: "fake-lowerenv-2026".to_owned(),
                         kind: FakeKind::LastName,
                         link_group: None,
+                        consistent_with: None,
                     },
                 ),
                 ColumnPolicy::new(
@@ -657,6 +662,7 @@ async fn p0_synthetic_patients_end_to_end_zero_canaries_and_fk_joins_preserved()
                         max_days: 180,
                         entity_type: Some(EntityType::Patient),
                         generalize_over_89: true,
+                        consistent_with: None,
                     },
                 ),
                 ColumnPolicy::new(
@@ -679,6 +685,7 @@ async fn p0_synthetic_patients_end_to_end_zero_canaries_and_fk_joins_preserved()
                         key_ref: "fake-lowerenv-2026".to_owned(),
                         kind: FakeKind::Email,
                         link_group: None,
+                        consistent_with: None,
                     },
                 ),
                 ColumnPolicy::new(
@@ -696,6 +703,7 @@ async fn p0_synthetic_patients_end_to_end_zero_canaries_and_fk_joins_preserved()
                         max_days: 180,
                         entity_type: Some(EntityType::Patient),
                         generalize_over_89: false,
+                        consistent_with: None,
                     },
                 ),
             ],
@@ -813,6 +821,7 @@ async fn p0_synthetic_patients_end_to_end_zero_canaries_and_fk_joins_preserved()
                         max_days: 180,
                         entity_type: Some(EntityType::Patient),
                         generalize_over_89: false,
+                        consistent_with: None,
                     },
                 ),
             ],

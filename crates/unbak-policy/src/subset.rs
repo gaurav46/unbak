@@ -7,8 +7,9 @@ use unbak_core::{Catalog, ForeignKeyMeta, TableId, TableMeta};
 use crate::compiler::{CompiledTablePlan, PolicyCompiler};
 use crate::error::{PolicyError, Result};
 use crate::model::{
-    ClassificationLabel, CycleBreakEdge, EnvironmentTag, LookupTableMode, PolicySpec, PolicyState,
-    SubsetTarget, SubsettingConfig, TableMode, TablePolicy, VirtualForeignKey,
+    ClassificationLabel, CycleBreakEdge, EnvironmentTag, LookupTableMode, OutOfSubsetTableMode,
+    PolicySpec, PolicyState, SubsetTarget, SubsettingConfig, TableMode, TablePolicy,
+    VirtualForeignKey,
 };
 use crate::predicate::RowPredicate;
 
@@ -317,18 +318,18 @@ pub(crate) fn compile_policy_inner(
     }
 
     // Determine upstream lookup tables: non-subsetted active tables transitively referenced
-    // by any subsetted table (following child -> parent).
+    // by any subsetted table (following child -> parent). Computed for both `LookupTableMode::Full`
+    // and `LookupTableMode::ReferencedOnly` so upstream lookups remain protected even when
+    // `out_of_subset_mode` is `Truncate`.
     let mut upstream_lookups: BTreeSet<TableId> = BTreeSet::new();
-    if subsetting.lookup_mode == LookupTableMode::ReferencedOnly {
-        let mut up_queue: VecDeque<&TableId> = subsetted_tables.iter().collect();
-        while let Some(curr) = up_queue.pop_front() {
-            if let Some(parent_edges) = parents_of.get(curr) {
-                for edge in parent_edges {
-                    if !subsetted_tables.contains(edge.parent)
-                        && upstream_lookups.insert(edge.parent.clone())
-                    {
-                        up_queue.push_back(edge.parent);
-                    }
+    let mut up_queue: VecDeque<&TableId> = subsetted_tables.iter().collect();
+    while let Some(curr) = up_queue.pop_front() {
+        if let Some(parent_edges) = parents_of.get(curr) {
+            for edge in parent_edges {
+                if !subsetted_tables.contains(edge.parent)
+                    && upstream_lookups.insert(edge.parent.clone())
+                {
+                    up_queue.push_back(edge.parent);
                 }
             }
         }
@@ -460,6 +461,10 @@ pub(crate) fn compile_policy_inner(
             SubsetTableRole::UpstreamLookup {
                 child_filters: filters,
             }
+        } else if upstream_lookups.contains(table_id) {
+            SubsetTableRole::Full
+        } else if subsetting.out_of_subset_mode == OutOfSubsetTableMode::Truncate {
+            SubsetTableRole::Truncate
         } else {
             SubsetTableRole::Full
         };

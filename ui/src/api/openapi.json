@@ -4063,6 +4063,13 @@
         ],
         "type": "string"
       },
+      "OutOfSubsetTableMode": {
+        "enum": [
+          "full",
+          "truncate"
+        ],
+        "type": "string"
+      },
       "ParseErrorFallback": {
         "enum": [
           "null",
@@ -5804,6 +5811,9 @@
           },
           "lookup_mode": {
             "$ref": "#/components/schemas/LookupTableMode"
+          },
+          "out_of_subset_mode": {
+            "$ref": "#/components/schemas/OutOfSubsetTableMode"
           },
           "seed_ref": {
             "type": "string"
@@ -9248,6 +9258,13 @@
           "consistent": {
             "type": [
               "boolean",
+              "null"
+            ]
+          },
+          "consistent_with": {
+            "minLength": 1,
+            "type": [
+              "string",
               "null"
             ]
           },

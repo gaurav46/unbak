@@ -652,6 +652,12 @@ export function sanitizeTransformParamsForAction(
           clean.link_group = trimmedGroup;
         }
       }
+      if (params.consistent_with !== undefined && params.consistent_with !== null) {
+        const trimmedRef = params.consistent_with.trim();
+        if (trimmedRef.length > 0) {
+          clean.consistent_with = trimmedRef;
+        }
+      }
       break;
     case 'date_shift':
       if (params.max_days !== undefined && params.max_days !== null) {
@@ -659,6 +665,12 @@ export function sanitizeTransformParamsForAction(
       }
       if (params.generalize_over_89 !== undefined && params.generalize_over_89 !== null) {
         clean.generalize_over_89 = params.generalize_over_89;
+      }
+      if (params.consistent_with !== undefined && params.consistent_with !== null) {
+        const trimmedRef = params.consistent_with.trim();
+        if (trimmedRef.length > 0) {
+          clean.consistent_with = trimmedRef;
+        }
       }
       break;
     case 'generalize':
@@ -708,6 +720,16 @@ export function sanitizeTransformParamsForAction(
       if (params.consistent !== undefined && params.consistent !== null) {
         clean.consistent = params.consistent;
       }
+      if (
+        params.consistent === true &&
+        params.consistent_with !== undefined &&
+        params.consistent_with !== null
+      ) {
+        const trimmedRef = params.consistent_with.trim();
+        if (trimmedRef.length > 0) {
+          clean.consistent_with = trimmedRef;
+        }
+      }
       break;
     case 'noise':
       if (params.noise_mode !== undefined && params.noise_mode !== null) {
@@ -724,6 +746,16 @@ export function sanitizeTransformParamsForAction(
       }
       if (params.consistent !== undefined && params.consistent !== null) {
         clean.consistent = params.consistent;
+      }
+      if (
+        params.consistent === true &&
+        params.consistent_with !== undefined &&
+        params.consistent_with !== null
+      ) {
+        const trimmedRef = params.consistent_with.trim();
+        if (trimmedRef.length > 0) {
+          clean.consistent_with = trimmedRef;
+        }
       }
       if (params.preserve_nulls !== undefined && params.preserve_nulls !== null) {
         clean.preserve_nulls = params.preserve_nulls;
@@ -775,6 +807,16 @@ export function sanitizeTransformParamsForAction(
       if (params.consistent !== undefined && params.consistent !== null) {
         clean.consistent = params.consistent;
       }
+      if (
+        params.consistent === true &&
+        params.consistent_with !== undefined &&
+        params.consistent_with !== null
+      ) {
+        const trimmedRef = params.consistent_with.trim();
+        if (trimmedRef.length > 0) {
+          clean.consistent_with = trimmedRef;
+        }
+      }
       if (params.max_categories !== undefined && params.max_categories !== null) {
         clean.max_categories = params.max_categories;
       }
@@ -788,6 +830,16 @@ export function sanitizeTransformParamsForAction(
       }
       if (params.consistent !== undefined && params.consistent !== null) {
         clean.consistent = params.consistent;
+      }
+      if (
+        params.consistent === true &&
+        params.consistent_with !== undefined &&
+        params.consistent_with !== null
+      ) {
+        const trimmedRef = params.consistent_with.trim();
+        if (trimmedRef.length > 0) {
+          clean.consistent_with = trimmedRef;
+        }
       }
       break;
     case 'keep':
@@ -849,6 +901,7 @@ export function seedTransformParamsForAction(
       ...(sanitized?.consistent !== undefined && sanitized.consistent !== null
         ? { consistent: sanitized.consistent }
         : {}),
+      ...(sanitized?.consistent_with ? { consistent_with: sanitized.consistent_with } : {}),
     };
   }
   if (action === 'constant' && (sanitized?.value === undefined || sanitized.value === null)) {
@@ -861,6 +914,7 @@ export function seedTransformParamsForAction(
     return {
       values: defaultCustomCategories(),
       ...(sanitized?.consistent !== undefined ? { consistent: sanitized.consistent } : {}),
+      ...(sanitized?.consistent_with ? { consistent_with: sanitized.consistent_with } : {}),
     };
   }
   return sanitized;
@@ -908,6 +962,7 @@ export function summarizeColumnParams(
   presetsById?: ReadonlyMap<string, TransformPresetRecord>,
 ): string {
   const params = col.transform_params;
+  const consistentWith = params?.consistent_with?.trim() || null;
   switch (col.action) {
     case 'tokenize': {
       const modeLabel = params?.format_preserving ? 'FPE' : 'Standard';
@@ -929,6 +984,9 @@ export function summarizeColumnParams(
       if (linkGroup) {
         parts.push(linkGroup);
       }
+      if (consistentWith) {
+        parts.push(`keyed by ${consistentWith}`);
+      }
       return parts.join(' · ');
     }
     case 'date_shift': {
@@ -940,6 +998,9 @@ export function summarizeColumnParams(
       }
       if (params?.generalize_over_89) {
         parts.push('Age > 89');
+      }
+      if (consistentWith) {
+        parts.push(`keyed by ${consistentWith}`);
       }
       if (col.key_name && parts.length < 2) {
         parts.unshift(col.key_name);
@@ -972,6 +1033,9 @@ export function summarizeColumnParams(
       }
       parts.push(params?.consistent ? 'Consistent' : 'Random');
       parts.push(params?.preserve_case === false ? 'Ignore case' : 'Preserve case');
+      if (params?.consistent && consistentWith) {
+        parts.push(`keyed by ${consistentWith}`);
+      }
       return parts.join(' · ');
     }
     case 'regex_mask': {
@@ -1006,6 +1070,9 @@ export function summarizeColumnParams(
       if (params?.preserve_nulls === false) {
         parts.push('overwrite nulls');
       }
+      if (params?.consistent && consistentWith) {
+        parts.push(`keyed by ${consistentWith}`);
+      }
       return parts.join(' · ');
     }
     case 'constant': {
@@ -1022,6 +1089,9 @@ export function summarizeColumnParams(
       if (params?.max_categories !== undefined && params?.max_categories !== null) {
         parts.push(`max ${params.max_categories}`);
       }
+      if (params?.consistent && consistentWith) {
+        parts.push(`keyed by ${consistentWith}`);
+      }
       return parts.join(' · ');
     }
     case 'custom_categorical': {
@@ -1029,6 +1099,9 @@ export function summarizeColumnParams(
       const parts: string[] = [`${count} ${count === 1 ? 'value' : 'values'}`];
       if (params?.consistent) {
         parts.push(col.key_name ? `${col.key_name} · Consistent` : 'Consistent');
+        if (consistentWith) {
+          parts.push(`keyed by ${consistentWith}`);
+        }
       }
       return parts.join(' · ');
     }
@@ -1099,6 +1172,13 @@ export function formatTransformParamsForDiff(params: TransformParams | null | un
   }
   if (params.consistent !== undefined && params.consistent !== null) {
     parts.push(`consistent=${params.consistent}`);
+  }
+  if (
+    params.consistent_with !== undefined &&
+    params.consistent_with !== null &&
+    params.consistent_with.trim()
+  ) {
+    parts.push(`consistent_with=${params.consistent_with.trim()}`);
   }
   if (params.regex_rules && params.regex_rules.length > 0) {
     parts.push(

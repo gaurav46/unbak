@@ -111,8 +111,9 @@ fn main() {
     let shift_ms = t3.elapsed().as_secs_f64() * 1000.0;
 
     let t4 = Instant::now();
-    let scramble_out =
-        black_box(character_scramble_array("scramble", &scramble_input, true, &ent, None).unwrap());
+    let scramble_out = black_box(
+        character_scramble_array("scramble", &scramble_input, true, &ent, None, None).unwrap(),
+    );
     let scramble_ms = t4.elapsed().as_secs_f64() * 1000.0;
 
     let total_ms = tok_ms + fpe_ms + fake_ms + shift_ms + scramble_ms;

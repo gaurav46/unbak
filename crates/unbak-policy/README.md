@@ -14,7 +14,7 @@ for unbak ([ADR 0006](../../docs/adr/0006-deny-by-default.md),
   `ColumnRule::Categorical`, and `ColumnRule::CustomCategorical`, `PathMaskRule`,
   `ParseErrorFallback`, `RegexMaskRule`, `NoMatchFallback`, `NoiseMode`, `FiniteF64`,
   `CustomCategoryValue`, `RowRule`, `EntityBinding`, `EnvironmentTag`, `EntityType`, `PolicyState`,
-  `SubsettingConfig`, `LookupTableMode` (`full`, `referenced_only`), `CycleBreakEdge`, and
+  `SubsettingConfig`, `LookupTableMode` (`full`, `referenced_only`), `OutOfSubsetTableMode` (`full`, `truncate`), `CycleBreakEdge`, and
   `VirtualForeignKey`) and re-exports `ClassificationLabel` from `unbak-core`, with deterministic
   JSON and YAML serialization.
 - Implements shared typed constant literal parsing and validation (`constant_literal.rs`:

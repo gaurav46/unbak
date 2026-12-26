@@ -4013,6 +4013,7 @@ fn build_schemas() -> Value {
                 "on_parse_error": { "oneOf": [ref_schema("ParseErrorFallback"), { "type": "null" }] },
                 "preserve_case": { "type": ["boolean", "null"] },
                 "consistent": { "type": ["boolean", "null"] },
+                "consistent_with": { "type": ["string", "null"], "minLength": 1 },
                 "regex_rules": {
                     "oneOf": [
                         {
@@ -4179,6 +4180,10 @@ fn build_schemas() -> Value {
         json!({ "type": "string", "enum": ["full", "referenced_only"] }),
     );
     add(
+        "OutOfSubsetTableMode",
+        json!({ "type": "string", "enum": ["full", "truncate"] }),
+    );
+    add(
         "PolicyCycleBreakEdge",
         json!({
             "type": "object",
@@ -4240,6 +4245,7 @@ fn build_schemas() -> Value {
                 },
                 "seed_ref": { "type": "string" },
                 "lookup_mode": ref_schema("LookupTableMode"),
+                "out_of_subset_mode": ref_schema("OutOfSubsetTableMode"),
                 "cycle_break_edges": { "type": "array", "items": ref_schema("PolicyCycleBreakEdge") },
                 "virtual_foreign_keys": { "type": "array", "items": ref_schema("PolicyVirtualForeignKey") }
             }

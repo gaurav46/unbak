@@ -2847,9 +2847,13 @@ pub struct TransformParams {
     /// Preserve letter casing for `character_scramble` (default: `true`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preserve_case: Option<bool>,
-    /// Enable keyed deterministic HMAC-SHA256 mode for `character_scramble` (default: `false`).
+    /// Enable keyed deterministic HMAC-SHA256 mode for `character_scramble`, `noise`, `categorical`, and `custom_categorical` (default: `false`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub consistent: Option<bool>,
+    /// Optional reference column name in the same table whose value seeds deterministic output for
+    /// `character_scramble`, `noise`, `categorical`, `custom_categorical`, `date_shift`, and `fake`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consistent_with: Option<String>,
     /// Ordered regex masking rules with per-capture-group leaf sub-generators for `regex_mask`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub regex_rules: Option<Vec<RegexRuleParam>>,
@@ -2902,6 +2906,7 @@ impl TransformParams {
             && self.on_parse_error.is_none()
             && self.preserve_case.is_none()
             && self.consistent.is_none()
+            && self.consistent_with.is_none()
             && self.regex_rules.is_none()
             && self.replace_all.is_none()
             && self.on_no_match.is_none()
@@ -3132,6 +3137,17 @@ pub enum LookupTableMode {
     ReferencedOnly,
 }
 
+/// Strategy for active `DeIdentify` tables outside the subsetting graph.
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OutOfSubsetTableMode {
+    /// Copy all rows from unconnected active tables (default, preserving legacy behavior).
+    #[default]
+    Full,
+    /// Emit zero rows while preserving destination table schemas for unconnected active tables.
+    Truncate,
+}
+
 /// Steward-confirmed foreign-key edge ignored to break a cycle during subsetting.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PolicyCycleBreakEdge {
@@ -3187,6 +3203,9 @@ pub struct PolicySubsettingConfig {
     /// Strategy for upstream lookup tables referenced by subsetted tables.
     #[serde(default)]
     pub lookup_mode: LookupTableMode,
+    /// Strategy for active `DeIdentify` tables outside the subset graph.
+    #[serde(default)]
+    pub out_of_subset_mode: OutOfSubsetTableMode,
     /// Steward-confirmed foreign-key edges excluded to break cyclic foreign-key references.
     #[serde(default)]
     pub cycle_break_edges: Vec<PolicyCycleBreakEdge>,
@@ -3212,6 +3231,8 @@ impl<'de> Deserialize<'de> for PolicySubsettingConfig {
             seed_ref: String,
             #[serde(default)]
             lookup_mode: LookupTableMode,
+            #[serde(default)]
+            out_of_subset_mode: OutOfSubsetTableMode,
             #[serde(default)]
             cycle_break_edges: Vec<PolicyCycleBreakEdge>,
             #[serde(default)]
@@ -3252,6 +3273,7 @@ impl<'de> Deserialize<'de> for PolicySubsettingConfig {
             targets,
             seed_ref: wire.seed_ref,
             lookup_mode: wire.lookup_mode,
+            out_of_subset_mode: wire.out_of_subset_mode,
             cycle_break_edges: wire.cycle_break_edges,
             virtual_foreign_keys: wire.virtual_foreign_keys,
         })
