@@ -2909,10 +2909,9 @@ impl SelectivePlanScratch {
     }
 }
 
-struct SelectiveV2Source<'a> {
+struct V2WindowDecodeCore<'a> {
     reader: &'a BakReader,
     meta: &'a CachedBackupMetadata,
-    target_pages: Vec<SelectiveTargetPage>,
     allowed_lob_aus: Arc<HashSet<u64>>,
     lob_cache_bytes: usize,
     lob_decomp_scratch: usize,
@@ -2921,11 +2920,188 @@ struct SelectiveV2Source<'a> {
     plan_scratch: SelectivePlanScratch,
     max_uncomp: usize,
     avail_for_windows: usize,
+    lob_stats: LazyLobStats,
+    lob_overflow_ctx: &'static str,
+    keep_permit_overflow_ctx: &'static str,
+}
+
+impl<'a> V2WindowDecodeCore<'a> {
+    fn new(
+        reader: &'a BakReader,
+        meta: &'a CachedBackupMetadata,
+        allowed_lob_aus: Arc<HashSet<u64>>,
+        max_uncomp: usize,
+        ctx: &DecodeContext,
+        lob_overflow_ctx: &'static str,
+        keep_permit_overflow_ctx: &'static str,
+    ) -> BakResult<Self> {
+        let has_lob = !allowed_lob_aus.is_empty();
+        let min_window = meta.v2_max_chunk_uncomp.max(PAGE_SIZE);
+        let (lob_cache_bytes, lob_decomp_scratch) =
+            compute_lazy_lob_budget(has_lob, true, meta, ctx, min_window)?;
+        let avail_for_windows = ctx.budget.capacity().saturating_sub(lob_cache_bytes);
+        Ok(Self {
+            reader,
+            meta,
+            allowed_lob_aus,
+            lob_cache_bytes,
+            lob_decomp_scratch,
+            lob_resolver: None,
+            decomp_scratch: SelectiveDecompressScratch::new(),
+            plan_scratch: SelectivePlanScratch::default(),
+            max_uncomp,
+            avail_for_windows,
+            lob_stats: LazyLobStats::default(),
+            lob_overflow_ctx,
+            keep_permit_overflow_ctx,
+        })
+    }
+
+    fn max_run_pool_bytes(&self) -> usize {
+        self.avail_for_windows
+            .min(DEFAULT_STREAMING_WINDOW_BYTES)
+            .min(self.max_uncomp)
+    }
+
+    fn acquire_and_decompress_plan(
+        &mut self,
+        plan: &SelectiveV2Plan,
+        ctx: &DecodeContext,
+    ) -> BakResult<(SelectiveV2Window, SelectiveReadStats)> {
+        let cfg = StreamingLobPermitConfig {
+            reader: self.reader,
+            meta: self.meta,
+            allowed_lob_aus: &self.allowed_lob_aus,
+            lob_cache_bytes: self.lob_cache_bytes,
+            max_lob_uncomp: self.max_uncomp,
+            overflow_ctx: self.lob_overflow_ctx,
+        };
+        acquire_and_decompress_v2_plan(
+            self.reader,
+            &self.meta.container,
+            plan,
+            &mut self.decomp_scratch,
+            ctx,
+            self.keep_permit_overflow_ctx,
+            Some(PersistentLobAcquire {
+                resolver: &mut self.lob_resolver,
+                stats: &mut self.lob_stats,
+                cfg,
+            }),
+        )
+    }
+
+    fn decode_window_runs<F>(
+        &mut self,
+        window: SelectiveV2Window,
+        ctx: &mut DecodeContext,
+        page_idx: &mut usize,
+        resume_slot: &mut Option<u16>,
+        mut page_offset_at: F,
+    ) -> BakResult<WindowLoopOutcome>
+    where
+        F: FnMut(usize) -> Option<u64>,
+    {
+        let SelectiveV2Window {
+            runs,
+            mut lob_persistent_permit,
+            lob_scratch_permit,
+            mut batch_reserve,
+        } = window;
+
+        let held_by_self = held_v2_window_bytes(
+            &runs,
+            self.lob_resolver.as_ref(),
+            &self.decomp_scratch,
+            &lob_persistent_permit,
+            &lob_scratch_permit,
+            &batch_reserve,
+        );
+        let effective_batch_bytes = ctx.effective_batch_bytes(held_by_self);
+
+        let decode_result = {
+            let mut backed = self
+                .lob_resolver
+                .as_mut()
+                .map(|resolver| WindowBackedLazyLob {
+                    resolver,
+                    window: ActiveWindowSlice::Runs(&runs),
+                });
+            let lob_ref = backed
+                .as_mut()
+                .map(|r| LobStoreRef::Lazy(r as &mut dyn LazyLobPageFetcher));
+            decode_page_window(
+                ctx,
+                WindowDecodeParams {
+                    lob_ref,
+                    effective_batch_bytes,
+                    lob_reserved_bytes: lob_scratch_permit.bytes(),
+                },
+                &mut batch_reserve,
+                page_idx,
+                resume_slot,
+                FnPageProvider::new(|idx| {
+                    let Some(mtf_off) = page_offset_at(idx) else {
+                        return Ok(WindowPage::End);
+                    };
+                    Ok(match slice_page_from_runs(&runs, mtf_off) {
+                        Some(raw_page) => WindowPage::Borrowed(raw_page),
+                        None => WindowPage::Skip,
+                    })
+                }),
+            )
+        };
+        let lob_finish_res = finish_lob_decomp_scratch_for_window(
+            &decode_result,
+            &mut self.lob_resolver,
+            &mut lob_persistent_permit,
+            self.lob_decomp_scratch,
+            ctx,
+        );
+        let max_pool_bytes = self.max_run_pool_bytes();
+        finish_v2_window_scratch(
+            &decode_result,
+            &lob_finish_res,
+            runs,
+            &mut self.decomp_scratch,
+            max_pool_bytes,
+        );
+        lob_finish_res?;
+        decode_result
+    }
+
+    fn narrow_plan_if_smaller(
+        &self,
+        plan: &mut SelectiveV2Plan,
+        rem_unique: usize,
+        ctx: &DecodeContext,
+    ) -> BakResult<()> {
+        if rem_unique < plan.plan.unique_count {
+            *plan = build_selective_v2_window_plan_from_runs(
+                self.meta,
+                self.plan_scratch.range_scratch.clone(),
+                self.lob_cache_bytes,
+                self.lob_decomp_scratch,
+                self.max_uncomp,
+                ctx,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn release_persistent_permits(&mut self) {
+        self.decomp_scratch.release_scratch_buffers();
+        release_lob_resolver(&mut self.lob_resolver, &mut self.lob_stats);
+    }
+}
+
+struct SelectiveV2Source<'a> {
+    core: V2WindowDecodeCore<'a>,
+    target_pages: Vec<SelectiveTargetPage>,
     window_target: usize,
     next_page_idx: usize,
     active_window: Option<ActiveSelectiveV2Window>,
     stats: SelectiveReadStats,
-    lob_stats: LazyLobStats,
 }
 
 impl<'a> SelectiveV2Source<'a> {
@@ -2961,27 +3137,22 @@ impl<'a> SelectiveV2Source<'a> {
             });
         }
 
-        let has_lob = !allowed_lob_aus.is_empty();
-        let min_window = meta.v2_max_chunk_uncomp.max(PAGE_SIZE);
-        let (lob_cache_bytes, lob_decomp_scratch) =
-            compute_lazy_lob_budget(has_lob, true, meta, ctx, min_window)?;
-        let avail_for_windows = ctx.budget.capacity().saturating_sub(lob_cache_bytes);
-        let window_target = (avail_for_windows / 2)
+        let core = V2WindowDecodeCore::new(
+            reader,
+            meta,
+            allowed_lob_aus,
+            max_uncomp,
+            ctx,
+            "selective_v2_lob_plus_window",
+            "selective_v2_keep_permit",
+        )?;
+        let window_target = (core.avail_for_windows / 2)
             .clamp(1, DEFAULT_STREAMING_WINDOW_BYTES)
             .min(max_uncomp.max(1));
 
         Ok(Self {
-            reader,
-            meta,
+            core,
             target_pages,
-            allowed_lob_aus,
-            lob_cache_bytes,
-            lob_decomp_scratch,
-            lob_resolver: None,
-            decomp_scratch: SelectiveDecompressScratch::new(),
-            plan_scratch: SelectivePlanScratch::default(),
-            max_uncomp,
-            avail_for_windows,
             window_target,
             next_page_idx: 0,
             active_window: None,
@@ -2991,14 +3162,7 @@ impl<'a> SelectiveV2Source<'a> {
                 compressed_bytes_read: 0,
                 total_compressed_bytes: 0,
             },
-            lob_stats: LazyLobStats::default(),
         })
-    }
-
-    fn max_run_pool_bytes(&self) -> usize {
-        self.avail_for_windows
-            .min(DEFAULT_STREAMING_WINDOW_BYTES)
-            .min(self.max_uncomp)
     }
 
     fn window_exceeds_budget(
@@ -3011,8 +3175,8 @@ impl<'a> SelectiveV2Source<'a> {
             || plan
                 .plan
                 .total_uncomp
-                .saturating_add(self.lob_decomp_scratch)
-                > self.avail_for_windows)
+                .saturating_add(self.core.lob_decomp_scratch)
+                > self.core.avail_for_windows)
     }
 
     /// Partition the next bounded slice of `self.target_pages[self.next_page_idx..]` whose
@@ -3026,15 +3190,16 @@ impl<'a> SelectiveV2Source<'a> {
 
         let mut end_idx = start_idx;
         let mut greedy_uncomp = 0usize;
-        self.plan_scratch.reset_window();
+        self.core.plan_scratch.reset_window();
 
         while let Some(page) = self.target_pages.get(end_idx) {
             if ctx.cancel.is_cancelled() {
                 return Err(BakError::Core(CoreError::Cancelled));
             }
             let added_uncomp = self
+                .core
                 .plan_scratch
-                .uncovered_uncomp_bytes(&self.meta.container, page.chunk_range.clone())?;
+                .uncovered_uncomp_bytes(&self.core.meta.container, page.chunk_range.clone())?;
             let next_uncomp =
                 greedy_uncomp
                     .checked_add(added_uncomp)
@@ -3045,37 +3210,43 @@ impl<'a> SelectiveV2Source<'a> {
                 break;
             }
             if end_idx > start_idx && added_uncomp > 0 {
-                self.plan_scratch.chunk_boundaries.push(end_idx);
+                self.core.plan_scratch.chunk_boundaries.push(end_idx);
             }
-            self.plan_scratch.insert_range(page.chunk_range.clone());
+            self.core
+                .plan_scratch
+                .insert_range(page.chunk_range.clone());
             greedy_uncomp = next_uncomp;
             end_idx += 1;
         }
 
-        let max_window_bytes = self.avail_for_windows.min(DEFAULT_STREAMING_WINDOW_BYTES);
+        let max_window_bytes = self
+            .core
+            .avail_for_windows
+            .min(DEFAULT_STREAMING_WINDOW_BYTES);
         let mut win_plan = build_selective_v2_window_plan_from_runs(
-            self.meta,
-            self.plan_scratch.seen_runs.clone(),
-            self.lob_cache_bytes,
-            self.lob_decomp_scratch,
-            self.max_uncomp,
+            self.core.meta,
+            self.core.plan_scratch.seen_runs.clone(),
+            self.core.lob_cache_bytes,
+            self.core.lob_decomp_scratch,
+            self.core.max_uncomp,
             ctx,
         )?;
 
         while self.window_exceeds_budget(&win_plan, max_window_bytes)? {
-            let Some(prev_end) = self.plan_scratch.chunk_boundaries.pop() else {
+            let Some(prev_end) = self.core.plan_scratch.chunk_boundaries.pop() else {
                 break;
             };
             end_idx = prev_end;
             let _ = self
+                .core
                 .plan_scratch
                 .collect_runs_from_pages(&self.target_pages[start_idx..end_idx]);
             win_plan = build_selective_v2_window_plan_from_runs(
-                self.meta,
-                self.plan_scratch.range_scratch.clone(),
-                self.lob_cache_bytes,
-                self.lob_decomp_scratch,
-                self.max_uncomp,
+                self.core.meta,
+                self.core.plan_scratch.range_scratch.clone(),
+                self.core.lob_cache_bytes,
+                self.core.lob_decomp_scratch,
+                self.core.max_uncomp,
                 ctx,
             )?;
         }
@@ -3100,27 +3271,7 @@ impl<'a> SelectiveV2Source<'a> {
         let Some(active) = self.active_window.as_ref() else {
             return Ok(None);
         };
-        let cfg = StreamingLobPermitConfig {
-            reader: self.reader,
-            meta: self.meta,
-            allowed_lob_aus: &self.allowed_lob_aus,
-            lob_cache_bytes: self.lob_cache_bytes,
-            max_lob_uncomp: self.max_uncomp,
-            overflow_ctx: "selective_v2_lob_plus_window",
-        };
-        let (window, stats) = acquire_and_decompress_v2_plan(
-            self.reader,
-            &self.meta.container,
-            &active.plan,
-            &mut self.decomp_scratch,
-            ctx,
-            "selective_v2_keep_permit",
-            Some(PersistentLobAcquire {
-                resolver: &mut self.lob_resolver,
-                stats: &mut self.lob_stats,
-                cfg,
-            }),
-        )?;
+        let (window, stats) = self.core.acquire_and_decompress_plan(&active.plan, ctx)?;
         self.stats.chunks_decompressed = self
             .stats
             .chunks_decompressed
@@ -3147,83 +3298,27 @@ impl PageWindowSource for SelectiveV2Source<'_> {
     }
 
     fn decode_next_window(&mut self, ctx: &mut DecodeContext) -> BakResult<WindowOutcome> {
-        let Some(SelectiveV2Window {
-            runs,
-            mut lob_persistent_permit,
-            lob_scratch_permit,
-            mut batch_reserve,
-        }) = self.acquire_and_decompress_active_window(ctx)?
-        else {
+        let Some(window) = self.acquire_and_decompress_active_window(ctx)? else {
             return Ok(WindowOutcome::Continue);
         };
-
-        let held_by_self = held_v2_window_bytes(
-            &runs,
-            self.lob_resolver.as_ref(),
-            &self.decomp_scratch,
-            &lob_persistent_permit,
-            &lob_scratch_permit,
-            &batch_reserve,
-        );
-        let effective_batch_bytes = ctx.effective_batch_bytes(held_by_self);
-
         let Some(active) = self.active_window.as_mut() else {
             return Ok(WindowOutcome::Continue);
         };
         let end_page_idx = active.end_page_idx;
         let target_pages = &self.target_pages;
-        let decode_result = {
-            let mut backed = self
-                .lob_resolver
-                .as_mut()
-                .map(|resolver| WindowBackedLazyLob {
-                    resolver,
-                    window: ActiveWindowSlice::Runs(&runs),
-                });
-            let lob_ref = backed
-                .as_mut()
-                .map(|r| LobStoreRef::Lazy(r as &mut dyn LazyLobPageFetcher));
-            decode_page_window(
-                ctx,
-                WindowDecodeParams {
-                    lob_ref,
-                    effective_batch_bytes,
-                    lob_reserved_bytes: lob_scratch_permit.bytes(),
-                },
-                &mut batch_reserve,
-                &mut active.page_idx,
-                &mut active.resume_slot,
-                FnPageProvider::new(|idx| {
-                    if idx >= end_page_idx {
-                        return Ok(WindowPage::End);
-                    }
-                    let Some(page) = target_pages.get(idx) else {
-                        return Ok(WindowPage::End);
-                    };
-                    Ok(match slice_page_from_runs(&runs, page.mtf_off) {
-                        Some(raw_page) => WindowPage::Borrowed(raw_page),
-                        None => WindowPage::Skip,
-                    })
-                }),
-            )
-        };
-        let lob_finish_res = finish_lob_decomp_scratch_for_window(
-            &decode_result,
-            &mut self.lob_resolver,
-            &mut lob_persistent_permit,
-            self.lob_decomp_scratch,
+        let outcome = self.core.decode_window_runs(
+            window,
             ctx,
-        );
-        let max_pool_bytes = self.max_run_pool_bytes();
-        finish_v2_window_scratch(
-            &decode_result,
-            &lob_finish_res,
-            runs,
-            &mut self.decomp_scratch,
-            max_pool_bytes,
-        );
-        lob_finish_res?;
-        map_v2_window_outcome(decode_result?, &mut self.active_window, |active| {
+            &mut active.page_idx,
+            &mut active.resume_slot,
+            |idx| {
+                if idx >= end_page_idx {
+                    return None;
+                }
+                target_pages.get(idx).map(|page| page.mtf_off)
+            },
+        )?;
+        map_v2_window_outcome(outcome, &mut self.active_window, |active| {
             if active.page_idx >= active.end_page_idx {
                 return Ok(false);
             }
@@ -3231,24 +3326,15 @@ impl PageWindowSource for SelectiveV2Source<'_> {
                 .target_pages
                 .get(active.page_idx..active.end_page_idx)
                 .unwrap_or(&[]);
-            let rem_unique = self.plan_scratch.collect_runs_from_pages(rem_pages);
-            if rem_unique < active.plan.plan.unique_count {
-                active.plan = build_selective_v2_window_plan_from_runs(
-                    self.meta,
-                    self.plan_scratch.range_scratch.clone(),
-                    self.lob_cache_bytes,
-                    self.lob_decomp_scratch,
-                    self.max_uncomp,
-                    ctx,
-                )?;
-            }
+            let rem_unique = self.core.plan_scratch.collect_runs_from_pages(rem_pages);
+            self.core
+                .narrow_plan_if_smaller(&mut active.plan, rem_unique, ctx)?;
             Ok(true)
         })
     }
 
     fn release_persistent_permits(&mut self) {
-        self.decomp_scratch.release_scratch_buffers();
-        release_lob_resolver(&mut self.lob_resolver, &mut self.lob_stats);
+        self.core.release_persistent_permits();
     }
 
     fn log_summary(&self, ctx: &DecodeContext) {
@@ -3258,9 +3344,9 @@ impl PageWindowSource for SelectiveV2Source<'_> {
             chunks_decompressed = self.stats.chunks_decompressed,
             total_chunks = self.stats.total_chunks,
             compressed_bytes_read = self.stats.compressed_bytes_read,
-            lob_pages_read = self.lob_stats.pages_read,
-            lob_cache_hits = self.lob_stats.cache_hits,
-            lob_chunks_decompressed = self.lob_stats.chunks_decompressed,
+            lob_pages_read = self.core.lob_stats.pages_read,
+            lob_cache_hits = self.core.lob_stats.cache_hits,
+            lob_chunks_decompressed = self.core.lob_stats.chunks_decompressed,
             rows = ctx.emitted_rows,
             batches = ctx.batches_sent,
             "decoded SQL Server selective backup partition"
@@ -3750,23 +3836,14 @@ struct ActiveSampleV2Window {
 /// is not reached at the truncation watermark, sampling seamlessly resumes past the watermark via
 /// `AllocationIndex` selective ranges or [`StreamingV2Source`] fallback.
 struct SampleIndexedV2Source<'a> {
-    reader: &'a BakReader,
-    meta: &'a CachedBackupMetadata,
+    core: V2WindowDecodeCore<'a>,
     data_au_ids: Vec<u64>,
     cursor: TableDataPageCursor<'a>,
     truncation_watermark: Option<u64>,
     streaming_fallback: Option<Box<StreamingV2Source<'a>>>,
-    allowed_lob_aus: Arc<HashSet<u64>>,
-    lob_cache_bytes: usize,
-    lob_decomp_scratch: usize,
-    lob_resolver: Option<LazyLobResolver<'a>>,
-    decomp_scratch: SelectiveDecompressScratch,
-    plan_scratch: SelectivePlanScratch,
     last_chunk_idx: Option<usize>,
-    max_uncomp: usize,
     active_window: Option<ActiveSampleV2Window>,
     chunks_decompressed: usize,
-    lob_stats: LazyLobStats,
 }
 
 impl<'a> SampleIndexedV2Source<'a> {
@@ -3780,28 +3857,24 @@ impl<'a> SampleIndexedV2Source<'a> {
     ) -> BakResult<Self> {
         let cursor = TableDataPageCursor::new(meta, data_au_ids);
         let truncation_watermark = compute_truncation_watermark(meta, data_au_ids);
-        let has_lob = !allowed_lob_aus.is_empty();
-        let min_window = meta.v2_max_chunk_uncomp.max(PAGE_SIZE);
-        let (lob_cache_bytes, lob_decomp_scratch) =
-            compute_lazy_lob_budget(has_lob, true, meta, ctx, min_window)?;
-        Ok(Self {
+        let core = V2WindowDecodeCore::new(
             reader,
             meta,
+            allowed_lob_aus,
+            max_uncomp,
+            ctx,
+            "sample_v2_lob_plus_window",
+            "sample_v2_keep_permit",
+        )?;
+        Ok(Self {
+            core,
             data_au_ids: data_au_ids.to_vec(),
             cursor,
             truncation_watermark,
             streaming_fallback: None,
-            allowed_lob_aus,
-            lob_cache_bytes,
-            lob_decomp_scratch,
-            lob_resolver: None,
-            decomp_scratch: SelectiveDecompressScratch::new(),
-            plan_scratch: SelectivePlanScratch::default(),
             last_chunk_idx: None,
-            max_uncomp,
             active_window: None,
             chunks_decompressed: 0,
-            lob_stats: LazyLobStats::default(),
         })
     }
 
@@ -3823,7 +3896,7 @@ impl<'a> SampleIndexedV2Source<'a> {
             return Ok(false);
         };
         if let Some(rem_offsets) = try_collect_selective_continuation_pages(
-            self.meta,
+            self.core.meta,
             &self.data_au_ids,
             resume_start_off,
         )? {
@@ -3836,25 +3909,17 @@ impl<'a> SampleIndexedV2Source<'a> {
         self.release_persistent_permits();
         self.cursor = TableDataPageCursor::Empty;
         self.last_chunk_idx = None;
-        let bounds = streaming_v2_bounds_from_offset(&self.meta.container, resume_start_off);
+        let bounds = streaming_v2_bounds_from_offset(&self.core.meta.container, resume_start_off);
         let fallback = StreamingV2Source::new(
-            self.reader,
-            self.meta,
+            self.core.reader,
+            self.core.meta,
             bounds,
-            Arc::clone(&self.allowed_lob_aus),
-            self.max_uncomp,
+            Arc::clone(&self.core.allowed_lob_aus),
+            self.core.max_uncomp,
             ctx,
         )?;
         self.streaming_fallback = Some(Box::new(fallback));
         Ok(false)
-    }
-
-    fn max_run_pool_bytes(&self, ctx: &DecodeContext) -> usize {
-        ctx.budget
-            .capacity()
-            .saturating_sub(self.lob_cache_bytes)
-            .min(DEFAULT_STREAMING_WINDOW_BYTES)
-            .min(self.max_uncomp)
     }
 
     /// Pull the next chunk-aligned window of target data page offsets from `self.cursor` whose
@@ -3864,7 +3929,7 @@ impl<'a> SampleIndexedV2Source<'a> {
         loop {
             while let Some(first_off) = self.next_bounded_offset() {
                 let Some(base_range) = chunk_range_overlapping_page_with_hint(
-                    &self.meta.container,
+                    &self.core.meta.container,
                     first_off,
                     self.last_chunk_idx,
                 ) else {
@@ -3877,7 +3942,7 @@ impl<'a> SampleIndexedV2Source<'a> {
                         break;
                     }
                     let Some(next_range) = chunk_range_overlapping_page_with_hint(
-                        &self.meta.container,
+                        &self.core.meta.container,
                         next_off,
                         self.last_chunk_idx,
                     ) else {
@@ -3892,11 +3957,11 @@ impl<'a> SampleIndexedV2Source<'a> {
                     }
                 }
                 let plan = build_selective_v2_window_plan_from_runs(
-                    self.meta,
+                    self.core.meta,
                     vec![(base_range.start, base_range.end)],
-                    self.lob_cache_bytes,
-                    self.lob_decomp_scratch,
-                    self.max_uncomp,
+                    self.core.lob_cache_bytes,
+                    self.core.lob_decomp_scratch,
+                    self.core.max_uncomp,
                     ctx,
                 )?;
                 self.active_window = Some(ActiveSampleV2Window {
@@ -3923,27 +3988,7 @@ impl<'a> SampleIndexedV2Source<'a> {
         let Some(active) = self.active_window.as_ref() else {
             return Ok(None);
         };
-        let cfg = StreamingLobPermitConfig {
-            reader: self.reader,
-            meta: self.meta,
-            allowed_lob_aus: &self.allowed_lob_aus,
-            lob_cache_bytes: self.lob_cache_bytes,
-            max_lob_uncomp: self.max_uncomp,
-            overflow_ctx: "sample_v2_lob_plus_window",
-        };
-        let (window, stats) = acquire_and_decompress_v2_plan(
-            self.reader,
-            &self.meta.container,
-            &active.plan,
-            &mut self.decomp_scratch,
-            ctx,
-            "sample_v2_keep_permit",
-            Some(PersistentLobAcquire {
-                resolver: &mut self.lob_resolver,
-                stats: &mut self.lob_stats,
-                cfg,
-            }),
-        )?;
+        let (window, stats) = self.core.acquire_and_decompress_plan(&active.plan, ctx)?;
         self.chunks_decompressed = self
             .chunks_decompressed
             .saturating_add(stats.chunks_decompressed);
@@ -3965,79 +4010,21 @@ impl PageWindowSource for SampleIndexedV2Source<'_> {
         if let Some(fallback) = self.streaming_fallback.as_mut() {
             return fallback.decode_next_window(ctx);
         }
-        let Some(SelectiveV2Window {
-            runs,
-            mut lob_persistent_permit,
-            lob_scratch_permit,
-            mut batch_reserve,
-        }) = self.acquire_and_decompress_active_window(ctx)?
-        else {
+        let Some(window) = self.acquire_and_decompress_active_window(ctx)? else {
             return Ok(WindowOutcome::Continue);
         };
-
-        let held_by_self = held_v2_window_bytes(
-            &runs,
-            self.lob_resolver.as_ref(),
-            &self.decomp_scratch,
-            &lob_persistent_permit,
-            &lob_scratch_permit,
-            &batch_reserve,
-        );
-        let effective_batch_bytes = ctx.effective_batch_bytes(held_by_self);
-
         let Some(active) = self.active_window.as_mut() else {
             return Ok(WindowOutcome::Continue);
         };
         let page_offsets = &active.page_offsets;
-        let decode_result = {
-            let mut backed = self
-                .lob_resolver
-                .as_mut()
-                .map(|resolver| WindowBackedLazyLob {
-                    resolver,
-                    window: ActiveWindowSlice::Runs(&runs),
-                });
-            let lob_ref = backed
-                .as_mut()
-                .map(|r| LobStoreRef::Lazy(r as &mut dyn LazyLobPageFetcher));
-            decode_page_window(
-                ctx,
-                WindowDecodeParams {
-                    lob_ref,
-                    effective_batch_bytes,
-                    lob_reserved_bytes: lob_scratch_permit.bytes(),
-                },
-                &mut batch_reserve,
-                &mut active.page_idx,
-                &mut active.resume_slot,
-                FnPageProvider::new(|idx| {
-                    let Some(&mtf_off) = page_offsets.get(idx) else {
-                        return Ok(WindowPage::End);
-                    };
-                    Ok(match slice_page_from_runs(&runs, mtf_off) {
-                        Some(raw_page) => WindowPage::Borrowed(raw_page),
-                        None => WindowPage::Skip,
-                    })
-                }),
-            )
-        };
-        let lob_finish_res = finish_lob_decomp_scratch_for_window(
-            &decode_result,
-            &mut self.lob_resolver,
-            &mut lob_persistent_permit,
-            self.lob_decomp_scratch,
+        let outcome = self.core.decode_window_runs(
+            window,
             ctx,
-        );
-        let max_pool_bytes = self.max_run_pool_bytes(ctx);
-        finish_v2_window_scratch(
-            &decode_result,
-            &lob_finish_res,
-            runs,
-            &mut self.decomp_scratch,
-            max_pool_bytes,
-        );
-        lob_finish_res?;
-        map_v2_window_outcome(decode_result?, &mut self.active_window, |active| {
+            &mut active.page_idx,
+            &mut active.resume_slot,
+            |idx| page_offsets.get(idx).copied(),
+        )?;
+        map_v2_window_outcome(outcome, &mut self.active_window, |active| {
             let Some(rem_pages) = active.page_offsets.get(active.page_idx..) else {
                 return Ok(false);
             };
@@ -4045,21 +4032,14 @@ impl PageWindowSource for SampleIndexedV2Source<'_> {
                 return Ok(false);
             }
             let rem_unique = self
+                .core
                 .plan_scratch
-                .collect_runs_from_offsets(&self.meta.container, rem_pages);
+                .collect_runs_from_offsets(&self.core.meta.container, rem_pages);
             if rem_unique == 0 {
                 return Ok(false);
             }
-            if rem_unique < active.plan.plan.unique_count {
-                active.plan = build_selective_v2_window_plan_from_runs(
-                    self.meta,
-                    self.plan_scratch.range_scratch.clone(),
-                    self.lob_cache_bytes,
-                    self.lob_decomp_scratch,
-                    self.max_uncomp,
-                    ctx,
-                )?;
-            }
+            self.core
+                .narrow_plan_if_smaller(&mut active.plan, rem_unique, ctx)?;
             Ok(true)
         })
     }
@@ -4068,8 +4048,7 @@ impl PageWindowSource for SampleIndexedV2Source<'_> {
         if let Some(fallback) = self.streaming_fallback.as_mut() {
             fallback.release_persistent_permits();
         }
-        self.decomp_scratch.release_scratch_buffers();
-        release_lob_resolver(&mut self.lob_resolver, &mut self.lob_stats);
+        self.core.release_persistent_permits();
     }
 
     fn log_summary(&self, ctx: &DecodeContext) {
@@ -4077,10 +4056,10 @@ impl PageWindowSource for SampleIndexedV2Source<'_> {
             table = %ctx.table_id,
             mode = "sample_indexed_v2",
             chunks_decompressed = self.chunks_decompressed,
-            total_chunks = self.meta.container.chunks.len(),
-            lob_pages_read = self.lob_stats.pages_read,
-            lob_cache_hits = self.lob_stats.cache_hits,
-            lob_chunks_decompressed = self.lob_stats.chunks_decompressed,
+            total_chunks = self.core.meta.container.chunks.len(),
+            lob_pages_read = self.core.lob_stats.pages_read,
+            lob_cache_hits = self.core.lob_stats.cache_hits,
+            lob_chunks_decompressed = self.core.lob_stats.chunks_decompressed,
             streaming_fallback = self.streaming_fallback.is_some(),
             rows = ctx.emitted_rows,
             batches = ctx.batches_sent,
@@ -9427,22 +9406,22 @@ mod tests {
             match outcome {
                 WindowOutcome::Continue => {
                     assert!(
-                        source.lob_resolver.is_some(),
+                        source.core.lob_resolver.is_some(),
                         "LazyLobResolver should persist across uncontended windows"
                     );
                 }
                 WindowOutcome::NeedBlockingSend(batch) => {
                     source.release_persistent_permits();
-                    assert!(source.lob_resolver.is_none());
-                    assert_eq!(source.decomp_scratch.permit_bytes(), 0);
-                    assert_eq!(source.decomp_scratch.comp_scratch_capacity(), 0);
+                    assert!(source.core.lob_resolver.is_none());
+                    assert_eq!(source.core.decomp_scratch.permit_bytes(), 0);
+                    assert_eq!(source.core.decomp_scratch.comp_scratch_capacity(), 0);
                     assert!(decode_ctx.send_batch_blocking(batch).expect("send"));
                 }
                 WindowOutcome::ReceiverClosed => break,
             }
         }
         source.release_persistent_permits();
-        assert_eq!(source.decomp_scratch.permit_bytes(), 0);
+        assert_eq!(source.core.decomp_scratch.permit_bytes(), 0);
         assert_eq!(
             source.stats.total_compressed_bytes,
             meta.v2_total_compressed_bytes
@@ -9453,7 +9432,7 @@ mod tests {
             max_chunks_per_window,
             source.stats.chunks_decompressed,
             source.stats.compressed_bytes_read,
-            source.lob_stats.cache_hits,
+            source.core.lob_stats.cache_hits,
         )
     }
 
@@ -9510,16 +9489,16 @@ mod tests {
                 let outcome = src.decode_next_window(&mut decode_ctx).expect("decode");
                 assert!(matches!(outcome, WindowOutcome::Continue));
                 windows += 1;
-                assert!(src.decomp_scratch.permit_bytes() > 0);
-                let cp = src.decomp_scratch.comp_scratch_ptr();
+                assert!(src.core.decomp_scratch.permit_bytes() > 0);
+                let cp = src.core.decomp_scratch.comp_scratch_ptr();
                 if prev_comp == Some(cp) {
                     reuses += 1;
                 }
                 prev_comp = Some(cp);
             }
             src.release_persistent_permits();
-            assert_eq!(src.decomp_scratch.permit_bytes(), 0);
-            assert_eq!(src.decomp_scratch.comp_scratch_capacity(), 0);
+            assert_eq!(src.core.decomp_scratch.permit_bytes(), 0);
+            assert_eq!(src.core.decomp_scratch.comp_scratch_capacity(), 0);
             decode_ctx.flush_final_batch().expect("flush");
             (windows, reuses)
         })
@@ -9582,8 +9561,8 @@ mod tests {
             )
             .expect("SampleIndexedV2Source::new");
             let sends = drive_tight_v2_source(&mut src, &mut decode_ctx);
-            assert_eq!(src.decomp_scratch.permit_bytes(), 0);
-            assert_eq!(src.decomp_scratch.scratch_capacity_bytes(), 0);
+            assert_eq!(src.core.decomp_scratch.permit_bytes(), 0);
+            assert_eq!(src.core.decomp_scratch.scratch_capacity_bytes(), 0);
             sends
         } else {
             let range = ExtentRange {
@@ -9601,8 +9580,8 @@ mod tests {
             )
             .expect("SelectiveV2Source::new");
             let sends = drive_tight_v2_source(&mut src, &mut decode_ctx);
-            assert_eq!(src.decomp_scratch.permit_bytes(), 0);
-            assert_eq!(src.decomp_scratch.scratch_capacity_bytes(), 0);
+            assert_eq!(src.core.decomp_scratch.permit_bytes(), 0);
+            assert_eq!(src.core.decomp_scratch.scratch_capacity_bytes(), 0);
             assert_eq!(src.stats.total_compressed_bytes, expected_total_comp);
             sends
         }
@@ -9870,7 +9849,7 @@ mod tests {
                                 let outcome = src.decode_next_window(&mut decode_ctx).expect("dec");
                                 assert!(matches!(outcome, WindowOutcome::Continue));
                                 windows += 1;
-                                if let Some(r) = src.lob_resolver.as_ref()
+                                if let Some(r) = src.core.lob_resolver.as_ref()
                                     && r.last_chunk_idx.is_some()
                                 {
                                     assert_eq!(
@@ -9882,8 +9861,8 @@ mod tests {
                                 }
                             }
                             src.release_persistent_permits();
-                            assert!(src.lob_resolver.is_none());
-                            src.lob_stats.chunks_decompressed
+                            assert!(src.core.lob_resolver.is_none());
+                            src.core.lob_stats.chunks_decompressed
                         }
                         1 => {
                             let mut src = SampleIndexedV2Source::new(
@@ -9899,7 +9878,7 @@ mod tests {
                                 let outcome = src.decode_next_window(&mut decode_ctx).expect("dec");
                                 assert!(matches!(outcome, WindowOutcome::Continue));
                                 windows += 1;
-                                if let Some(r) = src.lob_resolver.as_ref()
+                                if let Some(r) = src.core.lob_resolver.as_ref()
                                     && r.last_chunk_idx.is_some()
                                 {
                                     assert_eq!(
@@ -9911,8 +9890,8 @@ mod tests {
                                 }
                             }
                             src.release_persistent_permits();
-                            assert!(src.lob_resolver.is_none());
-                            src.lob_stats.chunks_decompressed
+                            assert!(src.core.lob_resolver.is_none());
+                            src.core.lob_stats.chunks_decompressed
                         }
                         _ => {
                             let total_chunks = meta_ref.container.chunks.len();
@@ -10220,13 +10199,13 @@ mod tests {
                             match src.decode_next_window(&mut decode_ctx).expect("dec") {
                                 WindowOutcome::Continue => {}
                                 WindowOutcome::NeedBlockingSend(batch) => {
-                                    if let Some(r) = src.lob_resolver.as_ref() {
+                                    if let Some(r) = src.core.lob_resolver.as_ref() {
                                         assert_eq!(r.decomp_scratch_permit_bytes(), 0);
                                         assert_eq!(r.decomp_scratch_capacity_bytes(), 0);
                                         assert!(r.last_chunk_idx.is_none());
                                     }
                                     src.release_persistent_permits();
-                                    assert!(src.lob_resolver.is_none());
+                                    assert!(src.core.lob_resolver.is_none());
                                     sends += 1;
                                     assert!(decode_ctx.send_batch_blocking(batch).expect("send"));
                                 }
@@ -10249,13 +10228,13 @@ mod tests {
                             match src.decode_next_window(&mut decode_ctx).expect("dec") {
                                 WindowOutcome::Continue => {}
                                 WindowOutcome::NeedBlockingSend(batch) => {
-                                    if let Some(r) = src.lob_resolver.as_ref() {
+                                    if let Some(r) = src.core.lob_resolver.as_ref() {
                                         assert_eq!(r.decomp_scratch_permit_bytes(), 0);
                                         assert_eq!(r.decomp_scratch_capacity_bytes(), 0);
                                         assert!(r.last_chunk_idx.is_none());
                                     }
                                     src.release_persistent_permits();
-                                    assert!(src.lob_resolver.is_none());
+                                    assert!(src.core.lob_resolver.is_none());
                                     sends += 1;
                                     assert!(decode_ctx.send_batch_blocking(batch).expect("send"));
                                 }
@@ -10680,8 +10659,8 @@ mod tests {
             run_decode_loop(&mut source, &mut decode_ctx).expect("run_decode_loop");
             (
                 source.chunks_decompressed,
-                source.lob_stats.chunks_decompressed,
-                source.lob_stats.cache_hits,
+                source.core.lob_stats.chunks_decompressed,
+                source.core.lob_stats.cache_hits,
             )
         })
         .await
@@ -12047,16 +12026,16 @@ mod tests {
                             src.decode_next_window(&mut decode_ctx).expect("dec"),
                             WindowOutcome::Continue
                         ));
-                        assert!(src.decomp_scratch.run_buf_pool_capacity() > 0);
+                        assert!(src.core.decomp_scratch.run_buf_pool_capacity() > 0);
                         assert_eq!(
-                            src.decomp_scratch.permit_bytes(),
-                            src.decomp_scratch.scratch_capacity_bytes()
+                            src.core.decomp_scratch.permit_bytes(),
+                            src.core.decomp_scratch.scratch_capacity_bytes()
                         );
                         pooled += 1;
                     }
                     src.release_persistent_permits();
-                    assert_eq!(src.decomp_scratch.run_buf_pool_capacity(), 0);
-                    assert_eq!(src.decomp_scratch.permit_bytes(), 0);
+                    assert_eq!(src.core.decomp_scratch.run_buf_pool_capacity(), 0);
+                    assert_eq!(src.core.decomp_scratch.permit_bytes(), 0);
                 } else {
                     let range = ExtentRange {
                         file_id: 1,
@@ -12077,16 +12056,16 @@ mod tests {
                             src.decode_next_window(&mut decode_ctx).expect("dec"),
                             WindowOutcome::Continue
                         ));
-                        assert!(src.decomp_scratch.run_buf_pool_capacity() > 0);
+                        assert!(src.core.decomp_scratch.run_buf_pool_capacity() > 0);
                         assert_eq!(
-                            src.decomp_scratch.permit_bytes(),
-                            src.decomp_scratch.scratch_capacity_bytes()
+                            src.core.decomp_scratch.permit_bytes(),
+                            src.core.decomp_scratch.scratch_capacity_bytes()
                         );
                         pooled += 1;
                     }
                     src.release_persistent_permits();
-                    assert_eq!(src.decomp_scratch.run_buf_pool_capacity(), 0);
-                    assert_eq!(src.decomp_scratch.permit_bytes(), 0);
+                    assert_eq!(src.core.decomp_scratch.run_buf_pool_capacity(), 0);
+                    assert_eq!(src.core.decomp_scratch.permit_bytes(), 0);
                 }
                 decode_ctx.flush_final_batch().expect("flush");
                 pooled
@@ -12150,8 +12129,8 @@ mod tests {
                     WindowOutcome::Continue => {}
                     WindowOutcome::NeedBlockingSend(_batch) => {
                         saw_blocking_send = true;
-                        assert_eq!(src.decomp_scratch.run_buf_pool_capacity(), 0);
-                        assert_eq!(src.decomp_scratch.permit_bytes(), 0);
+                        assert_eq!(src.core.decomp_scratch.run_buf_pool_capacity(), 0);
+                        assert_eq!(src.core.decomp_scratch.permit_bytes(), 0);
                         break;
                     }
                     WindowOutcome::ReceiverClosed => break,
@@ -12161,8 +12140,8 @@ mod tests {
             cancel.cancel();
             let err = src.decode_next_window(&mut decode_ctx);
             assert!(matches!(err, Err(BakError::Core(CoreError::Cancelled))));
-            assert_eq!(src.decomp_scratch.run_buf_pool_capacity(), 0);
-            assert_eq!(src.decomp_scratch.permit_bytes(), 0);
+            assert_eq!(src.core.decomp_scratch.run_buf_pool_capacity(), 0);
+            assert_eq!(src.core.decomp_scratch.permit_bytes(), 0);
             src.release_persistent_permits();
         })
         .await
