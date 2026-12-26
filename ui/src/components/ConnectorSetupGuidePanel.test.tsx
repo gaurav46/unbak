@@ -272,10 +272,15 @@ describe('ConnectorSetupGuidePanel', () => {
     ).toBeInTheDocument();
   });
 
-  it('renders zero CheckCircle2 icons on blank forms across all four connector kinds', () => {
+  it('renders zero CheckCircle2 icons and zero configured prerequisites on blank forms across all four connector kinds', () => {
     const kinds = ['postgres', 'mssql-bak', 'clickhouse', 'iceberg'] as const;
 
     for (const kind of kinds) {
+      const guide = getConnectorSetupGuide({ kind });
+      const prereq = guide.sections.find((s) => s.id === 'prerequisites');
+      expect(prereq?.checklist?.length).toBeGreaterThan(0);
+      expect(prereq?.checklist?.some((item) => item.status === 'configured')).toBe(false);
+
       const { container, unmount } = render(
         <LiveAnnouncerProvider>
           <ConnectorSetupGuidePanel
@@ -291,7 +296,12 @@ describe('ConnectorSetupGuidePanel', () => {
       expect(container.querySelector('.lucide-check-circle-2')).toBeNull();
       const prereqCard = container.querySelector('[data-guide-card="prerequisites"]');
       expect(prereqCard).not.toBeNull();
+      expect(prereqCard?.querySelector('.lucide-clipboard-list')).not.toBeNull();
       expect(prereqCard?.querySelectorAll('.lucide-circle').length).toBeGreaterThan(0);
+      expect(prereqCard?.querySelectorAll('[data-prerequisite-status="configured"]')).toHaveLength(
+        0,
+      );
+      expect(within(prereqCard as HTMLElement).queryByText('Provided')).not.toBeInTheDocument();
 
       unmount();
     }
@@ -320,7 +330,7 @@ describe('ConnectorSetupGuidePanel', () => {
     expect(fallbackBullets[0]).toContain('pg-default.synthetic.example:5432');
   });
 
-  it('emits provider-specific Apache Iceberg warehouse paths and permission snippets for GCS, Azure, S3, and file URIs', () => {
+  it('emits provider-specific Apache Iceberg warehouse paths, three-state statuses, and permission snippets for GCS, Azure, S3, and file URIs', () => {
     const gcs = getConnectorSetupGuide({
       kind: 'iceberg',
       objectStoreUrl: 'gs://claims-lake/iceberg/',
@@ -328,37 +338,62 @@ describe('ConnectorSetupGuidePanel', () => {
     });
     const gcsPrereq = gcs.sections.find((s) => s.id === 'prerequisites');
     const gcsPerms = gcs.sections.find((s) => s.id === 'permissions');
-    expect(gcsPrereq?.checklist?.[0]?.code).toBe('gs://claims-lake/iceberg/');
-    expect(gcsPerms?.calloutBadge).toBe('Google Cloud Storage (gs://)');
+    expect(gcsPrereq?.checklist?.[0]).toMatchObject({
+      code: 'gs://claims-lake/iceberg/',
+      status: 'configured',
+    });
+    expect(gcsPrereq?.checklist?.[1]).toMatchObject({
+      code: 'claims_lake',
+      status: 'configured',
+    });
+    expect(gcsPrereq?.checklist?.[2]?.status).toBe('optional');
+    expect(gcsPerms?.snippets?.[0]?.label).toBe('GCS warehouse IAM command');
     expect(gcsPerms?.snippets?.[0]?.code).toContain(
       'gcloud storage buckets add-iam-policy-binding gs://claims-lake',
     );
-    expect(gcsPerms?.snippets?.[0]?.code).toContain('roles/storage.objectUser');
+    expect(gcsPerms?.snippets?.[0]?.code).toContain('--role=roles/storage.objectUser');
     expect(gcsPerms?.snippets?.[0]?.code).not.toContain('arn:aws:s3:::');
 
     const azure = getConnectorSetupGuide({
       kind: 'iceberg',
       objectStoreUrl: 'abfss://warehouse@acct.dfs.core.windows.net/iceberg/',
       namespace: 'claims_lake',
+      catalogUri: 'https://catalog.synthetic.example',
     });
     const azurePrereq = azure.sections.find((s) => s.id === 'prerequisites');
     const azurePerms = azure.sections.find((s) => s.id === 'permissions');
-    expect(azurePrereq?.checklist?.[0]?.code).toBe(
-      'abfss://warehouse@acct.dfs.core.windows.net/iceberg/',
-    );
-    expect(azurePerms?.calloutBadge).toBe('Azure ADLS (abfss://)');
-    expect(azurePerms?.snippets?.[0]?.code).toContain('Storage Blob Data Contributor');
+    expect(azurePrereq?.checklist?.[0]).toMatchObject({
+      code: 'abfss://warehouse@acct.dfs.core.windows.net/iceberg/',
+      status: 'configured',
+    });
+    expect(azurePrereq?.checklist?.[2]).toMatchObject({
+      code: 'https://catalog.synthetic.example',
+      status: 'unverified',
+    });
+    expect(azurePerms?.snippets?.[0]?.label).toBe('Azure ADLS warehouse RBAC command');
+    expect(azurePerms?.snippets?.[0]?.code).toContain('"Storage Blob Data Contributor"');
     expect(azurePerms?.snippets?.[0]?.code).toContain(
       '/storageAccounts/acct/blobServices/default/containers/warehouse',
     );
     expect(azurePerms?.snippets?.[0]?.code).not.toContain('arn:aws:s3:::');
 
-    const azSimple = getConnectorSetupGuide({
+    const azWithFormAccount = getConnectorSetupGuide({
+      kind: 'iceberg',
+      objectStoreUrl: 'az://analytics-container/iceberg/',
+      accountName: 'acctform',
+    });
+    expect(
+      azWithFormAccount.sections.find((s) => s.id === 'permissions')?.snippets?.[0]?.code,
+    ).toContain('/storageAccounts/acctform/blobServices/default/containers/analytics-container');
+
+    const azWithoutAccount = getConnectorSetupGuide({
       kind: 'iceberg',
       objectStoreUrl: 'az://analytics-container/iceberg/',
     });
-    expect(azSimple.sections.find((s) => s.id === 'permissions')?.snippets?.[0]?.code).toContain(
-      '/storageAccounts/<storage-account>/blobServices/default/containers/analytics-container',
+    expect(
+      azWithoutAccount.sections.find((s) => s.id === 'permissions')?.snippets?.[0]?.code,
+    ).toContain(
+      '/storageAccounts/<STORAGE_ACCOUNT>/blobServices/default/containers/analytics-container',
     );
 
     const s3a = getConnectorSetupGuide({
@@ -376,20 +411,24 @@ describe('ConnectorSetupGuidePanel', () => {
       kind: 'iceberg',
       objectStoreUrl: 'file:///var/lib/unbak/iceberg/',
     });
-    expect(localFile.sections.find((s) => s.id === 'prerequisites')?.checklist?.[0]?.code).toBe(
-      'file:///var/lib/unbak/iceberg/',
-    );
-    expect(localFile.sections.find((s) => s.id === 'permissions')?.calloutBadge).toBe(
-      'Local Filesystem (file:///)',
-    );
-    expect(localFile.sections.find((s) => s.id === 'permissions')?.snippets?.[0]?.code).toContain(
-      'mkdir -p /var/lib/unbak/iceberg',
+    expect(localFile.sections.find((s) => s.id === 'prerequisites')?.checklist?.[0]).toMatchObject({
+      code: 'file:///var/lib/unbak/iceberg/',
+      status: 'configured',
+    });
+    expect(localFile.sections.find((s) => s.id === 'permissions')?.snippets).toBeUndefined();
+    expect(localFile.sections.find((s) => s.id === 'permissions')?.summary).toMatch(
+      /local file:\/\/\/ warehouse paths/i,
     );
   });
 
-  it('leads SQL Server (.bak) guide with local backup directory instructions and omits hardcoded S3 IAM policy', () => {
+  it('leads SQL Server (.bak) guide with local backup directory instructions, three-state readiness, and omits hardcoded S3 IAM policy', () => {
     const mssqlDefault = getConnectorSetupGuide({ kind: 'mssql-bak' });
+    const defaultPrereq = mssqlDefault.sections.find((s) => s.id === 'prerequisites')?.checklist;
+    expect(defaultPrereq?.[0]?.status).toBe('unverified');
+    expect(defaultPrereq?.[1]?.status).toBe('unverified');
+    expect(defaultPrereq?.[2]?.status).toBe('optional');
     const perms = mssqlDefault.sections.find((s) => s.id === 'permissions');
+    expect(perms?.calloutBadge).toBe('Local worker directory');
     expect(perms?.summary).toMatch(/local \.bak files only/i);
     expect(perms?.summary).toMatch(/not yet enabled/i);
     expect(perms?.snippets?.[0]?.code).toContain('/var/lib/unbak/backups/sample.bak');
@@ -398,18 +437,125 @@ describe('ConnectorSetupGuidePanel', () => {
     const mssqlCustomLocal = getConnectorSetupGuide({
       kind: 'mssql-bak',
       uri: 'file:///srv/backups/claims.bak',
+      secretId: 'sec-tde-1',
     });
+    const customPrereq = mssqlCustomLocal.sections.find((s) => s.id === 'prerequisites')?.checklist;
+    expect(customPrereq?.[1]).toMatchObject({
+      code: 'file:///srv/backups/claims.bak',
+      status: 'configured',
+    });
+    expect(customPrereq?.[2]?.status).toBe('configured');
     expect(
       mssqlCustomLocal.sections.find((s) => s.id === 'permissions')?.snippets?.[0]?.code,
     ).toContain('chmod 750 /srv/backups && chmod 640 /srv/backups/claims.bak');
+
+    // Valid filename containing ".." (not a parent directory segment) is allowed
+    const mssqlDoubleDotFilename = getConnectorSetupGuide({
+      kind: 'mssql-bak',
+      uri: 'a..b.bak',
+    });
+    expect(
+      mssqlDoubleDotFilename.sections.find((s) => s.id === 'prerequisites')?.checklist?.[1],
+    ).toMatchObject({
+      code: 'a..b.bak',
+      status: 'configured',
+    });
+    expect(
+      mssqlDoubleDotFilename.sections.find((s) => s.id === 'permissions')?.snippets?.[0]?.code,
+    ).toContain('chmod 750 /var/lib/unbak/backups && chmod 640 /var/lib/unbak/backups/a..b.bak');
 
     const mssqlCloud = getConnectorSetupGuide({
       kind: 'mssql-bak',
       uri: 's3://synthetic-backups/claims.bak',
     });
+    expect(mssqlCloud.sections.find((s) => s.id === 'prerequisites')?.checklist?.[1]?.status).toBe(
+      'unverified',
+    );
     expect(mssqlCloud.sections.find((s) => s.id === 'permissions')?.calloutBadge).toBe(
       'Local discovery only',
     );
+    expect(
+      mssqlCloud.sections.find((s) => s.id === 'permissions')?.snippets?.[0]?.code,
+    ).not.toContain('arn:aws:s3:::');
+  });
+
+  it('rejects leading-dash buckets/containers, percent-encoded traversal, unsafe URI chars, and shell injection', () => {
+    const leadingDashGcs = getConnectorSetupGuide({
+      kind: 'iceberg',
+      objectStoreUrl: 'gs://-flag-bucket/warehouse',
+    });
+    expect(
+      leadingDashGcs.sections.find((s) => s.id === 'prerequisites')?.checklist?.[0]?.status,
+    ).toBe('unverified');
+    expect(
+      leadingDashGcs.sections.find((s) => s.id === 'permissions')?.snippets?.[0]?.code,
+    ).not.toContain('-flag-bucket');
+
+    const leadingDashAz = getConnectorSetupGuide({
+      kind: 'iceberg',
+      objectStoreUrl: 'az://-flag-container/warehouse',
+    });
+    expect(
+      leadingDashAz.sections.find((s) => s.id === 'prerequisites')?.checklist?.[0]?.status,
+    ).toBe('unverified');
+    expect(
+      leadingDashAz.sections.find((s) => s.id === 'permissions')?.snippets?.[0]?.code,
+    ).not.toContain('-flag-container');
+
+    for (const badPath of ['../outside.bak', '%2e%2e/outside.bak', 'javascript:alert(1)']) {
+      const guide = getConnectorSetupGuide({ kind: 'mssql-bak', uri: badPath });
+      expect(guide.sections.find((s) => s.id === 'prerequisites')?.checklist?.[1]?.status).toBe(
+        'unverified',
+      );
+      expect(guide.sections.find((s) => s.id === 'permissions')?.snippets?.[0]?.code).toContain(
+        '/var/lib/unbak/backups/sample.bak',
+      );
+    }
+
+    const unsafeIceberg = getConnectorSetupGuide({
+      kind: 'iceberg',
+      objectStoreUrl: 'gs://bucket$(whoami)/warehouse\nrm -rf /',
+      namespace: 'bad;ns',
+      catalogUri: 'https://user:pass@catalog.synthetic.example',
+    });
+    const icebergPrereq = unsafeIceberg.sections.find((s) => s.id === 'prerequisites')?.checklist;
+    expect(icebergPrereq?.[0]?.status).toBe('unverified');
+    expect(icebergPrereq?.[1]?.status).toBe('unverified');
+    expect(icebergPrereq?.[2]).toMatchObject({
+      code: undefined,
+      status: 'optional',
+    });
+    expect(
+      unsafeIceberg.sections.find((s) => s.id === 'permissions')?.snippets?.[0]?.code,
+    ).not.toContain('whoami');
+
+    const unsafeSshPg = getConnectorSetupGuide({
+      kind: 'postgres',
+      sshTunnelMethod: 'ssh_key',
+      sshTunnelHost: 'bastion.example;id',
+      sshTunnelPort: '22$(whoami)',
+      secretId: 'sec-pg-1',
+    });
+    expect(unsafeSshPg.sections.find((s) => s.id === 'ssh')?.snippets?.[0]?.code).toBe(
+      'ssh-keyscan -p 22 bastion.synthetic.example | ssh-keygen -lf -',
+    );
+    expect(
+      unsafeSshPg.sections.find((s) => s.id === 'prerequisites')?.checklist?.[1],
+    ).toMatchObject({
+      label: 'Connection secret selected (verify read-only role)',
+      status: 'configured',
+    });
+
+    const chWithSecret = getConnectorSetupGuide({
+      kind: 'clickhouse',
+      secretId: 'sec-ch-1',
+    });
+    expect(
+      chWithSecret.sections.find((s) => s.id === 'prerequisites')?.checklist?.[2],
+    ).toMatchObject({
+      label: 'Connection secret selected (verify ingest user)',
+      status: 'configured',
+    });
   });
 
   it('shows Copy failed state with alert icon and live announcement when snippet clipboard write rejects', async () => {
@@ -440,20 +586,23 @@ describe('ConnectorSetupGuidePanel', () => {
     );
 
     const copyBtn = screen.getByRole('button', {
-      name: /copy apache iceberg azure adls role assignment/i,
+      name: /copy apache iceberg azure rbac command/i,
     });
     await user.click(copyBtn);
 
     await waitFor(() => {
       expect(copyBtn).toHaveTextContent('Copy failed');
     });
-    expect(copyBtn).toHaveAttribute('aria-label', 'Failed to copy Azure ADLS role assignment');
+    expect(copyBtn).toHaveAttribute(
+      'aria-label',
+      'Failed to copy Azure ADLS warehouse RBAC command',
+    );
     expect(copyBtn.querySelector('.lucide-circle-alert')).not.toBeNull();
     expect(
       screen.getByText(/clipboard unavailable\. select snippet to copy\./i),
     ).toBeInTheDocument();
     expect(screen.getByTestId('live-announcer')).toHaveTextContent(
-      /failed to copy azure adls role assignment/i,
+      /failed to copy azure adls warehouse rbac command/i,
     );
   });
 });
