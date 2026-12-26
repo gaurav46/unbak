@@ -9,6 +9,7 @@ import {
   type KeyboardEvent,
   type ProfilerOnRenderCallback,
   type ReactElement,
+  type ReactNode,
 } from 'react';
 import {
   Activity,
@@ -450,7 +451,7 @@ const UpdatedAgoBadge = memo(function UpdatedAgoBadge({ updatedAtMs }: { updated
   );
 });
 
-interface StreamsStatusChartProps {
+interface SyncChartProps {
   pipelineId: string;
   pipelineName: string;
   limit: number;
@@ -459,14 +460,52 @@ interface StreamsStatusChartProps {
   onSelectRun: (runId: string) => void;
 }
 
-const StreamsStatusChart = memo(function StreamsStatusChart({
-  pipelineId,
-  pipelineName,
-  limit,
+interface SyncBarRenderContext {
+  run: PipelineSyncRunPoint;
+  x: number;
+  cx: number;
+  barWidth: number;
+  isSelected: boolean;
+  isHovered: boolean;
+}
+
+interface SyncBarRenderResult {
+  highlightY: number;
+  highlightHeight: number;
+  content: ReactNode;
+}
+
+interface SyncBarChartFrameProps {
+  profilerId: SyncPanelSectionId;
+  runs: PipelineSyncRunPoint[];
+  selectedRunId: string | null;
+  onSelectRun: (runId: string) => void;
+  title: string;
+  headerRight: ReactNode;
+  tooltipTestId: string;
+  svgAriaLabel: string;
+  svgDefs?: ReactNode;
+  barTestIdPrefix: string;
+  getBarAriaLabel: (run: PipelineSyncRunPoint) => string;
+  renderTooltipMetrics: (run: PipelineSyncRunPoint) => ReactNode;
+  renderBar: (ctx: SyncBarRenderContext) => SyncBarRenderResult;
+}
+
+function SyncBarChartFrame({
+  profilerId,
   runs,
   selectedRunId,
   onSelectRun,
-}: StreamsStatusChartProps) {
+  title,
+  headerRight,
+  tooltipTestId,
+  svgAriaLabel,
+  svgDefs,
+  barTestIdPrefix,
+  getBarAriaLabel,
+  renderTooltipMetrics,
+  renderBar,
+}: SyncBarChartFrameProps) {
   const onSectionRender = useContext(SyncPanelProfilerContext);
   const tooltip = useHoverFocusTooltip({ itemCount: runs.length });
   const tooltipId = useId();
@@ -480,23 +519,12 @@ const StreamsStatusChart = memo(function StreamsStatusChart({
     activeIndex !== null ? tooltipAnchorPercent(activeIndex, runs.length) : 50;
 
   return wrapWithSectionProfiler(
-    'streams-status-chart',
+    profilerId,
     onSectionRender,
     <div className="rounded-lg border border-outline bg-slate-50/50 p-4 relative">
       <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
-        <h4 className="text-sm font-semibold text-slate-900">
-          Streams status (last {limit} syncs)
-        </h4>
-        <div className="flex items-center gap-3 text-[11px] font-medium text-slate-600">
-          <span className="inline-flex items-center gap-1.5">
-            <span className="h-2.5 w-2.5 rounded-xs bg-indigo-700" aria-hidden="true" />
-            Synced
-          </span>
-          <span className="inline-flex items-center gap-1.5">
-            <span className="h-2.5 w-2.5 rounded-xs bg-rose-700" aria-hidden="true" />
-            Failed
-          </span>
-        </div>
+        <h4 className="text-sm font-semibold text-slate-900">{title}</h4>
+        {headerRight}
       </div>
 
       <div className="relative pt-9">
@@ -504,7 +532,7 @@ const StreamsStatusChart = memo(function StreamsStatusChart({
           <div
             id={tooltipId}
             role="tooltip"
-            data-testid={`streams-chart-tooltip-${pipelineId}`}
+            data-testid={tooltipTestId}
             onMouseEnter={tooltip.onTooltipMouseEnter}
             onMouseLeave={tooltip.onTooltipMouseLeave}
             style={{
@@ -515,15 +543,7 @@ const StreamsStatusChart = memo(function StreamsStatusChart({
           >
             <span>{formatShortRunId(activeRun.run_id)}</span>
             <span aria-hidden="true">·</span>
-            <span>
-              {activeRun.tables_synced}/{activeRun.tables_total} synced
-            </span>
-            {activeRun.tables_failed > 0 && (
-              <>
-                <span aria-hidden="true">·</span>
-                <span className="text-rose-300">{activeRun.tables_failed} failed</span>
-              </>
-            )}
+            {renderTooltipMetrics(activeRun)}
             <span aria-hidden="true">·</span>
             <span>{formatDurationCompact(activeRun.duration_secs)}</span>
             <span aria-hidden="true">·</span>
@@ -535,8 +555,9 @@ const StreamsStatusChart = memo(function StreamsStatusChart({
           viewBox={`0 0 ${SVG_WIDTH} ${SVG_HEIGHT}`}
           className="w-full h-36 overflow-visible"
           role="group"
-          aria-label={`Streams status across last ${runs.length} syncs for ${pipelineName}`}
+          aria-label={svgAriaLabel}
         >
+          {svgDefs}
           <line
             x1={8}
             y1={PLOT_BOTTOM}
@@ -548,21 +569,17 @@ const StreamsStatusChart = memo(function StreamsStatusChart({
           {runs.map((run, idx) => {
             const cx = slotWidth * idx + slotWidth / 2;
             const x = cx - barWidth / 2;
-            const total = run.tables_total;
             const isSelected = selectedRunId === run.run_id;
             const isHovered = activeIndex === idx;
             const hasTooltip = activeRun !== null && isHovered;
-
-            const barTotalHeight = PLOT_HEIGHT;
-            const syncedHeight = total > 0 ? (run.tables_synced / total) * barTotalHeight : 0;
-            const failedHeight = total > 0 ? (run.tables_failed / total) * barTotalHeight : 0;
-            const otherHeight = Math.max(0, barTotalHeight - syncedHeight - failedHeight);
-
-            const syncedY = PLOT_BOTTOM - syncedHeight;
-            const failedY = syncedY - failedHeight;
-            const otherY = PLOT_TOP;
-
-            const ariaLabel = `Run ${formatShortRunId(run.run_id)}, ${formatShortUtcDate(run.started_at)}, ${run.tables_synced} of ${total} tables synced, ${run.tables_failed} failed, ${formatDurationCompact(run.duration_secs)}, status ${run.status}. Click to open run details.`;
+            const { highlightY, highlightHeight, content } = renderBar({
+              run,
+              x,
+              cx,
+              barWidth,
+              isSelected,
+              isHovered,
+            });
 
             return (
               <g
@@ -570,9 +587,9 @@ const StreamsStatusChart = memo(function StreamsStatusChart({
                 role="button"
                 tabIndex={0}
                 aria-pressed={isSelected}
-                aria-label={ariaLabel}
+                aria-label={getBarAriaLabel(run)}
                 aria-describedby={hasTooltip ? tooltipId : undefined}
-                data-testid={`streams-bar-${run.run_id}`}
+                data-testid={`${barTestIdPrefix}-${run.run_id}`}
                 className="cursor-pointer focus-ring-visible"
                 onClick={() => onSelectRun(run.run_id)}
                 onKeyDown={(e) => handleBarKeyDown(e, run.run_id, onSelectRun)}
@@ -584,58 +601,16 @@ const StreamsStatusChart = memo(function StreamsStatusChart({
                 {(isHovered || isSelected) && (
                   <rect
                     x={x - 3}
-                    y={PLOT_TOP - 3}
+                    y={highlightY - 3}
                     width={barWidth + 6}
-                    height={barTotalHeight + 6}
+                    height={highlightHeight + 6}
                     rx={5}
                     fill="none"
                     className={isSelected ? 'stroke-indigo-700' : 'stroke-indigo-500'}
                     strokeWidth={2}
                   />
                 )}
-                {total === 0 ? (
-                  <rect
-                    x={x}
-                    y={PLOT_BOTTOM - 16}
-                    width={barWidth}
-                    height={16}
-                    rx={3}
-                    className={run.status === 'failed' ? 'fill-rose-700' : 'fill-slate-400'}
-                  />
-                ) : (
-                  <>
-                    {otherHeight > 0 && (
-                      <rect
-                        x={x}
-                        y={otherY}
-                        width={barWidth}
-                        height={otherHeight}
-                        rx={3}
-                        className="fill-outline"
-                      />
-                    )}
-                    {failedHeight > 0 && (
-                      <rect
-                        x={x}
-                        y={failedY}
-                        width={barWidth}
-                        height={failedHeight}
-                        rx={otherHeight === 0 ? 3 : 0}
-                        className="fill-rose-700"
-                      />
-                    )}
-                    {syncedHeight > 0 && (
-                      <rect
-                        x={x}
-                        y={syncedY}
-                        width={barWidth}
-                        height={syncedHeight}
-                        rx={failedHeight === 0 && otherHeight === 0 ? 3 : 0}
-                        className="fill-indigo-700"
-                      />
-                    )}
-                  </>
-                )}
+                {content}
                 <text
                   x={cx}
                   y={PLOT_BOTTOM + 18}
@@ -653,16 +628,117 @@ const StreamsStatusChart = memo(function StreamsStatusChart({
       </div>
     </div>,
   );
-});
-
-interface RowsLoadedChartProps {
-  pipelineId: string;
-  pipelineName: string;
-  limit: number;
-  runs: PipelineSyncRunPoint[];
-  selectedRunId: string | null;
-  onSelectRun: (runId: string) => void;
 }
+
+const StreamsStatusChart = memo(function StreamsStatusChart({
+  pipelineId,
+  pipelineName,
+  limit,
+  runs,
+  selectedRunId,
+  onSelectRun,
+}: SyncChartProps) {
+  return (
+    <SyncBarChartFrame
+      profilerId="streams-status-chart"
+      runs={runs}
+      selectedRunId={selectedRunId}
+      onSelectRun={onSelectRun}
+      title={`Streams status (last ${limit} syncs)`}
+      headerRight={
+        <div className="flex items-center gap-3 text-[11px] font-medium text-slate-600">
+          <span className="inline-flex items-center gap-1.5">
+            <span className="h-2.5 w-2.5 rounded-xs bg-indigo-700" aria-hidden="true" />
+            Synced
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="h-2.5 w-2.5 rounded-xs bg-rose-700" aria-hidden="true" />
+            Failed
+          </span>
+        </div>
+      }
+      tooltipTestId={`streams-chart-tooltip-${pipelineId}`}
+      svgAriaLabel={`Streams status across last ${runs.length} syncs for ${pipelineName}`}
+      barTestIdPrefix="streams-bar"
+      getBarAriaLabel={(run) =>
+        `Run ${formatShortRunId(run.run_id)}, ${formatShortUtcDate(run.started_at)}, ${run.tables_synced} of ${run.tables_total} tables synced, ${run.tables_failed} failed, ${formatDurationCompact(run.duration_secs)}, status ${run.status}. Click to open run details.`
+      }
+      renderTooltipMetrics={(activeRun) => (
+        <>
+          <span>
+            {activeRun.tables_synced}/{activeRun.tables_total} synced
+          </span>
+          {activeRun.tables_failed > 0 && (
+            <>
+              <span aria-hidden="true">·</span>
+              <span className="text-rose-300">{activeRun.tables_failed} failed</span>
+            </>
+          )}
+        </>
+      )}
+      renderBar={({ run, x, barWidth }) => {
+        const total = run.tables_total;
+        const barTotalHeight = PLOT_HEIGHT;
+        const syncedHeight = total > 0 ? (run.tables_synced / total) * barTotalHeight : 0;
+        const failedHeight = total > 0 ? (run.tables_failed / total) * barTotalHeight : 0;
+        const otherHeight = Math.max(0, barTotalHeight - syncedHeight - failedHeight);
+
+        const syncedY = PLOT_BOTTOM - syncedHeight;
+        const failedY = syncedY - failedHeight;
+        const otherY = PLOT_TOP;
+
+        return {
+          highlightY: PLOT_TOP,
+          highlightHeight: barTotalHeight,
+          content:
+            total === 0 ? (
+              <rect
+                x={x}
+                y={PLOT_BOTTOM - 16}
+                width={barWidth}
+                height={16}
+                rx={3}
+                className={run.status === 'failed' ? 'fill-rose-700' : 'fill-slate-400'}
+              />
+            ) : (
+              <>
+                {otherHeight > 0 && (
+                  <rect
+                    x={x}
+                    y={otherY}
+                    width={barWidth}
+                    height={otherHeight}
+                    rx={3}
+                    className="fill-outline"
+                  />
+                )}
+                {failedHeight > 0 && (
+                  <rect
+                    x={x}
+                    y={failedY}
+                    width={barWidth}
+                    height={failedHeight}
+                    rx={otherHeight === 0 ? 3 : 0}
+                    className="fill-rose-700"
+                  />
+                )}
+                {syncedHeight > 0 && (
+                  <rect
+                    x={x}
+                    y={syncedY}
+                    width={barWidth}
+                    height={syncedHeight}
+                    rx={failedHeight === 0 && otherHeight === 0 ? 3 : 0}
+                    className="fill-indigo-700"
+                  />
+                )}
+              </>
+            ),
+        };
+      }}
+    />
+  );
+});
 
 const RowsLoadedChart = memo(function RowsLoadedChart({
   pipelineId,
@@ -671,11 +747,7 @@ const RowsLoadedChart = memo(function RowsLoadedChart({
   runs,
   selectedRunId,
   onSelectRun,
-}: RowsLoadedChartProps) {
-  const onSectionRender = useContext(SyncPanelProfilerContext);
-  const tooltip = useHoverFocusTooltip({ itemCount: runs.length });
-  const tooltipId = useId();
-  const activeIndex = tooltip.activeIndex;
+}: SyncChartProps) {
   const patternBaseId = useId().replace(/[^a-zA-Z0-9_-]/g, '');
   const failedHatchPatternId = `rows-failed-hatch-${patternBaseId}`;
 
@@ -690,19 +762,14 @@ const RowsLoadedChart = memo(function RowsLoadedChart({
   }, [runs]);
   const rowsRangeLabel = useMemo(() => formatRowsRange(runs), [runs]);
 
-  const slotWidth = SVG_WIDTH / Math.max(runs.length, 1);
-  const barWidth = Math.min(30, Math.max(14, slotWidth * 0.52));
-
-  const activeRun = activeIndex !== null && activeIndex < runs.length ? runs[activeIndex] : null;
-  const tooltipAnchorPct =
-    activeIndex !== null ? tooltipAnchorPercent(activeIndex, runs.length) : 50;
-
-  return wrapWithSectionProfiler(
-    'rows-loaded-chart',
-    onSectionRender,
-    <div className="rounded-lg border border-outline bg-slate-50/50 p-4 relative">
-      <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
-        <h4 className="text-sm font-semibold text-slate-900">Rows loaded (last {limit} syncs)</h4>
+  return (
+    <SyncBarChartFrame
+      profilerId="rows-loaded-chart"
+      runs={runs}
+      selectedRunId={selectedRunId}
+      onSelectRun={onSelectRun}
+      title={`Rows loaded (last ${limit} syncs)`}
+      headerRight={
         <div className="flex flex-wrap items-center gap-3 text-[11px] font-medium text-slate-600">
           <div data-testid={`rows-chart-legend-${pipelineId}`} className="flex items-center gap-3">
             <span className="inline-flex items-center gap-1.5">
@@ -729,160 +796,92 @@ const RowsLoadedChart = memo(function RowsLoadedChart({
             {rowsRangeLabel}
           </span>
         </div>
-      </div>
-
-      <div className="relative pt-9">
-        {activeRun && (
-          <div
-            id={tooltipId}
-            role="tooltip"
-            data-testid={`rows-chart-tooltip-${pipelineId}`}
-            onMouseEnter={tooltip.onTooltipMouseEnter}
-            onMouseLeave={tooltip.onTooltipMouseLeave}
-            style={{
-              left: `${tooltipAnchorPct}%`,
-              transform: `translateX(-${tooltipAnchorPct}%)`,
-            }}
-            className="absolute top-0 z-20 w-max max-w-full rounded-md bg-slate-900 px-2.5 py-1.5 font-mono text-[11px] text-slate-50 shadow-md flex flex-wrap items-center gap-x-1.5 gap-y-0.5"
+      }
+      tooltipTestId={`rows-chart-tooltip-${pipelineId}`}
+      svgAriaLabel={`Rows loaded across last ${runs.length} syncs for ${pipelineName}`}
+      svgDefs={
+        <defs>
+          <pattern
+            id={failedHatchPatternId}
+            width={5}
+            height={5}
+            patternUnits="userSpaceOnUse"
+            patternTransform="rotate(45)"
           >
-            <span>{formatShortRunId(activeRun.run_id)}</span>
-            <span aria-hidden="true">·</span>
-            <span className="tabular-nums">{activeRun.rows_out.toLocaleString()} rows</span>
-            {activeRun.status === 'failed' && (
-              <>
-                <span aria-hidden="true">·</span>
-                <span className="text-rose-300">Failed</span>
-              </>
-            )}
-            <span aria-hidden="true">·</span>
-            <span>{formatDurationCompact(activeRun.duration_secs)}</span>
-            <span aria-hidden="true">·</span>
-            <span className="text-primary-container">Click to open</span>
-          </div>
-        )}
+            <line x1={0} y1={0} x2={0} y2={5} className="stroke-white/75" strokeWidth={1.75} />
+          </pattern>
+        </defs>
+      }
+      barTestIdPrefix="rows-bar"
+      getBarAriaLabel={(run) =>
+        `Run ${formatShortRunId(run.run_id)}, ${formatShortUtcDate(run.started_at)}, ${run.rows_out.toLocaleString()} rows loaded, ${formatDurationCompact(run.duration_secs)}, status ${run.status}. Click to open run details.`
+      }
+      renderTooltipMetrics={(activeRun) => (
+        <>
+          <span className="tabular-nums">{activeRun.rows_out.toLocaleString()} rows</span>
+          {activeRun.status === 'failed' && (
+            <>
+              <span aria-hidden="true">·</span>
+              <span className="text-rose-300">Failed</span>
+            </>
+          )}
+        </>
+      )}
+      renderBar={({ run, x, cx, barWidth, isSelected, isHovered }) => {
+        const isFailed = run.status === 'failed';
+        const ratio = maxRows > 0 ? run.rows_out / maxRows : 0;
+        const barHeight = Math.max(6, Math.round(ratio * PLOT_HEIGHT));
+        const y = PLOT_BOTTOM - barHeight;
 
-        <svg
-          viewBox={`0 0 ${SVG_WIDTH} ${SVG_HEIGHT}`}
-          className="w-full h-36 overflow-visible"
-          role="group"
-          aria-label={`Rows loaded across last ${runs.length} syncs for ${pipelineName}`}
-        >
-          <defs>
-            <pattern
-              id={failedHatchPatternId}
-              width={5}
-              height={5}
-              patternUnits="userSpaceOnUse"
-              patternTransform="rotate(45)"
-            >
-              <line x1={0} y1={0} x2={0} y2={5} className="stroke-white/75" strokeWidth={1.75} />
-            </pattern>
-          </defs>
-          <line
-            x1={8}
-            y1={PLOT_BOTTOM}
-            x2={SVG_WIDTH - 8}
-            y2={PLOT_BOTTOM}
-            className="stroke-slate-300"
-            strokeWidth={1}
-          />
-          {runs.map((run, idx) => {
-            const cx = slotWidth * idx + slotWidth / 2;
-            const x = cx - barWidth / 2;
-            const isSelected = selectedRunId === run.run_id;
-            const isHovered = activeIndex === idx;
-            const hasTooltip = activeRun !== null && isHovered;
-            const isFailed = run.status === 'failed';
-            const ratio = maxRows > 0 ? run.rows_out / maxRows : 0;
-            const barHeight = Math.max(6, Math.round(ratio * PLOT_HEIGHT));
-            const y = PLOT_BOTTOM - barHeight;
-
-            const ariaLabel = `Run ${formatShortRunId(run.run_id)}, ${formatShortUtcDate(run.started_at)}, ${run.rows_out.toLocaleString()} rows loaded, ${formatDurationCompact(run.duration_secs)}, status ${run.status}. Click to open run details.`;
-
-            return (
-              <g
-                key={run.run_id}
-                role="button"
-                tabIndex={0}
-                aria-pressed={isSelected}
-                aria-label={ariaLabel}
-                aria-describedby={hasTooltip ? tooltipId : undefined}
-                data-testid={`rows-bar-${run.run_id}`}
-                className="cursor-pointer focus-ring-visible"
-                onClick={() => onSelectRun(run.run_id)}
-                onKeyDown={(e) => handleBarKeyDown(e, run.run_id, onSelectRun)}
-                onMouseEnter={() => tooltip.onTriggerMouseEnter(idx)}
-                onMouseLeave={() => tooltip.onTriggerMouseLeave(idx)}
-                onFocus={() => tooltip.onTriggerFocus(idx)}
-                onBlur={() => tooltip.onTriggerBlur(idx)}
-              >
-                {(isHovered || isSelected) && (
-                  <rect
-                    x={x - 3}
-                    y={y - 3}
-                    width={barWidth + 6}
-                    height={barHeight + 6}
-                    rx={5}
-                    fill="none"
-                    className={isSelected ? 'stroke-indigo-700' : 'stroke-indigo-500'}
-                    strokeWidth={2}
-                  />
-                )}
+        return {
+          highlightY: y,
+          highlightHeight: barHeight,
+          content: (
+            <>
+              <rect
+                x={x}
+                y={y}
+                width={barWidth}
+                height={barHeight}
+                rx={3}
+                className={
+                  isFailed
+                    ? isHovered || isSelected
+                      ? 'fill-rose-900'
+                      : 'fill-rose-800'
+                    : isHovered || isSelected
+                      ? 'fill-indigo-700'
+                      : 'fill-indigo-600'
+                }
+              />
+              {isFailed && (
                 <rect
                   x={x}
                   y={y}
                   width={barWidth}
                   height={barHeight}
                   rx={3}
-                  className={
-                    isFailed
-                      ? isHovered || isSelected
-                        ? 'fill-rose-900'
-                        : 'fill-rose-800'
-                      : isHovered || isSelected
-                        ? 'fill-indigo-700'
-                        : 'fill-indigo-600'
-                  }
+                  fill={`url(#${failedHatchPatternId})`}
+                  pointerEvents="none"
+                  aria-hidden="true"
                 />
-                {isFailed && (
-                  <rect
-                    x={x}
-                    y={y}
-                    width={barWidth}
-                    height={barHeight}
-                    rx={3}
-                    fill={`url(#${failedHatchPatternId})`}
-                    pointerEvents="none"
-                    aria-hidden="true"
-                  />
-                )}
-                {isFailed && barHeight <= 12 && (
-                  <text
-                    x={cx}
-                    y={y - 5}
-                    textAnchor="middle"
-                    aria-hidden="true"
-                    className="fill-rose-800 font-mono text-[9px] font-bold"
-                  >
-                    !
-                  </text>
-                )}
+              )}
+              {isFailed && barHeight <= 12 && (
                 <text
                   x={cx}
-                  y={PLOT_BOTTOM + 18}
+                  y={y - 5}
                   textAnchor="middle"
-                  className={`fill-slate-600 font-mono text-[10px] ${
-                    isSelected || isHovered ? 'font-semibold fill-slate-900' : ''
-                  }`}
+                  aria-hidden="true"
+                  className="fill-rose-800 font-mono text-[9px] font-bold"
                 >
-                  {formatShortUtcDate(run.started_at)}
+                  !
                 </text>
-              </g>
-            );
-          })}
-        </svg>
-      </div>
-    </div>,
+              )}
+            </>
+          ),
+        };
+      }}
+    />
   );
 });
 
