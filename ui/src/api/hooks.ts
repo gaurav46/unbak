@@ -166,6 +166,7 @@ export function useConnectionsOverview(options?: { enabled?: boolean }) {
   return useQuery({
     queryKey: ['connections', 'overview'],
     enabled: options?.enabled ?? true,
+    staleTime: CONNECTIONS_HYDRATION_STALE_TIME_MS,
     queryFn: async ({ signal }) => {
       const overview = await apiCall('get', '/connections/overview', { signal });
       queryClient.setQueryData(
@@ -419,10 +420,10 @@ export function useProbeJob(jobId: string | null) {
 }
 
 /** Snapshots are listed per connection: the server has no global snapshot list. */
-export function useSnapshots(connectionId: string | null) {
+export function useSnapshots(connectionId: string | null, options?: { enabled?: boolean }) {
   return useQuery({
     queryKey: ['connections', connectionId, 'snapshots'],
-    enabled: Boolean(connectionId),
+    enabled: Boolean(connectionId) && (options?.enabled ?? true),
     staleTime: CONNECTIONS_HYDRATION_STALE_TIME_MS,
     queryFn: ({ signal }) =>
       apiCall('get', '/connections/{id}/snapshots', {
@@ -436,11 +437,11 @@ export function useSnapshots(connectionId: string | null) {
  * Discovery jobs for a source connection; pauses polling while the realtime WebSocket is connected
  * and polls every 1,500 ms as a fallback while any job is pending or leased during outages.
  */
-export function useDiscoveryJobs(connectionId: string | null) {
+export function useDiscoveryJobs(connectionId: string | null, options?: { enabled?: boolean }) {
   const connectionState = useRealtimeConnectionState();
   return useQuery({
     queryKey: ['connections', connectionId, 'discovery-jobs'],
-    enabled: Boolean(connectionId),
+    enabled: Boolean(connectionId) && (options?.enabled ?? true),
     staleTime: CONNECTIONS_HYDRATION_STALE_TIME_MS,
     queryFn: ({ signal }) =>
       apiCall('get', '/connections/{id}/discovery-jobs', {
