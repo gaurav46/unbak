@@ -184,6 +184,7 @@ export function UsersTab({
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'inactive'>('all');
   const [roleFilter, setRoleFilter] = useState<string>('all');
+  const [isRetryingRoleFilter, setIsRetryingRoleFilter] = useState(false);
   const [showCreateForm, setShowCreateForm] = useState(false);
   const [showInviteForm, setShowInviteForm] = useState(false);
   const [freshLinksById, setFreshLinksById] = useState<Record<string, string>>({});
@@ -361,8 +362,10 @@ export function UsersTab({
   const hasActiveFilters = Boolean(
     search.trim() || statusFilter !== 'all' || effectiveRoleFilter !== 'all',
   );
-  const hasPausedRoleFilter = Boolean(rolesQuery.error && roleFilter !== 'all');
+  const showRoleFilterErrorControls = Boolean(rolesQuery.error || isRetryingRoleFilter);
+  const hasPausedRoleFilter = Boolean(showRoleFilterErrorControls && roleFilter !== 'all');
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const roleFilterSelectRef = useRef<HTMLSelectElement | null>(null);
   const armFilterResetFocus = useDismissFocusRestore({
     isVisible: hasActiveFilters,
     returnFocusRef: searchInputRef,
@@ -370,6 +373,11 @@ export function UsersTab({
   const armPausedRoleFilterFocus = useDismissFocusRestore({
     isVisible: hasPausedRoleFilter,
     returnFocusRef: searchInputRef,
+  });
+  const armRoleFilterRetryFocus = useDismissFocusRestore({
+    isVisible: showRoleFilterErrorControls,
+    returnFocusRef: roleFilterSelectRef,
+    fallbackRef: searchInputRef,
   });
   const armDeletedUserDismissFocus = useDismissFocusRestore({
     isVisible: isEditingUserDeletedByOtherAdmin,
@@ -386,6 +394,14 @@ export function UsersTab({
   const handleClearPausedRoleFilter = () => {
     armPausedRoleFilterFocus();
     setRoleFilter('all');
+  };
+
+  const handleRetryRoleFilter = () => {
+    armRoleFilterRetryFocus();
+    setIsRetryingRoleFilter(true);
+    void rolesQuery.refetch().finally(() => {
+      setIsRetryingRoleFilter(false);
+    });
   };
 
   const dismissDeletedUser = () => {
@@ -627,6 +643,7 @@ export function UsersTab({
                           <option value="inactive">Inactive only</option>
                         </Select>
                         <Select
+                          ref={roleFilterSelectRef}
                           aria-label="Filter by role"
                           value={effectiveRoleFilter}
                           disabled={Boolean(rolesQuery.error || rolesQuery.isLoading)}
@@ -655,7 +672,7 @@ export function UsersTab({
                               </option>
                             ))}
                         </Select>
-                        {rolesQuery.error && (
+                        {showRoleFilterErrorControls && (
                           <div
                             data-testid="role-filter-error-controls"
                             className="inline-flex flex-wrap items-center gap-2 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-xs text-rose-900"
@@ -668,14 +685,16 @@ export function UsersTab({
                               {hasPausedRoleFilter ? 'Role filter paused' : 'Roles unavailable'}
                             </span>
                             <div className="inline-flex items-center gap-1.5">
-                              <OutlinedButton
-                                tone="danger"
-                                disabled={rolesQuery.isFetching}
-                                onClick={() => void rolesQuery.refetch()}
+                              <ActionButton
+                                tone="outlined-danger"
+                                pending={rolesQuery.isFetching || isRetryingRoleFilter}
+                                pendingLabel="Retrying…"
+                                preserveFocusWhenPending
+                                onClick={handleRetryRoleFilter}
                                 className="min-h-7 rounded-full bg-white! px-2.5 py-0.5 text-xs font-medium"
                               >
-                                {rolesQuery.isFetching ? 'Retrying…' : 'Retry'}
-                              </OutlinedButton>
+                                Retry
+                              </ActionButton>
                               {hasPausedRoleFilter && (
                                 <OutlinedButton
                                   tone="neutral"
@@ -1443,6 +1462,7 @@ function CreateUserForm({
   }>({});
   const [error, setError] = useState<string | null>(null);
   const rolesFieldsetRef = useRef<HTMLFieldSetElement | null>(null);
+  const submitButtonRef = useRef<HTMLButtonElement | null>(null);
   const webCryptoAvailable = isWebCryptoAvailable();
   const rolesUnavailable = Boolean(rolesError || rolesLoading);
 
@@ -1751,6 +1771,7 @@ function CreateUserForm({
           pending={pending}
           onApplyAndSave={() => void rbac.applyPendingOverrideAndSubmit(submitCreateUser)}
           onClearDraft={rbac.clearPendingOverride}
+          restoreFocusTo={submitButtonRef}
         />
       )}
 
@@ -1769,6 +1790,7 @@ function CreateUserForm({
 
       <div className="flex flex-wrap items-center gap-2">
         <ActionButton
+          ref={submitButtonRef}
           type="submit"
           tone="primary"
           pending={pending}
@@ -1843,6 +1865,7 @@ function EditUserAccessPanel({
   const [error, setError] = useState<string | null>(null);
   const rolesFieldsetRef = useRef<HTMLFieldSetElement | null>(null);
   const displayNameInputRef = useRef<HTMLInputElement | null>(null);
+  const submitButtonRef = useRef<HTMLButtonElement | null>(null);
   const announce = useLiveAnnounce();
   const announcedDeletedRef = useRef(false);
   const rolesUnavailable = Boolean(rolesError || rolesLoading);
@@ -2298,6 +2321,7 @@ function EditUserAccessPanel({
             pending={pending}
             onApplyAndSave={() => void rbac.applyPendingOverrideAndSubmit(submitEdit)}
             onClearDraft={rbac.clearPendingOverride}
+            restoreFocusTo={submitButtonRef}
           />
         )}
 
@@ -2382,6 +2406,7 @@ function EditUserAccessPanel({
 
       <div className="flex flex-wrap items-center gap-2">
         <ActionButton
+          ref={submitButtonRef}
           type="submit"
           tone="primary"
           disabled={deletedByOtherAdmin || rolesUnavailable}

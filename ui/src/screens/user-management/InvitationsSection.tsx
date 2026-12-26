@@ -542,6 +542,7 @@ export function InviteUserForm({
   }>({});
   const [error, setError] = useState<string | null>(null);
   const rolesFieldsetRef = useRef<HTMLFieldSetElement | null>(null);
+  const submitButtonRef = useRef<HTMLButtonElement | null>(null);
   const rolesUnavailable = Boolean(rolesError || rolesLoading);
 
   const clearRoleError = useCallback(() => {
@@ -849,6 +850,7 @@ export function InviteUserForm({
           pending={pending}
           onApplyAndSave={() => void rbac.applyPendingOverrideAndSubmit(submitInvite)}
           onClearDraft={rbac.clearPendingOverride}
+          restoreFocusTo={submitButtonRef}
         />
       )}
 
@@ -875,6 +877,7 @@ export function InviteUserForm({
           Cancel
         </OutlinedButton>
         <ActionButton
+          ref={submitButtonRef}
           type="submit"
           tone="primary"
           pending={pending}
