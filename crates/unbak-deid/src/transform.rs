@@ -12,6 +12,7 @@ use arrow_select::interleave::interleave;
 use arrow_select::take::take;
 #[cfg(test)]
 use arrow_select::zip::zip;
+use futures::stream::{self, StreamExt as _, TryStreamExt as _};
 use unbak_core::{KeyProvider, SecretBytes, Transform};
 use unbak_policy::{
     BoundPredicate, ColumnRule, CompiledColumnPlan, CompiledConditionalRule, CompiledTablePlan,
@@ -194,9 +195,12 @@ impl fmt::Debug for DeidTransform {
     }
 }
 
+const DEFAULT_KEY_FETCH_CONCURRENCY: usize = 16;
+
 impl DeidTransform {
     /// Build a [`DeidTransform`] from a [`CompiledTablePlan`], fetching every required key
-    /// referenced by the plan from `key_provider` into zeroizing [`SecretBytes`] buffers.
+    /// referenced by the plan from `key_provider` concurrently (up to a bounded concurrency cap)
+    /// into zeroizing [`SecretBytes`] buffers.
     ///
     /// # Errors
     /// Returns [`DeidError`] if schema generation or key retrieval fails.
@@ -205,11 +209,14 @@ impl DeidTransform {
         key_provider: &dyn KeyProvider,
     ) -> Result<Self> {
         let output_schema = plan.output_schema()?;
-        let mut keys = BTreeMap::new();
-        for key_ref in &plan.required_key_refs {
-            let secret = key_provider.get_key(key_ref).await?;
-            keys.insert(key_ref.clone(), secret);
-        }
+        let keys: BTreeMap<String, SecretBytes> = stream::iter(&plan.required_key_refs)
+            .map(|key_ref| async move {
+                let secret = key_provider.get_key(key_ref).await?;
+                Ok::<(String, SecretBytes), DeidError>((key_ref.clone(), secret))
+            })
+            .buffer_unordered(DEFAULT_KEY_FETCH_CONCURRENCY)
+            .try_collect()
+            .await?;
         let table_name = plan.table.to_string();
         let mut output_col_indices: HashMap<&str, usize> =
             HashMap::with_capacity(plan.output_columns.len());
