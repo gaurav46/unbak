@@ -17,7 +17,11 @@ import { EmptyState, type EmptyStateIconComponent } from './EmptyState';
 import { ActionButton, FormErrorSummary, OutlinedButton } from './FormControls';
 import { InlineDisclosure } from './InlineDisclosure';
 import { SampleBadge } from './StatusBadge';
-import type { ConnectorFieldErrors, ConnectorResourceCrudState } from './useConnectorResourceCrud';
+import type {
+  ConnectorFieldErrors,
+  ConnectorResourceCrudState,
+  ConnectorSecretBaseline,
+} from './useConnectorResourceCrud';
 
 export interface ConnectorResourceItem {
   id: string;
@@ -35,6 +39,7 @@ interface ConnectorFieldRenderProps<TForm> {
   value: TForm;
   onChange: (next: TForm) => void;
   fieldErrors: ConnectorFieldErrors;
+  baselineSecrets?: ConnectorSecretBaseline | null;
   onCreateSecret: () => void;
   onCreateSshTunnelSecret?: () => void;
 }
@@ -113,10 +118,20 @@ const SSH_TUNNEL_SUMMARY_KEYS = new Set([
   'ssh_tunnel_host_key_fingerprint',
 ]);
 
+function readTlsClientSecretId(config: unknown): string | null {
+  if (config === null || typeof config !== 'object' || Array.isArray(config)) return null;
+  const value = (config as Record<string, unknown>).tls_client_secret_id;
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
 function configSummary(config: unknown): string {
   if (config === null || typeof config !== 'object') return '—';
   const record = config as Record<string, unknown>;
-  const entries = Object.entries(record).filter(([k]) => !SSH_TUNNEL_SUMMARY_KEYS.has(k));
+  const entries = Object.entries(record).filter(
+    ([k]) => !SSH_TUNNEL_SUMMARY_KEYS.has(k) && k !== 'tls_client_secret_id',
+  );
   const parts = entries.map(([k, v]) => {
     if (k === 'ca_certificate' && typeof v === 'string' && v.trim().length > 0) {
       return 'ca_certificate=PEM';
@@ -210,6 +225,7 @@ function ConnectorResourceRow<
     'Synthetic sample connectors use local fixtures and cannot run live probes.';
   const rowProbe = crud.rowProbes[item.id];
   const rowProbeError = crud.rowProbeErrors[item.id];
+  const tlsClientSecretId = readTlsClientSecretId(item.config);
 
   return (
     <InlineDisclosure
@@ -257,8 +273,20 @@ function ConnectorResourceRow<
                   <span className="font-mono">{formatSecretLabel(item.secret_id, keysById)}</span>
                 </div>
               )}
+              {tlsClientSecretId && (
+                <div className={`${item.secret_id ? 'mt-0.5' : 'mt-1'} text-xs text-slate-500`}>
+                  mTLS Secret:{' '}
+                  <span className="font-mono">
+                    {formatSecretLabel(tlsClientSecretId, keysById)}
+                  </span>
+                </div>
+              )}
               {item.ssh_tunnel_secret_id && (
-                <div className="mt-0.5 text-xs text-slate-500">
+                <div
+                  className={`${
+                    item.secret_id || tlsClientSecretId ? 'mt-0.5' : 'mt-1'
+                  } text-xs text-slate-500`}
+                >
                   SSH Tunnel Secret:{' '}
                   <span className="font-mono">
                     {formatSecretLabel(item.ssh_tunnel_secret_id, keysById)}
@@ -362,6 +390,7 @@ function ConnectorResourceRow<
                         value: crud.editForm,
                         onChange: handleEditFormChange,
                         fieldErrors: crud.editFieldErrors,
+                        baselineSecrets: crud.editBaselineSecrets,
                         onCreateSecret: () => onCreateSecret('edit'),
                         onCreateSshTunnelSecret: onCreateSshTunnelSecret
                           ? () => onCreateSshTunnelSecret('edit')
@@ -574,6 +603,7 @@ export function ConnectorResourceSection<
                         value: crud.addForm,
                         onChange: handleAddFormChange,
                         fieldErrors: crud.addFieldErrors,
+                        baselineSecrets: null,
                         onCreateSecret: () => onCreateSecret('add'),
                         onCreateSshTunnelSecret: onCreateSshTunnelSecret
                           ? () => onCreateSshTunnelSecret('add')

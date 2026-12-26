@@ -9,6 +9,7 @@ import {
   Copy,
   Info,
   Loader2,
+  Lock,
   ShieldCheck,
   X,
 } from 'lucide-react';
@@ -45,6 +46,7 @@ import {
 } from '../lib/storageUri';
 import { useCopyFeedback } from '../lib/useCopyFeedback';
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
+import type { ConnectorSecretBaseline } from './useConnectorResourceCrud';
 
 const SOURCE_KINDS = [
   { value: 'mssql-bak', label: 'SQL Server backup (.bak)' },
@@ -994,6 +996,69 @@ export function creatableConnectorSecretPurposes(
     : ['connection_credential'];
 }
 
+function retainsBaselineSecret(baseline: string | undefined, current: string | undefined): boolean {
+  const trimmedBaseline = baseline?.trim() ?? '';
+  return trimmedBaseline !== '' && (current?.trim() ?? '') === trimmedBaseline;
+}
+
+function computeConnectorSecretLocks(opts: {
+  mode: 'add' | 'edit';
+  canManageKeys: boolean;
+  baselineSecrets?: ConnectorSecretBaseline | null;
+  secretId: string;
+  sshTunnelSecretId?: string;
+  tlsClientSecretId?: string;
+}): { isTargetLocked: boolean; isBastionLocked: boolean } {
+  if (opts.mode !== 'edit' || opts.canManageKeys || !opts.baselineSecrets) {
+    return { isTargetLocked: false, isBastionLocked: false };
+  }
+  const retainsPrimary = retainsBaselineSecret(opts.baselineSecrets.secretId, opts.secretId);
+  const retainsTls = retainsBaselineSecret(
+    opts.baselineSecrets.tlsClientSecretId,
+    opts.tlsClientSecretId,
+  );
+  const retainsSsh = retainsBaselineSecret(
+    opts.baselineSecrets.sshTunnelSecretId,
+    opts.sshTunnelSecretId,
+  );
+  return {
+    isTargetLocked: retainsPrimary || retainsTls || retainsSsh,
+    isBastionLocked: retainsSsh,
+  };
+}
+
+const LOCKED_INPUT_CLASS = 'pr-8 bg-slate-100 text-slate-500 cursor-not-allowed';
+const LOCKED_SELECT_CLASS = 'appearance-none pr-8 bg-slate-100 text-slate-500 cursor-not-allowed';
+
+function LockedFieldControl({ locked, children }: { locked: boolean; children: ReactNode }) {
+  return (
+    <div className="relative mt-1">
+      {children}
+      {locked && (
+        <Lock
+          className="pointer-events-none absolute right-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500"
+          aria-hidden="true"
+        />
+      )}
+    </div>
+  );
+}
+
+function SecretTargetLockNotice() {
+  return (
+    <div
+      role="status"
+      className="flex items-start gap-2.5 rounded-lg border border-amber-300/80 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-950"
+    >
+      <Lock className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
+      <p className="leading-relaxed">
+        Target, TLS, and bastion settings are locked while existing secrets are attached. Ask an
+        Admin to update them, or select a different secret below to unlock.
+      </p>
+    </div>
+  );
+}
+
 function SecretKeyField({
   id,
   value,
@@ -1103,7 +1168,7 @@ function SecretKeyField({
               title={
                 canManageKeys
                   ? 'Create a new envelope-encrypted secret'
-                  : 'Creating secrets requires keys:manage (Admin role)'
+                  : 'Ask an Admin to create a new secret'
               }
               className="shrink-0 rounded-md px-3 py-1.5 text-xs font-semibold whitespace-nowrap disabled:cursor-not-allowed"
             >
@@ -1176,6 +1241,7 @@ function SshTunnelSection({
   value,
   onChange,
   fieldErrors = {},
+  isBastionLocked = false,
   canReadKeys,
   canManageKeys,
   keys,
@@ -1186,6 +1252,7 @@ function SshTunnelSection({
   value: SshTunnelFormFields;
   onChange: (patch: Partial<SshTunnelFormFields>) => void;
   fieldErrors?: Partial<Record<SshTunnelFieldKey, string>>;
+  isBastionLocked?: boolean;
   canReadKeys: boolean;
   canManageKeys: boolean;
   keys: readonly SecretRef[];
@@ -1223,18 +1290,23 @@ function SshTunnelSection({
 
       <FormField id={`${idPrefix}-ssh-tunnel-method`} label="SSH Tunnel Method">
         {(controlProps) => (
-          <Select
-            {...controlProps}
-            value={value.sshTunnelMethod}
-            onChange={(e) => onChange({ sshTunnelMethod: parseSshTunnelMethod(e.target.value) })}
-            className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm"
-          >
-            {SSH_TUNNEL_METHODS.map((method) => (
-              <option key={method.value} value={method.value}>
-                {method.label}
-              </option>
-            ))}
-          </Select>
+          <LockedFieldControl locked={isBastionLocked}>
+            <Select
+              {...controlProps}
+              disabled={isBastionLocked}
+              value={value.sshTunnelMethod}
+              onChange={(e) => onChange({ sshTunnelMethod: parseSshTunnelMethod(e.target.value) })}
+              className={`w-full rounded-md px-2.5 py-1.5 text-sm ${
+                isBastionLocked ? LOCKED_SELECT_CLASS : ''
+              }`}
+            >
+              {SSH_TUNNEL_METHODS.map((method) => (
+                <option key={method.value} value={method.value}>
+                  {method.label}
+                </option>
+              ))}
+            </Select>
+          </LockedFieldControl>
         )}
       </FormField>
 
@@ -1247,15 +1319,20 @@ function SshTunnelSection({
               error={fieldErrors.sshTunnelHost}
             >
               {(controlProps) => (
-                <TextInput
-                  {...controlProps}
-                  type="text"
-                  required
-                  value={value.sshTunnelHost}
-                  onChange={(e) => onChange({ sshTunnelHost: e.target.value })}
-                  placeholder="bastion.prod.example.com"
-                  className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
-                />
+                <LockedFieldControl locked={isBastionLocked}>
+                  <TextInput
+                    {...controlProps}
+                    type="text"
+                    required
+                    disabled={isBastionLocked}
+                    value={value.sshTunnelHost}
+                    onChange={(e) => onChange({ sshTunnelHost: e.target.value })}
+                    placeholder="bastion.prod.example.com"
+                    className={`w-full rounded-md px-2.5 py-1.5 text-sm font-mono ${
+                      isBastionLocked ? LOCKED_INPUT_CLASS : ''
+                    }`}
+                  />
+                </LockedFieldControl>
               )}
             </FormField>
             <FormField
@@ -1264,15 +1341,20 @@ function SshTunnelSection({
               error={fieldErrors.sshTunnelPort}
             >
               {(controlProps) => (
-                <TextInput
-                  {...controlProps}
-                  type="text"
-                  inputMode="numeric"
-                  value={value.sshTunnelPort}
-                  onChange={(e) => onChange({ sshTunnelPort: e.target.value })}
-                  placeholder="22"
-                  className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
-                />
+                <LockedFieldControl locked={isBastionLocked}>
+                  <TextInput
+                    {...controlProps}
+                    type="text"
+                    inputMode="numeric"
+                    disabled={isBastionLocked}
+                    value={value.sshTunnelPort}
+                    onChange={(e) => onChange({ sshTunnelPort: e.target.value })}
+                    placeholder="22"
+                    className={`w-full rounded-md px-2.5 py-1.5 text-sm font-mono ${
+                      isBastionLocked ? LOCKED_INPUT_CLASS : ''
+                    }`}
+                  />
+                </LockedFieldControl>
               )}
             </FormField>
             <FormField
@@ -1281,15 +1363,20 @@ function SshTunnelSection({
               error={fieldErrors.sshTunnelUser}
             >
               {(controlProps) => (
-                <TextInput
-                  {...controlProps}
-                  type="text"
-                  required
-                  value={value.sshTunnelUser}
-                  onChange={(e) => onChange({ sshTunnelUser: e.target.value })}
-                  placeholder="unbak-tunnel"
-                  className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
-                />
+                <LockedFieldControl locked={isBastionLocked}>
+                  <TextInput
+                    {...controlProps}
+                    type="text"
+                    required
+                    disabled={isBastionLocked}
+                    value={value.sshTunnelUser}
+                    onChange={(e) => onChange({ sshTunnelUser: e.target.value })}
+                    placeholder="unbak-tunnel"
+                    className={`w-full rounded-md px-2.5 py-1.5 text-sm font-mono ${
+                      isBastionLocked ? LOCKED_INPUT_CLASS : ''
+                    }`}
+                  />
+                </LockedFieldControl>
               )}
             </FormField>
           </div>
@@ -1302,15 +1389,20 @@ function SshTunnelSection({
               extraDescribedBy={fingerprintHelperId}
             >
               {(controlProps) => (
-                <TextInput
-                  {...controlProps}
-                  type="text"
-                  required
-                  value={value.sshTunnelHostKeyFingerprint}
-                  onChange={(e) => onChange({ sshTunnelHostKeyFingerprint: e.target.value })}
-                  placeholder="SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU"
-                  className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
-                />
+                <LockedFieldControl locked={isBastionLocked}>
+                  <TextInput
+                    {...controlProps}
+                    type="text"
+                    required
+                    disabled={isBastionLocked}
+                    value={value.sshTunnelHostKeyFingerprint}
+                    onChange={(e) => onChange({ sshTunnelHostKeyFingerprint: e.target.value })}
+                    placeholder="SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU"
+                    className={`w-full rounded-md px-2.5 py-1.5 text-sm font-mono ${
+                      isBastionLocked ? LOCKED_INPUT_CLASS : ''
+                    }`}
+                  />
+                </LockedFieldControl>
               )}
             </FormField>
             <div
@@ -1634,7 +1726,7 @@ function PostgresTlsPanel({
                       title={
                         canManageKeys
                           ? 'Create a new envelope-encrypted mTLS client certificate secret'
-                          : 'Creating secrets requires keys:manage (Admin role)'
+                          : 'Ask an Admin to create a new mTLS secret'
                       }
                       className="shrink-0 rounded-md px-3 py-1.5 text-xs font-semibold whitespace-nowrap disabled:cursor-not-allowed"
                     >
@@ -1698,6 +1790,7 @@ function ConnectorTailFields(props: {
   idPrefix: string;
   targetKind: 'connection' | 'sink';
   showSshTunnel: boolean;
+  isBastionLocked?: boolean;
   advancedJsonPlaceholder: string;
   value: SshTunnelFormFields & { kind: string; advancedJson: string; secretId: string };
   onPatch: (
@@ -1716,6 +1809,7 @@ function ConnectorTailFields(props: {
     idPrefix,
     targetKind,
     showSshTunnel,
+    isBastionLocked = false,
     advancedJsonPlaceholder,
     value,
     onPatch,
@@ -1734,6 +1828,7 @@ function ConnectorTailFields(props: {
           value={value}
           onChange={onPatch}
           fieldErrors={fieldErrors}
+          isBastionLocked={isBastionLocked}
           onCreateSshTunnelSecret={onCreateSshTunnelSecret}
         />
       )}
@@ -1762,10 +1857,12 @@ function UrlAliasConflictNotice({
   conflict,
   onSelectValue,
   returnFocusRef,
+  disabled = false,
 }: {
   conflict: UrlAliasConflict;
   onSelectValue: (nextValue: string) => void;
   returnFocusRef?: RefObject<HTMLElement | null>;
+  disabled?: boolean;
 }) {
   const armFocusRestore = useDismissFocusRestore({
     returnFocusRef,
@@ -1773,6 +1870,7 @@ function UrlAliasConflictNotice({
   });
 
   const handleSelectValue = (nextValue: string) => {
+    if (disabled) return;
     armFocusRestore();
     onSelectValue(nextValue);
   };
@@ -1793,15 +1891,17 @@ function UrlAliasConflictNotice({
       <div className="flex flex-wrap gap-1.5 pl-5">
         <button
           type="button"
+          disabled={disabled}
           onClick={() => handleSelectValue(conflict.canonicalValue)}
-          className="rounded border border-amber-400/80 bg-white px-2 py-0.5 font-mono text-[11px] text-amber-950 hover:bg-amber-100 transition-colors"
+          className="rounded border border-amber-400/80 bg-white px-2 py-0.5 font-mono text-[11px] text-amber-950 hover:bg-amber-100 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
         >
           Use {conflict.canonicalKey}: {conflict.canonicalValue}
         </button>
         <button
           type="button"
+          disabled={disabled}
           onClick={() => handleSelectValue(conflict.aliasValue)}
-          className="rounded border border-amber-400/80 bg-white px-2 py-0.5 font-mono text-[11px] text-amber-950 hover:bg-amber-100 transition-colors"
+          className="rounded border border-amber-400/80 bg-white px-2 py-0.5 font-mono text-[11px] text-amber-950 hover:bg-amber-100 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
         >
           Use {conflict.aliasKey}: {conflict.aliasValue}
         </button>
@@ -1811,6 +1911,8 @@ function UrlAliasConflictNotice({
 }
 
 export function ConnectionStructuredFields({
+  mode = 'add',
+  baselineSecrets,
   idPrefix,
   value,
   onChange,
@@ -1818,6 +1920,8 @@ export function ConnectionStructuredFields({
   onCreateTlsSecret,
   ...tailKeyProps
 }: {
+  mode?: 'add' | 'edit';
+  baselineSecrets?: ConnectorSecretBaseline | null;
   idPrefix: string;
   value: ConnectionFormState;
   onChange: (next: ConnectionFormState) => void;
@@ -1832,9 +1936,17 @@ export function ConnectionStructuredFields({
 }) {
   const endpointUrlInputRef = useRef<HTMLInputElement>(null);
   const [clearedSecretNotice, setClearedSecretNotice] = useState<string | null>(null);
+  const { isTargetLocked, isBastionLocked } = computeConnectorSecretLocks({
+    mode,
+    canManageKeys: tailKeyProps.canManageKeys,
+    baselineSecrets,
+    secretId: value.secretId,
+    sshTunnelSecretId: value.sshTunnelSecretId,
+    tlsClientSecretId: value.tlsClientSecretId,
+  });
 
   const handleKindChange = (nextKind: string) => {
-    if (nextKind === value.kind) return;
+    if (isTargetLocked || nextKind === value.kind) return;
     const nextForm = emptyConnectionForm(nextKind);
     nextForm.name = value.name;
     const selectedKey =
@@ -1857,6 +1969,7 @@ export function ConnectionStructuredFields({
 
   return (
     <div className="space-y-3">
+      {isTargetLocked && <SecretTargetLockNotice />}
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
         <FormField id={`${idPrefix}-name`} label="Connection Name" error={fieldErrors.name}>
           {(controlProps) => (
@@ -1873,18 +1986,23 @@ export function ConnectionStructuredFields({
         </FormField>
         <FormField id={`${idPrefix}-kind`} label="Source Kind">
           {(controlProps) => (
-            <Select
-              {...controlProps}
-              value={value.kind}
-              onChange={(e) => handleKindChange(e.target.value)}
-              className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm"
-            >
-              {SOURCE_KINDS.map((k) => (
-                <option key={k.value} value={k.value}>
-                  {k.label}
-                </option>
-              ))}
-            </Select>
+            <LockedFieldControl locked={isTargetLocked}>
+              <Select
+                {...controlProps}
+                disabled={isTargetLocked}
+                value={value.kind}
+                onChange={(e) => handleKindChange(e.target.value)}
+                className={`w-full rounded-md px-2.5 py-1.5 text-sm ${
+                  isTargetLocked ? LOCKED_SELECT_CLASS : ''
+                }`}
+              >
+                {SOURCE_KINDS.map((k) => (
+                  <option key={k.value} value={k.value}>
+                    {k.label}
+                  </option>
+                ))}
+              </Select>
+            </LockedFieldControl>
           )}
         </FormField>
       </div>
@@ -1909,26 +2027,31 @@ export function ConnectionStructuredFields({
                   }
                 >
                   {(controlProps) => (
-                    <TextInput
-                      {...controlProps}
-                      type="text"
-                      required
-                      value={value.uri}
-                      onChange={(e) => {
-                        const nextUri = e.target.value;
-                        onChange({
-                          ...value,
-                          uri: nextUri,
-                          accountName: nextAccountNameForUriChange(
-                            value.uri,
-                            nextUri,
-                            value.accountName,
-                          ),
-                        });
-                      }}
-                      placeholder="sample.bak or file:///var/lib/unbak/backups/sample.bak"
-                      className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
-                    />
+                    <LockedFieldControl locked={isTargetLocked}>
+                      <TextInput
+                        {...controlProps}
+                        type="text"
+                        required
+                        disabled={isTargetLocked}
+                        value={value.uri}
+                        onChange={(e) => {
+                          const nextUri = e.target.value;
+                          onChange({
+                            ...value,
+                            uri: nextUri,
+                            accountName: nextAccountNameForUriChange(
+                              value.uri,
+                              nextUri,
+                              value.accountName,
+                            ),
+                          });
+                        }}
+                        placeholder="sample.bak or file:///var/lib/unbak/backups/sample.bak"
+                        className={`w-full rounded-md px-2.5 py-1.5 text-sm font-mono ${
+                          isTargetLocked ? LOCKED_INPUT_CLASS : ''
+                        }`}
+                      />
+                    </LockedFieldControl>
                   )}
                 </FormField>
                 {azureUri.account && (
@@ -1947,15 +2070,20 @@ export function ConnectionStructuredFields({
                   hint="Optional when embedded in abfss:// URI; required for az:// without a custom endpoint."
                 >
                   {(controlProps) => (
-                    <TextInput
-                      {...controlProps}
-                      type="text"
-                      required={!value.endpointUrl.trim() && !azureUri.account}
-                      value={value.accountName}
-                      onChange={(e) => onChange({ ...value, accountName: e.target.value })}
-                      placeholder={azureUri.account ?? 'prodstorage01'}
-                      className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
-                    />
+                    <LockedFieldControl locked={isTargetLocked}>
+                      <TextInput
+                        {...controlProps}
+                        type="text"
+                        required={!value.endpointUrl.trim() && !azureUri.account}
+                        disabled={isTargetLocked}
+                        value={value.accountName}
+                        onChange={(e) => onChange({ ...value, accountName: e.target.value })}
+                        placeholder={azureUri.account ?? 'prodstorage01'}
+                        className={`w-full rounded-md px-2.5 py-1.5 text-sm font-mono ${
+                          isTargetLocked ? LOCKED_INPUT_CLASS : ''
+                        }`}
+                      />
+                    </LockedFieldControl>
                   )}
                 </FormField>
               )}
@@ -1982,6 +2110,7 @@ export function ConnectionStructuredFields({
                   <UrlAliasConflictNotice
                     conflict={value.aliasConflicts.endpointUrl}
                     returnFocusRef={endpointUrlInputRef}
+                    disabled={isTargetLocked}
                     onSelectValue={(endpointUrl) =>
                       onChange({
                         ...value,
@@ -1997,23 +2126,30 @@ export function ConnectionStructuredFields({
                   error={fieldErrors.endpointUrl}
                 >
                   {(controlProps) => (
-                    <TextInput
-                      {...controlProps}
-                      ref={endpointUrlInputRef}
-                      type="text"
-                      value={value.endpointUrl}
-                      onChange={(e) =>
-                        onChange({
-                          ...value,
-                          endpointUrl: e.target.value,
-                          aliasConflicts: clearAliasConflict(value.aliasConflicts, 'endpointUrl'),
-                        })
-                      }
-                      placeholder={
-                        azureUri.isAzure ? azureEndpointPlaceholder : 'https://s3.synthetic.example'
-                      }
-                      className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
-                    />
+                    <LockedFieldControl locked={isTargetLocked}>
+                      <TextInput
+                        {...controlProps}
+                        ref={endpointUrlInputRef}
+                        type="text"
+                        disabled={isTargetLocked}
+                        value={value.endpointUrl}
+                        onChange={(e) =>
+                          onChange({
+                            ...value,
+                            endpointUrl: e.target.value,
+                            aliasConflicts: clearAliasConflict(value.aliasConflicts, 'endpointUrl'),
+                          })
+                        }
+                        placeholder={
+                          azureUri.isAzure
+                            ? azureEndpointPlaceholder
+                            : 'https://s3.synthetic.example'
+                        }
+                        className={`w-full rounded-md px-2.5 py-1.5 text-sm font-mono ${
+                          isTargetLocked ? LOCKED_INPUT_CLASS : ''
+                        }`}
+                      />
+                    </LockedFieldControl>
                   )}
                 </FormField>
               </div>
@@ -2037,14 +2173,19 @@ export function ConnectionStructuredFields({
               ) : (
                 <FormField id={`${idPrefix}-region`} label="Region (optional)">
                   {(controlProps) => (
-                    <TextInput
-                      {...controlProps}
-                      type="text"
-                      value={value.region}
-                      onChange={(e) => onChange({ ...value, region: e.target.value })}
-                      placeholder="us-east-1"
-                      className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
-                    />
+                    <LockedFieldControl locked={isTargetLocked}>
+                      <TextInput
+                        {...controlProps}
+                        type="text"
+                        disabled={isTargetLocked}
+                        value={value.region}
+                        onChange={(e) => onChange({ ...value, region: e.target.value })}
+                        placeholder="us-east-1"
+                        className={`w-full rounded-md px-2.5 py-1.5 text-sm font-mono ${
+                          isTargetLocked ? LOCKED_INPUT_CLASS : ''
+                        }`}
+                      />
+                    </LockedFieldControl>
                   )}
                 </FormField>
               )}
@@ -2055,28 +2196,38 @@ export function ConnectionStructuredFields({
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <FormField id={`${idPrefix}-host`} label="Host" error={fieldErrors.host}>
             {(controlProps) => (
-              <TextInput
-                {...controlProps}
-                type="text"
-                required
-                value={value.host}
-                onChange={(e) => onChange({ ...value, host: e.target.value })}
-                placeholder="pg.synthetic.example"
-                className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
-              />
+              <LockedFieldControl locked={isTargetLocked}>
+                <TextInput
+                  {...controlProps}
+                  type="text"
+                  required
+                  disabled={isTargetLocked}
+                  value={value.host}
+                  onChange={(e) => onChange({ ...value, host: e.target.value })}
+                  placeholder="pg.synthetic.example"
+                  className={`w-full rounded-md px-2.5 py-1.5 text-sm font-mono ${
+                    isTargetLocked ? LOCKED_INPUT_CLASS : ''
+                  }`}
+                />
+              </LockedFieldControl>
             )}
           </FormField>
           <FormField id={`${idPrefix}-port`} label="Port" error={fieldErrors.port}>
             {(controlProps) => (
-              <TextInput
-                {...controlProps}
-                type="text"
-                inputMode="numeric"
-                value={value.port}
-                onChange={(e) => onChange({ ...value, port: e.target.value })}
-                placeholder="5432"
-                className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
-              />
+              <LockedFieldControl locked={isTargetLocked}>
+                <TextInput
+                  {...controlProps}
+                  type="text"
+                  inputMode="numeric"
+                  disabled={isTargetLocked}
+                  value={value.port}
+                  onChange={(e) => onChange({ ...value, port: e.target.value })}
+                  placeholder="5432"
+                  className={`w-full rounded-md px-2.5 py-1.5 text-sm font-mono ${
+                    isTargetLocked ? LOCKED_INPUT_CLASS : ''
+                  }`}
+                />
+              </LockedFieldControl>
             )}
           </FormField>
           <FormField id={`${idPrefix}-database`} label="Database" error={fieldErrors.database}>
@@ -2095,18 +2246,23 @@ export function ConnectionStructuredFields({
           <div data-guide-section="tls">
             <FormField id={`${idPrefix}-sslmode`} label="SSL Mode">
               {(controlProps) => (
-                <Select
-                  {...controlProps}
-                  value={value.sslMode}
-                  onChange={(e) => onChange({ ...value, sslMode: e.target.value })}
-                  className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
-                >
-                  {PG_SSL_MODES.map((mode) => (
-                    <option key={mode} value={mode}>
-                      {mode}
-                    </option>
-                  ))}
-                </Select>
+                <LockedFieldControl locked={isTargetLocked}>
+                  <Select
+                    {...controlProps}
+                    disabled={isTargetLocked}
+                    value={value.sslMode}
+                    onChange={(e) => onChange({ ...value, sslMode: e.target.value })}
+                    className={`w-full rounded-md px-2.5 py-1.5 text-sm font-mono ${
+                      isTargetLocked ? LOCKED_SELECT_CLASS : ''
+                    }`}
+                  >
+                    {PG_SSL_MODES.map((sslModeOption) => (
+                      <option key={sslModeOption} value={sslModeOption}>
+                        {sslModeOption}
+                      </option>
+                    ))}
+                  </Select>
+                </LockedFieldControl>
               )}
             </FormField>
           </div>
@@ -2168,6 +2324,7 @@ export function ConnectionStructuredFields({
         idPrefix={idPrefix}
         targetKind="connection"
         showSshTunnel={value.kind === 'postgres'}
+        isBastionLocked={isBastionLocked}
         advancedJsonPlaceholder='{"connect_timeout_secs": 15}'
         value={value}
         onPatch={(patch) => {
@@ -2184,12 +2341,16 @@ export function ConnectionStructuredFields({
 }
 
 export function SinkStructuredFields({
+  mode = 'add',
+  baselineSecrets,
   idPrefix,
   value,
   onChange,
   fieldErrors = {},
   ...tailKeyProps
 }: {
+  mode?: 'add' | 'edit';
+  baselineSecrets?: ConnectorSecretBaseline | null;
   idPrefix: string;
   value: SinkFormState;
   onChange: (next: SinkFormState) => void;
@@ -2205,9 +2366,16 @@ export function SinkStructuredFields({
   const icebergCatalogUriInputRef = useRef<HTMLInputElement>(null);
   const icebergEndpointUrlInputRef = useRef<HTMLInputElement>(null);
   const [clearedSecretNotice, setClearedSecretNotice] = useState<string | null>(null);
+  const { isTargetLocked, isBastionLocked } = computeConnectorSecretLocks({
+    mode,
+    canManageKeys: tailKeyProps.canManageKeys,
+    baselineSecrets,
+    secretId: value.secretId,
+    sshTunnelSecretId: value.sshTunnelSecretId,
+  });
 
   const handleKindChange = (nextKind: string) => {
-    if (nextKind === value.kind) return;
+    if (isTargetLocked || nextKind === value.kind) return;
     const nextForm = emptySinkForm(nextKind);
     nextForm.name = value.name;
     const selectedKey =
@@ -2230,6 +2398,7 @@ export function SinkStructuredFields({
 
   return (
     <div className="space-y-3">
+      {isTargetLocked && <SecretTargetLockNotice />}
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
         <FormField id={`${idPrefix}-name`} label="Sink Name" error={fieldErrors.name}>
           {(controlProps) => (
@@ -2246,18 +2415,23 @@ export function SinkStructuredFields({
         </FormField>
         <FormField id={`${idPrefix}-kind`} label="Sink Engine">
           {(controlProps) => (
-            <Select
-              {...controlProps}
-              value={value.kind}
-              onChange={(e) => handleKindChange(e.target.value)}
-              className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm"
-            >
-              {SINK_KINDS.map((k) => (
-                <option key={k.value} value={k.value}>
-                  {k.label}
-                </option>
-              ))}
-            </Select>
+            <LockedFieldControl locked={isTargetLocked}>
+              <Select
+                {...controlProps}
+                disabled={isTargetLocked}
+                value={value.kind}
+                onChange={(e) => handleKindChange(e.target.value)}
+                className={`w-full rounded-md px-2.5 py-1.5 text-sm ${
+                  isTargetLocked ? LOCKED_SELECT_CLASS : ''
+                }`}
+              >
+                {SINK_KINDS.map((k) => (
+                  <option key={k.value} value={k.value}>
+                    {k.label}
+                  </option>
+                ))}
+              </Select>
+            </LockedFieldControl>
           )}
         </FormField>
       </div>
@@ -2269,6 +2443,7 @@ export function SinkStructuredFields({
               <UrlAliasConflictNotice
                 conflict={value.aliasConflicts.endpoint}
                 returnFocusRef={clickhouseEndpointInputRef}
+                disabled={isTargetLocked}
                 onSelectValue={(endpoint) =>
                   onChange({
                     ...value,
@@ -2284,22 +2459,27 @@ export function SinkStructuredFields({
               error={fieldErrors.endpoint}
             >
               {(controlProps) => (
-                <TextInput
-                  {...controlProps}
-                  ref={clickhouseEndpointInputRef}
-                  type="text"
-                  required
-                  value={value.endpoint}
-                  onChange={(e) =>
-                    onChange({
-                      ...value,
-                      endpoint: e.target.value,
-                      aliasConflicts: clearAliasConflict(value.aliasConflicts, 'endpoint'),
-                    })
-                  }
-                  placeholder="http://clickhouse.synthetic.example:8123"
-                  className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
-                />
+                <LockedFieldControl locked={isTargetLocked}>
+                  <TextInput
+                    {...controlProps}
+                    ref={clickhouseEndpointInputRef}
+                    type="text"
+                    required
+                    disabled={isTargetLocked}
+                    value={value.endpoint}
+                    onChange={(e) =>
+                      onChange({
+                        ...value,
+                        endpoint: e.target.value,
+                        aliasConflicts: clearAliasConflict(value.aliasConflicts, 'endpoint'),
+                      })
+                    }
+                    placeholder="http://clickhouse.synthetic.example:8123"
+                    className={`w-full rounded-md px-2.5 py-1.5 text-sm font-mono ${
+                      isTargetLocked ? LOCKED_INPUT_CLASS : ''
+                    }`}
+                  />
+                </LockedFieldControl>
               )}
             </FormField>
           </div>
@@ -2333,26 +2513,31 @@ export function SinkStructuredFields({
                   error={fieldErrors.objectStoreUrl}
                 >
                   {(controlProps) => (
-                    <TextInput
-                      {...controlProps}
-                      type="text"
-                      required
-                      value={value.objectStoreUrl}
-                      onChange={(e) => {
-                        const nextUrl = e.target.value;
-                        onChange({
-                          ...value,
-                          objectStoreUrl: nextUrl,
-                          accountName: nextAccountNameForUriChange(
-                            value.objectStoreUrl,
-                            nextUrl,
-                            value.accountName,
-                          ),
-                        });
-                      }}
-                      placeholder="s3://synthetic-warehouse/iceberg/"
-                      className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
-                    />
+                    <LockedFieldControl locked={isTargetLocked}>
+                      <TextInput
+                        {...controlProps}
+                        type="text"
+                        required
+                        disabled={isTargetLocked}
+                        value={value.objectStoreUrl}
+                        onChange={(e) => {
+                          const nextUrl = e.target.value;
+                          onChange({
+                            ...value,
+                            objectStoreUrl: nextUrl,
+                            accountName: nextAccountNameForUriChange(
+                              value.objectStoreUrl,
+                              nextUrl,
+                              value.accountName,
+                            ),
+                          });
+                        }}
+                        placeholder="s3://synthetic-warehouse/iceberg/"
+                        className={`w-full rounded-md px-2.5 py-1.5 text-sm font-mono ${
+                          isTargetLocked ? LOCKED_INPUT_CLASS : ''
+                        }`}
+                      />
+                    </LockedFieldControl>
                   )}
                 </FormField>
                 {azureUri.account && (
@@ -2385,6 +2570,7 @@ export function SinkStructuredFields({
                   <UrlAliasConflictNotice
                     conflict={value.aliasConflicts.catalogUri}
                     returnFocusRef={icebergCatalogUriInputRef}
+                    disabled={isTargetLocked}
                     onSelectValue={(catalogUri) =>
                       onChange({
                         ...value,
@@ -2400,21 +2586,26 @@ export function SinkStructuredFields({
                   error={fieldErrors.catalogUri}
                 >
                   {(controlProps) => (
-                    <TextInput
-                      {...controlProps}
-                      ref={icebergCatalogUriInputRef}
-                      type="text"
-                      value={value.catalogUri}
-                      onChange={(e) =>
-                        onChange({
-                          ...value,
-                          catalogUri: e.target.value,
-                          aliasConflicts: clearAliasConflict(value.aliasConflicts, 'catalogUri'),
-                        })
-                      }
-                      placeholder="https://catalog.synthetic.example"
-                      className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
-                    />
+                    <LockedFieldControl locked={isTargetLocked}>
+                      <TextInput
+                        {...controlProps}
+                        ref={icebergCatalogUriInputRef}
+                        type="text"
+                        disabled={isTargetLocked}
+                        value={value.catalogUri}
+                        onChange={(e) =>
+                          onChange({
+                            ...value,
+                            catalogUri: e.target.value,
+                            aliasConflicts: clearAliasConflict(value.aliasConflicts, 'catalogUri'),
+                          })
+                        }
+                        placeholder="https://catalog.synthetic.example"
+                        className={`w-full rounded-md px-2.5 py-1.5 text-sm font-mono ${
+                          isTargetLocked ? LOCKED_INPUT_CLASS : ''
+                        }`}
+                      />
+                    </LockedFieldControl>
                   )}
                 </FormField>
               </div>
@@ -2426,15 +2617,20 @@ export function SinkStructuredFields({
                   hint="Optional when embedded in abfss:// URI; required for az:// without a custom endpoint."
                 >
                   {(controlProps) => (
-                    <TextInput
-                      {...controlProps}
-                      type="text"
-                      required={!value.endpointUrl.trim() && !azureUri.account}
-                      value={value.accountName}
-                      onChange={(e) => onChange({ ...value, accountName: e.target.value })}
-                      placeholder={azureUri.account ?? 'prodstorage01'}
-                      className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
-                    />
+                    <LockedFieldControl locked={isTargetLocked}>
+                      <TextInput
+                        {...controlProps}
+                        type="text"
+                        required={!value.endpointUrl.trim() && !azureUri.account}
+                        disabled={isTargetLocked}
+                        value={value.accountName}
+                        onChange={(e) => onChange({ ...value, accountName: e.target.value })}
+                        placeholder={azureUri.account ?? 'prodstorage01'}
+                        className={`w-full rounded-md px-2.5 py-1.5 text-sm font-mono ${
+                          isTargetLocked ? LOCKED_INPUT_CLASS : ''
+                        }`}
+                      />
+                    </LockedFieldControl>
                   )}
                 </FormField>
               )}
@@ -2443,6 +2639,7 @@ export function SinkStructuredFields({
                   <UrlAliasConflictNotice
                     conflict={value.aliasConflicts.endpointUrl}
                     returnFocusRef={icebergEndpointUrlInputRef}
+                    disabled={isTargetLocked}
                     onSelectValue={(endpointUrl) =>
                       onChange({
                         ...value,
@@ -2458,37 +2655,49 @@ export function SinkStructuredFields({
                   error={fieldErrors.endpointUrl}
                 >
                   {(controlProps) => (
-                    <TextInput
-                      {...controlProps}
-                      ref={icebergEndpointUrlInputRef}
-                      type="text"
-                      value={value.endpointUrl}
-                      onChange={(e) =>
-                        onChange({
-                          ...value,
-                          endpointUrl: e.target.value,
-                          aliasConflicts: clearAliasConflict(value.aliasConflicts, 'endpointUrl'),
-                        })
-                      }
-                      placeholder={
-                        azureUri.isAzure ? azureEndpointPlaceholder : 'https://s3.synthetic.example'
-                      }
-                      className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
-                    />
+                    <LockedFieldControl locked={isTargetLocked}>
+                      <TextInput
+                        {...controlProps}
+                        ref={icebergEndpointUrlInputRef}
+                        type="text"
+                        disabled={isTargetLocked}
+                        value={value.endpointUrl}
+                        onChange={(e) =>
+                          onChange({
+                            ...value,
+                            endpointUrl: e.target.value,
+                            aliasConflicts: clearAliasConflict(value.aliasConflicts, 'endpointUrl'),
+                          })
+                        }
+                        placeholder={
+                          azureUri.isAzure
+                            ? azureEndpointPlaceholder
+                            : 'https://s3.synthetic.example'
+                        }
+                        className={`w-full rounded-md px-2.5 py-1.5 text-sm font-mono ${
+                          isTargetLocked ? LOCKED_INPUT_CLASS : ''
+                        }`}
+                      />
+                    </LockedFieldControl>
                   )}
                 </FormField>
               </div>
               {isS3 && (
                 <FormField id={`${idPrefix}-region`} label="Region (optional)">
                   {(controlProps) => (
-                    <TextInput
-                      {...controlProps}
-                      type="text"
-                      value={value.region}
-                      onChange={(e) => onChange({ ...value, region: e.target.value })}
-                      placeholder="us-east-1"
-                      className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
-                    />
+                    <LockedFieldControl locked={isTargetLocked}>
+                      <TextInput
+                        {...controlProps}
+                        type="text"
+                        disabled={isTargetLocked}
+                        value={value.region}
+                        onChange={(e) => onChange({ ...value, region: e.target.value })}
+                        placeholder="us-east-1"
+                        className={`w-full rounded-md px-2.5 py-1.5 text-sm font-mono ${
+                          isTargetLocked ? LOCKED_INPUT_CLASS : ''
+                        }`}
+                      />
+                    </LockedFieldControl>
                   )}
                 </FormField>
               )}
@@ -2502,6 +2711,7 @@ export function SinkStructuredFields({
         idPrefix={idPrefix}
         targetKind="sink"
         showSshTunnel={value.kind === 'clickhouse'}
+        isBastionLocked={isBastionLocked}
         advancedJsonPlaceholder='{"retries": 3}'
         value={value}
         onPatch={(patch) => {

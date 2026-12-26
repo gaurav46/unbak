@@ -25,6 +25,12 @@ interface ConnectorAsyncMutationLike<TData, TVariables> extends ConnectorMutatio
 
 export type ConnectorFieldErrors = Partial<Record<string, string>>;
 
+export interface ConnectorSecretBaseline {
+  secretId: string;
+  sshTunnelSecretId?: string;
+  tlsClientSecretId?: string;
+}
+
 type ConnectorValidationResult<TCreate, TTest, TUpdate = TCreate> =
   | {
       error?: string;
@@ -43,7 +49,7 @@ type ConnectorValidationResult<TCreate, TTest, TUpdate = TCreate> =
 
 export interface UseConnectorResourceCrudOptions<
   TItem extends { id: string },
-  TForm extends { secretId: string; sshTunnelSecretId?: string },
+  TForm extends { secretId: string; sshTunnelSecretId?: string; tlsClientSecretId?: string },
   TCreate,
   TTest,
   TUpdate = TCreate,
@@ -65,7 +71,7 @@ export interface UseConnectorResourceCrudOptions<
 
 export interface ConnectorResourceCrudState<
   TItem extends { id: string },
-  TForm extends { secretId: string; sshTunnelSecretId?: string },
+  TForm extends { secretId: string; sshTunnelSecretId?: string; tlsClientSecretId?: string },
 > {
   showForm: boolean;
   setShowForm: (open: boolean) => void;
@@ -77,6 +83,7 @@ export interface ConnectorResourceCrudState<
   addProbe: ConnectionTestResponse | null;
   editingId: string | null;
   editForm: TForm;
+  editBaselineSecrets: ConnectorSecretBaseline | null;
   isEditDirty: boolean;
   editValidationError: string | null;
   editError: string | null;
@@ -124,7 +131,7 @@ function focusInvalidControl(fullId: string) {
 
 export function useConnectorResourceCrud<
   TItem extends { id: string },
-  TForm extends { secretId: string; sshTunnelSecretId?: string },
+  TForm extends { secretId: string; sshTunnelSecretId?: string; tlsClientSecretId?: string },
   TCreate,
   TTest,
   TUpdate = TCreate,
@@ -175,6 +182,15 @@ export function useConnectorResourceCrud<
   const [editError, setEditError] = useState<string | null>(null);
   const [editFieldErrors, setEditFieldErrors] = useState<ConnectorFieldErrors>({});
   const [editProbe, setEditProbe] = useState<ConnectionTestResponse | null>(null);
+
+  const editBaselineSecrets = useMemo<ConnectorSecretBaseline | null>(() => {
+    if (editingId === null || editInitialForm === null) return null;
+    return {
+      secretId: editInitialForm.secretId,
+      sshTunnelSecretId: editInitialForm.sshTunnelSecretId,
+      tlsClientSecretId: editInitialForm.tlsClientSecretId,
+    };
+  }, [editingId, editInitialForm]);
 
   const isEditDirty = useMemo(() => {
     if (editingId === null || editInitialForm === null) return false;
@@ -614,6 +630,7 @@ export function useConnectorResourceCrud<
     addProbe,
     editingId,
     editForm,
+    editBaselineSecrets,
     isEditDirty,
     editValidationError,
     editError,

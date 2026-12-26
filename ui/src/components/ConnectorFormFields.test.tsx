@@ -2220,4 +2220,274 @@ describe('ConnectorFormFields Azure account contract and S3 Iceberg region', () 
       /failed to copy ssh-keyscan command/i,
     );
   });
+
+  it('locks protected PostgreSQL target, TLS, and bastion fields for Operator in edit mode and unlocks when secrets change', async () => {
+    const user = userEvent.setup();
+    const primarySecretId = '00000000-0000-4000-8013-000000000301';
+    const altPrimarySecretId = '00000000-0000-4000-8013-000000000302';
+    const tlsSecretId = '00000000-0000-4000-8013-000000000303';
+    const sshSecretId = '00000000-0000-4000-8013-000000000304';
+    const altSshSecretId = '00000000-0000-4000-8013-000000000305';
+    const keys = [
+      {
+        id: primarySecretId,
+        name: 'pg-prod-reader',
+        purpose: 'connection_credential',
+        kek_id: 'kek-primary-2026',
+        algorithm: 'AES-256-GCM',
+        version: 3,
+        created_by: '00000000-0000-4000-8001-000000000005',
+        created_at: '2026-11-02T09:46:00Z',
+        rotated_at: null,
+        used_by: [],
+      },
+      {
+        id: altPrimarySecretId,
+        name: 'pg-staging-reader',
+        purpose: 'connection_credential',
+        kek_id: 'kek-primary-2026',
+        algorithm: 'AES-256-GCM',
+        version: 1,
+        created_by: '00000000-0000-4000-8001-000000000005',
+        created_at: '2026-11-02T09:46:00Z',
+        rotated_at: null,
+        used_by: [],
+      },
+      {
+        id: tlsSecretId,
+        name: 'pg-client-cert',
+        purpose: 'tls_client_cert',
+        kek_id: 'kek-primary-2026',
+        algorithm: 'AES-256-GCM',
+        version: 2,
+        created_by: '00000000-0000-4000-8001-000000000005',
+        created_at: '2026-11-02T09:46:00Z',
+        rotated_at: null,
+        used_by: [],
+      },
+      {
+        id: sshSecretId,
+        name: 'bastion-ssh-key',
+        purpose: 'ssh_tunnel_credential',
+        kek_id: 'kek-primary-2026',
+        algorithm: 'AES-256-GCM',
+        version: 1,
+        created_by: '00000000-0000-4000-8001-000000000005',
+        created_at: '2026-11-02T09:46:00Z',
+        rotated_at: null,
+        used_by: [],
+      },
+      {
+        id: altSshSecretId,
+        name: 'bastion-ssh-key-alt',
+        purpose: 'ssh_tunnel_credential',
+        kek_id: 'kek-primary-2026',
+        algorithm: 'AES-256-GCM',
+        version: 1,
+        created_by: '00000000-0000-4000-8001-000000000005',
+        created_at: '2026-11-02T09:46:00Z',
+        rotated_at: null,
+        used_by: [],
+      },
+    ];
+
+    function Harness({ canManageKeys, mode }: { canManageKeys: boolean; mode: 'add' | 'edit' }) {
+      const [form, setForm] = useState<ReturnType<typeof emptyConnectionForm>>(() => ({
+        ...emptyConnectionForm('postgres'),
+        name: 'prod-clinical-pg',
+        host: 'pg.synthetic.example',
+        port: '5432',
+        database: 'clinical_prod',
+        sslMode: 'verify-full',
+        caCertificate: '-----BEGIN CERTIFICATE-----\nMAMCAQE=\n-----END CERTIFICATE-----',
+        tlsClientSecretId: tlsSecretId,
+        secretId: primarySecretId,
+        sshTunnelMethod: 'ssh_key',
+        sshTunnelHost: 'bastion.synthetic.example',
+        sshTunnelPort: '22',
+        sshTunnelUser: 'unbak-tunnel',
+        sshTunnelHostKeyFingerprint: 'SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU',
+        sshTunnelSecretId: sshSecretId,
+      }));
+      return (
+        <ConnectionStructuredFields
+          mode={mode}
+          baselineSecrets={
+            mode === 'edit'
+              ? {
+                  secretId: primarySecretId,
+                  tlsClientSecretId: tlsSecretId,
+                  sshTunnelSecretId: sshSecretId,
+                }
+              : null
+          }
+          idPrefix="pg-lock"
+          value={form}
+          onChange={setForm}
+          canReadKeys={true}
+          canManageKeys={canManageKeys}
+          keys={keys}
+          onCreateSecret={vi.fn()}
+          onCreateSshTunnelSecret={vi.fn()}
+          onCreateTlsSecret={vi.fn()}
+        />
+      );
+    }
+
+    const { rerender } = render(
+      <LiveAnnouncerProvider>
+        <Harness canManageKeys={false} mode="edit" />
+      </LiveAnnouncerProvider>,
+    );
+
+    // Plain-language lock notice is shown without raw permission codes.
+    const lockNoticeText = screen.getByText(/target, tls, and bastion settings are locked/i);
+    const lockNotice = lockNoticeText.closest('[role="status"]');
+    expect(lockNotice).not.toBeNull();
+    expect(lockNotice).toHaveTextContent(/ask an admin/i);
+    expect(lockNotice?.textContent ?? '').not.toMatch(/keys:manage/i);
+
+    // Protected target, TLS, and bastion fields are disabled.
+    expect(screen.getByLabelText('Source Kind')).toBeDisabled();
+    expect(screen.getByLabelText('Host')).toBeDisabled();
+    expect(screen.getByLabelText('Port')).toBeDisabled();
+    expect(screen.getByLabelText('SSL Mode')).toBeDisabled();
+    expect(screen.getByLabelText('SSH Tunnel Method')).toBeDisabled();
+    expect(screen.getByLabelText('Tunnel Host')).toBeDisabled();
+    expect(screen.getByLabelText('Tunnel Port')).toBeDisabled();
+    expect(screen.getByLabelText('Tunnel User')).toBeDisabled();
+    expect(screen.getByLabelText('Host Key Fingerprint')).toBeDisabled();
+
+    // Non-target fields and secret selectors remain editable.
+    expect(screen.getByLabelText('Connection Name')).toBeEnabled();
+    expect(screen.getByLabelText('Database')).toBeEnabled();
+    expect(screen.getByLabelText('CA Certificate (PEM)')).toBeEnabled();
+    expect(screen.getByLabelText('Secret Key')).toBeEnabled();
+    expect(screen.getByLabelText('TLS Client Certificate Secret')).toBeEnabled();
+    expect(screen.getByLabelText('SSH Tunnel Secret')).toBeEnabled();
+
+    // + New Secret and + New mTLS Secret tooltips use plain language without keys:manage.
+    const newSecretButtons = screen.getAllByRole('button', { name: '+ New Secret' });
+    for (const btn of newSecretButtons) {
+      expect(btn).toBeDisabled();
+      expect(btn).toHaveAttribute('title', 'Ask an Admin to create a new secret');
+    }
+    const newMtlsButton = screen.getByRole('button', { name: '+ New mTLS Secret' });
+    expect(newMtlsButton).toBeDisabled();
+    expect(newMtlsButton).toHaveAttribute('title', 'Ask an Admin to create a new mTLS secret');
+
+    // Changing SSH Tunnel Secret unlocks bastion fields while target fields remain locked by primary/mTLS secrets.
+    await user.selectOptions(screen.getByLabelText('SSH Tunnel Secret'), altSshSecretId);
+    expect(screen.getByLabelText('SSH Tunnel Method')).toBeEnabled();
+    expect(screen.getByLabelText('Tunnel Host')).toBeEnabled();
+    expect(screen.getByLabelText('Host')).toBeDisabled();
+    expect(screen.getByLabelText('SSL Mode')).toBeDisabled();
+
+    // Changing primary secret and clearing mTLS secret unlocks all target fields and hides the lock notice.
+    await user.selectOptions(screen.getByLabelText('Secret Key'), altPrimarySecretId);
+    expect(screen.getByLabelText('Host')).toBeDisabled(); // still locked by retained mTLS secret
+    await user.selectOptions(screen.getByLabelText('TLS Client Certificate Secret'), '');
+    expect(screen.getByLabelText('Source Kind')).toBeEnabled();
+    expect(screen.getByLabelText('Host')).toBeEnabled();
+    expect(screen.getByLabelText('Port')).toBeEnabled();
+    expect(screen.getByLabelText('SSL Mode')).toBeEnabled();
+    expect(
+      screen.queryByText(/target, tls, and bastion settings are locked/i),
+    ).not.toBeInTheDocument();
+
+    // Admin with keys:manage sees all fields unlocked and no lock notice even when secrets are retained.
+    rerender(
+      <LiveAnnouncerProvider>
+        <Harness canManageKeys={true} mode="edit" />
+      </LiveAnnouncerProvider>,
+    );
+    expect(screen.getByLabelText('Source Kind')).toBeEnabled();
+    expect(screen.getByLabelText('Host')).toBeEnabled();
+    expect(screen.getByLabelText('SSH Tunnel Method')).toBeEnabled();
+    expect(
+      screen.queryByText(/target, tls, and bastion settings are locked/i),
+    ).not.toBeInTheDocument();
+
+    // Add mode for Operator is completely unlocked.
+    rerender(
+      <LiveAnnouncerProvider>
+        <Harness canManageKeys={false} mode="add" />
+      </LiveAnnouncerProvider>,
+    );
+    expect(screen.getByLabelText('Source Kind')).toBeEnabled();
+    expect(screen.getByLabelText('Host')).toBeEnabled();
+    expect(screen.getByLabelText('SSH Tunnel Method')).toBeEnabled();
+    expect(
+      screen.queryByText(/target, tls, and bastion settings are locked/i),
+    ).not.toBeInTheDocument();
+  });
+
+  it('locks protected sink target fields for Operator in edit mode and unlocks on secret change', async () => {
+    const user = userEvent.setup();
+    const secretId = '00000000-0000-4000-8013-000000000401';
+    const keys = [
+      {
+        id: secretId,
+        name: 'iceberg-s3-creds',
+        purpose: 'connection_credential',
+        kek_id: 'kek-primary-2026',
+        algorithm: 'AES-256-GCM',
+        version: 1,
+        created_by: '00000000-0000-4000-8001-000000000005',
+        created_at: '2026-11-02T09:46:00Z',
+        rotated_at: null,
+        used_by: [],
+      },
+    ];
+
+    function SinkHarness() {
+      const [form, setForm] = useState<ReturnType<typeof emptySinkForm>>(() => ({
+        ...emptySinkForm('iceberg'),
+        name: 'lake-sink',
+        objectStoreUrl: 's3://synthetic-warehouse/iceberg/',
+        namespace: 'claims_lake',
+        catalogUri: 'https://catalog.synthetic.example',
+        endpointUrl: 'https://s3.synthetic.example',
+        region: 'us-east-1',
+        secretId,
+      }));
+      return (
+        <SinkStructuredFields
+          mode="edit"
+          baselineSecrets={{ secretId }}
+          idPrefix="sink-lock"
+          value={form}
+          onChange={setForm}
+          canReadKeys={true}
+          canManageKeys={false}
+          keys={keys}
+        />
+      );
+    }
+
+    render(
+      <LiveAnnouncerProvider>
+        <SinkHarness />
+      </LiveAnnouncerProvider>,
+    );
+
+    expect(
+      screen.getByText(/target, tls, and bastion settings are locked/i).closest('[role="status"]'),
+    ).not.toBeNull();
+    expect(screen.getByLabelText('Sink Engine')).toBeDisabled();
+    expect(screen.getByLabelText('Object Store URL')).toBeDisabled();
+    expect(screen.getByLabelText('Catalog URI (optional)')).toBeDisabled();
+    expect(screen.getByLabelText('Endpoint URL (optional)')).toBeDisabled();
+    expect(screen.getByLabelText('Region (optional)')).toBeDisabled();
+    expect(screen.getByLabelText('Sink Name')).toBeEnabled();
+    expect(screen.getByLabelText('Namespace')).toBeEnabled();
+
+    // Clearing the bound secret unlocks all target fields immediately.
+    await user.selectOptions(screen.getByLabelText('Secret Key'), '');
+    expect(screen.getByLabelText('Sink Engine')).toBeEnabled();
+    expect(screen.getByLabelText('Object Store URL')).toBeEnabled();
+    expect(screen.getByLabelText('Catalog URI (optional)')).toBeEnabled();
+    expect(screen.getByLabelText('Endpoint URL (optional)')).toBeEnabled();
+    expect(screen.getByLabelText('Region (optional)')).toBeEnabled();
+  });
 });
