@@ -304,9 +304,145 @@ describe('RunTimelinePanel', () => {
 
     // Expanding switches to virtualized container and renders only a slice of DOM rows
     fireEvent.click(screen.getByRole('button', { name: 'public.events' }));
-    expect(screen.getByTestId('timeline-virtual-body')).toBeInTheDocument();
+    const virtualBody = screen.getByTestId('timeline-virtual-body');
+    expect(virtualBody).toBeInTheDocument();
+    // Unified ScrollableRegion (overflow-auto) holds both time-axis header and virtualized rows
+    const scrollRegion = screen.getByRole('region', { name: 'Run stage timeline' });
+    expect(scrollRegion).toHaveClass('overflow-auto');
+    expect(scrollRegion).toContainElement(screen.getByTestId('timeline-time-axis'));
+    expect(scrollRegion).toContainElement(virtualBody);
+    expect(virtualBody).not.toHaveClass('overflow-y-auto');
+
     const renderedPartitionRows = screen.getAllByTestId(/^timeline-partition-row-/);
     expect(renderedPartitionRows.length).toBeGreaterThan(0);
     expect(renderedPartitionRows.length).toBeLessThan(60);
+    // Partition rows render at exact 36px height with 36px virtualizer step spacing
+    expect(renderedPartitionRows[0]).toHaveStyle({ height: '36px' });
+    const firstWrapper = renderedPartitionRows[0]?.parentElement;
+    const secondWrapper = renderedPartitionRows[1]?.parentElement;
+    expect(firstWrapper).toHaveStyle({ height: '36px' });
+    expect(secondWrapper).toHaveStyle({ height: '36px' });
+    const firstY = Number(firstWrapper?.style.transform.match(/translateY\((\d+)px\)/)?.[1] ?? NaN);
+    const secondY = Number(
+      secondWrapper?.style.transform.match(/translateY\((\d+)px\)/)?.[1] ?? NaN,
+    );
+    expect(secondY - firstY).toBe(36);
+  });
+
+  it('dismisses active popover on filter, zoom, table toggle, and scroll changes', () => {
+    render(<RunTimelinePanel run={buildFixtureRun()} />);
+
+    const openOrdersTooltip = () => {
+      const ordersBar = screen.getByTestId('timeline-bar-table-bar:public.orders');
+      fireEvent.focus(ordersBar);
+      expect(screen.getByTestId('timeline-tooltip')).toBeInTheDocument();
+    };
+
+    openOrdersTooltip();
+    fireEvent.click(screen.getByRole('button', { name: '2x' }));
+    expect(screen.queryByTestId('timeline-tooltip')).not.toBeInTheDocument();
+
+    openOrdersTooltip();
+    fireEvent.click(screen.getByRole('button', { name: 'Partitions' }));
+    expect(screen.queryByTestId('timeline-tooltip')).not.toBeInTheDocument();
+
+    openOrdersTooltip();
+    fireEvent.click(screen.getByRole('button', { name: 'public.orders' }));
+    expect(screen.queryByTestId('timeline-tooltip')).not.toBeInTheDocument();
+
+    openOrdersTooltip();
+    const scrollRegion = screen.getByRole('region', { name: 'Run stage timeline' });
+    fireEvent.scroll(scrollRegion);
+    expect(screen.queryByTestId('timeline-tooltip')).not.toBeInTheDocument();
+  });
+
+  it('formats raw errorKind tokens as plain language and displays post-job error_summary', () => {
+    const run = buildFixtureRun({
+      post_job_results: [
+        {
+          script_id: 's-err',
+          script_name: 'refresh_views.sql',
+          destination_kind: 'clickhouse',
+          status: 'failed',
+          on_failure: 'fail_run',
+          duration_ms: 6_000,
+          output_summary: null,
+          error_summary: 'Snapshot conflict on target table',
+          started_at: isoAt(236),
+          finished_at: isoAt(242),
+        },
+      ],
+    });
+    render(<RunTimelinePanel run={run} />);
+
+    // Attempt 1 on partition_02 has error_kind: 'transient_connection_reset'
+    const failedAttemptBar = screen.getByTestId('timeline-bar-p-ord-2-attempt-1-0');
+    fireEvent.focus(failedAttemptBar);
+    const attemptTooltip = screen.getByTestId('timeline-tooltip');
+    expect(attemptTooltip).toHaveTextContent('Transient connection reset');
+    expect(attemptTooltip).not.toHaveTextContent('transient_connection_reset');
+
+    // Failed post-job script shows actual error_summary instead of 'script_error'
+    const scriptBar = screen.getByTestId('timeline-bar-bar:post_job:s-err:0');
+    fireEvent.focus(scriptBar);
+    const scriptTooltip = screen.getByTestId('timeline-tooltip');
+    expect(scriptTooltip).toHaveTextContent('Snapshot conflict on target table');
+    expect(scriptTooltip).not.toHaveTextContent('script_error');
+  });
+
+  it('renders stopped status without pulsing bars on aborted runs and shows failed Sink Commit in Failed & Retried', () => {
+    const abortedPart = buildFixtureRun().partitions[0]!;
+    const failedRun = buildFixtureRun({
+      status: 'failed',
+      data_committed: false,
+      finished_at: isoAt(240),
+      commit_started_at: isoAt(220),
+      commit_finished_at: isoAt(240),
+      post_job_results: [],
+      partitions: [
+        {
+          ...abortedPart,
+          id: 'p-stopped',
+          partition_id: 'p_2026_03',
+          table_name: 'orders',
+          status: 'leased',
+          started_at: isoAt(10),
+          finished_at: null,
+          attempt_history: [
+            {
+              attempt: 1,
+              worker_id: 'worker-1',
+              started_at: isoAt(10),
+              finished_at: null,
+              outcome: 'running',
+              error_kind: null,
+            },
+          ],
+        },
+      ],
+      wave_order: [['public.orders']],
+    });
+
+    const { container } = render(<RunTimelinePanel run={failedRun} />);
+
+    // Zero pulsing bars on stopped/failed run
+    expect(container.querySelector('.animate-pulse')).toBeNull();
+    // public.orders is auto-expanded; verify unfinished partition row renders stopped status
+    const stoppedRow = screen.getByTestId('timeline-partition-row-p_2026_03');
+    expect(stoppedRow).toHaveTextContent('stopped');
+    expect(stoppedRow).not.toHaveTextContent('running');
+
+    // Hovering stopped attempt should not say 'in progress'
+    const stoppedBar = screen.getByTestId('timeline-bar-p-stopped-attempt-1-0');
+    fireEvent.focus(stoppedBar);
+    expect(screen.getByTestId('timeline-tooltip')).not.toHaveTextContent('in progress');
+    expect(screen.getByTestId('timeline-tooltip')).toHaveTextContent('Stopped');
+
+    // Failed Sink Commit appears under Failed & Retried with error styling
+    fireEvent.click(screen.getByRole('button', { name: /Failed & Retried/i }));
+    const commitRow = screen.getByTestId('timeline-commit-row');
+    expect(commitRow).toBeInTheDocument();
+    expect(commitRow).toHaveTextContent('failed');
+    expect(screen.getByTestId('timeline-bar-bar:commit')).toHaveClass('bg-rose-600');
   });
 });

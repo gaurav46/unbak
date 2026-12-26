@@ -6117,6 +6117,8 @@ function RunDetail({
   const [retryingPartitionId, setRetryingPartitionId] = useState<string | null>(null);
   const [retryingTableKey, setRetryingTableKey] = useState<string | null>(null);
   const [toggledTables, setToggledTables] = useState<Record<string, boolean>>({});
+  const [highlightedPartitionKey, setHighlightedPartitionKey] = useState<string | null>(null);
+  const highlightedPartitionRowRef = useRef<HTMLTableRowElement | null>(null);
   const [partitionsViewOverride, setPartitionsViewOverride] = useState<'tables' | 'flat' | null>(
     null,
   );
@@ -6151,16 +6153,38 @@ function RunDetail({
     };
   }, []);
 
+  useEffect(() => {
+    if (activeTab !== 'partitions' || !highlightedPartitionKey) return;
+    highlightedPartitionRowRef.current?.scrollIntoView?.({
+      block: 'center',
+      behavior: 'smooth',
+    });
+  }, [activeTab, highlightedPartitionKey]);
+
   const currentRunId = run?.id;
+  const handleActiveTabChange = useCallback(
+    (nextTab: 'partitions' | 'timeline' | 'logs' | 'post_job') => {
+      setActiveTab(nextTab);
+      if (nextTab !== 'partitions') {
+        setHighlightedPartitionKey(null);
+      }
+    },
+    [],
+  );
+
   const handleToggleTable = useCallback((tableKey: string, currentlyExpanded: boolean) => {
     setToggledTables((prev) => ({ ...prev, [tableKey]: !currentlyExpanded }));
   }, []);
 
-  const handleInspectPartitionFromTimeline = useCallback((tableKey: string) => {
-    setPartitionsViewOverride('tables');
-    setToggledTables((prev) => ({ ...prev, [tableKey]: true }));
-    setActiveTab('partitions');
-  }, []);
+  const handleInspectPartitionFromTimeline = useCallback(
+    (tableKey: string, partitionId: string) => {
+      setPartitionsViewOverride('tables');
+      setToggledTables((prev) => ({ ...prev, [tableKey]: true }));
+      setHighlightedPartitionKey(`${tableKey}::${partitionId}`);
+      setActiveTab('partitions');
+    },
+    [],
+  );
 
   const handleRetryTable = useCallback(
     (tableKey: string, partitionIds: string[]) => {
@@ -6645,7 +6669,7 @@ function RunDetail({
         <Tabs
           tabs={detailTabs}
           activeTab={activeTab}
-          onTabChange={setActiveTab}
+          onTabChange={handleActiveTabChange}
           ariaLabel="Run details sections"
           className="space-y-3"
           tabListClassName="flex flex-wrap items-center gap-2 border-b border-slate-200 pb-2.5"
@@ -6933,8 +6957,27 @@ function RunDetail({
                                                   runActive,
                                                   canRetryStatus,
                                                 );
+                                                const isHighlighted =
+                                                  highlightedPartitionKey ===
+                                                  `${table.tableKey}::${p.partition_id}`;
                                                 return (
-                                                  <tr key={p.id} className={display.rowClassName}>
+                                                  <tr
+                                                    key={p.id}
+                                                    ref={
+                                                      isHighlighted
+                                                        ? highlightedPartitionRowRef
+                                                        : undefined
+                                                    }
+                                                    data-partition-id={p.partition_id}
+                                                    data-highlighted={
+                                                      isHighlighted ? 'true' : undefined
+                                                    }
+                                                    className={
+                                                      isHighlighted
+                                                        ? `${display.rowClassName} bg-primary-tint/70 ring-2 ring-inset ring-primary`
+                                                        : display.rowClassName
+                                                    }
+                                                  >
                                                     <td className="px-3 py-2 whitespace-nowrap">
                                                       <div
                                                         className="font-mono font-medium text-slate-900"

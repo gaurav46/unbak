@@ -286,6 +286,142 @@ describe('buildRunTimeline', () => {
     const failedRetried = flattenTimelineRows(model, 'failed_retried', expanded);
     expect(failedRetried.map((r) => r.kind)).toEqual(['wave_header', 'table', 'partition']);
   });
+
+  it('marks unfinished partitions and post-job scripts as stopped (not running) on aborted or failed runs', () => {
+    const abortedRun = makeRun({
+      status: 'aborted',
+      data_committed: false,
+      finished_at: isoAt(90),
+      commit_started_at: null,
+      commit_finished_at: null,
+      post_job_started_at: isoAt(70),
+      partitions: [
+        makePartition({
+          id: 'p-hist',
+          partition_id: 'p_hist_running',
+          table_name: 'orders',
+          status: 'leased',
+          started_at: isoAt(10),
+          finished_at: null,
+          attempt_history: [
+            {
+              attempt: 1,
+              worker_id: 'worker-1',
+              started_at: isoAt(10),
+              finished_at: null,
+              outcome: 'running',
+              error_kind: null,
+            },
+          ],
+        }),
+        makePartition({
+          id: 'p-no-hist',
+          partition_id: 'p_no_hist_leased',
+          table_name: 'orders',
+          status: 'leased',
+          started_at: isoAt(20),
+          finished_at: null,
+          attempt_history: [],
+        }),
+      ],
+      post_job_results: [
+        {
+          script_id: 's-running',
+          script_name: 'refresh_views.sql',
+          destination_kind: 'clickhouse',
+          status: 'running',
+          on_failure: 'warn_continue',
+          duration_ms: 0,
+          output_summary: null,
+          error_summary: null,
+          started_at: isoAt(70),
+          finished_at: null,
+        },
+      ],
+    });
+
+    const model = buildRunTimeline(abortedRun, BASE_MS + 300_000);
+    expect(model.isActive).toBe(false);
+
+    const table = model.waves[0]?.tables[0];
+    expect(table?.status).toBe('stopped');
+    expect(table?.bar?.tone).toBe('muted');
+    expect(table?.bar?.inProgress).toBe(false);
+
+    const [pHist, pNoHist] = table?.partitions ?? [];
+    expect(pHist?.status).toBe('stopped');
+    expect(pHist?.segments[0]?.inProgress).toBe(false);
+    expect(pHist?.segments[0]?.tone).toBe('muted');
+    expect(pHist?.segments[0]?.status).toBe('stopped');
+    expect(pHist?.segments[0]?.tooltip.inProgress).toBe(false);
+
+    expect(pNoHist?.status).toBe('stopped');
+    expect(pNoHist?.segments[0]?.inProgress).toBe(false);
+    expect(pNoHist?.segments[0]?.tone).toBe('muted');
+    expect(pNoHist?.segments[0]?.status).toBe('stopped');
+
+    const script = model.postJobScripts[0];
+    expect(script?.status).toBe('stopped');
+    expect(script?.bar.inProgress).toBe(false);
+    expect(script?.bar.tone).toBe('muted');
+    expect(script?.bar.tooltip.inProgress).toBe(false);
+  });
+
+  it('styles failed Sink Commit with error tone, counts it in failedOrRetriedCount, and retains it in failed_retried filter', () => {
+    const failedCommitRun = makeRun({
+      status: 'failed',
+      data_committed: false,
+      finished_at: isoAt(260),
+      commit_started_at: isoAt(60),
+      commit_finished_at: isoAt(260),
+      post_job_results: [],
+      partitions: [
+        makePartition({
+          id: 'p1',
+          partition_id: 'partition_01',
+          table_name: 'customers',
+          status: 'completed',
+          started_at: isoAt(0),
+          finished_at: isoAt(52),
+        }),
+      ],
+    });
+
+    const model = buildRunTimeline(failedCommitRun, BASE_MS + 300_000);
+    expect(model.commitRow?.hasFailure).toBe(true);
+    expect(model.commitRow?.status).toBe('failed');
+    // Even though Sink Commit is the longest stage (200s > 52s), it keeps error tone
+    expect(model.commitRow?.bar.tone).toBe('error');
+    expect(model.commitRow?.bar.tooltip.tone).toBe('error');
+    expect(model.failedOrRetriedCount).toBe(1);
+
+    const failedRows = flattenTimelineRows(model, 'failed_retried', {});
+    expect(failedRows.map((r) => r.kind)).toEqual(['commit']);
+  });
+
+  it('passes post-job script error_summary through to tooltip.errorKind instead of script_error', () => {
+    const scriptErrorRun = makeRun({
+      post_job_results: [
+        {
+          script_id: 's-fail',
+          script_name: 'refresh_views.sql',
+          destination_kind: 'clickhouse',
+          status: 'failed',
+          on_failure: 'fail_run',
+          duration_ms: 4_000,
+          output_summary: null,
+          error_summary: 'Snapshot conflict on target table',
+          started_at: isoAt(236),
+          finished_at: isoAt(240),
+        },
+      ],
+    });
+
+    const model = buildRunTimeline(scriptErrorRun);
+    expect(model.postJobScripts[0]?.bar.tooltip.errorKind).toBe(
+      'Snapshot conflict on target table',
+    );
+  });
 });
 
 describe('time axis ticks & formatters', () => {
