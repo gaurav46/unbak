@@ -27,10 +27,10 @@ import {
   actionSupportsKeyName,
   applyPresetTransformParams,
   compileRustRegexForJs,
-  getConsistentWithFromParams,
   inspectRegexPattern,
   normalizeRowOverride,
   stripConsistentWithFromParams,
+  transformParamsHasConsistentWith,
 } from '../lib/transformParams';
 import type {
   AcceptInvitationRequest,
@@ -7748,10 +7748,7 @@ export const handlers: HttpHandler[] = [
       }
       const description = item.description?.trim() ?? '';
       const keyName = item.key_name?.trim() || null;
-      if (
-        getConsistentWithFromParams(item.transform_params) !== null ||
-        item.transform_params?.consistent_with !== undefined
-      ) {
+      if (transformParamsHasConsistentWith(item.transform_params)) {
         errorCount += 1;
         results.push({
           index,
@@ -8092,10 +8089,7 @@ export const handlers: HttpHandler[] = [
         throw validation('transform preset description exceeds 512 characters');
       }
       const keyName = body.key_name?.trim() || null;
-      if (
-        getConsistentWithFromParams(body.transform_params) !== null ||
-        body.transform_params?.consistent_with !== undefined
-      ) {
+      if (transformParamsHasConsistentWith(body.transform_params)) {
         throw validation(
           'workspace transform presets cannot store table-scoped `consistent_with` column bindings',
         );
@@ -8178,10 +8172,7 @@ export const handlers: HttpHandler[] = [
           : null
         : stripConsistentWithFromParams(existing.transform_params);
 
-    if (
-      getConsistentWithFromParams(nextParams) !== null ||
-      nextParams?.consistent_with !== undefined
-    ) {
+    if (transformParamsHasConsistentWith(nextParams)) {
       throw validation(
         'workspace transform presets cannot store table-scoped `consistent_with` column bindings',
       );

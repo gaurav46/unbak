@@ -881,6 +881,37 @@ export function actionSupportsConsistentWith(
 }
 
 /**
+ * Returns `true` if `params` (or any nested `path_rules` / `regex_rules` sub-rule)
+ * specifies a `consistent_with` field (including blank strings, mirroring Rust's
+ * `transform_params_has_consistent_with`).
+ */
+export function transformParamsHasConsistentWith(
+  params: TransformParams | null | undefined,
+): boolean {
+  if (!params) return false;
+  if (params.consistent_with !== undefined && params.consistent_with !== null) {
+    return true;
+  }
+  if (Array.isArray(params.path_rules)) {
+    for (const rule of params.path_rules) {
+      if (transformParamsHasConsistentWith(rule.transform_params)) {
+        return true;
+      }
+    }
+  }
+  if (Array.isArray(params.regex_rules)) {
+    for (const rule of params.regex_rules) {
+      for (const group of rule.groups) {
+        if (transformParamsHasConsistentWith(group.transform_params)) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+/**
  * Extract the trimmed non-empty `consistent_with` column name from `params` (or nested rules),
  * or `null` if none is set.
  */

@@ -32,6 +32,7 @@ import {
   seedTransformParamsForAction,
   stripConsistentWithFromParams,
   summarizeColumnParams,
+  transformParamsHasConsistentWith,
   validateLinkGroupName,
 } from './transformParams';
 
@@ -1230,6 +1231,48 @@ describe('policyJson and policyDiff with transform_params', () => {
       'account_id',
     );
     expect(getConsistentWithFromParams({ max_days: 60 })).toBeNull();
+
+    expect(transformParamsHasConsistentWith(null)).toBe(false);
+    expect(transformParamsHasConsistentWith({ max_days: 60, consistent_with: null })).toBe(false);
+    expect(transformParamsHasConsistentWith({ max_days: 60, consistent_with: '' })).toBe(true);
+    expect(transformParamsHasConsistentWith({ max_days: 60, consistent_with: '   ' })).toBe(true);
+    expect(
+      transformParamsHasConsistentWith({
+        path_rules: [
+          {
+            path: '$.patient.dob',
+            action: 'date_shift',
+            transform_params: { max_days: 30, consistent_with: '' },
+          },
+        ],
+      }),
+    ).toBe(true);
+    expect(
+      transformParamsHasConsistentWith({
+        regex_rules: [
+          {
+            pattern: '^ID-([0-9]+)$',
+            groups: [
+              {
+                action: 'fake',
+                transform_params: { kind: 'full_name', consistent_with: '   ' },
+              },
+            ],
+          },
+        ],
+      }),
+    ).toBe(true);
+    expect(
+      transformParamsHasConsistentWith({
+        path_rules: [
+          {
+            path: '$.patient.dob',
+            action: 'date_shift',
+            transform_params: { max_days: 30, consistent_with: null },
+          },
+        ],
+      }),
+    ).toBe(false);
 
     expect(stripConsistentWithFromParams({ max_days: 60, consistent_with: 'account_id' })).toEqual({
       max_days: 60,
