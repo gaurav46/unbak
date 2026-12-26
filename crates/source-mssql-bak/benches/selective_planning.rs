@@ -35,6 +35,10 @@ const CHUNK_PAYLOAD_LEN: usize = 4_096;
 const PAGES_PER_EXTENT: usize = 8;
 const EXTENTS_PER_PARTITION: u64 = 16;
 
+const MULTI_TABLE_COUNT: usize = 2_000;
+const IAM_PAGES_PER_TABLE: usize = 2;
+const EXTENTS_PER_IAM_PAGE: u64 = 4;
+
 const MULTI_WINDOW_CHUNKS: usize = 100_000;
 const MULTI_WINDOW_COUNT: usize = 50;
 const CHUNKS_PER_WINDOW: usize = 8;
@@ -318,7 +322,7 @@ fn bench_index_and_extent_planning_100k() {
     let observe_elapsed = t_obs.elapsed();
 
     let t_finish = Instant::now();
-    let mut alloc_index = builder.finish(Some(&relevant_aus));
+    let built_index = builder.finish(Some(&relevant_aus));
     let finish_elapsed = t_finish.elapsed();
     let rss_after = read_rss_bytes();
     let peak_budget_bytes = budget.stats().peak_in_use;
@@ -326,14 +330,14 @@ fn bench_index_and_extent_planning_100k() {
 
     // Populate IAM + PFS covering 100,000 pages (12,500 extents) for extent-planning benchmark.
     let num_extents = (INDEX_BENCH_PAGES / PAGES_PER_EXTENT) as u64;
-    alloc_index.iam_pages.push(IamPage {
+    let iam_pages = vec![IamPage {
         allocation_unit_id: target_au,
         iam_page_id: PageId::new(1, 10),
         next_iam_page: None,
         start_page: PageId::new(1, 0),
         single_page_slots: vec![PageId::new(1, 3), PageId::new(1, 5)],
         allocated_extents: (1..=num_extents).collect(),
-    });
+    }];
     let num_pfs = (i32::try_from(INDEX_BENCH_PAGES).expect("i32") + 16) / PFS_INTERVAL_PAGES + 1;
     let mut pfs_map = PfsMap::default();
     for k in 0..num_pfs {
@@ -341,7 +345,8 @@ fn bench_index_and_extent_planning_100k() {
         let pfs = PfsPage::parse(&Page::parse(&raw_pfs).expect("pfs page")).expect("parse pfs");
         pfs_map.insert(pfs);
     }
-    alloc_index.pfs_map = pfs_map;
+    let alloc_index =
+        AllocationIndex::from_parts(iam_pages, pfs_map, built_index.page_mtf_offsets().to_vec());
 
     let t_pageset = Instant::now();
     let page_set = alloc_index.page_set_for_aus(black_box(&relevant_aus));
@@ -377,6 +382,106 @@ fn bench_index_and_extent_planning_100k() {
         ranges_direct.len(),
         direct_elapsed.as_secs_f64() * 1_000.0,
         pageset_elapsed.as_secs_f64() / direct_elapsed.as_secs_f64().max(1e-9),
+    );
+}
+
+fn bench_multi_table_iam_planning() {
+    let total_iam_pages = MULTI_TABLE_COUNT * IAM_PAGES_PER_TABLE;
+    let mut iam_pages = Vec::with_capacity(total_iam_pages);
+    let mut table_aus = Vec::with_capacity(MULTI_TABLE_COUNT);
+
+    // Interleave IAM pages across tables in reverse AU order to simulate unsorted backup scans.
+    for chain_idx in 0..IAM_PAGES_PER_TABLE {
+        for table_idx in (0..MULTI_TABLE_COUNT).rev() {
+            let au_id = (table_idx as u64 + 1) * 1_000 + 1;
+            if chain_idx == 0 {
+                table_aus.push(HashSet::from([au_id]));
+            }
+            let base_ext =
+                ((table_idx * IAM_PAGES_PER_TABLE + chain_idx) as u64) * EXTENTS_PER_IAM_PAGE + 1;
+            let iam_pid = i32::try_from(table_idx * IAM_PAGES_PER_TABLE + chain_idx + 10)
+                .expect("iam page id fits i32");
+            iam_pages.push(IamPage {
+                allocation_unit_id: au_id,
+                iam_page_id: PageId::new(1, iam_pid),
+                next_iam_page: None,
+                start_page: PageId::new(1, 0),
+                single_page_slots: Vec::new(),
+                allocated_extents: (base_ext..base_ext + EXTENTS_PER_IAM_PAGE).collect(),
+            });
+        }
+    }
+
+    let max_page = i32::try_from(
+        (total_iam_pages as u64 * EXTENTS_PER_IAM_PAGE + 2) * (PAGES_PER_EXTENT as u64),
+    )
+    .expect("max page fits i32");
+    let num_pfs = max_page / PFS_INTERVAL_PAGES + 1;
+    let mut pfs_map = PfsMap::default();
+    for k in 0..num_pfs {
+        let raw_pfs = craft_pfs_interval_page(1, k * PFS_INTERVAL_PAGES);
+        let pfs = PfsPage::parse(&Page::parse(&raw_pfs).expect("pfs page")).expect("parse pfs");
+        pfs_map.insert(pfs);
+    }
+
+    let alloc_index = AllocationIndex::from_parts(iam_pages, pfs_map, Vec::new());
+
+    let t_ranges = Instant::now();
+    let mut total_ranges = 0usize;
+    for aus in &table_aus {
+        let ranges =
+            alloc_index.extent_ranges_for_aus(black_box(aus), black_box(EXTENTS_PER_PARTITION));
+        total_ranges += ranges.len();
+    }
+    let ranges_elapsed = t_ranges.elapsed();
+    assert_eq!(total_ranges, MULTI_TABLE_COUNT);
+
+    let t_combined = Instant::now();
+    let mut combined_ranges = 0usize;
+    let mut combined_pages = 0usize;
+    for aus in &table_aus {
+        let (ranges, pages) = alloc_index
+            .extent_ranges_and_page_count_for_aus(black_box(aus), black_box(EXTENTS_PER_PARTITION));
+        combined_ranges += ranges.len();
+        combined_pages += pages;
+    }
+    let combined_elapsed = t_combined.elapsed();
+    assert_eq!(combined_ranges, MULTI_TABLE_COUNT);
+    assert_eq!(
+        combined_pages,
+        total_iam_pages * usize::try_from(EXTENTS_PER_IAM_PAGE).expect("usize") * PAGES_PER_EXTENT
+    );
+
+    let t_has_iam = Instant::now();
+    let mut has_count = 0usize;
+    for aus in &table_aus {
+        for &au in aus {
+            if alloc_index.has_iam_for_au(black_box(au)) {
+                has_count += 1;
+            }
+        }
+    }
+    let has_iam_elapsed = t_has_iam.elapsed();
+    assert_eq!(has_count, MULTI_TABLE_COUNT);
+
+    println!();
+    println!(
+        "=== multi-table IAM planning benchmark ({MULTI_TABLE_COUNT} tables, {total_iam_pages} IAM pages) ==="
+    );
+    println!(
+        "extent_ranges_for_aus                ({MULTI_TABLE_COUNT} tables -> {total_ranges} ranges): {:.3} ms ({:.2} us/table)",
+        ranges_elapsed.as_secs_f64() * 1_000.0,
+        (ranges_elapsed.as_secs_f64() * 1_000_000.0) / (MULTI_TABLE_COUNT as f64),
+    );
+    println!(
+        "extent_ranges_and_page_count_for_aus ({MULTI_TABLE_COUNT} tables -> {combined_ranges} ranges, {combined_pages} pages): {:.3} ms ({:.2} us/table)",
+        combined_elapsed.as_secs_f64() * 1_000.0,
+        (combined_elapsed.as_secs_f64() * 1_000_000.0) / (MULTI_TABLE_COUNT as f64),
+    );
+    println!(
+        "has_iam_for_au                       ({MULTI_TABLE_COUNT} lookups): {:.3} ms ({:.1} ns/lookup)",
+        has_iam_elapsed.as_secs_f64() * 1_000.0,
+        (has_iam_elapsed.as_nanos() as f64) / (MULTI_TABLE_COUNT as f64),
     );
 }
 
@@ -431,6 +536,7 @@ fn main() {
     );
 
     bench_index_and_extent_planning_100k();
+    bench_multi_table_iam_planning();
 
     println!();
     println!(

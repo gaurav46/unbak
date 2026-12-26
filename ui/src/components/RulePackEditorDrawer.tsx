@@ -9,7 +9,7 @@ import {
   type SubmitEvent,
 } from 'react';
 import { QueryClientContext } from '@tanstack/react-query';
-import { AlertTriangle, Plus, RefreshCw, Sparkles, Trash2, X } from 'lucide-react';
+import { Plus, RefreshCw, Sparkles, Trash, TriangleExclamationPoint, X } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import { useCreateTransformPreset, useTransformPresets } from '../api/hooks';
 import type {
@@ -1101,7 +1101,7 @@ function RulePackEditorDrawerContent({
                       aria-label={`Remove rule ${index + 1}`}
                       className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-rose-700 hover:bg-rose-50 disabled:opacity-50"
                     >
-                      <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                      <Trash className="h-3.5 w-3.5" aria-hidden="true" />
                       Remove
                     </button>
                   )}
@@ -1279,7 +1279,7 @@ function RulePackEditorDrawerContent({
                           className="flex items-center justify-between gap-2 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-2 text-[11px] text-rose-900"
                         >
                           <div className="flex min-w-0 items-start gap-2">
-                            <AlertTriangle
+                            <TriangleExclamationPoint
                               className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-600"
                               aria-hidden="true"
                             />

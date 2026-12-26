@@ -14,15 +14,15 @@ import {
 } from 'react';
 import {
   Activity,
-  AlertTriangle,
-  CheckCircle2,
+  CircleCheck,
+  CirclePause,
+  CirclePlay,
+  CircleX,
   Clock,
   GitBranch,
-  PauseCircle,
-  PlayCircle,
   RefreshCw,
   SlidersHorizontal,
-  XCircle,
+  TriangleExclamationPoint,
 } from 'lucide-react';
 import {
   isRunActive,
@@ -358,13 +358,13 @@ function formatTimelineTimestamp(iso: string, nowMs: number): string {
 }
 
 function getTimelineEventVisual(item: PipelineTimelineItem): {
-  icon: typeof PauseCircle;
+  icon: typeof CirclePause;
   circleClass: string;
 } {
   switch (item.category) {
     case 'auto_pause':
       return {
-        icon: PauseCircle,
+        icon: CirclePause,
         circleClass: 'border-rose-200 bg-rose-50 text-rose-700',
       };
     case 'schema_change':
@@ -381,24 +381,24 @@ function getTimelineEventVisual(item: PipelineTimelineItem): {
     default: {
       if (item.action === 'run.failed') {
         return {
-          icon: XCircle,
+          icon: CircleX,
           circleClass: 'border-rose-200 bg-rose-50 text-rose-700',
         };
       }
       if (item.action === 'run.aborted') {
         return {
-          icon: AlertTriangle,
+          icon: TriangleExclamationPoint,
           circleClass: 'border-amber-200 bg-amber-50 text-amber-700',
         };
       }
       if (item.action === 'run.committed') {
         return {
-          icon: CheckCircle2,
+          icon: CircleCheck,
           circleClass: 'border-emerald-200 bg-emerald-50 text-emerald-700',
         };
       }
       return {
-        icon: PlayCircle,
+        icon: CirclePlay,
         circleClass: 'border-indigo-200 bg-indigo-50 text-indigo-700',
       };
     }
