@@ -273,7 +273,7 @@ export function TransformPresetsScreen({
   const canReadKeys = hasPermission('keys:read');
 
   const presetsQuery = useTransformPresets(canRead);
-  const usageQuery = useTransformPresetUsage(canRead);
+  const usageQuery = useTransformPresetUsage({ includeOccurrences: false, enabled: canRead });
   const keysQuery = useKeys(canRead && canReadKeys);
 
   const createPreset = useCreateTransformPreset();
@@ -394,8 +394,18 @@ export function TransformPresetsScreen({
     return filteredPresets[0] ?? null;
   }, [filteredPresets, effectiveSelectedId]);
 
+  const selectedUsageDetailQuery = useTransformPresetUsage({
+    includeOccurrences: true,
+    presetId: selectedPreset?.id,
+    enabled: canRead && Boolean(selectedPreset?.id),
+  });
+
   const selectedUsage = useMemo<TransformPresetUsage | null>(() => {
     if (!selectedPreset) return null;
+    const detail = selectedUsageDetailQuery.data?.find(
+      (item) => item.preset_id === selectedPreset.id,
+    );
+    if (detail) return detail;
     return (
       usageByPresetId.get(selectedPreset.id) ?? {
         preset_id: selectedPreset.id,
@@ -405,7 +415,7 @@ export function TransformPresetsScreen({
         occurrences: [],
       }
     );
-  }, [selectedPreset, usageByPresetId]);
+  }, [selectedPreset, selectedUsageDetailQuery.data, usageByPresetId]);
 
   const baselineOccurrences = useMemo(
     () => (selectedUsage?.occurrences ?? []).filter((occ) => !occ.is_override),
@@ -727,7 +737,9 @@ export function TransformPresetsScreen({
   }
 
   const deleteUsage = deleteTarget ? usageByPresetId.get(deleteTarget.id) : null;
-  const deleteOccurrenceCount = deleteUsage?.occurrences.length ?? 0;
+  const deleteOccurrenceCount = deleteUsage
+    ? deleteUsage.baseline_count + deleteUsage.override_count
+    : 0;
   const deletePolicyCount = deleteUsage?.affected_policy_count ?? 0;
 
   return (
@@ -814,13 +826,14 @@ export function TransformPresetsScreen({
         </div>
       )}
 
-      {(presetsQuery.isError || usageQuery.isError) && (
+      {(presetsQuery.isError || usageQuery.isError || selectedUsageDetailQuery.isError) && (
         <QueryErrorBanner
           title="Could not load transform presets"
-          error={presetsQuery.error ?? usageQuery.error}
+          error={presetsQuery.error ?? usageQuery.error ?? selectedUsageDetailQuery.error}
           onRetry={() => {
             void presetsQuery.refetch();
             void usageQuery.refetch();
+            void selectedUsageDetailQuery.refetch();
           }}
         />
       )}

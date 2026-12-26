@@ -2233,6 +2233,15 @@ pub struct PipelineListParams {
     pub sink_id: Option<Uuid>,
 }
 
+/// Query filters for [`MetadataStore::list_transform_preset_usage`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TransformPresetUsageParams {
+    /// Whether to include detailed per-column `occurrences` entries for each preset (default: `true`).
+    pub include_occurrences: Option<bool>,
+    /// Optional transform preset UUID filter.
+    pub preset_id: Option<Uuid>,
+}
+
 /// Filter and pagination parameters for [`MetadataStore::list_runs`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RunListParams {
@@ -2785,7 +2794,10 @@ pub trait MetadataStore: Send + Sync {
     ) -> Result<DeleteTransformPresetResponse>;
 
     /// Compute baseline and override occurrence counts across active policies' latest versions.
-    async fn list_transform_preset_usage(&self) -> Result<Vec<TransformPresetUsage>>;
+    async fn list_transform_preset_usage(
+        &self,
+        params: TransformPresetUsageParams,
+    ) -> Result<Vec<TransformPresetUsage>>;
 
     /// Propagate a transform preset's configuration into draft versions for selected policies.
     async fn propagate_transform_preset(

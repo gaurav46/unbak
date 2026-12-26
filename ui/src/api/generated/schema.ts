@@ -15617,7 +15617,12 @@ export interface operations {
     };
     listTransformPresetUsage: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Whether to include detailed TransformPresetOccurrence entries for each preset (default true). Pass false to return summary counts with empty occurrences arrays. */
+                include_occurrences?: boolean;
+                /** @description Optional transform preset UUID filter to return usage for a single preset. */
+                preset_id?: string;
+            };
             header?: never;
             path?: never;
             cookie?: never;

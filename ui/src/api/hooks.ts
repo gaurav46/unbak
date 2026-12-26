@@ -859,11 +859,32 @@ export function useTransformPresets(enabled = true) {
   });
 }
 
-export function useTransformPresetUsage(enabled = true) {
+interface TransformPresetUsageQueryOptions {
+  includeOccurrences?: boolean;
+  presetId?: string;
+  enabled?: boolean;
+}
+
+export function useTransformPresetUsage(options?: TransformPresetUsageQueryOptions) {
+  const includeOccurrences = options?.includeOccurrences;
+  const presetId = options?.presetId;
+  const enabled = options?.enabled ?? true;
+  const query =
+    includeOccurrences !== undefined || presetId !== undefined
+      ? {
+          ...(includeOccurrences !== undefined ? { include_occurrences: includeOccurrences } : {}),
+          ...(presetId !== undefined ? { preset_id: presetId } : {}),
+        }
+      : undefined;
+
   return useQuery({
-    queryKey: ['transform-presets', 'usage'],
+    queryKey: [
+      'transform-presets',
+      'usage',
+      { include_occurrences: includeOccurrences ?? true, preset_id: presetId ?? null },
+    ],
     enabled,
-    queryFn: ({ signal }) => apiCall('get', '/transform-presets/usage', { signal }),
+    queryFn: ({ signal }) => apiCall('get', '/transform-presets/usage', { query, signal }),
   });
 }
 

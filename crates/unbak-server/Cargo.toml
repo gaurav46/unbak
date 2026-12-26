@@ -100,3 +100,8 @@ harness = false
 [[bench]]
 name = "complete_discovery_contention"
 harness = false
+
+[[bench]]
+name = "transform_preset_usage_latency"
+harness = false
+

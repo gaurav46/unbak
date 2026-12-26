@@ -1232,3 +1232,352 @@ async fn transform_presets_usage_audit_propagation_and_import_export() {
             .any(|e| e.action == "transform_preset.import")
     );
 }
+
+#[tokio::test]
+async fn transform_preset_usage_supports_summary_mode_and_preset_id_filter() {
+    let store = Arc::new(InMemoryStore::new());
+    let app = build_router(AppState::new(store.clone()));
+
+    let admin_pw = format!("pw-{}!Aa1", Uuid::new_v4());
+    let steward_pw = format!("pw-{}!Aa1", Uuid::new_v4());
+    let viewer_pw = format!("pw-{}!Aa1", Uuid::new_v4());
+    let admin_tok = create_and_login(
+        &app,
+        &store,
+        "preset-filter-admin",
+        &admin_pw,
+        vec![Role::Admin],
+    )
+    .await;
+    let steward_tok = create_and_login(
+        &app,
+        &store,
+        "preset-filter-steward",
+        &steward_pw,
+        vec![Role::DataSteward],
+    )
+    .await;
+    let viewer_tok = create_and_login(
+        &app,
+        &store,
+        "preset-filter-viewer",
+        &viewer_pw,
+        vec![Role::Viewer],
+    )
+    .await;
+
+    // Create two custom presets so we can verify filtering returns only the requested preset.
+    let (status, body) = send_json(
+        &app,
+        Method::POST,
+        "/api/transform-presets",
+        Some(&steward_tok),
+        Some(json!({
+            "name": "Alpha Mask Preset",
+            "description": "Primary mask preset",
+            "action": "redact",
+            "transform_params": { "mask_char": "*", "keep_last": 2 }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create preset A: {body}");
+    let preset_a: TransformPresetRecord = serde_json::from_value(body).expect("preset A");
+
+    let (status, body) = send_json(
+        &app,
+        Method::POST,
+        "/api/transform-presets",
+        Some(&steward_tok),
+        Some(json!({
+            "name": "Beta Mask Preset",
+            "description": "Secondary mask preset",
+            "action": "redact",
+            "transform_params": { "mask_char": "#", "keep_last": 4 }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create preset B: {body}");
+    let preset_b: TransformPresetRecord = serde_json::from_value(body).expect("preset B");
+
+    // Create connection and sink
+    let (status, body) = send_json(
+        &app,
+        Method::POST,
+        "/api/connections",
+        Some(&admin_tok),
+        Some(json!({
+            "name": "usage-filter-src",
+            "kind": "mssql-bak",
+            "config": { "path": "synthetic-usage-filter.bak" }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create conn: {body}");
+    let conn_id = body["id"].as_str().expect("conn id").to_owned();
+
+    let (status, body) = send_json(
+        &app,
+        Method::POST,
+        "/api/sinks",
+        Some(&admin_tok),
+        Some(json!({
+            "name": "usage-filter-dst",
+            "kind": "clickhouse",
+            "config": { "host": "localhost", "port": 8123, "database": "analytics" }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create sink: {body}");
+    let sink_id = body["id"].as_str().expect("sink id").to_owned();
+
+    // Create two policies with mixed-case names to test ASCII case-insensitive occurrence sorting.
+    let (status, body) = send_json(
+        &app,
+        Method::POST,
+        "/api/policies",
+        Some(&steward_tok),
+        Some(json!({
+            "name": "zeta-policy",
+            "description": "Zeta policy",
+            "connection_id": conn_id,
+            "sink_id": sink_id,
+            "environment": "prod-analytics",
+            "target_mode": "raw"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create zeta policy: {body}");
+    let policy_z_id = body["id"].as_str().expect("policy z id").to_owned();
+
+    let (status, body) = send_json(
+        &app,
+        Method::POST,
+        "/api/policies",
+        Some(&steward_tok),
+        Some(json!({
+            "name": "Alpha-Policy",
+            "description": "Alpha policy",
+            "connection_id": conn_id,
+            "sink_id": sink_id,
+            "environment": "prod-analytics",
+            "target_mode": "raw"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create alpha policy: {body}");
+    let policy_a_id = body["id"].as_str().expect("policy a id").to_owned();
+
+    // Policy Z uses preset A (1 baseline + 1 row override) and preset B (1 baseline)
+    let (status, body) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/policies/{policy_z_id}/versions"),
+        Some(&steward_tok),
+        Some(json!({
+            "definition": {
+                "tables": [{
+                    "schema_name": "dbo",
+                    "table_name": "customers",
+                    "mode": "de_identify",
+                    "columns": [
+                        {
+                            "column": "phone",
+                            "classification": "public",
+                            "action": "redact",
+                            "transform_params": { "mask_char": "*", "keep_last": 2 },
+                            "preset_id": preset_a.id
+                        },
+                        {
+                            "column": "alt_phone",
+                            "classification": "public",
+                            "action": "redact",
+                            "transform_params": { "mask_char": "#", "keep_last": 4 },
+                            "preset_id": preset_b.id
+                        }
+                    ],
+                    "rows": [{
+                        "when": "region = 'eu'",
+                        "column_overrides": {
+                            "phone": {
+                                "action": "redact",
+                                "transform_params": { "mask_char": "*", "keep_last": 2 },
+                                "preset_id": preset_a.id
+                            }
+                        }
+                    }]
+                }]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "policy Z v1: {body}");
+
+    // Policy A uses preset A (1 override)
+    let (status, body) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/policies/{policy_a_id}/versions"),
+        Some(&steward_tok),
+        Some(json!({
+            "definition": {
+                "tables": [{
+                    "schema_name": "dbo",
+                    "table_name": "accounts",
+                    "mode": "de_identify",
+                    "columns": [
+                        {
+                            "column": "contact",
+                            "classification": "public",
+                            "action": "redact",
+                            "transform_params": { "mask_char": "X", "keep_last": 1 },
+                            "preset_id": preset_a.id
+                        }
+                    ],
+                    "rows": []
+                }]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "policy A v1: {body}");
+
+    // 1. Default full response (no query params)
+    let (status, body) = send_json(
+        &app,
+        Method::GET,
+        "/api/transform-presets/usage",
+        Some(&viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "default usage: {body}");
+    let full_list: Vec<TransformPresetUsage> = serde_json::from_value(body).expect("full list");
+
+    // 2. Summary-only response (include_occurrences=false)
+    let (status, body) = send_json(
+        &app,
+        Method::GET,
+        "/api/transform-presets/usage?include_occurrences=false",
+        Some(&viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "summary usage: {body}");
+    let summary_list: Vec<TransformPresetUsage> =
+        serde_json::from_value(body).expect("summary list");
+
+    assert_eq!(summary_list.len(), full_list.len());
+    for (summary, full) in summary_list.iter().zip(full_list.iter()) {
+        assert_eq!(summary.preset_id, full.preset_id);
+        assert_eq!(summary.baseline_count, full.baseline_count);
+        assert_eq!(summary.override_count, full.override_count);
+        assert_eq!(summary.affected_policy_count, full.affected_policy_count);
+        assert!(
+            summary.occurrences.is_empty(),
+            "include_occurrences=false must return empty occurrences"
+        );
+    }
+
+    let summary_a = summary_list
+        .iter()
+        .find(|u| u.preset_id == preset_a.id)
+        .expect("summary preset A");
+    assert_eq!(summary_a.baseline_count, 2);
+    assert_eq!(summary_a.override_count, 1);
+    assert_eq!(summary_a.affected_policy_count, 2);
+
+    // 3. Per-preset detail response (preset_id=<uuid>)
+    let (status, body) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/transform-presets/usage?preset_id={}", preset_a.id),
+        Some(&viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "filtered usage: {body}");
+    let filtered_list: Vec<TransformPresetUsage> =
+        serde_json::from_value(body).expect("filtered list");
+    assert_eq!(filtered_list.len(), 1);
+    let full_a = full_list
+        .iter()
+        .find(|u| u.preset_id == preset_a.id)
+        .expect("full preset A");
+    assert_eq!(&filtered_list[0], full_a);
+    assert_eq!(filtered_list[0].occurrences.len(), 3);
+    // Verify ASCII case-insensitive policy_name sort: Alpha-Policy before zeta-policy,
+    // and non-row-override before row-override on the same column.
+    assert_eq!(filtered_list[0].occurrences[0].policy_name, "Alpha-Policy");
+    assert_eq!(filtered_list[0].occurrences[1].policy_name, "zeta-policy");
+    assert!(!filtered_list[0].occurrences[1].is_row_override);
+    assert_eq!(filtered_list[0].occurrences[2].policy_name, "zeta-policy");
+    assert!(filtered_list[0].occurrences[2].is_row_override);
+
+    // 4. Combined preset_id + include_occurrences=false
+    let (status, body) = send_json(
+        &app,
+        Method::GET,
+        &format!(
+            "/api/transform-presets/usage?preset_id={}&include_occurrences=false",
+            preset_b.id
+        ),
+        Some(&viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "filtered summary: {body}");
+    let filtered_summary: Vec<TransformPresetUsage> =
+        serde_json::from_value(body).expect("filtered summary");
+    assert_eq!(filtered_summary.len(), 1);
+    assert_eq!(filtered_summary[0].preset_id, preset_b.id);
+    assert_eq!(filtered_summary[0].baseline_count, 1);
+    assert_eq!(filtered_summary[0].override_count, 0);
+    assert_eq!(filtered_summary[0].affected_policy_count, 1);
+    assert!(filtered_summary[0].occurrences.is_empty());
+
+    // 5. Unknown preset_id returns empty array
+    let (status, body) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/transform-presets/usage?preset_id={}", Uuid::new_v4()),
+        Some(&viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "unknown preset_id: {body}");
+    let empty_list: Vec<TransformPresetUsage> = serde_json::from_value(body).expect("empty list");
+    assert!(empty_list.is_empty());
+
+    // 6. Editing preset A immediately updates baseline/override counts without stale caching
+    let (status, body) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/transform-presets/{}", preset_a.id),
+        Some(&steward_tok),
+        Some(json!({
+            "transform_params": { "mask_char": "X", "keep_last": 1 }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "patch preset A: {body}");
+
+    let (status, body) = send_json(
+        &app,
+        Method::GET,
+        &format!(
+            "/api/transform-presets/usage?preset_id={}&include_occurrences=false",
+            preset_a.id
+        ),
+        Some(&viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "summary after edit: {body}");
+    let edited_summary: Vec<TransformPresetUsage> =
+        serde_json::from_value(body).expect("edited summary");
+    assert_eq!(edited_summary.len(), 1);
+    assert_eq!(edited_summary[0].baseline_count, 1);
+    assert_eq!(edited_summary[0].override_count, 2);
+    assert_eq!(edited_summary[0].affected_policy_count, 2);
+    assert!(edited_summary[0].occurrences.is_empty());
+}

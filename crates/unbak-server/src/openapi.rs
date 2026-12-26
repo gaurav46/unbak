@@ -911,7 +911,22 @@ fn build_paths() -> Value {
                 "policies",
                 "Compute baseline and override occurrence counts per preset across active policies (catalog:read)",
                 true,
-                json!([]),
+                json!([
+                    {
+                        "name": "include_occurrences",
+                        "in": "query",
+                        "required": false,
+                        "description": "Whether to include detailed TransformPresetOccurrence entries for each preset (default true). Pass false to return summary counts with empty occurrences arrays.",
+                        "schema": { "type": "boolean", "default": true }
+                    },
+                    {
+                        "name": "preset_id",
+                        "in": "query",
+                        "required": false,
+                        "description": "Optional transform preset UUID filter to return usage for a single preset.",
+                        "schema": { "type": "string", "format": "uuid" }
+                    }
+                ]),
                 None,
                 "200",
                 json!({ "type": "array", "items": ref_schema("TransformPresetUsage") })
