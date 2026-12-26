@@ -42,7 +42,7 @@ describe('LoginScreen', () => {
 
     render(<App />);
 
-    const statusRegion = screen.getByRole('region', { name: /sign-in security status/i });
+    const statusRegion = await screen.findByRole('region', { name: /sign-in security status/i });
     expect(statusRegion).toHaveClass('bg-slate-50');
     expect(within(statusRegion).getByRole('status')).toHaveTextContent(
       /connecting to unbak-server/i,
@@ -162,7 +162,7 @@ describe('LoginScreen', () => {
 
     render(<App />);
 
-    const statusRegion = screen.getByRole('region', { name: /sign-in security status/i });
+    const statusRegion = await screen.findByRole('region', { name: /sign-in security status/i });
     await waitFor(() => {
       expect(within(statusRegion).getByRole('alert')).toHaveTextContent(/server unreachable/i);
     });
@@ -186,7 +186,7 @@ describe('LoginScreen', () => {
 
     render(<App />);
 
-    const statusRegion = screen.getByRole('region', { name: /sign-in security status/i });
+    const statusRegion = await screen.findByRole('region', { name: /sign-in security status/i });
     await waitFor(() => {
       expect(statusRegion).toHaveTextContent(/encrypted sign-in active/i);
     });
@@ -246,7 +246,7 @@ describe('LoginScreen', () => {
     );
 
     render(<App />);
-    const statusRegion = screen.getByRole('region', { name: /sign-in security status/i });
+    const statusRegion = await screen.findByRole('region', { name: /sign-in security status/i });
     await waitFor(() => {
       expect(statusRegion).toHaveTextContent(/encrypted sign-in active/i);
     });
@@ -309,7 +309,7 @@ describe('LoginScreen', () => {
     try {
       render(<App />);
 
-      const statusRegion = screen.getByRole('region', { name: /sign-in security status/i });
+      const statusRegion = await screen.findByRole('region', { name: /sign-in security status/i });
       expect(statusRegion).toHaveClass('bg-amber-50');
       expect(statusRegion).not.toHaveClass('bg-emerald-50');
       expect(statusRegion).not.toHaveTextContent(/encrypted sign-in active/i);
@@ -356,7 +356,7 @@ describe('LoginScreen', () => {
 
     render(<App />);
 
-    const statusRegion = screen.getByRole('region', { name: /sign-in security status/i });
+    const statusRegion = await screen.findByRole('region', { name: /sign-in security status/i });
     await waitFor(() => {
       expect(within(statusRegion).getByRole('alert')).toHaveTextContent(/server unreachable/i);
     });
@@ -410,7 +410,7 @@ describe('LoginScreen', () => {
 
     render(<App />);
 
-    const statusRegion = screen.getByRole('region', { name: /sign-in security status/i });
+    const statusRegion = await screen.findByRole('region', { name: /sign-in security status/i });
     await waitFor(() => {
       expect(statusRegion).toHaveTextContent(/encrypted sign-in active/i);
     });
@@ -476,7 +476,7 @@ describe('LoginScreen', () => {
 
     render(<App />);
 
-    const statusRegion = screen.getByRole('region', { name: /sign-in security status/i });
+    const statusRegion = await screen.findByRole('region', { name: /sign-in security status/i });
     await waitFor(() => {
       expect(statusRegion).toHaveTextContent(/encrypted sign-in active/i);
     });
@@ -586,7 +586,7 @@ describe('LoginScreen', () => {
 
     render(<App />);
 
-    const statusRegion = screen.getByRole('region', { name: /sign-in security status/i });
+    const statusRegion = await screen.findByRole('region', { name: /sign-in security status/i });
     await waitFor(() => {
       expect(statusRegion).toHaveTextContent(/encrypted sign-in active/i);
     });
@@ -721,7 +721,7 @@ describe('LoginScreen', () => {
 
     render(<App />);
 
-    const securityRegion = screen.getByRole('region', { name: /sign-in security status/i });
+    const securityRegion = await screen.findByRole('region', { name: /sign-in security status/i });
     await waitFor(() => {
       expect(securityRegion).toHaveTextContent(/encrypted sign-in active/i);
     });

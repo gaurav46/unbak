@@ -27,7 +27,7 @@ describe('sign-in', () => {
     const user = userEvent.setup();
     render(<App />);
 
-    expect(screen.getByRole('heading', { name: /sign in to unbak/i })).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: /sign in to unbak/i })).toBeInTheDocument();
     expect(document.title).toBe('Sign in - unbak');
 
     await user.type(screen.getByLabelText(/username/i), 'alex.steward');
@@ -50,7 +50,7 @@ describe('sign-in', () => {
         name: /sign out/i,
       }),
     );
-    expect(screen.getByRole('heading', { name: /sign in to unbak/i })).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: /sign in to unbak/i })).toBeInTheDocument();
     expect(document.title).toBe('Sign in - unbak');
     expect(screen.getByTestId('live-announcer')).toHaveTextContent(/signed out/i);
   });
@@ -392,7 +392,7 @@ describe('navigation and Connections screen', () => {
     window.history.replaceState(null, '', '/policies');
     render(<App />);
 
-    await user.type(screen.getByLabelText(/username/i), 'alex.steward');
+    await user.type(await screen.findByLabelText(/username/i), 'alex.steward');
     await user.type(screen.getByLabelText(/password/i), MOCK_PASSWORD);
     await user.click(screen.getByRole('button', { name: /^sign in$/i }));
 
@@ -991,7 +991,10 @@ describe('public auth route focus and announcements', () => {
     // 1. Initial page load on / does not programmatically move focus to the heading.
     window.history.replaceState(null, '', '/');
     const initialRender = render(<App />);
-    const initialHeading = screen.getByRole('heading', { name: /sign in to unbak/i, level: 1 });
+    const initialHeading = await screen.findByRole('heading', {
+      name: /sign in to unbak/i,
+      level: 1,
+    });
     expect(initialHeading).not.toHaveFocus();
     initialRender.unmount();
 
