@@ -5742,8 +5742,8 @@
           },
           "sample_percent": {
             "maximum": 100,
-            "minimum": 1,
-            "type": "integer"
+            "minimum": 0.01,
+            "type": "number"
           },
           "target_schema": {
             "type": "string"

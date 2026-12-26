@@ -43595,7 +43595,7 @@ mod tests {
             .await
             .expect("create policy");
 
-        let mk_def = |sample_percent: u8| {
+        let mk_def = |sample_percent: f64| {
             let mut def = mk_single_col_policy_def(
                 "dbo",
                 "orders",
@@ -43623,7 +43623,7 @@ mod tests {
                 &author,
                 policy.id,
                 CreatePolicyVersionRequest {
-                    definition: mk_def(10),
+                    definition: mk_def(10.0),
                 },
             )
             .await
@@ -43633,7 +43633,7 @@ mod tests {
                 &author,
                 policy.id,
                 CreatePolicyVersionRequest {
-                    definition: mk_def(25),
+                    definition: mk_def(25.0),
                 },
             )
             .await
@@ -43643,7 +43643,7 @@ mod tests {
                 &author,
                 policy.id,
                 CreatePolicyVersionRequest {
-                    definition: mk_def(50),
+                    definition: mk_def(50.0),
                 },
             )
             .await
@@ -44164,7 +44164,7 @@ mod tests {
             targets: vec![PolicySubsetTarget {
                 target_schema: "dbo".to_owned(),
                 target_table: "orders".to_owned(),
-                sample_percent: 25,
+                sample_percent: 25.0,
                 root_predicate: None,
             }],
             seed_ref: "seed-dry".to_owned(),
@@ -48064,7 +48064,7 @@ mod tests {
                             targets: vec![PolicySubsetTarget {
                                 target_schema: "public".to_owned(),
                                 target_table: "customers".to_owned(),
-                                sample_percent: 25,
+                                sample_percent: 25.0,
                                 root_predicate: None,
                             }],
                             seed_ref: "timeline-seed-v1".to_owned(),

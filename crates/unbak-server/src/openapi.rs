@@ -4184,7 +4184,7 @@ fn build_schemas() -> Value {
             "properties": {
                 "target_schema": { "type": "string" },
                 "target_table": { "type": "string" },
-                "sample_percent": { "type": "integer", "minimum": 1, "maximum": 100 },
+                "sample_percent": { "type": "number", "minimum": 0.01, "maximum": 100 },
                 "root_predicate": { "type": ["string", "null"] }
             }
         }),

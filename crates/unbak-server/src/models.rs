@@ -2281,7 +2281,7 @@ pub struct ApplySchemaChangesToDraftRequest {
 }
 
 /// Response returned by `POST /api/schema-changes/apply-to-draft`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ApplySchemaChangesToDraftResponse {
     /// Target policy UUID.
     pub policy_id: Uuid,
@@ -3143,21 +3143,21 @@ pub struct PolicyVirtualForeignKey {
 }
 
 /// A single target root table within a multi-target [`PolicySubsettingConfig`].
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PolicySubsetTarget {
     /// Target root table schema name.
     pub target_schema: String,
     /// Target root table name.
     pub target_table: String,
-    /// Deterministic sample percentage in `1..=100`.
-    pub sample_percent: u8,
+    /// Deterministic sample percentage in `0.01..=100.0`.
+    pub sample_percent: f64,
     /// Optional root filter predicate applied before percentage sampling.
     #[serde(default)]
     pub root_predicate: Option<String>,
 }
 
 /// Policy-level FK-graph percentage subsetting configuration.
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct PolicySubsettingConfig {
     /// Ordered list of target root tables (must be non-empty).
     pub targets: Vec<PolicySubsetTarget>,
@@ -3185,7 +3185,7 @@ impl<'de> Deserialize<'de> for PolicySubsettingConfig {
             #[serde(default)]
             target_table: Option<String>,
             #[serde(default)]
-            sample_percent: Option<u8>,
+            sample_percent: Option<f64>,
             #[serde(default)]
             root_predicate: Option<String>,
             seed_ref: String,
@@ -3259,7 +3259,7 @@ pub struct PolicyTableRule {
 }
 
 /// Complete declarative policy definition persisted inside an immutable [`PolicyVersion`].
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PolicyDefinition {
     /// Selected tables and column/row rules (must be non-empty).
     pub tables: Vec<PolicyTableRule>,
@@ -3392,7 +3392,7 @@ pub struct ClonePolicyRequest {
 }
 
 /// Immutable policy version row.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PolicyVersion {
     /// Unique policy version ID.
     pub id: Uuid,
@@ -3427,7 +3427,7 @@ pub struct PolicyVersion {
 /// When `include_definition=true` (the default), `definition` is populated and the serialized
 /// JSON matches [`PolicyVersion`]. When `include_definition=false`, `definition` is `None`
 /// and omitted from JSON so version selectors avoid transferring full rule sets.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PolicyVersionSummary {
     /// Unique policy version ID.
     pub id: Uuid,
@@ -3507,7 +3507,7 @@ pub struct ApprovalRecord {
 }
 
 /// Response returned by approve/reject endpoints.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PolicyDecisionResponse {
     /// Updated policy version.
     pub policy_version: PolicyVersion,
@@ -3516,7 +3516,7 @@ pub struct PolicyDecisionResponse {
 }
 
 /// Export bundle returned by `GET /api/policies/{id}/export`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PolicyExport {
     /// Schema version of the export envelope (`"1"`).
     pub export_version: String,
@@ -3529,7 +3529,7 @@ pub struct PolicyExport {
 }
 
 /// Aggregated approval queue entry returned by `GET /api/approvals/queue`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ApprovalQueueEntry {
     /// Policy metadata.
     pub policy: Policy,
@@ -3747,7 +3747,7 @@ pub struct PolicyPreviewResponse {
 }
 
 /// Request body for `POST /api/policies/{id}/privacy-summary`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct PolicyPrivacySummaryRequest {
     /// Optional unsaved draft policy definition to evaluate instead of a saved policy version.
     #[serde(default)]
@@ -3989,7 +3989,7 @@ pub enum SubsetEstimateRole {
 }
 
 /// Request body for `POST /api/policies/{id}/subset-estimate`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct PolicySubsetEstimateRequest {
     /// Optional unsaved draft policy definition to evaluate instead of a saved policy version.
