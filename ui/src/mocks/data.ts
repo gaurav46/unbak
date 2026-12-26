@@ -1452,10 +1452,10 @@ export function getLowerEnvForbiddenActions(
 ): ColumnAction[] {
   if (environment !== 'lower-env' || !label) return [];
   if (label === 'phi.direct' || label === 'free_text_possible_phi') {
-    return ['keep', 'generalize', 'cast'];
+    return ['keep', 'generalize', 'cast', 'categorical', 'noise'];
   }
   if (label === 'secret') {
-    return ['keep', 'redact', 'generalize', 'cast'];
+    return ['keep', 'redact', 'generalize', 'cast', 'categorical', 'noise'];
   }
   return [];
 }

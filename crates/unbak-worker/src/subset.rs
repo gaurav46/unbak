@@ -2155,11 +2155,11 @@ impl RootSampleTransform {
     #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     fn row_in_sample(&self, key_bytes: &[u8]) -> bool {
         const BUCKETS: u64 = 1_000_000;
-        if self.sample_percent >= 100.0 {
-            return true;
-        }
         if !self.sample_percent.is_finite() || self.sample_percent <= 0.0 {
             return false;
+        }
+        if self.sample_percent >= 100.0 {
+            return true;
         }
         let mut hasher = self.base_hasher.clone();
         hasher.update(key_bytes);
@@ -4299,6 +4299,24 @@ mod tests {
                 transform.row_in_sample(&key_bytes),
                 ref_keep,
                 "RootSampleTransform midstate decision diverged at key {i}"
+            );
+        }
+
+        // Non-finite and non-positive sample percentages must always fail closed to false.
+        for bad_pct in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN, 0.0, -5.0] {
+            let bad_transform = RootSampleTransform::new(
+                table.clone(),
+                bad_pct,
+                seed_ref.clone(),
+                vec!["id".to_owned()],
+                None,
+                Vec::new(),
+                Vec::new(),
+                Arc::new(KeptKeyStore::in_temp_dir(4096).expect("store")),
+            );
+            assert!(
+                !bad_transform.row_in_sample(&[1_u8, 42]),
+                "expected sample_percent={bad_pct} to fail closed"
             );
         }
     }
