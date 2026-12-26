@@ -1973,6 +1973,13 @@
       },
       "CreateNotificationChannelRequest": {
         "properties": {
+          "custom_headers": {
+            "items": {
+              "$ref": "#/components/schemas/WebhookCustomHeader"
+            },
+            "maxItems": 16,
+            "type": "array"
+          },
           "enabled": {
             "default": true,
             "type": "boolean"
@@ -1996,6 +2003,13 @@
           },
           "name": {
             "type": "string"
+          },
+          "payload_properties": {
+            "items": {
+              "$ref": "#/components/schemas/WebhookPayloadProperty"
+            },
+            "maxItems": 32,
+            "type": "array"
           },
           "pipeline_ids": {
             "default": [],
@@ -3770,6 +3784,13 @@
             "format": "date-time",
             "type": "string"
           },
+          "custom_headers": {
+            "items": {
+              "$ref": "#/components/schemas/WebhookCustomHeader"
+            },
+            "maxItems": 16,
+            "type": "array"
+          },
           "enabled": {
             "type": "boolean"
           },
@@ -3794,6 +3815,13 @@
           },
           "name": {
             "type": "string"
+          },
+          "payload_properties": {
+            "items": {
+              "$ref": "#/components/schemas/WebhookPayloadProperty"
+            },
+            "maxItems": 32,
+            "type": "array"
           },
           "pipeline_ids": {
             "items": {
@@ -8545,6 +8573,13 @@
               "null"
             ]
           },
+          "custom_headers": {
+            "items": {
+              "$ref": "#/components/schemas/WebhookCustomHeader"
+            },
+            "maxItems": 16,
+            "type": "array"
+          },
           "events": {
             "default": [],
             "items": {
@@ -8558,6 +8593,13 @@
           "name": {
             "default": "",
             "type": "string"
+          },
+          "payload_properties": {
+            "items": {
+              "$ref": "#/components/schemas/WebhookPayloadProperty"
+            },
+            "maxItems": 32,
+            "type": "array"
           },
           "recipients": {
             "default": [],
@@ -9170,6 +9212,16 @@
       },
       "UpdateNotificationChannelRequest": {
         "properties": {
+          "custom_headers": {
+            "items": {
+              "$ref": "#/components/schemas/WebhookCustomHeader"
+            },
+            "maxItems": 16,
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "enabled": {
             "type": [
               "boolean",
@@ -9207,6 +9259,16 @@
           "name": {
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "payload_properties": {
+            "items": {
+              "$ref": "#/components/schemas/WebhookPayloadProperty"
+            },
+            "maxItems": 32,
+            "type": [
+              "array",
               "null"
             ]
           },
@@ -9951,6 +10013,60 @@
           "username",
           "display_name",
           "expires_at"
+        ],
+        "type": "object"
+      },
+      "WebhookCustomHeader": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "secret_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "value": {
+            "maxLength": 2048,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "value_prefix": {
+            "maxLength": 64,
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "WebhookPayloadProperty": {
+        "additionalProperties": false,
+        "properties": {
+          "key": {
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "value_template": {
+            "maxLength": 2048,
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "value_template"
         ],
         "type": "object"
       },

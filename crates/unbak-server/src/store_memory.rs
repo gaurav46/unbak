@@ -153,8 +153,9 @@ use crate::store::{
     sanitize_text_bounded_bytes, summarize_user_agent, target_endpoint_changed,
     validate_api_token_request, validate_api_token_scopes, validate_connection_config,
     validate_custom_rule_pack, validate_custom_transform_preset, validate_email_address,
-    validate_notification_channel_name, validate_notification_email_recipients,
-    validate_notification_environments, validate_notification_events,
+    validate_notification_channel_name, validate_notification_custom_headers,
+    validate_notification_email_recipients, validate_notification_environments,
+    validate_notification_events, validate_notification_payload_properties,
     validate_notification_pipeline_ids, validate_notification_webhook_url,
     validate_object_store_url, validate_password_strength, validate_policy_definition,
     validate_policy_definition_with_lookup, validate_role_slug, validate_smtp_host,
@@ -606,50 +607,78 @@ fn validate_and_record_tls_client_secret_binding(
     Ok(())
 }
 
-fn validate_notification_secret_reference(
+fn collect_channel_secret_ids(
+    signing_secret_id: Option<Uuid>,
+    custom_headers: &[crate::models::WebhookCustomHeader],
+) -> BTreeSet<Uuid> {
+    let mut ids = BTreeSet::new();
+    if let Some(id) = signing_secret_id {
+        ids.insert(id);
+    }
+    for header in custom_headers {
+        if let Some(id) = header.secret_id {
+            ids.insert(id);
+        }
+    }
+    ids
+}
+
+fn validate_notification_secret_references(
     guard: &StoreInner,
     actor: &AuthUser,
     channel_kind: NotificationChannelKind,
-    next_secret_id: Option<Uuid>,
-    existing_secret_id: Option<Uuid>,
+    next_signing_secret_id: Option<Uuid>,
+    next_header_secret_ids: &[Uuid],
+    existing_secret_ids: &BTreeSet<Uuid>,
     url_changed: bool,
 ) -> Result<()> {
-    let Some(secret_id) = next_secret_id else {
+    let mut next_secret_ids = BTreeSet::new();
+    if let Some(id) = next_signing_secret_id {
+        next_secret_ids.insert(id);
+    }
+    for &id in next_header_secret_ids {
+        next_secret_ids.insert(id);
+    }
+    if next_secret_ids.is_empty() {
         return Ok(());
-    };
+    }
     if channel_kind != NotificationChannelKind::GenericWebhook {
         return Err(ServerError::Validation(
             "secret_id is only supported for `generic_webhook` notification channels; Slack and email channels do not use per-channel webhook signing secrets"
                 .to_owned(),
         ));
     }
-    let secret_changed = existing_secret_id != Some(secret_id);
+    let added_or_changed = next_secret_ids
+        .iter()
+        .any(|id| !existing_secret_ids.contains(id));
     if !actor.has_permission(Permission::KeysManage) {
-        if secret_changed {
+        if added_or_changed {
             return Err(ServerError::Forbidden(
-                "attaching or changing a notification channel signing secret requires `keys:manage` permission"
+                "attaching or changing a notification channel secret requires `keys:manage` permission"
                     .to_owned(),
             ));
         }
         if url_changed {
             return Err(ServerError::Forbidden(
-                "changing the URL of a signed notification channel requires `keys:manage` permission"
+                "changing the URL of a notification channel with bound secrets requires `keys:manage` permission"
                     .to_owned(),
             ));
         }
     }
-    let stored = guard
-        .secrets
-        .get(&secret_id)
-        .ok_or_else(|| ServerError::NotFound {
-            resource: "secret",
-            id: secret_id.to_string(),
-        })?;
-    if !is_allowed_webhook_secret_purpose(&stored.meta.purpose) {
-        return Err(ServerError::Validation(
-            "secret_id references a secret whose purpose is not permitted for webhook signing; use a `webhook_signing` secret"
-                .to_owned(),
-        ));
+    for secret_id in next_secret_ids {
+        let stored = guard
+            .secrets
+            .get(&secret_id)
+            .ok_or_else(|| ServerError::NotFound {
+                resource: "secret",
+                id: secret_id.to_string(),
+            })?;
+        if !is_allowed_webhook_secret_purpose(&stored.meta.purpose) {
+            return Err(ServerError::Validation(
+                "secret_id references a secret whose purpose is not permitted for webhook authentication or signing; use a `webhook_signing` secret"
+                    .to_owned(),
+            ));
+        }
     }
     Ok(())
 }
@@ -788,14 +817,14 @@ fn compute_secrets_used_by(guard: &StoreInner, secrets: &mut [SecretRef]) {
         }
 
         for ch in guard.notification_channels.values() {
-            if let Some(secret_id) = ch.secret_id
-                && let Some(&idx) = index_by_id.get(&secret_id)
-            {
-                secrets[idx].used_by.push(SecretUsageRef {
-                    resource_kind: "notification_channel".to_owned(),
-                    resource_id: ch.id,
-                    resource_name: ch.name.clone(),
-                });
+            for secret_id in collect_channel_secret_ids(ch.secret_id, &ch.custom_headers) {
+                if let Some(&idx) = index_by_id.get(&secret_id) {
+                    secrets[idx].used_by.push(SecretUsageRef {
+                        resource_kind: "notification_channel".to_owned(),
+                        resource_id: ch.id,
+                        resource_name: ch.name.clone(),
+                    });
+                }
             }
         }
 
@@ -892,7 +921,13 @@ fn compute_secret_used_by(guard: &StoreInner, secret_id: Uuid) -> Vec<SecretUsag
             guard
                 .notification_channels
                 .values()
-                .filter(|ch| ch.secret_id == Some(secret_id))
+                .filter(|ch| {
+                    ch.secret_id == Some(secret_id)
+                        || ch
+                            .custom_headers
+                            .iter()
+                            .any(|h| h.secret_id == Some(secret_id))
+                })
                 .map(|ch| SecretUsageRef {
                     resource_kind: "notification_channel".to_owned(),
                     resource_id: ch.id,
@@ -21151,6 +21186,11 @@ impl MetadataStore for InMemoryStore {
         let events = validate_notification_events(&req.events)?;
         let pipeline_ids = validate_notification_pipeline_ids(&req.pipeline_ids)?;
         let environments = validate_notification_environments(&req.environments);
+        let custom_headers = validate_notification_custom_headers(req.kind, &req.custom_headers)?;
+        let payload_properties =
+            validate_notification_payload_properties(req.kind, &req.payload_properties)?;
+        let header_secret_ids: Vec<Uuid> =
+            custom_headers.iter().filter_map(|h| h.secret_id).collect();
 
         self.audited_write(|guard| {
             if guard.notification_channels.len() >= MAX_NOTIFICATION_CHANNELS {
@@ -21158,12 +21198,13 @@ impl MetadataStore for InMemoryStore {
                     "maximum of {MAX_NOTIFICATION_CHANNELS} notification channels reached"
                 )));
             }
-            validate_notification_secret_reference(
+            validate_notification_secret_references(
                 guard,
                 actor,
                 req.kind,
                 req.secret_id,
-                None,
+                &header_secret_ids,
+                &BTreeSet::new(),
                 false,
             )?;
             for &pipeline_id in &pipeline_ids {
@@ -21184,6 +21225,10 @@ impl MetadataStore for InMemoryStore {
                 )));
             }
             let now = Timestamp::now();
+            let secret_headers_count = custom_headers
+                .iter()
+                .filter(|h| h.secret_id.is_some())
+                .count();
             let channel = NotificationChannel {
                 id: Uuid::new_v4(),
                 name,
@@ -21195,6 +21240,8 @@ impl MetadataStore for InMemoryStore {
                 environments,
                 enabled: req.enabled,
                 secret_id: req.secret_id,
+                custom_headers,
+                payload_properties,
                 created_at: now,
                 updated_at: now,
             };
@@ -21217,6 +21264,9 @@ impl MetadataStore for InMemoryStore {
                     "pipeline_ids_count": channel.pipeline_ids.len(),
                     "environments": channel.environments,
                     "signed": channel.secret_id.is_some(),
+                    "custom_headers_count": channel.custom_headers.len(),
+                    "secret_headers_count": secret_headers_count,
+                    "custom_payload_properties_count": channel.payload_properties.len(),
                 }),
             };
             Ok((channel, audit_event))
@@ -21248,7 +21298,14 @@ impl MetadataStore for InMemoryStore {
             .map(validate_notification_environments);
 
         self.audited_write(|guard| {
-            let (existing_kind, existing_url, existing_recipients, existing_secret_id) = guard
+            let (
+                existing_kind,
+                existing_url,
+                existing_recipients,
+                existing_secret_id,
+                existing_custom_headers,
+                existing_payload_properties,
+            ) = guard
                 .notification_channels
                 .get(&channel_id)
                 .map(|existing| {
@@ -21257,6 +21314,8 @@ impl MetadataStore for InMemoryStore {
                         existing.url.clone(),
                         existing.recipients.clone(),
                         existing.secret_id,
+                        existing.custom_headers.clone(),
+                        existing.payload_properties.clone(),
                     )
                 })
                 .ok_or_else(|| ServerError::NotFound {
@@ -21291,17 +21350,43 @@ impl MetadataStore for InMemoryStore {
                     (url, Vec::new())
                 }
             };
+            let validated_custom_headers = match req.custom_headers {
+                Some(ref raw_headers) => {
+                    validate_notification_custom_headers(next_kind, raw_headers)?
+                }
+                None if next_kind == NotificationChannelKind::GenericWebhook => {
+                    existing_custom_headers.clone()
+                }
+                None => Vec::new(),
+            };
+            let validated_payload_properties = match req.payload_properties {
+                Some(ref raw_props) => {
+                    validate_notification_payload_properties(next_kind, raw_props)?
+                }
+                None if next_kind == NotificationChannelKind::GenericWebhook => {
+                    existing_payload_properties
+                }
+                None => Vec::new(),
+            };
             let next_secret_id = match req.secret_id {
                 Some(opt) => opt,
-                None => existing_secret_id,
+                None if next_kind == NotificationChannelKind::GenericWebhook => existing_secret_id,
+                None => None,
             };
+            let next_header_secret_ids: Vec<Uuid> = validated_custom_headers
+                .iter()
+                .filter_map(|h| h.secret_id)
+                .collect();
+            let existing_secret_ids =
+                collect_channel_secret_ids(existing_secret_id, &existing_custom_headers);
             let url_changed = validated_url != existing_url;
-            validate_notification_secret_reference(
+            validate_notification_secret_references(
                 guard,
                 actor,
                 next_kind,
                 next_secret_id,
-                existing_secret_id,
+                &next_header_secret_ids,
+                &existing_secret_ids,
                 url_changed,
             )?;
             if let Some(ref pipeline_ids) = next_pipeline_ids {
@@ -21350,13 +21435,18 @@ impl MetadataStore for InMemoryStore {
                 if let Some(enabled) = req.enabled {
                     entry.enabled = enabled;
                 }
-                if let Some(secret_opt) = req.secret_id {
-                    entry.secret_id = secret_opt;
-                }
+                entry.secret_id = next_secret_id;
+                entry.custom_headers = validated_custom_headers;
+                entry.payload_properties = validated_payload_properties;
                 entry.updated_at = Timestamp::now();
                 entry.clone()
             };
             self.publish_notification_routing_snapshot(&guard.notification_channels);
+            let secret_headers_count = updated
+                .custom_headers
+                .iter()
+                .filter(|h| h.secret_id.is_some())
+                .count();
             let audit_event = AuditEvent {
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
@@ -21372,6 +21462,9 @@ impl MetadataStore for InMemoryStore {
                     "pipeline_ids_count": updated.pipeline_ids.len(),
                     "environments": updated.environments,
                     "signed": updated.secret_id.is_some(),
+                    "custom_headers_count": updated.custom_headers.len(),
+                    "secret_headers_count": secret_headers_count,
+                    "custom_payload_properties_count": updated.payload_properties.len(),
                 }),
             };
             Ok((updated, audit_event))
@@ -21622,17 +21715,21 @@ impl MetadataStore for InMemoryStore {
         kind: NotificationChannelKind,
         url: &str,
         secret_id: Option<Uuid>,
+        header_secret_ids: &[Uuid],
     ) -> Result<()> {
         let guard = self.read()?;
         let existing = channel_id.and_then(|id| guard.notification_channels.get(&id));
-        let existing_secret_id = existing.and_then(|c| c.secret_id);
+        let existing_secret_ids = existing
+            .map(|c| collect_channel_secret_ids(c.secret_id, &c.custom_headers))
+            .unwrap_or_default();
         let url_changed = existing.is_none_or(|c| c.url != url);
-        validate_notification_secret_reference(
+        validate_notification_secret_references(
             &guard,
             actor,
             kind,
             secret_id,
-            existing_secret_id,
+            header_secret_ids,
+            &existing_secret_ids,
             url_changed,
         )
     }
@@ -34245,6 +34342,8 @@ mod tests {
                     environments: Vec::new(),
                     enabled: true,
                     secret_id: None,
+                    custom_headers: Vec::new(),
+                    payload_properties: Vec::new(),
                 },
             )
             .await
@@ -34653,6 +34752,8 @@ mod tests {
                     environments: Vec::new(),
                     enabled: true,
                     secret_id: Some(webhook_secret.id),
+                    custom_headers: Vec::new(),
+                    payload_properties: Vec::new(),
                 },
             )
             .await

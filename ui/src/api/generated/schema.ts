@@ -2733,6 +2733,7 @@ export interface components {
             ssh_tunnel_secret_id?: string | null;
         };
         CreateNotificationChannelRequest: {
+            custom_headers?: components["schemas"]["WebhookCustomHeader"][];
             /** @default true */
             enabled: boolean;
             /** @default [] */
@@ -2740,6 +2741,7 @@ export interface components {
             events: components["schemas"]["RealtimeEventKind"][];
             kind: components["schemas"]["NotificationChannelKind"];
             name: string;
+            payload_properties?: components["schemas"]["WebhookPayloadProperty"][];
             /** @default [] */
             pipeline_ids: string[];
             /** @default [] */
@@ -3167,6 +3169,7 @@ export interface components {
         NotificationChannel: {
             /** Format: date-time */
             created_at: string;
+            custom_headers?: components["schemas"]["WebhookCustomHeader"][];
             enabled: boolean;
             environments: components["schemas"]["PolicyEnvironment"][];
             events: components["schemas"]["RealtimeEventKind"][];
@@ -3174,6 +3177,7 @@ export interface components {
             id: string;
             kind: components["schemas"]["NotificationChannelKind"];
             name: string;
+            payload_properties?: components["schemas"]["WebhookPayloadProperty"][];
             pipeline_ids: string[];
             recipients: string[];
             /** Format: uuid */
@@ -4289,11 +4293,13 @@ export interface components {
         TestNotificationChannelDraftRequest: {
             /** Format: uuid */
             channel_id?: string | null;
+            custom_headers?: components["schemas"]["WebhookCustomHeader"][];
             /** @default [] */
             events: components["schemas"]["RealtimeEventKind"][];
             kind: components["schemas"]["NotificationChannelKind"];
             /** @default  */
             name: string;
+            payload_properties?: components["schemas"]["WebhookPayloadProperty"][];
             /** @default [] */
             recipients: string[];
             /** Format: uuid */
@@ -4423,11 +4429,13 @@ export interface components {
             ssh_tunnel_secret_id?: string | null;
         };
         UpdateNotificationChannelRequest: {
+            custom_headers?: components["schemas"]["WebhookCustomHeader"][] | null;
             enabled?: boolean | null;
             environments?: components["schemas"]["PolicyEnvironment"][] | null;
             events?: components["schemas"]["RealtimeEventKind"][] | null;
             kind?: components["schemas"]["NotificationChannelKind"] | null;
             name?: string | null;
+            payload_properties?: components["schemas"]["WebhookPayloadProperty"][] | null;
             pipeline_ids?: string[] | null;
             recipients?: string[] | null;
             /** Format: uuid */
@@ -4601,6 +4609,17 @@ export interface components {
             reset_id: string;
             username: string;
             valid: boolean;
+        };
+        WebhookCustomHeader: {
+            name: string;
+            /** Format: uuid */
+            secret_id?: string | null;
+            value?: string | null;
+            value_prefix?: string | null;
+        };
+        WebhookPayloadProperty: {
+            key: string;
+            value_template: string;
         };
         /** @enum {string} */
         WorkerActivityKind: "idle" | "probe" | "discovery" | "partition";

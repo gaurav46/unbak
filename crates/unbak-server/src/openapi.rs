@@ -6237,6 +6237,32 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "WebhookCustomHeader",
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name"],
+            "properties": {
+                "name": { "type": "string", "minLength": 1, "maxLength": 128 },
+                "value": { "type": ["string", "null"], "maxLength": 2048 },
+                "secret_id": { "type": ["string", "null"], "format": "uuid" },
+                "value_prefix": { "type": ["string", "null"], "maxLength": 64 }
+            }
+        }),
+    );
+    add(
+        "WebhookPayloadProperty",
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["key", "value_template"],
+            "properties": {
+                "key": { "type": "string", "minLength": 1, "maxLength": 128 },
+                "value_template": { "type": "string", "maxLength": 2048 }
+            }
+        }),
+    );
+    add(
         "TestNotificationChannelDraftRequest",
         json!({
             "type": "object",
@@ -6248,7 +6274,9 @@ fn build_schemas() -> Value {
                 "recipients": { "type": "array", "items": { "type": "string", "format": "email" }, "maxItems": 20, "default": [] },
                 "events": { "type": "array", "items": ref_schema("RealtimeEventKind"), "default": [] },
                 "secret_id": { "type": ["string", "null"], "format": "uuid" },
-                "channel_id": { "type": ["string", "null"], "format": "uuid" }
+                "channel_id": { "type": ["string", "null"], "format": "uuid" },
+                "custom_headers": { "type": "array", "items": ref_schema("WebhookCustomHeader"), "maxItems": 16 },
+                "payload_properties": { "type": "array", "items": ref_schema("WebhookPayloadProperty"), "maxItems": 32 }
             }
         }),
     );
@@ -6299,6 +6327,8 @@ fn build_schemas() -> Value {
                 "environments": { "type": "array", "items": ref_schema("PolicyEnvironment") },
                 "enabled": { "type": "boolean" },
                 "secret_id": { "type": ["string", "null"], "format": "uuid" },
+                "custom_headers": { "type": "array", "items": ref_schema("WebhookCustomHeader"), "maxItems": 16 },
+                "payload_properties": { "type": "array", "items": ref_schema("WebhookPayloadProperty"), "maxItems": 32 },
                 "created_at": { "type": "string", "format": "date-time" },
                 "updated_at": { "type": "string", "format": "date-time" }
             }
@@ -6318,7 +6348,9 @@ fn build_schemas() -> Value {
                 "pipeline_ids": { "type": "array", "items": { "type": "string", "format": "uuid" }, "default": [] },
                 "environments": { "type": "array", "items": ref_schema("PolicyEnvironment"), "default": [] },
                 "enabled": { "type": "boolean", "default": true },
-                "secret_id": { "type": ["string", "null"], "format": "uuid" }
+                "secret_id": { "type": ["string", "null"], "format": "uuid" },
+                "custom_headers": { "type": "array", "items": ref_schema("WebhookCustomHeader"), "maxItems": 16 },
+                "payload_properties": { "type": "array", "items": ref_schema("WebhookPayloadProperty"), "maxItems": 32 }
             }
         }),
     );
@@ -6335,7 +6367,9 @@ fn build_schemas() -> Value {
                 "pipeline_ids": { "type": ["array", "null"], "items": { "type": "string", "format": "uuid" } },
                 "environments": { "type": ["array", "null"], "items": ref_schema("PolicyEnvironment") },
                 "enabled": { "type": ["boolean", "null"] },
-                "secret_id": { "type": ["string", "null"], "format": "uuid" }
+                "secret_id": { "type": ["string", "null"], "format": "uuid" },
+                "custom_headers": { "type": ["array", "null"], "items": ref_schema("WebhookCustomHeader"), "maxItems": 16 },
+                "payload_properties": { "type": ["array", "null"], "items": ref_schema("WebhookPayloadProperty"), "maxItems": 32 }
             }
         }),
     );

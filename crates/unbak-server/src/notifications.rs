@@ -53,16 +53,17 @@ use crate::models::{
     NotificationChannel, NotificationChannelKind, NotificationDelivery, NotificationDeliveryStatus,
     PolicyEnvironment, SmtpTestMode, SmtpTlsMode, TestNotificationChannelDraftRequest,
     TestNotificationChannelDraftResponse, TestWorkspaceSmtpSettingsRequest,
-    TestWorkspaceSmtpSettingsResponse,
+    TestWorkspaceSmtpSettingsResponse, WebhookPayloadProperty,
 };
 use crate::probes::{ProbePolicy, validate_probe_hostname, validate_probe_ip};
 use crate::store::{
     MAX_NOTIFICATION_PAYLOAD_PREVIEW_BYTES, MAX_NOTIFICATION_RESPONSE_SNIPPET_BYTES,
     MAX_NOTIFICATION_URL_LEN, MetadataStore, sanitize_error_detail, sanitize_text_bounded_bytes,
     validate_email_address, validate_notification_channel_name,
-    validate_notification_email_recipients, validate_notification_events,
+    validate_notification_custom_headers, validate_notification_email_recipients,
+    validate_notification_events, validate_notification_payload_properties,
     validate_notification_webhook_url, validate_smtp_host, validate_smtp_port,
-    validate_smtp_username,
+    validate_smtp_username, validate_webhook_header_name,
 };
 
 type HmacSha256 = Hmac<Sha256>;
@@ -268,6 +269,92 @@ pub fn build_generic_webhook_payload(
         "summary": event.summary,
         "is_test": is_test,
     })
+}
+
+/// Render a `{variable}` string template in a single pass against the 14 metadata-only event
+/// fields. Unknown `{placeholders}` are preserved verbatim, and substituted values are never
+/// re-scanned (preventing double-substitution).
+#[must_use]
+pub fn render_webhook_template(template: &str, variables: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(template.len());
+    let bytes = template.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'{'
+            && let Some(rest) = template.get(i + 1..)
+            && let Some(rel_end) = rest.find('}')
+        {
+            let token = &rest[..rel_end];
+            if !token.is_empty()
+                && !token.contains('{')
+                && let Some((_, val)) = variables.iter().find(|(k, _)| *k == token)
+            {
+                out.push_str(val);
+                i += 1 + rel_end + 1;
+                continue;
+            }
+        }
+        let Some(ch) = template.get(i..).and_then(|s| s.chars().next()) else {
+            break;
+        };
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Build the metadata-only JSON payload for a `generic_webhook` target, applying optional
+/// structured `payload_properties` with `{variable}` substitution over the 14 metadata-only event
+/// fields. Falls back to [`build_generic_webhook_payload`] when `payload_properties` is empty.
+#[must_use]
+pub fn build_generic_webhook_payload_with_properties(
+    event: &RealtimeEvent,
+    delivery_id: Uuid,
+    is_test: bool,
+    payload_properties: &[WebhookPayloadProperty],
+) -> Value {
+    if payload_properties.is_empty() {
+        return build_generic_webhook_payload(event, delivery_id, is_test);
+    }
+
+    let delivery_id_str = delivery_id.to_string();
+    let event_id_str = event.id.to_string();
+    let event_kind_str = serde_json::to_value(event.kind)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_else(|| format!("{:?}", event.kind));
+    let severity_str = serde_json::to_value(event.severity)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_else(|| format!("{:?}", event.severity));
+    let occurred_at_str = event.occurred_at.to_string();
+    let console_path_str = console_path_for_event(event);
+    let parent_id_str = event.parent_id.as_deref().unwrap_or("");
+    let is_test_str = if is_test { "true" } else { "false" };
+
+    let vars: [(&str, &str); 14] = [
+        ("delivery_id", &delivery_id_str),
+        ("event_id", &event_id_str),
+        ("event_kind", &event_kind_str),
+        ("severity", &severity_str),
+        ("occurred_at", &occurred_at_str),
+        ("screen", &event.screen),
+        ("console_path", &console_path_str),
+        ("actor_username", &event.actor_username),
+        ("actor_role", &event.actor_role),
+        ("resource_kind", &event.resource_kind),
+        ("resource_id", &event.resource_id),
+        ("parent_id", parent_id_str),
+        ("summary", &event.summary),
+        ("is_test", is_test_str),
+    ];
+
+    let mut obj = serde_json::Map::with_capacity(payload_properties.len());
+    for prop in payload_properties {
+        let rendered = render_webhook_template(&prop.value_template, &vars);
+        obj.insert(prop.key.clone(), Value::String(rendered));
+    }
+    Value::Object(obj)
 }
 
 /// Build a native Slack Block Kit JSON payload for a `slack_webhook` target.
@@ -918,15 +1005,18 @@ enum AttemptOutcome {
 }
 
 fn build_payload_and_preview(
-    channel_kind: NotificationChannelKind,
+    channel: &NotificationChannel,
     event: &RealtimeEvent,
     delivery_id: Uuid,
     is_test: bool,
 ) -> (Value, Option<String>) {
-    let payload = match channel_kind {
-        NotificationChannelKind::GenericWebhook => {
-            build_generic_webhook_payload(event, delivery_id, is_test)
-        }
+    let payload = match channel.kind {
+        NotificationChannelKind::GenericWebhook => build_generic_webhook_payload_with_properties(
+            event,
+            delivery_id,
+            is_test,
+            &channel.payload_properties,
+        ),
         NotificationChannelKind::SlackWebhook => build_slack_webhook_payload(event, is_test),
         NotificationChannelKind::Email => build_email_preview_payload(event, delivery_id, is_test),
     };
@@ -1455,6 +1545,138 @@ async fn send_single_attempt(
         .and_then(|v| v.as_str().map(str::to_owned))
         .unwrap_or_else(|| "unknown".to_owned());
 
+    let mut resolved_custom_headers: Vec<(
+        reqwest::header::HeaderName,
+        reqwest::header::HeaderValue,
+    )> = Vec::new();
+    if channel.kind == NotificationChannelKind::GenericWebhook && !channel.custom_headers.is_empty()
+    {
+        for header in &channel.custom_headers {
+            let validated_name = match validate_webhook_header_name(&header.name) {
+                Ok(n) => n,
+                Err(err) => {
+                    return AttemptOutcome::FailedPermanent {
+                        http_status: None,
+                        detail: format!("invalid custom header configuration: {err}"),
+                        response_snippet: None,
+                    };
+                }
+            };
+            let header_name =
+                match reqwest::header::HeaderName::from_bytes(validated_name.as_bytes()) {
+                    Ok(name) => name,
+                    Err(_) => {
+                        return AttemptOutcome::FailedPermanent {
+                            http_status: None,
+                            detail: format!(
+                                "custom header `{validated_name}` is not a valid HTTP header name"
+                            ),
+                            response_snippet: None,
+                        };
+                    }
+                };
+            let header_value = match (&header.value, header.secret_id) {
+                (Some(plain), None) => {
+                    if plain.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                        return AttemptOutcome::FailedPermanent {
+                            http_status: None,
+                            detail: format!(
+                                "custom header `{validated_name}` value contains forbidden control characters"
+                            ),
+                            response_snippet: None,
+                        };
+                    }
+                    match reqwest::header::HeaderValue::from_str(plain) {
+                        Ok(val) => val,
+                        Err(_) => {
+                            return AttemptOutcome::FailedPermanent {
+                                http_status: None,
+                                detail: format!(
+                                    "custom header `{validated_name}` value is not a valid HTTP header value"
+                                ),
+                                response_snippet: None,
+                            };
+                        }
+                    }
+                }
+                (None, Some(secret_id)) => {
+                    let secret_bytes = match store.unwrap_webhook_signing_secret(secret_id).await {
+                        Ok(bytes) => bytes,
+                        Err(_) => {
+                            return AttemptOutcome::FailedPermanent {
+                                http_status: None,
+                                detail: format!(
+                                    "custom header `{validated_name}` secret unavailable or could not be unwrapped"
+                                ),
+                                response_snippet: None,
+                            };
+                        }
+                    };
+                    let secret_text = match std::str::from_utf8(secret_bytes.expose_secret()) {
+                        Ok(s) => s,
+                        Err(_) => {
+                            return AttemptOutcome::FailedPermanent {
+                                http_status: None,
+                                detail: format!(
+                                    "custom header `{validated_name}` secret is not valid UTF-8"
+                                ),
+                                response_snippet: None,
+                            };
+                        }
+                    };
+                    if secret_text.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                        return AttemptOutcome::FailedPermanent {
+                            http_status: None,
+                            detail: format!(
+                                "custom header `{validated_name}` secret contains forbidden control characters"
+                            ),
+                            response_snippet: None,
+                        };
+                    }
+                    let prefix = header.value_prefix.as_deref().unwrap_or("");
+                    if prefix.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                        return AttemptOutcome::FailedPermanent {
+                            http_status: None,
+                            detail: format!(
+                                "custom header `{validated_name}` prefix contains forbidden control characters"
+                            ),
+                            response_snippet: None,
+                        };
+                    }
+                    let mut combined =
+                        Zeroizing::new(String::with_capacity(prefix.len() + secret_text.len()));
+                    combined.push_str(prefix);
+                    combined.push_str(secret_text);
+                    match reqwest::header::HeaderValue::from_str(&combined) {
+                        Ok(mut val) => {
+                            val.set_sensitive(true);
+                            val
+                        }
+                        Err(_) => {
+                            return AttemptOutcome::FailedPermanent {
+                                http_status: None,
+                                detail: format!(
+                                    "custom header `{validated_name}` resolved value is not a valid HTTP header value"
+                                ),
+                                response_snippet: None,
+                            };
+                        }
+                    }
+                }
+                _ => {
+                    return AttemptOutcome::FailedPermanent {
+                        http_status: None,
+                        detail: format!(
+                            "custom header `{validated_name}` must specify either a value or a secret"
+                        ),
+                        response_snippet: None,
+                    };
+                }
+            };
+            resolved_custom_headers.push((header_name, header_value));
+        }
+    }
+
     let mut req_builder = client
         .post(target_url)
         .timeout(per_attempt_timeout)
@@ -1466,6 +1688,10 @@ async fn send_single_attempt(
 
     if let Some(sig) = signature_header {
         req_builder = req_builder.header("X-Unbak-Signature-256", sig);
+    }
+
+    for (header_name, header_value) in resolved_custom_headers {
+        req_builder = req_builder.header(header_name, header_value);
     }
 
     let snippet_timeout = per_attempt_timeout.min(Duration::from_secs(1));
@@ -1578,7 +1804,7 @@ async fn deliver_to_channel_inner(
 ) -> NotificationDelivery {
     let delivery_id = Uuid::new_v4();
     let (payload, request_payload_preview) =
-        build_payload_and_preview(channel.kind, event, delivery_id, is_test);
+        build_payload_and_preview(channel, event, delivery_id, is_test);
 
     let mut attempts = 0u32;
     let mut final_status = NotificationDeliveryStatus::Failed;
@@ -2270,6 +2496,11 @@ pub async fn test_notification_channel_draft(
         validate_notification_events(&req.events)?
     };
 
+    let custom_headers = validate_notification_custom_headers(req.kind, &req.custom_headers)?;
+    let payload_properties =
+        validate_notification_payload_properties(req.kind, &req.payload_properties)?;
+    let header_secret_ids: Vec<Uuid> = custom_headers.iter().filter_map(|h| h.secret_id).collect();
+
     store
         .validate_notification_channel_secret_binding(
             actor,
@@ -2277,6 +2508,7 @@ pub async fn test_notification_channel_draft(
             req.kind,
             &url,
             req.secret_id,
+            &header_secret_ids,
         )
         .await?;
 
@@ -2292,6 +2524,8 @@ pub async fn test_notification_channel_draft(
         environments: Vec::new(),
         enabled: true,
         secret_id: req.secret_id,
+        custom_headers,
+        payload_properties,
         created_at: now,
         updated_at: now,
     };
@@ -2324,7 +2558,7 @@ pub async fn test_notification_channel_draft(
 
     let delivery_id = Uuid::new_v4();
     let (payload, request_payload_preview) =
-        build_payload_and_preview(draft_channel.kind, &synthetic_event, delivery_id, true);
+        build_payload_and_preview(&draft_channel, &synthetic_event, delivery_id, true);
 
     let started = Instant::now();
     let outcome = send_single_attempt(
@@ -2577,6 +2811,8 @@ mod tests {
             environments: Vec::new(),
             enabled: true,
             secret_id,
+            custom_headers: Vec::new(),
+            payload_properties: Vec::new(),
             created_at: now,
             updated_at: now,
         }
@@ -3192,6 +3428,8 @@ mod tests {
                     environments: vec![PolicyEnvironment::ProdAnalytics],
                     enabled: true,
                     secret_id: None,
+                    custom_headers: Vec::new(),
+                    payload_properties: Vec::new(),
                 },
             )
             .await
@@ -3209,6 +3447,8 @@ mod tests {
                     environments: vec![PolicyEnvironment::LowerEnv],
                     enabled: true,
                     secret_id: None,
+                    custom_headers: Vec::new(),
+                    payload_properties: Vec::new(),
                 },
             )
             .await
@@ -3226,6 +3466,8 @@ mod tests {
                     environments: Vec::new(),
                     enabled: true,
                     secret_id: None,
+                    custom_headers: Vec::new(),
+                    payload_properties: Vec::new(),
                 },
             )
             .await
@@ -4453,12 +4695,7 @@ mod tests {
 
         // 2. Transient DNS errors from SsrfValidatingResolver must map to AttemptOutcome::Retryable.
         let delivery_id = Uuid::new_v4();
-        let (payload, _) = build_payload_and_preview(
-            NotificationChannelKind::GenericWebhook,
-            &event,
-            delivery_id,
-            false,
-        );
+        let (payload, _) = build_payload_and_preview(&ch, &event, delivery_id, false);
         let transient_resolver = Arc::new(SsrfValidatingResolver::with_test_lookup(
             ProbePolicy::strict(),
             Arc::new(|_host| {
@@ -4810,6 +5047,8 @@ mod tests {
                     environments: Vec::new(),
                     enabled: true,
                     secret_id: None,
+                    custom_headers: Vec::new(),
+                    payload_properties: Vec::new(),
                 },
             )
             .await
@@ -4830,6 +5069,8 @@ mod tests {
                     environments: Vec::new(),
                     enabled: true,
                     secret_id: None,
+                    custom_headers: Vec::new(),
+                    payload_properties: Vec::new(),
                 },
             )
             .await
@@ -4851,6 +5092,8 @@ mod tests {
                     environments: Vec::new(),
                     enabled: true,
                     secret_id: None,
+                    custom_headers: Vec::new(),
+                    payload_properties: Vec::new(),
                 },
             )
             .await
@@ -4872,6 +5115,8 @@ mod tests {
                         environments: Vec::new(),
                         enabled: true,
                         secret_id: None,
+                        custom_headers: Vec::new(),
+                        payload_properties: Vec::new(),
                     },
                 )
                 .await
@@ -4891,6 +5136,8 @@ mod tests {
                         environments: Vec::new(),
                         enabled: true,
                         secret_id: Some(webhook_secret_id),
+                        custom_headers: Vec::new(),
+                        payload_properties: Vec::new(),
                     },
                 )
                 .await
@@ -4912,6 +5159,8 @@ mod tests {
                         environments: Vec::new(),
                         enabled: true,
                         secret_id: None,
+                        custom_headers: Vec::new(),
+                        payload_properties: Vec::new(),
                     },
                 )
                 .await
@@ -4934,6 +5183,8 @@ mod tests {
                     environments: Vec::new(),
                     enabled: true,
                     secret_id: None,
+                    custom_headers: Vec::new(),
+                    payload_properties: Vec::new(),
                 },
             )
             .await
@@ -5108,6 +5359,8 @@ mod tests {
                     environments: Vec::new(),
                     enabled: true,
                     secret_id: None,
+                    custom_headers: Vec::new(),
+                    payload_properties: Vec::new(),
                 },
             )
             .await
@@ -5246,6 +5499,8 @@ mod tests {
                     environments: Vec::new(),
                     enabled: true,
                     secret_id: None,
+                    custom_headers: Vec::new(),
+                    payload_properties: Vec::new(),
                 },
             )
             .await
@@ -5477,6 +5732,8 @@ mod tests {
                     environments: Vec::new(),
                     enabled: true,
                     secret_id: None,
+                    custom_headers: Vec::new(),
+                    payload_properties: Vec::new(),
                 },
             )
             .await
@@ -5537,6 +5794,8 @@ mod tests {
                     environments: Vec::new(),
                     enabled: true,
                     secret_id: None,
+                    custom_headers: Vec::new(),
+                    payload_properties: Vec::new(),
                 },
             )
             .await
@@ -5676,6 +5935,8 @@ mod tests {
                     environments: Vec::new(),
                     enabled: true,
                     secret_id: None,
+                    custom_headers: Vec::new(),
+                    payload_properties: Vec::new(),
                 },
             )
             .await
@@ -5696,6 +5957,8 @@ mod tests {
                     environments: Vec::new(),
                     enabled: true,
                     secret_id: None,
+                    custom_headers: Vec::new(),
+                    payload_properties: Vec::new(),
                 },
             )
             .await
@@ -5713,6 +5976,8 @@ mod tests {
                     environments: Vec::new(),
                     enabled: false,
                     secret_id: None,
+                    custom_headers: Vec::new(),
+                    payload_properties: Vec::new(),
                 },
             )
             .await
@@ -5748,6 +6013,8 @@ mod tests {
                     environments: None,
                     enabled: Some(true),
                     secret_id: None,
+                    custom_headers: None,
+                    payload_properties: None,
                 },
             )
             .await
@@ -5776,6 +6043,8 @@ mod tests {
                     environments: None,
                     enabled: Some(false),
                     secret_id: None,
+                    custom_headers: None,
+                    payload_properties: None,
                 },
             )
             .await
@@ -6163,6 +6432,8 @@ mod tests {
                 events: vec![RealtimeEventKind::SchemaDriftDetected],
                 secret_id: Some(webhook_secret_id),
                 channel_id: None,
+                custom_headers: Vec::new(),
+                payload_properties: Vec::new(),
             },
             fast_loopback_config(),
         )
@@ -6213,6 +6484,8 @@ mod tests {
                 events: vec![RealtimeEventKind::RunFailed],
                 secret_id: None,
                 channel_id: None,
+                custom_headers: Vec::new(),
+                payload_properties: Vec::new(),
             },
             strict_cfg,
         )
@@ -6239,6 +6512,8 @@ mod tests {
                 events: vec![RealtimeEventKind::RunFailed],
                 secret_id: Some(webhook_secret_id),
                 channel_id: None,
+                custom_headers: Vec::new(),
+                payload_properties: Vec::new(),
             },
             fast_loopback_config(),
         )
@@ -6260,6 +6535,8 @@ mod tests {
                     environments: Vec::new(),
                     enabled: true,
                     secret_id: Some(webhook_secret_id),
+                    custom_headers: Vec::new(),
+                    payload_properties: Vec::new(),
                 },
             )
             .await
@@ -6275,6 +6552,8 @@ mod tests {
                 events: vec![RealtimeEventKind::RunFailed],
                 secret_id: Some(webhook_secret_id),
                 channel_id: Some(saved_channel.id),
+                custom_headers: Vec::new(),
+                payload_properties: Vec::new(),
             },
             fast_loopback_config(),
         )
@@ -6307,6 +6586,8 @@ mod tests {
                 events: vec![RealtimeEventKind::RunFailed],
                 secret_id: None,
                 channel_id: None,
+                custom_headers: Vec::new(),
+                payload_properties: Vec::new(),
             },
             fast_loopback_smtp_config(),
         )
@@ -6325,5 +6606,517 @@ mod tests {
 
         http_handle.abort();
         smtp_handle.abort();
+    }
+
+    #[test]
+    fn custom_headers_and_payload_properties_validation_rules() {
+        use crate::models::{WebhookCustomHeader, WebhookPayloadProperty};
+        use crate::store::{
+            MAX_WEBHOOK_CUSTOM_HEADERS, MAX_WEBHOOK_PAYLOAD_PROPERTIES,
+            validate_notification_custom_headers, validate_notification_payload_properties,
+        };
+
+        let secret_id = Uuid::new_v4();
+
+        // Valid plain + secret-backed headers with prefix.
+        let valid = validate_notification_custom_headers(
+            NotificationChannelKind::GenericWebhook,
+            &[
+                WebhookCustomHeader {
+                    name: " X-Routing-Key ".to_owned(),
+                    value: Some("prod-ops".to_owned()),
+                    secret_id: None,
+                    value_prefix: None,
+                },
+                WebhookCustomHeader {
+                    name: "Authorization".to_owned(),
+                    value: None,
+                    secret_id: Some(secret_id),
+                    value_prefix: Some("Bearer ".to_owned()),
+                },
+            ],
+        )
+        .expect("valid custom headers");
+        assert_eq!(valid.len(), 2);
+        assert_eq!(valid[0].name, "X-Routing-Key");
+        assert_eq!(valid[1].value_prefix.as_deref(), Some("Bearer "));
+        // Debug formatting must redact plain header values.
+        let dbg_str = format!("{:?}", valid[0]);
+        assert!(dbg_str.contains("<redacted>"));
+        assert!(!dbg_str.contains("prod-ops"));
+
+        // Reserved headers rejected (case-insensitive).
+        for reserved in [
+            "Host",
+            "content-length",
+            "Content-Type",
+            "X-Unbak-Event",
+            "x-unbak-signature-256",
+            "X-Unbak-Custom",
+        ] {
+            let err = validate_notification_custom_headers(
+                NotificationChannelKind::GenericWebhook,
+                &[WebhookCustomHeader {
+                    name: reserved.to_owned(),
+                    value: Some("abc".to_owned()),
+                    secret_id: None,
+                    value_prefix: None,
+                }],
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, ServerError::Validation(ref m) if m.contains("reserved")),
+                "expected reserved validation error for {reserved}, got {err:?}"
+            );
+        }
+
+        // Invalid header name, CRLF injection, duplicate names, cap > 16.
+        assert!(
+            validate_notification_custom_headers(
+                NotificationChannelKind::GenericWebhook,
+                &[WebhookCustomHeader {
+                    name: "Bad Header".to_owned(),
+                    value: Some("ok".to_owned()),
+                    secret_id: None,
+                    value_prefix: None,
+                }],
+            )
+            .is_err()
+        );
+        assert!(
+            validate_notification_custom_headers(
+                NotificationChannelKind::GenericWebhook,
+                &[WebhookCustomHeader {
+                    name: "X-Test".to_owned(),
+                    value: Some("line1\r\nX-Injected: yes".to_owned()),
+                    secret_id: None,
+                    value_prefix: None,
+                }],
+            )
+            .is_err()
+        );
+        assert!(
+            validate_notification_custom_headers(
+                NotificationChannelKind::GenericWebhook,
+                &[
+                    WebhookCustomHeader {
+                        name: "X-Custom".to_owned(),
+                        value: Some("a".to_owned()),
+                        secret_id: None,
+                        value_prefix: None,
+                    },
+                    WebhookCustomHeader {
+                        name: "x-custom".to_owned(),
+                        value: Some("b".to_owned()),
+                        secret_id: None,
+                        value_prefix: None,
+                    },
+                ],
+            )
+            .is_err()
+        );
+        let too_many_headers: Vec<WebhookCustomHeader> = (0..=MAX_WEBHOOK_CUSTOM_HEADERS)
+            .map(|i| WebhookCustomHeader {
+                name: format!("X-Header-{i}"),
+                value: Some("v".to_owned()),
+                secret_id: None,
+                value_prefix: None,
+            })
+            .collect();
+        assert!(
+            validate_notification_custom_headers(
+                NotificationChannelKind::GenericWebhook,
+                &too_many_headers,
+            )
+            .is_err()
+        );
+
+        // Mutually exclusive value vs secret_id, and value_prefix only with secret_id.
+        assert!(
+            validate_notification_custom_headers(
+                NotificationChannelKind::GenericWebhook,
+                &[WebhookCustomHeader {
+                    name: "X-Both".to_owned(),
+                    value: Some("v".to_owned()),
+                    secret_id: Some(secret_id),
+                    value_prefix: None,
+                }],
+            )
+            .is_err()
+        );
+        assert!(
+            validate_notification_custom_headers(
+                NotificationChannelKind::GenericWebhook,
+                &[WebhookCustomHeader {
+                    name: "X-Prefix-Plain".to_owned(),
+                    value: Some("v".to_owned()),
+                    secret_id: None,
+                    value_prefix: Some("Bearer ".to_owned()),
+                }],
+            )
+            .is_err()
+        );
+
+        // Disallowed on Slack and Email.
+        for kind in [
+            NotificationChannelKind::SlackWebhook,
+            NotificationChannelKind::Email,
+        ] {
+            assert!(
+                validate_notification_custom_headers(
+                    kind,
+                    &[WebhookCustomHeader {
+                        name: "X-Key".to_owned(),
+                        value: Some("v".to_owned()),
+                        secret_id: None,
+                        value_prefix: None,
+                    }],
+                )
+                .is_err()
+            );
+            assert!(
+                validate_notification_payload_properties(
+                    kind,
+                    &[WebhookPayloadProperty {
+                        key: "title".to_owned(),
+                        value_template: "{summary}".to_owned(),
+                    }],
+                )
+                .is_err()
+            );
+        }
+
+        // Payload properties: empty key, duplicate key, >32 cap.
+        assert!(
+            validate_notification_payload_properties(
+                NotificationChannelKind::GenericWebhook,
+                &[WebhookPayloadProperty {
+                    key: "   ".to_owned(),
+                    value_template: "val".to_owned(),
+                }],
+            )
+            .is_err()
+        );
+        assert!(
+            validate_notification_payload_properties(
+                NotificationChannelKind::GenericWebhook,
+                &[
+                    WebhookPayloadProperty {
+                        key: "title".to_owned(),
+                        value_template: "a".to_owned(),
+                    },
+                    WebhookPayloadProperty {
+                        key: "title".to_owned(),
+                        value_template: "b".to_owned(),
+                    },
+                ],
+            )
+            .is_err()
+        );
+        let too_many_props: Vec<WebhookPayloadProperty> = (0..=MAX_WEBHOOK_PAYLOAD_PROPERTIES)
+            .map(|i| WebhookPayloadProperty {
+                key: format!("k{i}"),
+                value_template: "v".to_owned(),
+            })
+            .collect();
+        assert!(
+            validate_notification_payload_properties(
+                NotificationChannelKind::GenericWebhook,
+                &too_many_props,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn custom_payload_properties_template_rendering_and_fallback() {
+        use crate::models::WebhookPayloadProperty;
+
+        let mut event = test_event(RealtimeEventKind::RunFailed);
+        event.parent_id = Some("policy-parent-42".to_owned());
+        event.summary = "Run failed with literal {event_id} token".to_owned();
+        let delivery_id = Uuid::new_v4();
+
+        // Empty properties fall back identically to the 14-field default payload.
+        let default_payload = build_generic_webhook_payload(&event, delivery_id, false);
+        let fallback_payload =
+            build_generic_webhook_payload_with_properties(&event, delivery_id, false, &[]);
+        assert_eq!(fallback_payload, default_payload);
+        assert_eq!(fallback_payload.as_object().unwrap().len(), 14);
+
+        // Custom properties resolve all 14 variables in a single pass and preserve unknown tokens.
+        let props = vec![
+            WebhookPayloadProperty {
+                key: "title".to_owned(),
+                value_template: "{event_kind}: {summary}".to_owned(),
+            },
+            WebhookPayloadProperty {
+                key: "meta".to_owned(),
+                value_template: "{delivery_id}|{event_id}|{severity}|{occurred_at}|{screen}|{console_path}|{actor_username}|{actor_role}|{resource_kind}|{resource_id}|{parent_id}|{is_test}|{unknown_var}".to_owned(),
+            },
+        ];
+        let custom =
+            build_generic_webhook_payload_with_properties(&event, delivery_id, true, &props);
+        let obj = custom.as_object().expect("JSON object");
+        assert_eq!(obj.len(), 2);
+        // Single-pass: `{event_id}` inside `summary` must NOT be expanded!
+        assert_eq!(
+            obj["title"].as_str().unwrap(),
+            "run_failed: Run failed with literal {event_id} token"
+        );
+        let meta = obj["meta"].as_str().unwrap();
+        assert!(meta.contains(&delivery_id.to_string()));
+        assert!(meta.contains(&event.id.to_string()));
+        assert!(meta.contains("warning"));
+        assert!(meta.contains("policy-parent-42"));
+        assert!(meta.contains("|true|{unknown_var}"));
+    }
+
+    #[tokio::test]
+    async fn generic_webhook_dispatches_custom_headers_and_custom_payload_with_redaction() {
+        use crate::models::{
+            CreateNotificationChannelRequest, WebhookCustomHeader, WebhookPayloadProperty,
+        };
+        use base64::Engine as _;
+
+        let store = Arc::new(InMemoryStore::new());
+        let (admin, _, _) = create_admin_and_secret(&store).await;
+        let token_value = format!("tok_{}", Uuid::new_v4().simple());
+        let pqc_keys = store.pqc_public_keys().await.expect("pqc keys");
+        let challenge = store.issue_pqc_challenge().await.expect("pqc challenge");
+        let kem_pk = base64::engine::general_purpose::STANDARD
+            .decode(&pqc_keys.credential_kem.public_key_b64)
+            .expect("decode kem pk");
+        let aad = format!(
+            "keys.create:pd-auth-token:webhook_signing:{}",
+            challenge.challenge
+        );
+        let mut env = unbak_keys::pqc::encapsulate_seal(
+            &kem_pk,
+            &pqc_keys.credential_kem.key_id,
+            aad.as_bytes(),
+            token_value.as_bytes(),
+        )
+        .expect("seal secret");
+        env.challenge = Some(challenge.challenge);
+        let header_secret_id = store
+            .create_secret(
+                &admin,
+                CreateSecretRequest {
+                    name: "pd-auth-token".to_owned(),
+                    purpose: "webhook_signing".to_owned(),
+                    kek_id: None,
+                    ciphertext_hex: None,
+                    wrapped_dek_hex: None,
+                    pqc_encrypted_secret: Some(env),
+                },
+            )
+            .await
+            .expect("create utf-8 webhook_signing secret")
+            .id;
+        let op_profile = store
+            .create_user(NewUser {
+                username: "webhook.ops".to_owned(),
+                display_name: "Webhook Operator".to_owned(),
+                password_hash: "$argon2id$v=19$m=19456,t=2,p=1$dummy$dummy".to_owned(),
+                roles: vec![Role::Operator],
+            })
+            .await
+            .expect("create operator");
+        let op = AuthUser::interactive(op_profile);
+
+        let captured: Arc<Mutex<Vec<CapturedRequest>>> = Arc::new(Mutex::new(Vec::new()));
+        let app = Router::new().route(
+            "/hook",
+            post({
+                let captured = Arc::clone(&captured);
+                move |headers: HeaderMap, body: Bytes| {
+                    let captured = Arc::clone(&captured);
+                    async move {
+                        captured
+                            .lock()
+                            .await
+                            .push(CapturedRequest { headers, body });
+                        (StatusCode::OK, r#"{"ok":true}"#)
+                    }
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let url = format!("http://{addr}/hook");
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let custom_headers = vec![
+            WebhookCustomHeader {
+                name: "X-Routing-Key".to_owned(),
+                value: Some("sec-oncall".to_owned()),
+                secret_id: None,
+                value_prefix: None,
+            },
+            WebhookCustomHeader {
+                name: "Authorization".to_owned(),
+                value: None,
+                secret_id: Some(header_secret_id),
+                value_prefix: Some("Bearer ".to_owned()),
+            },
+        ];
+        let payload_properties = vec![
+            WebhookPayloadProperty {
+                key: "title".to_owned(),
+                value_template: "{event_kind}: {summary}".to_owned(),
+            },
+            WebhookPayloadProperty {
+                key: "severity".to_owned(),
+                value_template: "{severity}".to_owned(),
+            },
+            WebhookPayloadProperty {
+                key: "link".to_owned(),
+                value_template: "{console_path}".to_owned(),
+            },
+        ];
+
+        // 1. Draft test with custom headers + custom payload properties succeeds.
+        let draft_res = test_notification_channel_draft(
+            store.as_ref(),
+            &admin,
+            TestNotificationChannelDraftRequest {
+                name: "PagerDuty Custom".to_owned(),
+                kind: NotificationChannelKind::GenericWebhook,
+                url: url.clone(),
+                recipients: Vec::new(),
+                events: vec![RealtimeEventKind::RunFailed],
+                secret_id: None,
+                channel_id: None,
+                custom_headers: custom_headers.clone(),
+                payload_properties: payload_properties.clone(),
+            },
+            fast_loopback_config(),
+        )
+        .await
+        .expect("draft test with custom headers/properties");
+        assert_eq!(draft_res.status, NotificationDeliveryStatus::Delivered);
+        let preview = draft_res
+            .request_payload_preview
+            .as_deref()
+            .expect("draft preview");
+        assert!(!preview.contains(&token_value));
+        let preview_json: Value = serde_json::from_str(preview).expect("valid JSON preview");
+        assert!(
+            preview_json["title"]
+                .as_str()
+                .unwrap()
+                .starts_with("run_failed:")
+        );
+        assert_eq!(preview_json["severity"], "info");
+
+        // 2. Non-admin operator cannot attach a secret-backed custom header on create or draft test.
+        let op_draft_err = test_notification_channel_draft(
+            store.as_ref(),
+            &op,
+            TestNotificationChannelDraftRequest {
+                name: "Unauth Draft".to_owned(),
+                kind: NotificationChannelKind::GenericWebhook,
+                url: url.clone(),
+                recipients: Vec::new(),
+                events: vec![RealtimeEventKind::RunFailed],
+                secret_id: None,
+                channel_id: None,
+                custom_headers: custom_headers.clone(),
+                payload_properties: Vec::new(),
+            },
+            fast_loopback_config(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(op_draft_err, ServerError::Forbidden(_)));
+
+        // 3. Saved channel creation, secret delete protection, and live dispatch.
+        let saved = store
+            .create_notification_channel(
+                &admin,
+                CreateNotificationChannelRequest {
+                    name: "PagerDuty Custom".to_owned(),
+                    kind: NotificationChannelKind::GenericWebhook,
+                    url: "https://events.pagerduty.example.com/v2/enqueue".to_owned(),
+                    recipients: Vec::new(),
+                    events: vec![RealtimeEventKind::RunFailed],
+                    pipeline_ids: Vec::new(),
+                    environments: Vec::new(),
+                    enabled: true,
+                    secret_id: None,
+                    custom_headers: custom_headers.clone(),
+                    payload_properties: payload_properties.clone(),
+                },
+            )
+            .await
+            .expect("create channel with custom headers");
+        assert_eq!(saved.custom_headers.len(), 2);
+        assert_eq!(saved.payload_properties.len(), 3);
+
+        // Deleting the secret referenced by custom_headers must be blocked.
+        let del_err = store
+            .delete_secret(&admin, header_secret_id)
+            .await
+            .unwrap_err();
+        assert!(matches!(del_err, ServerError::Conflict(_)));
+
+        let mut dispatch_channel = saved.clone();
+        dispatch_channel.url = url.clone();
+        let event = test_event(RealtimeEventKind::RunFailed);
+        let shutdown = CancellationToken::new();
+        let delivery = deliver_to_channel(
+            store.as_ref(),
+            &dispatch_channel,
+            &event,
+            false,
+            fast_loopback_config(),
+            &shutdown,
+        )
+        .await;
+        assert_eq!(delivery.status, NotificationDeliveryStatus::Delivered);
+        assert!(
+            !delivery
+                .request_payload_preview
+                .as_deref()
+                .unwrap_or_default()
+                .contains(&token_value)
+        );
+
+        let reqs = captured.lock().await;
+        assert_eq!(reqs.len(), 2);
+        for req in reqs.iter() {
+            assert_eq!(
+                req.headers
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok()),
+                Some("application/json")
+            );
+            assert!(req.headers.contains_key("x-unbak-event"));
+            assert!(req.headers.contains_key("x-unbak-timestamp"));
+            assert!(req.headers.contains_key("x-unbak-delivery"));
+            assert_eq!(
+                req.headers
+                    .get("x-routing-key")
+                    .and_then(|v| v.to_str().ok()),
+                Some("sec-oncall")
+            );
+            let expected_auth = format!("Bearer {token_value}");
+            assert_eq!(
+                req.headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok()),
+                Some(expected_auth.as_str())
+            );
+            let body_json: Value = serde_json::from_slice(&req.body).expect("valid JSON body");
+            assert_eq!(body_json.as_object().unwrap().len(), 3);
+            assert!(body_json.get("title").is_some());
+            assert!(body_json.get("severity").is_some());
+            assert!(body_json.get("link").is_some());
+        }
+
+        server_handle.abort();
     }
 }

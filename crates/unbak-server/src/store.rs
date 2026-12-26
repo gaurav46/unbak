@@ -73,8 +73,8 @@ use crate::models::{
     UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest, UpdateSinkRequest,
     UpdateTransformPresetRequest, UpdateUserRequest, UpdateWorkspaceSmtpSettingsRequest,
     UpsertDocRequest, UserInvitation, UserProfile, ValidateInvitationResponse,
-    ValidatePasswordResetResponse, WorkerActivityKind, WorkerFleetSummary, WorkerFleetTransition,
-    WorkerStatus, WorkspaceSmtpSettings,
+    ValidatePasswordResetResponse, WebhookCustomHeader, WebhookPayloadProperty, WorkerActivityKind,
+    WorkerFleetSummary, WorkerFleetTransition, WorkerStatus, WorkspaceSmtpSettings,
 };
 use crate::notifications::ResolvedEventScope;
 
@@ -1288,6 +1288,27 @@ pub const MAX_NOTIFICATION_SCOPE_PIPELINES: usize = 200;
 /// Maximum number of validated RFC 5322 email recipients permitted per `email` notification channel.
 pub const MAX_NOTIFICATION_EMAIL_RECIPIENTS: usize = 20;
 
+/// Maximum number of custom HTTP headers permitted per `generic_webhook` notification channel.
+pub const MAX_WEBHOOK_CUSTOM_HEADERS: usize = 16;
+
+/// Maximum byte length of a custom HTTP header name.
+pub const MAX_WEBHOOK_HEADER_NAME_LEN: usize = 128;
+
+/// Maximum byte length of a plain-text custom HTTP header value.
+pub const MAX_WEBHOOK_HEADER_VALUE_LEN: usize = 2048;
+
+/// Maximum byte length of an optional secret-backed custom HTTP header prefix (for example `"Bearer "`).
+pub const MAX_WEBHOOK_HEADER_PREFIX_LEN: usize = 64;
+
+/// Maximum number of custom top-level JSON payload properties permitted per `generic_webhook` channel.
+pub const MAX_WEBHOOK_PAYLOAD_PROPERTIES: usize = 32;
+
+/// Maximum character length of a custom JSON payload property key.
+pub const MAX_WEBHOOK_PAYLOAD_KEY_LEN: usize = 128;
+
+/// Maximum byte length of a custom JSON payload property value template.
+pub const MAX_WEBHOOK_PAYLOAD_VALUE_TEMPLATE_LEN: usize = 2048;
+
 /// Maximum byte length of a single RFC 5322 email address (RFC 5321 path limit).
 pub const MAX_EMAIL_ADDRESS_LEN: usize = 254;
 
@@ -1491,6 +1512,243 @@ pub fn validate_notification_email_recipients(recipients: &[String]) -> Result<V
         }
     }
     Ok(deduped)
+}
+
+/// Returns `true` if `name` is a reserved HTTP header name that custom webhook headers must not
+/// override (`Host`, `Content-Length`, `Content-Type`, or any `X-Unbak-*` header).
+#[must_use]
+pub fn is_reserved_webhook_header_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(lower.as_str(), "host" | "content-length" | "content-type")
+        || lower.starts_with("x-unbak-")
+}
+
+/// Validate a single custom HTTP header name (RFC 7230 token, bounded length, non-reserved).
+///
+/// # Errors
+/// Returns [`ServerError::Validation`] if the header name is empty, exceeds
+/// [`MAX_WEBHOOK_HEADER_NAME_LEN`], contains control/whitespace characters, is not a valid HTTP
+/// header name, or targets a reserved header (`Host`, `Content-Length`, `Content-Type`, `X-Unbak-*`).
+pub fn validate_webhook_header_name(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ServerError::Validation(
+            "custom header name must be non-empty".to_owned(),
+        ));
+    }
+    if trimmed.len() > MAX_WEBHOOK_HEADER_NAME_LEN {
+        return Err(ServerError::Validation(format!(
+            "custom header name must be at most {MAX_WEBHOOK_HEADER_NAME_LEN} bytes"
+        )));
+    }
+    if trimmed.bytes().any(|b| b <= 0x20 || b >= 0x7f) {
+        return Err(ServerError::Validation(
+            "custom header name must contain only valid ASCII HTTP header token characters"
+                .to_owned(),
+        ));
+    }
+    if reqwest::header::HeaderName::from_bytes(trimmed.as_bytes()).is_err() {
+        return Err(ServerError::Validation(format!(
+            "custom header name `{trimmed}` is not a valid HTTP header name"
+        )));
+    }
+    if is_reserved_webhook_header_name(trimmed) {
+        return Err(ServerError::Validation(format!(
+            "custom header `{trimmed}` is reserved and cannot be overridden (`Host`, `Content-Length`, `Content-Type`, and `X-Unbak-*` are managed by unbak)"
+        )));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn contains_header_control_bytes(raw: &str) -> bool {
+    raw.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
+/// Validate custom HTTP headers for a notification channel.
+///
+/// # Errors
+/// Returns [`ServerError::Validation`] if non-empty headers are supplied for a non-`generic_webhook`
+/// channel, if more than [`MAX_WEBHOOK_CUSTOM_HEADERS`] (16) entries are supplied, or if any entry
+/// has an invalid/reserved/duplicate header name, control characters, or invalid value/secret_id
+/// pairing.
+pub fn validate_notification_custom_headers(
+    kind: NotificationChannelKind,
+    headers: &[WebhookCustomHeader],
+) -> Result<Vec<WebhookCustomHeader>> {
+    if headers.is_empty() {
+        return Ok(Vec::new());
+    }
+    if kind != NotificationChannelKind::GenericWebhook {
+        return Err(ServerError::Validation(
+            "custom_headers are only supported for `generic_webhook` notification channels"
+                .to_owned(),
+        ));
+    }
+    if headers.len() > MAX_WEBHOOK_CUSTOM_HEADERS {
+        return Err(ServerError::Validation(format!(
+            "generic webhook channels may configure at most {MAX_WEBHOOK_CUSTOM_HEADERS} custom headers"
+        )));
+    }
+    let mut seen_names = BTreeSet::new();
+    let mut validated = Vec::with_capacity(headers.len());
+    for header in headers {
+        let name = validate_webhook_header_name(&header.name)?;
+        let lower = name.to_ascii_lowercase();
+        if !seen_names.insert(lower) {
+            return Err(ServerError::Validation(format!(
+                "duplicate custom header name `{name}`"
+            )));
+        }
+        match (&header.value, header.secret_id) {
+            (Some(_), Some(_)) => {
+                return Err(ServerError::Validation(format!(
+                    "custom header `{name}` must specify either `value` or `secret_id`, not both"
+                )));
+            }
+            (None, None) => {
+                return Err(ServerError::Validation(format!(
+                    "custom header `{name}` must specify either `value` or `secret_id`"
+                )));
+            }
+            (Some(raw_value), None) => {
+                if header
+                    .value_prefix
+                    .as_deref()
+                    .is_some_and(|p| !p.is_empty())
+                {
+                    return Err(ServerError::Validation(format!(
+                        "custom header `{name}` may only set `value_prefix` when backed by `secret_id`"
+                    )));
+                }
+                if contains_header_control_bytes(raw_value) {
+                    return Err(ServerError::Validation(format!(
+                        "custom header `{name}` value must not contain control characters or CRLF"
+                    )));
+                }
+                if raw_value.trim().is_empty() {
+                    return Err(ServerError::Validation(format!(
+                        "custom header `{name}` value must be non-empty"
+                    )));
+                }
+                if raw_value.len() > MAX_WEBHOOK_HEADER_VALUE_LEN {
+                    return Err(ServerError::Validation(format!(
+                        "custom header `{name}` value must be at most {MAX_WEBHOOK_HEADER_VALUE_LEN} bytes"
+                    )));
+                }
+                if reqwest::header::HeaderValue::from_str(raw_value).is_err() {
+                    return Err(ServerError::Validation(format!(
+                        "custom header `{name}` value contains invalid HTTP header bytes"
+                    )));
+                }
+                validated.push(WebhookCustomHeader {
+                    name,
+                    value: Some(raw_value.clone()),
+                    secret_id: None,
+                    value_prefix: None,
+                });
+            }
+            (None, Some(secret_id)) => {
+                let normalized_prefix = match header.value_prefix.as_deref() {
+                    None | Some("") => None,
+                    Some(prefix) => {
+                        if prefix.len() > MAX_WEBHOOK_HEADER_PREFIX_LEN {
+                            return Err(ServerError::Validation(format!(
+                                "custom header `{name}` value_prefix must be at most {MAX_WEBHOOK_HEADER_PREFIX_LEN} bytes"
+                            )));
+                        }
+                        if contains_header_control_bytes(prefix) {
+                            return Err(ServerError::Validation(format!(
+                                "custom header `{name}` value_prefix must not contain control characters or CRLF"
+                            )));
+                        }
+                        if reqwest::header::HeaderValue::from_str(prefix).is_err() {
+                            return Err(ServerError::Validation(format!(
+                                "custom header `{name}` value_prefix contains invalid HTTP header bytes"
+                            )));
+                        }
+                        Some(prefix.to_owned())
+                    }
+                };
+                validated.push(WebhookCustomHeader {
+                    name,
+                    value: None,
+                    secret_id: Some(secret_id),
+                    value_prefix: normalized_prefix,
+                });
+            }
+        }
+    }
+    Ok(validated)
+}
+
+/// Validate custom top-level JSON payload properties for a notification channel.
+///
+/// # Errors
+/// Returns [`ServerError::Validation`] if non-empty properties are supplied for a
+/// non-`generic_webhook` channel, if more than [`MAX_WEBHOOK_PAYLOAD_PROPERTIES`] (32) entries are
+/// supplied, or if any key is empty, duplicated, too long, or contains control characters.
+pub fn validate_notification_payload_properties(
+    kind: NotificationChannelKind,
+    properties: &[WebhookPayloadProperty],
+) -> Result<Vec<WebhookPayloadProperty>> {
+    if properties.is_empty() {
+        return Ok(Vec::new());
+    }
+    if kind != NotificationChannelKind::GenericWebhook {
+        return Err(ServerError::Validation(
+            "payload_properties are only supported for `generic_webhook` notification channels"
+                .to_owned(),
+        ));
+    }
+    if properties.len() > MAX_WEBHOOK_PAYLOAD_PROPERTIES {
+        return Err(ServerError::Validation(format!(
+            "generic webhook channels may configure at most {MAX_WEBHOOK_PAYLOAD_PROPERTIES} custom payload properties"
+        )));
+    }
+    let mut seen_keys = BTreeSet::new();
+    let mut validated = Vec::with_capacity(properties.len());
+    for prop in properties {
+        let key = prop.key.trim();
+        if key.is_empty() {
+            return Err(ServerError::Validation(
+                "custom payload property key must be non-empty".to_owned(),
+            ));
+        }
+        if key.chars().count() > MAX_WEBHOOK_PAYLOAD_KEY_LEN {
+            return Err(ServerError::Validation(format!(
+                "custom payload property key `{key}` must be at most {MAX_WEBHOOK_PAYLOAD_KEY_LEN} characters"
+            )));
+        }
+        if key.chars().any(char::is_control) {
+            return Err(ServerError::Validation(
+                "custom payload property key must not contain control characters".to_owned(),
+            ));
+        }
+        if !seen_keys.insert(key.to_owned()) {
+            return Err(ServerError::Validation(format!(
+                "duplicate custom payload property key `{key}`"
+            )));
+        }
+        if prop.value_template.len() > MAX_WEBHOOK_PAYLOAD_VALUE_TEMPLATE_LEN {
+            return Err(ServerError::Validation(format!(
+                "custom payload property `{key}` value_template must be at most {MAX_WEBHOOK_PAYLOAD_VALUE_TEMPLATE_LEN} bytes"
+            )));
+        }
+        if prop
+            .value_template
+            .chars()
+            .any(|c| c.is_control() && c != '\n' && c != '\t')
+        {
+            return Err(ServerError::Validation(format!(
+                "custom payload property `{key}` value_template must not contain control characters"
+            )));
+        }
+        validated.push(WebhookPayloadProperty {
+            key: key.to_owned(),
+            value_template: prop.value_template.clone(),
+        });
+    }
+    Ok(validated)
 }
 
 /// Validate a workspace SMTP relay hostname.
@@ -3355,8 +3613,9 @@ pub trait MetadataStore: Send + Sync {
         secret_id: Option<Uuid>,
     ) -> Result<()>;
 
-    /// Validate that `actor` is authorized to bind or reuse `secret_id` for a draft notification
-    /// channel test targeting `(kind, url)` without persisting any changes.
+    /// Validate that `actor` is authorized to bind or reuse `secret_id` and any
+    /// `header_secret_ids` for a draft notification channel test targeting `(kind, url)` without
+    /// persisting any changes.
     async fn validate_notification_channel_secret_binding(
         &self,
         actor: &AuthUser,
@@ -3364,6 +3623,7 @@ pub trait MetadataStore: Send + Sync {
         kind: NotificationChannelKind,
         url: &str,
         secret_id: Option<Uuid>,
+        header_secret_ids: &[Uuid],
     ) -> Result<()>;
 }
 

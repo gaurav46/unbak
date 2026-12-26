@@ -10629,6 +10629,67 @@ export const handlers: HttpHandler[] = [
           }
         }
       }
+      const customHeaders = (body.custom_headers ?? []).map((h) => ({
+        name: h.name.trim(),
+        value: h.value ?? null,
+        secret_id: h.secret_id ?? null,
+        value_prefix: h.value_prefix ?? null,
+      }));
+      const payloadProperties = (body.payload_properties ?? []).map((p) => ({
+        key: p.key.trim(),
+        value_template: p.value_template,
+      }));
+      if (body.kind !== 'generic_webhook') {
+        if (customHeaders.length > 0) {
+          throw validation(
+            'custom_headers is only supported for `generic_webhook` notification channels',
+          );
+        }
+        if (payloadProperties.length > 0) {
+          throw validation(
+            'payload_properties is only supported for `generic_webhook` notification channels',
+          );
+        }
+      } else {
+        if (customHeaders.length > 16) {
+          throw validation('notification channel supports at most 16 custom headers');
+        }
+        const seenHeaders = new Set<string>();
+        for (const h of customHeaders) {
+          const lower = h.name.toLowerCase();
+          if (
+            !h.name ||
+            !/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(h.name) ||
+            lower === 'host' ||
+            lower === 'content-length' ||
+            lower === 'content-type' ||
+            lower.startsWith('x-unbak-')
+          ) {
+            throw validation(`custom header \`${h.name}\` is invalid or reserved`);
+          }
+          if (seenHeaders.has(lower)) {
+            throw validation(`duplicate custom header \`${h.name}\``);
+          }
+          seenHeaders.add(lower);
+          if (h.secret_id) {
+            const secret = state.secrets.find((s) => s.id === h.secret_id);
+            if (!secret) throw notFound('secret', h.secret_id);
+            if (secret.purpose !== 'webhook_signing') {
+              throw validation('custom header secret requires a `webhook_signing` secret');
+            }
+          }
+        }
+        if (payloadProperties.length > 32) {
+          throw validation('notification channel supports at most 32 payload properties');
+        }
+        const seenKeys = new Set<string>();
+        for (const p of payloadProperties) {
+          if (!p.key || seenKeys.has(p.key)) {
+            throw validation(`invalid or duplicate payload property key \`${p.key}\``);
+          }
+          seenKeys.add(p.key);
+        }
+      }
       const pipelineIds = [...new Set(body.pipeline_ids ?? [])];
       for (const pid of pipelineIds) {
         if (!state.pipelines.some((p) => p.id === pid)) {
@@ -10648,6 +10709,8 @@ export const handlers: HttpHandler[] = [
         environments,
         enabled: body.enabled ?? true,
         secret_id: body.kind === 'generic_webhook' ? (body.secret_id ?? null) : null,
+        custom_headers: body.kind === 'generic_webhook' ? customHeaders : [],
+        payload_properties: body.kind === 'generic_webhook' ? payloadProperties : [],
         created_at: now,
         updated_at: now,
       };
@@ -10760,6 +10823,41 @@ export const handlers: HttpHandler[] = [
       }
       channel.secret_id = body.secret_id;
     }
+    if (nextKind !== 'generic_webhook') {
+      if (body.custom_headers && body.custom_headers.length > 0) {
+        throw validation(
+          'custom_headers is only supported for `generic_webhook` notification channels',
+        );
+      }
+      if (body.payload_properties && body.payload_properties.length > 0) {
+        throw validation(
+          'payload_properties is only supported for `generic_webhook` notification channels',
+        );
+      }
+      channel.custom_headers = [];
+      channel.payload_properties = [];
+    } else {
+      if (body.custom_headers !== undefined && body.custom_headers !== null) {
+        if (body.custom_headers.length > 16) {
+          throw validation('notification channel supports at most 16 custom headers');
+        }
+        channel.custom_headers = body.custom_headers.map((h) => ({
+          name: h.name.trim(),
+          value: h.value ?? null,
+          secret_id: h.secret_id ?? null,
+          value_prefix: h.value_prefix ?? null,
+        }));
+      }
+      if (body.payload_properties !== undefined && body.payload_properties !== null) {
+        if (body.payload_properties.length > 32) {
+          throw validation('notification channel supports at most 32 payload properties');
+        }
+        channel.payload_properties = body.payload_properties.map((p) => ({
+          key: p.key.trim(),
+          value_template: p.value_template,
+        }));
+      }
+    }
     channel.updated_at = new Date().toISOString();
     emitMockEvent(caller, {
       kind: 'notification_channel_updated',
@@ -10838,6 +10936,26 @@ export const handlers: HttpHandler[] = [
     const smtpUnconfigured = isEmail && !state.smtpSettings.configured;
     const isBlockedHost =
       !isEmail && /^https:\/\/(localhost|127\.|10\.|192\.168\.|169\.254\.)/i.test(url);
+    const draftSummary = `Draft test notification for channel "${body.name?.trim() || 'Draft alert channel'}" from unbak Governance Console`;
+    const draftProps = body.kind === 'generic_webhook' ? (body.payload_properties ?? []) : [];
+    const previewObj: Record<string, unknown> =
+      draftProps.length > 0
+        ? Object.fromEntries(
+            draftProps.map((p) => [
+              p.key.trim(),
+              p.value_template
+                .replaceAll('{event_kind}', eventKind)
+                .replaceAll('{severity}', 'info')
+                .replaceAll('{summary}', draftSummary)
+                .replaceAll('{console_path}', '/security')
+                .replaceAll('{is_test}', 'true'),
+            ]),
+          )
+        : {
+            event_kind: eventKind,
+            summary: draftSummary,
+            is_test: true,
+          };
     const res: TestNotificationChannelDraftResponse = {
       status: isBlockedHost ? 'blocked' : smtpUnconfigured ? 'failed' : 'delivered',
       channel_kind: body.kind,
@@ -10849,11 +10967,7 @@ export const handlers: HttpHandler[] = [
         : smtpUnconfigured
           ? 'workspace SMTP relay is not configured'
           : null,
-      request_payload_preview: JSON.stringify({
-        event_kind: eventKind,
-        summary: `Draft test notification for channel "${body.name?.trim() || 'Draft alert channel'}" from unbak Governance Console`,
-        is_test: true,
-      }),
+      request_payload_preview: JSON.stringify(previewObj),
       response_body_snippet:
         isBlockedHost || smtpUnconfigured ? null : isEmail ? '250 2.0.0 OK queued' : '{"ok":true}',
       tested_at: new Date().toISOString(),
