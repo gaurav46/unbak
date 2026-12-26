@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { Run, RunPartition } from '../api/types';
 import {
   buildRunTimeline,
@@ -285,6 +285,45 @@ describe('buildRunTimeline', () => {
 
     const failedRetried = flattenTimelineRows(model, 'failed_retried', expanded);
     expect(failedRetried.map((r) => r.kind)).toEqual(['wave_header', 'table', 'partition']);
+  });
+
+  it('does not read Date.now() for completed runs with recorded timestamps when nowMs is null or omitted', () => {
+    const dateNowSpy = vi.spyOn(Date, 'now');
+    try {
+      const completedRun = makeRun();
+      const withNull = buildRunTimeline(completedRun, null);
+      const withUndefined = buildRunTimeline(completedRun);
+
+      expect(dateNowSpy).not.toHaveBeenCalled();
+      expect(withNull).toEqual(withUndefined);
+      expect(withNull.totalDurationMs).toBe(258_000);
+    } finally {
+      dateNowSpy.mockRestore();
+    }
+  });
+
+  it('resolves a fallback timestamp only when a run has no recorded timestamps', () => {
+    const fallbackMs = BASE_MS + 90_000;
+    const dateNowSpy = vi.spyOn(Date, 'now').mockReturnValue(fallbackMs);
+    try {
+      const emptyRun = makeRun({
+        started_at: '',
+        finished_at: null,
+        commit_started_at: null,
+        commit_finished_at: null,
+        post_job_started_at: null,
+        post_job_results: [],
+        partitions: [],
+        wave_order: [],
+      });
+
+      const model = buildRunTimeline(emptyRun, null);
+      expect(dateNowSpy).toHaveBeenCalledTimes(1);
+      expect(model.runStartMs).toBe(fallbackMs);
+      expect(model.totalDurationMs).toBe(1_000);
+    } finally {
+      dateNowSpy.mockRestore();
+    }
   });
 });
 
