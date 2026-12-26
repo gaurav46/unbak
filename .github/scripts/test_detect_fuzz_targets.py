@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -107,10 +108,13 @@ class DetectFuzzTargetsTest(unittest.TestCase):
             self.assertEqual(json.loads(lines[3].split("=", 1)[1]), ["alpha", "beta"])
 
     def test_cli_prints_outputs_when_github_output_unset(self) -> None:
+        env = os.environ.copy()
+        env.pop("GITHUB_OUTPUT", None)
         proc = subprocess.run(
             [sys.executable, str(SCRIPT_PATH)],
             capture_output=True,
             text=True,
+            env=env,
             check=False,
         )
         self.assertEqual(proc.returncode, 0, msg=f"stderr: {proc.stderr}")
