@@ -43,7 +43,7 @@ export function useTokenPasswordSetup({
   fallbackErrorMessage,
   resetPendingOnSuccess,
 }: UseTokenPasswordSetupOptions): UseTokenPasswordSetupResult {
-  const pqcKeysQuery = usePqcKeys({ retry: false });
+  const pqcKeysQuery = usePqcKeys({ refetchOnWindowFocus: true, retry: false });
 
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
@@ -53,7 +53,8 @@ export function useTokenPasswordSetup({
 
   const webCryptoAvailable = isWebCryptoAvailable();
   const hasKemKey = Boolean(pqcKeysQuery.data?.credential_kem);
-  const canSubmit = webCryptoAvailable && hasKemKey && isTokenReady && !pending;
+  const canSubmit =
+    webCryptoAvailable && hasKemKey && !pqcKeysQuery.isError && isTokenReady && !pending;
 
   const handlePasswordChange = (value: string) => {
     setPassword(value);

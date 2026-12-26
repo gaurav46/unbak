@@ -4,7 +4,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { PqcChallengedEnvelope } from '../lib/pqcCommon';
 
 const mockUsePqcKeys = vi.fn<
-  (options?: { retry?: boolean | number }) => {
+  (options?: { refetchOnWindowFocus?: boolean; retry?: boolean | number }) => {
     data?: {
       credential_kem?: {
         key_id: string;
@@ -12,6 +12,7 @@ const mockUsePqcKeys = vi.fn<
         public_key_b64: string;
       };
     };
+    isError?: boolean;
   }
 >();
 const mockIsWebCryptoAvailable = vi.fn<() => boolean>();
@@ -20,7 +21,8 @@ const mockSealChallengedPassword =
 const mockFocusFieldById = vi.fn<(id: string) => void>();
 
 vi.mock('../api/pqcKeys', () => ({
-  usePqcKeys: (options?: { retry?: boolean | number }) => mockUsePqcKeys(options),
+  usePqcKeys: (options?: { refetchOnWindowFocus?: boolean; retry?: boolean | number }) =>
+    mockUsePqcKeys(options),
 }));
 
 vi.mock('../lib/pqcCommon', () => ({
@@ -78,14 +80,15 @@ describe('useTokenPasswordSetup', () => {
           public_key_b64: 'cHVi',
         },
       },
+      isError: false,
     });
     mockSealChallengedPassword.mockResolvedValue(MOCK_ENVELOPE);
   });
 
-  it('calls usePqcKeys with retry: false and derives readiness flags', () => {
+  it('calls usePqcKeys with refetchOnWindowFocus: true and retry: false and derives readiness flags', () => {
     const { result } = renderHook(() => useTokenPasswordSetup(defaultOptions()));
 
-    expect(mockUsePqcKeys).toHaveBeenCalledWith({ retry: false });
+    expect(mockUsePqcKeys).toHaveBeenCalledWith({ refetchOnWindowFocus: true, retry: false });
     expect(result.current.webCryptoAvailable).toBe(true);
     expect(result.current.hasKemKey).toBe(true);
     expect(result.current.canSubmit).toBe(true);
@@ -205,11 +208,41 @@ describe('useTokenPasswordSetup', () => {
   });
 
   it('gates submission when ML-KEM-768 key is unavailable', async () => {
-    mockUsePqcKeys.mockReturnValue({ data: undefined });
+    mockUsePqcKeys.mockReturnValue({ data: undefined, isError: false });
     const opts = defaultOptions();
     const { result } = renderHook(() => useTokenPasswordSetup(opts));
 
     expect(result.current.hasKemKey).toBe(false);
+    expect(result.current.canSubmit).toBe(false);
+
+    act(() => {
+      result.current.handlePasswordChange('ValidPass!2026');
+      result.current.handleConfirmPasswordChange('ValidPass!2026');
+    });
+
+    await act(async () => {
+      await result.current.handleSubmit(fakeSubmitEvent());
+    });
+
+    expect(mockSealChallengedPassword).not.toHaveBeenCalled();
+    expect(opts.onSubmitSealedPassword).not.toHaveBeenCalled();
+  });
+
+  it('gates submission when pqcKeysQuery is in an error state even if stale key data exists', async () => {
+    mockUsePqcKeys.mockReturnValue({
+      data: {
+        credential_kem: {
+          key_id: 'kem-key-1',
+          algorithm: 'ML-KEM-768',
+          public_key_b64: 'cHVi',
+        },
+      },
+      isError: true,
+    });
+    const opts = defaultOptions();
+    const { result } = renderHook(() => useTokenPasswordSetup(opts));
+
+    expect(result.current.hasKemKey).toBe(true);
     expect(result.current.canSubmit).toBe(false);
 
     act(() => {
