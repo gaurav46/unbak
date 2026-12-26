@@ -5372,7 +5372,16 @@ function useScheduleRowDrafts({
   const [initialScheduleRows] = useState<ScheduleRowDraft[]>(() =>
     pipeline ? buildInitialScheduleRows(pipeline, initialOptions) : [],
   );
-  const [scheduleRows, setScheduleRows] = useState<ScheduleRowDraft[]>(() => initialScheduleRows);
+  const [scheduleRows, setScheduleRowsState] = useState<ScheduleRowDraft[]>(
+    () => initialScheduleRows,
+  );
+  const scheduleRowsRef = useRef<ScheduleRowDraft[]>(initialScheduleRows);
+  const setScheduleRows: Dispatch<SetStateAction<ScheduleRowDraft[]>> = (nextOrUpdater) => {
+    const next =
+      typeof nextOrUpdater === 'function' ? nextOrUpdater(scheduleRowsRef.current) : nextOrUpdater;
+    scheduleRowsRef.current = next;
+    setScheduleRowsState(next);
+  };
   const [expandedScheduleKey, setExpandedScheduleKey] = useState<string | null>(
     () => initialScheduleRows.at(-1)?.key ?? null,
   );
@@ -5403,15 +5412,18 @@ function useScheduleRowDrafts({
   };
 
   const handleAddScheduleRow = (): string | null => {
-    if (scheduleRows.length >= MAX_PIPELINE_SCHEDULES) return null;
+    const currentRows = scheduleRowsRef.current;
+    if (currentRows.length >= MAX_PIPELINE_SCHEDULES) return null;
     const newKey = `schedule-new-${nextScheduleRowKeyRef.current++}`;
-    const defaultCron = pickNextScheduleDefaultCron(scheduleRows);
+    const defaultCron = pickNextScheduleDefaultCron(currentRows);
+    const serialized =
+      currentRows === scheduleRows
+        ? currentSerializedSchedules
+        : serializeScheduleRows(evaluateScheduleRows(currentRows).rowEvaluations);
     const enabled =
-      typeof newRowEnabled === 'function'
-        ? newRowEnabled(currentSerializedSchedules)
-        : (newRowEnabled ?? true);
-    setScheduleRows((prev) => [
-      ...prev,
+      typeof newRowEnabled === 'function' ? newRowEnabled(serialized) : (newRowEnabled ?? true);
+    setScheduleRows([
+      ...currentRows,
       {
         key: newKey,
         id: null,
@@ -5429,11 +5441,11 @@ function useScheduleRowDrafts({
   };
 
   const handleRemoveScheduleRow = (key: string) => {
-    const next = scheduleRows.filter((row) => row.key !== key);
+    const next = scheduleRowsRef.current.filter((row) => row.key !== key);
     setScheduleRows(next);
-    if (expandedScheduleKey === key) {
-      setExpandedScheduleKey(next.at(-1)?.key ?? null);
-    }
+    setExpandedScheduleKey((prevExpanded) =>
+      prevExpanded === key ? (next.at(-1)?.key ?? null) : prevExpanded,
+    );
     onRemove?.(next);
     onMutate?.();
   };
