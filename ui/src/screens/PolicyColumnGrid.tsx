@@ -2,6 +2,7 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type ReactNode,
@@ -19,6 +20,7 @@ import type {
   SecretRef,
   TransformPresetRecord,
 } from '../api/types';
+import { ActionGuardrailField } from '../components/ActionGuardrailField';
 import { Checkbox, Select, TextArea, TextInput } from '../components/FormControls';
 import { SchemaDriftInlineBadge } from '../components/SchemaChangesPanel';
 import { ScrollableRegion } from '../components/ScrollableRegion';
@@ -52,7 +54,8 @@ import {
   summarizeColumnParams,
 } from '../lib/transformParams';
 import { observeElementRectWithFallback } from '../lib/virtualizer';
-import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
+import { restoreFocusOrFallback, useDismissFocusRestore } from '../lib/useDismissFocusRestore';
+import { useDismissiblePopover } from '../lib/useDismissiblePopover';
 
 export function defaultColumnAction(
   label: ClassificationLabel | null,
@@ -265,6 +268,14 @@ interface ActiveCommentPopoverState {
 
 const COMMENT_POPOVER_VIEWPORT_MARGIN = 8;
 const COMMENT_POPOVER_GAP = 6;
+const POPOVER_FOCUSABLE_SELECTOR =
+  'a[href], area[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+function getPopoverFocusableElements(container: HTMLElement): HTMLElement[] {
+  return Array.from(container.querySelectorAll<HTMLElement>(POPOVER_FOCUSABLE_SELECTOR)).filter(
+    (el) => !el.hidden && el.getAttribute('aria-disabled') !== 'true',
+  );
+}
 
 interface ColumnCommentPopoverProps {
   target: ActiveCommentPopoverState;
@@ -280,10 +291,38 @@ function ColumnCommentPopover({
   onClose,
 }: ColumnCommentPopoverProps) {
   const popoverRef = useRef<HTMLDivElement | null>(null);
+  const triggerRef = useRef<HTMLButtonElement | null>(target.triggerEl);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const closeBtnRef = useRef<HTMLButtonElement | null>(null);
   const [draft, setDraft] = useState(target.initialComment);
   const targetLabel = `${target.tableKey}.${target.columnName}`;
+
+  useEffect(() => {
+    triggerRef.current = target.triggerEl;
+  }, [target.triggerEl]);
+
+  const focusContainRefs = useMemo(() => [popoverRef, triggerRef], []);
+
+  const handleDismiss = useCallback(() => {
+    onClose(false);
+  }, [onClose]);
+
+  const handleOpenFocus = useCallback(() => {
+    if (target.editable) {
+      textareaRef.current?.focus();
+    } else {
+      closeBtnRef.current?.focus();
+    }
+  }, [target.editable]);
+
+  useDismissiblePopover({
+    open: true,
+    onDismiss: handleDismiss,
+    containerRef: popoverRef,
+    triggerRef,
+    focusContainRefs,
+    onOpenFocus: handleOpenFocus,
+  });
 
   useLayoutEffect(() => {
     const popoverEl = popoverRef.current;
@@ -317,25 +356,29 @@ function ColumnCommentPopover({
   }, [target.triggerEl]);
 
   useEffect(() => {
-    if (target.editable) {
-      textareaRef.current?.focus();
-    } else {
-      closeBtnRef.current?.focus();
-    }
-
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
+    const handleTabKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Tab') return;
+      const popoverEl = popoverRef.current;
+      if (!popoverEl) return;
+      const focusable = getPopoverFocusableElements(popoverEl);
+      if (focusable.length === 0) {
         event.preventDefault();
-        event.stopPropagation();
-        onClose(true);
+        return;
       }
-    };
+      const first = focusable[0]!;
+      const last = focusable[focusable.length - 1]!;
+      const active = document.activeElement;
+      const activeIndex = active instanceof HTMLElement ? focusable.indexOf(active) : -1;
 
-    const handlePointerDown = (event: PointerEvent) => {
-      const node = event.target;
-      if (!(node instanceof Node)) return;
-      if (popoverRef.current?.contains(node) || target.triggerEl.contains(node)) return;
-      onClose(false);
+      if (event.shiftKey) {
+        if (activeIndex <= 0) {
+          event.preventDefault();
+          last.focus();
+        }
+      } else if (activeIndex === -1 || activeIndex === focusable.length - 1) {
+        event.preventDefault();
+        first.focus();
+      }
     };
 
     const handleResize = () => onClose(false);
@@ -354,17 +397,15 @@ function ColumnCommentPopover({
       onClose(false);
     };
 
-    document.addEventListener('keydown', handleKeyDown);
-    document.addEventListener('pointerdown', handlePointerDown);
+    document.addEventListener('keydown', handleTabKeyDown);
     window.addEventListener('resize', handleResize, { passive: true });
     scrollEl?.addEventListener('scroll', handleScroll, { passive: true });
     return () => {
-      document.removeEventListener('keydown', handleKeyDown);
-      document.removeEventListener('pointerdown', handlePointerDown);
+      document.removeEventListener('keydown', handleTabKeyDown);
       window.removeEventListener('resize', handleResize);
       scrollEl?.removeEventListener('scroll', handleScroll);
     };
-  }, [onClose, scrollContainerRef, target.editable, target.triggerEl]);
+  }, [onClose, scrollContainerRef]);
 
   const handleSave = () => {
     onSave(target.tableKey, target.columnName, normalizeColumnComment(draft));
@@ -494,14 +535,29 @@ export function PolicyColumnGrid({
   const [activeCommentTarget, setActiveCommentTarget] = useState<ActiveCommentPopoverState | null>(
     null,
   );
+  const activeCommentTargetRef = useRef<ActiveCommentPopoverState | null>(null);
+  const pendingCommentFocusRestoreRef = useRef<HTMLButtonElement | null | undefined>(undefined);
+
+  useEffect(() => {
+    activeCommentTargetRef.current = activeCommentTarget;
+  }, [activeCommentTarget]);
+
+  useEffect(() => {
+    if (activeCommentTarget !== null || pendingCommentFocusRestoreRef.current === undefined) {
+      return;
+    }
+    const triggerEl = pendingCommentFocusRestoreRef.current;
+    pendingCommentFocusRestoreRef.current = undefined;
+    restoreFocusOrFallback(triggerEl ? { current: triggerEl } : undefined);
+  }, [activeCommentTarget]);
 
   const closeCommentPopover = useCallback((restoreFocus: boolean) => {
-    setActiveCommentTarget((current) => {
-      if (restoreFocus && current) {
-        current.triggerEl.focus();
-      }
-      return null;
-    });
+    if (restoreFocus) {
+      pendingCommentFocusRestoreRef.current = activeCommentTargetRef.current?.triggerEl ?? null;
+    } else {
+      pendingCommentFocusRestoreRef.current = undefined;
+    }
+    setActiveCommentTarget(null);
   }, []);
 
   const handleSaveComment = useCallback(
@@ -893,76 +949,45 @@ export function PolicyColumnGrid({
                   </div>
                   <div role="cell" aria-colindex={actionColIndex} className="pr-2 min-w-0">
                     {col ? (
-                      <div className="flex flex-col gap-1">
-                        <div className="flex items-center gap-1.5 min-w-0">
-                          <Select
-                            aria-label={`Action for ${ariaLabelName}`}
-                            aria-invalid={isCurrentActionForbidden || undefined}
-                            disabled={!rowEditable}
-                            title={preservedControlTitle}
-                            value={col.action}
-                            onChange={(e) => {
-                              const nextAction = e.target.value as ColumnAction;
-                              onPatchColumn(
-                                tKey,
-                                name,
-                                applyRuleActionChange(col, nextAction, {
-                                  environment,
-                                  classification: col.classification,
-                                }),
-                              );
-                            }}
-                            className={`min-w-0 flex-1 rounded-md px-2 py-1 text-xs ${
-                              isCurrentActionForbidden
-                                ? 'border-rose-500 text-rose-900 focus:border-rose-600 focus:ring-rose-500'
-                                : ''
-                            }`}
-                          >
-                            {POLICY_COLUMN_ACTIONS.map((a) => {
-                              const isOptionForbidden = forbiddenSet.has(a);
-                              return (
-                                <option key={a} value={a} disabled={isOptionForbidden}>
-                                  {isOptionForbidden ? `${a} (Blocked in lower-env)` : a}
-                                </option>
-                              );
-                            })}
-                          </Select>
-                          {isCurrentActionForbidden && rowEditable && (
-                            <button
-                              type="button"
-                              onClick={() =>
-                                onPatchColumn(
-                                  tKey,
-                                  name,
-                                  applyRuleActionChange(col, safeReplacementAction, {
-                                    environment,
-                                    classification: col.classification,
-                                  }),
-                                )
-                              }
-                              className="shrink-0 rounded-md border border-indigo-600 bg-white px-2 py-1 text-[11px] font-medium text-indigo-700 hover:bg-indigo-50 whitespace-nowrap"
-                            >
-                              Use {safeReplacementAction}
-                            </button>
-                          )}
-                        </div>
-                        {forbiddenReason ? (
-                          <p
-                            role="alert"
-                            title={forbiddenReason}
-                            className="text-[11px] leading-tight font-medium text-rose-800 truncate"
-                          >
-                            {forbiddenReason}
-                          </p>
-                        ) : blockedHint ? (
-                          <p
-                            title={blockedHint}
-                            className="text-[11px] leading-tight text-slate-600 truncate"
-                          >
-                            {blockedHint}
-                          </p>
-                        ) : null}
-                      </div>
+                      <ActionGuardrailField
+                        ariaLabel={`Action for ${ariaLabelName}`}
+                        value={col.action}
+                        actions={POLICY_COLUMN_ACTIONS}
+                        forbiddenSet={forbiddenSet}
+                        isCurrentActionForbidden={isCurrentActionForbidden}
+                        disabled={!rowEditable}
+                        title={preservedControlTitle}
+                        onChange={(nextValue) => {
+                          const nextAction = nextValue as ColumnAction;
+                          onPatchColumn(
+                            tKey,
+                            name,
+                            applyRuleActionChange(col, nextAction, {
+                              environment,
+                              classification: col.classification,
+                            }),
+                          );
+                        }}
+                        safeReplacementAction={safeReplacementAction}
+                        showQuickFix={rowEditable}
+                        onApplySafeReplacement={(safeAction) =>
+                          onPatchColumn(
+                            tKey,
+                            name,
+                            applyRuleActionChange(col, safeAction, {
+                              environment,
+                              classification: col.classification,
+                            }),
+                          )
+                        }
+                        forbiddenReason={forbiddenReason}
+                        blockedHint={blockedHint}
+                        truncateNotice
+                        containerClassName="flex flex-col gap-1"
+                        controlRowClassName="flex items-center gap-1.5 min-w-0"
+                        selectClassName="min-w-0 flex-1 rounded-md px-2 py-1 text-xs"
+                        quickFixButtonClassName="px-2 py-1 text-[11px]"
+                      />
                     ) : (
                       <span className="text-slate-500">
                         {tableIncluded ? 'denied' : 'table excluded'}

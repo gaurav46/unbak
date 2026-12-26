@@ -4423,7 +4423,10 @@ describe('TransformPresetDrawer', () => {
     );
 
     const { rerender } = render(renderDocked('live'));
-    expect(screen.getByTestId('drawer-preview-status')).toHaveTextContent('Preview updates live');
+    const statusBadge = screen.getByTestId('drawer-preview-status');
+    expect(statusBadge).toHaveAttribute('role', 'status');
+    expect(statusBadge).toHaveAttribute('aria-live', 'polite');
+    expect(statusBadge).toHaveTextContent('Preview updates live');
 
     rerender(renderDocked('updating'));
     expect(screen.getByTestId('drawer-preview-status')).toHaveTextContent('Updating preview');
@@ -5081,5 +5084,88 @@ describe('TransformPresetDrawer', () => {
     expect(manageLink).toHaveAttribute('href', '/presets');
     await user.click(manageLink);
     expect(onManagePresets).toHaveBeenCalledTimes(1);
+  });
+
+  it('links Action select via aria-describedby and restores focus to Action select after quick-fix replacement', async () => {
+    const user = userEvent.setup();
+    renderHarness({
+      canPreview: false,
+      environment: 'lower-env',
+      initialColumnRule: {
+        column: 'mrn',
+        action: 'categorical',
+        classification: 'phi.direct',
+      },
+    });
+
+    await user.click(screen.getByRole('button', { name: /configure parameters for mrn/i }));
+    const dialog = screen.getByRole('dialog');
+    const actionSelect = within(dialog).getByLabelText<HTMLSelectElement>('Action');
+    const alert = within(dialog).getByRole('alert');
+    expect(alert).toHaveTextContent(/blocked in lower-env: resampling can leak real phi/i);
+    expect(actionSelect).toHaveAttribute('aria-invalid', 'true');
+    expect(actionSelect).toHaveAttribute('aria-describedby', alert.id);
+
+    const quickFixBtn = within(dialog).getByRole('button', { name: 'Use tokenize' });
+    await user.click(quickFixBtn);
+
+    expect(actionSelect).toHaveValue('tokenize');
+    expect(actionSelect).toHaveFocus();
+    expect(actionSelect).not.toHaveAttribute('aria-invalid');
+    const hint = within(dialog).getByText(
+      /blocked in lower-env: keep, generalize, cast, noise, categorical/i,
+    );
+    expect(actionSelect).toHaveAttribute('aria-describedby', hint.id);
+  });
+
+  it('moves focus to the opposite enabled regex preview pager button when reaching the first or last sample', async () => {
+    const user = userEvent.setup();
+    renderHarness({
+      canPreview: true,
+      initialColumnRule: {
+        column: 'mrn',
+        action: 'regex_mask',
+        classification: 'phi.direct',
+        transform_params: {
+          regex_rules: [
+            {
+              pattern: '^ProductId:([0-9]{3})-BuyerId:([0-9]{3})$',
+              groups: [
+                { action: 'redact', transform_params: { mask_char: '*', keep_last: 0 } },
+                { action: 'redact', transform_params: { mask_char: '*', keep_last: 0 } },
+              ],
+            },
+          ],
+          on_no_match: 'redact',
+        },
+      },
+    });
+
+    await user.click(screen.getByRole('button', { name: /configure parameters for mrn/i }));
+    const dialog = screen.getByRole('dialog');
+    await waitFor(() => {
+      expect(within(dialog).getByTestId('regex-preview-pager')).toHaveTextContent('Sample 1 of 5');
+    });
+
+    const prevBtn = within(dialog).getByRole('button', { name: 'Previous sample' });
+    const nextBtn = within(dialog).getByRole('button', { name: 'Next sample' });
+
+    // Advance to the last sample (5 of 5): Next becomes disabled and focus moves to Previous.
+    for (let step = 0; step < 4; step += 1) {
+      await user.click(nextBtn);
+    }
+    expect(within(dialog).getByTestId('regex-preview-pager')).toHaveTextContent('Sample 5 of 5');
+    expect(nextBtn).toBeDisabled();
+    expect(prevBtn).toBeEnabled();
+    expect(prevBtn).toHaveFocus();
+
+    // Step back to the first sample (1 of 5): Previous becomes disabled and focus moves to Next.
+    for (let step = 0; step < 4; step += 1) {
+      await user.click(prevBtn);
+    }
+    expect(within(dialog).getByTestId('regex-preview-pager')).toHaveTextContent('Sample 1 of 5');
+    expect(prevBtn).toBeDisabled();
+    expect(nextBtn).toBeEnabled();
+    expect(nextBtn).toHaveFocus();
   });
 });

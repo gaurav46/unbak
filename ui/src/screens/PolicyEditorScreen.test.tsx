@@ -4369,7 +4369,10 @@ describe('PolicyEditorScreen', () => {
     await user.click(
       within(grid).getByRole('checkbox', { name: 'Select column dbo.Patients.mrn' }),
     );
-    expect(screen.getByTestId('preserved-tables-guardrail-note')).toHaveTextContent(
+    const preservedNote = screen.getByTestId('preserved-tables-guardrail-note');
+    expect(preservedNote).toHaveAttribute('role', 'status');
+    expect(preservedNote).toHaveAttribute('aria-live', 'polite');
+    expect(preservedNote).toHaveTextContent(
       /1 selected column belongs to preserved tables and will be skipped\./i,
     );
 
@@ -5194,9 +5197,21 @@ describe('PolicyEditorScreen', () => {
     // 1. Pivot focuses the chip clear button; clearing it via keyboard restores focus to the filter input.
     await pivotFromTable();
     const chip = screen.getByTestId('active-similarity-filter-chip');
+    expect(chip).not.toHaveAttribute('title');
     const clearChipBtn = within(chip).getByRole('button', {
       name: 'Clear similar columns filter',
     });
+    expect(clearChipBtn).toHaveFocus();
+    expect(clearChipBtn.className).toMatch(/\bh-6\b/);
+    expect(clearChipBtn.className).toMatch(/\bw-6\b/);
+
+    const tooltip = screen.getByRole('tooltip');
+    expect(tooltip).toBeInTheDocument();
+    expect(clearChipBtn).toHaveAttribute('aria-describedby', tooltip.id);
+
+    // Escape dismisses the tooltip without removing the chip or moving focus.
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
     expect(clearChipBtn).toHaveFocus();
 
     await user.keyboard('{Enter}');
@@ -5249,11 +5264,11 @@ describe('PolicyEditorScreen', () => {
       ).toBeDisabled();
     }
     expect(within(bulkActionSelect).getByRole('option', { name: 'tokenize' })).toBeEnabled();
-    expect(
-      within(bulkBar).getByText(
-        /blocked in lower-env: keep, generalize, cast, noise, categorical/i,
-      ),
-    ).toBeInTheDocument();
+    const bulkHint = within(bulkBar).getByText(
+      /blocked in lower-env: keep, generalize, cast, noise, categorical/i,
+    );
+    expect(bulkHint).toBeInTheDocument();
+    expect(bulkActionSelect).toHaveAttribute('aria-describedby', bulkHint.id);
 
     // Row-override selector on `mrn` (phi.direct) disables forbidden lower-env actions and shows hint.
     const rowRulesSection = screen.getByRole('region', { name: /row rules/i });
@@ -5266,10 +5281,74 @@ describe('PolicyEditorScreen', () => {
       ).toBeDisabled();
     }
     expect(within(overrideActionSelect).getByRole('option', { name: 'tokenize' })).toBeEnabled();
+    const overrideHint = within(rowRulesSection).getByText(
+      /blocked in lower-env: keep, generalize, cast, noise, categorical/i,
+    );
+    expect(overrideHint).toBeInTheDocument();
+    expect(overrideActionSelect).toHaveAttribute('aria-describedby', overrideHint.id);
+
+    // Submitting a forbidden override action focuses the Override action Select (not Override column) and links the error.
+    await user.selectOptions(
+      within(rowRulesSection).getByLabelText(/override column/i),
+      'patient_id',
+    );
+    await user.selectOptions(overrideActionSelect, 'keep');
+    await user.selectOptions(within(rowRulesSection).getByLabelText(/override column/i), 'mrn');
+    await user.paste('status = 1');
+    const exprInput = within(rowRulesSection).getByLabelText(/row rule expression/i);
+    await user.clear(exprInput);
+    await user.click(exprInput);
+    await user.paste('status = 1');
+    await user.click(within(rowRulesSection).getByRole('button', { name: 'Add Rule' }));
+
+    expect(overrideActionSelect).toHaveFocus();
+    expect(overrideActionSelect).toHaveAttribute('aria-invalid', 'true');
+    const overrideError = within(rowRulesSection).getByRole('alert');
+    expect(overrideError).toHaveTextContent(/blocked in lower-env/i);
+    const describedByIds = (overrideActionSelect.getAttribute('aria-describedby') ?? '').split(
+      /\s+/,
+    );
+    expect(describedByIds).toContain(overrideError.id);
+    expect(describedByIds).toContain(overrideHint.id);
+  });
+
+  it('exposes aria-expanded on both schema header controls, 24px targets, keyboard-accessible similarity tooltip, and polite guardrail status regions', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+
+    // Schema header controls both expose aria-expanded and chevron uses 24x24px (h-6 w-6).
+    const tableSidebar = screen.getByRole('region', { name: 'Table allow-list' });
+    const chevronBtn = await within(tableSidebar).findByRole('button', {
+      name: /collapse schema dbo/i,
+    });
+    const schemaNameBtn = within(tableSidebar).getByRole('button', { name: 'dbo' });
+    expect(chevronBtn).toHaveAttribute('aria-expanded', 'true');
+    expect(schemaNameBtn).toHaveAttribute('aria-expanded', 'true');
+    expect(chevronBtn.className).toMatch(/\bh-6\b/);
+    expect(chevronBtn.className).toMatch(/\bw-6\b/);
+
+    await user.click(schemaNameBtn);
     expect(
-      within(rowRulesSection).getByText(
-        /blocked in lower-env: keep, generalize, cast, noise, categorical/i,
-      ),
-    ).toBeInTheDocument();
+      within(tableSidebar).getByRole('button', { name: /expand schema dbo/i }),
+    ).toHaveAttribute('aria-expanded', 'false');
+    expect(schemaNameBtn).toHaveAttribute('aria-expanded', 'false');
+    await user.click(schemaNameBtn);
+
+    // Selecting an excluded table in the sidebar shows polite status region on bulk-table-excluded-guardrail-note.
+    await user.click(
+      within(tableSidebar).getByRole('checkbox', { name: /select table dbo\.FeatureKeys/i }),
+    );
+    const bulkTableNote = within(tableSidebar).getByTestId('bulk-table-excluded-guardrail-note');
+    expect(bulkTableNote).toHaveAttribute('role', 'status');
+    expect(bulkTableNote).toHaveAttribute('aria-live', 'polite');
+
+    // Switch to All Columns and select all visible rows -> excluded-tables-guardrail-note exposes polite live status.
+    await user.click(screen.getByRole('button', { name: 'All Columns' }));
+    const allGrid = await screen.findByTestId('policy-all-columns-grid');
+    await user.click(within(allGrid).getByRole('checkbox', { name: 'Select all visible columns' }));
+    const excludedNote = screen.getByTestId('excluded-tables-guardrail-note');
+    expect(excludedNote).toHaveAttribute('role', 'status');
+    expect(excludedNote).toHaveAttribute('aria-live', 'polite');
   });
 });
