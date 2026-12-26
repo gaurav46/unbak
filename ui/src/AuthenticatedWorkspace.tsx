@@ -18,7 +18,7 @@ import {
   type AppRoute,
   type CatalogView,
   type ClassificationTab,
-  type SecurityTab,
+  type KeysTab,
 } from './lib/router';
 import { getScreenMeta, type ScreenId } from './lib/screenMeta';
 import type { WorkspaceDirtyGuard } from './lib/dirtyGuard';
@@ -26,6 +26,10 @@ import type { WorkspaceDirtyGuard } from './lib/dirtyGuard';
 const AccountScreen = lazyWithRetry(
   () => import('./screens/AccountScreen').then((m) => ({ default: m.AccountScreen })),
   { id: 'account' },
+);
+const AlertsScreen = lazyWithRetry(
+  () => import('./screens/AlertsScreen').then((m) => ({ default: m.AlertsScreen })),
+  { id: 'alerts' },
 );
 const ApprovalsScreen = lazyWithRetry(
   () => import('./screens/ApprovalsScreen').then((m) => ({ default: m.ApprovalsScreen })),
@@ -71,6 +75,10 @@ const SecurityAuditScreen = lazyWithRetry(
   () => import('./screens/SecurityAuditScreen').then((m) => ({ default: m.SecurityAuditScreen })),
   { id: 'security' },
 );
+const SystemStatusScreen = lazyWithRetry(
+  () => import('./screens/SystemStatusScreen').then((m) => ({ default: m.SystemStatusScreen })),
+  { id: 'system' },
+);
 const UserManagementScreen = lazyWithRetry(
   () => import('./screens/UserManagementScreen').then((m) => ({ default: m.UserManagementScreen })),
   { id: 'users' },
@@ -85,6 +93,7 @@ const UnsavedChangesDialog = lazyWithRetry(
 
 const SCREEN_LOADERS: Record<ScreenId, ResettableLazyHandle> = {
   account: AccountScreen,
+  alerts: AlertsScreen,
   approvals: ApprovalsScreen,
   catalog: CatalogExplorerScreen,
   classifications: ClassificationQueueScreen,
@@ -94,6 +103,7 @@ const SCREEN_LOADERS: Record<ScreenId, ResettableLazyHandle> = {
   policies: PolicyEditorScreen,
   presets: TransformPresetsScreen,
   security: SecurityAuditScreen,
+  system: SystemStatusScreen,
   users: UserManagementScreen,
 };
 
@@ -212,15 +222,13 @@ function AuthenticatedWorkspaceContent({
     }
   }, [pendingNav]);
 
-  // Reflect resolved default route in the browser URL when landing on root `/` or after sign-out.
+  // Reflect resolved default or redirected route in the browser URL on mount.
   useEffect(() => {
-    const currentPath = window.location.pathname;
-    if (resetToDefaultOnMount || currentPath === '/' || currentPath === '') {
-      const nextUrl = serializeRoute(routeRef.current);
-      const currentUrl = `${window.location.pathname}${window.location.search}`;
-      if (nextUrl !== currentUrl) {
-        window.history.replaceState(null, '', nextUrl);
-      }
+    if (parsePublicAuthRoute(window.location.pathname) !== null) return;
+    const nextUrl = serializeRoute(routeRef.current);
+    const currentUrl = `${window.location.pathname}${window.location.search}`;
+    if (resetToDefaultOnMount || nextUrl !== currentUrl) {
+      window.history.replaceState(null, '', nextUrl);
     }
   }, [resetToDefaultOnMount]);
 
@@ -601,12 +609,12 @@ function AuthenticatedWorkspaceContent({
     [commitRoute],
   );
 
-  const handleSelectSecurityTab = useCallback(
-    (tab: SecurityTab) => {
+  const handleSelectKeysTab = useCallback(
+    (tab: KeysTab) => {
       commitRoute(
         {
-          screen: 'security',
-          params: tab === 'pqc' || tab === 'notifications' || tab === 'system' ? { tab } : {},
+          screen: 'keys',
+          params: tab === 'pqc' ? { tab } : {},
         },
         { replace: true },
       );
@@ -758,12 +766,20 @@ function AuthenticatedWorkspaceContent({
           )}
           {activeScreen === 'keys' && (
             <KeysSecretsScreen
+              selectedTab={
+                route.params.tab === 'secrets' || route.params.tab === 'pqc'
+                  ? route.params.tab
+                  : null
+              }
+              onSelectTab={handleSelectKeysTab}
               selectedSecretId={route.params.secretId ?? null}
               selectedPurpose={route.params.purpose ?? null}
               selectedUnused={route.params.unused === 'true'}
               onUpdateFilterParams={(nextParams) => {
                 commitRoute({ screen: 'keys', params: nextParams }, { replace: true });
               }}
+              onRegisterDirtyGuard={registerDirtyGuard}
+              onRequestNavigation={requestNavigation}
               onNavigate={navigate}
             />
           )}
@@ -782,22 +798,17 @@ function AuthenticatedWorkspaceContent({
               onRequestNavigation={requestNavigation}
             />
           )}
-          {activeScreen === 'security' && (
-            <SecurityAuditScreen
-              selectedTab={
-                route.params.tab === 'audit' ||
-                route.params.tab === 'pqc' ||
-                route.params.tab === 'notifications' ||
-                route.params.tab === 'system'
-                  ? route.params.tab
-                  : null
-              }
-              onSelectTab={handleSelectSecurityTab}
+          {activeScreen === 'alerts' && (
+            <AlertsScreen
+              onSelectScreen={handleSelectScreen}
               onRegisterDirtyGuard={registerDirtyGuard}
               onRequestNavigation={requestNavigation}
-              onNavigate={navigate}
             />
           )}
+          {activeScreen === 'security' && (
+            <SecurityAuditScreen onSelectScreen={handleSelectScreen} />
+          )}
+          {activeScreen === 'system' && <SystemStatusScreen onNavigate={navigate} />}
           {activeScreen === 'account' && (
             <AccountScreen onRegisterDirtyGuard={registerDirtyGuard} />
           )}

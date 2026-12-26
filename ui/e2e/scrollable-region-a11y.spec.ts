@@ -32,21 +32,32 @@ async function tabUntilFocused(page: Page, target: Locator, maxTabs = 25) {
   await expect(target).toBeFocused();
 }
 
+async function openMobileNavScreen(page: Page, navLabel: RegExp) {
+  await page.getByRole('button', { name: /open navigation menu/i }).click();
+  const drawer = page.getByRole('dialog', { name: /navigation menu/i });
+  await expect(drawer).toBeVisible();
+  await drawer
+    .getByRole('navigation', { name: 'Primary navigation' })
+    .getByRole('link', { name: navLabel })
+    .click();
+  await expect(drawer).toHaveCount(0);
+}
+
 test.describe('ScrollableRegion keyboard scrolling and accessibility', () => {
-  test('passes axe-core scrollable-region-focusable at 375x812 on Approvals, Pipelines & Runs, Keys & Secrets, Policy Editor, Security & Audit, and Live Activity', async ({
+  test('passes axe-core scrollable-region-focusable at 375x812 on Approvals, Pipelines & Runs, Keys & Secrets, Policy Editor, Audit Log, Alerts & Webhooks, and Live Activity', async ({
     page,
   }) => {
     await page.setViewportSize({ width: 375, height: 812 });
     await signInAsAdmin(page);
 
     // 1. Approvals
-    await page.getByRole('link', { name: /approvals/i }).click();
+    await openMobileNavScreen(page, /approvals/i);
     await expect(page.getByRole('heading', { name: 'Approvals (Four-Eyes)' })).toBeVisible();
     await expect(page.getByRole('region', { name: /diff v/i }).first()).toBeVisible();
     await expectNoScrollableRegionViolations(page, 'Approvals (375x812)');
 
     // 2. Pipelines & Runs (start a run to render history, partitions, and compliance tables)
-    await page.getByRole('link', { name: /pipelines & runs/i }).click();
+    await openMobileNavScreen(page, /pipelines & runs/i);
     await expect(page.getByRole('heading', { name: 'Pipelines & Runs' })).toBeVisible();
     await page.getByRole('button', { name: /start run clinical-lowerenv-to-clickhouse/i }).click();
     await expect(page.getByRole('region', { name: 'Run history table' })).toBeVisible();
@@ -60,32 +71,30 @@ test.describe('ScrollableRegion keyboard scrolling and accessibility', () => {
     await expectNoScrollableRegionViolations(page, 'Pipelines & Runs committed run (375x812)');
 
     // 3. Keys & Secrets
-    await page.getByRole('link', { name: /keys & secrets/i }).click();
+    await openMobileNavScreen(page, /keys & secrets/i);
     await expect(page.getByRole('heading', { name: 'Keys & Secrets' })).toBeVisible();
     await expect(page.getByRole('region', { name: 'Keys and secrets table' })).toBeVisible();
     await expectNoScrollableRegionViolations(page, 'Keys & Secrets (375x812)');
 
     // 4. Policy Editor
-    await page
-      .getByTestId('primary-nav-scroll-wrapper')
-      .getByRole('link', { name: /policy editor/i })
-      .click();
+    await openMobileNavScreen(page, /policy editor/i);
     await expect(page.getByRole('heading', { name: 'Policy Editor' })).toBeVisible();
     await expect(page.getByRole('region', { name: 'Virtualized column allow-list' })).toBeVisible();
     await expectNoScrollableRegionViolations(page, 'Policy Editor (375x812)');
 
-    // 5. Security & Audit (Audit Event Detail Drawer metadata JSON + Alert Channels & Webhooks deliveries table)
-    await page.getByRole('link', { name: /security & audit/i }).click();
-    await expect(page.getByRole('heading', { name: 'Security & Audit', level: 1 })).toBeVisible();
+    // 5. Audit Log (Audit Event Detail Drawer metadata JSON) & Alerts & Webhooks (Recent Deliveries table)
+    await openMobileNavScreen(page, /audit log/i);
+    await expect(page.getByRole('heading', { name: 'Audit Log', level: 1 })).toBeVisible();
     await page.getByRole('button', { name: /system\.pqc\.bootstrap/i }).click();
     await expect(page.getByRole('region', { name: 'Audit event metadata JSON' })).toBeVisible();
-    await expectNoScrollableRegionViolations(page, 'Security & Audit detail drawer (375x812)');
+    await expectNoScrollableRegionViolations(page, 'Audit Log detail drawer (375x812)');
 
-    await page.getByRole('tab', { name: /alert channels & webhooks/i }).click();
+    await openMobileNavScreen(page, /alerts & webhooks/i);
+    await expect(page.getByRole('heading', { name: 'Alerts & Webhooks', level: 1 })).toBeVisible();
     await expect(
       page.getByRole('region', { name: 'Recent notification deliveries table' }),
     ).toBeVisible();
-    await expectNoScrollableRegionViolations(page, 'Security & Audit deliveries (375x812)');
+    await expectNoScrollableRegionViolations(page, 'Alerts & Webhooks deliveries (375x812)');
 
     // 6. Live Activity drawer
     const notificationsButton = page.getByRole('button', { name: /live notifications/i });
@@ -102,7 +111,7 @@ test.describe('ScrollableRegion keyboard scrolling and accessibility', () => {
     await signInAsAdmin(page);
 
     // 1. Approvals diff table
-    await page.getByRole('link', { name: /approvals/i }).click();
+    await openMobileNavScreen(page, /approvals/i);
     await expect(page.getByRole('heading', { name: 'Approvals (Four-Eyes)' })).toBeVisible();
 
     const diffRegion = page.getByRole('region', { name: /diff v/i }).first();
@@ -130,7 +139,7 @@ test.describe('ScrollableRegion keyboard scrolling and accessibility', () => {
       .toBeGreaterThan(diffMetrics.scrollLeft);
 
     // 2. Pipelines & Runs partitions table
-    await page.getByRole('link', { name: /pipelines & runs/i }).click();
+    await openMobileNavScreen(page, /pipelines & runs/i);
     await expect(page.getByRole('heading', { name: 'Pipelines & Runs' })).toBeVisible();
     await page.getByRole('button', { name: /start run clinical-lowerenv-to-clickhouse/i }).click();
 
@@ -165,11 +174,9 @@ test.describe('ScrollableRegion keyboard scrolling and accessibility', () => {
     await page.setViewportSize({ width: 375, height: 812 });
     await signInAsAdmin(page);
 
-    await page.getByRole('link', { name: /security & audit/i }).click();
-    await expect(page.getByRole('heading', { name: 'Security & Audit', level: 1 })).toBeVisible();
-
-    // 1. Recent Deliveries table on Alert Channels & Webhooks tab
-    await page.getByRole('tab', { name: /alert channels & webhooks/i }).click();
+    // 1. Recent Deliveries table on Alerts & Webhooks
+    await openMobileNavScreen(page, /alerts & webhooks/i);
+    await expect(page.getByRole('heading', { name: 'Alerts & Webhooks', level: 1 })).toBeVisible();
     const deliveriesRegion = page.getByRole('region', {
       name: 'Recent notification deliveries table',
     });
@@ -212,7 +219,8 @@ test.describe('ScrollableRegion keyboard scrolling and accessibility', () => {
     );
 
     // 2. Audit Event Detail Drawer metadata JSON with a long line that overflows horizontally
-    await page.getByRole('tab', { name: /^pqc key management$/i }).click();
+    await openMobileNavScreen(page, /keys & secrets/i);
+    await page.getByRole('tab', { name: /^post-quantum keys$/i }).click();
     const rotateForm = page.getByRole('form', { name: /rotate post-quantum keys/i });
     await rotateForm
       .getByLabel(/rotation justification/i)
@@ -226,7 +234,7 @@ test.describe('ScrollableRegion keyboard scrolling and accessibility', () => {
     await confirmDialog.getByRole('button', { name: /confirm pqc rotation/i }).click();
     await expect(page.getByText(/rotated pqc keys cleanly/i)).toBeVisible();
 
-    await page.getByRole('tab', { name: /^audit log$/i }).click();
+    await openMobileNavScreen(page, /audit log/i);
     await page.getByRole('button', { name: /pqc\.keys\.rotate/i }).click();
 
     const drawer = page.getByTestId('audit-event-detail-drawer');
@@ -279,25 +287,28 @@ test.describe('ScrollableRegion keyboard scrolling and accessibility', () => {
       { navLabel: /approvals/i, heading: 'Approvals (Four-Eyes)' },
       { navLabel: /pipelines & runs/i, heading: 'Pipelines & Runs' },
       { navLabel: /keys & secrets/i, heading: 'Keys & Secrets' },
-      { navLabel: /security & audit/i, heading: 'Security & Audit' },
+      { navLabel: /alerts & webhooks/i, heading: 'Alerts & Webhooks' },
+      { navLabel: /system status/i, heading: 'System Status' },
+      { navLabel: /audit log/i, heading: 'Audit Log' },
     ];
 
+    const nav = page.getByRole('navigation', { name: 'Primary navigation' });
     for (const screen of screens) {
-      await page.getByRole('link', { name: screen.navLabel }).click();
+      await nav.getByRole('link', { name: screen.navLabel }).click();
       await expect(page.getByRole('heading', { name: screen.heading })).toBeVisible();
       await expectNoScrollableRegionViolations(page, `${screen.heading} (1280x800)`);
     }
 
-    // Also audit /security Audit Event Detail Drawer and Alert Channels & Webhooks at 1280x800.
+    // Also audit /security Audit Event Detail Drawer and /alerts Recent Deliveries at 1280x800.
     await page.getByRole('button', { name: /system\.pqc\.bootstrap/i }).click();
     await expect(page.getByRole('region', { name: 'Audit event metadata JSON' })).toBeVisible();
-    await expectNoScrollableRegionViolations(page, 'Security & Audit detail drawer (1280x800)');
+    await expectNoScrollableRegionViolations(page, 'Audit Log detail drawer (1280x800)');
 
-    await page.getByRole('tab', { name: /alert channels & webhooks/i }).click();
+    await page.getByRole('link', { name: /alerts & webhooks/i }).click();
     await expect(
       page.getByRole('region', { name: 'Recent notification deliveries table' }),
     ).toBeVisible();
-    await expectNoScrollableRegionViolations(page, 'Security & Audit deliveries (1280x800)');
+    await expectNoScrollableRegionViolations(page, 'Alerts & Webhooks deliveries (1280x800)');
   });
 
   test('supports keyboard Tab focus and ArrowDown/PageDown vertical scrolling in read-only ColumnPreviewDrawer and TransformPresetDrawer', async ({

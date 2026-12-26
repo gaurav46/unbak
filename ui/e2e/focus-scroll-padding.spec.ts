@@ -164,7 +164,17 @@ test.describe('sticky header scroll-padding-top & WCAG 2.4.11/2.4.12 focus visib
       await signInAsAdmin(page);
 
       for (const screen of REVERSE_TAB_SCREENS) {
-        await page.getByRole('link', { name: screen.navLabel }).click();
+        if (viewport.width < 1024) {
+          await page.getByRole('button', { name: /open navigation menu/i }).click();
+          const drawer = page.getByRole('dialog', { name: 'Navigation menu' });
+          await expect(drawer).toBeVisible();
+          await drawer.getByRole('link', { name: screen.navLabel }).click();
+        } else {
+          await page
+            .getByRole('navigation', { name: 'Primary navigation' })
+            .getByRole('link', { name: screen.navLabel })
+            .click();
+        }
         await expect(page.getByRole('heading', { name: screen.heading, level: 1 })).toBeVisible();
         await page.waitForLoadState('networkidle');
 
@@ -243,7 +253,17 @@ test.describe('sticky header scroll-padding-top & WCAG 2.4.11/2.4.12 focus visib
       await page.setViewportSize({ width: viewport.width, height: viewport.height });
       await signInAsAdmin(page);
 
-      await page.getByRole('link', { name: /catalog explorer/i }).click();
+      if (viewport.width < 1024) {
+        await page.getByRole('button', { name: /open navigation menu/i }).click();
+        const drawer = page.getByRole('dialog', { name: 'Navigation menu' });
+        await expect(drawer).toBeVisible();
+        await drawer.getByRole('link', { name: /catalog explorer/i }).click();
+      } else {
+        await page
+          .getByRole('navigation', { name: 'Primary navigation' })
+          .getByRole('link', { name: /catalog explorer/i })
+          .click();
+      }
       await expect(page.getByRole('heading', { name: 'dbo.Patients' })).toBeVisible();
 
       const grid = page.getByTestId('virtualized-column-grid');

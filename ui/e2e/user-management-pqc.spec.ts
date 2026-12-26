@@ -91,11 +91,11 @@ test.describe('Admin User, Role & Permission Management with End-to-End NIST PQC
     expect(createEnv?.challenge).toMatch(/^[A-Za-z0-9_-]{32,}$/);
     expect(createEnv?.challenge).not.toBe(loginEnv?.challenge);
 
-    // 3. Open Security & Audit screen, switch to PQC Key Management to rotate ML-KEM-768 & ML-DSA-65 keys, and verify all audit signatures client-side!
-    await page.getByRole('link', { name: /security & audit/i }).click();
-    await expect(page.getByRole('heading', { name: 'Security & Audit', level: 1 })).toBeVisible();
+    // 3. Open Keys & Secrets -> Post-Quantum Keys to rotate ML-KEM-768 & ML-DSA-65 keys, then verify all audit signatures client-side on Audit Log!
+    await page.getByRole('link', { name: /keys & secrets/i }).click();
+    await expect(page.getByRole('heading', { name: 'Keys & Secrets', level: 1 })).toBeVisible();
+    await page.getByRole('tab', { name: /^post-quantum keys$/i }).click();
     await expect(page.getByText(/end-to-end nist post-quantum cryptography active/i)).toBeVisible();
-    await page.getByRole('tab', { name: /^pqc key management$/i }).click();
     const activeKeys = page.getByRole('region', { name: /active post-quantum keys/i });
     await expect(activeKeys.getByText('pqc-kem-v1', { exact: true })).toBeVisible();
 
@@ -111,7 +111,8 @@ test.describe('Admin User, Role & Permission Management with End-to-End NIST PQC
     await expect(activeKeys.getByText('pqc-kem-v2', { exact: true })).toBeVisible();
     await expect(activeKeys.getByText('pqc-audit-v2', { exact: true })).toBeVisible();
 
-    await page.getByRole('tab', { name: /^audit log$/i }).click();
+    await page.getByRole('link', { name: /audit log/i }).click();
+    await expect(page.getByRole('heading', { name: 'Audit Log', level: 1 })).toBeVisible();
     await page
       .getByRole('button', { name: /verify ml-dsa-65 signatures \(client-side\)/i })
       .click();
@@ -149,7 +150,7 @@ test.describe('Admin User, Role & Permission Management with End-to-End NIST PQC
     await expect(page.getByRole('tab', { name: /^users$/i })).toHaveCount(0);
     await expect(page.getByRole('tab', { name: /roles & permissions/i })).toHaveCount(0);
 
-    await page.getByRole('link', { name: /security & audit/i }).click();
+    await page.getByRole('link', { name: /audit log/i }).click();
     await expect(
       page.getByRole('region', { name: /post-quantum signed audit log/i }),
     ).toBeVisible();
@@ -223,7 +224,7 @@ test.describe('Admin User, Role & Permission Management with End-to-End NIST PQC
         };
       }, entryCount);
 
-      await page.getByRole('link', { name: /security & audit/i }).click();
+      await page.getByRole('link', { name: /audit log/i }).click();
       await expect(page.getByText(`${entryCount} entries`)).toBeVisible();
 
       // Let initial render settle before observing main-thread long tasks.
