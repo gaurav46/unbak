@@ -5819,7 +5819,7 @@ mod tests {
                 nullable: true,
                 is_primary_key: false,
                 unsupported_reason: None,
-                classification_label: Some("phi.direct".to_owned()),
+                classification_label: Some("phi.quasi".to_owned()),
                 description: None,
             },
         );
@@ -5872,7 +5872,7 @@ mod tests {
                 columns: vec![
                     PolicyColumnRule {
                         column: "billing_amount".to_owned(),
-                        classification: Some(ClassificationLabel::PhiDirect),
+                        classification: Some(ClassificationLabel::PhiQuasi),
                         action: ColumnAction::Noise,
                         entity_type: None,
                         key_name: Some("patient-mrn-key".to_owned()),
@@ -5949,6 +5949,87 @@ mod tests {
         assert_eq!(status_col.samples.len(), 3);
         for pair in &status_col.samples {
             assert_eq!(pair.output.as_deref(), Some("ACTIVE"));
+        }
+    }
+
+    #[test]
+    fn preview_lower_env_forbids_noise_on_phi_direct_and_secret() {
+        for (label_str, label) in [
+            ("phi.direct", ClassificationLabel::PhiDirect),
+            (
+                "free_text_possible_phi",
+                ClassificationLabel::FreeTextPossiblePhi,
+            ),
+            ("secret", ClassificationLabel::Secret),
+        ] {
+            let mut ctx = sample_context(PolicyEnvironment::LowerEnv);
+            ctx.catalog_columns.insert(
+                "patient_id".to_owned(),
+                CatalogColumnDto {
+                    id: Uuid::new_v4(),
+                    ordinal: 1,
+                    name: "patient_id".to_owned(),
+                    native_type: "bigint".to_owned(),
+                    logical_type: "int64".to_owned(),
+                    nullable: false,
+                    is_primary_key: true,
+                    unsupported_reason: None,
+                    classification_label: Some(label_str.to_owned()),
+                    description: None,
+                },
+            );
+            ctx.column_samples.insert(
+                "patient_id".to_owned(),
+                ColumnCachedSamples {
+                    source: PreviewSampleSource::CatalogMasked,
+                    values: Sensitive::new(Zeroizing::new(vec![
+                        "100001".to_owned(),
+                        "100002".to_owned(),
+                    ])),
+                },
+            );
+            let req = PolicyPreviewRequest {
+                snapshot_id: ctx.snapshot_id,
+                table_rule: PolicyTableRule {
+                    mode: crate::models::TableMode::DeIdentify,
+                    schema_name: "dbo".to_owned(),
+                    table_name: "Patients".to_owned(),
+                    entity_type: None,
+                    entity_key_column: None,
+                    columns: vec![PolicyColumnRule {
+                        column: "patient_id".to_owned(),
+                        classification: Some(label),
+                        action: ColumnAction::Noise,
+                        entity_type: None,
+                        key_name: None,
+                        transform_params: Some(crate::models::TransformParams {
+                            noise_mode: Some(unbak_policy::NoiseMode::Multiplicative),
+                            scale: Some(unbak_policy::FiniteF64::new(1e-20).unwrap()),
+                            ..Default::default()
+                        }),
+                        preset_id: None,
+                        comment: None,
+                    }],
+                    rows: Vec::new(),
+                },
+                column: None,
+                row_rule_index: None,
+                row_filter: None,
+                use_unmasked: false,
+                reason: None,
+            };
+
+            let resp = execute_policy_preview(&req, &ctx)
+                .expect("preview should return warning rather than panic");
+            assert_eq!(resp.columns.len(), 1);
+            assert!(
+                resp.columns[0]
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains("lower-env")),
+                "expected lower-env guardrail warning for {label_str}, got {:?}",
+                resp.columns[0].warnings
+            );
         }
     }
 

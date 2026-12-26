@@ -827,4 +827,63 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn lower_env_regex_mask_forbids_noise_on_sensitive_labels() {
+        let small_noise = ColumnRule::Noise {
+            mode: crate::model::NoiseMode::Multiplicative,
+            scale: crate::model::FiniteF64::new(1e-20).expect("finite"),
+            min: None,
+            max: None,
+            consistent: false,
+            key_ref: None,
+            consistent_with: None,
+            preserve_nulls: true,
+        };
+        let rules = vec![RegexMaskRule {
+            pattern: r"([0-9]+)".to_owned(),
+            group_rules: vec![small_noise],
+        }];
+
+        for label in [
+            ClassificationLabel::PhiDirect,
+            ClassificationLabel::FreeTextPossiblePhi,
+            ClassificationLabel::Secret,
+        ] {
+            assert_eq!(
+                validate_lower_env_regex_sub_rule(label, 0, 0, SemiStructuredLeafAction::Noise),
+                Err(RegexMaskValidationError::LowerEnvSubRuleForbidden {
+                    label,
+                    rule_index: 0,
+                    group_index: 0,
+                    action: SemiStructuredLeafAction::Noise,
+                })
+            );
+            assert_eq!(
+                validate_lower_env_regex_mask_rule(label, &rules, NoMatchFallback::Null),
+                Err(RegexMaskValidationError::LowerEnvSubRuleForbidden {
+                    label,
+                    rule_index: 0,
+                    group_index: 0,
+                    action: SemiStructuredLeafAction::Noise,
+                })
+            );
+        }
+
+        for label in [
+            ClassificationLabel::PhiQuasi,
+            ClassificationLabel::Pii,
+            ClassificationLabel::Confidential,
+            ClassificationLabel::Public,
+        ] {
+            assert_eq!(
+                validate_lower_env_regex_sub_rule(label, 0, 0, SemiStructuredLeafAction::Noise),
+                Ok(())
+            );
+            assert_eq!(
+                validate_lower_env_regex_mask_rule(label, &rules, NoMatchFallback::Null),
+                Ok(())
+            );
+        }
+    }
 }

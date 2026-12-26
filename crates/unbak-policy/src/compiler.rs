@@ -763,8 +763,8 @@ fn enforce_lower_env_rule(
             ColumnRule::Keep
             | ColumnRule::Cast(_)
             | ColumnRule::Generalize { .. }
-            | ColumnRule::Categorical { .. } => true,
-            ColumnRule::Noise { scale, .. } => scale.get() <= 0.0,
+            | ColumnRule::Categorical { .. }
+            | ColumnRule::Noise { .. } => true,
             ColumnRule::Redact { keep_last, .. } => *keep_last > MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST,
             ColumnRule::JsonMask {
                 path_rules,
@@ -786,8 +786,8 @@ fn enforce_lower_env_rule(
             | ColumnRule::Cast(_)
             | ColumnRule::Redact { .. }
             | ColumnRule::Generalize { .. }
-            | ColumnRule::Categorical { .. } => true,
-            ColumnRule::Noise { scale, .. } => scale.get() <= 0.0,
+            | ColumnRule::Categorical { .. }
+            | ColumnRule::Noise { .. } => true,
             ColumnRule::JsonMask {
                 path_rules,
                 on_parse_error,
@@ -2463,7 +2463,7 @@ mod semi_structured_tests {
         ] {
             let compiled = compile_typed(
                 EnvironmentTag::LowerEnv,
-                ClassificationLabel::PhiDirect,
+                ClassificationLabel::PhiQuasi,
                 ty,
                 valid_noise.clone(),
             )
@@ -2854,5 +2854,274 @@ mod semi_structured_tests {
             PolicyCompiler::compile(&inconsistent_spec, &meta, &classifications),
             Err(PolicyError::InvalidRule { .. })
         ));
+    }
+
+    fn single_col_noise_spec(
+        env: EnvironmentTag,
+        table_id: TableId,
+        col: &str,
+        rule: ColumnRule,
+        row_rules: Vec<RowRule>,
+    ) -> PolicySpec {
+        let mut columns = vec![ColumnPolicy {
+            name: col.to_owned(),
+            rule,
+            entity_override: None,
+            comment: None,
+        }];
+        if !row_rules.is_empty() {
+            columns.push(ColumnPolicy {
+                name: "status".to_owned(),
+                rule: ColumnRule::Keep,
+                entity_override: None,
+                comment: None,
+            });
+        }
+        PolicySpec {
+            subsetting: None,
+            id: "pol-noise-guard".to_owned(),
+            version: 1,
+            state: PolicyState::Approved,
+            environment: env,
+            tables: vec![TablePolicy {
+                mode: TableMode::DeIdentify,
+                table: table_id,
+                entity_binding: None,
+                extra_entity_keys: BTreeMap::new(),
+                columns,
+                row_rules,
+            }],
+        }
+    }
+
+    #[test]
+    fn lower_env_forbids_noise_on_sensitive_top_level_and_row_overrides() {
+        use crate::model::{FiniteF64, NoiseMode};
+        let rules = [
+            ColumnRule::Noise {
+                mode: NoiseMode::Multiplicative,
+                scale: FiniteF64::new(1e-20).unwrap(),
+                min: None,
+                max: None,
+                consistent: false,
+                key_ref: None,
+                consistent_with: None,
+                preserve_nulls: true,
+            },
+            ColumnRule::Noise {
+                mode: NoiseMode::Additive,
+                scale: FiniteF64::new(0.01).unwrap(),
+                min: None,
+                max: None,
+                consistent: false,
+                key_ref: None,
+                consistent_with: None,
+                preserve_nulls: true,
+            },
+        ];
+        let table_id = TableId::new("dbo", "Patients");
+        let meta = TableMeta {
+            id: table_id.clone(),
+            columns: vec![
+                ColumnMeta {
+                    name: "patient_id".to_owned(),
+                    ordinal: 0,
+                    logical_type: LogicalType::Int64,
+                    native_type: NativeType::new("bigint"),
+                    nullable: false,
+                    is_primary_key: true,
+                },
+                ColumnMeta {
+                    name: "status".to_owned(),
+                    ordinal: 1,
+                    logical_type: LogicalType::Utf8,
+                    native_type: NativeType::new("nvarchar"),
+                    nullable: false,
+                    is_primary_key: false,
+                },
+            ],
+            primary_key: vec!["patient_id".to_owned()],
+            foreign_keys: Vec::new(),
+            estimated_rows: Some(10),
+            estimated_bytes: None,
+        };
+
+        for label in [
+            ClassificationLabel::PhiDirect,
+            ClassificationLabel::FreeTextPossiblePhi,
+            ClassificationLabel::Secret,
+        ] {
+            let cls = BTreeMap::from([
+                ("patient_id".to_owned(), label),
+                ("status".to_owned(), ClassificationLabel::Public),
+            ]);
+            for noise_rule in &rules {
+                let top_spec = single_col_noise_spec(
+                    EnvironmentTag::LowerEnv,
+                    table_id.clone(),
+                    "patient_id",
+                    noise_rule.clone(),
+                    Vec::new(),
+                );
+                let row_spec = single_col_noise_spec(
+                    EnvironmentTag::LowerEnv,
+                    table_id.clone(),
+                    "patient_id",
+                    ColumnRule::Null,
+                    vec![RowRule::ConditionalColumn {
+                        when: RowPredicate::parse("status = 'VIP'").unwrap(),
+                        column: "patient_id".to_owned(),
+                        rule: noise_rule.clone(),
+                    }],
+                );
+                for spec in [&top_spec, &row_spec] {
+                    assert!(matches!(
+                        PolicyCompiler::compile(spec, &meta, &cls),
+                        Err(PolicyError::LowerEnvKeepForbidden { label: got, .. }) if got == label
+                    ));
+                    assert!(matches!(
+                        PolicyCompiler::compile_preview(spec, &meta, &cls),
+                        Err(PolicyError::LowerEnvKeepForbidden { label: got, .. }) if got == label
+                    ));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lower_env_forbids_noise_in_semi_structured_and_regex_masks() {
+        use crate::model::{FiniteF64, NoiseMode};
+        let small_noise = ColumnRule::Noise {
+            mode: NoiseMode::Additive,
+            scale: FiniteF64::new(0.01).unwrap(),
+            min: None,
+            max: None,
+            consistent: false,
+            key_ref: None,
+            consistent_with: None,
+            preserve_nulls: true,
+        };
+        let docs_id = TableId::new("dbo", "Docs");
+        let utf8_meta = TableMeta {
+            id: docs_id.clone(),
+            columns: vec![ColumnMeta {
+                name: "payload".to_owned(),
+                ordinal: 0,
+                logical_type: LogicalType::Utf8,
+                native_type: NativeType::new("nvarchar"),
+                nullable: true,
+                is_primary_key: false,
+            }],
+            primary_key: Vec::new(),
+            foreign_keys: Vec::new(),
+            estimated_rows: Some(10),
+            estimated_bytes: None,
+        };
+        let mask_rules = [
+            ColumnRule::JsonMask {
+                path_rules: vec![PathMaskRule {
+                    path: "$.patient.id".to_owned(),
+                    rule: Box::new(small_noise.clone()),
+                }],
+                on_parse_error: ParseErrorFallback::Null,
+            },
+            ColumnRule::XmlMask {
+                path_rules: vec![PathMaskRule {
+                    path: "/record/patient/id".to_owned(),
+                    rule: Box::new(small_noise.clone()),
+                }],
+                on_parse_error: ParseErrorFallback::Null,
+            },
+            ColumnRule::RegexMask {
+                regex_rules: vec![RegexMaskRule {
+                    pattern: r"ID-([0-9]+)".to_owned(),
+                    group_rules: vec![small_noise],
+                }],
+                replace_all: true,
+                on_no_match: NoMatchFallback::Null,
+            },
+        ];
+
+        for label in [
+            ClassificationLabel::PhiDirect,
+            ClassificationLabel::FreeTextPossiblePhi,
+            ClassificationLabel::Secret,
+        ] {
+            let cls = BTreeMap::from([("payload".to_owned(), label)]);
+            for rule in &mask_rules {
+                let spec = single_col_noise_spec(
+                    EnvironmentTag::LowerEnv,
+                    docs_id.clone(),
+                    "payload",
+                    rule.clone(),
+                    Vec::new(),
+                );
+                assert!(matches!(
+                    PolicyCompiler::compile(&spec, &utf8_meta, &cls),
+                    Err(PolicyError::LowerEnvKeepForbidden { label: got, .. }) if got == label
+                ));
+                assert!(matches!(
+                    PolicyCompiler::compile_preview(&spec, &utf8_meta, &cls),
+                    Err(PolicyError::LowerEnvKeepForbidden { label: got, .. }) if got == label
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn noise_remains_allowed_on_non_sensitive_lower_env_and_all_prod_analytics() {
+        use crate::model::{FiniteF64, NoiseMode};
+        let small_noise = ColumnRule::Noise {
+            mode: NoiseMode::Additive,
+            scale: FiniteF64::new(0.01).unwrap(),
+            min: None,
+            max: None,
+            consistent: false,
+            key_ref: None,
+            consistent_with: None,
+            preserve_nulls: true,
+        };
+        let metrics_id = TableId::new("dbo", "Metrics");
+        let num_meta = TableMeta {
+            id: metrics_id.clone(),
+            columns: vec![ColumnMeta {
+                name: "val".to_owned(),
+                ordinal: 0,
+                logical_type: LogicalType::Int64,
+                native_type: NativeType::new("bigint"),
+                nullable: false,
+                is_primary_key: false,
+            }],
+            primary_key: Vec::new(),
+            foreign_keys: Vec::new(),
+            estimated_rows: Some(10),
+            estimated_bytes: None,
+        };
+        for (env, label) in [
+            (EnvironmentTag::LowerEnv, ClassificationLabel::PhiQuasi),
+            (EnvironmentTag::LowerEnv, ClassificationLabel::Pii),
+            (EnvironmentTag::LowerEnv, ClassificationLabel::Confidential),
+            (EnvironmentTag::LowerEnv, ClassificationLabel::Public),
+            (
+                EnvironmentTag::ProdAnalytics,
+                ClassificationLabel::PhiDirect,
+            ),
+            (
+                EnvironmentTag::ProdAnalytics,
+                ClassificationLabel::FreeTextPossiblePhi,
+            ),
+            (EnvironmentTag::ProdAnalytics, ClassificationLabel::Secret),
+        ] {
+            let cls = BTreeMap::from([("val".to_owned(), label)]);
+            let spec = single_col_noise_spec(
+                env,
+                metrics_id.clone(),
+                "val",
+                small_noise.clone(),
+                Vec::new(),
+            );
+            PolicyCompiler::compile(&spec, &num_meta, &cls)
+                .unwrap_or_else(|e| panic!("expected noise allowed for {env:?}/{label:?}: {e}"));
+        }
     }
 }

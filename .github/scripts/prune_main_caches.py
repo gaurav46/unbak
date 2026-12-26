@@ -3,6 +3,7 @@
 
 Retention policy (applied exclusively to caches scoped to ``refs/heads/main``):
 - Keep the newest 2 ``v0-rust-rust-workspace-*`` entries.
+- Keep the newest 2 ``v0-rust-fuzz-*`` entries.
 - Keep the newest 2 ``codeql-overlay-base-database-*`` entries.
 - Keep the latest ``index-ci-containers-builder`` revision (deleting older
   revisions and retired ``index-ci-containers``, ``index-ci-unbak-server``, and
@@ -11,7 +12,7 @@ Retention policy (applied exclusively to caches scoped to ``refs/heads/main``):
   latest successful ``main`` container build; delete older blobs only when the
   active index and a valid build start cutoff exist.
 - Never delete protected caches (``nightly``, ``playwright``, ``node-cache``,
-  ``rust-fuzz`` / ``v0-rust-fuzz-``, ``unbak-testdata-p0``) or any unmanaged key.
+  ``unbak-testdata-p0``) or any unmanaged key.
 """
 
 from __future__ import annotations
@@ -33,6 +34,7 @@ DEFAULT_API_URL = "https://api.github.com"
 DEFAULT_REF = "refs/heads/main"
 DEFAULT_CI_WORKFLOW = "ci.yml"
 DEFAULT_RUST_KEEP = 2
+DEFAULT_FUZZ_KEEP = 2
 DEFAULT_CODEQL_KEEP = 2
 API_VERSION = "2022-11-28"
 PER_PAGE = 100
@@ -44,6 +46,7 @@ REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 ISO_FRAC_RE = re.compile(r"(\.\d+)")
 
 RUST_WORKSPACE_PREFIX = "v0-rust-rust-workspace-"
+RUST_FUZZ_PREFIX = "v0-rust-fuzz-"
 CODEQL_OVERLAY_PREFIX = "codeql-overlay-base-database-"
 BUILDKIT_INDEX_KEYS = ("index-ci-containers-builder",)
 BUILDKIT_LEGACY_INDEX_KEYS = (
@@ -58,8 +61,6 @@ PROTECTED_KEY_TOKENS = (
     "nightly",
     "playwright",
     "node-cache",
-    "rust-fuzz",
-    "-fuzz-",
     "unbak-testdata-p0",
 )
 
@@ -202,18 +203,22 @@ def plan_prune(
     *,
     target_ref: str = DEFAULT_REF,
     rust_keep: int = DEFAULT_RUST_KEEP,
+    fuzz_keep: int = DEFAULT_FUZZ_KEEP,
     codeql_keep: int = DEFAULT_CODEQL_KEEP,
     buildkit_cutoff: datetime | None = None,
 ) -> PrunePlan:
     """Compute which cache entries to keep and which superseded entries to delete."""
     if rust_keep < 1:
         raise ValueError("rust_keep must be >= 1")
+    if fuzz_keep < 1:
+        raise ValueError("fuzz_keep must be >= 1")
     if codeql_keep < 1:
         raise ValueError("codeql_keep must be >= 1")
 
     plan = PrunePlan()
 
     rust_entries: list[CacheEntry] = []
+    fuzz_entries: list[CacheEntry] = []
     codeql_entries: list[CacheEntry] = []
     buildkit_indexes_by_scope: dict[str, list[CacheEntry]] = {
         prefix: [] for prefix in BUILDKIT_INDEX_KEYS
@@ -231,6 +236,8 @@ def plan_prune(
 
         if entry.key.startswith(RUST_WORKSPACE_PREFIX):
             rust_entries.append(entry)
+        elif entry.key.startswith(RUST_FUZZ_PREFIX):
+            fuzz_entries.append(entry)
         elif entry.key.startswith(CODEQL_OVERLAY_PREFIX):
             codeql_entries.append(entry)
         elif (scope := buildkit_index_scope(entry.key)) is not None:
@@ -247,7 +254,12 @@ def plan_prune(
     plan.keep.extend(sorted_rust[:rust_keep])
     plan.delete.extend(sorted_rust[rust_keep:])
 
-    # 2. Keep newest N codeql-overlay-base-database-* entries.
+    # 2. Keep newest N v0-rust-fuzz-* entries.
+    sorted_fuzz = _sort_newest_first(fuzz_entries)
+    plan.keep.extend(sorted_fuzz[:fuzz_keep])
+    plan.delete.extend(sorted_fuzz[fuzz_keep:])
+
+    # 3. Keep newest N codeql-overlay-base-database-* entries.
     sorted_codeql = _sort_newest_first(codeql_entries)
     plan.keep.extend(sorted_codeql[:codeql_keep])
     plan.delete.extend(sorted_codeql[codeql_keep:])
@@ -447,6 +459,7 @@ def prune_main_caches(
     api_url: str = DEFAULT_API_URL,
     ref: str = DEFAULT_REF,
     rust_keep: int = DEFAULT_RUST_KEEP,
+    fuzz_keep: int = DEFAULT_FUZZ_KEEP,
     codeql_keep: int = DEFAULT_CODEQL_KEEP,
     buildkit_cutoff: datetime | None = None,
     dry_run: bool = False,
@@ -503,6 +516,7 @@ def prune_main_caches(
         entries,
         target_ref=ref,
         rust_keep=rust_keep,
+        fuzz_keep=fuzz_keep,
         codeql_keep=codeql_keep,
         buildkit_cutoff=resolved_cutoff,
     )
@@ -557,6 +571,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help=f"Number of newest v0-rust-rust-workspace-* caches to retain (default: {DEFAULT_RUST_KEEP}).",
     )
     parser.add_argument(
+        "--fuzz-keep",
+        type=int,
+        default=DEFAULT_FUZZ_KEEP,
+        help=f"Number of newest v0-rust-fuzz-* caches to retain (default: {DEFAULT_FUZZ_KEEP}).",
+    )
+    parser.add_argument(
         "--codeql-keep",
         type=int,
         default=DEFAULT_CODEQL_KEEP,
@@ -606,6 +626,7 @@ def main(
             api_url=api_url,
             ref=args.ref,
             rust_keep=args.rust_keep,
+            fuzz_keep=args.fuzz_keep,
             codeql_keep=args.codeql_keep,
             buildkit_cutoff=cutoff,
             dry_run=dry_run,
