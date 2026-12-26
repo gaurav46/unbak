@@ -4938,6 +4938,47 @@ impl StoreInner {
         })
     }
 
+    fn register_pending_partition(
+        &mut self,
+        run_id: Uuid,
+        planned: PlannedPartition,
+        max_attempts: u32,
+        wave_index: Option<u32>,
+    ) -> RunPartition {
+        let part = RunPartition {
+            id: Uuid::new_v4(),
+            run_id,
+            partition_id: planned.partition_id,
+            table_schema: planned.schema_name,
+            table_name: planned.table_name,
+            spec: planned.spec,
+            status: PartitionStatus::Pending,
+            lease_owner: None,
+            lease_expires_at: None,
+            next_attempt_at: None,
+            attempts: 0,
+            max_attempts: max_attempts.max(1),
+            checkpoint: None,
+            write_manifest: None,
+            error_kind: None,
+            error_detail: None,
+            started_at: None,
+            finished_at: None,
+            wave_index,
+            attempt_history: Vec::new(),
+        };
+        self.partitions.insert(part.id, part.clone());
+        self.partitions_by_run
+            .entry(run_id)
+            .or_default()
+            .insert((part.partition_id.clone(), part.id));
+        self.record_partition_status_transition(run_id, None, PartitionStatus::Pending);
+        if part.attempts < part.max_attempts {
+            self.index_pending_partition(run_id, part.partition_id.clone(), part.id);
+        }
+        part
+    }
+
     #[expect(clippy::too_many_arguments)]
     fn plan_and_index_run_partitions(
         &mut self,
@@ -5003,37 +5044,8 @@ impl StoreInner {
             let table_key = format!("{}.{}", planned_part.schema_name, planned_part.table_name)
                 .to_ascii_lowercase();
             let wave_index = wave_by_table.get(&table_key).copied().or(Some(0));
-            let part = RunPartition {
-                id: Uuid::new_v4(),
-                run_id,
-                partition_id: planned_part.partition_id,
-                table_schema: planned_part.schema_name,
-                table_name: planned_part.table_name,
-                spec: planned_part.spec,
-                status: PartitionStatus::Pending,
-                lease_owner: None,
-                lease_expires_at: None,
-                next_attempt_at: None,
-                attempts: 0,
-                max_attempts: max_attempts.max(1),
-                checkpoint: None,
-                write_manifest: None,
-                error_kind: None,
-                error_detail: None,
-                started_at: None,
-                finished_at: None,
-                wave_index,
-                attempt_history: Vec::new(),
-            };
-            self.partitions.insert(part.id, part.clone());
-            self.partitions_by_run
-                .entry(run_id)
-                .or_default()
-                .insert((part.partition_id.clone(), part.id));
-            self.record_partition_status_transition(run_id, None, PartitionStatus::Pending);
-            if part.attempts < part.max_attempts {
-                self.index_pending_partition(run_id, part.partition_id.clone(), part.id);
-            }
+            let part =
+                self.register_pending_partition(run_id, planned_part, max_attempts, wave_index);
             created_partitions.push(part);
         }
 
@@ -5077,40 +5089,20 @@ impl StoreInner {
                 end_offset: 0,
             };
             let pid = PartitionId::compute(source_kind, &selection, &spec).to_hex();
-            let part = RunPartition {
-                id: Uuid::new_v4(),
+            let part = self.register_pending_partition(
                 run_id,
-                partition_id: pid,
-                table_schema: table.schema_name.clone(),
-                table_name: table.table_name.clone(),
-                spec: json!({
-                    "kind": "clear",
-                    "ordinal": 0,
-                }),
-                status: PartitionStatus::Pending,
-                lease_owner: None,
-                lease_expires_at: None,
-                next_attempt_at: None,
-                attempts: 0,
-                max_attempts: max_attempts.max(1),
-                checkpoint: None,
-                write_manifest: None,
-                error_kind: None,
-                error_detail: None,
-                started_at: None,
-                finished_at: None,
-                wave_index: None,
-                attempt_history: Vec::new(),
-            };
-            self.partitions.insert(part.id, part.clone());
-            self.partitions_by_run
-                .entry(run_id)
-                .or_default()
-                .insert((part.partition_id.clone(), part.id));
-            self.record_partition_status_transition(run_id, None, PartitionStatus::Pending);
-            if part.attempts < part.max_attempts {
-                self.index_pending_partition(run_id, part.partition_id.clone(), part.id);
-            }
+                PlannedPartition {
+                    partition_id: pid,
+                    schema_name: table.schema_name.clone(),
+                    table_name: table.table_name.clone(),
+                    spec: json!({
+                        "kind": "clear",
+                        "ordinal": 0,
+                    }),
+                },
+                max_attempts,
+                None,
+            );
             created_partitions.push(part);
         }
 
@@ -53197,6 +53189,130 @@ mod tests {
         ] {
             assert!(obj.contains_key(key), "missing audit metadata key {key}");
         }
+    }
+
+    #[tokio::test]
+    async fn plan_and_index_standard_and_clear_runs_populate_all_four_indexes() {
+        let store = InMemoryStore::new();
+        let (_op, pipeline) = setup_lineage_test_pipeline(
+            &store,
+            vec![PolicyTableRule {
+                schema_name: "dbo".to_owned(),
+                table_name: "patients".to_owned(),
+                mode: crate::models::TableMode::DeIdentify,
+                entity_type: None,
+                entity_key_column: None,
+                columns: vec![PolicyColumnRule {
+                    column: "patient_id".to_owned(),
+                    classification: Some(ClassificationLabel::Public),
+                    action: ColumnAction::Keep,
+                    entity_type: None,
+                    key_name: None,
+                    transform_params: None,
+                    preset_id: None,
+                    comment: None,
+                }],
+                rows: vec![],
+            }],
+        )
+        .await;
+
+        let pv = {
+            let guard = store.read().expect("read store");
+            guard
+                .policy_versions
+                .get(&(pipeline.policy_id, pipeline.policy_version))
+                .expect("policy version")
+                .clone()
+        };
+
+        let standard_run_id = Uuid::new_v4();
+        let clear_run_id = Uuid::new_v4();
+
+        let mut guard = store.write().expect("write store");
+        let standard_planned = guard
+            .plan_and_index_run_partitions(
+                standard_run_id,
+                pipeline.connection_id,
+                None,
+                "mssql-bak",
+                &pv,
+                2,
+                0,
+                None,
+            )
+            .expect("plan standard run partitions");
+        let clear_planned = guard
+            .plan_and_index_clear_partitions(clear_run_id, "mssql-bak", &pv, 0, None)
+            .expect("plan clear run partitions");
+
+        assert_eq!(standard_planned.partitions.len(), 2);
+        assert_eq!(clear_planned.partitions.len(), 1);
+
+        let verify_indexes = |inner: &StoreInner,
+                              expected_run_id: Uuid,
+                              parts: &[RunPartition],
+                              expected_wave: Option<u32>| {
+            let by_run = inner
+                .partitions_by_run
+                .get(&expected_run_id)
+                .expect("partitions_by_run entry");
+            assert_eq!(by_run.len(), parts.len());
+
+            let pending_for_run = inner
+                .pending_by_run
+                .get(&expected_run_id)
+                .expect("pending_by_run entry");
+            assert_eq!(pending_for_run.len(), parts.len());
+
+            let counts = inner
+                .partition_counts_by_run
+                .get(&expected_run_id)
+                .expect("partition_counts_by_run entry");
+            assert_eq!(
+                counts.pending,
+                u32::try_from(parts.len()).expect("partition count fits u32")
+            );
+            assert_eq!(counts.leased, 0);
+            assert_eq!(counts.failed, 0);
+            assert_eq!(counts.completed, 0);
+
+            for part in parts {
+                assert_eq!(part.run_id, expected_run_id);
+                assert_eq!(part.status, PartitionStatus::Pending);
+                assert_eq!(part.attempts, 0);
+                assert_eq!(part.max_attempts, 1);
+                assert_eq!(part.wave_index, expected_wave);
+                assert!(part.lease_owner.is_none());
+                assert!(part.lease_expires_at.is_none());
+                assert!(part.next_attempt_at.is_none());
+                assert!(part.checkpoint.is_none());
+                assert!(part.write_manifest.is_none());
+                assert!(part.error_kind.is_none());
+                assert!(part.error_detail.is_none());
+                assert!(part.started_at.is_none());
+                assert!(part.finished_at.is_none());
+                assert!(part.attempt_history.is_empty());
+
+                assert_eq!(inner.partitions.get(&part.id), Some(part));
+                let key = (part.partition_id.clone(), part.id);
+                assert!(by_run.contains(&key));
+                assert!(inner.pending_partitions.contains(&key));
+                assert!(pending_for_run.contains(&key));
+            }
+        };
+
+        verify_indexes(
+            &guard,
+            standard_run_id,
+            &standard_planned.partitions,
+            Some(0),
+        );
+        verify_indexes(&guard, clear_run_id, &clear_planned.partitions, None);
+        assert_eq!(
+            clear_planned.partitions[0].spec,
+            json!({ "kind": "clear", "ordinal": 0 })
+        );
     }
 
     #[tokio::test]
