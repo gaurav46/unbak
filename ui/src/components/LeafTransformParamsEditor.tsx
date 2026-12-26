@@ -28,7 +28,53 @@ import { useDismissFocusRestore, useListRemovalFocus } from '../lib/useDismissFo
 import { Checkbox, FieldError, FormField, Select, TextInput } from './FormControls';
 import { QueryBackedSelect, type PickerQueryStatus } from './PickerQueryState';
 
-type GeneralizeModeKey = '' | 'zip3_safe_harbor' | 'year_only' | 'bucket';
+type TemporalGeneralizeModeKey =
+  'year_only' | 'month_only' | 'day_only' | 'hour_only' | 'minute_only' | 'second_only';
+
+type GeneralizeModeKey = '' | 'zip3_safe_harbor' | TemporalGeneralizeModeKey | 'bucket';
+
+interface TemporalGeneralizeExample {
+  before: string;
+  after: string;
+  description: string;
+}
+
+const TEMPORAL_GENERALIZE_EXAMPLES: Record<TemporalGeneralizeModeKey, TemporalGeneralizeExample> = {
+  year_only: {
+    before: '2026-08-19 14:37:22',
+    after: '2026-01-01 00:00:00',
+    description: 'Preserves annual cohorts while clearing month, day, and time',
+  },
+  month_only: {
+    before: '2026-08-19 14:37:22',
+    after: '2026-08-01 00:00:00',
+    description: 'Preserves monthly cohorts while clearing day and time',
+  },
+  day_only: {
+    before: '2026-08-19 14:37:22',
+    after: '2026-08-19 00:00:00',
+    description: 'Preserves calendar date while clearing time of day',
+  },
+  hour_only: {
+    before: '2026-08-19 14:37:22',
+    after: '2026-08-19 14:00:00',
+    description: 'Preserves date and hour while clearing minutes and seconds',
+  },
+  minute_only: {
+    before: '2026-08-19 14:37:22',
+    after: '2026-08-19 14:37:00',
+    description: 'Preserves date, hour, and minute while clearing seconds',
+  },
+  second_only: {
+    before: '2026-08-19 14:37:22.456',
+    after: '2026-08-19 14:37:22.000',
+    description: 'Preserves whole seconds while clearing sub-second precision',
+  },
+};
+
+function isTemporalGeneralizeModeKey(key: GeneralizeModeKey): key is TemporalGeneralizeModeKey {
+  return key in TEMPORAL_GENERALIZE_EXAMPLES;
+}
 
 type CastTypeKey = '' | (typeof SIMPLE_CAST_TYPES)[number] | 'decimal' | 'fixed_size_binary';
 
@@ -1080,6 +1126,10 @@ export function LeafTransformParamsEditor({
       />
     );
 
+    const temporalExample = isTemporalGeneralizeModeKey(gModeKey)
+      ? TEMPORAL_GENERALIZE_EXAMPLES[gModeKey]
+      : null;
+
     return (
       <div className={compact ? 'grid grid-cols-1 gap-2 sm:grid-cols-2' : 'space-y-3'}>
         <div className={compact ? undefined : 'space-y-1.5'}>
@@ -1103,10 +1153,33 @@ export function LeafTransformParamsEditor({
               <option value="">{compact ? 'Auto' : 'Auto (infer from column)'}</option>
               <option value="zip3_safe_harbor">ZIP3 Safe Harbor</option>
               <option value="year_only">Year only</option>
+              <option value="month_only">Month (YYYY-MM-01)</option>
+              <option value="day_only">Day (YYYY-MM-DD)</option>
+              <option value="hour_only">Hour (YYYY-MM-DD HH:00)</option>
+              <option value="minute_only">Minute (YYYY-MM-DD HH:MM)</option>
+              <option value="second_only">Second (YYYY-MM-DD HH:MM:SS)</option>
               <option value="bucket">Numeric bucket</option>
             </Select>
           </label>
         </div>
+        {temporalExample && (
+          <div
+            data-testid="temporal-generalize-example"
+            className={`rounded-lg border border-outline-variant bg-surface-container-low p-3.5 ${
+              compact ? 'sm:col-span-2' : ''
+            }`}
+          >
+            <div className="mb-1.5 text-xs font-medium text-on-surface-variant">Example output</div>
+            <div className="flex flex-wrap items-center gap-2 font-mono text-xs tabular-nums text-on-surface">
+              <span>{temporalExample.before}</span>
+              <span className="text-on-surface-variant" aria-hidden="true">
+                →
+              </span>
+              <span className="font-medium text-primary">{temporalExample.after}</span>
+            </div>
+            <p className="mt-1.5 text-xs text-on-surface-variant">{temporalExample.description}</p>
+          </div>
+        )}
         {gModeKey === 'bucket' &&
           (compact ? (
             <label className={labelClass}>

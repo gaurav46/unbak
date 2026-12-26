@@ -1972,18 +1972,45 @@ fn validate_generalize(
                 });
             }
         }
-        GeneralizeMode::YearOnly => {
+        GeneralizeMode::YearOnly | GeneralizeMode::MonthOnly | GeneralizeMode::DayOnly => {
             if !matches!(
                 col_meta.logical_type,
                 LogicalType::Date32
                     | LogicalType::TimestampMicrosecond
                     | LogicalType::TimestampNanosecond
             ) {
+                let mode_name = match mode {
+                    GeneralizeMode::YearOnly => "year_only",
+                    GeneralizeMode::MonthOnly => "month_only",
+                    GeneralizeMode::DayOnly => "day_only",
+                    _ => unreachable!(),
+                };
                 return Err(PolicyError::InvalidRule {
                     table: table_name.to_owned(),
                     column: col_meta.name.clone(),
                     reason: format!(
-                        "`generalize(year_only)` requires Date32 or Timestamp, got `{}`",
+                        "`generalize({mode_name})` requires Date32 or Timestamp, got `{}`",
+                        col_meta.logical_type
+                    ),
+                });
+            }
+        }
+        GeneralizeMode::HourOnly | GeneralizeMode::MinuteOnly | GeneralizeMode::SecondOnly => {
+            if !matches!(
+                col_meta.logical_type,
+                LogicalType::TimestampMicrosecond | LogicalType::TimestampNanosecond
+            ) {
+                let mode_name = match mode {
+                    GeneralizeMode::HourOnly => "hour_only",
+                    GeneralizeMode::MinuteOnly => "minute_only",
+                    GeneralizeMode::SecondOnly => "second_only",
+                    _ => unreachable!(),
+                };
+                return Err(PolicyError::InvalidRule {
+                    table: table_name.to_owned(),
+                    column: col_meta.name.clone(),
+                    reason: format!(
+                        "`generalize({mode_name})` requires TimestampMicrosecond or TimestampNanosecond, got `{}`",
                         col_meta.logical_type
                     ),
                 });

@@ -131,7 +131,15 @@ function validateGeneralizeMode(
   raw: unknown,
   context: string,
 ): { ok: true; value: GeneralizeMode } | { ok: false; error: string } {
-  if (raw === 'zip3_safe_harbor' || raw === 'year_only') {
+  if (
+    raw === 'zip3_safe_harbor' ||
+    raw === 'year_only' ||
+    raw === 'month_only' ||
+    raw === 'day_only' ||
+    raw === 'hour_only' ||
+    raw === 'minute_only' ||
+    raw === 'second_only'
+  ) {
     return { ok: true, value: raw };
   }
   if (isRecord(raw) && typeof raw.bucket === 'number' && Number.isInteger(raw.bucket)) {
@@ -142,7 +150,7 @@ function validateGeneralizeMode(
   }
   return {
     ok: false,
-    error: `Invalid transform_params.mode for ${context}: expected "zip3_safe_harbor", "year_only", or {"bucket": integer}.`,
+    error: `Invalid transform_params.mode for ${context}: expected "zip3_safe_harbor", "year_only", "month_only", "day_only", "hour_only", "minute_only", "second_only", or {"bucket": integer}.`,
   };
 }
 

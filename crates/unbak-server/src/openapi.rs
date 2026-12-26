@@ -4091,7 +4091,18 @@ fn build_schemas() -> Value {
         "GeneralizeMode",
         json!({
             "oneOf": [
-                { "type": "string", "enum": ["zip3_safe_harbor", "year_only"] },
+                {
+                    "type": "string",
+                    "enum": [
+                        "zip3_safe_harbor",
+                        "year_only",
+                        "month_only",
+                        "day_only",
+                        "hour_only",
+                        "minute_only",
+                        "second_only"
+                    ]
+                },
                 {
                     "type": "object",
                     "required": ["bucket"],
