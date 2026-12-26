@@ -324,7 +324,7 @@ describe('AppShell', () => {
     expect(openDrawerBtn).toHaveAttribute('aria-expanded', 'false');
     expect(openDrawerBtn).toHaveFocus();
 
-    // Opening again and selecting a destination navigates and closes the drawer.
+    // Opening again and selecting a destination navigates, closes the drawer, and moves focus to #main-content.
     await user.click(openDrawerBtn);
     const reopenedDrawer = screen.getByRole('dialog', { name: /navigation menu/i });
     await user.click(within(reopenedDrawer).getByRole('link', { name: /alerts & webhooks/i }));
@@ -332,6 +332,90 @@ describe('AppShell', () => {
       await screen.findByRole('heading', { name: 'Alerts & Webhooks', level: 1 }),
     ).toBeVisible();
     expect(screen.queryByRole('dialog', { name: /navigation menu/i })).not.toBeInTheDocument();
+    expect(screen.getByRole('main')).toHaveFocus();
+  });
+
+  it('traps Tab/Shift+Tab inside #mobile-nav-drawer, marks background shell landmarks inert/aria-hidden, and closes on lg viewport resize', async () => {
+    let mediaChangeListener: ((event: MediaQueryListEvent) => void) | null = null;
+    vi.stubGlobal(
+      'matchMedia',
+      vi.fn().mockImplementation((query: string) => ({
+        matches: false,
+        media: query,
+        onchange: null,
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        addEventListener: vi.fn((type: string, cb: (event: MediaQueryListEvent) => void) => {
+          if (type === 'change' && query === '(min-width: 1024px)') {
+            mediaChangeListener = cb;
+          }
+        }),
+        removeEventListener: vi.fn((type: string, cb: (event: MediaQueryListEvent) => void) => {
+          if (type === 'change' && mediaChangeListener === cb) {
+            mediaChangeListener = null;
+          }
+        }),
+        dispatchEvent: vi.fn(),
+      })),
+    );
+
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'connections');
+    await screen.findByRole('heading', { name: /connections/i, level: 2 });
+
+    const skipLink = screen.getByRole('link', { name: /skip to main content/i });
+    const desktopSidebar = screen
+      .getByRole('navigation', { name: 'Primary navigation' })
+      .closest('.lg\\:w-56') as HTMLElement;
+    const main = screen.getByRole('main');
+    const contentWrapper = main.parentElement as HTMLElement;
+    const openDrawerBtn = screen.getByRole('button', { name: /open navigation menu/i });
+
+    expect(skipLink).not.toHaveAttribute('inert');
+    expect(desktopSidebar).not.toHaveAttribute('inert');
+    expect(contentWrapper).not.toHaveAttribute('inert');
+
+    await user.click(openDrawerBtn);
+
+    const drawer = screen.getByRole('dialog', { name: /navigation menu/i });
+    expect(drawer).toHaveAttribute('id', 'mobile-nav-drawer');
+    expect(openDrawerBtn).toHaveAttribute('aria-controls', 'mobile-nav-drawer');
+
+    // Background shell wrappers are inert and aria-hidden while the modal drawer is open.
+    expect(skipLink).toHaveAttribute('inert');
+    expect(skipLink).toHaveAttribute('aria-hidden', 'true');
+    expect(desktopSidebar).toHaveAttribute('inert');
+    expect(desktopSidebar).toHaveAttribute('aria-hidden', 'true');
+    expect(contentWrapper).toHaveAttribute('inert');
+    expect(contentWrapper).toHaveAttribute('aria-hidden', 'true');
+
+    // Initial focus lands on the first interactive control inside the drawer, and Shift+Tab / Tab wrap.
+    const closeBtn = within(drawer).getByRole('button', { name: /close navigation menu/i });
+    const drawerLinks = within(drawer).getAllByRole('link');
+    const lastDrawerLink = drawerLinks.at(-1)!;
+
+    expect(closeBtn).toHaveFocus();
+
+    await user.keyboard('{Shift>}{Tab}{/Shift}');
+    expect(lastDrawerLink).toHaveFocus();
+
+    await user.keyboard('{Tab}');
+    expect(closeBtn).toHaveFocus();
+
+    // Resizing to lg (>= 1024px) closes the drawer, clears inert/aria-hidden, and moves focus to #main-content.
+    expect(mediaChangeListener).not.toBeNull();
+    act(() => {
+      mediaChangeListener?.({ matches: true } as MediaQueryListEvent);
+    });
+
+    expect(screen.queryByRole('dialog', { name: /navigation menu/i })).not.toBeInTheDocument();
+    expect(skipLink).not.toHaveAttribute('inert');
+    expect(skipLink).not.toHaveAttribute('aria-hidden');
+    expect(desktopSidebar).not.toHaveAttribute('inert');
+    expect(desktopSidebar).not.toHaveAttribute('aria-hidden');
+    expect(contentWrapper).not.toHaveAttribute('inert');
+    expect(contentWrapper).not.toHaveAttribute('aria-hidden');
+    expect(main).toHaveFocus();
   });
 
   it('derives Catalog Explorer accessible name from native content without aria-label override or duplicate badge counts', async () => {
@@ -747,14 +831,18 @@ describe('AppShell sticky header offset', () => {
     ).not.toBeInTheDocument();
     expect(within(signedInRegion).queryByRole('list', { name: 'Roles' })).not.toBeInTheDocument();
 
-    // 1. Desktop user menu renders role badges and Sign out item; Stay keeps user signed in.
+    // 1. Desktop user menu renders role badges inside Signed-in user (outside role="menu") and Sign out item; Stay keeps user signed in.
     await user.click(
       within(signedInRegion).getByRole('button', { name: /^alex\.steward account menu$/i }),
     );
     const desktopMenu = screen.getByRole('menu', { name: /^account menu$/i });
-    expect(within(desktopMenu).getByRole('list', { name: 'Roles' })).toHaveTextContent(
+    expect(within(signedInRegion).getByRole('list', { name: 'Roles' })).toHaveTextContent(
       'Data Steward',
     );
+    expect(within(desktopMenu).queryByRole('list', { name: 'Roles' })).not.toBeInTheDocument();
+    expect(
+      Array.from(desktopMenu.children).every((child) => child.getAttribute('role') === 'menuitem'),
+    ).toBe(true);
     await user.click(within(desktopMenu).getByRole('menuitem', { name: /sign out/i }));
     const menuDialog = await screen.findByRole('dialog', { name: /unsaved policy changes/i });
     await user.click(within(menuDialog).getByRole('button', { name: /^stay$/i }));
