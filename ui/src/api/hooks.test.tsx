@@ -52,6 +52,7 @@ import {
   useRotateKey,
   useRun,
   useRunLogs,
+  useSchemaChangesSummary,
   useSeedSampleDataset,
   useSiblingPolicyTables,
   useStartRun,
@@ -199,6 +200,70 @@ describe('useRun polling behavior with WebSocket connection state', () => {
     expect(getRunCount).toBe(countAtReconnect);
 
     unmount();
+  });
+});
+
+describe('useSchemaChangesSummary', () => {
+  it('fetches global and connection-filtered counts and refreshes on schema-changes prefix invalidation', async () => {
+    const requestedUrls: string[] = [];
+    let currentUnresolved = 5;
+    let currentBreaking = 2;
+
+    server.use(
+      http.get(`${API_BASE}/schema-changes/summary`, ({ request }) => {
+        requestedUrls.push(request.url);
+        const url = new URL(request.url);
+        const connId = url.searchParams.get('connection_id');
+        if (connId === 'conn-scoped') {
+          return HttpResponse.json({
+            unresolved_count: 2,
+            unresolved_breaking_count: 1,
+          });
+        }
+        return HttpResponse.json({
+          unresolved_count: currentUnresolved,
+          unresolved_breaking_count: currentBreaking,
+        });
+      }),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    );
+
+    const { result: globalHook } = renderHook(() => useSchemaChangesSummary(), { wrapper });
+    await waitFor(() => expect(globalHook.current.isSuccess).toBe(true));
+    expect(globalHook.current.data).toEqual({
+      unresolved_count: 5,
+      unresolved_breaking_count: 2,
+    });
+
+    const { result: scopedHook } = renderHook(
+      () => useSchemaChangesSummary({ connection_id: 'conn-scoped' }),
+      { wrapper },
+    );
+    await waitFor(() => expect(scopedHook.current.isSuccess).toBe(true));
+    expect(scopedHook.current.data).toEqual({
+      unresolved_count: 2,
+      unresolved_breaking_count: 1,
+    });
+    expect(requestedUrls.some((u) => u.includes('connection_id=conn-scoped'))).toBe(true);
+
+    // Invalidate ['schema-changes'] prefix (used by resolve mutations and realtime coalescer).
+    currentUnresolved = 4;
+    currentBreaking = 1;
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: ['schema-changes'] });
+    });
+    await waitFor(() =>
+      expect(globalHook.current.data).toEqual({
+        unresolved_count: 4,
+        unresolved_breaking_count: 1,
+      }),
+    );
   });
 });
 

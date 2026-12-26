@@ -775,6 +775,23 @@ fn build_paths() -> Value {
         }),
     );
     add(
+        "/api/schema-changes/summary",
+        json!({
+            "get": op(
+                "getSchemaChangesSummary",
+                "catalog",
+                "Get lightweight counts of unresolved schema drift records, optionally scoped to a connection (catalog:read)",
+                true,
+                json!([
+                    { "name": "connection_id", "in": "query", "required": false, "schema": { "type": "string", "format": "uuid" } }
+                ]),
+                None,
+                "200",
+                ref_schema("SchemaChangesSummary")
+            )
+        }),
+    );
+    add(
         "/api/schema-changes/preview-draft",
         json!({
             "post": with_400_response(
@@ -5359,6 +5376,17 @@ fn build_schemas() -> Value {
                 "resolved_by": { "type": ["string", "null"], "format": "uuid" },
                 "resolved_at": { "type": ["string", "null"], "format": "date-time" },
                 "resolution_note": { "type": ["string", "null"] }
+            }
+        }),
+    );
+    add(
+        "SchemaChangesSummary",
+        json!({
+            "type": "object",
+            "required": ["unresolved_count", "unresolved_breaking_count"],
+            "properties": {
+                "unresolved_count": { "type": "integer", "minimum": 0 },
+                "unresolved_breaking_count": { "type": "integer", "minimum": 0 }
             }
         }),
     );

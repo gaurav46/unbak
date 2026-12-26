@@ -8509,6 +8509,24 @@ export const handlers: HttpHandler[] = [
           (a.column_name ?? '').localeCompare(b.column_name ?? ''),
       );
   }),
+  route('get', '/schema-changes/summary', ({ url, caller }) => {
+    requirePermission(caller, 'catalog:read');
+    const connectionId = url.searchParams.get('connection_id');
+    let unresolvedCount = 0;
+    let unresolvedBreakingCount = 0;
+    for (const change of state.schemaChanges) {
+      if (connectionId && change.connection_id !== connectionId) continue;
+      if (change.status !== 'unresolved') continue;
+      unresolvedCount += 1;
+      if (change.severity === 'breaking') {
+        unresolvedBreakingCount += 1;
+      }
+    }
+    return {
+      unresolved_count: unresolvedCount,
+      unresolved_breaking_count: unresolvedBreakingCount,
+    };
+  }),
   route('post', '/schema-changes/{id}/resolve', async ({ request, params, caller }) => {
     requirePermission(caller, 'policies:author');
     const body = await jsonBody<ResolveSchemaChangeRequest>(request);

@@ -20,7 +20,7 @@ use unbak_server::models::{
     DryRunResponse, LeaseDiscoveryJobResponse, LoginResponse, Pipeline, Policy, PolicyColumnRule,
     PolicyDefinition, PolicyEnvironment, PolicyTableRule, PolicyVersion, PolicyVersionState,
     PreviewSchemaChangesForDraftResponse, Role, Run, ScheduledTickOutcome, SchemaChange,
-    SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus, TableMode,
+    SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus, SchemaChangesSummary, TableMode,
 };
 use unbak_server::{
     AppState, AuthUser, InMemoryStore, MetadataStore, NewUser, build_router, hash_password_async,
@@ -3323,5 +3323,284 @@ async fn preview_schema_changes_for_draft_duplicate_first_match_and_no_base_vers
     assert_eq!(
         dup_preview.rows[0].column_name.as_deref(),
         Some("first_col")
+    );
+}
+
+#[tokio::test]
+async fn schema_changes_summary_endpoint_enforces_rbac_filters_by_connection_and_minimizes_payload()
+{
+    let store = Arc::new(InMemoryStore::new());
+    let app = build_router(AppState::new(store.clone()));
+
+    let admin_tok = create_and_login(
+        &app,
+        &store,
+        "sum_admin",
+        "SumAdminPass#2026!",
+        vec![Role::Admin],
+    )
+    .await;
+    let op_tok = create_and_login(
+        &app,
+        &store,
+        "sum_operator",
+        "SumOperPass#2026!",
+        vec![Role::Operator],
+    )
+    .await;
+    let steward_tok = create_and_login(
+        &app,
+        &store,
+        "sum_steward",
+        "SumStewardPass#2026!",
+        vec![Role::DataSteward],
+    )
+    .await;
+
+    // Create an authenticated user with no roles (hence lacking `catalog:read`) to verify 403.
+    let no_cat_tok =
+        create_and_login(&app, &store, "no_cat_user", "NoCatUserPass#2026!", vec![]).await;
+
+    // 1. Unauthenticated request -> 401.
+    let (status, _) = send_json(&app, Method::GET, "/api/schema-changes/summary", None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // 2. Authenticated user lacking `catalog:read` -> 403.
+    let (status, _) = send_json(
+        &app,
+        Method::GET,
+        "/api/schema-changes/summary",
+        Some(&no_cat_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // 3. Create two connections and produce drift on both.
+    let (status, conn1_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/connections",
+        Some(&admin_tok),
+        Some(json!({
+            "name": "summary-conn-1",
+            "kind": "mssql-bak",
+            "config": { "object_store_url": "file:///tmp/summary-conn-1" },
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let conn1_id: Uuid = serde_json::from_value(conn1_val["id"].clone()).expect("conn1 id");
+
+    let (status, conn2_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/connections",
+        Some(&admin_tok),
+        Some(json!({
+            "name": "summary-conn-2",
+            "kind": "mssql-bak",
+            "config": { "object_store_url": "file:///tmp/summary-conn-2" },
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let conn2_id: Uuid = serde_json::from_value(conn2_val["id"].clone()).expect("conn2 id");
+
+    // Connection 1: baseline with 2 columns, then drop 1 (breaking) + add 1 (non-breaking).
+    let conn1_base = vec![CatalogTableDto {
+        id: Uuid::new_v4(),
+        schema_name: "dbo".to_owned(),
+        table_name: "patients".to_owned(),
+        primary_key: vec!["id".to_owned()],
+        estimated_rows: Some(10),
+        estimated_bytes: Some(1024),
+        columns: vec![
+            col(1, "id", "int", "int32", false, true),
+            col(2, "legacy_col", "varchar(32)", "string", true, false),
+        ],
+        foreign_keys: vec![],
+        description: None,
+    }];
+    let conn1_next = vec![CatalogTableDto {
+        id: Uuid::new_v4(),
+        schema_name: "dbo".to_owned(),
+        table_name: "patients".to_owned(),
+        primary_key: vec!["id".to_owned()],
+        estimated_rows: Some(10),
+        estimated_bytes: Some(1024),
+        columns: vec![
+            col(1, "id", "int", "int32", false, true),
+            col(2, "added_col", "varchar(64)", "string", true, false),
+        ],
+        foreign_keys: vec![],
+        description: None,
+    }];
+    run_discovery(
+        &app, &admin_tok, &op_tok, conn1_id, "w-sum-1", "c1-s1", conn1_base,
+    )
+    .await;
+    let (_, _, c1_s2) = run_discovery(
+        &app, &admin_tok, &op_tok, conn1_id, "w-sum-1", "c1-s2", conn1_next,
+    )
+    .await;
+
+    // Connection 2: baseline with 1 column, then add 110 non-breaking columns so total > 100.
+    let conn2_base = vec![CatalogTableDto {
+        id: Uuid::new_v4(),
+        schema_name: "dbo".to_owned(),
+        table_name: "wide_events".to_owned(),
+        primary_key: vec!["id".to_owned()],
+        estimated_rows: Some(10),
+        estimated_bytes: Some(1024),
+        columns: vec![col(1, "id", "int", "int32", false, true)],
+        foreign_keys: vec![],
+        description: None,
+    }];
+    let mut conn2_cols = vec![col(1, "id", "int", "int32", false, true)];
+    for idx in 0..110u32 {
+        conn2_cols.push(col(
+            idx + 2,
+            &format!("extra_col_{idx:03}"),
+            "varchar(64)",
+            "string",
+            true,
+            false,
+        ));
+    }
+    let conn2_next = vec![CatalogTableDto {
+        id: Uuid::new_v4(),
+        schema_name: "dbo".to_owned(),
+        table_name: "wide_events".to_owned(),
+        primary_key: vec!["id".to_owned()],
+        estimated_rows: Some(10),
+        estimated_bytes: Some(4096),
+        columns: conn2_cols,
+        foreign_keys: vec![],
+        description: None,
+    }];
+    run_discovery(
+        &app, &admin_tok, &op_tok, conn2_id, "w-sum-2", "c2-s1", conn2_base,
+    )
+    .await;
+    run_discovery(
+        &app, &admin_tok, &op_tok, conn2_id, "w-sum-2", "c2-s2", conn2_next,
+    )
+    .await;
+
+    // Global summary: 2 from conn1 (1 breaking) + 110 from conn2 (0 breaking) = 112 unresolved, 1 breaking.
+    let (status, global_val) = send_json(
+        &app,
+        Method::GET,
+        "/api/schema-changes/summary",
+        Some(&steward_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let global_summary: SchemaChangesSummary =
+        serde_json::from_value(global_val.clone()).expect("global summary");
+    assert_eq!(
+        global_summary,
+        SchemaChangesSummary {
+            unresolved_count: 112,
+            unresolved_breaking_count: 1,
+        }
+    );
+
+    // Scoped summaries match each connection independently.
+    let (status, c1_val) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/schema-changes/summary?connection_id={conn1_id}"),
+        Some(&steward_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_value::<SchemaChangesSummary>(c1_val).expect("c1 summary"),
+        SchemaChangesSummary {
+            unresolved_count: 2,
+            unresolved_breaking_count: 1,
+        }
+    );
+
+    let (status, c2_val) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/schema-changes/summary?connection_id={conn2_id}"),
+        Some(&steward_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_value::<SchemaChangesSummary>(c2_val).expect("c2 summary"),
+        SchemaChangesSummary {
+            unresolved_count: 110,
+            unresolved_breaking_count: 0,
+        }
+    );
+
+    // Compare wire byte size of summary vs list endpoint at >100 unresolved changes.
+    let (status, list_val) = send_json(
+        &app,
+        Method::GET,
+        "/api/schema-changes?status=unresolved",
+        Some(&steward_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let summary_bytes = serde_json::to_vec(&global_val)
+        .expect("summary bytes")
+        .len();
+    let list_bytes = serde_json::to_vec(&list_val).expect("list bytes").len();
+    assert!(
+        summary_bytes < 100 && list_bytes > summary_bytes * 100,
+        "expected summary ({summary_bytes} B) to be tiny compared to list ({list_bytes} B)"
+    );
+
+    // Resolve conn1's breaking change and verify summary decrements immediately.
+    let (status, c1_changes_val) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/schema-changes?snapshot_id={}", c1_s2.snapshot.id),
+        Some(&steward_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let c1_changes: Vec<SchemaChange> = serde_json::from_value(c1_changes_val).expect("c1 changes");
+    let breaking = c1_changes
+        .iter()
+        .find(|c| c.severity == SchemaChangeSeverity::Breaking)
+        .expect("breaking change");
+    let (status, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/schema-changes/{}/resolve", breaking.id),
+        Some(&steward_tok),
+        Some(json!({ "status": "resolved", "note": "Reviewed" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, after_resolve_val) = send_json(
+        &app,
+        Method::GET,
+        "/api/schema-changes/summary",
+        Some(&steward_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_value::<SchemaChangesSummary>(after_resolve_val).expect("after resolve"),
+        SchemaChangesSummary {
+            unresolved_count: 111,
+            unresolved_breaking_count: 0,
+        }
     );
 }

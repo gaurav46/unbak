@@ -2190,6 +2190,16 @@ pub struct SchemaChange {
     pub resolution_note: Option<String>,
 }
 
+/// Lightweight summary counts of unresolved schema drift records returned by
+/// `GET /api/schema-changes/summary`.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SchemaChangesSummary {
+    /// Total number of unresolved schema changes (breaking and non-breaking).
+    pub unresolved_count: usize,
+    /// Number of unresolved schema changes classified as `breaking`.
+    pub unresolved_breaking_count: usize,
+}
+
 /// Request body for `POST /api/schema-changes/{id}/resolve`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResolveSchemaChangeRequest {
