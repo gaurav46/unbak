@@ -35,8 +35,16 @@ function makeEvent(overrides: Partial<RealtimeEvent>): RealtimeEvent {
 describe('router', () => {
   it('validates screen ids and parses/serializes all screens', () => {
     expect(isScreenId('policies')).toBe(true);
+    expect(isScreenId('presets')).toBe(true);
     expect(isScreenId('security')).toBe(true);
     expect(isScreenId('unknown')).toBe(false);
+
+    const presetsRoute = parseRoute('/presets', '?presetId=preset-1&ignored=1');
+    expect(presetsRoute).toEqual({
+      screen: 'presets',
+      params: { presetId: 'preset-1' },
+    });
+    expect(serializeRoute(presetsRoute)).toBe('/presets?presetId=preset-1');
 
     expect(parseRoute('/connections', '')).toEqual({ screen: 'connections', params: {} });
     const sinkRoute = parseRoute('/connections', '?sinkId=sink-2&ignored=1');

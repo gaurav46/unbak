@@ -1172,6 +1172,14 @@ export interface MockState {
   suggestions: ClassificationSuggestion[];
   rulePacks: ClassificationRulePackRecord[];
   transformPresets: TransformPresetRecord[];
+  previousTransformPresetConfigs: Map<
+    string,
+    Array<{
+      action: ColumnAction;
+      key_name: string | null;
+      transform_params: TransformParams | null;
+    }>
+  >;
   /** Server-side only; returned solely through the audited unmask endpoint. */
   unmaskedSamples: Map<string, string[]>;
   policies: Policy[];
@@ -1253,6 +1261,9 @@ export const POLICY_CLINICAL = mockId(ID.policy, 1);
 const POLICY_CLAIMS = mockId(ID.policy, 2);
 export const POLICY_PROD = mockId(ID.policy, 3);
 
+const PRESET_CLINICAL_TOKEN = '00000000-0000-0000-0000-000000000391';
+const PRESET_MEMBER_EMAIL = '00000000-0000-0000-0000-000000000392';
+
 const CLINICAL_V2: PolicyDefinition = {
   tables: [
     {
@@ -1266,6 +1277,8 @@ const CLINICAL_V2: PolicyDefinition = {
           action: 'tokenize',
           classification: 'public',
           key_name: 'patient-token-key',
+          transform_params: { format_preserving: false },
+          preset_id: PRESET_CLINICAL_TOKEN,
         },
         {
           column: 'mrn',
@@ -1273,6 +1286,8 @@ const CLINICAL_V2: PolicyDefinition = {
           classification: 'phi.direct',
           entity_type: 'patient',
           key_name: 'patient-token-key',
+          transform_params: { format_preserving: false },
+          preset_id: PRESET_CLINICAL_TOKEN,
         },
         { column: 'ssn', action: 'redact', classification: 'phi.direct' },
         {
@@ -1280,6 +1295,8 @@ const CLINICAL_V2: PolicyDefinition = {
           action: 'date_shift',
           classification: 'phi.quasi',
           entity_type: 'patient',
+          transform_params: { max_days: 90, generalize_over_89: true },
+          preset_id: '00000000-0000-0000-0000-000000000301',
         },
         { column: 'zip_code', action: 'generalize', classification: 'phi.quasi' },
       ],
@@ -1320,6 +1337,8 @@ const CLINICAL_V3: PolicyDefinition = {
           action: 'tokenize',
           classification: 'public',
           key_name: 'patient-token-key',
+          transform_params: { format_preserving: false },
+          preset_id: PRESET_CLINICAL_TOKEN,
         },
         {
           column: 'mrn',
@@ -1327,12 +1346,16 @@ const CLINICAL_V3: PolicyDefinition = {
           classification: 'phi.direct',
           entity_type: 'patient',
           key_name: 'patient-token-key',
+          transform_params: { format_preserving: false },
+          preset_id: PRESET_CLINICAL_TOKEN,
         },
         {
           column: 'date_of_birth',
           action: 'date_shift',
           classification: 'phi.quasi',
           entity_type: 'patient',
+          transform_params: { max_days: 90, generalize_over_89: true },
+          preset_id: '00000000-0000-0000-0000-000000000301',
         },
         { column: 'zip_code', action: 'null', classification: 'phi.quasi' },
       ],
@@ -1365,12 +1388,16 @@ const CLAIMS_V1: PolicyDefinition = {
           action: 'tokenize',
           classification: 'phi.direct',
           key_name: 'member-token-key',
+          transform_params: { format_preserving: true },
+          preset_id: PRESET_CLINICAL_TOKEN,
         },
         {
           column: 'service_date',
           action: 'date_shift',
           classification: 'phi.quasi',
           entity_type: 'member',
+          transform_params: { max_days: 30, generalize_over_89: true },
+          preset_id: '00000000-0000-0000-0000-000000000301',
         },
       ],
       rows: [],
@@ -1983,6 +2010,32 @@ function initialTransformPresets(): TransformPresetRecord[] {
       updated_by: null,
       created_at: builtinTimestamp,
       updated_at: builtinTimestamp,
+    },
+    {
+      id: PRESET_CLINICAL_TOKEN,
+      name: 'Clinical Patient Token',
+      description: 'Deterministic HMAC tokenization bound to the clinical patient key.',
+      action: 'tokenize',
+      key_name: 'patient-token-key',
+      transform_params: { format_preserving: false },
+      built_in: false,
+      created_by: STEWARD,
+      updated_by: STEWARD,
+      created_at: '2026-11-12T11:00:00Z',
+      updated_at: '2026-12-01T15:30:00Z',
+    },
+    {
+      id: PRESET_MEMBER_EMAIL,
+      name: 'Member Email HMAC',
+      description: 'Consistent email tokenization for cross-claim member analytics.',
+      action: 'tokenize',
+      key_name: 'member-token-key',
+      transform_params: { format_preserving: false },
+      built_in: false,
+      created_by: STEWARD,
+      updated_by: STEWARD,
+      created_at: '2026-11-18T09:15:00Z',
+      updated_at: '2026-11-29T14:20:00Z',
     },
   ];
 }
@@ -2836,6 +2889,7 @@ export function createInitialMockState(): MockState {
     suggestions,
     rulePacks: initialRulePacks(),
     transformPresets: initialTransformPresets(),
+    previousTransformPresetConfigs: new Map(),
     unmaskedSamples,
     policies,
     policyVersions,
