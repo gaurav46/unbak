@@ -2541,7 +2541,19 @@ async fn pipeline_export_import_preserves_multi_schedules_and_enforces_paused_up
     assert_eq!(exported_schedules[2]["timezone"], json!("Europe/London"));
     assert_eq!(exported_schedules[2]["enabled"], json!(false));
 
-    // 3. Re-import in create mode with activate_schedule: true preserves all 3 schedules, labels, and enabled flags.
+    // 3. Re-import in create mode with activate_schedule: true preserves all 3 schedules, labels, and enabled flags,
+    //    and strips any caller-supplied schedule IDs so imported bundles cannot dictate persisted schedule IDs.
+    let caller_supplied_id = Uuid::new_v4();
+    let mut export_with_caller_ids = export_body.clone();
+    for entry in export_with_caller_ids["pipeline"]["schedules"]
+        .as_array_mut()
+        .expect("mutable exported schedules")
+    {
+        entry
+            .as_object_mut()
+            .expect("schedule object")
+            .insert("id".to_owned(), json!(caller_supplied_id));
+    }
     let (st, active_created_body) = send_json(
         &fx.app,
         Method::POST,
@@ -2549,7 +2561,7 @@ async fn pipeline_export_import_preserves_multi_schedules_and_enforces_paused_up
         Some(&fx.operator_tok),
         Some(json!({
             "mode": "create",
-            "export": export_body,
+            "export": export_with_caller_ids,
             "overrides": { "name": "multi-schedule-reimported-active" },
             "activate_schedule": true
         })),
@@ -2564,6 +2576,12 @@ async fn pipeline_export_import_preserves_multi_schedules_and_enforces_paused_up
         serde_json::from_value(active_created_body).expect("active created pipeline");
     assert!(active_created.schedule_enabled);
     assert_eq!(active_created.schedules.len(), 3);
+    for entry in &active_created.schedules {
+        assert_ne!(
+            entry.id, caller_supplied_id,
+            "import must strip caller-supplied schedule IDs and mint fresh UUIDs"
+        );
+    }
     assert_eq!(
         active_created.schedules[0].label.as_deref(),
         Some("Weekday hourly")

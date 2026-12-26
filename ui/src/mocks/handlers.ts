@@ -9337,7 +9337,7 @@ export const handlers: HttpHandler[] = [
               : (entry.enabled ?? true)
             : false;
           return {
-            id: entry.id ?? crypto.randomUUID(),
+            id: crypto.randomUUID(),
             label: entry.label?.trim() || null,
             cron: validated.normalized,
             timezone: entryTz,
