@@ -1662,7 +1662,7 @@ export function LeafTransformParamsEditor({
                           type="button"
                           aria-label={`Remove category ${idx + 1}`}
                           onClick={() => handleRemoveEntry(idx)}
-                          className="rounded px-1.5 py-1 text-xs text-slate-400 hover:bg-slate-100 hover:text-slate-600 cursor-pointer"
+                          className="rounded px-1.5 py-1 text-xs text-slate-600 hover:bg-slate-100 hover:text-slate-900 cursor-pointer"
                         >
                           ×
                         </button>

@@ -5,7 +5,7 @@ import type {
   PolicyExport,
   TransformPresetRecord,
 } from '../api/types';
-import { validateTransformParams } from '../mocks/data';
+import { getLowerEnvForbiddenActions, validateTransformParams } from '../mocks/data';
 import { diffPolicyDefinitions } from './policyDiff';
 import { formatPolicyExportJson, parsePolicyImportJson } from './policyJson';
 import {
@@ -1077,5 +1077,34 @@ describe('policyJson and policyDiff with transform_params', () => {
         'col',
       ),
     ).toBeNull();
+  });
+
+  it('forbids noise and categorical on sensitive lower-env labels in mock getLowerEnvForbiddenActions', () => {
+    expect(getLowerEnvForbiddenActions('lower-env', 'phi.direct')).toEqual([
+      'keep',
+      'generalize',
+      'cast',
+      'noise',
+      'categorical',
+    ]);
+    expect(getLowerEnvForbiddenActions('lower-env', 'free_text_possible_phi')).toEqual([
+      'keep',
+      'generalize',
+      'cast',
+      'noise',
+      'categorical',
+    ]);
+    expect(getLowerEnvForbiddenActions('lower-env', 'secret')).toEqual([
+      'keep',
+      'redact',
+      'generalize',
+      'cast',
+      'noise',
+      'categorical',
+    ]);
+    expect(getLowerEnvForbiddenActions('lower-env', 'phi.quasi')).toEqual([]);
+    expect(getLowerEnvForbiddenActions('lower-env', 'public')).toEqual([]);
+    expect(getLowerEnvForbiddenActions('prod-analytics', 'phi.direct')).toEqual([]);
+    expect(getLowerEnvForbiddenActions('prod-analytics', 'secret')).toEqual([]);
   });
 });
