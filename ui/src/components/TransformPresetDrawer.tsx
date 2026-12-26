@@ -892,6 +892,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
 
   const handlePresetFormSubmit = async (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (createPreset.isPending || updatePreset.isPending) return;
     if (hasActiveLinkGroupError) {
       setPresetNameError(null);
       setPresetError(INVALID_LINK_GROUP_PRESET_ERROR);
@@ -2150,9 +2151,10 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
               </OutlinedButton>
               <ActionButton
                 type="submit"
-                disabled={
-                  createPreset.isPending || updatePreset.isPending || hasActiveLinkGroupError
-                }
+                disabled={hasActiveLinkGroupError}
+                pending={createPreset.isPending || updatePreset.isPending}
+                pendingLabel="Saving…"
+                preserveFocusWhenPending
                 className="rounded-md px-2.5 py-1 text-xs"
               >
                 {presetFormMode === 'edit' ? 'Save changes' : 'Create preset'}

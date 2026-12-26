@@ -26,6 +26,7 @@ use common::{
     wrap_pages_in_mtf,
 };
 use futures::TryStreamExt;
+use source_mssql_bak::container::DEFAULT_COALESCED_CHUNK_SPAN_BYTES;
 use source_mssql_bak::lob::{COMPLEX_PTR_ROW_OVERFLOW, ROW_OVERFLOW_POINTER_SIZE};
 use source_mssql_bak::page::{PAGE_SIZE, PageLsn};
 use source_mssql_bak::reader::{BakReadAt, BakReader, SliceReader};
@@ -304,7 +305,6 @@ async fn run_benchmark() {
     let mut xpress = XpressHuffmanDecoder::new();
     let mut zstd = None;
     let mut comp_scratch = Vec::new();
-    let mut uncomp_scratch = Vec::new();
     let mut mtf = Vec::new();
     for _ in 0..num_parts {
         let raw = std::fs::read(&tmp_path).expect("full read");
@@ -314,15 +314,15 @@ async fn run_benchmark() {
         let mtf_bytes = usize::try_from(container.total_uncompressed_bytes).expect("u64->usize");
         let mtf_permit = before_budget.acquire(mtf_bytes).await.expect("mtf permit");
         container
-            .decompress_chunk_range_from_reader(
+            .decompress_chunk_range_from_reader_with_cap(
                 &SliceReader(&raw),
                 0,
                 container.chunks.len(),
                 64 * 1024 * 1024,
+                DEFAULT_COALESCED_CHUNK_SPAN_BYTES,
                 &mut xpress,
                 &mut zstd,
                 &mut comp_scratch,
-                &mut uncomp_scratch,
                 &mut mtf,
                 Some(&cancel),
             )

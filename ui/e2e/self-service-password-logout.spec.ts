@@ -65,7 +65,7 @@ test.describe('Self-service password change & server-side logout', () => {
 
     // Verify wire payloads contained ML-KEM-768 envelopes with distinct single-use challenges and no plaintext.
     expect(changePasswordRequests.length).toBeGreaterThanOrEqual(2);
-    const lastPayload = changePasswordRequests[changePasswordRequests.length - 1]!;
+    const lastPayload = changePasswordRequests.at(-1)!;
     expect(lastPayload.current_password).toBeUndefined();
     expect(lastPayload.new_password).toBeUndefined();
     const curEnv = lastPayload.pqc_encrypted_current_password as

@@ -24,7 +24,12 @@ import {
   SlidersHorizontal,
   XCircle,
 } from 'lucide-react';
-import { isRunActive, usePipelineSyncSummary, usePipelineTimeline } from '../api/hooks';
+import {
+  isRunActive,
+  usePipelineSyncSummary,
+  usePipelineTimeline,
+  type PipelineTimelineTimeframe,
+} from '../api/hooks';
 import type {
   PipelineSyncRunPoint,
   PipelineTableFreshness,
@@ -273,7 +278,6 @@ function handleBarKeyDown(
 }
 
 type PanelTab = 'sync_status' | 'timeline';
-type TimelineTimeframe = '24h' | '7d' | '30d' | 'all';
 
 const TIMELINE_PAGE_SIZE = 25;
 
@@ -290,14 +294,13 @@ const TIMELINE_CATEGORY_CHIPS: readonly {
 ];
 
 const TIMELINE_TIMEFRAME_OPTIONS: readonly {
-  value: TimelineTimeframe;
+  value: PipelineTimelineTimeframe;
   label: string;
-  durationMs: number | null;
 }[] = [
-  { value: '24h', label: 'Last 24h', durationMs: 24 * 60 * 60 * 1000 },
-  { value: '7d', label: 'Last 7d', durationMs: 7 * 24 * 60 * 60 * 1000 },
-  { value: '30d', label: 'Last 30d', durationMs: 30 * 24 * 60 * 60 * 1000 },
-  { value: 'all', label: 'All time', durationMs: null },
+  { value: '24h', label: 'Last 24h' },
+  { value: '7d', label: 'Last 7d' },
+  { value: '30d', label: 'Last 30d' },
+  { value: 'all', label: 'All time' },
 ];
 
 function formatTimelineActor(actorDisplay: string, actorRole: string | null | undefined): string {
@@ -1032,8 +1035,8 @@ export function PipelineSyncStatusPanel({
 }: PipelineSyncStatusPanelProps) {
   const [activeTab, setActiveTab] = useState<PanelTab>('sync_status');
   const [selectedCategory, setSelectedCategory] = useState<PipelineTimelineCategory | null>(null);
-  const [timeframe, setTimeframe] = useState<TimelineTimeframe>('7d');
-  const [timeframeAnchorMs, setTimeframeAnchorMs] = useState<number>(() => Date.now());
+  const [timeframe, setTimeframe] = useState<PipelineTimelineTimeframe>('7d');
+  const [mountNowMs] = useState<number>(() => Date.now());
   const [timelineOffset, setTimelineOffset] = useState(0);
   const [hasTimelineQueryChanged, setHasTimelineQueryChanged] = useState(false);
 
@@ -1041,17 +1044,11 @@ export function PipelineSyncStatusPanel({
   const timeframeSelectRef = useRef<HTMLSelectElement | null>(null);
 
   const summaryQuery = usePipelineSyncSummary(pipelineId, { enabled: true, limit: 8 });
-  const timelineFrom = useMemo(() => {
-    const option = TIMELINE_TIMEFRAME_OPTIONS.find((opt) => opt.value === timeframe);
-    if (!option || option.durationMs === null) return undefined;
-    return new Date(timeframeAnchorMs - option.durationMs).toISOString();
-  }, [timeframe, timeframeAnchorMs]);
-
   const timelineQuery = usePipelineTimeline(
     pipelineId,
     {
       event_types: selectedCategory ? [selectedCategory] : undefined,
-      from: timelineFrom,
+      timeframe,
       limit: TIMELINE_PAGE_SIZE,
       offset: timelineOffset,
     },
@@ -1071,10 +1068,13 @@ export function PipelineSyncStatusPanel({
   const rangeStart = totalEvents === 0 ? 0 : timelineOffset + 1;
   const rangeEnd = Math.min(timelineOffset + timelineItems.length, totalEvents);
   const hasActiveFilters = selectedCategory !== null || timeframe !== 'all';
+  const hasUncachedSummaryError = summaryQuery.isError && !summaryQuery.data;
+  const hasUncachedTimelineError = timelineQuery.isError && !timelineQuery.data;
+
   const isShowAllEventsVisible =
     activeTab === 'timeline' &&
     !timelineQuery.isPending &&
-    !timelineQuery.isError &&
+    !hasUncachedTimelineError &&
     timelineItems.length === 0 &&
     hasActiveFilters;
 
@@ -1105,7 +1105,6 @@ export function PipelineSyncStatusPanel({
     refreshLiveClock(FAST_CLOCK_INTERVAL_MS);
     refreshLiveClock(SLOW_CLOCK_INTERVAL_MS);
     if (activeTab === 'timeline') {
-      setTimeframeAnchorMs(Date.now());
       void timelineQuery.refetch();
     } else {
       void summaryQuery.refetch();
@@ -1127,24 +1126,22 @@ export function PipelineSyncStatusPanel({
     setTimelineOffset(0);
   };
 
-  const handleTimeframeChange = (nextTimeframe: TimelineTimeframe) => {
+  const handleTimeframeChange = (nextTimeframe: PipelineTimelineTimeframe) => {
     if (nextTimeframe !== timeframe || timelineOffset !== 0) {
       setHasTimelineQueryChanged(true);
     }
     setTimeframe(nextTimeframe);
-    setTimeframeAnchorMs(Date.now());
     setTimelineOffset(0);
   };
 
   const summary = summaryQuery.data;
   const hasActiveRun = summary ? summary.runs.some(isRunActive) : false;
   const liveMode = getLiveModeMeta(connectionState, hasActiveRun);
-  const timelineNowMs = Math.max(timeframeAnchorMs, activeUpdatedAt);
+  const timelineNowMs = Math.max(mountNowMs, activeUpdatedAt);
 
-  const hasUncachedSummaryError = summaryQuery.isError && !summaryQuery.data;
   const showStatusStrip =
     activeTab === 'timeline'
-      ? !timelineQuery.isPending && !timelineQuery.isError
+      ? !timelineQuery.isPending && !hasUncachedTimelineError
       : !summaryQuery.isPending && !hasUncachedSummaryError;
 
   const isPrevDisabled = timelineOffset === 0 || timelineQuery.isFetching;
@@ -1177,6 +1174,19 @@ export function PipelineSyncStatusPanel({
         onRetry={handleManualRefresh}
         isRetrying={summaryQuery.isFetching}
         testId={`pipeline-sync-summary-refresh-error-${pipelineId}`}
+      />
+    ) : null;
+
+  const timelineRefreshErrorBanner =
+    timelineQuery.isError && timelineData ? (
+      <QueryErrorBanner
+        tone="warning"
+        compact
+        title="Unable to refresh timeline. Showing last known events."
+        error={timelineQuery.error}
+        onRetry={handleManualRefresh}
+        isRetrying={timelineQuery.isFetching}
+        testId={`pipeline-timeline-refresh-error-${pipelineId}`}
       />
     ) : null;
 
@@ -1246,7 +1256,7 @@ export function PipelineSyncStatusPanel({
             aria-label="Timeline timeframe"
             data-testid={`pipeline-timeline-timeframe-${pipelineId}`}
             value={timeframe}
-            onChange={(e) => handleTimeframeChange(e.target.value as TimelineTimeframe)}
+            onChange={(e) => handleTimeframeChange(e.target.value as PipelineTimelineTimeframe)}
             className="rounded-lg border border-outline bg-white px-2.5 py-1 text-xs font-medium text-slate-800 hover:bg-slate-50 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
           >
             {TIMELINE_TIMEFRAME_OPTIONS.map((opt) => (
@@ -1266,7 +1276,7 @@ export function PipelineSyncStatusPanel({
           <RefreshCw className="h-3.5 w-3.5 animate-spin text-indigo-700" aria-hidden="true" />
           <span>Loading timeline for {pipelineName}…</span>
         </LoadingStatus>
-      ) : timelineQuery.isError ? (
+      ) : hasUncachedTimelineError ? (
         <QueryErrorBanner
           title="Unable to load pipeline timeline."
           error={timelineQuery.error}
@@ -1275,39 +1285,44 @@ export function PipelineSyncStatusPanel({
           testId={`pipeline-timeline-error-${pipelineId}`}
         />
       ) : timelineItems.length === 0 ? (
-        <div
-          data-testid={`pipeline-timeline-empty-${pipelineId}`}
-          className="rounded-lg border border-dashed border-outline bg-slate-50/60 px-4 py-8 text-center space-y-2"
-        >
-          <div className="mx-auto flex h-8 w-8 items-center justify-center rounded-full bg-slate-100 text-slate-500">
-            <Clock className="h-4 w-4" aria-hidden="true" />
+        <>
+          {timelineRefreshErrorBanner}
+          <div
+            data-testid={`pipeline-timeline-empty-${pipelineId}`}
+            className="rounded-lg border border-dashed border-outline bg-slate-50/60 px-4 py-8 text-center space-y-2"
+          >
+            <div className="mx-auto flex h-8 w-8 items-center justify-center rounded-full bg-slate-100 text-slate-500">
+              <Clock className="h-4 w-4" aria-hidden="true" />
+            </div>
+            <p className="text-sm font-semibold text-slate-900">
+              {hasActiveFilters ? 'No matching timeline events' : 'No timeline events yet'}
+            </p>
+            <p className="text-xs text-slate-600 max-w-md mx-auto">
+              {hasActiveFilters
+                ? 'Try widening the timeframe or selecting a different event category.'
+                : `Runs, schedule updates, auto-pauses, and schema changes for ${pipelineName} will appear here.`}
+            </p>
+            {hasActiveFilters && (
+              <button
+                type="button"
+                onClick={() => {
+                  armShowAllFocusRestore();
+                  setHasTimelineQueryChanged(true);
+                  setSelectedCategory(null);
+                  setTimeframe('all');
+                  setTimelineOffset(0);
+                }}
+                className="inline-flex items-center rounded-lg border border-outline bg-white px-3 py-1 text-xs font-medium text-indigo-800 hover:bg-slate-50 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
+              >
+                Show all events
+              </button>
+            )}
           </div>
-          <p className="text-sm font-semibold text-slate-900">
-            {hasActiveFilters ? 'No matching timeline events' : 'No timeline events yet'}
-          </p>
-          <p className="text-xs text-slate-600 max-w-md mx-auto">
-            {hasActiveFilters
-              ? 'Try widening the timeframe or selecting a different event category.'
-              : `Runs, schedule updates, auto-pauses, and schema changes for ${pipelineName} will appear here.`}
-          </p>
-          {hasActiveFilters && (
-            <button
-              type="button"
-              onClick={() => {
-                armShowAllFocusRestore();
-                setHasTimelineQueryChanged(true);
-                setSelectedCategory(null);
-                setTimeframe('all');
-                setTimelineOffset(0);
-              }}
-              className="inline-flex items-center rounded-lg border border-outline bg-white px-3 py-1 text-xs font-medium text-indigo-800 hover:bg-slate-50 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
-            >
-              Show all events
-            </button>
-          )}
-        </div>
+        </>
       ) : (
         <>
+          {timelineRefreshErrorBanner}
+
           {/* Vertical connector-rail event feed */}
           <ol aria-label={`Timeline events for ${pipelineName}`} className="relative space-y-0">
             {timelineItems.map((item, idx) => {

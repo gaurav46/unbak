@@ -174,7 +174,8 @@ server:
 
   # Optional explicit public console origin (e.g. "https://console.example.com")
   # passed to unbak-server as --public-url=<publicUrl> for absolute links in
-  # invitation and password-reset emails (empty = fall back to HTTP Origin header).
+  # invitation and password-reset emails (empty = fall back to HTTP Origin header;
+  # Helm strips trailing slashes before passing --public-url).
   publicUrl: ""
 
   service:

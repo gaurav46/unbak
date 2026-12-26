@@ -143,6 +143,12 @@ const NO_BARE_FOCUS_OUTLINE_NONE_ON_PROGRAMMATIC_TARGET_RULE = {
     'Do not use bare focus:outline-none on a tabIndex={-1} element without a focus-visible outline or ring fallback; use the focus-ring-visible utility so keyboard programmatic focus remains visible (WCAG 2.2 SC 2.4.7).',
 };
 
+const NO_LEGACY_LAST_ELEMENT_INDEXING_RULE = {
+  selector:
+    'MemberExpression[computed=true][property.type="BinaryExpression"][property.operator="-"][property.left.type="MemberExpression"][property.left.computed=false][property.left.property.name="length"][property.right.type="Literal"][property.right.value=1]:not(AssignmentExpression > .left):not(UpdateExpression > .argument):not(UnaryExpression[operator="delete"] > .argument)',
+  message: 'Use .at(-1) instead of arr[arr.length - 1] for read-only last-element indexing.',
+};
+
 export default defineConfig(
   globalIgnores([
     'dist',
@@ -202,6 +208,7 @@ export default defineConfig(
         NO_LABEL_ARIA_LABEL_RULE,
         NO_UNCONDITIONAL_ARIA_CONTROLS_RULE,
         NO_BARE_FOCUS_OUTLINE_NONE_ON_PROGRAMMATIC_TARGET_RULE,
+        NO_LEGACY_LAST_ELEMENT_INDEXING_RULE,
       ],
     },
   },
@@ -216,6 +223,7 @@ export default defineConfig(
         NO_LABEL_ARIA_LABEL_RULE,
         NO_UNCONDITIONAL_ARIA_CONTROLS_RULE,
         NO_BARE_FOCUS_OUTLINE_NONE_ON_PROGRAMMATIC_TARGET_RULE,
+        NO_LEGACY_LAST_ELEMENT_INDEXING_RULE,
       ],
     },
   },
@@ -230,6 +238,7 @@ export default defineConfig(
         ...NO_LEGACY_TAILWIND_V3_UTILITY_RULES,
         NO_LABEL_ARIA_LABEL_RULE,
         NO_BARE_FOCUS_OUTLINE_NONE_ON_PROGRAMMATIC_TARGET_RULE,
+        NO_LEGACY_LAST_ELEMENT_INDEXING_RULE,
       ],
     },
   },

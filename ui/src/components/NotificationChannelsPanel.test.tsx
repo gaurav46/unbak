@@ -2459,7 +2459,7 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
     // Clicking Retry recovers the QueryBackedSelect dropdown
     failKeys = false;
     const retryButtons = within(editForm).getAllByRole('button', { name: /retry/i });
-    await user.click(retryButtons[retryButtons.length - 1]!);
+    await user.click(retryButtons.at(-1)!);
 
     await waitFor(() => {
       const recoveredSelect = within(editForm).getByLabelText(/custom header 1 secret/i);
@@ -2653,5 +2653,61 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
     expect(
       within(formRegion).getByText('Select at least one subscribed event.'),
     ).toBeInTheDocument();
+  });
+
+  it('focuses the first event checkbox and propagates aria-invalid and aria-describedby to primary and disclosed event checkboxes', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'security');
+    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+    const formRegion = await screen.findByRole('region', { name: /new alert channel/i });
+
+    const nameInput = within(formRegion).getByLabelText(/^name$/i);
+    await user.click(nameInput);
+    await user.paste('Slack Ops Alerts');
+    const urlInput = within(formRegion).getByLabelText(/webhook url|endpoint url/i);
+    await user.click(urlInput);
+    await user.paste('https://hooks.slack.com/services/T000/B000/XXX');
+
+    const eventsGroup = within(formRegion).getByRole('group', { name: /^events$/i });
+    const runFailed = within(eventsGroup).getByRole('checkbox', { name: /run failed/i });
+    const schemaDrift = within(eventsGroup).getByRole('checkbox', {
+      name: /schema drift detected/i,
+    });
+    await user.click(runFailed);
+    await user.click(schemaDrift);
+
+    await user.click(within(formRegion).getByRole('button', { name: /save channel/i }));
+
+    const alert = within(eventsGroup).getByRole('alert');
+    expect(alert).toHaveAttribute('id', 'notif-events-error');
+    expect(alert).toHaveTextContent('Select at least one subscribed event.');
+    expect(eventsGroup).not.toHaveAttribute('aria-invalid');
+    expect(eventsGroup).toHaveAttribute('aria-describedby', 'notif-events-error');
+
+    const primaryCheckboxes = within(eventsGroup).getAllByRole('checkbox');
+    expect(primaryCheckboxes.length).toBeGreaterThan(0);
+    expect(primaryCheckboxes[0]).toHaveFocus();
+    for (const cb of primaryCheckboxes) {
+      expect(cb).toHaveAttribute('aria-invalid', 'true');
+      expect(cb).toHaveAttribute('aria-describedby', 'notif-events-error');
+    }
+
+    // Disclosing additional events exposes the same error attributes on newly revealed checkboxes.
+    await user.click(within(eventsGroup).getByRole('button', { name: /show more events/i }));
+    const allEventCheckboxes = within(eventsGroup).getAllByRole('checkbox');
+    expect(allEventCheckboxes.length).toBeGreaterThan(primaryCheckboxes.length);
+    for (const cb of allEventCheckboxes) {
+      expect(cb).toHaveAttribute('aria-invalid', 'true');
+      expect(cb).toHaveAttribute('aria-describedby', 'notif-events-error');
+    }
+
+    // Selecting an event clears the validation error and checkbox ARIA attributes.
+    await user.click(runFailed);
+    expect(within(eventsGroup).queryByRole('alert')).not.toBeInTheDocument();
+    expect(eventsGroup).not.toHaveAttribute('aria-describedby');
+    for (const cb of allEventCheckboxes) {
+      expect(cb).not.toHaveAttribute('aria-invalid');
+      expect(cb).not.toHaveAttribute('aria-describedby');
+    }
   });
 });

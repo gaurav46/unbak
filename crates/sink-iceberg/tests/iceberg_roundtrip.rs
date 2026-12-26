@@ -301,6 +301,23 @@ async fn run_oracle_roundtrip(oracle: &OracleTable, mode: WriteMode, run_id: &st
         manifest_hits.is_empty(),
         "manifest.json must contain zero canary values, found: {manifest_hits:?}"
     );
+    let raw_manifest_list = meta
+        .load_current_manifest_list()
+        .expect("load manifest list")
+        .expect("manifest list exists");
+    assert!(
+        !raw_manifest_list.manifests.is_empty(),
+        "new commits must write two-tier delta manifests"
+    );
+    for manifest_ref in &raw_manifest_list.manifests {
+        let delta_json_text =
+            std::fs::read_to_string(&manifest_ref.manifest_path).expect("read delta manifest");
+        let delta_hits = scanner.scan_text("iceberg_delta_manifest_json", &delta_json_text);
+        assert!(
+            delta_hits.is_empty(),
+            "delta manifest must contain zero canary values, found: {delta_hits:?}"
+        );
+    }
 
     // Read back EVERY Parquet file referenced by the committed Iceberg v2 metadata.json.
     let manifest = meta
@@ -2245,4 +2262,518 @@ async fn default_config_smaller_shared_budget_slow_producer_larger_batch1_does_n
         small_budget_bytes, large_budget_bytes,
         "4 MiB slow-producer output must be byte-identical to 32 MiB output (ADR 0010)"
     );
+}
+
+#[tokio::test]
+async fn sequential_200_commits_write_ok_manifests_and_bounded_metadata() {
+    use arrow_array::Int64Array;
+
+    let warehouse = TempWarehouse::new("seq-200");
+    let catalog = Arc::new(InMemorySqlCatalog::new("unbak_lake").expect("catalog"));
+    let max_delta_manifests = 64_usize;
+    let max_meta_log = 25_usize;
+    let max_snapshots = 25_usize;
+    let max_snap_log = 25_usize;
+    let sink = IcebergSink::new(
+        IcebergConfig::new(warehouse.path(), "dbo")
+            .with_max_delta_manifests(max_delta_manifests)
+            .with_metadata_previous_versions_max(max_meta_log)
+            .with_max_snapshots_retained(max_snapshots)
+            .with_max_snapshot_log_entries(max_snap_log),
+        Arc::clone(&catalog) as Arc<dyn LakeCatalog>,
+    )
+    .expect("sink");
+
+    let arrow_schema = Arc::new(Schema::new(vec![
+        LogicalType::Int64.to_arrow_field("id", false).expect("id"),
+    ]));
+    let table = TableId::new("dbo", "seq_200_tbl");
+    let target = TargetSchema {
+        table: table.clone(),
+        arrow_schema: Arc::clone(&arrow_schema),
+        primary_key: vec!["id".to_owned()],
+        destination_naming: None,
+    };
+    let selection = Selection::new(
+        table,
+        Projection::new(vec!["id".to_owned()]).expect("projection"),
+    );
+    let batch = RecordBatch::try_new(
+        Arc::clone(&arrow_schema),
+        vec![Arc::new(Int64Array::from(vec![1_i64, 2, 3, 4]))],
+    )
+    .expect("batch");
+    let budget = Arc::new(ByteBudget::new(32 * 1024 * 1024).expect("budget"));
+
+    let num_commits = 200_usize;
+    let files_per_commit = 10_usize;
+    let partitions: Vec<Partition> = (0..files_per_commit)
+        .map(|ord| {
+            let ord_u64 = u64::try_from(ord).expect("u64");
+            Partition::new(
+                "seq200",
+                selection.clone(),
+                PartitionSpec::Range {
+                    ordinal: ord_u64,
+                    start_offset: ord_u64 * 10,
+                    end_offset: (ord_u64 + 1) * 10,
+                },
+                None,
+            )
+        })
+        .collect();
+
+    let mut commit_1_delta_bytes = 0_u64;
+    let mut commit_50_meta_bytes = 0_u64;
+    let mut commit_200_delta_bytes = 0_u64;
+    let mut commit_200_meta_bytes = 0_u64;
+    let mut compaction_events = 0_usize;
+
+    for commit_idx in 1..=num_commits {
+        let ctx = Ctx::new(
+            RunId::new(format!("run-{commit_idx:04}")),
+            Arc::clone(&budget),
+            CancellationToken::new(),
+        );
+        let handle = sink
+            .prepare(&ctx, &target, WriteMode::Raw)
+            .await
+            .expect("prepare");
+        let mut writes = Vec::with_capacity(files_per_commit);
+        for part in &partitions {
+            let w = sink
+                .write(&ctx, &handle, part, batches_stream(vec![batch.clone()]))
+                .await
+                .expect("write");
+            writes.push(w);
+        }
+        sink.commit(&ctx, handle, writes).await.expect("commit");
+
+        let entry = catalog
+            .load_table("dbo", "seq_200_tbl")
+            .await
+            .expect("load")
+            .expect("exists");
+        let meta_size = std::fs::metadata(&entry.metadata_location)
+            .expect("meta stat")
+            .len();
+        let meta =
+            TableMetadataV2::load_from_file(Path::new(&entry.metadata_location)).expect("meta");
+        let manifest_list = meta
+            .load_current_manifest_list()
+            .expect("list")
+            .expect("some");
+        assert!(
+            manifest_list.manifests.len() <= max_delta_manifests,
+            "manifest list fan-out must stay <= {max_delta_manifests} at commit {commit_idx}, got {}",
+            manifest_list.manifests.len()
+        );
+        if commit_idx > 1 && manifest_list.manifests.len() == 1 {
+            compaction_events += 1;
+        }
+        let latest_delta_path = &manifest_list
+            .manifests
+            .last()
+            .expect("latest delta ref")
+            .manifest_path;
+        let delta_size = std::fs::metadata(latest_delta_path)
+            .expect("delta stat")
+            .len();
+
+        if commit_idx == 1 {
+            commit_1_delta_bytes = delta_size;
+        }
+        if commit_idx == 50 {
+            commit_50_meta_bytes = meta_size;
+        }
+        if commit_idx == num_commits {
+            commit_200_delta_bytes = delta_size;
+            commit_200_meta_bytes = meta_size;
+            assert_eq!(meta.metadata_log.len(), max_meta_log);
+            assert_eq!(meta.snapshots.len(), max_snapshots);
+            assert_eq!(meta.snapshot_log.len(), max_snap_log);
+
+            let resolved = meta
+                .load_current_manifest()
+                .expect("resolved")
+                .expect("some");
+            assert_eq!(resolved.data_files.len(), num_commits * files_per_commit);
+            let snap = meta.current_snapshot().expect("current snap");
+            assert_eq!(
+                snap.summary.get("total-data-files").map(String::as_str),
+                Some("2000")
+            );
+            assert_eq!(
+                snap.summary.get("total-records").map(String::as_str),
+                Some("8000")
+            );
+        }
+    }
+
+    // Periodic compaction must have occurred (at commits 65, 129, 193 -> 3 times).
+    assert!(
+        compaction_events >= 3,
+        "expected periodic manifest compaction across 200 commits, saw {compaction_events}"
+    );
+    // Commit 200 is a non-compaction commit: its delta manifest must stay O(k) (within 2x of commit 1).
+    assert!(
+        commit_200_delta_bytes <= commit_1_delta_bytes * 2,
+        "commit 200 delta manifest ({commit_200_delta_bytes}B) must remain O(k) vs commit 1 ({commit_1_delta_bytes}B)"
+    );
+    // Once retention caps (25) are reached, metadata.json size must stay bounded (commit 200 ~ commit 50).
+    assert!(
+        commit_200_meta_bytes <= commit_50_meta_bytes + 512,
+        "commit 200 metadata.json ({commit_200_meta_bytes}B) must stay bounded vs commit 50 ({commit_50_meta_bytes}B)"
+    );
+}
+
+#[tokio::test]
+async fn commit_100_writes_fewer_bytes_than_cumulative_rewrite_and_bounds_metadata_log() {
+    use arrow_array::Int64Array;
+    use sink_iceberg::SnapshotManifest;
+
+    let warehouse = TempWarehouse::new("reg-100");
+    let catalog = Arc::new(InMemorySqlCatalog::new("unbak_lake").expect("catalog"));
+    let configured_meta_log_max = 20_usize;
+    let sink = IcebergSink::new(
+        IcebergConfig::new(warehouse.path(), "dbo")
+            .with_metadata_previous_versions_max(configured_meta_log_max)
+            .with_max_snapshots_retained(20)
+            .with_max_snapshot_log_entries(20),
+        Arc::clone(&catalog) as Arc<dyn LakeCatalog>,
+    )
+    .expect("sink");
+
+    let arrow_schema = Arc::new(Schema::new(vec![
+        LogicalType::Int64.to_arrow_field("id", false).expect("id"),
+    ]));
+    let table = TableId::new("dbo", "reg_100_tbl");
+    let target = TargetSchema {
+        table: table.clone(),
+        arrow_schema: Arc::clone(&arrow_schema),
+        primary_key: vec!["id".to_owned()],
+        destination_naming: None,
+    };
+    let selection = Selection::new(
+        table,
+        Projection::new(vec!["id".to_owned()]).expect("projection"),
+    );
+    let batch = RecordBatch::try_new(
+        Arc::clone(&arrow_schema),
+        vec![Arc::new(Int64Array::from(vec![10_i64, 20]))],
+    )
+    .expect("batch");
+    let budget = Arc::new(ByteBudget::new(16 * 1024 * 1024).expect("budget"));
+
+    let partitions: Vec<Partition> = (0..4_u64)
+        .map(|ord| {
+            Partition::new(
+                "reg100",
+                selection.clone(),
+                PartitionSpec::Range {
+                    ordinal: ord,
+                    start_offset: ord * 10,
+                    end_offset: (ord + 1) * 10,
+                },
+                None,
+            )
+        })
+        .collect();
+
+    for commit_idx in 1..=100_usize {
+        let ctx = Ctx::new(
+            RunId::new(format!("reg-run-{commit_idx:04}")),
+            Arc::clone(&budget),
+            CancellationToken::new(),
+        );
+        let handle = sink
+            .prepare(&ctx, &target, WriteMode::Raw)
+            .await
+            .expect("prepare");
+        let mut writes = Vec::with_capacity(partitions.len());
+        for part in &partitions {
+            let w = sink
+                .write(&ctx, &handle, part, batches_stream(vec![batch.clone()]))
+                .await
+                .expect("write");
+            writes.push(w);
+        }
+        sink.commit(&ctx, handle, writes).await.expect("commit");
+    }
+
+    let entry = catalog
+        .load_table("dbo", "reg_100_tbl")
+        .await
+        .expect("load")
+        .expect("exists");
+    let meta_bytes_100 = std::fs::metadata(&entry.metadata_location)
+        .expect("meta stat")
+        .len();
+    let meta =
+        TableMetadataV2::load_from_file(Path::new(&entry.metadata_location)).expect("load meta");
+    assert_eq!(meta.metadata_log.len(), configured_meta_log_max);
+
+    let snap = meta.current_snapshot().expect("snap 100");
+    let manifest_list_bytes_100 = std::fs::metadata(&snap.manifest_list)
+        .expect("list stat")
+        .len();
+    let manifest_list = meta
+        .load_current_manifest_list()
+        .expect("list")
+        .expect("some");
+    let latest_delta_bytes_100 = std::fs::metadata(
+        &manifest_list
+            .manifests
+            .last()
+            .expect("delta ref")
+            .manifest_path,
+    )
+    .expect("delta stat")
+    .len();
+    let commit_100_total_bytes = meta_bytes_100 + manifest_list_bytes_100 + latest_delta_bytes_100;
+
+    // Compare against what a full pretty-printed cumulative manifest + metadata rewrite would cost.
+    let resolved = meta
+        .load_current_manifest()
+        .expect("resolved")
+        .expect("some");
+    assert_eq!(resolved.data_files.len(), 400);
+    let cumulative_manifest = SnapshotManifest {
+        format_version: ICEBERG_FORMAT_VERSION,
+        snapshot_id: resolved.snapshot_id,
+        sequence_number: resolved.sequence_number,
+        schema_id: resolved.schema_id,
+        data_files: resolved.data_files,
+        manifests: Vec::new(),
+    };
+    let cumulative_manifest_bytes = u64::try_from(
+        serde_json::to_vec_pretty(&cumulative_manifest)
+            .expect("pretty cumulative")
+            .len(),
+    )
+    .expect("u64");
+    let pretty_meta_bytes =
+        u64::try_from(serde_json::to_vec_pretty(&meta).expect("pretty meta").len()).expect("u64");
+    let full_cumulative_rewrite_bytes = cumulative_manifest_bytes + pretty_meta_bytes;
+
+    assert!(
+        commit_100_total_bytes < full_cumulative_rewrite_bytes / 4,
+        "commit 100 bytes ({commit_100_total_bytes}B) must be dramatically smaller than a full cumulative rewrite ({full_cumulative_rewrite_bytes}B)"
+    );
+}
+
+#[tokio::test]
+async fn cas_conflict_cleans_up_delta_manifest_manifest_list_and_metadata_json() {
+    let oracle = load_p0_synthetic_patients().expect("oracle");
+    let warehouse = TempWarehouse::new("cas-cleanup-3files");
+    let catalog = Arc::new(InMemorySqlCatalog::new("unbak_lake").expect("catalog"));
+
+    let sink_a = IcebergSink::new(
+        IcebergConfig::new(warehouse.path(), "dbo"),
+        Arc::clone(&catalog) as Arc<dyn LakeCatalog>,
+    )
+    .expect("sink a");
+    let sink_b = IcebergSink::new(
+        IcebergConfig::new(warehouse.path(), "dbo"),
+        Arc::clone(&catalog) as Arc<dyn LakeCatalog>,
+    )
+    .expect("sink b");
+
+    let budget = Arc::new(ByteBudget::new(16 * 1024 * 1024).expect("budget"));
+    let ctx_a = Ctx::new(
+        RunId::new("cas-win"),
+        Arc::clone(&budget),
+        CancellationToken::new(),
+    );
+    let ctx_b = Ctx::new(
+        RunId::new("cas-lose"),
+        Arc::clone(&budget),
+        CancellationToken::new(),
+    );
+    let target = make_target_schema(&oracle);
+
+    // Both prepare against the same v0 metadata location.
+    let handle_a = sink_a
+        .prepare(&ctx_a, &target, WriteMode::Raw)
+        .await
+        .expect("prepare a");
+    let handle_b = sink_b
+        .prepare(&ctx_b, &target, WriteMode::Raw)
+        .await
+        .expect("prepare b");
+
+    let part_a = make_partition(&oracle, 0, 0, 25);
+    let part_b = make_partition(&oracle, 1, 25, 50);
+    let write_a = sink_a
+        .write(
+            &ctx_a,
+            &handle_a,
+            &part_a,
+            batches_stream(vec![oracle.batch().slice(0, 25)]),
+        )
+        .await
+        .expect("write a");
+    let write_b = sink_b
+        .write(
+            &ctx_b,
+            &handle_b,
+            &part_b,
+            batches_stream(vec![oracle.batch().slice(25, 25)]),
+        )
+        .await
+        .expect("write b");
+
+    // Coordinator A commits first and wins CAS.
+    sink_a
+        .commit(&ctx_a, handle_a, vec![write_a])
+        .await
+        .expect("winner commit");
+
+    // Coordinator B commits against stale v0 and loses CAS.
+    let loser_err = sink_b
+        .commit(&ctx_b, handle_b, vec![write_b])
+        .await
+        .expect_err("loser commit must fail CAS");
+    assert_eq!(loser_err.kind(), ErrorKind::Transient);
+
+    // Inspect `<table_location>/metadata/`: only v0 metadata + winner's 3 files (v1 metadata,
+    // snap manifest list, delta manifest) should exist — ZERO orphaned files from the loser!
+    let metadata_dir = sink_a
+        .table_location("dbo", "p0_synthetic_patients")
+        .expect("loc")
+        .join("metadata");
+    let mut meta_files: Vec<String> = std::fs::read_dir(&metadata_dir)
+        .expect("read metadata dir")
+        .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+        .collect();
+    meta_files.sort();
+
+    let v0_count = meta_files
+        .iter()
+        .filter(|f| f.starts_with("v0-") && f.ends_with(".metadata.json"))
+        .count();
+    let v1_count = meta_files
+        .iter()
+        .filter(|f| f.starts_with("v1-") && f.ends_with(".metadata.json"))
+        .count();
+    let snap_count = meta_files
+        .iter()
+        .filter(|f| f.starts_with("snap-") && f.ends_with(".manifest.json"))
+        .count();
+    let delta_count = meta_files
+        .iter()
+        .filter(|f| f.starts_with("manifest-") && f.ends_with(".json"))
+        .count();
+
+    assert_eq!(v0_count, 1, "expected 1 v0 metadata file: {meta_files:?}");
+    assert_eq!(
+        v1_count, 1,
+        "expected only winner's v1 metadata file (loser cleaned up): {meta_files:?}"
+    );
+    assert_eq!(
+        snap_count, 1,
+        "expected only winner's manifest list (loser cleaned up): {meta_files:?}"
+    );
+    assert_eq!(
+        delta_count, 1,
+        "expected only winner's delta manifest (loser cleaned up): {meta_files:?}"
+    );
+    assert_eq!(
+        meta_files.len(),
+        4,
+        "no temp or orphaned files: {meta_files:?}"
+    );
+}
+
+#[tokio::test]
+async fn idempotent_overwrite_and_legacy_manifest_upgrade_preserve_exact_totals() {
+    let oracle = load_p0_synthetic_patients().expect("oracle");
+    let warehouse = TempWarehouse::new("overwrite-and-legacy");
+    let catalog = Arc::new(InMemorySqlCatalog::new("unbak_lake").expect("catalog"));
+    let sink = IcebergSink::new(
+        IcebergConfig::new(warehouse.path(), "dbo"),
+        Arc::clone(&catalog) as Arc<dyn LakeCatalog>,
+    )
+    .expect("sink");
+    let target = make_target_schema(&oracle);
+    let budget = Arc::new(ByteBudget::new(16 * 1024 * 1024).expect("budget"));
+
+    // Commit 1 with run_id = "same-run", partition 0 (rows 0..20).
+    let ctx1 = Ctx::new(
+        RunId::new("same-run"),
+        Arc::clone(&budget),
+        CancellationToken::new(),
+    );
+    let h1 = sink
+        .prepare(&ctx1, &target, WriteMode::Raw)
+        .await
+        .expect("prepare 1");
+    let p0 = make_partition(&oracle, 0, 0, 20);
+    let w0 = sink
+        .write(
+            &ctx1,
+            &h1,
+            &p0,
+            batches_stream(vec![oracle.batch().slice(0, 20)]),
+        )
+        .await
+        .expect("write 1");
+    sink.commit(&ctx1, h1, vec![w0]).await.expect("commit 1");
+
+    // Commit 2 with the SAME run_id = "same-run", overwriting partition 0's exact file path
+    // AND adding partition 1 (rows 20..50).
+    let ctx2 = Ctx::new(
+        RunId::new("same-run"),
+        Arc::clone(&budget),
+        CancellationToken::new(),
+    );
+    let h2 = sink
+        .prepare(&ctx2, &target, WriteMode::Raw)
+        .await
+        .expect("prepare 2");
+    let p1 = make_partition(&oracle, 1, 20, 50);
+    let w0_retry = sink
+        .write(
+            &ctx2,
+            &h2,
+            &p0,
+            batches_stream(vec![oracle.batch().slice(0, 20)]),
+        )
+        .await
+        .expect("write 2a");
+    let w1 = sink
+        .write(
+            &ctx2,
+            &h2,
+            &p1,
+            batches_stream(vec![oracle.batch().slice(20, 30)]),
+        )
+        .await
+        .expect("write 2b");
+    sink.commit(&ctx2, h2, vec![w0_retry, w1])
+        .await
+        .expect("commit 2");
+
+    let entry = catalog
+        .load_table("dbo", "p0_synthetic_patients")
+        .await
+        .expect("load")
+        .expect("exists");
+    let meta = TableMetadataV2::load_from_file(Path::new(&entry.metadata_location)).expect("meta");
+    let snap = meta.current_snapshot().expect("snap 2");
+    assert_eq!(
+        snap.summary.get("total-data-files").map(String::as_str),
+        Some("2"),
+        "overwritten path must be deduplicated in total-data-files"
+    );
+    assert_eq!(
+        snap.summary.get("total-records").map(String::as_str),
+        Some("50"),
+        "overwritten path must not double-count rows"
+    );
+    let manifest = meta
+        .load_current_manifest()
+        .expect("manifest")
+        .expect("some");
+    assert_eq!(manifest.data_files.len(), 2);
 }

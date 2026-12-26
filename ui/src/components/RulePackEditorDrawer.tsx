@@ -11,7 +11,7 @@ import {
 import { QueryClientContext } from '@tanstack/react-query';
 import { AlertTriangle, Plus, RefreshCw, Sparkles, Trash2, X } from 'lucide-react';
 import { errorMessage } from '../api/client';
-import { useCreateTransformPreset, useTransformPresets } from '../api/hooks';
+import { useCreateTransformPreset, useKeys, useTransformPresets } from '../api/hooks';
 import type {
   ClassificationLabel,
   ClassificationRulePackRecord,
@@ -19,12 +19,21 @@ import type {
   ColumnRule,
   ColumnTypeClass,
   CreateTransformPresetRequest,
+  SecretRef,
+  TransformParams,
   TransformPresetRecord,
 } from '../api/types';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useOptionalSession } from '../context/SessionContext';
 import { formatClassificationLabel, formatColumnAction } from '../lib/presentation';
-import { actionSupportsKeyName, formatTransformParamsForDiff } from '../lib/transformParams';
+import {
+  actionSupportsKeyName,
+  formatTransformParamsForDiff,
+  LEAF_COLUMN_ACTIONS,
+  sanitizeTransformParamsForAction,
+  seedTransformParamsForAction,
+  validateRustRegexPattern,
+} from '../lib/transformParams';
 import { useDismissFocusRestore, useListRemovalFocus } from '../lib/useDismissFocusRestore';
 import {
   ActionButton,
@@ -37,6 +46,8 @@ import {
   TextInput,
   focusFieldById,
 } from './FormControls';
+import { KeyReferenceField, LeafTransformParamsEditor } from './LeafTransformParamsEditor';
+import type { PickerQueryStatus } from './PickerQueryState';
 import { SlideOverDrawer } from './SlideOverDrawer';
 import { TransformPresetOptions } from './TransformPresetOptions';
 
@@ -59,20 +70,11 @@ const COLUMN_TYPE_CLASSES: readonly ColumnTypeClass[] = [
   'any',
 ];
 
-const QUICK_CREATE_ACTIONS: readonly ColumnAction[] = [
-  'tokenize',
-  'fake',
-  'date_shift',
-  'generalize',
-  'redact',
-  'null',
-  'drop',
-];
-
 interface QuickCreatePresetDraft {
   name: string;
   action: ColumnAction;
   key_name: string;
+  transform_params: TransformParams | null;
   nameError: string | null;
   submitError: string | null;
 }
@@ -82,9 +84,14 @@ function emptyQuickCreateDraft(): QuickCreatePresetDraft {
     name: '',
     action: 'tokenize',
     key_name: '',
+    transform_params: seedTransformParamsForAction('tokenize', null),
     nameError: null,
     submitError: null,
   };
+}
+
+function actionHasLeafParams(action: ColumnAction): boolean {
+  return action !== 'keep' && action !== 'drop' && action !== 'null';
 }
 
 interface RuleDraft {
@@ -194,32 +201,6 @@ function serializeDraftSnapshot(
   });
 }
 
-function extractRegexErrorReason(err: unknown): string | null {
-  if (!(err instanceof Error) || !err.message) return null;
-  const separatorIdx = err.message.lastIndexOf(': ');
-  const raw = (separatorIdx >= 0 ? err.message.slice(separatorIdx + 2) : err.message)
-    .trim()
-    .replace(/\.$/, '');
-  if (!raw) return null;
-  const lower = raw.toLowerCase();
-  if (lower.includes('unterminated group')) return 'missing closing parenthesis';
-  if (lower.includes('unterminated character class')) return 'unclosed bracket';
-  if (lower.includes("unmatched ')'")) return 'unmatched closing parenthesis';
-  return raw.charAt(0).toLowerCase() + raw.slice(1);
-}
-
-function validateRegexPattern(pattern: string): string | null {
-  try {
-    new RegExp(pattern);
-    return null;
-  } catch (err: unknown) {
-    const reason = extractRegexErrorReason(err);
-    return reason
-      ? `Invalid regular expression: ${reason}.`
-      : 'Invalid regular expression. Check for unclosed brackets or parentheses.';
-  }
-}
-
 export function RulePackEditorDrawer({
   open,
   mode,
@@ -272,6 +253,8 @@ export function RulePackEditorDrawer({
       presetsError={null}
       presetsFetching={false}
       creatingPreset={false}
+      tokenizationKeys={[]}
+      canReadKeys={false}
     />
   );
 }
@@ -279,8 +262,35 @@ export function RulePackEditorDrawer({
 function RulePackEditorDrawerWithPresets(props: Omit<RulePackEditorDrawerProps, 'open'>) {
   const session = useOptionalSession();
   const canCreatePreset = session ? session.hasPermission('policies:author') : true;
+  const canReadKeys = session ? session.hasPermission('keys:read') : false;
   const presetsQuery = useTransformPresets(true);
+  const keysQuery = useKeys(canReadKeys);
   const createPresetMutation = useCreateTransformPreset();
+
+  const {
+    isLoading: keysLoading,
+    error: keysError,
+    isFetching: keysFetching,
+    refetch: refetchKeys,
+  } = keysQuery;
+
+  const keysQueryStatus = useMemo<PickerQueryStatus | undefined>(
+    () =>
+      canReadKeys
+        ? {
+            isLoading: keysLoading,
+            error: keysError,
+            isFetching: keysFetching,
+            onRetry: () => void refetchKeys(),
+          }
+        : undefined,
+    [canReadKeys, keysLoading, keysError, keysFetching, refetchKeys],
+  );
+
+  const tokenizationKeys = useMemo(
+    () => (keysQuery.data ?? []).filter((k) => k.purpose === 'tokenization'),
+    [keysQuery.data],
+  );
 
   return (
     <RulePackEditorDrawerContent
@@ -300,6 +310,9 @@ function RulePackEditorDrawerWithPresets(props: Omit<RulePackEditorDrawerProps, 
       onCreatePreset={
         canCreatePreset ? (body) => createPresetMutation.mutateAsync(body) : undefined
       }
+      tokenizationKeys={tokenizationKeys}
+      canReadKeys={canReadKeys}
+      keysQueryStatus={keysQueryStatus}
     />
   );
 }
@@ -312,6 +325,9 @@ interface RulePackEditorDrawerContentProps extends Omit<RulePackEditorDrawerProp
   onRetryPresets?: () => void;
   creatingPreset: boolean;
   onCreatePreset?: (body: CreateTransformPresetRequest) => Promise<TransformPresetRecord>;
+  tokenizationKeys: readonly SecretRef[];
+  canReadKeys: boolean;
+  keysQueryStatus?: PickerQueryStatus;
 }
 
 function RulePackEditorDrawerContent({
@@ -332,6 +348,9 @@ function RulePackEditorDrawerContent({
   onRetryPresets,
   creatingPreset,
   onCreatePreset,
+  tokenizationKeys,
+  canReadKeys,
+  keysQueryStatus,
 }: RulePackEditorDrawerContentProps) {
   const titleId = useId();
   const baseId = useId();
@@ -344,6 +363,7 @@ function RulePackEditorDrawerContent({
   const shouldRestoreCancelFocusRef = useRef(false);
   const quickCreateToggleRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
   const presetSelectRefs = useRef<Map<string, HTMLSelectElement>>(new Map());
+  const quickCreateFlushParamsRef = useRef<(() => TransformParams | null) | null>(null);
   const pendingQuickCreateFocusRef = useRef<{
     ruleKey: string;
     target: 'toggle' | 'select';
@@ -528,7 +548,7 @@ function RulePackEditorDrawerContent({
   const handlePatternBlur = (rule: RuleDraft, fieldId: string) => {
     const trimmed = rule.name_pattern.trim();
     if (!trimmed) return;
-    const regexError = validateRegexPattern(trimmed);
+    const regexError = validateRustRegexPattern(trimmed);
     if (regexError) {
       setFieldError(fieldId, regexError);
     } else {
@@ -613,7 +633,14 @@ function RulePackEditorDrawerContent({
       focusFieldById(`${baseId}-${ruleKey}-quick-preset-name`);
       return;
     }
-    const keyName = actionSupportsKeyName(quickCreateDraft.action)
+    const flushedParams = quickCreateFlushParamsRef.current
+      ? quickCreateFlushParamsRef.current()
+      : quickCreateDraft.transform_params;
+    const sanitizedParams = sanitizeTransformParamsForAction(
+      quickCreateDraft.action,
+      flushedParams,
+    );
+    const keyName = actionSupportsKeyName(quickCreateDraft.action, sanitizedParams)
       ? quickCreateDraft.key_name.trim() || null
       : null;
     setQuickCreateDraft((prev) => ({ ...prev, nameError: null, submitError: null }));
@@ -623,7 +650,7 @@ function RulePackEditorDrawerContent({
         description: '',
         action: quickCreateDraft.action,
         key_name: keyName,
-        transform_params: null,
+        transform_params: sanitizedParams,
       });
       setLocalCreatedPresets((prev) => [...prev, created]);
       updateRule(ruleKey, { recommended_preset_id: created.id }, `${baseId}-${ruleKey}-preset`);
@@ -722,7 +749,7 @@ function RulePackEditorDrawerContent({
         );
         ruleValid = false;
       } else {
-        const regexError = validateRegexPattern(pattern);
+        const regexError = validateRustRegexPattern(pattern);
         if (regexError) {
           recordFieldError(`${rulePrefix}-pattern`, `${ruleRef}: ${regexError}`);
           ruleValid = false;
@@ -1125,6 +1152,8 @@ function RulePackEditorDrawerContent({
                   id={`${rulePrefix}-pattern`}
                   label="Regex Pattern"
                   labelClassName="block text-xs font-semibold text-slate-700"
+                  hint="Uses Rust regex syntax (case-insensitive by default). Lookarounds and backreferences are not supported."
+                  hintClassName="text-slate-600"
                   error={fieldErrors[`${rulePrefix}-pattern`]}
                   errorLive="polite"
                 >
@@ -1367,71 +1396,118 @@ function RulePackEditorDrawerContent({
                             )}
                           </FormField>
 
-                          <div
-                            className={`grid gap-2 ${
-                              actionSupportsKeyName(quickCreateDraft.action)
-                                ? 'grid-cols-2'
-                                : 'grid-cols-1'
-                            }`}
-                          >
-                            <div>
-                              <label
-                                htmlFor={`${rulePrefix}-quick-preset-action`}
-                                className="block text-[11px] font-semibold text-slate-700"
-                              >
-                                Action
-                              </label>
-                              <Select
-                                id={`${rulePrefix}-quick-preset-action`}
-                                value={quickCreateDraft.action}
-                                onChange={(e) => {
-                                  const nextAction = e.target.value as ColumnAction;
-                                  setQuickCreateDraft((prev) => ({
-                                    ...prev,
-                                    action: nextAction,
-                                    key_name: actionSupportsKeyName(nextAction)
-                                      ? prev.key_name
-                                      : '',
-                                    submitError: null,
-                                  }));
-                                }}
-                                className="mt-1 w-full rounded-lg px-2.5 py-1.5 text-xs"
-                                disabled={creatingPreset}
-                              >
-                                {QUICK_CREATE_ACTIONS.map((action) => (
-                                  <option key={action} value={action}>
-                                    {formatColumnAction(action)}
-                                  </option>
-                                ))}
-                              </Select>
-                            </div>
-
-                            {actionSupportsKeyName(quickCreateDraft.action) && (
-                              <div>
-                                <label
-                                  htmlFor={`${rulePrefix}-quick-preset-key`}
-                                  className="block text-[11px] font-semibold text-slate-700"
+                          {(() => {
+                            const showKeyField = actionSupportsKeyName(
+                              quickCreateDraft.action,
+                              quickCreateDraft.transform_params,
+                            );
+                            const actionHintId = `${rulePrefix}-quick-preset-action-hint`;
+                            return (
+                              <>
+                                <div
+                                  className={`grid gap-2 ${
+                                    showKeyField ? 'grid-cols-2' : 'grid-cols-1'
+                                  }`}
                                 >
-                                  Tokenization Key
-                                </label>
-                                <TextInput
-                                  id={`${rulePrefix}-quick-preset-key`}
-                                  type="text"
-                                  value={quickCreateDraft.key_name}
-                                  onChange={(e) =>
-                                    setQuickCreateDraft((prev) => ({
-                                      ...prev,
-                                      key_name: e.target.value,
-                                      submitError: null,
-                                    }))
-                                  }
-                                  placeholder="patient-token-key"
-                                  className="mt-1 w-full rounded-lg px-2.5 py-1.5 font-mono text-xs"
-                                  disabled={creatingPreset}
-                                />
-                              </div>
-                            )}
-                          </div>
+                                  <div>
+                                    <label
+                                      htmlFor={`${rulePrefix}-quick-preset-action`}
+                                      className="block text-[11px] font-semibold text-slate-700"
+                                    >
+                                      Action
+                                    </label>
+                                    <Select
+                                      id={`${rulePrefix}-quick-preset-action`}
+                                      aria-describedby={actionHintId}
+                                      value={quickCreateDraft.action}
+                                      onChange={(e) => {
+                                        const nextAction = e.target.value as ColumnAction;
+                                        setQuickCreateDraft((prev) => {
+                                          const nextParams = seedTransformParamsForAction(
+                                            nextAction,
+                                            prev.transform_params,
+                                          );
+                                          return {
+                                            ...prev,
+                                            action: nextAction,
+                                            transform_params: nextParams,
+                                            key_name: actionSupportsKeyName(nextAction, nextParams)
+                                              ? prev.key_name
+                                              : '',
+                                            submitError: null,
+                                          };
+                                        });
+                                      }}
+                                      className="mt-1 w-full rounded-lg px-2.5 py-1.5 text-xs"
+                                      disabled={creatingPreset}
+                                    >
+                                      {LEAF_COLUMN_ACTIONS.map((action) => (
+                                        <option key={action} value={action}>
+                                          {formatColumnAction(action)}
+                                        </option>
+                                      ))}
+                                    </Select>
+                                    <p
+                                      id={actionHintId}
+                                      className="mt-1 text-[11px] leading-snug text-slate-600"
+                                    >
+                                      Composite JSON, XML, and regex actions are authored in Policy
+                                      Editor.
+                                    </p>
+                                  </div>
+
+                                  {showKeyField && (
+                                    <KeyReferenceField
+                                      id={`${rulePrefix}-quick-preset-key`}
+                                      label="Tokenization Key"
+                                      emptyOptionLabel="None (use policy default)"
+                                      placeholder="patient-token-key"
+                                      value={quickCreateDraft.key_name}
+                                      tokenizationKeys={tokenizationKeys}
+                                      canReadKeys={canReadKeys}
+                                      keysQueryStatus={keysQueryStatus}
+                                      editable={!creatingPreset}
+                                      compact
+                                      onChange={(nextKey) =>
+                                        setQuickCreateDraft((prev) => ({
+                                          ...prev,
+                                          key_name: nextKey ?? '',
+                                          submitError: null,
+                                        }))
+                                      }
+                                    />
+                                  )}
+                                </div>
+
+                                {actionHasLeafParams(quickCreateDraft.action) && (
+                                  <div className="border-t border-slate-200 pt-2.5 space-y-2">
+                                    <div className="text-[11px] font-semibold text-slate-700">
+                                      Transform parameters
+                                    </div>
+                                    <LeafTransformParamsEditor
+                                      action={quickCreateDraft.action}
+                                      params={quickCreateDraft.transform_params}
+                                      editable={!creatingPreset}
+                                      maxKeepLast={64}
+                                      draftSourceKey={`quick-create:${rule.key}:${quickCreateDraft.action}`}
+                                      compact
+                                      onChange={(nextParams) =>
+                                        setQuickCreateDraft((prev) => ({
+                                          ...prev,
+                                          transform_params: nextParams,
+                                          key_name: actionSupportsKeyName(prev.action, nextParams)
+                                            ? prev.key_name
+                                            : '',
+                                          submitError: null,
+                                        }))
+                                      }
+                                      flushRef={quickCreateFlushParamsRef}
+                                    />
+                                  </div>
+                                )}
+                              </>
+                            );
+                          })()}
 
                           <div className="flex items-center justify-end gap-2 pt-0.5">
                             <OutlinedButton

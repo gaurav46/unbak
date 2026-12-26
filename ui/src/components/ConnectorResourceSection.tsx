@@ -649,7 +649,9 @@ export function ConnectorResourceSection<
           onRetry={onRetry}
           isRetrying={isFetching}
           loadingLabel={loadingLabel}
-          loadingClassName="px-5 py-6"
+          loadingVariant="list"
+          loadingCount={3}
+          loadingClassName="p-4 sm:p-5"
           errorTitle={errorTitle}
           errorClassName="p-5"
           empty={

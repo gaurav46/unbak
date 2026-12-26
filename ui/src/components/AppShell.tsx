@@ -31,6 +31,7 @@ import {
 } from 'react';
 import { useSchemaChanges, useSystemStatus } from '../api/hooks';
 import { CountBadge } from './CountBadge';
+import { DialogErrorBoundary } from './DialogErrorBoundary';
 import { RealtimeHeaderControls, RealtimeToastStack } from './RealtimeNotifications';
 import { ThemeSwitcher } from './ThemeSwitcher';
 import { UserAvatar } from './UserAvatar';
@@ -135,7 +136,6 @@ export function AppShell({
   const unresolvedDriftCount = unresolvedDriftQuery.data?.length ?? 0;
   const systemStatusQuery = useSystemStatus();
   const isEphemeralStorage = systemStatusQuery.data?.ephemeral === true;
-  const ignoredDatabaseUrl = systemStatusQuery.data?.ignored_database_url === true;
   const activeWorkersCount = systemStatusQuery.data?.active_workers_count ?? 0;
   const workerFleetStatus = systemStatusQuery.data?.fleet_status ?? 'offline';
   const hasSystemStatus = systemStatusQuery.data !== undefined;
@@ -472,11 +472,7 @@ export function AppShell({
               <div
                 data-testid="rail-storage-mode-indicator"
                 className="flex flex-col items-center gap-1 text-center text-[10px] font-medium leading-tight text-amber-700"
-                title={
-                  ignoredDatabaseUrl
-                    ? 'Ephemeral in-memory storage active: state resets on restart and DATABASE_URL is ignored'
-                    : 'Ephemeral in-memory storage active: state resets when unbak-server restarts'
-                }
+                title="Temporary storage mode: connections, policies, and keys clear when the server restarts."
               >
                 <Database className="h-3.5 w-3.5 text-amber-600" aria-hidden="true" />
                 In-memory
@@ -574,8 +570,26 @@ export function AppShell({
                         aria-label="Account menu"
                         tabIndex={-1}
                         onKeyDown={handleDesktopMenuKeyDown}
-                        className="absolute right-0 top-full mt-2 z-40 w-56 rounded-xl border border-outline bg-white shadow-lg p-1.5 space-y-0.5 focus-ring-visible"
+                        className="absolute right-0 top-full mt-2 z-40 w-60 rounded-xl border border-outline bg-white shadow-lg p-1.5 space-y-0.5 focus-ring-visible"
                       >
+                        <div
+                          role="presentation"
+                          className="border-b border-slate-200 px-2.5 py-2 mb-1 space-y-1.5"
+                        >
+                          <p className="text-xs font-semibold text-on-surface truncate">
+                            {user.username}
+                          </p>
+                          <ul aria-label="Roles" className="flex flex-wrap items-center gap-1">
+                            {user.roles.map((role) => (
+                              <li
+                                key={role}
+                                className="rounded-lg border border-outline-variant px-2 py-0.5 text-[11px] font-medium text-on-surface-variant"
+                              >
+                                {formatRoleLabel(role)}
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
                         <a
                           href={accountHref}
                           role="menuitem"
@@ -629,16 +643,6 @@ export function AppShell({
                       </div>
                     )}
                   </div>
-                  <ul aria-label="Roles" className="flex flex-wrap items-center gap-1">
-                    {user.roles.map((role) => (
-                      <li
-                        key={role}
-                        className="rounded-lg border border-outline-variant px-2 py-0.5 text-xs font-medium text-on-surface-variant"
-                      >
-                        {formatRoleLabel(role)}
-                      </li>
-                    ))}
-                  </ul>
                 </div>
 
                 <button
@@ -754,13 +758,8 @@ export function AppShell({
               <div className="flex items-center gap-2.5 min-w-0">
                 <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600" aria-hidden="true" />
                 <p className="leading-snug">
-                  <strong className="font-semibold text-amber-950 mr-1.5">
-                    Ephemeral in-memory storage active
-                  </strong>
-                  Connections, sinks, keys, roles, and policies reset when unbak-server restarts.
-                  {ignoredDatabaseUrl
-                    ? ' DATABASE_URL is configured and ignored in this build.'
-                    : ''}
+                  <strong className="font-semibold text-amber-950">Temporary storage mode:</strong>{' '}
+                  connections, policies, and keys clear when the server restarts.
                 </p>
               </div>
               <button
@@ -803,36 +802,57 @@ export function AppShell({
       </div>
 
       {changePasswordOpen && (
-        <Suspense fallback={null}>
-          <ChangePasswordDialog
-            open={true}
-            returnFocusRef={
-              changePasswordOrigin === 'mobile'
-                ? mobileMenuButtonRef
-                : changePasswordOrigin === 'desktop'
-                  ? desktopMenuButtonRef
-                  : undefined
-            }
-            onClose={() => {
-              setChangePasswordOpen(false);
-              setChangePasswordOrigin(null);
-            }}
-            onSuccess={({ revokedSessions, revokedApiTokens, revokeApiTokensRequested }) => {
-              const otherCount = Math.max(0, revokedSessions - 1);
-              const sessionSummary =
-                otherCount > 0
-                  ? `${otherCount} other active session${otherCount === 1 ? '' : 's'} signed out.`
-                  : 'Your current session remains active.';
-              const tokenSummary =
-                revokedApiTokens > 0
-                  ? `${revokedApiTokens} personal API token${revokedApiTokens === 1 ? '' : 's'} revoked.`
-                  : revokeApiTokensRequested
-                    ? 'No active personal API tokens were revoked.'
-                    : 'Personal API tokens remain active.';
-              setPasswordNotice(`Password updated. ${sessionSummary} ${tokenSummary}`);
-            }}
-          />
-        </Suspense>
+        <DialogErrorBoundary
+          title="Unable to open Change Password"
+          chunkDescription="This dialog could not be loaded after a brief network interruption. Your current screen and session are still intact."
+          description="Something went wrong while opening this dialog. Your current screen and session are still intact."
+          dismissLabel="Close"
+          returnFocusRef={
+            changePasswordOrigin === 'mobile'
+              ? mobileMenuButtonRef
+              : changePasswordOrigin === 'desktop'
+                ? desktopMenuButtonRef
+                : undefined
+          }
+          onReset={() => {
+            ChangePasswordDialog.reset();
+          }}
+          onDismiss={() => {
+            setChangePasswordOpen(false);
+            setChangePasswordOrigin(null);
+          }}
+        >
+          <Suspense fallback={null}>
+            <ChangePasswordDialog
+              open={true}
+              returnFocusRef={
+                changePasswordOrigin === 'mobile'
+                  ? mobileMenuButtonRef
+                  : changePasswordOrigin === 'desktop'
+                    ? desktopMenuButtonRef
+                    : undefined
+              }
+              onClose={() => {
+                setChangePasswordOpen(false);
+                setChangePasswordOrigin(null);
+              }}
+              onSuccess={({ revokedSessions, revokedApiTokens, revokeApiTokensRequested }) => {
+                const otherCount = Math.max(0, revokedSessions - 1);
+                const sessionSummary =
+                  otherCount > 0
+                    ? `${otherCount} other active session${otherCount === 1 ? '' : 's'} signed out.`
+                    : 'Your current session remains active.';
+                const tokenSummary =
+                  revokedApiTokens > 0
+                    ? `${revokedApiTokens} personal API token${revokedApiTokens === 1 ? '' : 's'} revoked.`
+                    : revokeApiTokensRequested
+                      ? 'No active personal API tokens were revoked.'
+                      : 'Personal API tokens remain active.';
+                setPasswordNotice(`Password updated. ${sessionSummary} ${tokenSummary}`);
+              }}
+            />
+          </Suspense>
+        </DialogErrorBoundary>
       )}
 
       <RealtimeToastStack onNavigate={handleRouteNavigate} />

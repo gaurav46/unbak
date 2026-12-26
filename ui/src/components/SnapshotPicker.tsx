@@ -19,7 +19,6 @@ interface SnapshotPickerProps {
   idPrefix: string;
   value: SnapshotSelection;
   onChange: (next: SnapshotSelection, options?: SnapshotChangeOptions) => void;
-  enabled?: boolean;
 }
 
 /**
@@ -28,9 +27,9 @@ interface SnapshotPickerProps {
  * snapshot-only deep links via `GET /api/snapshots/{id}/catalog`, and recovers stale connection
  * IDs cleanly.
  */
-export function SnapshotPicker({ idPrefix, value, onChange, enabled = true }: SnapshotPickerProps) {
+export function SnapshotPicker({ idPrefix, value, onChange }: SnapshotPickerProps) {
   const session = useOptionalSession();
-  const canReadCatalog = enabled && (session ? session.hasPermission('catalog:read') : true);
+  const canReadCatalog = session ? session.hasPermission('catalog:read') : true;
   const connectionsQuery = useConnections({ enabled: canReadCatalog });
   const connections = useMemo(() => connectionsQuery.data ?? [], [connectionsQuery.data]);
   const hasLoadedConnections = connectionsQuery.isSuccess;

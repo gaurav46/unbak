@@ -1284,4 +1284,261 @@ describe('PipelineSyncStatusPanel', () => {
     const remountedStatusRegion = screen.getByTestId(`pipeline-timeline-status-${PIPELINE_ID}`);
     expect(remountedStatusRegion).toBeEmptyDOMElement();
   });
+
+  it('sends exactly one timeline request with a fresh from timestamp on manual refresh across all timeframes', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const baseMs = Date.parse('2026-12-26T12:00:00.000Z');
+    vi.setSystemTime(baseMs);
+
+    const requests: { from: string | null }[] = [];
+    const sampleItem: PipelineTimelineResponse['items'][number] = {
+      id: 'audit:10',
+      category: 'run',
+      action: 'run.committed',
+      occurred_at: '2026-12-26T11:30:00Z',
+      actor_display: 'riley.operator',
+      actor_role: 'operator',
+      summary: 'Run committed cleanly',
+      run_id: RUN_ID,
+      schema_change_id: null,
+      metadata: {},
+    };
+
+    server.use(
+      http.get(`${API_BASE}/pipelines/${PIPELINE_ID}/sync-summary`, () =>
+        HttpResponse.json(PARTIAL_SYNC_SUMMARY),
+      ),
+      http.get(`${API_BASE}/pipelines/${PIPELINE_ID}/timeline`, ({ request }) => {
+        const url = new URL(request.url);
+        requests.push({ from: url.searchParams.get('from') });
+        return HttpResponse.json({
+          pipeline_id: PIPELINE_ID,
+          items: [sampleItem],
+          total: 1,
+          limit: 25,
+          offset: 0,
+          has_more: false,
+        } satisfies PipelineTimelineResponse);
+      }),
+    );
+
+    renderPanel();
+    fireEvent.click(await screen.findByTestId(`pipeline-timeline-tab-${PIPELINE_ID}`));
+    expect(await screen.findByText('Run committed cleanly')).toBeInTheDocument();
+
+    const DAY_MS = 24 * 60 * 60 * 1000;
+    const timeframeSelect = screen.getByTestId(`pipeline-timeline-timeframe-${PIPELINE_ID}`);
+    const refreshBtn = screen.getByTestId(`pipeline-sync-summary-refresh-${PIPELINE_ID}`);
+
+    // Default Last 7d initial fetch
+    expect(requests).toHaveLength(1);
+    expect(requests[0]!.from).toBe(new Date(baseMs - 7 * DAY_MS).toISOString());
+
+    // Advance clock 5 minutes and manually refresh Last 7d -> exactly 1 new request with fresh `from`.
+    const refresh7dMs = baseMs + 5 * 60 * 1000;
+    vi.setSystemTime(refresh7dMs);
+    fireEvent.click(refreshBtn);
+    await waitFor(() => {
+      expect(requests).toHaveLength(2);
+    });
+    expect(requests[1]!.from).toBe(new Date(refresh7dMs - 7 * DAY_MS).toISOString());
+
+    // Switch to Last 24h, then advance clock and manually refresh -> exactly 1 new request with fresh `from`.
+    fireEvent.change(timeframeSelect, { target: { value: '24h' } });
+    await waitFor(() => {
+      expect(requests).toHaveLength(3);
+    });
+    expect(requests[2]!.from).toBe(new Date(refresh7dMs - DAY_MS).toISOString());
+
+    const refresh24hMs = refresh7dMs + 10 * 60 * 1000;
+    vi.setSystemTime(refresh24hMs);
+    fireEvent.click(refreshBtn);
+    await waitFor(() => {
+      expect(requests).toHaveLength(4);
+    });
+    expect(requests[3]!.from).toBe(new Date(refresh24hMs - DAY_MS).toISOString());
+
+    // Switch to Last 30d, then advance clock and manually refresh -> exactly 1 new request with fresh `from`.
+    fireEvent.change(timeframeSelect, { target: { value: '30d' } });
+    await waitFor(() => {
+      expect(requests).toHaveLength(5);
+    });
+    expect(requests[4]!.from).toBe(new Date(refresh24hMs - 30 * DAY_MS).toISOString());
+
+    const refresh30dMs = refresh24hMs + 15 * 60 * 1000;
+    vi.setSystemTime(refresh30dMs);
+    fireEvent.click(refreshBtn);
+    await waitFor(() => {
+      expect(requests).toHaveLength(6);
+    });
+    expect(requests[5]!.from).toBe(new Date(refresh30dMs - 30 * DAY_MS).toISOString());
+
+    // Switch to All time, then manually refresh -> exactly 1 new request with no `from` parameter.
+    fireEvent.change(timeframeSelect, { target: { value: 'all' } });
+    await waitFor(() => {
+      expect(requests).toHaveLength(7);
+    });
+    expect(requests[6]!.from).toBeNull();
+
+    fireEvent.click(refreshBtn);
+    await waitFor(() => {
+      expect(requests).toHaveLength(8);
+    });
+    expect(requests[7]!.from).toBeNull();
+  });
+
+  it('preserves cached timeline events, pagination, and status strip with a compact warning banner on refresh failure and recovers on Retry', async () => {
+    let fetchCount = 0;
+    const initialItem: PipelineTimelineResponse['items'][number] = {
+      id: 'audit:101',
+      category: 'run',
+      action: 'run.committed',
+      occurred_at: '2026-12-26T10:00:00Z',
+      actor_display: 'riley.operator',
+      actor_role: 'operator',
+      summary: 'Initial timeline run succeeded',
+      run_id: RUN_ID,
+      schema_change_id: null,
+      metadata: {},
+    };
+    const refreshedItem: PipelineTimelineResponse['items'][number] = {
+      ...initialItem,
+      id: 'audit:102',
+      summary: 'Refreshed timeline run succeeded',
+      run_id: RUN_ID_2,
+    };
+
+    server.use(
+      http.get(`${API_BASE}/pipelines/${PIPELINE_ID}/sync-summary`, () =>
+        HttpResponse.json(PARTIAL_SYNC_SUMMARY),
+      ),
+      http.get(`${API_BASE}/pipelines/${PIPELINE_ID}/timeline`, () => {
+        fetchCount += 1;
+        if (fetchCount === 2) {
+          return HttpResponse.json(
+            {
+              error: {
+                code: 'service_unavailable',
+                message: 'Timeline backend unavailable (503).',
+              },
+            },
+            { status: 503 },
+          );
+        }
+        const item = fetchCount === 1 ? initialItem : refreshedItem;
+        return HttpResponse.json({
+          pipeline_id: PIPELINE_ID,
+          items: [item],
+          total: 26,
+          limit: 25,
+          offset: 0,
+          has_more: true,
+        } satisfies PipelineTimelineResponse);
+      }),
+    );
+
+    renderPanel();
+    fireEvent.click(await screen.findByTestId(`pipeline-timeline-tab-${PIPELINE_ID}`));
+
+    // Initial load succeeds with event list, pagination, and status strip mounted.
+    expect(await screen.findByText('Initial timeline run succeeded')).toBeInTheDocument();
+    expect(screen.getByTestId(`pipeline-timeline-pagination-${PIPELINE_ID}`)).toBeInTheDocument();
+    const statusStrip = screen.getByTestId(`pipeline-sync-summary-status-${PIPELINE_ID}`);
+    expect(statusStrip).toBeInTheDocument();
+    expect(fetchCount).toBe(1);
+
+    // Manual refresh fails -> compact warning banner appears while cached events, pagination, and status strip stay mounted.
+    const refreshBtn = screen.getByTestId(`pipeline-sync-summary-refresh-${PIPELINE_ID}`);
+    fireEvent.click(refreshBtn);
+
+    const warningBanner = await screen.findByTestId(
+      `pipeline-timeline-refresh-error-${PIPELINE_ID}`,
+    );
+    expect(warningBanner).toHaveAttribute('role', 'alert');
+    expect(
+      within(warningBanner).getByText('Unable to refresh timeline. Showing last known events.'),
+    ).toBeInTheDocument();
+    expect(
+      within(warningBanner).getByText('Timeline backend unavailable (503).'),
+    ).toBeInTheDocument();
+    expect(fetchCount).toBe(2);
+
+    // Full error banner is NOT shown; cached content and controls remain visible.
+    expect(screen.queryByTestId(`pipeline-timeline-error-${PIPELINE_ID}`)).not.toBeInTheDocument();
+    expect(screen.getByTestId(`pipeline-sync-summary-status-${PIPELINE_ID}`)).toBeInTheDocument();
+    expect(screen.getByTestId(`pipeline-sync-summary-refresh-${PIPELINE_ID}`)).toBeInTheDocument();
+    expect(screen.getByText('Initial timeline run succeeded')).toBeInTheDocument();
+    expect(screen.getByTestId(`pipeline-timeline-pagination-${PIPELINE_ID}`)).toBeInTheDocument();
+
+    // Verify warning banner is positioned between the filter toolbar and the event list.
+    const filterChip = screen.getByTestId(`pipeline-timeline-filter-all-${PIPELINE_ID}`);
+    const eventItem = screen.getByTestId('timeline-item-audit:101');
+    expect(
+      filterChip.compareDocumentPosition(warningBanner) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(
+      warningBanner.compareDocumentPosition(eventItem) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+
+    // Clicking Retry triggers a single refetch, clears the warning banner, and renders refreshed data.
+    fireEvent.click(within(warningBanner).getByRole('button', { name: /retry/i }));
+
+    await waitFor(() => {
+      expect(
+        screen.queryByTestId(`pipeline-timeline-refresh-error-${PIPELINE_ID}`),
+      ).not.toBeInTheDocument();
+    });
+    expect(await screen.findByText('Refreshed timeline run succeeded')).toBeInTheDocument();
+    expect(fetchCount).toBe(3);
+  });
+
+  it('hides the header status strip on uncached initial timeline load failure and restores it on Retry', async () => {
+    let shouldFail = true;
+    server.use(
+      http.get(`${API_BASE}/pipelines/${PIPELINE_ID}/sync-summary`, () =>
+        HttpResponse.json(PARTIAL_SYNC_SUMMARY),
+      ),
+      http.get(`${API_BASE}/pipelines/${PIPELINE_ID}/timeline`, () => {
+        if (shouldFail) {
+          return HttpResponse.json(
+            {
+              error: {
+                code: 'service_unavailable',
+                message: 'Initial timeline load failed.',
+              },
+            },
+            { status: 503 },
+          );
+        }
+        return HttpResponse.json({
+          pipeline_id: PIPELINE_ID,
+          items: [],
+          total: 0,
+          limit: 25,
+          offset: 0,
+          has_more: false,
+        } satisfies PipelineTimelineResponse);
+      }),
+    );
+
+    renderPanel();
+    fireEvent.click(await screen.findByTestId(`pipeline-timeline-tab-${PIPELINE_ID}`));
+
+    const errorBanner = await screen.findByTestId(`pipeline-timeline-error-${PIPELINE_ID}`);
+    expect(within(errorBanner).getByText('Unable to load pipeline timeline.')).toBeInTheDocument();
+    expect(
+      screen.queryByTestId(`pipeline-sync-summary-status-${PIPELINE_ID}`),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByTestId(`pipeline-timeline-refresh-error-${PIPELINE_ID}`),
+    ).not.toBeInTheDocument();
+
+    shouldFail = false;
+    fireEvent.click(within(errorBanner).getByRole('button', { name: /retry/i }));
+
+    expect(
+      await screen.findByTestId(`pipeline-sync-summary-status-${PIPELINE_ID}`),
+    ).toBeInTheDocument();
+    expect(screen.getByTestId(`pipeline-timeline-empty-${PIPELINE_ID}`)).toBeInTheDocument();
+  });
 });

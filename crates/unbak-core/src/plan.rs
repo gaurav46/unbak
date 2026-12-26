@@ -1,6 +1,6 @@
 //! Deny-by-default selections, projections, read plans, and deterministic partition identity.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 
 use sha2::{Digest, Sha256};
@@ -87,12 +87,15 @@ impl Projection {
     /// # Errors
     /// Returns [`Error::UnknownColumn`] if any projected column is missing from `table`.
     pub fn resolve(&self, table: &TableMeta) -> Result<Self> {
+        let mut col_index: HashMap<&str, usize> = HashMap::with_capacity(table.columns.len());
+        for (idx, col) in table.columns.iter().enumerate() {
+            col_index.entry(col.name.as_str()).or_insert(idx);
+        }
+
         let mut indices = Vec::with_capacity(self.columns.len());
         for col_name in &self.columns {
-            let pos = table
-                .columns
-                .iter()
-                .position(|c| c.name == *col_name)
+            let &pos = col_index
+                .get(col_name.as_str())
                 .ok_or_else(|| Error::UnknownColumn {
                     table: table.id.to_string(),
                     column: col_name.clone(),
@@ -558,6 +561,72 @@ mod tests {
             .resolve(&table)
             .expect_err("unknown col must fail");
         assert!(matches!(err, Error::UnknownColumn { .. }));
+    }
+
+    #[test]
+    fn projection_resolve_preserves_order_and_first_match_for_duplicate_columns() {
+        let make_col = |name: &str, ordinal: u32, logical_type| crate::catalog::ColumnMeta {
+            name: name.to_owned(),
+            ordinal,
+            native_type: unbak_types::NativeType::new("int"),
+            logical_type,
+            nullable: false,
+            is_primary_key: ordinal == 0,
+        };
+        let table = TableMeta {
+            id: TableId::new("dbo", "clinical"),
+            columns: vec![
+                make_col("id", 0, unbak_types::LogicalType::Int64),
+                make_col("dup", 1, unbak_types::LogicalType::Int32),
+                make_col("code", 2, unbak_types::LogicalType::Utf8),
+                make_col("dup", 3, unbak_types::LogicalType::Int64),
+            ],
+            primary_key: vec!["id".to_owned()],
+            foreign_keys: vec![],
+            estimated_rows: None,
+            estimated_bytes: None,
+        };
+
+        let proj = Projection::new(vec!["code".to_owned(), "dup".to_owned(), "id".to_owned()])
+            .expect("proj");
+        let resolved = proj.resolve(&table).expect("resolve");
+        assert_eq!(resolved.columns(), &["code", "dup", "id"]);
+        // Duplicate column `dup` must resolve to its first occurrence (index 1, not 3).
+        assert_eq!(resolved.indices(), Some(&[2, 1, 0][..]));
+    }
+
+    #[test]
+    fn projection_resolve_reports_first_missing_column_in_projection_order() {
+        let table = TableMeta {
+            id: TableId::new("dbo", "clinical"),
+            columns: vec![crate::catalog::ColumnMeta {
+                name: "id".to_owned(),
+                ordinal: 0,
+                native_type: unbak_types::NativeType::new("bigint"),
+                logical_type: unbak_types::LogicalType::Int64,
+                nullable: false,
+                is_primary_key: true,
+            }],
+            primary_key: vec!["id".to_owned()],
+            foreign_keys: vec![],
+            estimated_rows: None,
+            estimated_bytes: None,
+        };
+
+        let proj = Projection::new(vec![
+            "id".to_owned(),
+            "missing_first".to_owned(),
+            "missing_second".to_owned(),
+        ])
+        .expect("proj");
+        let err = proj.resolve(&table).expect_err("must report unknown col");
+        assert!(matches!(
+            err,
+            Error::UnknownColumn {
+                ref table,
+                ref column,
+            } if table == "dbo.clinical" && column == "missing_first"
+        ));
     }
 
     #[test]

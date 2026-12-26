@@ -299,62 +299,24 @@ pub(crate) fn categorical_array_with_profile(
     rng: &mut CsprngStream,
     use_ref_domain: bool,
 ) -> Result<ArrayRef> {
-    if let Some(keys) = entity_keys {
-        let expected_len = row_indices.map_or(array.len(), <[usize]>::len);
-        if row_indices.is_none() && keys.len() != expected_len {
-            return Err(DeidError::LengthMismatch {
-                column: column.to_owned(),
-                expected: expected_len,
-                actual: keys.len(),
-            });
-        }
-    }
     let domain = if use_ref_domain {
         DOMAIN_CATEGORICAL_REF
     } else {
         DOMAIN_CATEGORICAL
     };
-    match array.data_type() {
-        DataType::Utf8 => {
-            let arr = downcast::<GenericStringArray<i32>>(array, column, "categorical")?;
-            let out = resample_string_array::<i32, _>(
-                column,
-                "categorical",
-                domain,
-                arr,
-                profile.total_weight(),
-                |draw| profile.pick(draw).unwrap_or(""),
-                entity_type,
-                entity_keys,
-                row_indices,
-                key,
-                rng,
-            )?;
-            Ok(Arc::new(out))
-        }
-        DataType::LargeUtf8 => {
-            let arr = downcast::<GenericStringArray<i64>>(array, column, "categorical")?;
-            let out = resample_string_array::<i64, _>(
-                column,
-                "categorical",
-                domain,
-                arr,
-                profile.total_weight(),
-                |draw| profile.pick(draw).unwrap_or(""),
-                entity_type,
-                entity_keys,
-                row_indices,
-                key,
-                rng,
-            )?;
-            Ok(Arc::new(out))
-        }
-        other => Err(DeidError::UnsupportedType {
-            column: column.to_owned(),
-            operation: "categorical",
-            data_type: format!("{other:?}"),
-        }),
-    }
+    resample_categorical_array(
+        column,
+        "categorical",
+        domain,
+        array,
+        profile.total_weight(),
+        |draw| profile.pick(draw).unwrap_or(""),
+        entity_type,
+        entity_keys,
+        row_indices,
+        key,
+        rng,
+    )
 }
 
 /// Apply single-pass weighted sampling from a [`WeightedCategoryTable`] to an Arrow `Utf8` or
@@ -376,6 +338,43 @@ pub(crate) fn custom_categorical_array_with_table(
     rng: &mut CsprngStream,
     use_ref_domain: bool,
 ) -> Result<ArrayRef> {
+    let domain = if use_ref_domain {
+        DOMAIN_CUSTOM_CATEGORICAL_REF
+    } else {
+        DOMAIN_CUSTOM_CATEGORICAL
+    };
+    resample_categorical_array(
+        column,
+        "custom_categorical",
+        domain,
+        array,
+        table.total_weight(),
+        |draw| table.pick(draw),
+        entity_type,
+        entity_keys,
+        row_indices,
+        key,
+        rng,
+    )
+}
+
+#[expect(clippy::too_many_arguments)]
+fn resample_categorical_array<'a, F>(
+    column: &str,
+    operation: &'static str,
+    domain: &[u8],
+    array: &dyn Array,
+    total_weight: u64,
+    pick_fn: F,
+    entity_type: &EntityType,
+    entity_keys: Option<&EntityKeyColumn<'_>>,
+    row_indices: Option<&[usize]>,
+    key: Option<&SecretBytes>,
+    rng: &mut CsprngStream,
+) -> Result<ArrayRef>
+where
+    F: Fn(u64) -> &'a str,
+{
     if let Some(keys) = entity_keys {
         let expected_len = row_indices.map_or(array.len(), <[usize]>::len);
         if row_indices.is_none() && keys.len() != expected_len {
@@ -386,21 +385,16 @@ pub(crate) fn custom_categorical_array_with_table(
             });
         }
     }
-    let domain = if use_ref_domain {
-        DOMAIN_CUSTOM_CATEGORICAL_REF
-    } else {
-        DOMAIN_CUSTOM_CATEGORICAL
-    };
     match array.data_type() {
         DataType::Utf8 => {
-            let arr = downcast::<GenericStringArray<i32>>(array, column, "custom_categorical")?;
+            let arr = downcast::<GenericStringArray<i32>>(array, column, operation)?;
             let out = resample_string_array::<i32, _>(
                 column,
-                "custom_categorical",
+                operation,
                 domain,
                 arr,
-                table.total_weight(),
-                |draw| table.pick(draw),
+                total_weight,
+                pick_fn,
                 entity_type,
                 entity_keys,
                 row_indices,
@@ -410,14 +404,14 @@ pub(crate) fn custom_categorical_array_with_table(
             Ok(Arc::new(out))
         }
         DataType::LargeUtf8 => {
-            let arr = downcast::<GenericStringArray<i64>>(array, column, "custom_categorical")?;
+            let arr = downcast::<GenericStringArray<i64>>(array, column, operation)?;
             let out = resample_string_array::<i64, _>(
                 column,
-                "custom_categorical",
+                operation,
                 domain,
                 arr,
-                table.total_weight(),
-                |draw| table.pick(draw),
+                total_weight,
+                pick_fn,
                 entity_type,
                 entity_keys,
                 row_indices,
@@ -428,7 +422,7 @@ pub(crate) fn custom_categorical_array_with_table(
         }
         other => Err(DeidError::UnsupportedType {
             column: column.to_owned(),
-            operation: "custom_categorical",
+            operation,
             data_type: format!("{other:?}"),
         }),
     }

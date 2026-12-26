@@ -411,7 +411,7 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
       });
       await user.click(verifyBtn);
 
-      expect(verifyBtn).toBeDisabled();
+      expect(verifyBtn).toHaveAttribute('aria-disabled', 'true');
       expect(verifyBtn).toHaveAttribute('aria-busy', 'true');
       expect(signals).toHaveLength(1);
       expect(signals[0]?.aborted).toBe(false);
@@ -445,7 +445,8 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
 
       // Start a second verification and resolve it cleanly.
       await user.click(verifyBtnAfterRotate);
-      expect(verifyBtnAfterRotate).toBeDisabled();
+      expect(verifyBtnAfterRotate).toHaveAttribute('aria-disabled', 'true');
+      expect(verifyBtnAfterRotate).toHaveAttribute('aria-busy', 'true');
       expect(signals).toHaveLength(2);
       resolvePending!({
         checked: 2,
@@ -961,7 +962,7 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
 
     const resetButtons = within(auditSection).getAllByRole('button', { name: /reset filters/i });
     expect(resetButtons.length).toBeGreaterThanOrEqual(2);
-    await user.click(resetButtons[resetButtons.length - 1]!);
+    await user.click(resetButtons.at(-1)!);
 
     expect(within(auditSection).getByLabelText(/^action$/i)).toHaveValue('');
     expect(await within(auditSection).findByText('system.pqc.bootstrap')).toBeInTheDocument();
@@ -2516,5 +2517,235 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
       server.events.removeListener('request:start', onRequest);
       window.history.replaceState(null, '', '/');
     }
+  });
+
+  it('supports selecting all newly added backend resource kinds and exposes completed action suggestions', async () => {
+    const user = userEvent.setup();
+    const queriedResources: Array<string | null> = [];
+
+    server.use(
+      http.get(`${API_BASE}/audit`, ({ request }) => {
+        const url = new URL(request.url);
+        queriedResources.push(url.searchParams.get('resource_kind'));
+        return HttpResponse.json({
+          chain_valid: true,
+          pqc_verified: true,
+          entries: [],
+          total: 0,
+          limit: 100,
+          offset: 0,
+          has_more: false,
+        });
+      }),
+    );
+
+    renderAppAs('casey.admin', 'security');
+    const auditSection = await screen.findByRole('region', {
+      name: /post-quantum signed audit log/i,
+    });
+
+    const resourceSelect = within(auditSection).getByLabelText(/^resource$/i);
+    const addedResources = [
+      'notification_delivery',
+      'pipeline_tag',
+      'probe_job',
+      'sample_dataset',
+      'session',
+      'transform_preset',
+      'user_invitation',
+    ];
+
+    const resourceValues = Array.from(resourceSelect.querySelectorAll('option'))
+      .map((opt) => opt.getAttribute('value') ?? '')
+      .filter(Boolean);
+    expect(resourceValues).toEqual(expect.arrayContaining(addedResources));
+    expect(resourceValues).toEqual([...resourceValues].sort((a, b) => a.localeCompare(b)));
+
+    for (const resourceKind of addedResources) {
+      await user.selectOptions(resourceSelect, resourceKind);
+      expect(resourceSelect).toHaveValue(resourceKind);
+    }
+
+    await waitFor(() => {
+      for (const resourceKind of addedResources) {
+        expect(queriedResources).toContain(resourceKind);
+      }
+    });
+
+    const datalist = document.getElementById('audit-action-options');
+    expect(datalist).not.toBeNull();
+    const actionValues = Array.from(datalist!.querySelectorAll('option')).map((opt) =>
+      opt.getAttribute('value'),
+    );
+    expect(actionValues).toEqual(
+      expect.arrayContaining([
+        'auth.password_reset.confirm',
+        'auth.password_reset.request',
+        'discovery.cancel',
+        'key.delete',
+        'key.update',
+        'onboarding.sample_dataset.delete',
+        'onboarding.sample_dataset.seed',
+        'pipeline.clone',
+        'pipeline_tag.create',
+        'policy.archive',
+        'probe.complete',
+        'run.retry_failed',
+        'schema_change.acknowledge',
+        'schema_change.resolve',
+        'transform_preset.create',
+        'transform_preset.propagate',
+        'user.invitation.create',
+        'user.invitation.redeem',
+      ]),
+    );
+  });
+
+  it('merges observed resource kinds and actions dynamically, retains unlisted resourceFilter on Filter by resource, and clears it on Reset filters', async () => {
+    const user = userEvent.setup();
+    const queriedResources: Array<string | null> = [];
+    let includeUnlistedEntry = true;
+
+    server.use(
+      http.get(`${API_BASE}/audit`, ({ request }) => {
+        const url = new URL(request.url);
+        const resourceKind = url.searchParams.get('resource_kind');
+        queriedResources.push(resourceKind);
+
+        if (resourceKind === 'retention_policy') {
+          return HttpResponse.json({
+            chain_valid: true,
+            pqc_verified: true,
+            entries: [],
+            total: 0,
+            limit: 100,
+            offset: 0,
+            has_more: false,
+          });
+        }
+
+        const entries = [
+          ...(includeUnlistedEntry
+            ? [
+                {
+                  id: 'evt-future-resource',
+                  seq: 2,
+                  actor_id: '00000000-0000-4000-8000-000000000001',
+                  actor_role: 'admin',
+                  action: '  retention_policy.enforce  ',
+                  resource_kind: '  retention_policy  ',
+                  resource_id: 'ret_pol_01',
+                  metadata: { reason: 'Quarterly retention sweep' },
+                  prev_hash: '1'.repeat(64),
+                  entry_hash: '2'.repeat(64),
+                  pqc_key_id: 'pqc-audit-v1',
+                  pqc_algorithm: 'ML-DSA-65',
+                  pqc_signature_b64: 'sig-future',
+                  occurred_at: '2026-12-08T10:00:00Z',
+                },
+                {
+                  id: 'evt-blank-fields',
+                  seq: 1,
+                  actor_id: null,
+                  actor_role: 'system',
+                  action: '   ',
+                  resource_kind: '   ',
+                  resource_id: 'blank_01',
+                  metadata: {},
+                  prev_hash: '0'.repeat(64),
+                  entry_hash: '1'.repeat(64),
+                  pqc_key_id: 'pqc-audit-v1',
+                  pqc_algorithm: 'ML-DSA-65',
+                  pqc_signature_b64: 'sig-blank',
+                  occurred_at: '2026-12-08T09:00:00Z',
+                },
+              ]
+            : [
+                {
+                  id: 'evt-standard-policy',
+                  seq: 3,
+                  actor_id: '00000000-0000-4000-8000-000000000001',
+                  actor_role: 'admin',
+                  action: 'policy.update',
+                  resource_kind: 'policy',
+                  resource_id: 'pol_01',
+                  metadata: {},
+                  prev_hash: '2'.repeat(64),
+                  entry_hash: '3'.repeat(64),
+                  pqc_key_id: 'pqc-audit-v1',
+                  pqc_algorithm: 'ML-DSA-65',
+                  pqc_signature_b64: 'sig-policy',
+                  occurred_at: '2026-12-08T11:00:00Z',
+                },
+              ]),
+        ];
+
+        return HttpResponse.json({
+          chain_valid: true,
+          pqc_verified: true,
+          entries,
+          total: entries.length,
+          limit: 100,
+          offset: 0,
+          has_more: false,
+        });
+      }),
+    );
+
+    renderAppAs('casey.admin', 'security');
+    const auditSection = await screen.findByRole('region', {
+      name: /post-quantum signed audit log/i,
+    });
+
+    const futureRow = await within(auditSection).findByRole('button', {
+      name: /retention_policy\.enforce/i,
+    });
+
+    const resourceSelect = within(auditSection).getByLabelText(/^resource$/i);
+    expect(
+      within(resourceSelect).getByRole('option', { name: 'retention_policy' }),
+    ).toBeInTheDocument();
+
+    // Whitespace-only resource_kind must not create a blank option beyond "All resources".
+    const emptyResourceOptions = Array.from(resourceSelect.querySelectorAll('option')).filter(
+      (opt) => (opt.getAttribute('value') ?? '').trim() === '',
+    );
+    expect(emptyResourceOptions).toHaveLength(1);
+    expect(emptyResourceOptions[0]).toHaveTextContent('All resources');
+
+    // Observed action is trimmed and merged into the datalist without adding blank entries.
+    const datalist = document.getElementById('audit-action-options');
+    expect(datalist).not.toBeNull();
+    const actionValues = Array.from(datalist!.querySelectorAll('option')).map(
+      (opt) => opt.getAttribute('value') ?? '',
+    );
+    expect(actionValues).toContain('retention_policy.enforce');
+    expect(actionValues.every((value) => value.trim().length > 0)).toBe(true);
+
+    // Filter by resource on the unlisted kind: even with 0 returned entries, dropdown keeps the active value.
+    await user.click(futureRow);
+    const drawer = await within(auditSection).findByTestId('audit-event-detail-drawer');
+    includeUnlistedEntry = false;
+    await user.click(within(drawer).getByRole('button', { name: /filter by resource/i }));
+
+    await waitFor(() => {
+      expect(queriedResources).toContain('retention_policy');
+    });
+    expect(resourceSelect).toHaveValue('retention_policy');
+    expect(
+      within(resourceSelect).getByRole('option', { name: 'retention_policy' }),
+    ).toBeInTheDocument();
+    expect(within(auditSection).getByLabelText(/^resource id$/i)).toHaveValue('ret_pol_01');
+    expect(resourceSelect).toHaveFocus();
+
+    // Reset filters removes the transient unlisted option when it is no longer in loaded entries.
+    const filterToolbar = within(auditSection).getByRole('search', { name: /filter audit log/i });
+    await user.click(within(filterToolbar).getByRole('button', { name: /reset filters/i }));
+    await within(auditSection).findByRole('button', { name: /policy\.update/i });
+
+    expect(resourceSelect).toHaveValue('');
+    expect(
+      within(resourceSelect).queryByRole('option', { name: 'retention_policy' }),
+    ).not.toBeInTheDocument();
   });
 });

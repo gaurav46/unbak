@@ -540,7 +540,7 @@ export function buildRunTimeline(run: Run, nowMs?: number | null): RunTimelineMo
         });
 
         // Trailing pending backoff gap if waiting for retry
-        const lastAttempt = history[history.length - 1];
+        const lastAttempt = history.at(-1);
         const nextAttemptMs = parseIsoMs(p.next_attempt_at);
         if (
           p.status === 'pending' &&

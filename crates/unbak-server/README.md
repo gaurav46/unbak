@@ -97,9 +97,17 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     per-pipeline partition retry backoff settings: `retry_max_attempts` (`1..=20`, default `5`),
     `retry_initial_delay_secs` (`1..=3600`, default `10`), `retry_max_delay_secs`
     (`>= retry_initial_delay_secs`, `<= 86_400`, default `300`), and `retry_backoff_multiplier`
-    (`1.0..=10.0`, default `2.0`). `PATCH /api/pipelines/{id}` also
-    accepts optional `drift_policy` updates on `UpdatePipelineRequest` (omitted leaves unchanged).
-    Operators can also duplicate existing
+    (`1.0..=10.0`, default `2.0`). `PATCH /api/pipelines/{id}`
+    (`UpdatePipelineRequest`), `PATCH /api/pipelines/{id}/schedule`
+    (`UpdatePipelineScheduleRequest`), `POST /api/pipelines/{id}/clone` (`ClonePipelineRequest`),
+    and v1 `PipelineExport` bundles (`GET /api/pipelines/{id}/export` and
+    `POST /api/pipelines/import`) also support multi-schedule `schedules` arrays (up to 10 entries;
+    `import_pipeline` strips caller-supplied schedule UUIDs on import). `PATCH /api/pipelines/{id}`
+    also accepts optional `drift_policy` updates on `UpdatePipelineRequest` (omitted leaves
+    unchanged). Operators can list pipelines with `GET /api/pipelines` (`catalog:read`) and inspect
+    aggregate health via `GET /api/pipelines/health-summary` (`catalog:read`), both supporting
+    multi-facet query filters (`connection_id`, `sink_id`, `health_status`, `q`, `schedule_status`,
+    and `tag_ids`). Operators can also duplicate existing
     pipelines via `POST /api/pipelines/{id}/clone` (`pipelines:manage`, emitting `pipeline_created`),
     export and import versioned pipeline bundles via `GET /api/pipelines/{id}/export`
     (`catalog:read`, recording a `pipeline.export` audit entry) and `POST /api/pipelines/import`
@@ -250,9 +258,11 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   `POST /api/policies/{id}/preview`) require every selected column in a `lower-env` policy to carry a
   classification, treat reviewed catalog classifications as authoritative (rejecting conflicting
   caller-supplied labels), and forbid `keep`, `cast`, `generalize`, `categorical`, and `noise` on
-  `phi.direct` and `free_text_possible_phi` columns as well as `keep`, `cast`, `redact`,
-  `generalize`, `categorical`, and `noise` on `secret` columns — both on base column rules and in
-  row-rule `column_overrides`. Policy validation
+  `phi.direct` and `free_text_possible_phi` columns — as well as `redact` with `keep_last > 4`
+  (`MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST`) on `phi.direct` and `free_text_possible_phi` columns
+  directly, inside `json_mask` and `xml_mask` `path_rules`, and inside `regex_mask` capture groups
+  — and forbid `keep`, `cast`, `redact`, `generalize`, `categorical`, and `noise` on `secret`
+  columns, both on base column rules and in row-rule `column_overrides`. Policy validation
   also enforces `json_mask` / `xml_mask` `path_rules` and `on_parse_error` bounds (including
   lower-env restrictions and rejecting `json_mask`/`xml_mask` inside row-rule overrides),
   intra-table `fake` `link_group` consistency (matching `key_name` and effective `entity_type`), and
@@ -290,15 +300,27 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   `tokio::task::spawn_blocking`, returning `PolicySubsetEstimateResponse`.
 - **Reusable transform presets (`/api/transform-presets`, `/api/transform-presets/{id}`):**
   `GET /api/transform-presets` (`catalog:read`) lists reusable transform presets;
-  `POST /api/transform-presets`, `PATCH /api/transform-presets/{id}`, and
-  `DELETE /api/transform-presets/{id}` (`policies:author`) create, update, and delete presets and
-  emit realtime events. Presets carry typed `TransformParams` fields scoped by transform action:
-  `redact` (`mask_char`, `keep_last`), `character_scramble` (`preserve_case`, `consistent`),
-  `tokenize` (`format_preserving`), `fake` (`kind`, `link_group`), `date_shift` (`max_days`,
-  `generalize_over_89`), `generalize` (`mode`), `cast` (`target_type`), `json_mask` / `xml_mask`
-  (`path_rules`, `on_parse_error`), `regex_mask` (`regex_rules`, `replace_all`, `on_no_match`),
-  `noise` (`noise_mode`, `scale`, `min`, `max`, `preserve_nulls`), `constant` (`value`,
-  `preserve_nulls`), `categorical` (`max_categories`), and `custom_categorical` (`values`).
+  `GET /api/transform-presets/usage` (`catalog:read`, with optional `?include_occurrences` and
+  `?preset_id` query parameters) reports baseline and override usage across active policies;
+  `GET /api/transform-presets/export` (`catalog:read`, with optional comma-separated `?ids`) exports
+  custom workspace presets as portable JSON; `POST /api/transform-presets/import` (`policies:author`,
+  capped at `TRANSFORM_PRESET_IMPORT_MAX_BODY_BYTES` = `1 MiB` and
+  `MAX_TRANSFORM_PRESET_IMPORT_JSON_DEPTH` = `32`) imports preset bundles;
+  `POST /api/transform-presets/{id}/propagate` (`policies:author`) propagates preset updates to
+  policy drafts while preserving existing column `consistent_with` bindings
+  (`apply_preset_params_preserving_consistent_with`); and `POST /api/transform-presets`,
+  `PATCH /api/transform-presets/{id}`, and `DELETE /api/transform-presets/{id}` (`policies:author`)
+  create, update, and delete presets and emit realtime events. Presets and column rules carry typed
+  `TransformParams` fields scoped by transform action: `redact` (`mask_char`, `keep_last`),
+  `character_scramble` (`preserve_case`, `consistent`, `consistent_with`), `tokenize`
+  (`format_preserving`), `fake` (`kind`, `link_group`, `consistent_with`), `date_shift` (`max_days`,
+  `generalize_over_89`, `consistent_with`), `generalize` (`mode`), `cast` (`target_type`),
+  `json_mask` / `xml_mask` (`path_rules`, `on_parse_error`), `regex_mask` (`regex_rules`,
+  `replace_all`, `on_no_match`), `noise` (`noise_mode`, `scale`, `min`, `max`, `preserve_nulls`,
+  `consistent`, `consistent_with`), `constant` (`value`, `preserve_nulls`), `categorical`
+  (`max_categories`, `consistent`, `consistent_with`), and `custom_categorical` (`values`,
+  `consistent`, `consistent_with`). Workspace transform presets reject table-scoped
+  `consistent_with` bindings (`validate_custom_transform_preset`).
 - **Schema-change draft preview (`POST /api/schema-changes/preview-draft`):** requires
   `policies:author` and returns authoritative `DriftPreviewRow` entries (resolved catalog
   classifications, server-computed default actions, forbidden lower-env actions, and existing
@@ -536,11 +558,18 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     `POST /api/notifications/deliveries/{id}/retry`) are bounded by `probe_semaphore` (returning
     HTTP `429 Too Many Requests` when saturated), SSRF-checked against `ProbePolicy`, and recorded
     in the signed audit log (including `notification.delivery.retry`).
-  - **Webhook signing secret hardening (ADR 0008 / ADR 0012):** attaching `secret_id` is permitted
-    only on `generic_webhook` notification channels and only for secrets whose `purpose` is in
-    `ALLOWED_WEBHOOK_SECRET_PURPOSES` (`webhook_signing`). Attaching or changing a signing secret,
-    or changing the destination URL of a signed notification channel, additionally requires
-    `keys:manage` (returning HTTP `403 Forbidden` otherwise).
+  - **Webhook signing secret hardening, custom headers & payload properties (ADR 0008 / ADR 0012):**
+    attaching `secret_id` is permitted only on `generic_webhook` notification channels and only for
+    secrets whose `purpose` is in `ALLOWED_WEBHOOK_SECRET_PURPOSES` (`webhook_signing`).
+    `generic_webhook` channels (`NotificationChannel`) and draft tests
+    (`TestNotificationChannelDraftRequest` via `POST /api/notifications/channels/test`) also accept
+    `custom_headers` (`0..=16` entries, each specifying either a plain-text `value` or a
+    `webhook_signing` `secret_id` with an optional `value_prefix`) and `payload_properties`
+    (`0..=32` top-level JSON entries supporting `{variable}` templates); both fields are rejected on
+    `slack_webhook` and `email` channels. Attaching or changing a signing secret or secret-backed
+    custom header, or changing the destination URL of a signed or secret-header-backed notification
+    channel, additionally requires `keys:manage` (enforced via
+    `validate_notification_channel_secret_binding`, returning HTTP `403 Forbidden` otherwise).
 - **Health, runtime system status, worker fleet tracking & startup storage warnings:**
   - `GET /healthz` is unauthenticated and returns `HealthResponse` (`{ status, version, storage_mode }`, with `storage_mode: "in_memory"`), intentionally omitting environment configuration flags.
   - `GET /api/system/status` requires `AuthUser` (returning HTTP `401 Unauthorized` when unauthenticated and allowing any authenticated role, including `viewer`) and returns `SystemStatusResponse` (`{ storage_mode, ephemeral, ignored_database_url, active_workers_count, stale_workers_count, fleet_status, last_worker_seen_at }`).

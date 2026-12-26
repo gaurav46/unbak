@@ -573,8 +573,17 @@ def _create_valid_fixture(root: Path) -> None:
         "      - run: npm run lint\n"
         "      - run: npm run check:unused\n"
         "      - run: npm run typecheck\n"
-        "      - run: npm test\n"
         "      - run: npm run build\n"
+        "  ui-unit:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    defaults:\n"
+        "      run:\n"
+        "        working-directory: ui\n"
+        "    steps:\n"
+        "      - uses: actions/checkout@0000000000000000000000000000000000000000\n"
+        "      - uses: actions/setup-node@0000000000000000000000000000000000000000\n"
+        "      - run: npm ci\n"
+        "      - run: npm test\n"
         "  ui-e2e:\n"
         "    runs-on: ubuntu-latest\n"
         "    defaults:\n"
@@ -592,7 +601,7 @@ def _create_valid_fixture(root: Path) -> None:
         "      - name: Run Playwright E2E suite\n"
         "        run: npm run test:e2e\n"
         "  ui:\n"
-        "    needs: [detect, ui-checks, ui-e2e]\n"
+        "    needs: [detect, ui-checks, ui-unit, ui-e2e]\n"
         "    runs-on: ubuntu-latest\n"
         "    steps:\n"
         "      - run: echo ok\n"
@@ -606,7 +615,7 @@ def _create_valid_fixture(root: Path) -> None:
         "docs/ci.md",
         "# CI\n\n"
         "## Pre-PR verification commands\n\n"
-        "### UI (`ui-checks`, `ui-e2e`, and `ui` jobs)\n\n"
+        "### UI (`ui-checks`, `ui-unit`, `ui-e2e`, and `ui` jobs)\n\n"
         "```bash\n"
         "cd ui\n"
         "npm ci\n"
@@ -633,7 +642,7 @@ class CheckDocSyncTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, msg=f"stderr: {proc.stderr}")
         self.assertIn("Doc-sync contract check passed", proc.stdout)
         self.assertIn("25 migration(s)", proc.stdout)
-        self.assertIn("38 workspace benchmark(s)", proc.stdout)
+        self.assertIn("40 workspace benchmark(s)", proc.stdout)
 
     def test_valid_fixture_passes_cli(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -738,25 +747,6 @@ class CheckDocSyncTest(unittest.TestCase):
                 any("SecurityAuditScreen.tsx" in err for err in errors),
                 msg=f"expected unmatched SecurityAuditScreen.tsx error, got {errors}",
             )
-
-    def test_clap_parser_multiline_and_explicit_long(self) -> None:
-        sample = """
-struct SampleArgs {
-    #[arg(
-        long,
-        default_value = "http://127.0.0.1:8080",
-    )]
-    server_url: String,
-
-    #[arg(
-        long = "cors-origin",
-        value_name = "ORIGIN"
-    )]
-    cors_origins: Vec<String>,
-}
-"""
-        parsed = check_doc_sync.parse_clap_long_flags_from_source(sample, "SampleArgs")
-        self.assertEqual(parsed, {"--server-url", "--cors-origin"})
 
     def test_unknown_server_cli_flag_in_command_and_prose_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -1938,7 +1928,7 @@ struct SampleArgs {
             self.assertIn("npm run test:e2e", errors[0])
 
     def test_ui_ci_commands_zero_commands_fails_closed(self) -> None:
-        for empty_job in ("ui-checks", "ui-e2e"):
+        for empty_job in ("ui-checks", "ui-unit", "ui-e2e"):
             with self.subTest(empty_job=empty_job), tempfile.TemporaryDirectory() as tmpdir:
                 root = Path(tmpdir)
                 _create_valid_fixture(root)
@@ -1946,6 +1936,11 @@ struct SampleArgs {
                     "      - run: npx playwright install --with-deps chromium\n"
                     if empty_job == "ui-checks"
                     else "      - run: npm ci\n      - run: npm run lint\n"
+                )
+                unit_step = (
+                    "      - run: echo noop\n"
+                    if empty_job == "ui-unit"
+                    else "      - run: npm ci\n      - run: npm test\n"
                 )
                 e2e_step = (
                     "      - run: npx playwright install --with-deps chromium\n"
@@ -1962,6 +1957,11 @@ struct SampleArgs {
                     "    steps:\n"
                     "      - uses: actions/checkout@0000000000000000000000000000000000000000\n"
                     f"{checks_step}"
+                    "  ui-unit:\n"
+                    "    runs-on: ubuntu-latest\n"
+                    "    steps:\n"
+                    "      - uses: actions/checkout@0000000000000000000000000000000000000000\n"
+                    f"{unit_step}"
                     "  ui-e2e:\n"
                     "    runs-on: ubuntu-latest\n"
                     "    steps:\n"
@@ -1975,22 +1975,29 @@ struct SampleArgs {
                 self.assertIn(f"jobs.{empty_job}", errors[0])
 
     def test_ui_ci_commands_missing_ui_job_fails_closed(self) -> None:
-        for missing_job, present_job, present_cmd in (
-            ("ui-checks", "ui-e2e", "npm run test:e2e"),
-            ("ui-e2e", "ui-checks", "npm run lint"),
-        ):
+        all_jobs = (
+            ("ui-checks", "npm run lint"),
+            ("ui-unit", "npm test"),
+            ("ui-e2e", "npm run test:e2e"),
+        )
+        for missing_job, _ in all_jobs:
             with self.subTest(missing_job=missing_job), tempfile.TemporaryDirectory() as tmpdir:
                 root = Path(tmpdir)
                 _create_valid_fixture(root)
+                present_blocks = "".join(
+                    f"  {job_name}:\n"
+                    "    runs-on: ubuntu-latest\n"
+                    "    steps:\n"
+                    f"      - run: {cmd}\n"
+                    for job_name, cmd in all_jobs
+                    if job_name != missing_job
+                )
                 _write(
                     root,
                     ".github/workflows/ci.yml",
                     "name: CI\n"
                     "jobs:\n"
-                    f"  {present_job}:\n"
-                    "    runs-on: ubuntu-latest\n"
-                    "    steps:\n"
-                    f"      - run: {present_cmd}\n"
+                    f"{present_blocks}"
                     "  docs:\n"
                     "    runs-on: ubuntu-latest\n"
                     "    steps:\n"
@@ -2284,6 +2291,7 @@ class PreCommitHookParityTest(unittest.TestCase):
             "ui/vite.config.ts",
             ".github/CODEOWNERS",
             ".github/scripts/check_doc_sync.py",
+            ".github/scripts/clap_flags.py",
             ".github/workflows/ci.yml",
             "ui/package.json",
             "deploy/docker-compose.yml",

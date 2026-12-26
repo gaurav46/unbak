@@ -561,7 +561,7 @@ export function SubsetCascadeGraph({
         }
         case 'End': {
           e.preventDefault();
-          nextNode = dagLayout.nodes[dagLayout.nodes.length - 1];
+          nextNode = dagLayout.nodes.at(-1);
           break;
         }
         default:

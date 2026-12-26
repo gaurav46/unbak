@@ -1,239 +1,107 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   ONBOARDING_DISMISSED_STORAGE_PREFIX,
-  computeOnboardingState,
+  computeNextSetupStep,
   dismissOnboarding,
   isOnboardingDismissed,
 } from './onboarding';
 
-describe('computeOnboardingState', () => {
-  it('exposes Step 1 Add Source for Operator/Admin and a role note for Viewer/Data Steward when empty', () => {
-    const operatorState = computeOnboardingState({
+describe('computeNextSetupStep', () => {
+  it('returns Add Source for Operator/Admin and a role note for Viewer/Data Steward when no sources exist', () => {
+    const operatorStep = computeNextSetupStep({
       hasConnections: false,
       hasSinks: false,
       hasSnapshots: false,
-      hasApprover: false,
-      hasPolicies: false,
-      hasPipelines: false,
+      isGovernanceComplete: false,
       canManageConnections: true,
-      canManageUsers: false,
-      canAuthorPolicies: false,
-      canManagePipelines: true,
     });
-    expect(operatorState.completedCount).toBe(0);
-    expect(operatorState.totalCount).toBe(5);
-    expect(operatorState.activeIndex).toBe(0);
-    expect(operatorState.isSetupComplete).toBe(false);
-    expect(operatorState.steps[0]?.action).toEqual({ kind: 'add-source', label: 'Add Source' });
-    expect(operatorState.steps[0]?.roleNote).toBeUndefined();
-    expect(operatorState.steps[3]?.id).toBe('approver');
-    expect(operatorState.steps[3]?.action).toBeUndefined();
-    expect(operatorState.steps[3]?.roleNote).toBe(
-      'Requires Admin role to provision an Approver account.',
-    );
+    expect(operatorStep.isSetupComplete).toBe(false);
+    expect(operatorStep.action).toEqual({ kind: 'add-source', label: 'Add Source' });
+    expect(operatorStep.roleNote).toBeUndefined();
 
-    const viewerState = computeOnboardingState({
+    const viewerStep = computeNextSetupStep({
       hasConnections: false,
       hasSinks: false,
       hasSnapshots: false,
-      hasApprover: false,
-      hasPolicies: false,
-      hasPipelines: false,
+      isGovernanceComplete: false,
       canManageConnections: false,
-      canManageUsers: false,
-      canAuthorPolicies: false,
-      canManagePipelines: false,
     });
-    expect(viewerState.activeIndex).toBe(0);
-    expect(viewerState.steps[0]?.action).toBeUndefined();
-    expect(viewerState.steps[0]?.roleNote).toBe(
+    expect(viewerStep.isSetupComplete).toBe(false);
+    expect(viewerStep.action).toBeUndefined();
+    expect(viewerStep.roleNote).toBe(
       'Requires Operator or Admin role to register source connections.',
     );
   });
 
-  it('activates Step 3 Jump to Snapshot Discovery when source and sink exist without snapshots', () => {
-    const adminState = computeOnboardingState({
+  it('returns Add Sink when a source exists but no target sink is registered', () => {
+    const adminStep = computeNextSetupStep({
+      hasConnections: true,
+      hasSinks: false,
+      hasSnapshots: false,
+      isGovernanceComplete: false,
+      canManageConnections: true,
+    });
+    expect(adminStep.isSetupComplete).toBe(false);
+    expect(adminStep.action).toEqual({ kind: 'add-sink', label: 'Add Sink' });
+
+    const viewerStep = computeNextSetupStep({
+      hasConnections: true,
+      hasSinks: false,
+      hasSnapshots: false,
+      isGovernanceComplete: false,
+      canManageConnections: false,
+    });
+    expect(viewerStep.action).toBeUndefined();
+    expect(viewerStep.roleNote).toBe('Requires Operator or Admin role to register target sinks.');
+  });
+
+  it('returns Discover Snapshots when source and sink exist without snapshots', () => {
+    const adminStep = computeNextSetupStep({
       hasConnections: true,
       hasSinks: true,
       hasSnapshots: false,
-      hasApprover: false,
-      hasPolicies: false,
-      hasPipelines: false,
+      isGovernanceComplete: false,
       canManageConnections: true,
-      canManageUsers: true,
-      canAuthorPolicies: true,
-      canManagePipelines: true,
     });
-    expect(adminState.completedCount).toBe(2);
-    expect(adminState.activeIndex).toBe(2);
-    expect(adminState.isSetupComplete).toBe(false);
-    expect(adminState.steps[2]?.done).toBe(false);
-    expect(adminState.steps[2]?.action).toEqual({
+    expect(adminStep.isSetupComplete).toBe(false);
+    expect(adminStep.action).toEqual({
       kind: 'jump-to-snapshots',
-      label: 'Jump to Snapshot Discovery',
-    });
-    expect(adminState.steps[3]?.action).toEqual({
-      kind: 'open-users',
-      label: 'Open Users & Access',
+      label: 'Discover Snapshots',
     });
 
-    const stewardState = computeOnboardingState({
+    const stewardStep = computeNextSetupStep({
       hasConnections: true,
       hasSinks: true,
       hasSnapshots: false,
-      hasApprover: false,
-      hasPolicies: false,
-      hasPipelines: false,
+      isGovernanceComplete: false,
       canManageConnections: false,
-      canManageUsers: false,
-      canAuthorPolicies: true,
-      canManagePipelines: false,
     });
-    expect(stewardState.activeIndex).toBe(2);
-    expect(stewardState.steps[2]?.action).toBeUndefined();
-    expect(stewardState.steps[2]?.roleNote).toBe(
-      'Requires Operator or Admin role to run discovery scans.',
-    );
+    expect(stewardStep.action).toBeUndefined();
+    expect(stewardStep.roleNote).toBe('Requires Operator or Admin role to run discovery scans.');
   });
 
-  it('activates Step 4 Add an Approver when no active Approver exists and gates CTA on users:manage', () => {
-    const adminState = computeOnboardingState({
+  it('returns Open Catalog when connections, sinks, and snapshots exist while governance setup is incomplete', () => {
+    const step = computeNextSetupStep({
       hasConnections: true,
       hasSinks: true,
       hasSnapshots: true,
-      hasApprover: false,
-      hasPolicies: false,
-      hasPipelines: false,
-      canManageConnections: true,
-      canManageUsers: true,
-      canAuthorPolicies: true,
-      canManagePipelines: true,
-    });
-    expect(adminState.completedCount).toBe(3);
-    expect(adminState.totalCount).toBe(5);
-    expect(adminState.activeIndex).toBe(3);
-    expect(adminState.isSetupComplete).toBe(false);
-    expect(adminState.steps[3]?.title).toBe('4. Add an Approver');
-    expect(adminState.steps[3]?.done).toBe(false);
-    expect(adminState.steps[3]?.action).toEqual({
-      kind: 'open-users',
-      label: 'Open Users & Access',
-    });
-
-    const stewardState = computeOnboardingState({
-      hasConnections: true,
-      hasSinks: true,
-      hasSnapshots: true,
-      hasApprover: false,
-      hasPolicies: false,
-      hasPipelines: false,
+      isGovernanceComplete: false,
       canManageConnections: false,
-      canManageUsers: false,
-      canAuthorPolicies: true,
-      canManagePipelines: false,
     });
-    expect(stewardState.activeIndex).toBe(3);
-    expect(stewardState.steps[3]?.action).toBeUndefined();
-    expect(stewardState.steps[3]?.roleNote).toBe(
-      'Requires Admin role to provision an Approver account.',
-    );
+    expect(step.isSetupComplete).toBe(false);
+    expect(step.action).toEqual({ kind: 'open-catalog', label: 'Open Catalog' });
   });
 
-  it('keeps Step 5 incomplete until both a policy and a pipeline exist, gating CTA on policies:author then pipelines:manage', () => {
-    // 0 policies, 0 pipelines: Data Steward gets Open Policy Editor; Operator gets role note.
-    const stewardNoPolicies = computeOnboardingState({
+  it('marks setup complete when connections, sinks, snapshots, and all 6 governance stages are complete', () => {
+    const step = computeNextSetupStep({
       hasConnections: true,
       hasSinks: true,
       hasSnapshots: true,
-      hasApprover: true,
-      hasPolicies: false,
-      hasPipelines: false,
-      canManageConnections: false,
-      canManageUsers: false,
-      canAuthorPolicies: true,
-      canManagePipelines: false,
-    });
-    expect(stewardNoPolicies.completedCount).toBe(4);
-    expect(stewardNoPolicies.activeIndex).toBe(4);
-    expect(stewardNoPolicies.isSetupComplete).toBe(false);
-    expect(stewardNoPolicies.steps[4]?.action).toEqual({
-      kind: 'open-policy-editor',
-      label: 'Open Policy Editor',
-    });
-
-    const operatorNoPolicies = computeOnboardingState({
-      hasConnections: true,
-      hasSinks: true,
-      hasSnapshots: true,
-      hasApprover: true,
-      hasPolicies: false,
-      hasPipelines: false,
+      isGovernanceComplete: true,
       canManageConnections: true,
-      canManageUsers: false,
-      canAuthorPolicies: false,
-      canManagePipelines: true,
     });
-    expect(operatorNoPolicies.steps[4]?.action).toBeUndefined();
-    expect(operatorNoPolicies.steps[4]?.roleNote).toBe(
-      'Requires Data Steward or Admin role to author policies.',
-    );
-
-    // >= 1 policy, 0 pipelines: still incomplete! Operator gets Open Pipelines; Data Steward gets role note.
-    const operatorNoPipelines = computeOnboardingState({
-      hasConnections: true,
-      hasSinks: true,
-      hasSnapshots: true,
-      hasApprover: true,
-      hasPolicies: true,
-      hasPipelines: false,
-      canManageConnections: true,
-      canManageUsers: false,
-      canAuthorPolicies: false,
-      canManagePipelines: true,
-    });
-    expect(operatorNoPipelines.completedCount).toBe(4);
-    expect(operatorNoPipelines.activeIndex).toBe(4);
-    expect(operatorNoPipelines.isSetupComplete).toBe(false);
-    expect(operatorNoPipelines.steps[4]?.done).toBe(false);
-    expect(operatorNoPipelines.steps[4]?.action).toEqual({
-      kind: 'open-pipelines',
-      label: 'Open Pipelines',
-    });
-
-    const stewardNoPipelines = computeOnboardingState({
-      hasConnections: true,
-      hasSinks: true,
-      hasSnapshots: true,
-      hasApprover: true,
-      hasPolicies: true,
-      hasPipelines: false,
-      canManageConnections: false,
-      canManageUsers: false,
-      canAuthorPolicies: true,
-      canManagePipelines: false,
-    });
-    expect(stewardNoPipelines.steps[4]?.action).toBeUndefined();
-    expect(stewardNoPipelines.steps[4]?.roleNote).toBe(
-      'Requires Operator or Admin role to create pipelines.',
-    );
-
-    // >= 1 policy AND >= 1 pipeline AND active approver: complete.
-    const completeState = computeOnboardingState({
-      hasConnections: true,
-      hasSinks: true,
-      hasSnapshots: true,
-      hasApprover: true,
-      hasPolicies: true,
-      hasPipelines: true,
-      canManageConnections: true,
-      canManageUsers: true,
-      canAuthorPolicies: true,
-      canManagePipelines: true,
-    });
-    expect(completeState.completedCount).toBe(5);
-    expect(completeState.activeIndex).toBe(-1);
-    expect(completeState.isSetupComplete).toBe(true);
-    expect(completeState.steps[4]?.done).toBe(true);
+    expect(step.isSetupComplete).toBe(true);
+    expect(step.action).toBeUndefined();
   });
 });
 
