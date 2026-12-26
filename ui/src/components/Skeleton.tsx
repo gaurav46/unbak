@@ -296,11 +296,11 @@ function renderScreenBody(screen: ScreenId | undefined): ReactNode {
         <>
           {/* Workspace Health strip placeholder */}
           <div className="rounded-xl border border-slate-200 bg-white px-5 py-4 flex flex-wrap items-center justify-between gap-4">
-            <div className="flex items-center gap-4 flex-1 min-w-[240px]">
+            <div className="flex items-center gap-4 flex-1 min-w-0">
               <SkeletonBlock className="h-4 w-36 shrink-0" />
               <SkeletonBlock className="h-3 flex-1 max-w-md rounded-full" />
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <SkeletonBlock className="h-7 w-14 rounded-full" />
               <SkeletonBlock className="h-7 w-16 rounded-full" />
               <SkeletonBlock className="h-7 w-20 rounded-full" />
@@ -309,7 +309,7 @@ function renderScreenBody(screen: ScreenId | undefined): ReactNode {
           </div>
           {/* Filter toolbar placeholder */}
           <div className="flex flex-wrap items-center gap-3">
-            <SkeletonBlock className="h-10 flex-1 min-w-[240px] rounded-lg" />
+            <SkeletonBlock className="h-10 flex-1 min-w-0 rounded-lg" />
             <SkeletonBlock className="h-10 w-32 rounded-lg" />
             <SkeletonBlock className="h-10 w-32 rounded-lg" />
             <SkeletonBlock className="h-10 w-36 rounded-lg" />

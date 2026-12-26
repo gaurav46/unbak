@@ -39,6 +39,7 @@ const FOCUSABLE_SELECTOR =
 
 async function verifyReverseTabFocusNotObscured(page: Page, context: string) {
   // Wait for lazy-loaded screen chunks inside <Suspense> to finish mounting before querying #main-content.
+  await expect(page.getByTestId('screen-loading-skeleton')).toHaveCount(0);
   await expect(page.locator('#main-content')).not.toContainText('Loading screen…');
   await expect
     .poll(
