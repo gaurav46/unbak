@@ -1587,6 +1587,7 @@ export function PipelinesRunsScreen({
                                 <div className="flex flex-wrap items-center gap-2">
                                   {healthItem && (
                                     <span
+                                      role="img"
                                       data-testid={`pipeline-health-dot-${pipe.id}`}
                                       title={healthStatusLabel(healthItem.health_status)}
                                       aria-label={`Health status: ${healthStatusLabel(healthItem.health_status)}`}

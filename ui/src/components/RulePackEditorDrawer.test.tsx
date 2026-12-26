@@ -3,6 +3,7 @@ import { fireEvent, render, screen, waitFor, within } from '@testing-library/rea
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { describe, expect, it, vi } from 'vitest';
+import { API_BASE } from '../api/client';
 import type { ClassificationRulePackRecord, TransformPresetRecord } from '../api/types';
 import { server } from '../mocks/server';
 import { RulePackEditorDrawer } from './RulePackEditorDrawer';
@@ -595,8 +596,8 @@ describe('RulePackEditorDrawer', () => {
     const presetsState = [builtinPreset, customPreset];
     const createdPayloads: unknown[] = [];
     server.use(
-      http.get('/api/transform-presets', () => HttpResponse.json(presetsState)),
-      http.post('/api/transform-presets', async ({ request }) => {
+      http.get(`${API_BASE}/transform-presets`, () => HttpResponse.json(presetsState)),
+      http.post(`${API_BASE}/transform-presets`, async ({ request }) => {
         createdPayloads.push(await request.json());
         presetsState.push(createdPreset);
         return HttpResponse.json(createdPreset, { status: 201 });

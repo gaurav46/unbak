@@ -2413,7 +2413,7 @@ describe('ClassificationQueueScreen', () => {
     // 3. Edit a rule pack and click Save & Re-scan in RulePackEditorDrawer footer.
     await user.click(screen.getByRole('button', { name: /edit clinical-custom-ids/i }));
     const editDrawer = await screen.findByRole('dialog', { name: /edit rule pack/i });
-    await user.click(within(editDrawer).getByRole('button', { name: /save & re-scan/i }));
+    await user.click(await within(editDrawer).findByRole('button', { name: /save & re-scan/i }));
     await waitFor(() => {
       expect(screen.queryByRole('dialog', { name: /edit rule pack/i })).not.toBeInTheDocument();
     });

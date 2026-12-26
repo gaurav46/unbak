@@ -144,7 +144,7 @@ export function PipelineRunSparkline({
       type="button"
       onClick={onOpenHistory}
       data-testid={`pipeline-sparkline-${pipelineId}`}
-      aria-label={`${ariaLabel} for ${pipelineName}. Open Status & History.`}
+      aria-label={`${caption} — ${ariaLabel} for ${pipelineName}. Open Status & History.`}
       title={ariaLabel}
       className="inline-flex flex-wrap items-center gap-2.5 rounded-lg px-2 py-1 text-left transition-colors hover:bg-slate-100 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 cursor-pointer"
     >

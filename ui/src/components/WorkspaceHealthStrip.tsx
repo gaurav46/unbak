@@ -138,7 +138,7 @@ export function WorkspaceHealthStrip({
           className={`px-3 py-1 rounded-full border text-xs transition-colors tabular-nums cursor-pointer focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 ${
             activeStatus === ''
               ? 'border-indigo-600 bg-indigo-50 text-indigo-800 font-semibold'
-              : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 font-medium'
+              : 'border-outline bg-white text-slate-700 hover:bg-slate-50 font-medium'
           }`}
         >
           All <span className="font-mono ml-1">{total}</span>
@@ -157,7 +157,7 @@ export function WorkspaceHealthStrip({
               className={`px-3 py-1 rounded-full border text-xs transition-colors flex items-center gap-1.5 tabular-nums cursor-pointer focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 ${
                 isSelected
                   ? pill.activePillClass
-                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 font-medium'
+                  : 'border-outline bg-white text-slate-700 hover:bg-slate-50 font-medium'
               }`}
             >
               <span className={`w-1.5 h-1.5 rounded-full ${pill.dotClass}`} aria-hidden="true" />

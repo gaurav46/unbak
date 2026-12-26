@@ -243,6 +243,8 @@ export function RulePackEditorDrawer({
         onClearServerError={onClearServerError}
         onClose={onClose}
         onSubmit={onSubmit}
+        canRescan={canRescan}
+        onSubmitAndRescan={onSubmitAndRescan}
       />
     );
   }

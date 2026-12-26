@@ -3315,6 +3315,11 @@ async fn import_transform_presets(
     body: axum::body::Bytes,
 ) -> Result<Json<ImportTransformPresetsResponse>> {
     user.require_permission(Permission::PoliciesAuthor)?;
+    if body.len() > TRANSFORM_PRESET_IMPORT_MAX_BODY_BYTES {
+        return Err(ServerError::BadRequest(
+            "transform preset import payload exceeds the 1 MiB limit".to_owned(),
+        ));
+    }
     validate_json_nesting_depth(&body, MAX_TRANSFORM_PRESET_IMPORT_JSON_DEPTH)?;
     let req: ImportTransformPresetsRequest = serde_json::from_slice(&body)
         .map_err(|err| ServerError::Validation(format!("invalid import JSON payload: {err}")))?;

@@ -23350,11 +23350,7 @@ impl MetadataStore for InMemoryStore {
                 }
                 None => Vec::new(),
             };
-            let next_secret_id = match req.secret_id {
-                Some(opt) => opt,
-                None if next_kind == NotificationChannelKind::GenericWebhook => existing_secret_id,
-                None => None,
-            };
+            let next_secret_id = req.secret_id.unwrap_or(existing_secret_id);
             let existing_header_bindings = collect_header_secret_bindings(&existing_custom_headers);
             let url_changed = validated_url != existing_url;
             validate_notification_secret_references(
