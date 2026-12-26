@@ -162,13 +162,13 @@ impl FpeSkeletonCache {
             .iter()
             .position(|bucket| bucket.prefix_ptr == prefix_ptr)
         {
-            self.total_entries += 1;
-            return Some(
-                self.buckets[bucket_idx]
-                    .entries
-                    .entry(key)
-                    .or_insert(cached),
-            );
+            return match self.buckets[bucket_idx].entries.entry(key) {
+                std::collections::hash_map::Entry::Occupied(entry) => Some(entry.into_mut()),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    self.total_entries += 1;
+                    Some(entry.insert(cached))
+                }
+            };
         }
         let mut entries = HashMap::new();
         entries.insert(key, cached);

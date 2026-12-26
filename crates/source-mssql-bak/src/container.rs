@@ -607,7 +607,7 @@ impl BakContainer {
             start_chunk,
             end_chunk,
             max_output_bytes,
-            "decompress_chunk_range_from_reader called on uncompressed MTF container",
+            "decompress_chunk_range_from_reader_with_cap called on uncompressed MTF container",
         )?;
 
         out.clear();
