@@ -26,19 +26,33 @@ describe('Workspace health strip, inline sparklines, and multi-facet filters', (
     const healthStrip = screen.getByTestId('workspace-health-strip');
     expect(within(healthStrip).getByTestId('workspace-health-total')).toHaveTextContent('(2)');
 
-    // All pill starts selected
-    const allPill = within(healthStrip).getByTestId('workspace-health-pill-all');
-    expect(allPill).toHaveAttribute('aria-selected', 'true');
+    // Stacked health bar is a non-interactive visual summary with role="img" and no nested buttons
+    const healthBar = within(healthStrip).getByTestId('workspace-health-bar');
+    expect(healthBar).toHaveAttribute('role', 'img');
+    expect(within(healthBar).queryByRole('button')).not.toBeInTheDocument();
 
-    // Click Never run or Healthy pill depending on seeded mock data; verify filtering + active highlight
-    const healthyPill = within(healthStrip).getByTestId('workspace-health-pill-healthy');
+    // Status pills live in a toggle-button group (not a tablist)
+    const pillGroup = within(healthStrip).getByRole('group', {
+      name: /filter pipelines by health status/i,
+    });
+    expect(within(healthStrip).queryByRole('tablist')).not.toBeInTheDocument();
+    expect(within(pillGroup).queryByRole('tab')).not.toBeInTheDocument();
+
+    // All pill starts pressed
+    const allPill = within(pillGroup).getByTestId('workspace-health-pill-all');
+    expect(allPill).toHaveAttribute('aria-pressed', 'true');
+    expect(allPill).not.toHaveAttribute('aria-selected');
+
+    // Click Healthy pill; verify filtering + pressed state
+    const healthyPill = within(pillGroup).getByTestId('workspace-health-pill-healthy');
     await user.click(healthyPill);
-    expect(healthyPill).toHaveAttribute('aria-selected', 'true');
-    expect(allPill).toHaveAttribute('aria-selected', 'false');
+    expect(healthyPill).toHaveAttribute('aria-pressed', 'true');
+    expect(allPill).toHaveAttribute('aria-pressed', 'false');
 
     // Clicking the active pill again resets to All
     await user.click(healthyPill);
-    expect(allPill).toHaveAttribute('aria-selected', 'true');
+    expect(allPill).toHaveAttribute('aria-pressed', 'true');
+    expect(healthyPill).toHaveAttribute('aria-pressed', 'false');
     expect(
       await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' }),
     ).toBeInTheDocument();
@@ -82,6 +96,9 @@ describe('Workspace health strip, inline sparklines, and multi-facet filters', (
     await waitFor(() => {
       expect(screen.getByTestId('workspace-health-total')).toHaveTextContent('(0)');
     });
+    const emptyHealthBar = screen.getByTestId('workspace-health-bar');
+    expect(emptyHealthBar).toHaveAttribute('role', 'img');
+    expect(emptyHealthBar).toHaveAttribute('aria-label', 'No pipelines in current filter scope');
 
     // Click Clear Filters -> resets both dropdowns and restores all pipelines
     const clearBtn = screen.getByRole('button', { name: /clear filters/i });
