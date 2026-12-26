@@ -200,6 +200,10 @@ export function ConnectionsSnapshotsScreen({
     () => connectionsQuery.data ?? overviewQuery.data?.map((entry) => entry.connection) ?? [],
     [connectionsQuery.data, overviewQuery.data],
   );
+  const overviewByConnectionId = useMemo(
+    () => new Map((overviewQuery.data ?? []).map((entry) => [entry.connection.id, entry])),
+    [overviewQuery.data],
+  );
   const connectionsLoading = overviewQuery.isLoading;
   const connectionsError = overviewQuery.error ?? connectionsQuery.error;
   const connectionsFetching = overviewQuery.isFetching || connectionsQuery.isFetching;
@@ -1531,17 +1535,22 @@ export function ConnectionsSnapshotsScreen({
               />
             }
           >
-            {connections.map((conn) => (
-              <ConnectionSnapshots
-                key={conn.id}
-                connection={conn}
-                canScan={canRegister}
-                onInspect={onInspectSnapshot}
-                onReviewClassifications={
-                  onNavigate || onSelectScreen ? handleReviewSnapshotClassifications : undefined
-                }
-              />
-            ))}
+            {connections.map((conn) => {
+              const overviewEntry = overviewByConnectionId.get(conn.id);
+              return (
+                <ConnectionSnapshots
+                  key={conn.id}
+                  connection={conn}
+                  overviewTotalSnapshotCount={overviewEntry?.total_snapshot_count}
+                  overviewHasMoreSnapshots={overviewEntry?.has_more_snapshots}
+                  canScan={canRegister}
+                  onInspect={onInspectSnapshot}
+                  onReviewClassifications={
+                    onNavigate || onSelectScreen ? handleReviewSnapshotClassifications : undefined
+                  }
+                />
+              );
+            })}
           </AsyncSection>
         </div>
       </section>
@@ -1643,11 +1652,15 @@ export function ConnectionsSnapshotsScreen({
 
 function ConnectionSnapshots({
   connection,
+  overviewTotalSnapshotCount,
+  overviewHasMoreSnapshots,
   canScan,
   onInspect,
   onReviewClassifications,
 }: {
   connection: Connection;
+  overviewTotalSnapshotCount?: number;
+  overviewHasMoreSnapshots?: boolean;
   canScan: boolean;
   onInspect: (selection: SnapshotSelection) => void;
   onReviewClassifications?: (selection: SnapshotSelection) => void;
@@ -1657,6 +1670,9 @@ function ConnectionSnapshots({
   const discoveryJobsQuery = useDiscoveryJobs(connection.id);
   const triggerDiscovery = useTriggerDiscovery(connection.id);
   const cancelDiscovery = useCancelDiscovery(connection.id);
+  const [loadingAllSnapshots, setLoadingAllSnapshots] = useState(false);
+  const [fullHistoryLoaded, setFullHistoryLoaded] = useState(false);
+  const [loadAllError, setLoadAllError] = useState<unknown>(null);
 
   const snapshots = useMemo(
     () =>
@@ -1665,6 +1681,28 @@ function ConnectionSnapshots({
       ),
     [snapshotsQuery.data],
   );
+  const totalSnapshotCount = fullHistoryLoaded
+    ? snapshots.length
+    : Math.max(snapshots.length, overviewTotalSnapshotCount ?? snapshots.length);
+  const hasMoreSnapshots =
+    !fullHistoryLoaded &&
+    overviewHasMoreSnapshots === true &&
+    totalSnapshotCount > snapshots.length;
+
+  const handleShowAllSnapshots = async () => {
+    setLoadingAllSnapshots(true);
+    setLoadAllError(null);
+    try {
+      const result = await snapshotsQuery.refetch();
+      if (result.error) {
+        setLoadAllError(result.error);
+      } else {
+        setFullHistoryLoaded(true);
+      }
+    } finally {
+      setLoadingAllSnapshots(false);
+    }
+  };
   const latestJob = discoveryJobsQuery.data?.[0];
   const isActiveJob =
     !discoveryJobsQuery.error &&
@@ -1716,7 +1754,7 @@ function ConnectionSnapshots({
           </h3>
           {connection.is_sample && <SampleBadge />}
           <span className="text-xs text-slate-500">
-            ({snapshots.length} snapshot{snapshots.length === 1 ? '' : 's'})
+            ({totalSnapshotCount} snapshot{totalSnapshotCount === 1 ? '' : 's'})
           </span>
         </div>
         {pendingTimedOut && !triggerDiscovery.isPending ? (
@@ -1884,6 +1922,28 @@ function ConnectionSnapshots({
             </li>
           ))}
         </ul>
+        {hasMoreSnapshots && (
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white/80 px-3 py-2 text-xs text-slate-600">
+            <span>
+              Showing {snapshots.length} most recent of {totalSnapshotCount} snapshots.
+            </span>
+            <ActionButton
+              tone="outlined"
+              pending={loadingAllSnapshots}
+              pendingLabel="Loading all snapshots…"
+              onClick={() => void handleShowAllSnapshots()}
+              aria-label={`Show all snapshots for ${connection.name}`}
+              className="rounded-full px-3 py-1 text-xs font-semibold whitespace-nowrap shrink-0"
+            >
+              Show all snapshots
+            </ActionButton>
+          </div>
+        )}
+        {loadAllError != null && (
+          <div role="alert" className="mt-2 text-xs text-rose-700">
+            {errorMessage(loadAllError)}
+          </div>
+        )}
       </AsyncSection>
     </div>
   );

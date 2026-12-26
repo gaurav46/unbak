@@ -4534,22 +4534,36 @@ export const handlers: HttpHandler[] = [
       };
     });
   }),
-  route('get', '/connections/overview', ({ caller }) => {
+  route('get', '/connections/overview', ({ request, caller }) => {
     requirePermission(caller, 'catalog:read');
+    const url = new URL(request.url);
+    const parseLimit = (raw: string | null, fallback: number, max: number) => {
+      if (raw === null) return fallback;
+      const parsed = Number.parseInt(raw, 10);
+      if (!Number.isFinite(parsed)) return fallback;
+      return Math.min(Math.max(parsed, 1), max);
+    };
+    const snapshotLimit = parseLimit(url.searchParams.get('snapshot_limit'), 20, 100);
+    const discoveryJobLimit = parseLimit(url.searchParams.get('discovery_job_limit'), 5, 100);
     return state.connections.map((connection) => {
-      const snapshots = state.snapshots.filter((s) => s.connection_id === connection.id);
-      const latest = [...snapshots].sort((a, b) =>
-        b.discovered_at.localeCompare(a.discovered_at),
-      )[0];
+      const allSnapshots = state.snapshots
+        .filter((s) => s.connection_id === connection.id)
+        .sort((a, b) => a.discovered_at.localeCompare(b.discovered_at) || a.id.localeCompare(b.id));
+      const snapshots = allSnapshots.slice(-snapshotLimit);
+      const latest = allSnapshots[allSnapshots.length - 1];
+      const discoveryJobs = state.discoveryJobs
+        .filter((j) => j.connection_id === connection.id)
+        .sort((a, b) => b.created_at.localeCompare(a.created_at) || b.id.localeCompare(a.id))
+        .slice(0, discoveryJobLimit);
       return {
         connection: {
           ...connection,
           latest_snapshot_id: latest?.id ?? null,
         },
         snapshots,
-        discovery_jobs: state.discoveryJobs
-          .filter((j) => j.connection_id === connection.id)
-          .sort((a, b) => b.created_at.localeCompare(a.created_at) || b.id.localeCompare(a.id)),
+        total_snapshot_count: allSnapshots.length,
+        has_more_snapshots: allSnapshots.length > snapshots.length,
+        discovery_jobs: discoveryJobs,
       };
     });
   }),
