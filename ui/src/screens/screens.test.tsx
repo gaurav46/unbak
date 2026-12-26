@@ -97,14 +97,17 @@ describe('Policy Editor', () => {
     await user.selectOptions(screen.getByLabelText(/action for first_name/i), 'redact');
     await user.click(screen.getByRole('button', { name: /save as v4 \(draft\)/i }));
     const main = screen.getByRole('main');
-    expect(await within(main).findByRole('status')).toHaveTextContent(/saved as draft v4/i);
+    expect(await within(main).findByText(/saved as draft v4/i)).toHaveAttribute('role', 'status');
 
     await user.click(await screen.findByRole('button', { name: /submit v4 for approval/i }));
     const submitDialog = await screen.findByRole('dialog', {
       name: /review changes before submitting v4/i,
     });
     await user.click(within(submitDialog).getByRole('button', { name: /confirm & submit v4/i }));
-    expect(await within(main).findByRole('status')).toHaveTextContent(/v4 submitted for approval/i);
+    expect(await within(main).findByText(/v4 submitted for approval/i)).toHaveAttribute(
+      'role',
+      'status',
+    );
   });
 
   it('is read-only for a viewer', async () => {

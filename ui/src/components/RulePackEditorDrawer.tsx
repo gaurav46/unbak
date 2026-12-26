@@ -34,7 +34,7 @@ import {
   seedTransformParamsForAction,
   validateRustRegexPattern,
 } from '../lib/transformParams';
-import { useDismissFocusRestore, useListRemovalFocus } from '../lib/useDismissFocusRestore';
+import { useListRemovalFocus } from '../lib/useDismissFocusRestore';
 import { useTokenizationKeyPicker } from '../lib/useTokenizationKeyPicker';
 import {
   ActionButton,
@@ -48,6 +48,7 @@ import {
   focusFieldById,
 } from './FormControls';
 import { KeyReferenceField, LeafTransformParamsEditor } from './LeafTransformParamsEditor';
+import { LiveStatusRegion } from './LiveStatusRegion';
 import type { PickerQueryStatus } from './PickerQueryState';
 import { SlideOverDrawer } from './SlideOverDrawer';
 import { TransformPresetOptions } from './TransformPresetOptions';
@@ -412,13 +413,11 @@ function RulePackEditorDrawerContent({
       ? latestPack.updated_at
       : null;
   const showStaleBanner = !saving && staleToken !== null && dismissedStaleToken !== staleToken;
-
-  const armStaleBannerFocusRestore = useDismissFocusRestore({
-    isVisible: showStaleBanner,
-    returnFocusRef: nameInputRef,
-    fallbackRef: closeButtonRef,
-    fallbackToMainContent: false,
-  });
+  const staleBannerMessage = showStaleBanner
+    ? isPackDeleted
+      ? 'This pack was deleted since you opened it.'
+      : 'This pack was updated since you opened it.'
+    : null;
 
   useEffect(() => {
     if (quickCreateRuleKey !== null || creatingPreset) return;
@@ -645,7 +644,6 @@ function RulePackEditorDrawerContent({
 
   const handleReloadLatest = () => {
     if (!latestPack) return;
-    armStaleBannerFocusRestore();
     pendingQuickCreateFocusRef.current = null;
     const nextDrafts = buildInitialDrafts(latestPack);
     setName(latestPack.name);
@@ -933,43 +931,21 @@ function RulePackEditorDrawerContent({
         </div>
       }
     >
-      {showStaleBanner && (
-        <div
-          role="status"
-          data-testid="rule-pack-stale-banner"
-          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2.5"
-        >
-          <div className="flex min-w-0 items-center gap-2.5">
-            <AlertTriangle className="h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
-            <p className="text-xs font-medium text-amber-900">
-              {isPackDeleted
-                ? 'This pack was deleted since you opened it.'
-                : 'This pack was updated since you opened it.'}
-            </p>
-          </div>
-          <div className="flex shrink-0 items-center gap-2">
-            {!isPackDeleted && latestPack && (
-              <OutlinedButton
-                type="button"
-                onClick={handleReloadLatest}
-                className="rounded-lg border-amber-300 bg-white px-2.5 py-1 text-xs font-semibold text-amber-900 hover:bg-amber-100/60"
-              >
-                Reload latest
-              </OutlinedButton>
-            )}
-            <button
-              type="button"
-              onClick={() => {
-                armStaleBannerFocusRestore();
-                setDismissedStaleToken(staleToken);
-              }}
-              className="rounded-md px-1.5 py-1 text-xs font-semibold text-amber-900 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-700"
-            >
-              Dismiss
-            </button>
-          </div>
-        </div>
-      )}
+      <LiveStatusRegion
+        message={staleBannerMessage}
+        tone="warning"
+        bannerTestId="rule-pack-stale-banner"
+        action={
+          showStaleBanner && !isPackDeleted && latestPack
+            ? { label: 'Reload latest', onClick: handleReloadLatest }
+            : undefined
+        }
+        onDismiss={() => setDismissedStaleToken(staleToken)}
+        returnFocusRef={nameInputRef}
+        fallbackRef={closeButtonRef}
+        fallbackToMainContent={false}
+        className="text-xs"
+      />
 
       <div className="space-y-3.5">
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
