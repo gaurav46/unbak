@@ -576,11 +576,13 @@ describe('Pipeline tags and multi-tag filtering', () => {
       '1 deleted tag was automatically removed from this selection.',
     );
 
-    // Dismissing the notice hides it cleanly
-    await user.click(within(notice).getByRole('button', { name: /dismiss/i }));
-    expect(
-      within(selector).queryByTestId(`edit-pipeline-${PIPELINE_CLINICAL}-deleted-tags-notice`),
-    ).not.toBeInTheDocument();
+    // Dismissing the notice clears the persistent status region and restores focus cleanly
+    await user.click(within(selector).getByRole('button', { name: /dismiss/i }));
+    expect(notice).toBeInTheDocument();
+    expect(notice).toHaveTextContent('');
+    expect(within(selector).queryByRole('button', { name: /dismiss/i })).not.toBeInTheDocument();
+    expect(document.activeElement).not.toBe(document.body);
+    expect(within(selector).getByRole('button', { name: 'claims' })).toHaveFocus();
 
     // Saving succeeds without a 404 error
     await user.click(within(editForm).getByRole('button', { name: /save changes/i }));

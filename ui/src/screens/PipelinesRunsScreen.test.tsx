@@ -2818,6 +2818,81 @@ describe('PipelinesRunsScreen', () => {
     expect(within(main).getByLabelText(/search pipelines/i)).toHaveFocus();
   });
 
+  it('keeps focus on the active bulk schedule button while pending and restores focus when dismissing the bulk summary', async () => {
+    const user = userEvent.setup();
+    const pendingRequest: { resolve: (() => void) | null } = { resolve: null };
+
+    server.use(
+      http.post(`${API_BASE}/pipelines/bulk-schedule`, async ({ request }) => {
+        const body = (await request.json()) as {
+          pipeline_ids: string[];
+          schedule_enabled: boolean;
+        };
+        await new Promise<void>((resolve) => {
+          pendingRequest.resolve = resolve;
+        });
+        return HttpResponse.json({
+          updated: body.pipeline_ids.map((id) => ({
+            id,
+            schedule_enabled: body.schedule_enabled,
+          })),
+          skipped: [],
+          errors: [],
+        });
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+
+    await screen.findByRole('heading', { name: 'claims-to-iceberg-lake' });
+    const main = screen.getByRole('main');
+
+    await user.click(within(main).getByLabelText(/select pipeline claims-to-iceberg-lake/i));
+    const toolbar = await within(main).findByRole('region', { name: /bulk schedule actions/i });
+
+    const pauseBtn = within(toolbar).getByRole('button', { name: /pause selected/i });
+    const resumeBtn = within(toolbar).getByRole('button', { name: /resume selected/i });
+
+    await user.click(pauseBtn);
+    await waitFor(() => {
+      expect(pauseBtn).toHaveAttribute('aria-busy', 'true');
+    });
+    expect(pauseBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(pauseBtn).not.toBeDisabled();
+    expect(pauseBtn).toHaveFocus();
+    expect(resumeBtn).toBeDisabled();
+
+    pendingRequest.resolve?.();
+    const pauseSummary = await within(main).findByRole('status');
+    expect(pauseSummary).toHaveTextContent(/bulk pause complete: 1 updated/i);
+
+    await user.click(within(main).getByRole('button', { name: /dismiss bulk schedule summary/i }));
+    expect(within(main).queryByRole('status')).not.toBeInTheDocument();
+    expect(document.activeElement).not.toBe(document.body);
+    expect(within(main).getByLabelText(/search pipelines/i)).toHaveFocus();
+
+    // Re-select and verify Resume Selected also preserves focus while pending.
+    await user.click(within(main).getByLabelText(/select pipeline claims-to-iceberg-lake/i));
+    const resumeToolbar = await within(main).findByRole('region', {
+      name: /bulk schedule actions/i,
+    });
+    const nextPauseBtn = within(resumeToolbar).getByRole('button', { name: /pause selected/i });
+    const nextResumeBtn = within(resumeToolbar).getByRole('button', { name: /resume selected/i });
+
+    await user.click(nextResumeBtn);
+    await waitFor(() => {
+      expect(nextResumeBtn).toHaveAttribute('aria-busy', 'true');
+    });
+    expect(nextResumeBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(nextResumeBtn).not.toBeDisabled();
+    expect(nextResumeBtn).toHaveFocus();
+    expect(nextPauseBtn).toBeDisabled();
+
+    pendingRequest.resolve?.();
+    const resumeSummary = await within(main).findByRole('status');
+    expect(resumeSummary).toHaveTextContent(/bulk resume complete: 1 updated/i);
+  });
+
   it('prunes hidden selections when filters settle, announces cleared count, and scopes Select All Visible and submission payloads to visible pipelines', async () => {
     const user = userEvent.setup();
     const submittedPayloads: { pipeline_ids: string[]; schedule_enabled: boolean }[] = [];

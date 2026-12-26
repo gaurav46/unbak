@@ -11,7 +11,6 @@ import {
 import {
   AlertTriangle,
   Check,
-  Info,
   Pencil,
   Plus,
   Search,
@@ -27,6 +26,7 @@ import { useDismissiblePopover } from '../lib/useDismissiblePopover';
 import { useListRemovalFocus } from '../lib/useDismissFocusRestore';
 import { useFocusHandoff } from '../lib/useFocusHandoff';
 import { ActionButton, FormErrorSummary, OutlinedButton, TextInput } from './FormControls';
+import { LiveStatusRegion } from './LiveStatusRegion';
 import { ModalDialog } from './ModalDialog';
 
 export const MAX_PIPELINE_TAG_NAME_LEN = 40;
@@ -929,32 +929,19 @@ export function PipelineTagSelector({
         )}
       </div>
 
-      {removedDeletedTagCount > 0 && (
-        <div
-          role="status"
-          data-testid={`${idPrefix}-deleted-tags-notice`}
-          className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] text-slate-700"
-        >
-          <div className="flex items-center gap-2 min-w-0">
-            <Info className="h-3.5 w-3.5 shrink-0 text-slate-500" aria-hidden="true" />
-            <p>
-              {removedDeletedTagCount === 1
-                ? '1 deleted tag was automatically removed from this selection.'
-                : `${removedDeletedTagCount} deleted tags were automatically removed from this selection.`}
-            </p>
-          </div>
-          {onDismissRemovedDeletedTagNotice && (
-            <button
-              type="button"
-              onClick={onDismissRemovedDeletedTagNotice}
-              aria-label="Dismiss deleted tags notice"
-              className="shrink-0 rounded px-2 py-0.5 font-medium text-slate-600 transition-colors hover:bg-slate-200/70 hover:text-slate-900 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
-            >
-              Dismiss
-            </button>
-          )}
-        </div>
-      )}
+      <LiveStatusRegion
+        tone="info"
+        message={
+          removedDeletedTagCount > 0
+            ? removedDeletedTagCount === 1
+              ? '1 deleted tag was automatically removed from this selection.'
+              : `${removedDeletedTagCount} deleted tags were automatically removed from this selection.`
+            : null
+        }
+        onDismiss={onDismissRemovedDeletedTagNotice}
+        returnFocusRef={tags.length > 0 ? firstTagToggleRef : manageButtonRef}
+        testId={`${idPrefix}-deleted-tags-notice`}
+      />
 
       {selectedTags.length > 0 && (
         <div className="flex flex-wrap items-center gap-1.5">
