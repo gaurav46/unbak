@@ -1165,6 +1165,7 @@ pub const MAX_NOTIFICATION_CHANNELS: usize = 128;
 pub struct NotificationRoutingSnapshot {
     subscription_mask: NotificationSubscriptionMask,
     channels_by_kind: [Vec<NotificationChannel>; RealtimeEventKind::COUNT],
+    enabled_channel_ids: Vec<Uuid>,
 }
 
 impl Default for NotificationRoutingSnapshot {
@@ -1180,6 +1181,7 @@ impl NotificationRoutingSnapshot {
         Self {
             subscription_mask: NotificationSubscriptionMask::EMPTY,
             channels_by_kind: std::array::from_fn(|_| Vec::new()),
+            enabled_channel_ids: Vec::new(),
         }
     }
 
@@ -1190,6 +1192,10 @@ impl NotificationRoutingSnapshot {
         let mut enabled: Vec<&NotificationChannel> =
             channels.into_iter().filter(|c| c.enabled).collect();
         enabled.sort_by_key(|c| (c.created_at, c.id));
+
+        let mut enabled_channel_ids: Vec<Uuid> = enabled.iter().map(|c| c.id).collect();
+        enabled_channel_ids.sort_unstable();
+        enabled_channel_ids.dedup();
 
         let mut subscription_mask = NotificationSubscriptionMask::EMPTY;
         let mut channels_by_kind: [Vec<NotificationChannel>; RealtimeEventKind::COUNT] =
@@ -1208,6 +1214,7 @@ impl NotificationRoutingSnapshot {
         Self {
             subscription_mask,
             channels_by_kind,
+            enabled_channel_ids,
         }
     }
 
@@ -1222,6 +1229,12 @@ impl NotificationRoutingSnapshot {
     #[must_use]
     pub const fn is_subscribed(&self, kind: RealtimeEventKind) -> bool {
         self.subscription_mask.contains(kind)
+    }
+
+    /// Return `true` if `channel_id` is present as an enabled channel in this snapshot.
+    #[must_use]
+    pub fn contains_channel(&self, channel_id: Uuid) -> bool {
+        self.enabled_channel_ids.binary_search(&channel_id).is_ok()
     }
 
     /// Return the pre-sorted slice of enabled channels subscribed to `kind` in `(created_at, id)`
@@ -1257,6 +1270,17 @@ impl NotificationRoutingSubscription {
     #[must_use]
     pub fn current_snapshot(&self) -> Arc<NotificationRoutingSnapshot> {
         Arc::clone(&*self.snapshot_rx.borrow())
+    }
+
+    /// Wait until the store publishes a newer [`NotificationRoutingSnapshot`] and return it.
+    ///
+    /// # Errors
+    /// Returns [`watch::error::RecvError`] if the store's routing sender has been dropped.
+    pub async fn changed(
+        &mut self,
+    ) -> std::result::Result<Arc<NotificationRoutingSnapshot>, watch::error::RecvError> {
+        self.snapshot_rx.changed().await?;
+        Ok(Arc::clone(&*self.snapshot_rx.borrow_and_update()))
     }
 
     /// Return `true` if at least one enabled channel currently subscribes to `kind` via an O(1)
@@ -2293,6 +2317,47 @@ impl RunListParams {
     }
 }
 
+/// Default number of recent snapshots returned per connection by `GET /api/connections/overview`.
+pub const DEFAULT_OVERVIEW_SNAPSHOT_LIMIT: usize = 20;
+
+/// Maximum number of snapshots returned per connection by `GET /api/connections/overview`.
+pub const MAX_OVERVIEW_SNAPSHOT_LIMIT: usize = 100;
+
+/// Default number of recent discovery jobs returned per connection by `GET /api/connections/overview`.
+pub const DEFAULT_OVERVIEW_DISCOVERY_JOB_LIMIT: usize = 5;
+
+/// Maximum number of discovery jobs returned per connection by `GET /api/connections/overview`.
+pub const MAX_OVERVIEW_DISCOVERY_JOB_LIMIT: usize = 100;
+
+/// Per-connection slice limits for [`MetadataStore::list_connections_overview`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ConnectionsOverviewParams {
+    /// Maximum number of newest snapshots to return per connection
+    /// (defaults to [`DEFAULT_OVERVIEW_SNAPSHOT_LIMIT`], clamped to `1..=MAX_OVERVIEW_SNAPSHOT_LIMIT`).
+    pub snapshot_limit: Option<usize>,
+    /// Maximum number of newest discovery jobs to return per connection
+    /// (defaults to [`DEFAULT_OVERVIEW_DISCOVERY_JOB_LIMIT`], clamped to `1..=MAX_OVERVIEW_DISCOVERY_JOB_LIMIT`).
+    pub discovery_job_limit: Option<usize>,
+}
+
+impl ConnectionsOverviewParams {
+    /// Resolve the effective per-connection snapshot limit within `1..=MAX_OVERVIEW_SNAPSHOT_LIMIT`.
+    #[must_use]
+    pub fn resolved_snapshot_limit(self) -> usize {
+        self.snapshot_limit
+            .unwrap_or(DEFAULT_OVERVIEW_SNAPSHOT_LIMIT)
+            .clamp(1, MAX_OVERVIEW_SNAPSHOT_LIMIT)
+    }
+
+    /// Resolve the effective per-connection discovery job limit within `1..=MAX_OVERVIEW_DISCOVERY_JOB_LIMIT`.
+    #[must_use]
+    pub fn resolved_discovery_job_limit(self) -> usize {
+        self.discovery_job_limit
+            .unwrap_or(DEFAULT_OVERVIEW_DISCOVERY_JOB_LIMIT)
+            .clamp(1, MAX_OVERVIEW_DISCOVERY_JOB_LIMIT)
+    }
+}
+
 /// Default number of schema changes returned by `GET /api/schema-changes` when `limit` is omitted.
 pub const DEFAULT_SCHEMA_CHANGES_PAGE_LIMIT: usize = 100;
 
@@ -2429,8 +2494,11 @@ pub trait MetadataStore: Send + Sync {
     /// List all registered source connections.
     async fn list_connections(&self) -> Result<Vec<Connection>>;
 
-    /// List all registered source connections paired with their snapshots and discovery jobs.
-    async fn list_connections_overview(&self) -> Result<Vec<ConnectionOverview>>;
+    /// List all registered source connections paired with bounded slices of their recent snapshots and discovery jobs.
+    async fn list_connections_overview(
+        &self,
+        params: ConnectionsOverviewParams,
+    ) -> Result<Vec<ConnectionOverview>>;
 
     /// Return lightweight O(1) governance readiness booleans for connections and snapshots.
     async fn governance_readiness(&self) -> Result<GovernanceReadiness>;
@@ -3894,15 +3962,6 @@ pub fn normalize_policy_column_comment(raw: Option<&str>) -> Option<String> {
     raw.map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
-}
-
-/// Normalize per-column comments in a [`PolicyDefinition`] in place.
-pub fn normalize_policy_definition_comments(definition: &mut PolicyDefinition) {
-    for table in &mut definition.tables {
-        for col in &mut table.columns {
-            col.comment = normalize_policy_column_comment(col.comment.as_deref());
-        }
-    }
 }
 
 /// Validate a declarative [`PolicyDefinition`] using a borrowed-key lookup closure for reviewed

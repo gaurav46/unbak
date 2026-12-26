@@ -1813,16 +1813,25 @@
             },
             "type": "array"
           },
+          "has_more_snapshots": {
+            "type": "boolean"
+          },
           "snapshots": {
             "items": {
               "$ref": "#/components/schemas/SourceSnapshot"
             },
             "type": "array"
+          },
+          "total_snapshot_count": {
+            "minimum": 0,
+            "type": "integer"
           }
         },
         "required": [
           "connection",
           "snapshots",
+          "total_snapshot_count",
+          "has_more_snapshots",
           "discovery_jobs"
         ],
         "type": "object"
@@ -13863,6 +13872,32 @@
     "/api/connections/overview": {
       "get": {
         "operationId": "listConnectionsOverview",
+        "parameters": [
+          {
+            "description": "Maximum number of newest snapshots to return per connection (default 20, clamped to 1..=100; returned in (discovered_at, id) ascending order)",
+            "in": "query",
+            "name": "snapshot_limit",
+            "required": false,
+            "schema": {
+              "default": 20,
+              "maximum": 100,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Maximum number of newest discovery jobs to return per connection (default 5, clamped to 1..=100; returned newest first)",
+            "in": "query",
+            "name": "discovery_job_limit",
+            "required": false,
+            "schema": {
+              "default": 5,
+              "maximum": 100,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -13936,7 +13971,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "List configured source connections paired with their discovered snapshots and discovery jobs",
+        "summary": "List configured source connections paired with bounded slices of their recent snapshots and discovery jobs",
         "tags": [
           "connections"
         ]
