@@ -133,7 +133,7 @@ python3 .github/scripts/verify_migrations_roundtrip.py
 docker compose -f deploy/docker-compose.yml down -v
 ```
 
-Before tagging a `v*` release, verify all manifests match the target version (`python3 .github/scripts/check_release_version.py <version>`). See [docs/ci.md#release-workflow-and-local-container-builds](docs/ci.md#release-workflow-and-local-container-builds) for the staged OCI promotion flow and `sha256sum -c SHA256SUMS` / `cosign verify-blob` / `gh attestation verify` commands covering binary archives and all five SBOMs.
+Before tagging a `v*` release, verify all manifests match the target version (`python3 .github/scripts/check_release_version.py <version>`). See [docs/ci.md#release-workflow-and-local-container-builds](docs/ci.md#release-workflow-and-local-container-builds) for the staged OCI promotion flow and `sha256sum -c SHA256SUMS` / `cosign verify-blob` / `gh attestation verify` commands covering binary archives and all seven SBOMs.
 
 ### Deploy scripts (`deploy-scripts` job)
 
