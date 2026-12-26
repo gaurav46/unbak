@@ -53,35 +53,36 @@ use crate::models::{
     DeleteSecretResponse, DeleteSinkResponse, DeleteTransformPresetResponse, DeleteUserResponse,
     DiscoveryJob, DocEntry, DryRunResponse, FailDiscoveryJobRequest, FailPartitionRequest,
     FailProbeJobRequest, GovernanceReadiness, HealthResponse, HeartbeatDiscoveryJobRequest,
-    HeartbeatRequest, InvitationDeliveryStatus, KeyMetadataResponse, LeaseDiscoveryJobRequest,
-    LeaseDiscoveryJobResponse, LeasePartitionRequest, LeasePartitionResponse, LeaseProbeJobRequest,
-    LeaseProbeJobResponse, LeaseWorkRequest, LeasedWork, LineageEdge, ListUserInvitationsResponse,
-    LoginRequest, LoginResponse, LogoutOtherSessionsResponse, LogoutResponse, NotificationChannel,
-    NotificationDelivery, PartitionStatus, PasswordResetStatusResponse, Permission, PermissionInfo,
-    Pipeline, PipelineFailureAlert, PipelineScheduleStatus, PipelineSyncSummaryResponse,
-    PipelineTag, PipelineTimelineCategory, PipelineTimelineResponse, Policy,
-    PolicyDecisionResponse, PolicyExport, PolicyVersion, PolicyVersionState, PolicyVersionSummary,
-    PqcChallengeResponse, PqcEncryptedEnvelope, PqcPublicKeysResponse,
-    PreviewSchemaChangesForDraftRequest, PreviewSchemaChangesForDraftResponse, ProbeJob,
-    ProbeJobStatus, ProbeJobTargetKind, ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus,
-    PushPartitionLogsRequest, PushPartitionLogsResponse, RecordPostJobResultRequest,
-    ReportProbeProgressRequest, RequestPasswordResetRequest, RequestPasswordResetResponse,
-    ResetPasswordRequest, ResolveSchemaChangeRequest, RetryFailedPartitionsRequest,
-    ReviewClassificationRequest, RevokeApiTokenResponse, RevokeSessionResponse,
-    RevokeSessionsResponse, RevokeUserInvitationResponse, RoleRecord, RotatePqcKeysRequest,
-    RotateSecretRequest, Run, RunListResponse, RunLogEntry, RunLogLevel, RunLogsResponse,
-    RunPartition, RunStatus, SchemaChange, SchemaChangeSeverity, SchemaChangeStatus, SecretRef,
-    SeedSampleDatasetResponse, SinkPolicyTablesEntry, SinkRecord, SourceSnapshot,
-    StartPostJobRequest, StartRunRequest, SystemStatusResponse, TestConnectionRequest,
-    TestNotificationChannelDraftRequest, TestNotificationChannelDraftResponse, TestSinkRequest,
-    TestWorkspaceSmtpSettingsRequest, TestWorkspaceSmtpSettingsResponse, TransformPresetRecord,
-    UnmaskSampleRequest, UnmaskSampleResponse, UpdateClassificationRulePackRequest,
-    UpdateConnectionRequest, UpdateNotificationChannelRequest, UpdatePipelineRequest,
-    UpdatePipelineScheduleRequest, UpdatePipelineTagRequest, UpdatePolicyRequest,
-    UpdateRoleRequest, UpdateSecretRequest, UpdateSinkRequest, UpdateTransformPresetRequest,
-    UpdateUserRequest, UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UserProfile,
-    ValidateInvitationResponse, ValidatePasswordResetResponse, WorkerActivityKind, WorkerStatus,
-    WorkspaceSmtpSettings,
+    HeartbeatRequest, ImportPipelineRequest, InvitationDeliveryStatus, KeyMetadataResponse,
+    LeaseDiscoveryJobRequest, LeaseDiscoveryJobResponse, LeasePartitionRequest,
+    LeasePartitionResponse, LeaseProbeJobRequest, LeaseProbeJobResponse, LeaseWorkRequest,
+    LeasedWork, LineageEdge, ListUserInvitationsResponse, LoginRequest, LoginResponse,
+    LogoutOtherSessionsResponse, LogoutResponse, NotificationChannel, NotificationDelivery,
+    PIPELINE_EXPORT_VERSION, PartitionStatus, PasswordResetStatusResponse, Permission,
+    PermissionInfo, Pipeline, PipelineExport, PipelineFailureAlert, PipelineImportMode,
+    PipelineScheduleStatus, PipelineSyncSummaryResponse, PipelineTag, PipelineTimelineCategory,
+    PipelineTimelineResponse, Policy, PolicyDecisionResponse, PolicyExport, PolicyVersion,
+    PolicyVersionState, PolicyVersionSummary, PqcChallengeResponse, PqcEncryptedEnvelope,
+    PqcPublicKeysResponse, PreviewSchemaChangesForDraftRequest,
+    PreviewSchemaChangesForDraftResponse, ProbeJob, ProbeJobStatus, ProbeJobTargetKind,
+    ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus, PushPartitionLogsRequest,
+    PushPartitionLogsResponse, RecordPostJobResultRequest, ReportProbeProgressRequest,
+    RequestPasswordResetRequest, RequestPasswordResetResponse, ResetPasswordRequest,
+    ResolveSchemaChangeRequest, RetryFailedPartitionsRequest, ReviewClassificationRequest,
+    RevokeApiTokenResponse, RevokeSessionResponse, RevokeSessionsResponse,
+    RevokeUserInvitationResponse, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, Run,
+    RunListResponse, RunLogEntry, RunLogLevel, RunLogsResponse, RunPartition, RunStatus,
+    SchemaChange, SchemaChangeSeverity, SchemaChangeStatus, SecretRef, SeedSampleDatasetResponse,
+    SinkPolicyTablesEntry, SinkRecord, SourceSnapshot, StartPostJobRequest, StartRunRequest,
+    SystemStatusResponse, TestConnectionRequest, TestNotificationChannelDraftRequest,
+    TestNotificationChannelDraftResponse, TestSinkRequest, TestWorkspaceSmtpSettingsRequest,
+    TestWorkspaceSmtpSettingsResponse, TransformPresetRecord, UnmaskSampleRequest,
+    UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
+    UpdateNotificationChannelRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
+    UpdatePipelineTagRequest, UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest,
+    UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
+    UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UserProfile, ValidateInvitationResponse,
+    ValidatePasswordResetResponse, WorkerActivityKind, WorkerStatus, WorkspaceSmtpSettings,
 };
 use crate::notifications::{
     NotificationDispatcherConfig, TransactionalEmailOutcome, build_invitation_email_content,
@@ -689,6 +690,7 @@ pub fn build_router(mut state: AppState) -> Router {
             patch(update_pipeline_tag).delete(delete_pipeline_tag),
         )
         .route("/api/pipelines", get(list_pipelines).post(create_pipeline))
+        .route("/api/pipelines/import", post(import_pipeline))
         .route(
             "/api/pipelines/bulk-schedule",
             post(bulk_update_pipeline_schedule),
@@ -697,6 +699,7 @@ pub fn build_router(mut state: AppState) -> Router {
             "/api/pipelines/{id}",
             patch(update_pipeline).delete(delete_pipeline),
         )
+        .route("/api/pipelines/{id}/export", get(export_pipeline))
         .route("/api/pipelines/{id}/clone", post(clone_pipeline))
         .route(
             "/api/pipelines/{id}/schedule",
@@ -3818,6 +3821,107 @@ async fn update_pipeline(
         EventSeverity::Info,
     );
     Ok(Json(updated))
+}
+
+async fn export_pipeline(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(pipeline_id): ApiPath<Uuid>,
+) -> Result<Json<PipelineExport>> {
+    user.require_permission(Permission::CatalogRead)?;
+    Ok(Json(state.store.export_pipeline(pipeline_id).await?))
+}
+
+fn sanitize_import_deser_error(err: &serde_json::Error) -> String {
+    let msg = err.to_string();
+    if let Some(rest) = msg.strip_prefix("unknown field `")
+        && let Some(field) = rest.split('`').next()
+    {
+        return format!("unknown field `{field}` is not allowed in pipeline import payload");
+    }
+    if let Some(rest) = msg.strip_prefix("missing field `")
+        && let Some(field) = rest.split('`').next()
+    {
+        return format!("missing required field `{field}` in pipeline import payload");
+    }
+    "request body does not match the v1 pipeline import JSON schema".to_owned()
+}
+
+fn parse_import_pipeline_request(value: serde_json::Value) -> Result<ImportPipelineRequest> {
+    let Some(obj) = value.as_object() else {
+        return Err(ServerError::BadRequest(
+            "pipeline import payload must be a JSON object".to_owned(),
+        ));
+    };
+    if let Some(export_val) = obj.get("export") {
+        let Some(export_obj) = export_val.as_object() else {
+            return Err(ServerError::BadRequest(
+                "export: must be a JSON object".to_owned(),
+            ));
+        };
+        match export_obj.get("export_version") {
+            Some(serde_json::Value::String(v)) if v == PIPELINE_EXPORT_VERSION => {}
+            Some(_) => {
+                return Err(ServerError::BadRequest(format!(
+                    "export_version: unsupported pipeline export version (expected \"{PIPELINE_EXPORT_VERSION}\")"
+                )));
+            }
+            None => {
+                return Err(ServerError::BadRequest(
+                    "export_version: missing required field `export_version`".to_owned(),
+                ));
+            }
+        }
+    }
+    serde_json::from_value::<ImportPipelineRequest>(value)
+        .map_err(|err| ServerError::BadRequest(sanitize_import_deser_error(&err)))
+}
+
+async fn import_pipeline(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiJson(raw): ApiJson<serde_json::Value>,
+) -> Result<(StatusCode, Json<Pipeline>)> {
+    user.require_permission(Permission::PipelinesManage)?;
+    let req = parse_import_pipeline_request(raw)?;
+    let mode = req.mode;
+    let imported = state.store.import_pipeline(&user, req).await?;
+    match mode {
+        PipelineImportMode::Create => {
+            emit_event(
+                &state,
+                &user,
+                RealtimeEventKind::PipelineCreated,
+                "pipeline",
+                imported.id.to_string(),
+                None,
+                format!(
+                    "{} imported pipeline \"{}\"",
+                    user.profile.username, imported.name
+                ),
+                None,
+                EventSeverity::Success,
+            );
+            Ok((StatusCode::CREATED, Json(imported)))
+        }
+        PipelineImportMode::Update => {
+            emit_event(
+                &state,
+                &user,
+                RealtimeEventKind::PipelineUpdated,
+                "pipeline",
+                imported.id.to_string(),
+                None,
+                format!(
+                    "{} updated pipeline \"{}\" via JSON import",
+                    user.profile.username, imported.name
+                ),
+                None,
+                EventSeverity::Info,
+            );
+            Ok((StatusCode::OK, Json(imported)))
+        }
+    }
 }
 
 async fn delete_pipeline(

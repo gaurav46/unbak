@@ -4674,6 +4674,184 @@ pub struct DeletePipelineResponse {
     pub deleted: bool,
 }
 
+/// Current schema version for [`PipelineExport`] JSON bundles.
+pub const PIPELINE_EXPORT_VERSION: &str = "1";
+
+/// Human-readable tag reference embedded in [`PipelineExportReferences`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PipelineExportTagRef {
+    /// Workspace tag ID.
+    pub id: Uuid,
+    /// Workspace tag name.
+    pub name: String,
+    /// Workspace tag color.
+    pub color: PipelineTagColor,
+}
+
+/// Human-readable reference names accompanying a [`PipelineExport`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PipelineExportReferences {
+    /// Source connection display name, if resolvable at export time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_name: Option<String>,
+    /// Target sink display name, if resolvable at export time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sink_name: Option<String>,
+    /// Policy display name, if resolvable at export time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_name: Option<String>,
+    /// Human-readable tag metadata for tags assigned to the exported pipeline.
+    #[serde(default)]
+    pub tags: Vec<PipelineExportTagRef>,
+}
+
+/// Portable pipeline configuration serialized inside [`PipelineExport`].
+///
+/// Omits ephemeral runtime counters, failure streaks, pending discovery state, and timestamps.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct PipelineExportConfig {
+    /// Pipeline name.
+    pub name: String,
+    /// Source connection ID.
+    pub connection_id: Uuid,
+    /// Target sink ID.
+    pub sink_id: Uuid,
+    /// Policy ID.
+    pub policy_id: Uuid,
+    /// Approved policy version number.
+    pub policy_version: u32,
+    /// Target write mode.
+    pub target_mode: TargetMode,
+    /// Schema-drift gate policy.
+    pub drift_policy: DriftPolicy,
+    /// Whether pre-run schema freshness checks are enabled before scheduled runs.
+    #[serde(default)]
+    pub pre_run_freshness_check_enabled: bool,
+    /// Maximum allowed age (in seconds) of the latest completed snapshot (`60..=86400`).
+    #[serde(default = "default_pre_run_freshness_limit_secs")]
+    pub pre_run_freshness_limit_secs: u32,
+    /// Optional 5-field cron schedule.
+    #[serde(default)]
+    pub schedule_cron: Option<String>,
+    /// Optional IANA timezone identifier for evaluating `schedule_cron` (`None` = UTC).
+    #[serde(default)]
+    pub schedule_timezone: Option<String>,
+    /// Whether the exported pipeline had automated recurring runs enabled at export time.
+    /// Imported pipelines stay paused by default unless `activate_schedule: true` is passed.
+    #[serde(default)]
+    pub schedule_enabled: bool,
+    /// Consecutive terminal failures required before emitting a warning (`None` disables warnings).
+    #[serde(default = "default_failure_warning_count")]
+    pub failure_warning_count: Option<u32>,
+    /// Minimum hours spanned by the failure streak before emitting a warning.
+    #[serde(default = "default_failure_warning_window_hours")]
+    pub failure_warning_window_hours: u32,
+    /// Consecutive terminal failures required before auto-pausing (`None` disables auto-pause).
+    #[serde(default = "default_failure_auto_disable_count")]
+    pub failure_auto_disable_count: Option<u32>,
+    /// Minimum hours spanned by the failure streak before auto-pausing.
+    #[serde(default = "default_failure_auto_disable_window_hours")]
+    pub failure_auto_disable_window_hours: u32,
+    /// Ordered post-commit SQL scripts attached to the pipeline.
+    #[serde(default)]
+    pub post_job_scripts: Vec<PostJobScriptInput>,
+    /// Maximum execution attempts per partition for transient failures (`1..=20`).
+    #[serde(default = "default_retry_max_attempts")]
+    pub retry_max_attempts: u32,
+    /// Initial exponential backoff delay in seconds before the first retry (`1..=3600`).
+    #[serde(default = "default_retry_initial_delay_secs")]
+    pub retry_initial_delay_secs: u32,
+    /// Maximum exponential backoff cap in seconds (`>= retry_initial_delay_secs`).
+    #[serde(default = "default_retry_max_delay_secs")]
+    pub retry_max_delay_secs: u32,
+    /// Exponential backoff multiplier (`1.0..=10.0`).
+    #[serde(default = "default_retry_backoff_multiplier")]
+    pub retry_backoff_multiplier: f64,
+    /// Destination namespace resolution strategy.
+    #[serde(default)]
+    pub destination_namespace_mode: DestinationNamespaceMode,
+    /// Optional custom destination namespace format or template.
+    #[serde(default)]
+    pub destination_namespace_format: Option<String>,
+    /// Optional destination table name prefix.
+    #[serde(default)]
+    pub destination_table_prefix: Option<String>,
+    /// Workspace tag IDs assigned to the pipeline.
+    #[serde(default)]
+    pub tag_ids: Vec<Uuid>,
+}
+
+/// Versioned JSON export bundle returned by `GET /api/pipelines/{id}/export`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct PipelineExport {
+    /// Schema version of the export envelope (`"1"`).
+    pub export_version: String,
+    /// Portable pipeline configuration.
+    pub pipeline: PipelineExportConfig,
+    /// Human-readable reference names for connection, sink, policy, and tags.
+    #[serde(default)]
+    pub references: PipelineExportReferences,
+}
+
+/// Import target mode for `POST /api/pipelines/import`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PipelineImportMode {
+    /// Create a brand-new pipeline from the imported configuration.
+    #[default]
+    Create,
+    /// Update an existing idle pipeline identified by `target_pipeline_id`.
+    Update,
+}
+
+/// Optional explicit binding and metadata overrides applied during `POST /api/pipelines/import`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ImportPipelineOverrides {
+    /// Optional replacement pipeline name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Optional remapped source connection ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_id: Option<Uuid>,
+    /// Optional remapped target sink ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sink_id: Option<Uuid>,
+    /// Optional remapped policy ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_id: Option<Uuid>,
+    /// Optional remapped approved policy version number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_version: Option<u32>,
+    /// Optional remapped list of workspace tag IDs (max 10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag_ids: Option<Vec<Uuid>>,
+}
+
+/// Request body for `POST /api/pipelines/import`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ImportPipelineRequest {
+    /// Whether to create a new pipeline or update an existing pipeline (defaults to `create`).
+    #[serde(default)]
+    pub mode: PipelineImportMode,
+    /// Target pipeline ID to update (required when `mode` is `update`, forbidden when `create`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_pipeline_id: Option<Uuid>,
+    /// Versioned pipeline export bundle (`export_version: "1"`).
+    pub export: PipelineExport,
+    /// Optional explicit reference remapping and name override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overrides: Option<ImportPipelineOverrides>,
+    /// Whether to activate the imported cron schedule immediately (defaults to `false`, keeping schedules paused).
+    #[serde(default)]
+    pub activate_schedule: bool,
+}
+
 /// Request body for `PATCH /api/pipelines/{id}/schedule`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct UpdatePipelineScheduleRequest {

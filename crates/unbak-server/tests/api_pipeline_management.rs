@@ -20,8 +20,8 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 use unbak_core::DestinationNamespaceMode;
 use unbak_server::models::{
-    AuditListResponse, BulkPipelineScheduleResponse, DriftPolicy, LoginResponse, Pipeline, Role,
-    Run,
+    AuditListResponse, BulkPipelineScheduleResponse, DriftPolicy, LoginResponse, Pipeline,
+    PipelineExport, Role, Run,
 };
 use unbak_server::{
     AppState, EventHub, InMemoryStore, MetadataStore, NewUser, RealtimeEventKind, build_router,
@@ -1953,4 +1953,453 @@ async fn start_run_selected_tables_filters_planning_targets_keys_and_validates()
     assert_eq!(full_run.destination_targets.len(), 2);
     assert!(full_run.key_versions.contains_key("orders-key"));
     assert!(full_run.key_versions.contains_key("payments-key"));
+}
+
+#[tokio::test]
+async fn pipeline_export_and_import_round_trip_create_update_and_rbac() {
+    let fx = setup_fixture().await;
+    let mut rx = fx.events.subscribe();
+
+    // 1. Create a workspace tag and a pipeline with schedule, naming, and retry settings.
+    let (st, tag_body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/pipeline-tags",
+        Some(&fx.operator_tok),
+        Some(json!({ "name": "prod-backup", "color": "emerald" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create tag: {tag_body}");
+    let tag_id = Uuid::parse_str(tag_body["id"].as_str().expect("tag id")).expect("uuid");
+
+    let (st, created_body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/pipelines",
+        Some(&fx.operator_tok),
+        Some(json!({
+            "name": "orders-export-source",
+            "connection_id": fx.connection_id,
+            "sink_id": fx.sink_id,
+            "policy_id": fx.policy_id,
+            "policy_version": 1,
+            "target_mode": "raw",
+            "drift_policy": "block_breaking",
+            "pre_run_freshness_check_enabled": true,
+            "pre_run_freshness_limit_secs": 1200,
+            "schedule_cron": "0 2 * * *",
+            "schedule_timezone": "UTC",
+            "retry_max_attempts": 7,
+            "retry_initial_delay_secs": 15,
+            "retry_max_delay_secs": 450,
+            "retry_backoff_multiplier": 2.5,
+            "destination_namespace_mode": "custom",
+            "destination_namespace_format": "analytics_${SOURCE_NAMESPACE}",
+            "destination_table_prefix": "stg_",
+            "tag_ids": [tag_id]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create pipeline: {created_body}");
+    let source: Pipeline = serde_json::from_value(created_body).expect("source pipeline");
+
+    // Enable schedule and customize failure thresholds on the source pipeline.
+    let (st, sched_body) = send_json(
+        &fx.app,
+        Method::PATCH,
+        &format!("/api/pipelines/{}/schedule", source.id),
+        Some(&fx.operator_tok),
+        Some(json!({
+            "schedule_enabled": true,
+            "failure_warning_count": 3,
+            "failure_warning_window_hours": 48,
+            "failure_auto_disable_count": 6,
+            "failure_auto_disable_window_hours": 120
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "enable schedule: {sched_body}");
+
+    // 2. Viewer (catalog:read without pipelines:manage) can export.
+    let (st, export_body) = send_json(
+        &fx.app,
+        Method::GET,
+        &format!("/api/pipelines/{}/export", source.id),
+        Some(&fx.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "viewer export: {export_body}");
+    assert_eq!(export_body["export_version"], json!("1"));
+    assert_eq!(
+        export_body["pipeline"]["name"],
+        json!("orders-export-source")
+    );
+    assert_eq!(export_body["pipeline"]["schedule_enabled"], json!(true));
+    assert_eq!(export_body["pipeline"]["failure_warning_count"], json!(3));
+    assert_eq!(
+        export_body["pipeline"]["failure_auto_disable_count"],
+        json!(6)
+    );
+    assert_eq!(export_body["pipeline"]["retry_max_attempts"], json!(7));
+    assert_eq!(
+        export_body["pipeline"]["destination_table_prefix"],
+        json!("stg_")
+    );
+    assert!(
+        export_body["references"]["connection_name"]
+            .as_str()
+            .is_some()
+    );
+    assert!(export_body["references"]["sink_name"].as_str().is_some());
+    assert!(export_body["references"]["policy_name"].as_str().is_some());
+    assert_eq!(
+        export_body["references"]["tags"].as_array().map(Vec::len),
+        Some(1)
+    );
+    // Ephemeral runtime fields must be omitted.
+    let pipe_obj = export_body["pipeline"]
+        .as_object()
+        .expect("pipeline object");
+    for ephemeral in [
+        "id",
+        "created_by",
+        "created_at",
+        "next_run_at",
+        "last_scheduled_at",
+        "consecutive_failures",
+        "first_failure_at",
+        "auto_disabled_at",
+    ] {
+        assert!(
+            !pipe_obj.contains_key(ephemeral),
+            "exported pipeline must omit ephemeral field `{ephemeral}`"
+        );
+    }
+    let exported: PipelineExport =
+        serde_json::from_value(export_body.clone()).expect("deserialize PipelineExport");
+    assert_eq!(exported.export_version, "1");
+
+    // Unauthenticated export returns 401; unknown pipeline returns 404.
+    let (st, _) = send_json(
+        &fx.app,
+        Method::GET,
+        &format!("/api/pipelines/{}/export", source.id),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    let (st, _) = send_json(
+        &fx.app,
+        Method::GET,
+        &format!("/api/pipelines/{}/export", Uuid::new_v4()),
+        Some(&fx.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // 3. Viewer cannot import (403 Forbidden).
+    let (st, _) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/pipelines/import",
+        Some(&fx.viewer_tok),
+        Some(json!({
+            "mode": "create",
+            "export": export_body,
+            "overrides": { "name": "viewer-should-fail" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Drain earlier events before asserting import events.
+    while rx.try_recv().is_ok() {}
+
+    // 4. Operator imports in create mode — schedule must default to paused despite export having schedule_enabled: true.
+    let (st, imported_body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/pipelines/import",
+        Some(&fx.operator_tok),
+        Some(json!({
+            "mode": "create",
+            "export": export_body,
+            "overrides": { "name": "orders-imported-paused" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "import create: {imported_body}");
+    let imported: Pipeline = serde_json::from_value(imported_body).expect("imported pipeline");
+    assert_ne!(imported.id, source.id);
+    assert_eq!(imported.name, "orders-imported-paused");
+    assert_eq!(imported.schedule_cron.as_deref(), Some("0 2 * * *"));
+    assert!(
+        !imported.schedule_enabled,
+        "imported schedule must stay paused by default"
+    );
+    assert!(imported.next_run_at.is_none());
+    assert_eq!(imported.failure_warning_count, Some(3));
+    assert_eq!(imported.failure_auto_disable_count, Some(6));
+    assert_eq!(imported.retry_max_attempts, 7);
+    assert_eq!(imported.destination_table_prefix.as_deref(), Some("stg_"));
+    assert_eq!(imported.tags.len(), 1);
+    assert_eq!(imported.tags[0].id, tag_id);
+
+    let ev = rx.try_recv().expect("PipelineCreated event");
+    assert_eq!(ev.event.kind, RealtimeEventKind::PipelineCreated);
+    assert_eq!(ev.event.resource_id, imported.id.to_string());
+
+    // 5. Operator imports with activate_schedule: true opt-in.
+    let (st, active_body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/pipelines/import",
+        Some(&fx.operator_tok),
+        Some(json!({
+            "mode": "create",
+            "export": export_body,
+            "overrides": { "name": "orders-imported-active", "tag_ids": [] },
+            "activate_schedule": true
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "import create active: {active_body}"
+    );
+    let active_pipe: Pipeline = serde_json::from_value(active_body).expect("active pipeline");
+    assert!(active_pipe.schedule_enabled);
+    assert!(active_pipe.next_run_at.is_some());
+    assert!(active_pipe.tags.is_empty());
+
+    // 6. Modify source pipeline, then restore via import mode: "update".
+    let (st, _) = send_json(
+        &fx.app,
+        Method::PATCH,
+        &format!("/api/pipelines/{}", source.id),
+        Some(&fx.operator_tok),
+        Some(json!({
+            "drift_policy": "warn",
+            "retry_max_attempts": 2,
+            "destination_table_prefix": "edited_"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    while rx.try_recv().is_ok() {}
+
+    let (st, restored_body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/pipelines/import",
+        Some(&fx.operator_tok),
+        Some(json!({
+            "mode": "update",
+            "target_pipeline_id": source.id,
+            "export": export_body
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "import update: {restored_body}");
+    let restored: Pipeline = serde_json::from_value(restored_body).expect("restored pipeline");
+    assert_eq!(restored.id, source.id);
+    assert_eq!(restored.drift_policy, DriftPolicy::BlockBreaking);
+    assert_eq!(restored.retry_max_attempts, 7);
+    assert_eq!(restored.destination_table_prefix.as_deref(), Some("stg_"));
+    assert!(
+        !restored.schedule_enabled,
+        "update import must pause schedule unless activate_schedule is true"
+    );
+
+    let ev = rx.try_recv().expect("PipelineUpdated event");
+    assert_eq!(ev.event.kind, RealtimeEventKind::PipelineUpdated);
+    assert_eq!(ev.event.resource_id, source.id.to_string());
+
+    // 7. Verify pipeline.import audit events were recorded.
+    let (st, audit_body) = send_json(
+        &fx.app,
+        Method::GET,
+        "/api/audit?action=pipeline.import",
+        Some(&fx.approver_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "audit query: {audit_body}");
+    let audit: AuditListResponse = serde_json::from_value(audit_body).expect("audit list");
+    assert!(
+        audit.entries.len() >= 3,
+        "expected >= 3 pipeline.import audit entries, got {}",
+        audit.entries.len()
+    );
+}
+
+#[tokio::test]
+async fn pipeline_import_validation_errors_and_atomic_rejection() {
+    let fx = setup_fixture().await;
+
+    let (st, created_body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/pipelines",
+        Some(&fx.operator_tok),
+        Some(json!({
+            "name": "valid-baseline",
+            "connection_id": fx.connection_id,
+            "sink_id": fx.sink_id,
+            "policy_id": fx.policy_id,
+            "policy_version": 1,
+            "target_mode": "raw"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let baseline: Pipeline = serde_json::from_value(created_body).expect("baseline");
+
+    let (st, export_body) = send_json(
+        &fx.app,
+        Method::GET,
+        &format!("/api/pipelines/{}/export", baseline.id),
+        Some(&fx.operator_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 1. Unsupported export_version -> 400.
+    let mut bad_ver = export_body.clone();
+    bad_ver["export_version"] = json!("99");
+    let (st, err) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/pipelines/import",
+        Some(&fx.operator_tok),
+        Some(json!({ "mode": "create", "export": bad_ver })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "bad export_version: {err}");
+    assert_eq!(err["error"]["code"], json!("bad_request"));
+
+    // 2. Unknown field in schema -> 400.
+    let mut unknown_field = export_body.clone();
+    unknown_field["pipeline"]["unexpected_secret"] = json!("nope");
+    let (st, err) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/pipelines/import",
+        Some(&fx.operator_tok),
+        Some(json!({ "mode": "create", "export": unknown_field })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "unknown field: {err}");
+    assert_eq!(err["error"]["code"], json!("bad_request"));
+
+    // 3. Update mode without target_pipeline_id -> 400; create mode with target_pipeline_id -> 400.
+    let (st, _) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/pipelines/import",
+        Some(&fx.operator_tok),
+        Some(json!({ "mode": "update", "export": export_body })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let (st, _) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/pipelines/import",
+        Some(&fx.operator_tok),
+        Some(json!({
+            "mode": "create",
+            "target_pipeline_id": baseline.id,
+            "export": export_body
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 4. Unapproved draft policy version -> 422.
+    let (st, draft_ver_body) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/policies/{}/versions", fx.policy_id),
+        Some(&fx.operator_tok),
+        Some(json!({
+            "definition": {
+                "tables": [{
+                    "schema_name": "dbo",
+                    "table_name": "Patients",
+                    "columns": [
+                        { "column": "PatientId", "action": "keep", "classification": "public" }
+                    ],
+                    "row_rules": []
+                }]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "create draft version: {draft_ver_body}"
+    );
+    let draft_ver = draft_ver_body["version"].as_u64().expect("version");
+
+    let (st, err) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/pipelines/import",
+        Some(&fx.operator_tok),
+        Some(json!({
+            "mode": "create",
+            "export": export_body,
+            "overrides": {
+                "name": "should-fail-unapproved",
+                "policy_version": draft_ver
+            }
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "unapproved version: {err}"
+    );
+
+    // 5. Missing connection_id -> 404.
+    let (st, _) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/pipelines/import",
+        Some(&fx.operator_tok),
+        Some(json!({
+            "mode": "create",
+            "export": export_body,
+            "overrides": {
+                "name": "should-fail-missing-conn",
+                "connection_id": Uuid::new_v4()
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // 6. Verify no partial pipelines were created.
+    let (st, list_body) = send_json(
+        &fx.app,
+        Method::GET,
+        "/api/pipelines",
+        Some(&fx.operator_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let pipelines: Vec<Pipeline> = serde_json::from_value(list_body).expect("pipelines");
+    assert_eq!(pipelines.len(), 1);
+    assert_eq!(pipelines[0].id, baseline.id);
 }
