@@ -1,4 +1,4 @@
-import { useCallback, useId, useRef, type ReactNode, type RefObject } from 'react';
+import { useCallback, useId, useMemo, useRef, type ReactNode, type RefObject } from 'react';
 import { Loader2 } from 'lucide-react';
 import { Select, type SelectProps } from './FormControls';
 import { LoadingStatus } from './LiveStatusRegion';
@@ -13,6 +13,38 @@ export interface PickerQueryStatus {
   isFetching?: boolean;
   /** Retry handler invoked when the user clicks Retry. */
   onRetry?: () => void;
+}
+
+export interface PickerQueryLike {
+  isLoading: boolean;
+  error: unknown;
+  isFetching: boolean;
+  refetch: () => unknown;
+}
+
+export function usePickerQueryStatus(query: PickerQueryLike, enabled?: true): PickerQueryStatus;
+export function usePickerQueryStatus(query: PickerQueryLike, enabled: false): undefined;
+export function usePickerQueryStatus(
+  query: PickerQueryLike,
+  enabled: boolean,
+): PickerQueryStatus | undefined;
+export function usePickerQueryStatus(
+  query: PickerQueryLike,
+  enabled = true,
+): PickerQueryStatus | undefined {
+  const { isLoading, error, isFetching, refetch } = query;
+  return useMemo<PickerQueryStatus | undefined>(
+    () =>
+      enabled
+        ? {
+            isLoading,
+            error,
+            isFetching,
+            onRetry: () => void refetch(),
+          }
+        : undefined,
+    [enabled, isLoading, error, isFetching, refetch],
+  );
 }
 
 export interface PickerQueryStateProps extends PickerQueryStatus {

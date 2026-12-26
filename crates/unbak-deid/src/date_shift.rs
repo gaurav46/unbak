@@ -373,14 +373,7 @@ pub(crate) fn date_shift_array_with_cache(
     #[cfg(test)] stats: Option<&mut DateShiftLookupStats>,
 ) -> Result<ArrayRef> {
     let n = array.len();
-    let actual_key_len = row_indices.map_or_else(|| entity_keys.len(), <[usize]>::len);
-    if actual_key_len != n {
-        return Err(DeidError::LengthMismatch {
-            column: column.to_owned(),
-            expected: n,
-            actual: actual_key_len,
-        });
-    }
+    entity_keys.validate_len(column, n, row_indices)?;
     if !matches!(
         array.data_type(),
         DataType::Date32 | DataType::Timestamp(TimeUnit::Microsecond | TimeUnit::Nanosecond, None)

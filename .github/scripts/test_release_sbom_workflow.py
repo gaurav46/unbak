@@ -12,10 +12,17 @@ import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 RELEASE_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "release.yml"
+STAGE_RELEASE_DIST_ACTION_PATH = (
+    REPO_ROOT / ".github" / "actions" / "stage-release-dist" / "action.yml"
+)
 
 
 def _load_release_workflow() -> dict:
     return yaml.safe_load(RELEASE_WORKFLOW_PATH.read_text(encoding="utf-8"))
+
+
+def _load_stage_release_dist_action() -> dict:
+    return yaml.safe_load(STAGE_RELEASE_DIST_ACTION_PATH.read_text(encoding="utf-8"))
 
 
 def _create_dist_fixtures(
@@ -115,18 +122,94 @@ class ReleaseSbomWorkflowTest(unittest.TestCase):
         )
 
         for job_name in ("bundle-dry-run", "publish-release"):
-            job = workflow["jobs"][job_name]
-            checksum_step = next(
-                (s for s in job["steps"] if s.get("name") == "Generate SHA256SUMS"),
+            steps = workflow["jobs"][job_name]["steps"]
+            checkout_idx = next(
+                (
+                    i
+                    for i, s in enumerate(steps)
+                    if s.get("uses", "").startswith("actions/checkout@")
+                ),
                 None,
             )
-            self.assertIsNotNone(checksum_step, msg=f"Generate SHA256SUMS missing in {job_name}")
-            script = checksum_step["run"]
+            self.assertIsNotNone(
+                checkout_idx,
+                msg=f"actions/checkout missing in {job_name}",
+            )
+            self.assertIs(
+                steps[checkout_idx].get("with", {}).get("persist-credentials"),
+                False,
+                msg=f"actions/checkout in {job_name} must set persist-credentials: false",
+            )
 
-            # Valid 7 SBOMs succeed and all 7 appear in SHA256SUMS.
-            with tempfile.TemporaryDirectory() as tmpdir:
+            stage_idx = next(
+                (
+                    i
+                    for i, s in enumerate(steps)
+                    if s.get("uses") == "./.github/actions/stage-release-dist"
+                ),
+                None,
+            )
+            self.assertIsNotNone(
+                stage_idx,
+                msg=f"./.github/actions/stage-release-dist missing in {job_name}",
+            )
+            self.assertLess(
+                checkout_idx,
+                stage_idx,
+                msg=f"actions/checkout must precede ./.github/actions/stage-release-dist in {job_name}",
+            )
+
+        action = _load_stage_release_dist_action()
+        self.assertEqual(action.get("runs", {}).get("using"), "composite")
+        action_steps = action["runs"]["steps"]
+        checksum_step = next(
+            (s for s in action_steps if s.get("name") == "Generate SHA256SUMS"),
+            None,
+        )
+        self.assertIsNotNone(
+            checksum_step,
+            msg="Generate SHA256SUMS missing in stage-release-dist action",
+        )
+        self.assertEqual(
+            checksum_step.get("shell"),
+            "bash",
+            msg="Generate SHA256SUMS in stage-release-dist action must set shell: bash",
+        )
+        script = checksum_step["run"]
+
+        # Valid 7 SBOMs succeed and all 7 appear in SHA256SUMS.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _create_dist_fixtures(root / "dist", sbom_names=VALID_SEVEN_SBOMS)
+            proc = subprocess.run(
+                ["bash", "-c", script],
+                cwd=root,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                msg=f"stage-release-dist failed on 7 valid SBOMs: {proc.stdout}\n{proc.stderr}",
+            )
+            checksums = (root / "dist" / "SHA256SUMS").read_text(encoding="utf-8")
+            for sbom_name in VALID_SEVEN_SBOMS:
+                self.assertIn(sbom_name, checksums)
+
+        # Fail closed on 5, 6, 8 SBOMs, or unqualified container SBOM names.
+        invalid_cases = {
+            "five_sboms": VALID_SEVEN_SBOMS[:5],
+            "six_sboms": VALID_SEVEN_SBOMS[:6],
+            "eight_sboms": VALID_SEVEN_SBOMS
+            + ["unbak-extra-0.1.0-linux-amd64-container.spdx.json"],
+            "unqualified_container_sbom": VALID_SEVEN_SBOMS[:6]
+            + ["unbak-worker-0.1.0-container.spdx.json"],
+        }
+        for case_name, sboms in invalid_cases.items():
+            with self.subTest(case=case_name), tempfile.TemporaryDirectory() as tmpdir:
                 root = Path(tmpdir)
-                _create_dist_fixtures(root / "dist", sbom_names=VALID_SEVEN_SBOMS)
+                _create_dist_fixtures(root / "dist", sbom_names=sboms)
                 proc = subprocess.run(
                     ["bash", "-c", script],
                     cwd=root,
@@ -134,41 +217,12 @@ class ReleaseSbomWorkflowTest(unittest.TestCase):
                     text=True,
                     check=False,
                 )
-                self.assertEqual(
+                self.assertNotEqual(
                     proc.returncode,
                     0,
-                    msg=f"{job_name} failed on 7 valid SBOMs: {proc.stdout}\n{proc.stderr}",
+                    msg=f"stage-release-dist unexpectedly passed for {case_name}",
                 )
-                checksums = (root / "dist" / "SHA256SUMS").read_text(encoding="utf-8")
-                for sbom_name in VALID_SEVEN_SBOMS:
-                    self.assertIn(sbom_name, checksums)
-
-            # Fail closed on 5, 6, 8 SBOMs, or unqualified container SBOM names.
-            invalid_cases = {
-                "five_sboms": VALID_SEVEN_SBOMS[:5],
-                "six_sboms": VALID_SEVEN_SBOMS[:6],
-                "eight_sboms": VALID_SEVEN_SBOMS
-                + ["unbak-extra-0.1.0-linux-amd64-container.spdx.json"],
-                "unqualified_container_sbom": VALID_SEVEN_SBOMS[:6]
-                + ["unbak-worker-0.1.0-container.spdx.json"],
-            }
-            for case_name, sboms in invalid_cases.items():
-                with self.subTest(job=job_name, case=case_name), tempfile.TemporaryDirectory() as tmpdir:
-                    root = Path(tmpdir)
-                    _create_dist_fixtures(root / "dist", sbom_names=sboms)
-                    proc = subprocess.run(
-                        ["bash", "-c", script],
-                        cwd=root,
-                        capture_output=True,
-                        text=True,
-                        check=False,
-                    )
-                    self.assertNotEqual(
-                        proc.returncode,
-                        0,
-                        msg=f"{job_name} unexpectedly passed for {case_name}",
-                    )
-                    self.assertIn("Expected 7 SBOM files in dist/", proc.stdout)
+                self.assertIn("Expected 7 SBOM files in dist/", proc.stdout)
 
     def test_upload_attestation_and_release_globs_cover_per_arch_sboms(self) -> None:
         workflow = _load_release_workflow()

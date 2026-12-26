@@ -1153,6 +1153,37 @@ struct CommittedSnapshotFiles {
     new_meta_location: String,
 }
 
+fn persist_delta_manifest(
+    data_files: Vec<DataFileEntry>,
+    schema_id: i32,
+    snap_id: i64,
+    next_seq: i64,
+    metadata_dir: &Path,
+    count_overflow_msg: &'static str,
+) -> Result<(PathBuf, ManifestFileRef)> {
+    let file_count = u64::try_from(data_files.len())
+        .map_err(|_| Error::data("IcebergSink::commit", count_overflow_msg))?;
+    let (records, bytes) = sum_file_stats(&data_files)?;
+
+    let delta = DeltaManifest {
+        format_version: ICEBERG_FORMAT_VERSION,
+        snapshot_id: snap_id,
+        sequence_number: next_seq,
+        schema_id,
+        data_files,
+    };
+    let delta_path = delta.write_atomic(metadata_dir)?;
+    let delta_path_str = path_to_utf8(&delta_path, "IcebergSink::commit")?;
+    let manifest_ref = ManifestFileRef {
+        manifest_path: delta_path_str,
+        sequence_number: next_seq,
+        added_files_count: file_count,
+        added_rows_count: records,
+        added_bytes_count: bytes,
+    };
+    Ok((delta_path, manifest_ref))
+}
+
 fn write_compacted_delta_manifest(
     base_meta: &TableMetadataV2,
     added_files: &[DataFileEntry],
@@ -1172,35 +1203,20 @@ fn write_compacted_delta_manifest(
     }
     prior_files.extend(added_files.iter().cloned());
 
-    let total_file_count = u64::try_from(prior_files.len())
-        .map_err(|_| Error::data("IcebergSink::commit", "total data file count overflow"))?;
-    let (total_records, total_bytes) = sum_file_stats(&prior_files)?;
-
-    let compacted_delta = DeltaManifest {
-        format_version: ICEBERG_FORMAT_VERSION,
-        snapshot_id: snap_id,
-        sequence_number: next_seq,
-        schema_id: base_meta.current_schema_id,
-        data_files: prior_files,
+    let (delta_path, manifest_ref) = persist_delta_manifest(
+        prior_files,
+        base_meta.current_schema_id,
+        snap_id,
+        next_seq,
+        metadata_dir,
+        "total data file count overflow",
+    )?;
+    let totals = SnapshotTotals {
+        total_data_files: manifest_ref.added_files_count,
+        total_records: manifest_ref.added_rows_count,
+        total_files_size: manifest_ref.added_bytes_count,
     };
-    let delta_path = compacted_delta.write_atomic(metadata_dir)?;
-    let delta_path_str = path_to_utf8(&delta_path, "IcebergSink::commit")?;
-    let manifest_ref = ManifestFileRef {
-        manifest_path: delta_path_str,
-        sequence_number: next_seq,
-        added_files_count: total_file_count,
-        added_rows_count: total_records,
-        added_bytes_count: total_bytes,
-    };
-    Ok((
-        delta_path,
-        vec![manifest_ref],
-        Some(SnapshotTotals {
-            total_data_files: total_file_count,
-            total_records,
-            total_files_size: total_bytes,
-        }),
-    ))
+    Ok((delta_path, vec![manifest_ref], Some(totals)))
 }
 
 fn write_incremental_delta_manifest(
@@ -1211,28 +1227,16 @@ fn write_incremental_delta_manifest(
     next_seq: i64,
     metadata_dir: &Path,
 ) -> Result<(PathBuf, Vec<ManifestFileRef>, Option<SnapshotTotals>)> {
-    let added_file_count = u64::try_from(added_files.len())
-        .map_err(|_| Error::data("IcebergSink::commit", "added data file count overflow"))?;
-    let (added_records, added_bytes) = sum_file_stats(added_files)?;
-
-    let delta = DeltaManifest {
-        format_version: ICEBERG_FORMAT_VERSION,
-        snapshot_id: snap_id,
-        sequence_number: next_seq,
+    let (delta_path, manifest_ref) = persist_delta_manifest(
+        added_files.to_vec(),
         schema_id,
-        data_files: added_files.to_vec(),
-    };
-    let delta_path = delta.write_atomic(metadata_dir)?;
-    let delta_path_str = path_to_utf8(&delta_path, "IcebergSink::commit")?;
-
+        snap_id,
+        next_seq,
+        metadata_dir,
+        "added data file count overflow",
+    )?;
     let mut manifests = parent_manifest_list.map_or_else(Vec::new, |parent| parent.manifests);
-    manifests.push(ManifestFileRef {
-        manifest_path: delta_path_str,
-        sequence_number: next_seq,
-        added_files_count: added_file_count,
-        added_rows_count: added_records,
-        added_bytes_count: added_bytes,
-    });
+    manifests.push(manifest_ref);
     Ok((delta_path, manifests, None))
 }
 
