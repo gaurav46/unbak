@@ -5310,4 +5310,192 @@ describe('TransformPresetDrawer', () => {
     expect(nextBtn).toBeEnabled();
     expect(nextBtn).toHaveFocus();
   });
+
+  it('disables noise leaf actions in json_mask, xml_mask, and regex_mask on sensitive lower-env columns', () => {
+    const queryClient = createQueryClient();
+    const session = issueMockSession('alex.steward');
+
+    for (const action of ['json_mask', 'xml_mask'] as const) {
+      const rule: PolicyColumnRule = {
+        column: 'patient_payload',
+        action,
+        classification: 'phi.direct',
+      };
+      const { unmount } = render(
+        <QueryClientProvider client={queryClient}>
+          <LiveAnnouncerProvider>
+            <SessionProvider initialSession={session}>
+              <TransformPresetDrawer
+                policyId={POLICY_CLINICAL}
+                snapshotId={SNAP_CLINICAL_FULL}
+                environment="lower-env"
+                tableRule={{ ...SAMPLE_TABLE_RULE, columns: [rule] }}
+                columnRule={rule}
+                presets={SAMPLE_PRESETS}
+                editable
+                canAuthor
+                canPreview={false}
+                onUpdateColumn={vi.fn()}
+                onClose={vi.fn()}
+              />
+            </SessionProvider>
+          </LiveAnnouncerProvider>
+        </QueryClientProvider>,
+      );
+
+      const dialog = screen.getByRole('dialog');
+      const leafSelect = within(dialog).getByLabelText(/leaf action/i);
+      const noiseOpt = within(leafSelect).getByRole('option', {
+        name: 'noise (blocked in lower-env)',
+      });
+      expect(noiseOpt).toBeDisabled();
+      expect(within(leafSelect).getByRole('option', { name: 'tokenize' })).toBeEnabled();
+      unmount();
+    }
+
+    const regexRule: PolicyColumnRule = {
+      column: 'clinical_notes',
+      action: 'regex_mask',
+      classification: 'free_text_possible_phi',
+    };
+    render(
+      <QueryClientProvider client={queryClient}>
+        <LiveAnnouncerProvider>
+          <SessionProvider initialSession={session}>
+            <TransformPresetDrawer
+              policyId={POLICY_CLINICAL}
+              snapshotId={SNAP_CLINICAL_FULL}
+              environment="lower-env"
+              tableRule={{ ...SAMPLE_TABLE_RULE, columns: [regexRule] }}
+              columnRule={regexRule}
+              presets={SAMPLE_PRESETS}
+              editable
+              canAuthor
+              canPreview={false}
+              onUpdateColumn={vi.fn()}
+              onClose={vi.fn()}
+            />
+          </SessionProvider>
+        </LiveAnnouncerProvider>
+      </QueryClientProvider>,
+    );
+
+    const dialog = screen.getByRole('dialog');
+    const groupSelect = within(dialog).getByLabelText(/rule 1 group 1 action/i);
+    expect(
+      within(groupSelect).getByRole('option', { name: 'noise (blocked in lower-env)' }),
+    ).toBeDisabled();
+    expect(within(groupSelect).getByRole('option', { name: 'tokenize' })).toBeEnabled();
+  });
+
+  it('disables forbidden lower-env presets, blocks handlePresetChange, and offers a one-click safe action for active blocked presets', async () => {
+    const user = userEvent.setup();
+    const onUpdateColumn = vi.fn();
+    const queryClient = createQueryClient();
+    const session = issueMockSession('alex.steward');
+
+    const noisePreset: TransformPresetRecord = {
+      id: '00000000-0000-0000-0000-000000000901',
+      name: 'Add Gaussian Noise',
+      description: 'Perturb numeric values',
+      action: 'noise',
+      key_name: null,
+      transform_params: { noise_mode: 'additive', scale: 2 },
+      built_in: true,
+      created_by: null,
+      created_at: '2026-04-01T00:00:00Z',
+      updated_at: '2026-04-01T00:00:00Z',
+    };
+    const jsonNoisePreset: TransformPresetRecord = {
+      id: '00000000-0000-0000-0000-000000000902',
+      name: 'JSON Noise Leaf',
+      description: 'Adds noise to JSON leaf',
+      action: 'json_mask',
+      key_name: null,
+      transform_params: {
+        path_rules: [{ path: '$.patient.ssn', action: 'noise' }],
+        on_parse_error: 'null',
+      },
+      built_in: false,
+      created_by: 'alex.steward',
+      created_at: '2026-04-01T00:00:00Z',
+      updated_at: '2026-04-01T00:00:00Z',
+    };
+    const presets = [...SAMPLE_PRESETS, noisePreset, jsonNoisePreset];
+
+    const activeBlockedRule: PolicyColumnRule = {
+      column: 'patient_ssn',
+      action: 'json_mask',
+      classification: 'phi.direct',
+      key_name: null,
+      preset_id: jsonNoisePreset.id,
+      transform_params: {
+        path_rules: [{ path: '$.patient.ssn', action: 'noise' }],
+        on_parse_error: 'null',
+      },
+    };
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <LiveAnnouncerProvider>
+          <SessionProvider initialSession={session}>
+            <TransformPresetDrawer
+              policyId={POLICY_CLINICAL}
+              snapshotId={SNAP_CLINICAL_FULL}
+              environment="lower-env"
+              tableRule={{ ...SAMPLE_TABLE_RULE, columns: [activeBlockedRule] }}
+              columnRule={activeBlockedRule}
+              presets={presets}
+              editable
+              canAuthor
+              canPreview={false}
+              onUpdateColumn={onUpdateColumn}
+              onClose={vi.fn()}
+            />
+          </SessionProvider>
+        </LiveAnnouncerProvider>
+      </QueryClientProvider>,
+    );
+
+    const dialog = screen.getByRole('dialog');
+    const presetSelect = within(dialog).getByLabelText(/workspace preset/i);
+
+    // Forbidden top-level and nested-leaf presets render disabled with (Blocked in lower-env).
+    expect(
+      within(presetSelect).getByRole('option', {
+        name: 'Add Gaussian Noise (Blocked in lower-env)',
+      }),
+    ).toBeDisabled();
+    expect(
+      within(presetSelect).getByRole('option', {
+        name: 'JSON Noise Leaf (Blocked in lower-env)',
+      }),
+    ).toBeDisabled();
+    expect(
+      within(presetSelect).getByRole('option', { name: 'HIPAA Safe Harbor DOB Shift' }),
+    ).toBeEnabled();
+
+    // Even if a change event is dispatched for a blocked preset, handlePresetChange refuses to apply it.
+    fireEvent.change(presetSelect, { target: { value: noisePreset.id } });
+    expect(onUpdateColumn).not.toHaveBeenCalled();
+
+    // Active blocked preset highlights the picker, shows role="alert", and provides a one-click safe action.
+    expect(presetSelect).toHaveAttribute('aria-invalid', 'true');
+    const alerts = within(dialog).getAllByRole('alert');
+    const presetAlert = alerts.find((el) =>
+      /blocked in lower-env: path rule action `noise` is not allowed for phi\.direct/i.test(
+        el.textContent ?? '',
+      ),
+    );
+    expect(presetAlert).toBeDefined();
+
+    const safeButton = within(presetAlert!).getByRole('button', { name: 'Use tokenize' });
+    await user.click(safeButton);
+    expect(onUpdateColumn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        action: 'tokenize',
+        preset_id: null,
+      }),
+    );
+  });
 });

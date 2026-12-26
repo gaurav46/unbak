@@ -58,6 +58,7 @@ import {
   getLowerEnvForbiddenActionReason,
   getLowerEnvForbiddenActions,
   getLowerEnvRecommendedSafeAction,
+  getPresetLowerEnvBlockReason,
 } from '../lib/lowerEnvGuardrails';
 import { POLICY_COLUMN_ACTIONS, POLICY_ROW_OVERRIDE_ACTIONS } from '../lib/policyJson';
 import { isModifiedClick, serializeRoute } from '../lib/router';
@@ -400,6 +401,21 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     () => (isOverrideMode ? presets.filter((p) => p.action !== 'drop') : presets),
     [isOverrideMode, presets],
   );
+  const blockedPresetReasons = useMemo(() => {
+    const map = new Map<string, string>();
+    if (environment !== 'lower-env') return map;
+    for (const preset of availablePresets) {
+      const reason = getPresetLowerEnvBlockReason(
+        environment,
+        effectiveRule.classification,
+        preset,
+      );
+      if (reason) {
+        map.set(preset.id, reason);
+      }
+    }
+    return map;
+  }, [availablePresets, environment, effectiveRule.classification]);
 
   const { hasPermission } = useSession();
   const announce = useLiveAnnounce();
@@ -456,6 +472,9 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
         : null,
     [effectiveRule.preset_id, availablePresets],
   );
+  const activePresetBlockReason = activePreset
+    ? (blockedPresetReasons.get(activePreset.id) ?? null)
+    : null;
   const effectiveConfirmingDelete =
     isConfirmingDelete && Boolean(activePreset && !activePreset.built_in && canAuthor && editable);
 
@@ -765,6 +784,13 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     }
     const chosen = availablePresets.find((p) => p.id === presetId);
     if (!chosen) return;
+    const blockReason =
+      blockedPresetReasons.get(chosen.id) ??
+      getPresetLowerEnvBlockReason(environment, effectiveRule.classification, chosen);
+    if (blockReason) {
+      setPresetError(blockReason);
+      return;
+    }
     const nextAction = chosen.action;
     const nextKeyName = chosen.key_name
       ? chosen.key_name
@@ -1925,13 +1951,21 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                 </p>
               ) : undefined
             }
+            aria-invalid={Boolean(activePresetBlockReason) || undefined}
             disabled={!editable}
             value={effectiveRule.preset_id ?? ''}
             onChange={(e) => handlePresetChange(e.target.value)}
-            className="flex-1 min-w-0 rounded-md px-2.5 py-1.5 text-xs"
+            className={`flex-1 min-w-0 rounded-md px-2.5 py-1.5 text-xs ${
+              activePresetBlockReason
+                ? 'border-rose-500 text-rose-900 focus:border-rose-600 focus:ring-rose-500'
+                : ''
+            }`}
           >
             <option value="">Custom / no preset</option>
-            <TransformPresetOptions presets={availablePresets} />
+            <TransformPresetOptions
+              presets={availablePresets}
+              disabledPresetReasons={blockedPresetReasons}
+            />
           </QueryBackedSelect>
           {canAuthor && editable && (
             <OutlinedButton
@@ -1999,7 +2033,25 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
           </div>
         )}
 
-        {presetError && !presetFormMode && (
+        {activePresetBlockReason && (
+          <div
+            role="alert"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] font-medium text-rose-800"
+          >
+            <span className="min-w-0 flex-1">{activePresetBlockReason}</span>
+            {editable && (
+              <button
+                type="button"
+                onClick={() => handleActionChange(safeReplacementAction)}
+                className="shrink-0 rounded-md border border-indigo-600 bg-white px-2 py-0.5 text-[11px] font-medium text-indigo-700 hover:bg-indigo-50 whitespace-nowrap"
+              >
+                Use {safeReplacementAction}
+              </button>
+            )}
+          </div>
+        )}
+
+        {presetError && !presetFormMode && presetError !== activePresetBlockReason && (
           <p role="alert" className="text-xs text-rose-700">
             {presetError}
           </p>
@@ -2271,8 +2323,8 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                 In <span className="font-mono">lower-env</span>,{' '}
                 <span className="font-mono">{effectiveRule.classification}</span> columns block{' '}
                 {isLowerEnvSecret
-                  ? 'keep, cast, redact, and generalize leaf actions.'
-                  : 'keep, cast, and generalize leaf actions (redact keep_last is capped at 4).'}
+                  ? 'keep, cast, redact, generalize, and noise leaf actions.'
+                  : 'keep, cast, generalize, and noise leaf actions (redact keep_last is capped at 4).'}
               </p>
             )}
           </div>
