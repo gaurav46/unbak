@@ -2695,8 +2695,7 @@ describe('AlertsScreen — Alert Channels & Webhooks', () => {
       }),
     );
 
-    renderAppAs('casey.admin', 'security');
-    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+    renderAppAs('casey.admin', 'alerts');
 
     const channelsRegion = await screen.findByRole('region', {
       name: /configured alert channels/i,
@@ -2788,8 +2787,7 @@ describe('AlertsScreen — Alert Channels & Webhooks', () => {
       }),
     );
 
-    render(<App initialScreen="security" initialSession={noCatalogSession} />);
-    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+    render(<App initialScreen="alerts" initialSession={noCatalogSession} />);
 
     const channelsRegion = await screen.findByRole('region', {
       name: /configured alert channels/i,

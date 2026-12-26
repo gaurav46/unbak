@@ -870,9 +870,7 @@ describe('permission-aware landing and zero-403 catalog gating', () => {
 
     // Clicking the primary return button navigates to Audit Log.
     await user.click(screen.getByRole('button', { name: 'Go to Audit Log' }));
-    expect(
-      await screen.findByRole('heading', { name: 'Audit Log', level: 1 }),
-    ).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: 'Audit Log', level: 1 })).toBeInTheDocument();
     expect(window.location.pathname).toBe('/security');
     expect(catalogApiCalls).toEqual([]);
     unmount();
@@ -928,9 +926,7 @@ describe('permission-aware landing and zero-403 catalog gating', () => {
     await user.type(screen.getByLabelText(/password/i), MOCK_PASSWORD);
     await user.click(screen.getByRole('button', { name: /^sign in$/i }));
 
-    expect(
-      await screen.findByRole('heading', { name: 'Audit Log', level: 1 }),
-    ).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: 'Audit Log', level: 1 })).toBeInTheDocument();
     await waitFor(() => {
       expect(window.location.pathname).toBe('/security');
     });
