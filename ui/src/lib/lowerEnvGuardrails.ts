@@ -1,5 +1,11 @@
-import type { ClassificationLabel, ColumnAction, PolicyEnvironment } from '../api/types';
+import type {
+  ClassificationLabel,
+  ColumnAction,
+  PolicyEnvironment,
+  TransformPresetRecord,
+} from '../api/types';
 import { POLICY_COLUMN_ACTIONS } from './policyJson';
+import { isLowerEnvLeafActionBlocked, MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST } from './transformParams';
 
 /**
  * Authoritative lower-env forbidden actions per classification label, mirroring
@@ -106,4 +112,105 @@ export function getLowerEnvForbiddenActionReason(
   }
   const labelText = label ?? 'sensitive';
   return `Blocked in lower-env: \`${action}\` is not allowed for ${labelText}`;
+}
+
+function isSensitiveLowerEnvLabel(label: ClassificationLabel): boolean {
+  return label === 'phi.direct' || label === 'free_text_possible_phi' || label === 'secret';
+}
+
+function getPresetLowerEnvBlockReasonForLabel(
+  environment: PolicyEnvironment,
+  label: ClassificationLabel,
+  preset: Pick<TransformPresetRecord, 'action' | 'transform_params'>,
+): string | null {
+  if (isLowerEnvActionForbidden(environment, label, preset.action)) {
+    return getLowerEnvForbiddenActionReason(preset.action, label);
+  }
+
+  const params = preset.transform_params;
+  if (!params) return null;
+
+  if (
+    preset.action === 'redact' &&
+    (label === 'phi.direct' || label === 'free_text_possible_phi') &&
+    typeof params.keep_last === 'number' &&
+    params.keep_last > MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST
+  ) {
+    return `Blocked in lower-env: \`redact\` with \`keep_last > ${MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST}\` is not allowed for ${label}`;
+  }
+
+  if (preset.action === 'json_mask' || preset.action === 'xml_mask') {
+    const fallback = params.on_parse_error ?? 'null';
+    if (isSensitiveLowerEnvLabel(label) && fallback === 'keep') {
+      return `Blocked in lower-env: \`on_parse_error: keep\` is not allowed for ${label}`;
+    }
+    if (label === 'secret' && fallback === 'redact') {
+      return 'Blocked in lower-env: `on_parse_error: redact` is not allowed for secret';
+    }
+    for (const sub of params.path_rules ?? []) {
+      if (isLowerEnvLeafActionBlocked(sub.action, { environment, classification: label })) {
+        return `Blocked in lower-env: path rule action \`${sub.action}\` is not allowed for ${label}`;
+      }
+      if (
+        sub.action === 'redact' &&
+        (label === 'phi.direct' || label === 'free_text_possible_phi') &&
+        typeof sub.transform_params?.keep_last === 'number' &&
+        sub.transform_params.keep_last > MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST
+      ) {
+        return `Blocked in lower-env: path rule \`redact\` with \`keep_last > ${MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST}\` is not allowed for ${label}`;
+      }
+    }
+  }
+
+  if (preset.action === 'regex_mask') {
+    const fallback = params.on_no_match ?? 'null';
+    if (isSensitiveLowerEnvLabel(label) && fallback === 'keep') {
+      return `Blocked in lower-env: \`on_no_match: keep\` is not allowed for ${label}`;
+    }
+    if (label === 'secret' && fallback === 'redact') {
+      return 'Blocked in lower-env: `on_no_match: redact` is not allowed for secret';
+    }
+    for (const rule of params.regex_rules ?? []) {
+      for (const grp of rule.groups ?? []) {
+        if (isLowerEnvLeafActionBlocked(grp.action, { environment, classification: label })) {
+          return `Blocked in lower-env: regex group action \`${grp.action}\` is not allowed for ${label}`;
+        }
+        if (
+          grp.action === 'redact' &&
+          (label === 'phi.direct' || label === 'free_text_possible_phi') &&
+          typeof grp.transform_params?.keep_last === 'number' &&
+          grp.transform_params.keep_last > MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST
+        ) {
+          return `Blocked in lower-env: regex group \`redact\` with \`keep_last > ${MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST}\` is not allowed for ${label}`;
+        }
+      }
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Return a concise lower-env block reason if `preset` violates `lower-env` guardrails
+ * (either via its top-level `action`, `redact` `keep_last` limit, fallback mode, or nested
+ * `path_rules` / `regex_rules` leaf actions) for any classification in `labels`.
+ * Returns `null` when allowed.
+ */
+export function getPresetLowerEnvBlockReason(
+  environment: PolicyEnvironment,
+  labels: ClassificationLabel | null | undefined | Iterable<ClassificationLabel | null | undefined>,
+  preset: Pick<TransformPresetRecord, 'action' | 'transform_params'>,
+): string | null {
+  if (environment !== 'lower-env' || labels == null) return null;
+  if (typeof labels === 'string') {
+    return getPresetLowerEnvBlockReasonForLabel(environment, labels, preset);
+  }
+  const seen = new Set<ClassificationLabel>();
+  for (const label of labels) {
+    if (!label || seen.has(label)) continue;
+    seen.add(label);
+    const reason = getPresetLowerEnvBlockReasonForLabel(environment, label, preset);
+    if (reason) return reason;
+  }
+  return null;
 }

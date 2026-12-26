@@ -160,6 +160,7 @@ import {
 import {
   formatLowerEnvBlockedHint,
   getLowerEnvForbiddenActions,
+  getPresetLowerEnvBlockReason,
   getUnionLowerEnvForbiddenActions,
 } from '../lib/lowerEnvGuardrails';
 import { diffPolicyDefinitions } from '../lib/policyDiff';
@@ -4440,6 +4441,7 @@ interface BulkColumnActionBarProps {
   onChangeBulkKeyName: (value: string) => void;
   canApplyBulkAttributes: boolean;
   forbiddenActions?: readonly ColumnAction[];
+  bulkAlertMessage?: string | null;
   onBulkAllow: () => void;
   onBulkDeny: () => void;
   onBulkApply: () => void;
@@ -4458,6 +4460,7 @@ function BulkColumnActionBar({
   onChangeBulkKeyName,
   canApplyBulkAttributes,
   forbiddenActions = [],
+  bulkAlertMessage = null,
   onBulkAllow,
   onBulkDeny,
   onBulkApply,
@@ -4548,11 +4551,18 @@ function BulkColumnActionBar({
         Apply
       </button>
       {extraControls}
+      {bulkAlertMessage && (
+        <p role="alert" className="w-full text-[11px] font-medium text-rose-800">
+          {bulkAlertMessage}
+        </p>
+      )}
       {blockedHint && (
         <p
-          role={isSelectedBulkActionForbidden ? 'alert' : undefined}
+          role={isSelectedBulkActionForbidden && !bulkAlertMessage ? 'alert' : undefined}
           className={`w-full text-[11px] ${
-            isSelectedBulkActionForbidden ? 'font-medium text-rose-800' : 'text-slate-600'
+            isSelectedBulkActionForbidden && !bulkAlertMessage
+              ? 'font-medium text-rose-800'
+              : 'text-slate-600'
           }`}
         >
           {blockedHint}
@@ -4858,29 +4868,42 @@ function TableRuleEditor({
     );
   };
 
-  const bulkForbiddenActions = useMemo(() => {
+  const bulkTargetClassifications = useMemo<
+    readonly (ClassificationLabel | null | undefined)[]
+  >(() => {
     if (selectedCount === 0) return [];
     if (bulkClassification !== UNCHANGED) {
-      return getLowerEnvForbiddenActions(environment, asLabel(bulkClassification));
+      return [asLabel(bulkClassification)];
     }
     const existingByName = new Map(rule.columns.map((c) => [c.column, c]));
-    return getUnionLowerEnvForbiddenActions(
-      environment,
-      visibleSelectedNames.map(
-        (name) => existingByName.get(name)?.classification ?? asLabel(catalogLabelByName.get(name)),
-      ),
+    return visibleSelectedNames.map(
+      (name) => existingByName.get(name)?.classification ?? asLabel(catalogLabelByName.get(name)),
     );
-  }, [
-    selectedCount,
-    bulkClassification,
-    environment,
-    rule.columns,
-    visibleSelectedNames,
-    catalogLabelByName,
-  ]);
+  }, [selectedCount, bulkClassification, rule.columns, visibleSelectedNames, catalogLabelByName]);
+
+  const bulkForbiddenActions = useMemo(
+    () => getUnionLowerEnvForbiddenActions(environment, bulkTargetClassifications),
+    [environment, bulkTargetClassifications],
+  );
+
+  const bulkBlockedPresetReasons = useMemo(() => {
+    const map = new Map<string, string>();
+    if (selectedCount === 0 || environment !== 'lower-env') return map;
+    for (const preset of transformPresets) {
+      const reason = getPresetLowerEnvBlockReason(environment, bulkTargetClassifications, preset);
+      if (reason) {
+        map.set(preset.id, reason);
+      }
+    }
+    return map;
+  }, [selectedCount, environment, transformPresets, bulkTargetClassifications]);
+
+  const bulkPresetBlockReason =
+    bulkPresetId !== UNCHANGED ? (bulkBlockedPresetReasons.get(bulkPresetId) ?? null) : null;
 
   const isBulkActionForbidden =
-    bulkAction !== UNCHANGED && bulkForbiddenActions.includes(bulkAction);
+    (bulkAction !== UNCHANGED && bulkForbiddenActions.includes(bulkAction)) ||
+    Boolean(bulkPresetBlockReason);
 
   const canApplyBulkAttributes =
     editable &&
@@ -4894,6 +4917,12 @@ function TableRuleEditor({
     const trimmedKey = bulkKeyName.trim();
     const chosenPreset =
       bulkPresetId !== UNCHANGED ? (presetsById.get(bulkPresetId) ?? null) : null;
+    if (
+      chosenPreset &&
+      getPresetLowerEnvBlockReason(environment, bulkTargetClassifications, chosenPreset)
+    ) {
+      return;
+    }
     const existingByName = new Map(rule.columns.map((c) => [c.column, c]));
 
     const updatedExisting = rule.columns.map((col) => {
@@ -5364,12 +5393,14 @@ function TableRuleEditor({
                   onChangeBulkKeyName={setBulkKeyName}
                   canApplyBulkAttributes={canApplyBulkAttributes}
                   forbiddenActions={bulkForbiddenActions}
+                  bulkAlertMessage={bulkPresetBlockReason}
                   onBulkAllow={applyBulkAllow}
                   onBulkDeny={applyBulkDeny}
                   onBulkApply={applyBulkAttributes}
                   beforeApplyControls={
                     <QueryBackedSelect
                       aria-label="Apply preset to selected columns"
+                      aria-invalid={Boolean(bulkPresetBlockReason) || undefined}
                       isLoading={presetsQueryStatus?.isLoading}
                       error={presetsQueryStatus?.error}
                       isFetching={presetsQueryStatus?.isFetching}
@@ -5384,10 +5415,17 @@ function TableRuleEditor({
                         setBulkPresetId(next);
                         if (next !== UNCHANGED) setBulkAction(UNCHANGED);
                       }}
-                      className="rounded-md px-2 py-1 text-xs"
+                      className={`rounded-md px-2 py-1 text-xs ${
+                        bulkPresetBlockReason
+                          ? 'border-rose-500 text-rose-900 focus:border-rose-600 focus:ring-rose-500'
+                          : ''
+                      }`}
                     >
                       <option value={UNCHANGED}>Apply preset…</option>
-                      <TransformPresetOptions presets={transformPresets} />
+                      <TransformPresetOptions
+                        presets={transformPresets}
+                        disabledPresetReasons={bulkBlockedPresetReasons}
+                      />
                     </QueryBackedSelect>
                   }
                 />

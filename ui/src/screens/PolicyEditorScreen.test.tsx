@@ -5272,4 +5272,43 @@ describe('PolicyEditorScreen', () => {
       ),
     ).toBeInTheDocument();
   });
+
+  it('disables forbidden lower-env presets in BulkColumnActionBar and blocks Apply with an alert when classification invalidates an active preset', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+
+    // Select `mrn` (phi.direct) -> ZIP3 Safe Harbor (generalize) is disabled with (Blocked in lower-env).
+    await user.click(await screen.findByRole('checkbox', { name: /select column mrn/i }));
+    const bulkBar = screen.getByRole('region', { name: /bulk column actions/i });
+    const bulkPresetSelect = within(bulkBar).getByLabelText(/apply preset to selected columns/i);
+    const bulkClassificationSelect = within(bulkBar).getByLabelText(/bulk classification/i);
+    const applyButton = within(bulkBar).getByRole('button', { name: /^apply$/i });
+
+    expect(
+      within(bulkPresetSelect).getByRole('option', {
+        name: 'ZIP3 Safe Harbor (Blocked in lower-env)',
+      }),
+    ).toBeDisabled();
+    expect(
+      within(bulkPresetSelect).getByRole('option', { name: 'HIPAA Safe Harbor DOB Shift' }),
+    ).toBeEnabled();
+
+    // Switch bulk classification to `public` -> ZIP3 Safe Harbor becomes enabled and selectable.
+    await user.selectOptions(bulkClassificationSelect, 'public');
+    const zip3Option = within(bulkPresetSelect).getByRole('option', { name: 'ZIP3 Safe Harbor' });
+    expect(zip3Option).toBeEnabled();
+    await user.selectOptions(bulkPresetSelect, (zip3Option as HTMLOptionElement).value);
+    expect(applyButton).toBeEnabled();
+    expect(bulkPresetSelect).not.toHaveAttribute('aria-invalid');
+
+    // Change bulk classification back to `phi.direct` -> active preset is now invalid:
+    // preset select is highlighted, inline role="alert" is shown, and Apply is disabled.
+    await user.selectOptions(bulkClassificationSelect, 'phi.direct');
+    expect(bulkPresetSelect).toHaveAttribute('aria-invalid', 'true');
+    expect(applyButton).toBeDisabled();
+    expect(within(bulkBar).getByRole('alert')).toHaveTextContent(
+      /blocked in lower-env: `generalize` is not allowed for phi\.direct/i,
+    );
+  });
 });

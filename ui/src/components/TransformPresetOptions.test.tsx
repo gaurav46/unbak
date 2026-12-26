@@ -143,4 +143,45 @@ describe('TransformPresetOptions', () => {
       { value: '', text: 'Custom / no preset' },
     ]);
   });
+
+  it('disables forbidden presets with a (Blocked in lower-env) suffix while preserving optgroups', () => {
+    const disabledReasons = new Map<string, string>([
+      [BUILT_IN_B.id, 'Blocked in lower-env: `generalize` is not allowed for phi.direct'],
+      [CUSTOM_B.id, 'Blocked in lower-env: `redact` is not allowed for secret'],
+    ]);
+    const { container } = render(
+      <select aria-label="Workspace preset" defaultValue="">
+        <option value="">Custom / no preset</option>
+        <TransformPresetOptions
+          presets={[BUILT_IN_A, BUILT_IN_B, CUSTOM_A, CUSTOM_B]}
+          disabledPresetReasons={disabledReasons}
+        />
+      </select>,
+    );
+
+    const options = Array.from(container.querySelectorAll<HTMLOptionElement>('optgroup option'));
+    expect(
+      options.map((o) => ({
+        value: o.value,
+        text: o.textContent,
+        disabled: o.disabled,
+        title: o.title,
+      })),
+    ).toEqual([
+      { value: BUILT_IN_A.id, text: BUILT_IN_A.name, disabled: false, title: '' },
+      {
+        value: BUILT_IN_B.id,
+        text: `${BUILT_IN_B.name} (Blocked in lower-env)`,
+        disabled: true,
+        title: 'Blocked in lower-env: `generalize` is not allowed for phi.direct',
+      },
+      { value: CUSTOM_A.id, text: CUSTOM_A.name, disabled: false, title: '' },
+      {
+        value: CUSTOM_B.id,
+        text: `${CUSTOM_B.name} (Blocked in lower-env)`,
+        disabled: true,
+        title: 'Blocked in lower-env: `redact` is not allowed for secret',
+      },
+    ]);
+  });
 });
