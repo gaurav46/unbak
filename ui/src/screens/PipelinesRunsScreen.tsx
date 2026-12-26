@@ -3879,6 +3879,23 @@ function ScheduleEditorFields({
   );
 }
 
+function sinkConfiguredClickHouseDatabase(
+  sink: SinkRecord | null | undefined,
+): string | null | undefined {
+  if (!sink || sinkKindFromRecord(sink) !== 'clickhouse') return undefined;
+  const cfg = sink.config;
+  if (cfg && typeof cfg === 'object' && !Array.isArray(cfg)) {
+    const rec = cfg as Record<string, unknown>;
+    for (const key of ['database', 'default_database']) {
+      const val = rec[key];
+      if (typeof val === 'string' && val.trim().length > 0) {
+        return val.trim();
+      }
+    }
+  }
+  return null;
+}
+
 interface UsePipelineNamingPolicyTablesOptions {
   policyId: string | null;
   policyVersion: number | null;
@@ -4812,6 +4829,10 @@ function EditPipelineForm({
             disabled={update.isPending}
             validation={postJobValidation}
             focusRequest={postJobFocusRequest}
+            sqlDialect={
+              sinkKindFromRecord(selectedSink) === 'clickhouse' ? 'clickhouse' : 'default'
+            }
+            allowedDatabase={sinkConfiguredClickHouseDatabase(selectedSink)}
           />
         </div>
         <div className="sm:col-span-2">
@@ -6665,6 +6686,8 @@ function CreatePipelineForm({
           disabled={create.isPending}
           validation={postJobValidation}
           focusRequest={postJobFocusRequest}
+          sqlDialect={sinkKindFromRecord(selectedSink) === 'clickhouse' ? 'clickhouse' : 'default'}
+          allowedDatabase={sinkConfiguredClickHouseDatabase(selectedSink)}
         />
       </div>
       <div className="sm:col-span-2">

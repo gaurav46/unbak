@@ -462,4 +462,27 @@ describe('PostJobScriptsEditor', () => {
     expect(screen.getByRole('button', { name: /validate sql/i })).toBeDisabled();
     expect(screen.getByRole('button', { name: /beautify/i })).toBeDisabled();
   });
+
+  it('enforces ClickHouse allowlist and database scoping when sqlDialect is clickhouse', async () => {
+    const user = userEvent.setup();
+    render(
+      <PostJobScriptsEditor
+        idPrefix="ch-dialect"
+        scripts={[makeDraft({ sql: 'SYSTEM REFRESH VIEW other_db.mv_orders;' })]}
+        onChange={vi.fn()}
+        sqlDialect="clickhouse"
+        allowedDatabase="analytics"
+      />,
+    );
+
+    expect(screen.getByTestId('sql-validation-status')).toHaveAttribute('role', 'status');
+    expect(screen.getByTestId('sql-validation-status')).toHaveTextContent(/1 safety error/i);
+    expect(screen.getByTestId('sql-diagnostics-panel')).toHaveTextContent(
+      /Line 1, Col 21:.*cross-database reference/i,
+    );
+
+    const textarea = screen.getByLabelText<HTMLTextAreaElement>('SQL Statements');
+    await user.click(screen.getByRole('button', { name: /jump to line/i }));
+    expect(textarea).toHaveFocus();
+  });
 });

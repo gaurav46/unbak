@@ -1,15 +1,15 @@
 import {
-  AlertCircle,
-  AlertTriangle,
   ArrowDown,
   ArrowUp,
-  CheckCircle2,
   ChevronDown,
   ChevronRight,
+  CircleAlert,
+  CircleCheck,
   Plus,
   Sparkles,
   Terminal,
   Trash2,
+  TriangleExclamationPoint,
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { PostJobFailurePolicy, PostJobScriptInput } from '../api/types';
@@ -17,6 +17,7 @@ import {
   beautifyPostJobSql,
   validatePostJobSql,
   type PostJobSqlDiagnostic,
+  type PostJobSqlDialect,
   type PostJobSqlValidationResult,
 } from '../lib/postJobSql';
 import { useDebouncedValue } from '../lib/useDebouncedValue';
@@ -26,10 +27,12 @@ import {
   focusFieldById,
   FormErrorSummary,
   FormField,
+  OutlinedButton,
   Select,
   Switch,
   TextInput,
 } from './FormControls';
+import { LiveStatusRegion } from './LiveStatusRegion';
 
 const MAX_POST_JOB_SCRIPTS_PER_PIPELINE = 32;
 const MAX_POST_JOB_SCRIPT_NAME_BYTES = 128;
@@ -270,6 +273,8 @@ interface SqlScriptEditorFieldProps {
   value: string;
   disabled: boolean;
   error?: string;
+  sqlDialect: PostJobSqlDialect;
+  allowedDatabase?: string | null;
   validationResult: PostJobSqlValidationResult;
   onChange: (nextSql: string) => void;
 }
@@ -285,6 +290,8 @@ function SqlScriptEditorField({
   value,
   disabled,
   error,
+  sqlDialect,
+  allowedDatabase,
   validationResult,
   onChange,
 }: SqlScriptEditorFieldProps) {
@@ -366,7 +373,7 @@ function SqlScriptEditorField({
   }
 
   function handleValidateClick() {
-    const result = validatePostJobSql(value);
+    const result = validatePostJobSql(value, { dialect: sqlDialect, allowedDatabase });
     setManualValidation({ sql: value, result });
     setBeautifyFeedback(null);
   }
@@ -379,7 +386,10 @@ function SqlScriptEditorField({
     }
     if (result.changed) {
       onChange(result.formatted);
-      setManualValidation({ sql: result.formatted, result: validatePostJobSql(result.formatted) });
+      setManualValidation({
+        sql: result.formatted,
+        result: validatePostJobSql(result.formatted, { dialect: sqlDialect, allowedDatabase }),
+      });
       setBeautifyFeedback({ sql: result.formatted, kind: 'formatted' });
     } else {
       setBeautifyFeedback({ sql: value, kind: 'unchanged' });
@@ -405,34 +415,29 @@ function SqlScriptEditorField({
           <label htmlFor={id} className="block text-xs font-medium text-slate-700">
             SQL Statements
           </label>
-          {statusText && (
-            <span
-              data-testid="sql-validation-status"
-              className={`text-xs font-medium ${statusClassName}`}
-            >
-              {statusText}
-            </span>
-          )}
+          <LiveStatusRegion
+            variant="inline"
+            tone={
+              activeBeautify?.kind === 'formatted' ||
+              (safetyErrorCount === 0 && warningCount === 0 && activeValidation.status === 'valid')
+                ? 'success'
+                : 'warning'
+            }
+            message={statusText}
+            testId="sql-validation-status"
+            fallbackToMainContent={false}
+            className={`text-xs font-medium ${statusClassName}`}
+          />
         </div>
         <div className="flex items-center gap-1.5">
-          <button
-            type="button"
-            disabled={disabled || isEmpty}
-            onClick={handleValidateClick}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-outline bg-white px-2.5 py-1 text-xs font-medium text-slate-800 transition hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            <CheckCircle2 className="h-3.5 w-3.5 text-indigo-600" aria-hidden="true" />
+          <OutlinedButton size="sm" disabled={disabled || isEmpty} onClick={handleValidateClick}>
+            <CircleCheck className="h-3.5 w-3.5 text-indigo-600" aria-hidden="true" />
             Validate SQL
-          </button>
-          <button
-            type="button"
-            disabled={disabled || isEmpty}
-            onClick={handleBeautifyClick}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-outline bg-white px-2.5 py-1 text-xs font-medium text-slate-800 transition hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-50"
-          >
+          </OutlinedButton>
+          <OutlinedButton size="sm" disabled={disabled || isEmpty} onClick={handleBeautifyClick}>
             <Sparkles className="h-3.5 w-3.5 text-indigo-600" aria-hidden="true" />
             Beautify
-          </button>
+          </OutlinedButton>
         </div>
       </div>
 
@@ -465,7 +470,7 @@ function SqlScriptEditorField({
                     data-diagnostic-severity="error"
                     className="flex h-5 items-center justify-end gap-1 bg-rose-100 px-2 font-semibold leading-5 text-rose-800"
                   >
-                    <AlertCircle className="h-3 w-3 shrink-0" aria-hidden="true" />
+                    <CircleAlert className="h-3 w-3 shrink-0" aria-hidden="true" />
                     <span>{lineNumber}</span>
                   </div>
                 );
@@ -477,7 +482,7 @@ function SqlScriptEditorField({
                     data-diagnostic-severity="warning"
                     className="flex h-5 items-center justify-end gap-1 bg-amber-100 px-2 font-semibold leading-5 text-amber-900"
                   >
-                    <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden="true" />
+                    <TriangleExclamationPoint className="h-3 w-3 shrink-0" aria-hidden="true" />
                     <span>{lineNumber}</span>
                   </div>
                 );
@@ -515,7 +520,7 @@ function SqlScriptEditorField({
       <FieldError id={errorId} error={error} />
 
       {diagnostics.length > 0 && (
-        <div data-testid="sql-diagnostics-panel" aria-live="polite" className="mt-2 space-y-1.5">
+        <div data-testid="sql-diagnostics-panel" className="mt-2 space-y-1.5">
           {diagnostics.map((diagnostic, idx) => {
             const isSafetyError = diagnostic.severity === 'error';
             return (
@@ -529,12 +534,12 @@ function SqlScriptEditorField({
               >
                 <div className="flex min-w-0 flex-1 items-start gap-2">
                   {isSafetyError ? (
-                    <AlertCircle
+                    <CircleAlert
                       className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-700"
                       aria-hidden="true"
                     />
                   ) : (
-                    <AlertTriangle
+                    <TriangleExclamationPoint
                       className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700"
                       aria-hidden="true"
                     />
@@ -546,16 +551,15 @@ function SqlScriptEditorField({
                     {diagnostic.message}
                   </span>
                 </div>
-                <button
-                  type="button"
+                <OutlinedButton
+                  size="sm"
+                  tone={isSafetyError ? 'danger' : 'warning'}
                   disabled={disabled}
                   onClick={() => jumpToDiagnostic(diagnostic)}
-                  className={`shrink-0 text-xs font-semibold underline-offset-2 hover:underline disabled:cursor-not-allowed disabled:opacity-50 ${
-                    isSafetyError ? 'text-rose-800' : 'text-amber-900'
-                  }`}
+                  className="shrink-0"
                 >
                   Jump to line
-                </button>
+                </OutlinedButton>
               </div>
             );
           })}
@@ -572,6 +576,8 @@ interface PostJobScriptCardProps {
   idPrefix: string;
   disabled: boolean;
   expanded: boolean;
+  sqlDialect: PostJobSqlDialect;
+  allowedDatabase?: string | null;
   scriptErrors?: PostJobScriptFieldErrors;
   removeButtonRef: (el: HTMLButtonElement | null) => void;
   onToggleExpanded: () => void;
@@ -587,6 +593,8 @@ function PostJobScriptCard({
   idPrefix,
   disabled,
   expanded,
+  sqlDialect,
+  allowedDatabase,
   scriptErrors,
   removeButtonRef,
   onToggleExpanded,
@@ -598,7 +606,10 @@ function PostJobScriptCard({
     delayMs: SQL_VALIDATION_DEBOUNCE_MS,
     flushImmediately: (value) => value.trim().length === 0,
   });
-  const liveValidation = useMemo(() => validatePostJobSql(debouncedSql), [debouncedSql]);
+  const liveValidation = useMemo(
+    () => validatePostJobSql(debouncedSql, { dialect: sqlDialect, allowedDatabase }),
+    [debouncedSql, sqlDialect, allowedDatabase],
+  );
 
   const scriptLabel = script.name.trim() || `Untitled script #${index + 1}`;
   const nameInputId = getPostJobScriptFieldId(idPrefix, index, 'name');
@@ -643,17 +654,17 @@ function PostJobScriptCard({
         <div className="flex flex-wrap items-center gap-1.5">
           {hasScriptError ? (
             <span className="inline-flex items-center gap-1 rounded-full bg-rose-100 px-2 py-0.5 text-[11px] font-semibold text-rose-800">
-              <AlertCircle className="h-3 w-3 shrink-0" aria-hidden="true" />
+              <CircleAlert className="h-3 w-3 shrink-0" aria-hidden="true" />
               {errorCount === 1 ? '1 error' : `${errorCount} errors`}
             </span>
           ) : liveSafetyCount > 0 ? (
             <span className="inline-flex items-center gap-1 rounded-full bg-rose-100 px-2 py-0.5 text-[11px] font-semibold text-rose-800">
-              <AlertCircle className="h-3 w-3 shrink-0" aria-hidden="true" />
+              <CircleAlert className="h-3 w-3 shrink-0" aria-hidden="true" />
               {liveSafetyCount === 1 ? '1 safety error' : `${liveSafetyCount} safety errors`}
             </span>
           ) : liveWarningCount > 0 ? (
             <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-semibold text-amber-900">
-              <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden="true" />
+              <TriangleExclamationPoint className="h-3 w-3 shrink-0" aria-hidden="true" />
               {liveWarningCount === 1 ? '1 warning' : `${liveWarningCount} warnings`}
             </span>
           ) : null}
@@ -781,6 +792,8 @@ function PostJobScriptCard({
             value={script.sql}
             disabled={disabled}
             error={scriptErrors?.sql}
+            sqlDialect={sqlDialect}
+            allowedDatabase={allowedDatabase}
             validationResult={liveValidation}
             onChange={(nextSql) => onUpdate({ sql: nextSql })}
           />
@@ -798,6 +811,8 @@ interface PostJobScriptsEditorProps {
   validation?: PostJobScriptsValidationResult | null;
   focusRequest?: PostJobScriptFocusRequest | null;
   headingLevel?: 'h3' | 'h4';
+  sqlDialect?: PostJobSqlDialect;
+  allowedDatabase?: string | null;
 }
 
 const FAILURE_POLICY_LABELS: Record<PostJobFailurePolicy, string> = {
@@ -813,6 +828,8 @@ export function PostJobScriptsEditor({
   validation = null,
   focusRequest = null,
   headingLevel = 'h3',
+  sqlDialect = 'default',
+  allowedDatabase,
 }: PostJobScriptsEditorProps) {
   const HeadingTag = headingLevel;
   const addScriptBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -945,6 +962,8 @@ export function PostJobScriptsEditor({
               idPrefix={idPrefix}
               disabled={disabled}
               expanded={isExpanded(script.clientKey)}
+              sqlDialect={sqlDialect}
+              allowedDatabase={allowedDatabase}
               scriptErrors={validation?.byClientKey[script.clientKey]}
               removeButtonRef={getItemRef(index)}
               onToggleExpanded={() => toggleExpanded(script.clientKey)}
