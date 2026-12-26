@@ -1138,4 +1138,273 @@ describe('CatalogExplorerScreen and SnapshotPicker', () => {
     expect(screen.getByLabelText(/filter columns by name, type, or label/i)).toHaveValue('');
     expect(screen.getByLabelText(/unsupported types only/i)).not.toBeChecked();
   });
+
+  it('filters columns with single and multi-facet AND/OR combinations, live match counts, and popover search', async () => {
+    server.use(
+      http.get(`${API_BASE}/snapshots/:id/catalog`, ({ params }) =>
+        HttpResponse.json({
+          snapshot_id: String(params.id),
+          tables: [
+            {
+              id: '00000000-0000-4000-8005-000000000951',
+              schema_name: 'dbo',
+              table_name: 'Encounters',
+              description: 'Clinical encounter records',
+              estimated_rows: 1000,
+              estimated_bytes: 65536,
+              primary_key: ['encounter_id'],
+              foreign_keys: [
+                {
+                  constraint_name: 'fk_encounters_patient',
+                  columns: ['patient_id'],
+                  referenced_schema: 'dbo',
+                  referenced_table: 'Patients',
+                  referenced_columns: ['patient_id'],
+                },
+              ],
+              columns: [
+                {
+                  id: '00000000-0000-4000-8006-000000000951',
+                  name: 'encounter_id',
+                  ordinal: 1,
+                  logical_type: 'int64',
+                  native_type: 'bigint',
+                  nullable: false,
+                  is_primary_key: true,
+                  classification_label: 'public',
+                  description: 'Encounter PK',
+                  unsupported_reason: null,
+                },
+                {
+                  id: '00000000-0000-4000-8006-000000000952',
+                  name: 'patient_id',
+                  ordinal: 2,
+                  logical_type: 'int64',
+                  native_type: 'bigint',
+                  nullable: false,
+                  is_primary_key: false,
+                  classification_label: 'phi.direct',
+                  description: 'Patient FK',
+                  unsupported_reason: null,
+                },
+                {
+                  id: '00000000-0000-4000-8006-000000000953',
+                  name: 'ssn_snapshot',
+                  ordinal: 3,
+                  logical_type: 'string',
+                  native_type: 'varchar(11)',
+                  nullable: true,
+                  is_primary_key: false,
+                  classification_label: 'phi.direct',
+                  description: 'Captured SSN',
+                  unsupported_reason: null,
+                },
+                {
+                  id: '00000000-0000-4000-8006-000000000954',
+                  name: 'admit_zip',
+                  ordinal: 4,
+                  logical_type: 'string',
+                  native_type: 'varchar(10)',
+                  nullable: true,
+                  is_primary_key: false,
+                  classification_label: 'phi.quasi',
+                  description: 'Admission ZIP',
+                  unsupported_reason: null,
+                },
+                {
+                  id: '00000000-0000-4000-8006-000000000955',
+                  name: 'legacy_blob',
+                  ordinal: 5,
+                  logical_type: 'unsupported',
+                  native_type: 'xml',
+                  nullable: true,
+                  is_primary_key: false,
+                  classification_label: null,
+                  description: 'Unclassified XML payload',
+                  unsupported_reason: 'xml is not supported',
+                },
+              ],
+            },
+          ],
+        }),
+      ),
+    );
+
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'catalog');
+
+    expect(await screen.findByRole('heading', { name: 'dbo.Encounters' })).toBeInTheDocument();
+    expect(screen.getByText('Showing 5 of 5 columns')).toBeInTheDocument();
+
+    const filtersButton = screen.getByRole('button', { name: /^filters$/i });
+    expect(filtersButton).toHaveAttribute('aria-expanded', 'false');
+
+    await user.click(filtersButton);
+    expect(filtersButton).toHaveAttribute('aria-expanded', 'true');
+
+    const popover = screen.getByRole('dialog', { name: /filter columns/i });
+    const facetSearch = within(popover).getByLabelText(/search filters/i);
+    expect(facetSearch).toHaveFocus();
+
+    // Missing classification_label is mapped to Unclassified.
+    const classificationGroup = within(popover).getByRole('group', { name: /^classification$/i });
+    expect(within(classificationGroup).getByLabelText(/unclassified/i)).toHaveAccessibleDescription(
+      '1',
+    );
+    expect(within(classificationGroup).getByLabelText(/direct phi/i)).toHaveAccessibleDescription(
+      '2',
+    );
+
+    // Single-facet selection: Direct PHI (2 columns: patient_id, ssn_snapshot).
+    await user.click(within(classificationGroup).getByLabelText(/direct phi/i));
+    expect(screen.getByText('Showing 2 of 5 columns')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /filters 1 active filter/i })).toBeInTheDocument();
+
+    // Live match counts in other groups reflect the active Classification filter.
+    const keyRoleGroup = within(popover).getByRole('group', { name: /^key role$/i });
+    expect(within(keyRoleGroup).getByLabelText(/foreign key/i)).toHaveAccessibleDescription('1');
+    expect(within(keyRoleGroup).getByLabelText(/non-key/i)).toHaveAccessibleDescription('1');
+    expect(within(keyRoleGroup).getByLabelText(/primary key/i)).toHaveAccessibleDescription('0');
+
+    // Within-group OR: add Quasi-Identifier -> 3 columns (patient_id, ssn_snapshot, admit_zip).
+    await user.click(within(classificationGroup).getByLabelText(/quasi-identifier/i));
+    expect(screen.getByText('Showing 3 of 5 columns')).toBeInTheDocument();
+    expect(within(keyRoleGroup).getByLabelText(/non-key/i)).toHaveAccessibleDescription('2');
+
+    // Across-group AND: add Nullability = NULL -> 2 columns (ssn_snapshot, admit_zip).
+    const nullabilityGroup = within(popover).getByRole('group', { name: /^nullability$/i });
+    await user.click(within(nullabilityGroup).getByLabelText(/^null$/i));
+    expect(screen.getByText('Showing 2 of 5 columns')).toBeInTheDocument();
+
+    // Popover search narrows visible facet options and restores when cleared.
+    await user.type(facetSearch, 'foreign');
+    expect(within(popover).getByLabelText(/foreign key/i)).toBeInTheDocument();
+    expect(within(popover).queryByLabelText(/direct phi/i)).not.toBeInTheDocument();
+    await user.clear(facetSearch);
+    await user.type(facetSearch, 'nonexistent-facet-xyz');
+    expect(within(popover).getByText(/no filters match/i)).toBeInTheDocument();
+    await user.clear(facetSearch);
+
+    // Escape closes the popover and restores focus to the Filters button.
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('dialog', { name: /filter columns/i })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /filters 3 active filters/i })).toHaveFocus();
+  });
+
+  it('syncs Unsupported types only with Compatibility facet, removes chips, and clears all filters', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'catalog');
+
+    expect(await screen.findByRole('heading', { name: 'dbo.Patients' })).toBeInTheDocument();
+
+    // Checking Unsupported types only activates Compatibility: Unsupported chip and Filters count.
+    const unsupportedCheckbox = screen.getByLabelText(/unsupported types only/i);
+    await user.click(unsupportedCheckbox);
+    expect(unsupportedCheckbox).toBeChecked();
+
+    const chipsRegion = screen.getByRole('region', { name: /active column filters/i });
+    expect(within(chipsRegion).getByText('Compatibility: Unsupported')).toBeInTheDocument();
+    const filtersButton = screen.getByRole('button', { name: /filters 1 active filter/i });
+
+    // Opening Filters popover shows Compatibility -> Unsupported checked.
+    await user.click(filtersButton);
+    const popover = screen.getByRole('dialog', { name: /filter columns/i });
+    const compatibilityGroup = within(popover).getByRole('group', { name: /^compatibility$/i });
+    expect(within(compatibilityGroup).getByLabelText(/^unsupported$/i)).toBeChecked();
+
+    // Add a Classification filter too, then close via Done button (restoring focus to Filters).
+    const classificationGroup = within(popover).getByRole('group', { name: /^classification$/i });
+    await user.click(within(classificationGroup).getByLabelText(/direct phi/i));
+    await user.click(within(popover).getByRole('button', { name: /^done$/i }));
+    expect(screen.queryByRole('dialog', { name: /filter columns/i })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /filters 2 active filters/i })).toHaveFocus();
+
+    // Remove the Compatibility chip -> Unsupported types only unchecks automatically.
+    await user.click(screen.getByRole('button', { name: /remove compatibility: unsupported/i }));
+    expect(unsupportedCheckbox).not.toBeChecked();
+    expect(screen.getByText('Showing 2 of 9 columns')).toBeInTheDocument();
+
+    // Clear all filters removes remaining chips and restores focus to Filters button.
+    await user.click(screen.getByRole('button', { name: /clear all filters/i }));
+    expect(
+      screen.queryByRole('region', { name: /active column filters/i }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByText('Showing 9 of 9 columns')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^filters$/i })).toHaveFocus();
+  });
+
+  it('filters by foreign key and classification in All Tables mode and resets facets on mode switch', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'catalog');
+
+    expect(await screen.findByRole('heading', { name: 'dbo.Patients' })).toBeInTheDocument();
+
+    const treeAside = screen.getByRole('complementary', { name: /schema and table tree/i });
+    await user.click(within(treeAside).getByRole('button', { name: /^all tables$/i }));
+    expect(screen.getByRole('heading', { name: 'All Tables' })).toBeInTheDocument();
+
+    // Open Filters in All Tables mode and filter to Foreign key columns.
+    await user.click(screen.getByRole('button', { name: /^filters$/i }));
+    const popover = screen.getByRole('dialog', { name: /filter columns/i });
+    const keyRoleGroup = within(popover).getByRole('group', { name: /^key role$/i });
+    await user.click(within(keyRoleGroup).getByLabelText(/foreign key/i));
+    await user.keyboard('{Escape}');
+
+    const table = screen.getByRole('table', { name: 'All Tables' });
+    expect(within(table).getByText('patient_id')).toBeInTheDocument();
+    expect(screen.getByText('Key Role: Foreign key')).toBeInTheDocument();
+
+    // Switching back to a single table resets active facets automatically.
+    await user.click(within(treeAside).getByRole('button', { name: /Patients/i }));
+    expect(await screen.findByRole('heading', { name: 'dbo.Patients' })).toBeInTheDocument();
+    expect(
+      screen.queryByRole('region', { name: /active column filters/i }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^filters$/i })).toBeInTheDocument();
+  });
+
+  it('uses a keyboard-scrollable options region, returns focus on Clear all, and repositions on nested scroll', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'catalog');
+
+    expect(await screen.findByRole('heading', { name: 'dbo.Patients' })).toBeInTheDocument();
+
+    const filtersButton = screen.getByRole('button', { name: /^filters$/i });
+    let triggerTop = 100;
+    vi.spyOn(filtersButton, 'getBoundingClientRect').mockImplementation(() => ({
+      top: triggerTop,
+      bottom: triggerTop + 32,
+      left: 200,
+      right: 290,
+      width: 90,
+      height: 32,
+      x: 200,
+      y: triggerTop,
+      toJSON: () => ({}),
+    }));
+
+    await user.click(filtersButton);
+    const popover = screen.getByRole('dialog', { name: /filter columns/i });
+
+    // Popover options list is rendered as a keyboard-focusable ScrollableRegion.
+    const optionsRegion = within(popover).getByRole('region', { name: /filter options/i });
+    expect(optionsRegion).toHaveAttribute('tabindex', '0');
+
+    // Capture-phase scroll listener repositions the popover when a nested container scrolls.
+    expect(popover.style.top).toBe('140px');
+    triggerTop = 180;
+    const nestedScroller = screen.getByTestId('virtualized-column-grid');
+    fireEvent.scroll(nestedScroller);
+    expect(popover.style.top).toBe('220px');
+
+    // Clear all inside the popover disables itself and returns focus to Search filters.
+    const classificationGroup = within(popover).getByRole('group', { name: /^classification$/i });
+    await user.click(within(classificationGroup).getByLabelText(/direct phi/i));
+    const clearAllButton = within(popover).getByRole('button', { name: /^clear all$/i });
+    expect(clearAllButton).toBeEnabled();
+
+    await user.click(clearAllButton);
+    expect(clearAllButton).toBeDisabled();
+    expect(within(popover).getByLabelText(/search filters/i)).toHaveFocus();
+  });
 });
