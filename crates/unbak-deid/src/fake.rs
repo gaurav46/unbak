@@ -480,6 +480,7 @@ pub fn fake_array_with_link_group(
         link_group,
         key,
         None,
+        None,
         #[cfg(test)]
         None,
     )
@@ -544,6 +545,53 @@ pub(crate) struct FakeSeedLookupStats {
     pub(crate) cache_hits: usize,
 }
 
+/// Precompiled HMAC-SHA256 prefix and preformatted absent-key value for a `ColumnRule::Fake` rule.
+///
+/// Built once per column/conditional rule in `DeidTransform::from_plan` and reused across all
+/// streaming Arrow batches, avoiding repeated `HmacSha256::new_from_slice` key-schedule setup
+/// and absent-key formatting. Underlying HMAC state zeroizes on drop via `hmac/zeroize`, and
+/// `Debug` is redacted.
+pub(crate) struct CompiledFakePrefixes {
+    present_prefix: FramedHmacPrefix,
+    absent_val: Cow<'static, str>,
+}
+
+impl fmt::Debug for CompiledFakePrefixes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("CompiledFakePrefixes(<redacted>)")
+    }
+}
+
+impl CompiledFakePrefixes {
+    #[must_use]
+    pub(crate) fn compile(
+        column: &str,
+        kind: FakeKind,
+        entity_type: &EntityType,
+        link_group: Option<&str>,
+        key: &SecretBytes,
+    ) -> Self {
+        let entity_tag = entity_type.domain_tag().as_bytes();
+        let (domain, scope_bytes, linked) = match link_group {
+            Some(group) => (DOMAIN_FAKE_LINKED, group.trim().as_bytes(), true),
+            None => (DOMAIN_FAKE, column.as_bytes(), false),
+        };
+        let fake_prefix = FramedHmacPrefix::new(key, domain).with_part(entity_tag);
+        let present_prefix = fake_prefix.with_part(ENTITY_KEY_PRESENT_TAG);
+        let absent_seed =
+            Zeroizing::new(fake_prefix.finalize_with(&[ENTITY_KEY_ABSENT_TAG, scope_bytes]));
+        let mut buf = String::new();
+        let absent_val = match format_fake_into(kind, &absent_seed, linked, &mut buf) {
+            Some(static_val) => Cow::Borrowed(static_val),
+            None => Cow::Owned(buf),
+        };
+        Self {
+            present_prefix,
+            absent_val,
+        }
+    }
+}
+
 struct FakeSeedLookup<'a> {
     key: &'a SecretBytes,
     domain: &'static [u8],
@@ -551,6 +599,7 @@ struct FakeSeedLookup<'a> {
     scope_bytes: &'a [u8],
     linked: bool,
     kind: FakeKind,
+    precompiled: Option<&'a CompiledFakePrefixes>,
     fake_prefix: Option<FramedHmacPrefix>,
     present_prefix: Option<FramedHmacPrefix>,
     absent_val: Option<Cow<'static, str>>,
@@ -560,6 +609,21 @@ struct FakeSeedLookup<'a> {
 }
 
 impl FakeSeedLookup<'_> {
+    fn finalize_present_seed(&mut self, ekey: &str) -> [u8; 32] {
+        if let Some(compiled) = self.precompiled {
+            return compiled
+                .present_prefix
+                .finalize_with(&[ekey.as_bytes(), self.scope_bytes]);
+        }
+        let present_prefix = self.present_prefix.get_or_insert_with(|| {
+            let fake_prefix = self.fake_prefix.get_or_insert_with(|| {
+                FramedHmacPrefix::new(self.key, self.domain).with_part(self.entity_tag)
+            });
+            fake_prefix.with_part(ENTITY_KEY_PRESENT_TAG)
+        });
+        present_prefix.finalize_with(&[ekey.as_bytes(), self.scope_bytes])
+    }
+
     fn seed_for_present(&mut self, key_row: usize, ekey: &str) -> [u8; 32] {
         if self.linked {
             if let Some(cache) = self.cached_seeds.as_deref_mut() {
@@ -570,14 +634,10 @@ impl FakeSeedLookup<'_> {
                     }
                     return seed;
                 }
-                let present_prefix = self.present_prefix.get_or_insert_with(|| {
-                    let fake_prefix = self.fake_prefix.get_or_insert_with(|| {
-                        FramedHmacPrefix::new(self.key, self.domain).with_part(self.entity_tag)
-                    });
-                    fake_prefix.with_part(ENTITY_KEY_PRESENT_TAG)
-                });
-                let seed = present_prefix.finalize_with(&[ekey.as_bytes(), self.scope_bytes]);
-                cache.insert(key_row, seed);
+                let seed = self.finalize_present_seed(ekey);
+                if let Some(cache) = self.cached_seeds.as_deref_mut() {
+                    cache.insert(key_row, seed);
+                }
                 #[cfg(test)]
                 if let Some(stats) = self.stats.as_deref_mut() {
                     stats.computations += 1;
@@ -589,21 +649,20 @@ impl FakeSeedLookup<'_> {
                 stats.computations += 1;
             }
         }
-        let present_prefix = self.present_prefix.get_or_insert_with(|| {
-            let fake_prefix = self.fake_prefix.get_or_insert_with(|| {
-                FramedHmacPrefix::new(self.key, self.domain).with_part(self.entity_tag)
-            });
-            fake_prefix.with_part(ENTITY_KEY_PRESENT_TAG)
-        });
-        present_prefix.finalize_with(&[ekey.as_bytes(), self.scope_bytes])
+        self.finalize_present_seed(ekey)
     }
 
     fn absent_value(&mut self) -> &str {
+        if let Some(compiled) = self.precompiled {
+            return compiled.absent_val.as_ref();
+        }
         if self.absent_val.is_none() {
             let fake_prefix = self.fake_prefix.get_or_insert_with(|| {
                 FramedHmacPrefix::new(self.key, self.domain).with_part(self.entity_tag)
             });
-            let absent_seed = fake_prefix.finalize_with(&[ENTITY_KEY_ABSENT_TAG, self.scope_bytes]);
+            let absent_seed = Zeroizing::new(
+                fake_prefix.finalize_with(&[ENTITY_KEY_ABSENT_TAG, self.scope_bytes]),
+            );
             let mut buf = String::new();
             let val = match format_fake_into(self.kind, &absent_seed, self.linked, &mut buf) {
                 Some(static_val) => Cow::Borrowed(static_val),
@@ -626,6 +685,7 @@ pub(crate) fn fake_array_with_cache(
     row_indices: Option<&[usize]>,
     link_group: Option<&str>,
     key: &SecretBytes,
+    precompiled: Option<&CompiledFakePrefixes>,
     cached_seeds: Option<&mut LinkedFakeSeedCache>,
     #[cfg(test)] stats: Option<&mut FakeSeedLookupStats>,
 ) -> Result<ArrayRef> {
@@ -650,6 +710,7 @@ pub(crate) fn fake_array_with_cache(
         scope_bytes,
         linked,
         kind,
+        precompiled,
         fake_prefix: None,
         present_prefix: None,
         absent_val: None,
