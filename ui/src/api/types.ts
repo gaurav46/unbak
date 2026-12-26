@@ -143,6 +143,12 @@ export type PostJobScriptExecution = Schemas['PostJobScriptExecution'];
 export type PipelineScheduleStatus = Schemas['PipelineScheduleStatus'];
 export type PipelineScheduleEntry = Schemas['PipelineScheduleEntry'];
 export type PipelineScheduleEntryInput = Schemas['PipelineScheduleEntryInput'];
+export type PipelineHealthStatus = Schemas['PipelineHealthStatus'];
+export type PipelineHealthCounts = Schemas['PipelineHealthCounts'];
+export type PipelineHealthRunOutcome = Schemas['PipelineHealthRunOutcome'];
+export type PipelineHealthItem = Schemas['PipelineHealthItem'];
+export type WorkspacePipelineHealthSummaryResponse =
+  Schemas['WorkspacePipelineHealthSummaryResponse'];
 export type CreatePipelineRequest = Schemas['CreatePipelineRequest'];
 export type ClonePipelineRequest = Schemas['ClonePipelineRequest'];
 export type UpdatePipelineRequest = Schemas['UpdatePipelineRequest'];

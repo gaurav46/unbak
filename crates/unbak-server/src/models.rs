@@ -5014,6 +5014,78 @@ pub enum PipelineScheduleStatus {
     Manual,
 }
 
+/// Workspace health status classification for a pipeline.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum PipelineHealthStatus {
+    /// Latest run failed or schedule was auto-disabled due to repeated failures.
+    Failing,
+    /// At least one active (non-terminal) run is currently executing.
+    Running,
+    /// Latest run completed without failure and the schedule is not paused.
+    Healthy,
+    /// Cron schedule is configured but currently paused (and not running or failing).
+    Paused,
+    /// No runs have been recorded for this pipeline yet.
+    NeverRun,
+}
+
+/// Aggregate workspace health counts across matching pipelines.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PipelineHealthCounts {
+    /// Total number of matching pipelines.
+    pub total: u32,
+    /// Number of matching pipelines classified as `failing`.
+    pub failing: u32,
+    /// Number of matching pipelines classified as `running`.
+    pub running: u32,
+    /// Number of matching pipelines classified as `healthy`.
+    pub healthy: u32,
+    /// Number of matching pipelines classified as `paused`.
+    pub paused: u32,
+    /// Number of matching pipelines classified as `never_run`.
+    pub never_run: u32,
+}
+
+/// Compact outcome point for one recent run in a pipeline sparkline.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PipelineHealthRunOutcome {
+    /// Unique run identifier.
+    pub run_id: Uuid,
+    /// Run execution status.
+    pub status: RunStatus,
+    /// UTC timestamp when the run started.
+    pub started_at: Timestamp,
+    /// UTC timestamp when the run finished, if terminal.
+    pub finished_at: Option<Timestamp>,
+}
+
+/// Per-pipeline health status and chronological recent run sparkline data.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PipelineHealthItem {
+    /// Owning pipeline UUID.
+    pub pipeline_id: Uuid,
+    /// Derived health status for this pipeline.
+    pub health_status: PipelineHealthStatus,
+    /// Up to 8 most recent run outcomes ordered chronologically (oldest to newest).
+    pub recent_runs: Vec<PipelineHealthRunOutcome>,
+    /// Timestamp of the latest run (`finished_at` if terminal, otherwise `started_at`).
+    pub latest_run_at: Option<Timestamp>,
+    /// Status of the latest run, if any run exists.
+    pub latest_run_status: Option<RunStatus>,
+    /// Current consecutive failure count recorded on the pipeline.
+    pub consecutive_failures: u32,
+}
+
+/// Response returned by `GET /api/pipelines/health-summary`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkspacePipelineHealthSummaryResponse {
+    /// Aggregate health status counts across all matching pipelines.
+    pub counts: PipelineHealthCounts,
+    /// Per-pipeline health classifications and 8-run sparklines.
+    pub pipelines: Vec<PipelineHealthItem>,
+}
+
 /// Request body for `POST /api/pipelines/{id}/clone`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ClonePipelineRequest {

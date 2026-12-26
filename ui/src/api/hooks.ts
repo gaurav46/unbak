@@ -40,6 +40,7 @@ import type {
   CreateUserInvitationRequest,
   CreateUserRequest,
   Pipeline,
+  PipelineHealthStatus,
   PipelineScheduleStatus,
   PolicyDefinition,
   PolicyExport,
@@ -1331,33 +1332,96 @@ export interface PipelineListFilters {
   q?: string;
   schedule_status?: PipelineScheduleStatus;
   tag_ids?: readonly string[];
+  health_status?: PipelineHealthStatus;
+  connection_id?: string;
+  sink_id?: string;
 }
 
 export interface UsePipelinesOptions extends PipelineListFilters {
   enabled?: boolean;
 }
 
-export function usePipelines(enabledOrOptions: boolean | UsePipelinesOptions = true) {
-  const options: UsePipelinesOptions =
-    typeof enabledOrOptions === 'boolean' ? { enabled: enabledOrOptions } : enabledOrOptions;
-  const enabled = options.enabled ?? true;
+function normalizePipelineFilters(options: PipelineListFilters) {
   const q = options.q?.trim() || undefined;
   const schedule_status = options.schedule_status || undefined;
   const normalizedTagIds = Array.from(
     new Set((options.tag_ids ?? []).map((id) => id.trim()).filter(Boolean)),
   ).sort();
   const tag_ids = normalizedTagIds.length > 0 ? normalizedTagIds.join(',') : undefined;
-  const hasFilters = Boolean(q || schedule_status || tag_ids);
+  const health_status = options.health_status || undefined;
+  const connection_id = options.connection_id?.trim() || undefined;
+  const sink_id = options.sink_id?.trim() || undefined;
+  const hasFilters = Boolean(
+    q || schedule_status || tag_ids || health_status || connection_id || sink_id,
+  );
+  return {
+    q,
+    schedule_status,
+    tag_ids,
+    health_status,
+    connection_id,
+    sink_id,
+    hasFilters,
+  };
+}
+
+export function usePipelines(enabledOrOptions: boolean | UsePipelinesOptions = true) {
+  const options: UsePipelinesOptions =
+    typeof enabledOrOptions === 'boolean' ? { enabled: enabledOrOptions } : enabledOrOptions;
+  const enabled = options.enabled ?? true;
+  const { q, schedule_status, tag_ids, health_status, connection_id, sink_id, hasFilters } =
+    normalizePipelineFilters(options);
   return useQuery({
-    queryKey: hasFilters ? ['pipelines', 'list', { q, schedule_status, tag_ids }] : ['pipelines'],
+    queryKey: hasFilters
+      ? [
+          'pipelines',
+          'list',
+          { q, schedule_status, tag_ids, health_status, connection_id, sink_id },
+        ]
+      : ['pipelines'],
     enabled,
     placeholderData: hasFilters ? keepPreviousData : undefined,
     ...(hasFilters ? { gcTime: SEARCH_QUERY_GC_TIME_MS } : {}),
     queryFn: ({ signal }) =>
       apiCall('get', '/pipelines', {
-        query: hasFilters ? { q, schedule_status, tag_ids } : undefined,
+        query: hasFilters
+          ? { q, schedule_status, tag_ids, health_status, connection_id, sink_id }
+          : undefined,
         signal,
       }),
+  });
+}
+
+export function useWorkspacePipelineHealthSummary(
+  enabledOrOptions: boolean | UsePipelinesOptions = true,
+) {
+  const connectionState = useRealtimeConnectionState();
+  const options: UsePipelinesOptions =
+    typeof enabledOrOptions === 'boolean' ? { enabled: enabledOrOptions } : enabledOrOptions;
+  const enabled = options.enabled ?? true;
+  const { q, schedule_status, tag_ids, health_status, connection_id, sink_id, hasFilters } =
+    normalizePipelineFilters(options);
+  return useQuery({
+    queryKey: hasFilters
+      ? [
+          'pipeline-health-summary',
+          { q, schedule_status, tag_ids, health_status, connection_id, sink_id },
+        ]
+      : ['pipeline-health-summary'],
+    enabled,
+    placeholderData: hasFilters ? keepPreviousData : undefined,
+    ...(hasFilters ? { gcTime: SEARCH_QUERY_GC_TIME_MS } : {}),
+    queryFn: ({ signal }) =>
+      apiCall('get', '/pipelines/health-summary', {
+        query: hasFilters
+          ? { q, schedule_status, tag_ids, health_status, connection_id, sink_id }
+          : undefined,
+        signal,
+      }),
+    refetchInterval:
+      connectionState === 'connected'
+        ? false
+        : (query) => ((query.state.data?.counts.running ?? 0) > 0 ? runPollIntervalMs : false),
   });
 }
 
@@ -1410,6 +1474,7 @@ export function useCreatePipeline() {
     mutationFn: (body: CreatePipelineRequest) => apiCall('post', '/pipelines', { body }),
     onSuccess: (created) => {
       void queryClient.invalidateQueries({ queryKey: ['pipelines'] });
+      void queryClient.invalidateQueries({ queryKey: ['pipeline-health-summary'] });
       void queryClient.invalidateQueries({
         queryKey: ['sinks', created.sink_id, 'policy-tables'],
       });
@@ -1429,6 +1494,7 @@ export function useClonePipeline() {
     }) => apiCall('post', '/pipelines/{id}/clone', { path: { id: sourcePipelineId }, body }),
     onSuccess: (cloned) => {
       void queryClient.invalidateQueries({ queryKey: ['pipelines'] });
+      void queryClient.invalidateQueries({ queryKey: ['pipeline-health-summary'] });
       void queryClient.invalidateQueries({
         queryKey: ['sinks', cloned.sink_id, 'policy-tables'],
       });
@@ -1465,6 +1531,7 @@ export function useBulkUpdatePipelineSchedule() {
     onSuccess: () =>
       Promise.all([
         queryClient.invalidateQueries({ queryKey: ['pipelines'] }),
+        queryClient.invalidateQueries({ queryKey: ['pipeline-health-summary'] }),
         queryClient.invalidateQueries({ queryKey: ['pipeline-timeline'] }),
       ]),
   });
@@ -1477,6 +1544,7 @@ export function useUpdatePipeline() {
       apiCall('patch', '/pipelines/{id}', { path: { id: pipelineId }, body }),
     onSuccess: (_data, variables) => {
       void queryClient.invalidateQueries({ queryKey: ['pipelines'] });
+      void queryClient.invalidateQueries({ queryKey: ['pipeline-health-summary'] });
       void queryClient.invalidateQueries({ queryKey: ['pipeline-timeline', variables.pipelineId] });
       void invalidateConnectionsList(queryClient);
       void queryClient.invalidateQueries({ queryKey: ['sinks'] });
@@ -1491,6 +1559,7 @@ export function useDeletePipeline() {
       apiCall('delete', '/pipelines/{id}', { path: { id: pipelineId } }),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ['pipelines'] });
+      void queryClient.invalidateQueries({ queryKey: ['pipeline-health-summary'] });
       void invalidateConnectionsList(queryClient);
       void queryClient.invalidateQueries({ queryKey: ['sinks'] });
       void invalidateRunsList(queryClient);
@@ -1511,6 +1580,7 @@ export function useUpdatePipelineSchedule() {
     onSuccess: (_data, variables) =>
       Promise.all([
         queryClient.invalidateQueries({ queryKey: ['pipelines'] }),
+        queryClient.invalidateQueries({ queryKey: ['pipeline-health-summary'] }),
         queryClient.invalidateQueries({ queryKey: ['pipeline-timeline', variables.pipelineId] }),
       ]),
   });
@@ -1613,6 +1683,7 @@ export function useStartRun() {
       queryClient.setQueryData(['runs', run.id], run);
       void invalidateRunsList(queryClient);
       void queryClient.invalidateQueries({ queryKey: ['pipeline-sync-summary'] });
+      void queryClient.invalidateQueries({ queryKey: ['pipeline-health-summary'] });
       void queryClient.invalidateQueries({ queryKey: ['pipeline-timeline'] });
     },
   });
@@ -1630,6 +1701,7 @@ export function useClearPipeline() {
       queryClient.setQueryData(['runs', run.id], run);
       void invalidateRunsList(queryClient);
       void queryClient.invalidateQueries({ queryKey: ['pipeline-sync-summary'] });
+      void queryClient.invalidateQueries({ queryKey: ['pipeline-health-summary'] });
     },
   });
 }
@@ -1704,6 +1776,7 @@ export function useAbortRun() {
       void invalidateRunsList(queryClient);
       void queryClient.invalidateQueries({ queryKey: ['runs', run.id, 'logs'] });
       void queryClient.invalidateQueries({ queryKey: ['pipeline-sync-summary'] });
+      void queryClient.invalidateQueries({ queryKey: ['pipeline-health-summary'] });
       void queryClient.invalidateQueries({ queryKey: ['pipeline-timeline'] });
     },
   });
@@ -1719,6 +1792,7 @@ export function useRetryFailedPartitions() {
       void invalidateRunsList(queryClient);
       void queryClient.invalidateQueries({ queryKey: ['runs', run.id, 'logs'] });
       void queryClient.invalidateQueries({ queryKey: ['pipeline-sync-summary'] });
+      void queryClient.invalidateQueries({ queryKey: ['pipeline-health-summary'] });
       void queryClient.invalidateQueries({ queryKey: ['pipeline-timeline'] });
     },
   });

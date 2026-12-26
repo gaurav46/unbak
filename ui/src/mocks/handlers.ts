@@ -73,8 +73,13 @@ import type {
   Permission,
   PermissionOverride,
   Pipeline,
+  PipelineHealthCounts,
+  PipelineHealthItem,
+  PipelineHealthRunOutcome,
+  PipelineHealthStatus,
   PipelineScheduleEntry,
   PipelineScheduleStatus,
+  WorkspacePipelineHealthSummaryResponse,
   PipelineSyncRunPoint,
   PipelineSyncSummaryResponse,
   PipelineTableFreshness,
@@ -2749,6 +2754,106 @@ function resolveMockDriftDefaultAction(
       : 'generalize';
   }
   return 'redact';
+}
+
+const MOCK_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const VALID_PIPELINE_HEALTH_STATUSES = new Set<PipelineHealthStatus>([
+  'failing',
+  'running',
+  'healthy',
+  'paused',
+  'never_run',
+]);
+
+function parseMockOptionalUuid(raw: string | null, fieldName: string): string | null {
+  if (raw === null) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (!MOCK_UUID_RE.test(trimmed)) {
+    throw badRequest(`invalid UUID \`${trimmed}\` in \`${fieldName}\` query parameter`);
+  }
+  return trimmed.toLowerCase();
+}
+
+const MOCK_ACTIVE_RUN_STATUSES = new Set<Run['status']>([
+  'planned',
+  'running',
+  'committing',
+  'post_job',
+]);
+
+function classifyMockPipelineHealth(
+  pipeline: Pipeline,
+  pipelineRunsDesc: readonly Run[],
+): PipelineHealthStatus {
+  const hasActiveRun = pipelineRunsDesc.some((r) => MOCK_ACTIVE_RUN_STATUSES.has(r.status));
+  if (hasActiveRun) return 'running';
+  const latestRun = pipelineRunsDesc[0];
+  if (latestRun?.status === 'failed' || Boolean(pipeline.auto_disabled_at)) {
+    return 'failing';
+  }
+  if (pipeline.schedule_cron && !pipeline.schedule_enabled) {
+    return 'paused';
+  }
+  if (!latestRun) {
+    return 'never_run';
+  }
+  return 'healthy';
+}
+
+function filterMockPipelines(url: URL): Pipeline[] {
+  const q = url.searchParams.get('q')?.trim().toLowerCase() ?? '';
+  const scheduleStatus = url.searchParams.get('schedule_status') as PipelineScheduleStatus | null;
+  const rawHealthStatus = url.searchParams.get('health_status')?.trim() ?? '';
+  let healthStatus: PipelineHealthStatus | null = null;
+  if (rawHealthStatus) {
+    if (!VALID_PIPELINE_HEALTH_STATUSES.has(rawHealthStatus as PipelineHealthStatus)) {
+      throw badRequest(`invalid health_status \`${rawHealthStatus}\``);
+    }
+    healthStatus = rawHealthStatus as PipelineHealthStatus;
+  }
+  const connectionId = parseMockOptionalUuid(
+    url.searchParams.get('connection_id'),
+    'connection_id',
+  );
+  const sinkId = parseMockOptionalUuid(url.searchParams.get('sink_id'), 'sink_id');
+  const rawTagIds = url.searchParams.get('tag_ids') ?? '';
+  const requiredTagIds = Array.from(
+    new Set(
+      rawTagIds
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean),
+    ),
+  );
+  for (const tid of requiredTagIds) {
+    if (!MOCK_UUID_RE.test(tid)) {
+      throw badRequest(`invalid UUID \`${tid}\` in \`tag_ids\` query parameter`);
+    }
+  }
+  return state.pipelines.filter((p) => {
+    if (q && !p.name.toLowerCase().includes(q)) return false;
+    if (connectionId && p.connection_id.toLowerCase() !== connectionId) return false;
+    if (sinkId && p.sink_id.toLowerCase() !== sinkId) return false;
+    if (requiredTagIds.length > 0) {
+      const assigned = new Set(p.tags.map((t) => t.id));
+      if (!requiredTagIds.every((id) => assigned.has(id))) return false;
+    }
+    if (scheduleStatus === 'active' && !(p.schedule_cron && p.schedule_enabled)) return false;
+    if (scheduleStatus === 'paused' && !(p.schedule_cron && !p.schedule_enabled)) return false;
+    if (scheduleStatus === 'manual' && p.schedule_cron) return false;
+    if (healthStatus) {
+      const runsDesc = state.runs
+        .filter((r) => r.pipeline_id === p.id)
+        .slice()
+        .sort((a, b) => {
+          const cmp = Date.parse(b.started_at) - Date.parse(a.started_at);
+          return cmp !== 0 ? cmp : b.id.localeCompare(a.id);
+        });
+      if (classifyMockPipelineHealth(p, runsDesc) !== healthStatus) return false;
+    }
+    return true;
+  });
 }
 
 export const handlers: HttpHandler[] = [
@@ -8323,28 +8428,56 @@ export const handlers: HttpHandler[] = [
   route('get', '/pipelines', ({ request, caller }) => {
     requirePermission(caller, 'catalog:read');
     const url = new URL(request.url);
-    const q = url.searchParams.get('q')?.trim().toLowerCase() ?? '';
-    const scheduleStatus = url.searchParams.get('schedule_status') as PipelineScheduleStatus | null;
-    const rawTagIds = url.searchParams.get('tag_ids') ?? '';
-    const requiredTagIds = Array.from(
-      new Set(
-        rawTagIds
-          .split(',')
-          .map((s) => s.trim())
-          .filter(Boolean),
-      ),
-    );
-    return state.pipelines.filter((p) => {
-      if (q && !p.name.toLowerCase().includes(q)) return false;
-      if (requiredTagIds.length > 0) {
-        const assigned = new Set(p.tags.map((t) => t.id));
-        if (!requiredTagIds.every((id) => assigned.has(id))) return false;
-      }
-      if (scheduleStatus === 'active') return Boolean(p.schedule_cron && p.schedule_enabled);
-      if (scheduleStatus === 'paused') return Boolean(p.schedule_cron && !p.schedule_enabled);
-      if (scheduleStatus === 'manual') return !p.schedule_cron;
-      return true;
-    });
+    return filterMockPipelines(url);
+  }),
+  route('get', '/pipelines/health-summary', ({ request, caller }) => {
+    requirePermission(caller, 'catalog:read');
+    const url = new URL(request.url);
+    const matching = filterMockPipelines(url);
+    const counts: PipelineHealthCounts = {
+      total: 0,
+      failing: 0,
+      running: 0,
+      healthy: 0,
+      paused: 0,
+      never_run: 0,
+    };
+    const items: PipelineHealthItem[] = [];
+    for (const p of matching) {
+      const recentRunsDesc = state.runs
+        .filter((r) => r.pipeline_id === p.id)
+        .slice()
+        .sort((a, b) => {
+          const cmp = Date.parse(b.started_at) - Date.parse(a.started_at);
+          return cmp !== 0 ? cmp : b.id.localeCompare(a.id);
+        });
+      const healthStatus = classifyMockPipelineHealth(p, recentRunsDesc);
+      counts.total += 1;
+      counts[healthStatus] += 1;
+      const recentRuns: PipelineHealthRunOutcome[] = recentRunsDesc
+        .slice(0, 8)
+        .reverse()
+        .map((r) => ({
+          run_id: r.id,
+          status: r.status,
+          started_at: r.started_at,
+          finished_at: r.finished_at ?? null,
+        }));
+      const latest = recentRuns[recentRuns.length - 1];
+      items.push({
+        pipeline_id: p.id,
+        health_status: healthStatus,
+        recent_runs: recentRuns,
+        latest_run_at: latest ? (latest.finished_at ?? latest.started_at) : null,
+        latest_run_status: latest ? latest.status : null,
+        consecutive_failures: p.consecutive_failures,
+      });
+    }
+    const response: WorkspacePipelineHealthSummaryResponse = {
+      counts,
+      pipelines: items,
+    };
+    return response;
   }),
   route('post', '/pipelines/bulk-schedule', async ({ request, caller }) => {
     requirePermission(caller, 'pipelines:manage');

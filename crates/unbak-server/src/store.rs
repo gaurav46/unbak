@@ -54,7 +54,7 @@ use crate::models::{
     LeasePartitionRequest, LeaseProbeJobRequest, LeaseWorkRequest, LeasedDiscoveryJob,
     LeasedProbeJob, LeasedWork, LineageEdge, LoginResponse, LogoutOtherSessionsResponse,
     LogoutResponse, NotificationChannel, NotificationChannelKind, NotificationDelivery, Permission,
-    PermissionOverride, Pipeline, PipelineExport, PipelineScheduleStatus,
+    PermissionOverride, Pipeline, PipelineExport, PipelineHealthStatus, PipelineScheduleStatus,
     PipelineSyncSummaryResponse, PipelineTag, PipelineTimelineCategory, PipelineTimelineResponse,
     Policy, PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment, PolicyExport,
     PolicyVersion, PolicyVersionState, PolicyVersionSummary, PqcChallengeResponse,
@@ -75,7 +75,8 @@ use crate::models::{
     UpdateTransformPresetRequest, UpdateUserRequest, UpdateWorkspaceSmtpSettingsRequest,
     UpsertDocRequest, UserInvitation, UserProfile, ValidateInvitationResponse,
     ValidatePasswordResetResponse, WebhookCustomHeader, WebhookPayloadProperty, WorkerActivityKind,
-    WorkerFleetSummary, WorkerFleetTransition, WorkerStatus, WorkspaceSmtpSettings,
+    WorkerFleetSummary, WorkerFleetTransition, WorkerStatus,
+    WorkspacePipelineHealthSummaryResponse, WorkspaceSmtpSettings,
 };
 use crate::notifications::ResolvedEventScope;
 
@@ -2191,7 +2192,8 @@ pub struct RunLogListParams {
     pub limit: Option<usize>,
 }
 
-/// Filter parameters for [`MetadataStore::list_pipelines_filtered`].
+/// Filter parameters for [`MetadataStore::list_pipelines_filtered`] and
+/// [`MetadataStore::get_workspace_pipeline_health_summary`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PipelineListParams {
     /// Optional case-insensitive substring filter on pipeline name.
@@ -2200,6 +2202,12 @@ pub struct PipelineListParams {
     pub schedule_status: Option<PipelineScheduleStatus>,
     /// Optional workspace tag IDs filter (pipelines must have all specified tags).
     pub tag_ids: Vec<Uuid>,
+    /// Optional sync health status filter (`failing`, `running`, `healthy`, `paused`, or `never_run`).
+    pub health_status: Option<PipelineHealthStatus>,
+    /// Optional source connection UUID filter.
+    pub connection_id: Option<Uuid>,
+    /// Optional destination sink UUID filter.
+    pub sink_id: Option<Uuid>,
 }
 
 /// Filter and pagination parameters for [`MetadataStore::list_runs`].
@@ -2245,6 +2253,9 @@ pub const MAX_SCHEMA_CHANGES_PAGE_LIMIT: usize = 500;
 
 /// Default number of recent runs returned by `GET /api/pipelines/{id}/sync-summary` when `limit` is omitted.
 pub const DEFAULT_PIPELINE_SYNC_SUMMARY_LIMIT: usize = 8;
+
+/// Number of recent run outcomes included per pipeline in `GET /api/pipelines/health-summary`.
+pub const DEFAULT_PIPELINE_HEALTH_SPARKLINE_RUNS: usize = 8;
 
 /// Maximum number of recent runs returned by `GET /api/pipelines/{id}/sync-summary`.
 pub const MAX_PIPELINE_SYNC_SUMMARY_LIMIT: usize = 30;
@@ -2903,8 +2914,16 @@ pub trait MetadataStore: Send + Sync {
     /// List all pipelines.
     async fn list_pipelines(&self) -> Result<Vec<Pipeline>>;
 
-    /// List pipelines filtered by optional name substring and schedule status.
+    /// List pipelines filtered by optional name substring, schedule status, tags, health status,
+    /// source connection, and destination sink.
     async fn list_pipelines_filtered(&self, params: PipelineListParams) -> Result<Vec<Pipeline>>;
+
+    /// Compute workspace-wide pipeline health status counts and chronological 8-run sparklines
+    /// across all pipelines matching `params` in a single pass.
+    async fn get_workspace_pipeline_health_summary(
+        &self,
+        params: PipelineListParams,
+    ) -> Result<WorkspacePipelineHealthSummaryResponse>;
 
     /// Create a pipeline referencing an approved policy version and append an audit entry.
     async fn create_pipeline(

@@ -197,6 +197,9 @@ export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly Inv
         : (['pipeline-timeline'] as const);
       return [
         opTarget(['pipelines']),
+        opTarget(['pipeline-health-summary'], {
+          immediate: event.kind === 'pipeline_auto_disabled',
+        }),
         ...(event.resource_kind === 'pipeline_tag' ? [opTarget(['pipeline-tags'])] : []),
         opTarget(['connections'], { exact: true }),
         opTarget(['sinks']),
@@ -207,6 +210,7 @@ export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly Inv
     case 'pipeline_deleted':
       return [
         opTarget(['pipelines']),
+        opTarget(['pipeline-health-summary']),
         opTarget(['connections'], { exact: true }),
         opTarget(['sinks']),
         opTarget(['runs', 'list']),
@@ -226,6 +230,7 @@ export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly Inv
         opTarget(['runs', event.resource_id, 'logs']),
         opTarget(['runs', 'list']),
         opTarget(syncSummaryKey),
+        opTarget(['pipeline-health-summary']),
         opTarget(timelineKey),
         auditTarget(),
       ];
@@ -243,6 +248,7 @@ export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly Inv
         opTarget(['runs', event.resource_id], { exact: false, immediate: true }),
         opTarget(['runs', 'list'], { immediate: true }),
         opTarget(syncSummaryKey, { immediate: true }),
+        opTarget(['pipeline-health-summary'], { immediate: true }),
         opTarget(timelineKey, { immediate: true }),
         auditTarget(true),
       ];
