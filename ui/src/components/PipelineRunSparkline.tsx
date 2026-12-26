@@ -1,4 +1,5 @@
 import type { PipelineHealthItem, PipelineHealthStatus, RunStatus } from '../api/types';
+import { formatRelativeTime } from '../lib/format';
 
 export interface PipelineRunSparklineProps {
   pipelineId: string;
@@ -74,19 +75,6 @@ function runStatusWord(status: RunStatus): string {
   }
 }
 
-function formatRelativeTime(iso: string): string {
-  const ts = Date.parse(iso);
-  if (Number.isNaN(ts)) return iso;
-  const diffSecs = Math.max(0, Math.floor((Date.now() - ts) / 1000));
-  if (diffSecs < 60) return `${diffSecs}s ago`;
-  const diffMins = Math.floor(diffSecs / 60);
-  if (diffMins < 60) return `${diffMins}m ago`;
-  const diffHours = Math.floor(diffMins / 60);
-  if (diffHours < 24) return `${diffHours}h ago`;
-  const diffDays = Math.floor(diffHours / 24);
-  return `${diffDays}d ago`;
-}
-
 function buildSparklineSummary(healthItem: PipelineHealthItem | undefined): {
   ariaLabel: string;
   caption: string;
@@ -116,7 +104,10 @@ function buildSparklineSummary(healthItem: PipelineHealthItem | undefined): {
   const ariaLabel = `Last ${runs.length} ${runs.length === 1 ? 'run' : 'runs'}: ${parts.join(', ')}`;
 
   const timePart = healthItem.latest_run_at
-    ? `Last run ${formatRelativeTime(healthItem.latest_run_at)}`
+    ? `Last run ${formatRelativeTime(healthItem.latest_run_at, {
+        subSecondLabel: '0s ago',
+        invalidFallback: healthItem.latest_run_at,
+      })}`
     : 'Recent run';
   let statusPart = healthItem.latest_run_status
     ? runStatusWord(healthItem.latest_run_status)
