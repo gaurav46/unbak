@@ -70,7 +70,7 @@ record_path() {
             ;;
     esac
     case "$path" in
-        .github/workflows/*|.github/scripts/*|Dockerfile|deploy/docker-compose.yml)
+        .github/workflows/*|.github/scripts/*|Dockerfile|Dockerfile.release|deploy/docker-compose.yml)
             check_workflows=1
             ;;
     esac

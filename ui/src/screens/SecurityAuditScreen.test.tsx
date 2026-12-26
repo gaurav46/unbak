@@ -2409,4 +2409,112 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
     expect(confirmDialog.contains(document.activeElement)).toBe(true);
     expect(document.activeElement).not.toBe(document.body);
   });
+
+  it.each([
+    {
+      tab: 'pqc',
+      waitForPanel: () => screen.findByRole('region', { name: /active post-quantum keys/i }),
+    },
+    {
+      tab: 'notifications',
+      waitForPanel: () => screen.findByRole('heading', { level: 2, name: /new alert channel/i }),
+    },
+    {
+      tab: 'system',
+      waitForPanel: () => screen.findByTestId('system-status-panel'),
+    },
+  ] as const)(
+    'skips /audit, /users, and /roles requests when mounting on the $tab tab as Admin and fetches on demand when switching to Audit Log',
+    async ({ tab, waitForPanel }) => {
+      const user = userEvent.setup();
+      let auditRequests = 0;
+      let usersRequests = 0;
+      let rolesRequests = 0;
+      let pqcKeysRequests = 0;
+
+      const onRequest = ({ request }: { request: Request }) => {
+        const { pathname } = new URL(request.url);
+        if (pathname === `${API_BASE}/audit`) auditRequests += 1;
+        if (pathname === `${API_BASE}/users`) usersRequests += 1;
+        if (pathname === `${API_BASE}/roles`) rolesRequests += 1;
+        if (pathname === `${API_BASE}/crypto/pqc-keys`) pqcKeysRequests += 1;
+      };
+      server.events.on('request:start', onRequest);
+
+      try {
+        window.history.replaceState(null, '', `/security?tab=${tab}`);
+        renderAppAs('casey.admin');
+
+        expect(
+          await screen.findByText(/end-to-end nist post-quantum cryptography active/i),
+        ).toBeInTheDocument();
+        expect(await waitForPanel()).toBeInTheDocument();
+
+        expect(pqcKeysRequests).toBeGreaterThanOrEqual(1);
+        expect(auditRequests).toBe(0);
+        expect(usersRequests).toBe(0);
+        expect(rolesRequests).toBe(0);
+
+        await user.click(screen.getByRole('tab', { name: /^audit log$/i }));
+
+        expect(await screen.findByText('system.pqc.bootstrap')).toBeInTheDocument();
+        await waitFor(() => {
+          expect(auditRequests).toBeGreaterThanOrEqual(1);
+          expect(usersRequests).toBeGreaterThanOrEqual(1);
+          expect(rolesRequests).toBeGreaterThanOrEqual(1);
+        });
+        expect(screen.getByLabelText(/^actor$/i).tagName).toBe('SELECT');
+      } finally {
+        server.events.removeListener('request:start', onRequest);
+        window.history.replaceState(null, '', '/');
+      }
+    },
+  );
+
+  it('does not refetch /audit immediately when rotating PQC keys on the pqc tab, and fetches fresh entries when returning to Audit Log', async () => {
+    const user = userEvent.setup();
+    let auditRequests = 0;
+
+    const onRequest = ({ request }: { request: Request }) => {
+      const { pathname } = new URL(request.url);
+      if (pathname === `${API_BASE}/audit`) auditRequests += 1;
+    };
+    server.events.on('request:start', onRequest);
+
+    try {
+      // Load Audit Log first so the ['audit'] query is cached before switching to PQC.
+      renderAppAs('casey.admin', 'security');
+      expect(await screen.findByText('system.pqc.bootstrap')).toBeInTheDocument();
+      const auditRequestsBeforePqc = auditRequests;
+      expect(auditRequestsBeforePqc).toBeGreaterThanOrEqual(1);
+
+      await user.click(screen.getByRole('tab', { name: /^pqc key management$/i }));
+      const rotateForm = await screen.findByRole('form', { name: /rotate post-quantum keys/i });
+
+      const reasonInput = within(rotateForm).getByLabelText(/rotation justification/i);
+      await user.click(reasonInput);
+      await user.paste('Deferred audit refetch check');
+      await user.click(within(rotateForm).getByRole('button', { name: /rotate pqc keys/i }));
+
+      const confirmDialog = await screen.findByRole('dialog', {
+        name: /confirm global post-quantum key rotation/i,
+      });
+      await user.click(
+        within(confirmDialog).getByRole('button', { name: /confirm pqc rotation/i }),
+      );
+
+      expect(await screen.findByText(/rotated pqc keys cleanly/i)).toBeInTheDocument();
+      // Rotating keys invalidates ['audit'], but must not trigger an immediate refetch while pqc is active.
+      expect(auditRequests).toBe(auditRequestsBeforePqc);
+
+      await user.click(screen.getByRole('tab', { name: /^audit log$/i }));
+      await waitFor(() => {
+        expect(auditRequests).toBeGreaterThan(auditRequestsBeforePqc);
+      });
+      expect(await screen.findByText('pqc.keys.rotate')).toBeInTheDocument();
+    } finally {
+      server.events.removeListener('request:start', onRequest);
+      window.history.replaceState(null, '', '/');
+    }
+  });
 });

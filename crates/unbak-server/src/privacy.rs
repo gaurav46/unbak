@@ -10,7 +10,7 @@
 //! This module operates strictly on catalog metadata, classification labels, detector metadata,
 //! and policy rules. It never reads, accepts, or emits raw or unmasked sample cell values.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
@@ -849,6 +849,7 @@ pub fn extract_synonym_stems(tokens: &[String]) -> BTreeSet<&'static str> {
     stems
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct ColumnFeatures {
     normalized_name: String,
     stems: BTreeSet<&'static str>,
@@ -891,7 +892,7 @@ impl ColumnFeatures {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 struct PairwiseSimilarity {
     score: f64,
     exact_name: bool,
@@ -900,7 +901,6 @@ struct PairwiseSimilarity {
     type_compatible: bool,
     same_sensitive_label: bool,
     detector_match: bool,
-    reasons: Vec<String>,
 }
 
 fn score_column_pair(a: &ColumnFeatures, b: &ColumnFeatures) -> PairwiseSimilarity {
@@ -941,8 +941,7 @@ fn score_column_pair(a: &ColumnFeatures, b: &ColumnFeatures) -> PairwiseSimilari
         _ => (0.0, false),
     };
 
-    let shared_detector = a.detectors.intersection(&b.detectors).next().cloned();
-    let detector_match = shared_detector.is_some();
+    let detector_match = a.detectors.intersection(&b.detectors).next().is_some();
     let detector_score = if detector_match { 1.0 } else { 0.0 };
 
     let raw_score = (name_score * NAME_WEIGHT)
@@ -950,24 +949,6 @@ fn score_column_pair(a: &ColumnFeatures, b: &ColumnFeatures) -> PairwiseSimilari
         + (label_score * LABEL_WEIGHT)
         + (detector_score * DETECTOR_WEIGHT);
     let score = (raw_score.clamp(0.0, 1.0) * 1000.0).round() / 1000.0;
-
-    let mut reasons = Vec::new();
-    if exact_name {
-        reasons.push("exact name".to_owned());
-    } else if synonym_match {
-        reasons.push("token synonym".to_owned());
-    } else if token_overlap {
-        reasons.push("shared tokens".to_owned());
-    }
-    if type_compatible {
-        reasons.push(format!("{} type", a.type_family.label()));
-    }
-    if same_sensitive_label && let Some(lbl) = a.label {
-        reasons.push(format!("{} label", lbl.as_str()));
-    }
-    if let Some(det) = shared_detector {
-        reasons.push(format!("{det} detector"));
-    }
 
     PairwiseSimilarity {
         score,
@@ -977,15 +958,255 @@ fn score_column_pair(a: &ColumnFeatures, b: &ColumnFeatures) -> PairwiseSimilari
         type_compatible,
         same_sensitive_label,
         detector_match,
-        reasons,
     }
 }
 
-fn format_group_match_reason(
-    edges: &[&PairwiseSimilarity],
-    members: &[&ColumnPrivacyStatus],
-    features: &[&ColumnFeatures],
-) -> String {
+fn insert_edge_reasons(
+    reason_set: &mut BTreeSet<String>,
+    sim: PairwiseSimilarity,
+    a: &ColumnFeatures,
+    b: &ColumnFeatures,
+    include_a_type: bool,
+    include_b_type: bool,
+) {
+    if sim.exact_name {
+        reason_set.insert("exact name".to_owned());
+    } else if sim.synonym_match {
+        reason_set.insert("token synonym".to_owned());
+    } else if sim.token_overlap {
+        reason_set.insert("shared tokens".to_owned());
+    }
+    if sim.type_compatible {
+        if include_a_type {
+            reason_set.insert(format!("{} type", a.type_family.label()));
+        }
+        if include_b_type {
+            reason_set.insert(format!("{} type", b.type_family.label()));
+        }
+    }
+    if sim.same_sensitive_label
+        && let Some(lbl) = a.label
+    {
+        reason_set.insert(format!("{} label", lbl.as_str()));
+    }
+    if sim.detector_match
+        && let Some(det) = a.detectors.intersection(&b.detectors).next()
+    {
+        reason_set.insert(format!("{det} detector"));
+    }
+}
+
+struct FeatureClass<'a> {
+    features: ColumnFeatures,
+    member_indices: Vec<usize>,
+    /// `Some(table_ref)` when all members of this class belong to a single table;
+    /// `None` when the class spans at least two distinct tables.
+    single_table_ref: Option<&'a str>,
+    min_index: usize,
+    /// Smallest member index whose `table_ref` differs from `columns[min_index].table_ref`.
+    min_index_other_table: Option<usize>,
+    max_index: usize,
+    /// Largest member index whose `table_ref` differs from `columns[max_index].table_ref`.
+    max_index_other_table: Option<usize>,
+    /// Cached intra-class similarity when the class spans multiple tables and meets `threshold`.
+    self_similarity: Option<PairwiseSimilarity>,
+}
+
+impl<'a> FeatureClass<'a> {
+    fn new(features: ColumnFeatures, idx: usize, table_ref: &'a str) -> Self {
+        Self {
+            features,
+            member_indices: vec![idx],
+            single_table_ref: Some(table_ref),
+            min_index: idx,
+            min_index_other_table: None,
+            max_index: idx,
+            max_index_other_table: None,
+            self_similarity: None,
+        }
+    }
+
+    fn push_member(&mut self, idx: usize, table_ref: &'a str, columns: &[ColumnPrivacyStatus]) {
+        self.member_indices.push(idx);
+        if self.single_table_ref.is_some_and(|t| t != table_ref) {
+            self.single_table_ref = None;
+        }
+        if self.min_index_other_table.is_none() && table_ref != columns[self.min_index].table_ref {
+            self.min_index_other_table = Some(idx);
+        }
+        if table_ref != columns[self.max_index].table_ref {
+            self.max_index_other_table = Some(self.max_index);
+        }
+        self.max_index = idx;
+    }
+
+    #[must_use]
+    const fn is_multi_table(&self) -> bool {
+        self.single_table_ref.is_none()
+    }
+
+    #[must_use]
+    fn shares_single_table(&self, other: &Self) -> bool {
+        matches!(
+            (self.single_table_ref, other.single_table_ref),
+            (Some(a), Some(b)) if a == b
+        )
+    }
+
+    #[must_use]
+    fn has_cross_table_member_before(
+        &self,
+        idx: usize,
+        table_ref: &str,
+        columns: &[ColumnPrivacyStatus],
+    ) -> bool {
+        let candidate = if columns[self.min_index].table_ref != table_ref {
+            Some(self.min_index)
+        } else {
+            self.min_index_other_table
+        };
+        candidate.is_some_and(|j| j < idx)
+    }
+
+    #[must_use]
+    fn has_cross_table_member_after(
+        &self,
+        idx: usize,
+        table_ref: &str,
+        columns: &[ColumnPrivacyStatus],
+    ) -> bool {
+        let candidate = if columns[self.max_index].table_ref != table_ref {
+            Some(self.max_index)
+        } else {
+            self.max_index_other_table
+        };
+        candidate.is_some_and(|j| j > idx)
+    }
+}
+
+type RawColumnSignature<'a> = (
+    &'a str,
+    &'a str,
+    Option<ClassificationLabel>,
+    Option<&'a str>,
+);
+
+fn build_feature_classes(columns: &[ColumnPrivacyStatus]) -> Vec<FeatureClass<'_>> {
+    let mut class_index_by_raw: HashMap<RawColumnSignature<'_>, usize> = HashMap::new();
+    let mut class_index_by_features: HashMap<ColumnFeatures, usize> = HashMap::new();
+    let mut classes: Vec<FeatureClass<'_>> = Vec::new();
+
+    for (idx, col) in columns.iter().enumerate() {
+        let table_ref = col.table_ref.as_str();
+        let raw_key: RawColumnSignature<'_> = (
+            col.column_name.as_str(),
+            col.logical_type.as_str(),
+            col.label,
+            col.detector.as_deref(),
+        );
+        if let Some(&class_id) = class_index_by_raw.get(&raw_key) {
+            classes[class_id].push_member(idx, table_ref, columns);
+            continue;
+        }
+
+        let feat = ColumnFeatures::from_status(col);
+        let class_id = if let Some(&existing_id) = class_index_by_features.get(&feat) {
+            classes[existing_id].push_member(idx, table_ref, columns);
+            existing_id
+        } else {
+            let new_id = classes.len();
+            class_index_by_features.insert(feat.clone(), new_id);
+            classes.push(FeatureClass::new(feat, idx, table_ref));
+            new_id
+        };
+        class_index_by_raw.insert(raw_key, class_id);
+    }
+
+    classes
+}
+
+fn build_class_adjacency(
+    classes: &[FeatureClass<'_>],
+    threshold: f64,
+) -> (Vec<Vec<(usize, PairwiseSimilarity)>>, usize) {
+    let mut adjacency: Vec<Vec<(usize, PairwiseSimilarity)>> = vec![Vec::new(); classes.len()];
+    let mut candidate_pair_count = 0usize;
+
+    // Build candidate class pairs via inverted index when threshold > 0.35 (lossless because max
+    // score without any shared name/stem/token or detector is 0.20 + 0.15 = 0.35).
+    if threshold > 0.35 {
+        let mut inverted: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for (class_id, class) in classes.iter().enumerate() {
+            let feat = &class.features;
+            if !feat.normalized_name.is_empty() {
+                inverted
+                    .entry(format!("n:{}", feat.normalized_name))
+                    .or_default()
+                    .push(class_id);
+            }
+            for &stem in &feat.stems {
+                inverted
+                    .entry(format!("s:{stem}"))
+                    .or_default()
+                    .push(class_id);
+            }
+            for tok in &feat.meaningful_tokens {
+                inverted
+                    .entry(format!("t:{tok}"))
+                    .or_default()
+                    .push(class_id);
+            }
+            for det in &feat.detectors {
+                inverted
+                    .entry(format!("d:{det}"))
+                    .or_default()
+                    .push(class_id);
+            }
+        }
+
+        let mut candidate_pairs: BTreeSet<(usize, usize)> = BTreeSet::new();
+        for bucket in inverted.values() {
+            if bucket.len() < 2 {
+                continue;
+            }
+            for (pos, &u) in bucket.iter().enumerate() {
+                for &v in &bucket[(pos + 1)..] {
+                    if !classes[u].shares_single_table(&classes[v]) {
+                        let pair = if u < v { (u, v) } else { (v, u) };
+                        candidate_pairs.insert(pair);
+                    }
+                }
+            }
+        }
+
+        candidate_pair_count = candidate_pairs.len();
+        for (u, v) in candidate_pairs {
+            let sim = score_column_pair(&classes[u].features, &classes[v].features);
+            if sim.score >= threshold {
+                adjacency[u].push((v, sim));
+                adjacency[v].push((u, sim));
+            }
+        }
+    } else {
+        for u in 0..classes.len() {
+            for v in (u + 1)..classes.len() {
+                if classes[u].shares_single_table(&classes[v]) {
+                    continue;
+                }
+                candidate_pair_count += 1;
+                let sim = score_column_pair(&classes[u].features, &classes[v].features);
+                if sim.score >= threshold {
+                    adjacency[u].push((v, sim));
+                    adjacency[v].push((u, sim));
+                }
+            }
+        }
+    }
+
+    (adjacency, candidate_pair_count)
+}
+
+fn format_group_match_reason(edges: &[PairwiseSimilarity], features: &[&ColumnFeatures]) -> String {
     let mut parts: Vec<String> = Vec::new();
 
     if edges.iter().any(|e| e.synonym_match) {
@@ -1014,8 +1235,8 @@ fn format_group_match_reason(
 
     if edges.iter().any(|e| e.detector_match) {
         let mut labels: BTreeSet<&'static str> = BTreeSet::new();
-        for m in members {
-            if let Some(lbl) = m.label.filter(|l| is_sensitive_label(*l)) {
+        for f in features {
+            if let Some(lbl) = f.label.filter(|l| is_sensitive_label(*l)) {
                 labels.insert(lbl.as_str());
             }
         }
@@ -1028,8 +1249,8 @@ fn format_group_match_reason(
         }
     } else if edges.iter().any(|e| e.same_sensitive_label) {
         let mut labels: BTreeSet<&'static str> = BTreeSet::new();
-        for m in members {
-            if let Some(lbl) = m.label.filter(|l| is_sensitive_label(*l)) {
+        for f in features {
+            if let Some(lbl) = f.label.filter(|l| is_sensitive_label(*l)) {
                 labels.insert(lbl.as_str());
             }
         }
@@ -1085,70 +1306,28 @@ pub fn compute_similar_column_groups(
     }
 
     let threshold = threshold.clamp(0.0, 1.0);
-    let features: Vec<ColumnFeatures> = columns.iter().map(ColumnFeatures::from_status).collect();
+    let mut classes = build_feature_classes(columns);
 
-    // Build candidate pairs via inverted index when threshold > 0.35 (lossless because max score
-    // without any shared name/stem/token or detector is 0.20 + 0.15 = 0.35).
-    let mut candidate_pairs: BTreeSet<(usize, usize)> = BTreeSet::new();
-    if threshold > 0.35 {
-        let mut inverted: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-        for (idx, feat) in features.iter().enumerate() {
-            if !feat.normalized_name.is_empty() {
-                inverted
-                    .entry(format!("n:{}", feat.normalized_name))
-                    .or_default()
-                    .push(idx);
-            }
-            for &stem in &feat.stems {
-                inverted.entry(format!("s:{stem}")).or_default().push(idx);
-            }
-            for tok in &feat.meaningful_tokens {
-                inverted.entry(format!("t:{tok}")).or_default().push(idx);
-            }
-            for det in &feat.detectors {
-                inverted.entry(format!("d:{det}")).or_default().push(idx);
-            }
-        }
-        for indices in inverted.values() {
-            if indices.len() < 2 {
-                continue;
-            }
-            for a_pos in 0..indices.len() {
-                let i = indices[a_pos];
-                for &j in &indices[(a_pos + 1)..] {
-                    if columns[i].table_ref != columns[j].table_ref {
-                        let pair = if i < j { (i, j) } else { (j, i) };
-                        candidate_pairs.insert(pair);
-                    }
-                }
-            }
-        }
-    } else {
-        for i in 0..columns.len() {
-            for j in (i + 1)..columns.len() {
-                if columns[i].table_ref != columns[j].table_ref {
-                    candidate_pairs.insert((i, j));
-                }
+    // Evaluate intra-class self-similarity once per multi-table class in O(1) time.
+    for class in &mut classes {
+        if class.is_multi_table() {
+            let sim = score_column_pair(&class.features, &class.features);
+            if sim.score >= threshold {
+                class.self_similarity = Some(sim);
             }
         }
     }
 
-    // Score candidate cross-table pairs and keep edges >= threshold.
-    let mut adjacency: Vec<Vec<(usize, PairwiseSimilarity)>> = vec![Vec::new(); columns.len()];
-    for (i, j) in candidate_pairs {
-        let sim = score_column_pair(&features[i], &features[j]);
-        if sim.score >= threshold {
-            adjacency[i].push((j, sim.clone()));
-            adjacency[j].push((i, sim));
-        }
-    }
+    let (adjacency, _) = build_class_adjacency(&classes, threshold);
 
-    // Extract connected components deterministically.
-    let mut visited = vec![false; columns.len()];
+    // Extract connected components over the deduplicated class graph deterministically.
+    let mut visited = vec![false; classes.len()];
     let mut groups = Vec::new();
 
-    for start in 0..columns.len() {
-        if visited[start] || adjacency[start].is_empty() {
+    for start in 0..classes.len() {
+        if visited[start]
+            || (classes[start].self_similarity.is_none() && adjacency[start].is_empty())
+        {
             continue;
         }
         let mut component = Vec::new();
@@ -1156,56 +1335,148 @@ pub fn compute_similar_column_groups(
         visited[start] = true;
         queue.push_back(start);
 
-        while let Some(node) = queue.pop_front() {
-            component.push(node);
-            for (neighbor, _) in &adjacency[node] {
-                if !visited[*neighbor] {
-                    visited[*neighbor] = true;
-                    queue.push_back(*neighbor);
+        while let Some(class_id) = queue.pop_front() {
+            component.push(class_id);
+            for &(neighbor, _) in &adjacency[class_id] {
+                if !visited[neighbor] {
+                    visited[neighbor] = true;
+                    queue.push_back(neighbor);
                 }
             }
         }
 
-        let distinct_tables: BTreeSet<&str> = component
-            .iter()
-            .map(|&idx| columns[idx].table_ref.as_str())
-            .collect();
-        if distinct_tables.len() < 2 {
+        let has_multiple_tables = component.iter().any(|&cid| classes[cid].is_multi_table()) || {
+            let mut first_table: Option<&str> = None;
+            component.iter().any(|&cid| {
+                if let Some(table) = classes[cid].single_table_ref {
+                    if let Some(first) = first_table {
+                        table != first
+                    } else {
+                        first_table = Some(table);
+                        false
+                    }
+                } else {
+                    true
+                }
+            })
+        };
+        if !has_multiple_tables {
             continue;
         }
 
-        let mut group_edges: Vec<&PairwiseSimilarity> = Vec::new();
-        let mut members: Vec<SimilarColumnMember> = Vec::with_capacity(component.len());
+        let total_members: usize = component
+            .iter()
+            .map(|&cid| classes[cid].member_indices.len())
+            .sum();
+        let mut group_edges: Vec<PairwiseSimilarity> = Vec::new();
+        let mut members: Vec<SimilarColumnMember> = Vec::with_capacity(total_members);
 
-        for &idx in &component {
-            let col = &columns[idx];
-            let mut best_score = 0.0_f64;
-            let mut reason_set: BTreeSet<String> = BTreeSet::new();
-            for (neighbor, sim) in &adjacency[idx] {
-                if idx < *neighbor {
+        for &class_id in &component {
+            let class = &classes[class_id];
+            if let Some(self_sim) = class.self_similarity {
+                group_edges.push(self_sim);
+            }
+            for &(neighbor, sim) in &adjacency[class_id] {
+                if class_id < neighbor {
                     group_edges.push(sim);
-                }
-                if sim.score > best_score {
-                    best_score = sim.score;
-                }
-                for reason in &sim.reasons {
-                    reason_set.insert(reason.clone());
                 }
             }
 
-            members.push(SimilarColumnMember {
-                schema_name: col.schema_name.clone(),
-                table_name: col.table_name.clone(),
-                table_ref: col.table_ref.clone(),
-                column_name: col.column_name.clone(),
-                logical_type: col.logical_type.clone(),
-                table_included: col.table_included,
-                label: col.label,
-                current_action: col.current_action,
-                detector: col.detector.clone(),
-                similarity_score: best_score,
-                match_reasons: reason_set.into_iter().collect(),
-            });
+            let neighbors = &adjacency[class_id];
+            if neighbors.is_empty() {
+                let (best_score, shared_reasons) = if let Some(self_sim) = class.self_similarity {
+                    let mut reason_set: BTreeSet<String> = BTreeSet::new();
+                    insert_edge_reasons(
+                        &mut reason_set,
+                        self_sim,
+                        &class.features,
+                        &class.features,
+                        true,
+                        false,
+                    );
+                    (self_sim.score, reason_set.into_iter().collect::<Vec<_>>())
+                } else {
+                    (0.0_f64, Vec::new())
+                };
+
+                for &idx in &class.member_indices {
+                    let col = &columns[idx];
+                    members.push(SimilarColumnMember {
+                        schema_name: col.schema_name.clone(),
+                        table_name: col.table_name.clone(),
+                        table_ref: col.table_ref.clone(),
+                        column_name: col.column_name.clone(),
+                        logical_type: col.logical_type.clone(),
+                        table_included: col.table_included,
+                        label: col.label,
+                        current_action: col.current_action,
+                        detector: col.detector.clone(),
+                        similarity_score: best_score,
+                        match_reasons: shared_reasons.clone(),
+                    });
+                }
+                continue;
+            }
+
+            for &idx in &class.member_indices {
+                let col = &columns[idx];
+                let mut best_score = 0.0_f64;
+                let mut reason_set: BTreeSet<String> = BTreeSet::new();
+
+                if let Some(self_sim) = class.self_similarity {
+                    best_score = self_sim.score;
+                    insert_edge_reasons(
+                        &mut reason_set,
+                        self_sim,
+                        &class.features,
+                        &class.features,
+                        true,
+                        false,
+                    );
+                }
+
+                for &(neighbor_id, sim) in neighbors {
+                    let neighbor = &classes[neighbor_id];
+                    if neighbor.single_table_ref == Some(col.table_ref.as_str()) {
+                        continue;
+                    }
+                    if sim.score > best_score {
+                        best_score = sim.score;
+                    }
+                    let (include_a_type, include_b_type) = if class.features.type_family
+                        == neighbor.features.type_family
+                    {
+                        (true, false)
+                    } else {
+                        (
+                            neighbor.has_cross_table_member_after(idx, &col.table_ref, columns),
+                            neighbor.has_cross_table_member_before(idx, &col.table_ref, columns),
+                        )
+                    };
+                    insert_edge_reasons(
+                        &mut reason_set,
+                        sim,
+                        &class.features,
+                        &neighbor.features,
+                        include_a_type,
+                        include_b_type,
+                    );
+                }
+
+                members.push(SimilarColumnMember {
+                    schema_name: col.schema_name.clone(),
+                    table_name: col.table_name.clone(),
+                    table_ref: col.table_ref.clone(),
+                    column_name: col.column_name.clone(),
+                    logical_type: col.logical_type.clone(),
+                    table_included: col.table_included,
+                    label: col.label,
+                    current_action: col.current_action,
+                    detector: col.detector.clone(),
+                    similarity_score: best_score,
+                    match_reasons: reason_set.into_iter().collect(),
+                });
+            }
         }
 
         members.sort_by(|a, b| {
@@ -1214,11 +1485,11 @@ pub fn compute_similar_column_groups(
                 .then_with(|| a.column_name.cmp(&b.column_name))
         });
 
-        let comp_statuses: Vec<&ColumnPrivacyStatus> =
-            component.iter().map(|&idx| &columns[idx]).collect();
-        let comp_features: Vec<&ColumnFeatures> =
-            component.iter().map(|&idx| &features[idx]).collect();
-        let match_reason = format_group_match_reason(&group_edges, &comp_statuses, &comp_features);
+        let comp_features: Vec<&ColumnFeatures> = component
+            .iter()
+            .map(|&cid| &classes[cid].features)
+            .collect();
+        let match_reason = format_group_match_reason(&group_edges, &comp_features);
         let group_id = stable_similarity_group_id(&members);
 
         groups.push(SimilarColumnGroup {
@@ -2419,5 +2690,431 @@ mod tests {
         assert_eq!(deid_summary.at_risk_columns, 2);
         assert_eq!(deid_summary.protected_columns, 2);
         assert_eq!(deid_summary.total_recommendations, 2);
+    }
+
+    fn reference_score_column_pair(
+        a: &ColumnFeatures,
+        b: &ColumnFeatures,
+    ) -> (PairwiseSimilarity, Vec<String>) {
+        let sim = score_column_pair(a, b);
+        let mut reasons = Vec::new();
+        if sim.exact_name {
+            reasons.push("exact name".to_owned());
+        } else if sim.synonym_match {
+            reasons.push("token synonym".to_owned());
+        } else if sim.token_overlap {
+            reasons.push("shared tokens".to_owned());
+        }
+        if sim.type_compatible {
+            reasons.push(format!("{} type", a.type_family.label()));
+        }
+        if sim.same_sensitive_label
+            && let Some(lbl) = a.label
+        {
+            reasons.push(format!("{} label", lbl.as_str()));
+        }
+        if let Some(det) = a.detectors.intersection(&b.detectors).next() {
+            reasons.push(format!("{det} detector"));
+        }
+        (sim, reasons)
+    }
+
+    /// Reference implementation of the original pairwise column-graph algorithm used to verify
+    /// exact functional equivalence of the feature-class deduplicated implementation.
+    fn compute_similar_column_groups_reference(
+        columns: &[ColumnPrivacyStatus],
+        threshold: f64,
+    ) -> Vec<SimilarColumnGroup> {
+        if columns.len() < 2 {
+            return Vec::new();
+        }
+        let threshold = threshold.clamp(0.0, 1.0);
+        let features: Vec<ColumnFeatures> =
+            columns.iter().map(ColumnFeatures::from_status).collect();
+
+        let mut candidate_pairs: BTreeSet<(usize, usize)> = BTreeSet::new();
+        if threshold > 0.35 {
+            let mut inverted: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+            for (idx, feat) in features.iter().enumerate() {
+                if !feat.normalized_name.is_empty() {
+                    inverted
+                        .entry(format!("n:{}", feat.normalized_name))
+                        .or_default()
+                        .push(idx);
+                }
+                for &stem in &feat.stems {
+                    inverted.entry(format!("s:{stem}")).or_default().push(idx);
+                }
+                for tok in &feat.meaningful_tokens {
+                    inverted.entry(format!("t:{tok}")).or_default().push(idx);
+                }
+                for det in &feat.detectors {
+                    inverted.entry(format!("d:{det}")).or_default().push(idx);
+                }
+            }
+            for indices in inverted.values() {
+                if indices.len() < 2 {
+                    continue;
+                }
+                for a_pos in 0..indices.len() {
+                    let i = indices[a_pos];
+                    for &j in &indices[(a_pos + 1)..] {
+                        if columns[i].table_ref != columns[j].table_ref {
+                            let pair = if i < j { (i, j) } else { (j, i) };
+                            candidate_pairs.insert(pair);
+                        }
+                    }
+                }
+            }
+        } else {
+            for i in 0..columns.len() {
+                for j in (i + 1)..columns.len() {
+                    if columns[i].table_ref != columns[j].table_ref {
+                        candidate_pairs.insert((i, j));
+                    }
+                }
+            }
+        }
+
+        let mut adjacency: Vec<Vec<(usize, PairwiseSimilarity, Vec<String>)>> =
+            vec![Vec::new(); columns.len()];
+        for (i, j) in candidate_pairs {
+            let (sim, reasons) = reference_score_column_pair(&features[i], &features[j]);
+            if sim.score >= threshold {
+                adjacency[i].push((j, sim, reasons.clone()));
+                adjacency[j].push((i, sim, reasons));
+            }
+        }
+
+        let mut visited = vec![false; columns.len()];
+        let mut groups = Vec::new();
+        for start in 0..columns.len() {
+            if visited[start] || adjacency[start].is_empty() {
+                continue;
+            }
+            let mut component = Vec::new();
+            let mut queue = VecDeque::new();
+            visited[start] = true;
+            queue.push_back(start);
+            while let Some(node) = queue.pop_front() {
+                component.push(node);
+                for (neighbor, _, _) in &adjacency[node] {
+                    if !visited[*neighbor] {
+                        visited[*neighbor] = true;
+                        queue.push_back(*neighbor);
+                    }
+                }
+            }
+            let distinct_tables: BTreeSet<&str> = component
+                .iter()
+                .map(|&idx| columns[idx].table_ref.as_str())
+                .collect();
+            if distinct_tables.len() < 2 {
+                continue;
+            }
+            let mut group_edges: Vec<PairwiseSimilarity> = Vec::new();
+            let mut members: Vec<SimilarColumnMember> = Vec::with_capacity(component.len());
+            for &idx in &component {
+                let col = &columns[idx];
+                let mut best_score = 0.0_f64;
+                let mut reason_set: BTreeSet<String> = BTreeSet::new();
+                for (neighbor, sim, reasons) in &adjacency[idx] {
+                    if idx < *neighbor {
+                        group_edges.push(*sim);
+                    }
+                    if sim.score > best_score {
+                        best_score = sim.score;
+                    }
+                    for reason in reasons {
+                        reason_set.insert(reason.clone());
+                    }
+                }
+                members.push(SimilarColumnMember {
+                    schema_name: col.schema_name.clone(),
+                    table_name: col.table_name.clone(),
+                    table_ref: col.table_ref.clone(),
+                    column_name: col.column_name.clone(),
+                    logical_type: col.logical_type.clone(),
+                    table_included: col.table_included,
+                    label: col.label,
+                    current_action: col.current_action,
+                    detector: col.detector.clone(),
+                    similarity_score: best_score,
+                    match_reasons: reason_set.into_iter().collect(),
+                });
+            }
+            members.sort_by(|a, b| {
+                a.table_ref
+                    .cmp(&b.table_ref)
+                    .then_with(|| a.column_name.cmp(&b.column_name))
+            });
+            let comp_features: Vec<&ColumnFeatures> =
+                component.iter().map(|&idx| &features[idx]).collect();
+            let match_reason = format_group_match_reason(&group_edges, &comp_features);
+            let group_id = stable_similarity_group_id(&members);
+            groups.push(SimilarColumnGroup {
+                group_id,
+                match_reason,
+                members,
+            });
+        }
+        groups.sort_by(|a, b| {
+            b.members
+                .len()
+                .cmp(&a.members.len())
+                .then_with(|| {
+                    let a_first = a
+                        .members
+                        .first()
+                        .map(|m| (m.table_ref.as_str(), m.column_name.as_str()));
+                    let b_first = b
+                        .members
+                        .first()
+                        .map(|m| (m.table_ref.as_str(), m.column_name.as_str()));
+                    a_first.cmp(&b_first)
+                })
+                .then_with(|| a.group_id.cmp(&b.group_id))
+        });
+        groups
+    }
+
+    fn synthetic_column(
+        table: &str,
+        column_name: &str,
+        logical_type: &str,
+        label: Option<ClassificationLabel>,
+        detector: Option<&str>,
+    ) -> ColumnPrivacyStatus {
+        ColumnPrivacyStatus {
+            schema_name: "public".to_owned(),
+            table_name: table.to_owned(),
+            table_ref: format!("public.{table}"),
+            column_name: column_name.to_owned(),
+            logical_type: logical_type.to_owned(),
+            table_included: true,
+            status: PrivacyStatus::NotSensitive,
+            label,
+            label_source: "none".to_owned(),
+            current_action: None,
+            recommended_action: None,
+            detector: detector.map(str::to_owned),
+            confidence_score: None,
+            policy_comment: None,
+        }
+    }
+
+    fn build_repeated_common_columns_schema(num_tables: usize) -> Vec<ColumnPrivacyStatus> {
+        let common = [
+            ("id", "Int64"),
+            ("created_at", "TimestampUs"),
+            ("updated_at", "TimestampUs"),
+            ("deleted_at", "TimestampUs"),
+            ("tenant_id", "Uuid"),
+        ];
+        let mut columns = Vec::with_capacity(num_tables * common.len());
+        for t in 0..num_tables {
+            let table = format!("table_{t:04}");
+            for &(col_name, logical_type) in &common {
+                columns.push(synthetic_column(&table, col_name, logical_type, None, None));
+            }
+        }
+        columns
+    }
+
+    #[test]
+    fn deduplicated_similarity_groups_match_reference_pairwise_implementation() {
+        // 1. Targeted directional TypeFamily & same-table overlap edge cases.
+        let tricky = vec![
+            // Same-table lower-indexed Timestamp neighbor must NOT trigger "timestamp type"
+            // for t1.dob (Date32), while higher-indexed t2.birth_date (TimestampUs) triggers
+            // "date type" for t1.dob.
+            synthetic_column("t1", "birth_date", "TimestampUs", None, None),
+            synthetic_column("t1", "dob", "Date32", None, None),
+            synthetic_column("t2", "birth_date", "TimestampUs", None, None),
+            // Multi-table class linked to a single-table class overlapping on t1:
+            // t1.email must NOT inherit reasons from t1.contact_mail.
+            synthetic_column(
+                "t1",
+                "email",
+                "Utf8",
+                Some(ClassificationLabel::Pii),
+                Some("regex"),
+            ),
+            synthetic_column(
+                "t2",
+                "email",
+                "Utf8",
+                Some(ClassificationLabel::Pii),
+                Some("regex"),
+            ),
+            synthetic_column(
+                "t1",
+                "contact_mail",
+                "Utf8",
+                Some(ClassificationLabel::Pii),
+                Some("llm+regex"),
+            ),
+            // Empty normalized name + Other type family.
+            synthetic_column("t1", "___", "UnknownCustom", None, None),
+            synthetic_column("t2", "___", "UnknownCustom", None, None),
+        ];
+
+        let thresholds = [0.0, 0.20, 0.35, 0.36, 0.50, 0.60, 0.80, 1.0];
+        for &threshold in &thresholds {
+            assert_eq!(
+                compute_similar_column_groups(&tricky, threshold),
+                compute_similar_column_groups_reference(&tricky, threshold),
+                "mismatch on tricky schema at threshold {threshold}"
+            );
+        }
+
+        // 2. Deterministic pseudo-random property test across mixed types, stems, tokens,
+        // labels, detectors, single-table classes, and thresholds above & below 0.35.
+        let tables = ["t0", "t1", "t2", "t3", "t4", "t5"];
+        let names = [
+            "email",
+            "contact_mail",
+            "customerEmail",
+            "dob",
+            "birth_date",
+            "date_of_birth",
+            "created_at",
+            "updated_at",
+            "billing_amount",
+            "total_amount",
+            "invoice_total",
+            "patient_id",
+            "claim_id",
+            "___",
+            "zip_code",
+            "postal_code",
+        ];
+        let types = [
+            "Utf8",
+            "Int64",
+            "Float64",
+            "Date32",
+            "TimestampUs",
+            "Boolean",
+            "Binary",
+            "CustomOpaque",
+        ];
+        let labels = [
+            None,
+            Some(ClassificationLabel::Pii),
+            Some(ClassificationLabel::PhiDirect),
+            Some(ClassificationLabel::PhiQuasi),
+            Some(ClassificationLabel::Public),
+            Some(ClassificationLabel::Secret),
+        ];
+        let detectors = [
+            None,
+            Some("regex"),
+            Some("header"),
+            Some("regex+header"),
+            Some("llm"),
+        ];
+
+        let mut rng: u64 = 0x5EED_CAFE_1234_5678;
+        let mut next_usize = |bound: usize| -> usize {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            (rng as usize) % bound
+        };
+
+        for case in 0..48 {
+            let count = 4 + next_usize(28);
+            let mut cols = Vec::with_capacity(count);
+            for _ in 0..count {
+                cols.push(synthetic_column(
+                    tables[next_usize(tables.len())],
+                    names[next_usize(names.len())],
+                    types[next_usize(types.len())],
+                    labels[next_usize(labels.len())],
+                    detectors[next_usize(detectors.len())],
+                ));
+            }
+
+            for &threshold in &thresholds {
+                let actual = compute_similar_column_groups(&cols, threshold);
+                let expected = compute_similar_column_groups_reference(&cols, threshold);
+                assert_eq!(
+                    actual, expected,
+                    "mismatch on randomized case {case} at threshold {threshold}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn similar_column_groups_500_table_schema_benchmark_and_linear_pairs() {
+        let cols_100 = build_repeated_common_columns_schema(100);
+        let classes_100 = build_feature_classes(&cols_100);
+        let (_, class_pairs_100) =
+            build_class_adjacency(&classes_100, DEFAULT_SIMILARITY_THRESHOLD);
+
+        let cols_500 = build_repeated_common_columns_schema(500);
+        let classes_500 = build_feature_classes(&cols_500);
+        let (_, class_pairs_500) =
+            build_class_adjacency(&classes_500, DEFAULT_SIMILARITY_THRESHOLD);
+
+        // Both 100-table and 500-table schemas with 5 repeated columns deduplicate to 5 unique
+        // classes with 0 cross-class pairs (vs 5 * 500 * 499 / 2 = 623,750 pairs in the baseline).
+        assert_eq!(classes_100.len(), 5);
+        assert_eq!(class_pairs_100, 0);
+        assert_eq!(classes_500.len(), 5);
+        assert_eq!(class_pairs_500, 0);
+
+        let baseline_start = std::time::Instant::now();
+        let baseline_groups =
+            compute_similar_column_groups_reference(&cols_500, DEFAULT_SIMILARITY_THRESHOLD);
+        let baseline_elapsed = baseline_start.elapsed();
+
+        let optimized_start = std::time::Instant::now();
+        let optimized_groups =
+            compute_similar_column_groups(&cols_500, DEFAULT_SIMILARITY_THRESHOLD);
+        let optimized_elapsed = optimized_start.elapsed();
+
+        eprintln!(
+            "500-table (5 common columns) similarity grouping: baseline={baseline_elapsed:?}, optimized={optimized_elapsed:?}"
+        );
+
+        assert_eq!(optimized_groups, baseline_groups);
+        assert_eq!(optimized_groups.len(), 5);
+        for group in &optimized_groups {
+            assert_eq!(group.members.len(), 500);
+        }
+        assert!(
+            optimized_elapsed < std::time::Duration::from_millis(50),
+            "500-table similarity grouping took {optimized_elapsed:?} (budget: 50ms)"
+        );
+        assert!(
+            baseline_elapsed >= optimized_elapsed.saturating_mul(10),
+            "expected >=10x speedup on 500-table schema (baseline={baseline_elapsed:?}, optimized={optimized_elapsed:?})"
+        );
+    }
+
+    #[test]
+    fn similar_column_groups_1000_table_regression_budget() {
+        let cols_1000 = build_repeated_common_columns_schema(1_000);
+        let classes_1000 = build_feature_classes(&cols_1000);
+        let (_, class_pairs_1000) =
+            build_class_adjacency(&classes_1000, DEFAULT_SIMILARITY_THRESHOLD);
+        assert_eq!(classes_1000.len(), 5);
+        assert_eq!(class_pairs_1000, 0);
+
+        let start = std::time::Instant::now();
+        let groups = compute_similar_column_groups(&cols_1000, DEFAULT_SIMILARITY_THRESHOLD);
+        let elapsed = start.elapsed();
+
+        assert_eq!(groups.len(), 5);
+        for group in &groups {
+            assert_eq!(group.members.len(), 1_000);
+        }
+        assert!(
+            elapsed < std::time::Duration::from_millis(250),
+            "1000-table similarity grouping took {elapsed:?} (budget: 250ms)"
+        );
     }
 }
