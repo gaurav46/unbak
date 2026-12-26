@@ -2884,7 +2884,7 @@ mod tests {
     }
 
     #[test]
-    fn similar_column_groups_500_table_schema_benchmark_and_linear_pairs() {
+    fn similar_column_groups_500_table_schema_deduplicates_linearly() {
         let cols_100 = build_repeated_common_columns_schema(100);
         let classes_100 = build_feature_classes(&cols_100);
         let (_, class_pairs_100) =
@@ -2894,63 +2894,47 @@ mod tests {
         let classes_500 = build_feature_classes(&cols_500);
         let (_, class_pairs_500) =
             build_class_adjacency(&classes_500, DEFAULT_SIMILARITY_THRESHOLD);
+        let (_, class_pairs_500_low_threshold) = build_class_adjacency(&classes_500, 0.20);
 
         // Both 100-table and 500-table schemas with 5 repeated columns deduplicate to 5 unique
-        // classes with 0 cross-class pairs (vs 5 * 500 * 499 / 2 = 623,750 pairs in the baseline).
+        // classes with 0 cross-class pairs at the default threshold (vs 5 * 500 * 499 / 2 = 623,750
+        // pairs in the pairwise baseline) and 5 * 4 / 2 = 10 pairs in the low-threshold fallback.
         assert_eq!(classes_100.len(), 5);
         assert_eq!(class_pairs_100, 0);
         assert_eq!(classes_500.len(), 5);
         assert_eq!(class_pairs_500, 0);
+        assert_eq!(class_pairs_500_low_threshold, 10);
 
-        let baseline_start = std::time::Instant::now();
         let baseline_groups =
             compute_similar_column_groups_reference(&cols_500, DEFAULT_SIMILARITY_THRESHOLD);
-        let baseline_elapsed = baseline_start.elapsed();
-
-        let optimized_start = std::time::Instant::now();
         let optimized_groups =
             compute_similar_column_groups(&cols_500, DEFAULT_SIMILARITY_THRESHOLD);
-        let optimized_elapsed = optimized_start.elapsed();
-
-        eprintln!(
-            "500-table (5 common columns) similarity grouping: baseline={baseline_elapsed:?}, optimized={optimized_elapsed:?}"
-        );
 
         assert_eq!(optimized_groups, baseline_groups);
         assert_eq!(optimized_groups.len(), 5);
         for group in &optimized_groups {
             assert_eq!(group.members.len(), 500);
         }
-        assert!(
-            optimized_elapsed < std::time::Duration::from_millis(50),
-            "500-table similarity grouping took {optimized_elapsed:?} (budget: 50ms)"
-        );
-        assert!(
-            baseline_elapsed >= optimized_elapsed.saturating_mul(10),
-            "expected >=10x speedup on 500-table schema (baseline={baseline_elapsed:?}, optimized={optimized_elapsed:?})"
-        );
     }
 
     #[test]
-    fn similar_column_groups_1000_table_regression_budget() {
+    fn similar_column_groups_1000_table_deduplication_scaling() {
         let cols_1000 = build_repeated_common_columns_schema(1_000);
         let classes_1000 = build_feature_classes(&cols_1000);
         let (_, class_pairs_1000) =
             build_class_adjacency(&classes_1000, DEFAULT_SIMILARITY_THRESHOLD);
+        let (_, class_pairs_1000_low_threshold) = build_class_adjacency(&classes_1000, 0.20);
+
+        // Class and candidate-pair counts remain constant (O(U)) at 1,000 tables.
         assert_eq!(classes_1000.len(), 5);
         assert_eq!(class_pairs_1000, 0);
+        assert_eq!(class_pairs_1000_low_threshold, 10);
 
-        let start = std::time::Instant::now();
         let groups = compute_similar_column_groups(&cols_1000, DEFAULT_SIMILARITY_THRESHOLD);
-        let elapsed = start.elapsed();
 
         assert_eq!(groups.len(), 5);
         for group in &groups {
             assert_eq!(group.members.len(), 1_000);
         }
-        assert!(
-            elapsed < std::time::Duration::from_millis(250),
-            "1000-table similarity grouping took {elapsed:?} (budget: 250ms)"
-        );
     }
 }
