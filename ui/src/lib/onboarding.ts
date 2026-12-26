@@ -86,7 +86,7 @@ function dismissalKey(userId: string): string {
 }
 
 /**
- * Read whether the Getting Started checklist has been dismissed for `userId` in `localStorage`.
+ * Read whether the `Next step` strip has been dismissed for `userId` in `localStorage`.
  * Safely falls back to `false` when `userId` is missing or storage is unavailable.
  */
 export function isOnboardingDismissed(userId: string | null | undefined): boolean {
@@ -99,7 +99,7 @@ export function isOnboardingDismissed(userId: string | null | undefined): boolea
 }
 
 /**
- * Persist Getting Started dismissal for `userId` in `localStorage`.
+ * Persist `Next step` strip dismissal for `userId` in `localStorage`.
  * Silently ignores storage quota or restricted-environment errors so in-memory state still works.
  */
 export function dismissOnboarding(userId: string | null | undefined): void {
