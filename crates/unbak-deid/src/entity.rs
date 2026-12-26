@@ -2,9 +2,9 @@
 //! domain-separated HMAC-SHA256.
 
 use std::borrow::Borrow;
-use std::collections::BTreeMap;
-use std::fmt;
-use std::io::Write as _;
+use std::collections::HashMap;
+use std::fmt::{self, Write as _};
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use arrow_array::{
@@ -79,15 +79,9 @@ impl PartialEq for ZeroizingKey {
 
 impl Eq for ZeroizingKey {}
 
-impl PartialOrd for ZeroizingKey {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for ZeroizingKey {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.0.as_str().cmp(other.0.as_str())
+impl Hash for ZeroizingKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.as_str().hash(state);
     }
 }
 
@@ -105,7 +99,7 @@ impl Borrow<str> for ZeroizingKey {
 /// member or patient keys in `Debug`.
 #[derive(Clone, Default)]
 pub struct EntityLinkMap {
-    member_to_patient: BTreeMap<ZeroizingKey, Zeroizing<String>>,
+    member_to_patient: HashMap<ZeroizingKey, Zeroizing<String>>,
     budget_permit: Option<Arc<BudgetPermit>>,
 }
 
@@ -134,11 +128,12 @@ impl EntityLinkMap {
     where
         I: IntoIterator<Item = (String, String)>,
     {
-        let mut map = BTreeMap::new();
+        let pairs_iter = pairs.into_iter();
+        let mut map = HashMap::with_capacity(pairs_iter.size_hint().0);
         let mut total_bytes: usize = 0;
 
-        for (member_key, patient_key) in pairs {
-            // Account for string bytes plus per-entry BTreeMap node overhead.
+        for (member_key, patient_key) in pairs_iter {
+            // Account for string bytes plus per-entry HashMap overhead.
             let entry_bytes = member_key
                 .len()
                 .saturating_add(patient_key.len())
@@ -288,10 +283,10 @@ fn update_len_prefixed(mac: &mut HmacSha256, bytes: &[u8]) {
 /// Sentinel `(start, len)` span marking a `NULL` entity-key cell in [`RedactedKeyArena`].
 const NULL_SPAN: (u32, u32) = (u32::MAX, u32::MAX);
 
-/// Contiguous, redacted, automatically zeroized arena storing normalized entity-key UTF-8 bytes
+/// Contiguous, redacted, automatically zeroized arena storing normalized entity-key UTF-8 strings
 /// with a `(start, len)` span table for non-string Arrow key columns.
 pub(crate) struct RedactedKeyArena {
-    bytes: Zeroizing<Vec<u8>>,
+    buf: Zeroizing<String>,
     spans: Vec<(u32, u32)>,
 }
 
@@ -306,7 +301,7 @@ impl fmt::Debug for RedactedKeyArena {
 impl RedactedKeyArena {
     fn with_capacity(rows: usize, byte_cap: usize) -> Self {
         Self {
-            bytes: Zeroizing::new(Vec::with_capacity(byte_cap)),
+            buf: Zeroizing::new(String::with_capacity(byte_cap)),
             spans: Vec::with_capacity(rows),
         }
     }
@@ -316,7 +311,7 @@ impl RedactedKeyArena {
     }
 
     fn record_span(&mut self, start: usize) -> Result<()> {
-        let len = self.bytes.len().saturating_sub(start);
+        let len = self.buf.len().saturating_sub(start);
         let start_u32 = u32::try_from(start).map_err(|_| DeidError::Arrow {
             context: "entity_key_arena_overflow",
             kind: "overflow",
@@ -347,8 +342,7 @@ impl RedactedKeyArena {
         let start_usize = usize::try_from(start).ok()?;
         let len_usize = usize::try_from(len).ok()?;
         let end_usize = start_usize.checked_add(len_usize)?;
-        let slice = self.bytes.get(start_usize..end_usize)?;
-        std::str::from_utf8(slice).ok()
+        self.buf.get(start_usize..end_usize)
     }
 }
 
@@ -388,8 +382,8 @@ impl<'a> EntityKeyColumn<'a> {
         let mut arena = RedactedKeyArena::with_capacity(n, n.saturating_mul(per_row_cap));
         for i in 0..n {
             if let Some(val) = value_at(i) {
-                let start = arena.bytes.len();
-                let _ = write!(&mut *arena.bytes, "{val}");
+                let start = arena.buf.len();
+                let _ = write!(&mut *arena.buf, "{val}");
                 arena.record_span(start)?;
             } else {
                 arena.push_null();
@@ -449,8 +443,8 @@ impl<'a> EntityKeyColumn<'a> {
                     if typed.is_null(i) {
                         arena.push_null();
                     } else {
-                        let start = arena.bytes.len();
-                        write_hex_lower_bytes(typed.value(i), &mut arena.bytes);
+                        let start = arena.buf.len();
+                        write_hex_lower(typed.value(i), &mut arena.buf);
                         arena.record_span(start)?;
                     }
                 }
@@ -630,20 +624,6 @@ pub(crate) fn write_hex_lower(bytes: &[u8], out: &mut String) {
     }
 }
 
-/// Append lowercase hexadecimal ASCII bytes of `bytes` directly into an existing `Vec<u8>` buffer.
-fn write_hex_lower_bytes(bytes: &[u8], out: &mut Vec<u8>) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    out.reserve(bytes.len().saturating_mul(2));
-    for &b in bytes {
-        if let Some(&hi) = HEX.get(usize::from(b >> 4)) {
-            out.push(hi);
-        }
-        if let Some(&lo) = HEX.get(usize::from(b & 0x0f)) {
-            out.push(lo);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -810,5 +790,82 @@ mod tests {
                 actual: 2,
             }) if column == "ssn"
         ));
+    }
+
+    #[test]
+    fn entity_link_map_overwrite_resolution_and_debug_redaction() {
+        let mut links = EntityLinkMap::new();
+        assert!(links.is_empty());
+        assert_eq!(links.len(), 0);
+
+        links.insert_member_to_patient("MEM-ALPHA-100", "PAT-ORIG-100");
+        links.insert_member_to_patient("MEM-BETA-200", "PAT-ORIG-200");
+        assert_eq!(links.len(), 2);
+
+        // Duplicate member key overwrites prior patient link without increasing map length.
+        links.insert_member_to_patient("MEM-ALPHA-100", "PAT-UPDATED-101");
+        assert_eq!(links.len(), 2);
+        assert_eq!(
+            links.resolve_for_date_shift(&EntityType::Member, "MEM-ALPHA-100"),
+            (&EntityType::Patient, "PAT-UPDATED-101")
+        );
+        assert_eq!(
+            links.resolve_for_date_shift(&EntityType::Member, "MEM-BETA-200"),
+            (&EntityType::Patient, "PAT-ORIG-200")
+        );
+
+        // Unlinked member and non-member entity types pass through unchanged.
+        assert_eq!(
+            links.resolve_for_date_shift(&EntityType::Member, "MEM-UNLINKED"),
+            (&EntityType::Member, "MEM-UNLINKED")
+        );
+        assert_eq!(
+            links.resolve_for_date_shift(&EntityType::Patient, "MEM-ALPHA-100"),
+            (&EntityType::Patient, "MEM-ALPHA-100")
+        );
+
+        // Debug output must never leak raw member or patient keys.
+        let dbg = format!("{links:?}");
+        assert!(dbg.contains("EntityLinkMap"));
+        assert!(dbg.contains("link_count: 2"));
+        assert!(!dbg.contains("MEM-ALPHA-100"));
+        assert!(!dbg.contains("PAT-UPDATED-101"));
+        assert!(!dbg.contains("PAT-ORIG-200"));
+    }
+
+    #[test]
+    fn redacted_key_arena_empty_null_spans_and_debug_redaction() {
+        let mut arena = RedactedKeyArena::with_capacity(4, 32);
+
+        // Row 0: empty span ("").
+        let start_empty = arena.buf.len();
+        arena.record_span(start_empty).expect("record empty span");
+
+        // Row 1: NULL span.
+        arena.push_null();
+
+        // Row 2: non-empty ASCII span.
+        let start_val = arena.buf.len();
+        arena.buf.push_str("CANARY-KEY-98765");
+        arena.record_span(start_val).expect("record non-empty span");
+
+        // Row 3: another empty span after non-empty data.
+        let start_trailing_empty = arena.buf.len();
+        arena
+            .record_span(start_trailing_empty)
+            .expect("record trailing empty span");
+
+        assert_eq!(arena.len(), 4);
+        assert_eq!(arena.get(0), Some(""));
+        assert_eq!(arena.get(1), None);
+        assert_eq!(arena.get(2), Some("CANARY-KEY-98765"));
+        assert_eq!(arena.get(3), Some(""));
+        assert_eq!(arena.get(4), None);
+
+        // Debug output must redact stored keys.
+        let dbg = format!("{arena:?}");
+        assert!(dbg.contains("RedactedKeyArena"));
+        assert!(dbg.contains("rows: 4"));
+        assert!(!dbg.contains("CANARY-KEY-98765"));
     }
 }

@@ -25,7 +25,7 @@ use arrow_array::{
 };
 use arrow_schema::{DataType, Field, Schema};
 use unbak_core::{ColumnMeta, TableId, TableMeta, Transform};
-use unbak_deid::{CategoricalProfiler, DeidTransform};
+use unbak_deid::{CategoricalProfiler, DeidTransform, EntityLinkMap};
 use unbak_keys::{EnvelopeKeyProvider, FileKekProvider};
 use unbak_policy::{
     ClassificationLabel, ColumnPolicy, ColumnRule, CustomCategoryValue, EntityBinding, EntityType,
@@ -40,6 +40,7 @@ const KEY_FAKE: &str = "bench-fake";
 const KEY_SHIFT: &str = "bench-shift";
 
 const ROWS_PER_BATCH: usize = 4_096;
+const LINKED_MEMBER_MAP_SIZE: usize = 65_536;
 const SEMI_STRUCTURED_ROWS_PER_BATCH: usize = 1_024;
 const WIDE_TABLE_ROWS_PER_BATCH: usize = 256;
 const WIDE_TABLE_COLUMNS: usize = 200;
@@ -2768,6 +2769,134 @@ async fn run_wide_small_batch_columnar_hmac_benches(keys: &EnvelopeKeyProvider) 
     );
 }
 
+async fn build_linked_member_transform(
+    meta: &TableMeta,
+    keys: &EnvelopeKeyProvider,
+) -> DeidTransform {
+    let table_id = meta.id.clone();
+    let policy = PolicySpec {
+        subsetting: None,
+        id: "pol-bench-linked-member".to_owned(),
+        version: 1,
+        state: PolicyState::Approved,
+        environment: EnvironmentTag::LowerEnv,
+        tables: vec![TablePolicy {
+            mode: unbak_policy::TableMode::DeIdentify,
+            table: table_id.clone(),
+            columns: vec![
+                ColumnPolicy::new(
+                    "patient_id",
+                    ColumnRule::Tokenize {
+                        key_ref: KEY_TOKENIZE.to_owned(),
+                        format_preserving: false,
+                    },
+                )
+                .with_entity(EntityType::Member),
+                ColumnPolicy::new(
+                    "first_name",
+                    ColumnRule::Fake {
+                        key_ref: KEY_FAKE.to_owned(),
+                        kind: FakeKind::FirstName,
+                        link_group: None,
+                        consistent_with: None,
+                    },
+                ),
+                ColumnPolicy::new(
+                    "last_name",
+                    ColumnRule::Fake {
+                        key_ref: KEY_FAKE.to_owned(),
+                        kind: FakeKind::LastName,
+                        link_group: None,
+                        consistent_with: None,
+                    },
+                ),
+                ColumnPolicy::new(
+                    "ssn",
+                    ColumnRule::Redact {
+                        mask_char: '*',
+                        keep_last: 4,
+                    },
+                ),
+                ColumnPolicy::new(
+                    "zip_code",
+                    ColumnRule::Generalize {
+                        mode: GeneralizeMode::Zip3SafeHarbor,
+                    },
+                ),
+                ColumnPolicy::new(
+                    "dob",
+                    ColumnRule::DateShift {
+                        key_ref: KEY_SHIFT.to_owned(),
+                        max_days: 180,
+                        entity_type: Some(EntityType::Member),
+                        generalize_over_89: true,
+                        consistent_with: None,
+                    },
+                ),
+                ColumnPolicy::new(
+                    "admit_date",
+                    ColumnRule::DateShift {
+                        key_ref: KEY_SHIFT.to_owned(),
+                        max_days: 180,
+                        entity_type: Some(EntityType::Member),
+                        generalize_over_89: false,
+                        consistent_with: None,
+                    },
+                ),
+                ColumnPolicy::new(
+                    "discharge_date",
+                    ColumnRule::DateShift {
+                        key_ref: KEY_SHIFT.to_owned(),
+                        max_days: 180,
+                        entity_type: Some(EntityType::Member),
+                        generalize_over_89: false,
+                        consistent_with: None,
+                    },
+                ),
+                ColumnPolicy::new("program_flag", ColumnRule::Keep),
+            ],
+            row_rules: vec![],
+            entity_binding: Some(EntityBinding {
+                table: table_id,
+                primary_entity: EntityType::Member,
+                key_column: "patient_id".to_owned(),
+                link_entity: Some(EntityType::Patient),
+            }),
+            extra_entity_keys: BTreeMap::new(),
+        }],
+    };
+
+    let classifications = BTreeMap::from([
+        ("patient_id".to_owned(), ClassificationLabel::PhiDirect),
+        ("first_name".to_owned(), ClassificationLabel::PhiDirect),
+        ("last_name".to_owned(), ClassificationLabel::PhiDirect),
+        ("ssn".to_owned(), ClassificationLabel::PhiDirect),
+        ("zip_code".to_owned(), ClassificationLabel::PhiQuasi),
+        ("dob".to_owned(), ClassificationLabel::PhiQuasi),
+        ("admit_date".to_owned(), ClassificationLabel::PhiQuasi),
+        ("discharge_date".to_owned(), ClassificationLabel::PhiQuasi),
+        ("program_flag".to_owned(), ClassificationLabel::Public),
+    ]);
+
+    let mut links = EntityLinkMap::new();
+    for i in 0..LINKED_MEMBER_MAP_SIZE {
+        links.insert_member_to_patient(format!("{}", 100_000 + i), format!("PAT-{i:08}"));
+    }
+
+    let plan = PolicyCompiler::compile(&policy, meta, &classifications)
+        .expect("compile linked member policy");
+    DeidTransform::from_plan(plan, keys)
+        .await
+        .expect("build linked member transform")
+        .with_entity_links(links)
+}
+
+async fn run_linked_member_bench(keys: &EnvelopeKeyProvider) {
+    let (meta_i64, batch_i64) = build_clinical_batch(ROWS_PER_BATCH, false);
+    let t_linked = build_linked_member_transform(&meta_i64, keys).await;
+    bench_scenario("multi_date_int64_linked_members", &t_linked, &batch_i64);
+}
+
 fn main() {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -2988,5 +3117,8 @@ fn main() {
 
         // 12. Small-batch wide-table keyed columnar HMAC prefixes and shared unkeyed scramble CSPRNG.
         run_wide_small_batch_columnar_hmac_benches(&keys).await;
+
+        // 13. Linked-member EntityLinkMap + Int64 RedactedKeyArena multi-date clinical batch.
+        run_linked_member_bench(&keys).await;
     });
 }

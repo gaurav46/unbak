@@ -21,10 +21,9 @@ use tower::ServiceExt;
 use unbak_classify::recommended_v1_action;
 use unbak_core::{Sensitive, Zeroizing};
 use unbak_server::models::{
-    CatalogColumnDto, CatalogTableDto, ClassificationLabel, ClassificationSuggestion, ColumnAction,
-    LoginResponse, PolicyColumnRule, PolicyDefinition, PolicyEnvironment,
-    PolicyPrivacySummaryRequest, PolicyPrivacySummaryResponse, PolicyTableRule, Role,
-    SuggestionStatus, TableMode,
+    CatalogColumnDto, CatalogTableDto, ClassificationLabel, ColumnAction, LoginResponse,
+    PolicyColumnRule, PolicyDefinition, PolicyEnvironment, PolicyPrivacySummaryRequest,
+    PolicyPrivacySummaryResponse, PolicyTableRule, Role, SuggestionStatus, TableMode,
 };
 use unbak_server::privacy::compute_policy_privacy_summary;
 use unbak_server::{
@@ -389,8 +388,9 @@ async fn list_classifications_returns_recommended_action_for_every_suggestion() 
     .await;
     assert_eq!(status, StatusCode::OK, "list classifications: {body}");
 
-    let suggestions: Vec<ClassificationSuggestion> =
+    let page: unbak_server::models::ClassificationListResponse =
         serde_json::from_value(body).expect("parse suggestions");
+    let suggestions = page.items;
     assert_eq!(suggestions.len(), 5);
     for s in &suggestions {
         assert_eq!(
@@ -702,8 +702,9 @@ async fn load_policy_privacy_summary_context_filters_rejected_suggestions_and_st
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    let suggestions: Vec<ClassificationSuggestion> =
+    let page: unbak_server::models::ClassificationListResponse =
         serde_json::from_value(cls_body).expect("parse suggestions");
+    let suggestions = page.items;
     let rejected_sug = suggestions
         .iter()
         .find(|s| s.column_id == col_rejected)
@@ -1180,4 +1181,186 @@ async fn privacy_summary_returns_cross_table_similar_column_groups_without_raw_v
         let names: Vec<&str> = g.members.iter().map(|m| m.column_name.as_str()).collect();
         names == vec!["birth_date", "dob"]
     }));
+}
+
+#[tokio::test]
+async fn list_classifications_http_pagination_clamping_and_filters() {
+    let store = Arc::new(InMemoryStore::new());
+    let app = build_router(AppState::new(store.clone()));
+    let admin_tok = create_and_login(&app, &store, "cls_api_admin", vec![Role::Admin]).await;
+    let viewer_tok = create_and_login(&app, &store, "cls_api_viewer", vec![Role::Viewer]).await;
+
+    let (st, conn) = send_json(
+        &app,
+        Method::POST,
+        "/api/connections",
+        Some(&admin_tok),
+        Some(json!({
+            "name": "cls-api-conn",
+            "kind": "postgres",
+            "config": { "host": "localhost", "port": 5432, "database": "synth" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let conn_id: Uuid = serde_json::from_value(conn["id"].clone()).expect("conn id");
+
+    let mut columns = Vec::new();
+    for i in 0..520usize {
+        columns.push(CatalogColumnDto {
+            id: Uuid::new_v4(),
+            name: format!("col_{i:04}"),
+            native_type: "varchar(64)".to_owned(),
+            logical_type: "utf8".to_owned(),
+            nullable: true,
+            ordinal: i as u32,
+            is_primary_key: i == 0,
+            description: None,
+            classification_label: None,
+            unsupported_reason: None,
+        });
+    }
+    let snapshot = store
+        .register_snapshot(
+            conn_id,
+            "cls-api.bak".to_owned(),
+            Some("synth".to_owned()),
+            None,
+            vec![CatalogTableDto {
+                id: Uuid::new_v4(),
+                schema_name: "dbo".to_owned(),
+                table_name: "patients".to_owned(),
+                estimated_rows: Some(500),
+                estimated_bytes: None,
+                primary_key: vec!["col_0000".to_owned()],
+                description: None,
+                columns: columns.clone(),
+                foreign_keys: Vec::new(),
+            }],
+        )
+        .await
+        .expect("register snapshot");
+
+    let mut first_sug_id = None;
+    for (i, col) in columns.iter().enumerate() {
+        let sug = store
+            .register_classification_suggestion(NewClassificationSuggestion {
+                snapshot_id: snapshot.id,
+                column_id: col.id,
+                table_ref: if i % 2 == 0 {
+                    "dbo.patients".to_owned()
+                } else {
+                    "dbo.claims".to_owned()
+                },
+                column_name: col.name.clone(),
+                suggested_label: if i % 2 == 0 {
+                    ClassificationLabel::PhiDirect
+                } else {
+                    ClassificationLabel::Pii
+                },
+                detector: "regex".to_owned(),
+                score: if i == 0 { 0.95 } else { 0.70 },
+                match_rate: Some(0.9),
+                masked_samples: vec!["***-**-4821".to_owned()],
+                unmasked_samples: Sensitive::new(Zeroizing::new(Vec::new())),
+            })
+            .await
+            .expect("register suggestion");
+        if i == 0 {
+            first_sug_id = Some(sug.id);
+        }
+    }
+
+    // Default page returns 100 items, exact totals, has_more=true, and sorted tables.
+    let (st, body) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/snapshots/{}/classifications", snapshot.id),
+        Some(&admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let page: unbak_server::models::ClassificationListResponse =
+        serde_json::from_value(body).expect("parse default page");
+    assert_eq!(page.items.len(), 100);
+    assert_eq!(page.total, 520);
+    assert_eq!(page.snapshot_total, 520);
+    assert_eq!(page.limit, 100);
+    assert_eq!(page.offset, 0);
+    assert!(page.has_more);
+    assert!(!page.has_reviewed);
+    assert_eq!(page.tables, vec!["dbo.claims", "dbo.patients"]);
+    assert_eq!(page.items[0].masked_samples, vec!["***-**-4821"]);
+
+    // Limit > 500 clamps to 500; Viewer receives empty masked_samples.
+    let (st, body) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/snapshots/{}/classifications?limit=9999", snapshot.id),
+        Some(&viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let clamped_max: unbak_server::models::ClassificationListResponse =
+        serde_json::from_value(body).expect("parse clamped max");
+    assert_eq!(clamped_max.items.len(), 500);
+    assert_eq!(clamped_max.limit, 500);
+    assert!(clamped_max.has_more);
+    assert!(
+        clamped_max
+            .items
+            .iter()
+            .all(|item| item.masked_samples.is_empty())
+    );
+
+    // Limit = 0 clamps to 1.
+    let (st, body) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/snapshots/{}/classifications?limit=0", snapshot.id),
+        Some(&admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let clamped_min: unbak_server::models::ClassificationListResponse =
+        serde_json::from_value(body).expect("parse clamped min");
+    assert_eq!(clamped_min.items.len(), 1);
+    assert_eq!(clamped_min.limit, 1);
+
+    // Review suggestion 0 and verify query filters work end-to-end.
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!(
+            "/api/classifications/{}/review",
+            first_sug_id.expect("first sug id")
+        ),
+        Some(&admin_tok),
+        Some(json!({ "decision": "accept" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, body) = send_json(
+        &app,
+        Method::GET,
+        &format!(
+            "/api/snapshots/{}/classifications?status=accepted&table_ref=dbo.patients&label=phi.direct&min_score=90&search=COL_0000",
+            snapshot.id
+        ),
+        Some(&admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let filtered: unbak_server::models::ClassificationListResponse =
+        serde_json::from_value(body).expect("parse filtered page");
+    assert_eq!(filtered.items.len(), 1);
+    assert_eq!(filtered.total, 1);
+    assert_eq!(filtered.snapshot_total, 520);
+    assert!(filtered.has_reviewed);
+    assert!(!filtered.has_more);
 }

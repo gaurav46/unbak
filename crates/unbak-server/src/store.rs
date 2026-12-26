@@ -35,8 +35,8 @@ use crate::models::{
     ApplySchemaChangesToDraftRequest, ApplySchemaChangesToDraftResponse, ApprovalDecisionRequest,
     ApprovalQueueEntry, AuditEntry, AuditListResponse, AuditVerifyResponse,
     BulkPipelineScheduleRequest, BulkPipelineScheduleResponse, CatalogColumnDto, CatalogResponse,
-    CatalogTableDto, ClassificationLabel, ClassificationRecord, ClassificationRulePackRecord,
-    ClassificationSuggestion, ClearPipelineRequest, ClonePipelineRequest, ClonePolicyRequest,
+    CatalogTableDto, ClassificationLabel, ClassificationListResponse, ClassificationRecord,
+    ClassificationRulePackRecord, ClearPipelineRequest, ClonePipelineRequest, ClonePolicyRequest,
     ColumnAction, CommitRunRequest, CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse,
     CompletePartitionRequest, CompleteProbeJobRequest, ComplianceReport,
     ConfirmPasswordResetResponse, Connection, ConnectionOverview, CreateApiTokenRequest,
@@ -69,7 +69,7 @@ use crate::models::{
     Run, RunListResponse, RunLogEntry, RunLogLevel, RunLogsResponse, RunPartition, RunStatus,
     ScheduledTickOutcome, SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus,
     SchemaChangesSummary, SecretRef, SeedSampleDatasetResponse, SinkPolicyTablesEntry, SinkRecord,
-    SourceSnapshot, StartPostJobRequest, StartRunRequest, TransformParams,
+    SourceSnapshot, StartPostJobRequest, StartRunRequest, SuggestionStatus, TransformParams,
     TransformPresetExportBundle, TransformPresetRecord, TransformPresetUsage, UnmaskSampleRequest,
     UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
     UpdateNotificationChannelRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
@@ -2372,6 +2372,14 @@ pub const DEFAULT_SCHEMA_CHANGES_PAGE_LIMIT: usize = 100;
 /// Maximum number of schema changes returned by a single `GET /api/schema-changes` page request.
 pub const MAX_SCHEMA_CHANGES_PAGE_LIMIT: usize = 500;
 
+/// Default number of classification suggestions returned by
+/// `GET /api/snapshots/{id}/classifications` when `limit` is omitted.
+pub const DEFAULT_CLASSIFICATIONS_PAGE_LIMIT: usize = 100;
+
+/// Maximum number of classification suggestions returned by a single
+/// `GET /api/snapshots/{id}/classifications` page request.
+pub const MAX_CLASSIFICATIONS_PAGE_LIMIT: usize = 500;
+
 /// Default number of recent runs returned by `GET /api/pipelines/{id}/sync-summary` when `limit` is omitted.
 pub const DEFAULT_PIPELINE_SYNC_SUMMARY_LIMIT: usize = 8;
 
@@ -2438,6 +2446,25 @@ pub struct SchemaChangeListParams {
 pub struct SchemaChangesSummaryParams {
     /// Optional source connection UUID filter (`None` aggregates across all connections).
     pub connection_id: Option<Uuid>,
+}
+
+/// Filter and pagination parameters for [`MetadataStore::list_classifications`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClassificationListParams {
+    /// Optional suggestion review status filter (`pending`, `accepted`, `rejected`, or `overridden`).
+    pub status: Option<SuggestionStatus>,
+    /// Optional exact schema-qualified table filter (`schema.table`).
+    pub table_ref: Option<String>,
+    /// Optional effective sensitivity label filter (`approved_classification.label ?? suggested_label`).
+    pub label: Option<ClassificationLabel>,
+    /// Optional minimum confidence percentage (`0..=100`, matched against `round(score * 100)`).
+    pub min_score: Option<u32>,
+    /// Optional case-insensitive substring filter matched against `table_ref.column_name`.
+    pub search: Option<String>,
+    /// Maximum number of suggestions to return (clamped to `1..=MAX_CLASSIFICATIONS_PAGE_LIMIT`).
+    pub limit: Option<usize>,
+    /// Zero-based starting offset into the canonical suggestion ordering.
+    pub offset: Option<usize>,
 }
 
 /// Parameters for creating a local user account in [`MetadataStore`].
@@ -2812,7 +2839,7 @@ pub trait MetadataStore: Send + Sync {
     /// Upsert a data-dictionary entry and append an audit entry.
     async fn upsert_doc(&self, actor: &AuthUser, req: UpsertDocRequest) -> Result<DocEntry>;
 
-    /// List classification suggestions for a snapshot.
+    /// List paginated, server-filtered classification suggestions for a snapshot.
     ///
     /// When `include_masked_samples` is `false` (for example for `Viewer` callers),
     /// `masked_samples` is always returned empty.
@@ -2820,7 +2847,8 @@ pub trait MetadataStore: Send + Sync {
         &self,
         snapshot_id: Uuid,
         include_masked_samples: bool,
-    ) -> Result<Vec<ClassificationSuggestion>>;
+        params: ClassificationListParams,
+    ) -> Result<ClassificationListResponse>;
 
     /// Review (accept, reject, or override) a classification suggestion and append an audit entry.
     async fn review_classification(
