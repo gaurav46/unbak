@@ -1,5 +1,6 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import type { ProfilerOnRenderCallback } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -278,21 +279,30 @@ describe('PipelineSyncStatusPanel', () => {
     await new Promise((resolve) => setTimeout(resolve, 100));
     expect(fetchCount).toBe(settledCount);
 
-    // Manual Refresh button triggers refetch and exposes aria-busy while in flight.
+    // Manual Refresh button triggers refetch and exposes aria-busy + aria-disabled while in flight (retaining focus).
     holdNextFetch = true;
     const refreshBtn = screen.getByTestId(`pipeline-sync-summary-refresh-${PIPELINE_ID}`);
+    refreshBtn.focus();
+    expect(refreshBtn).toHaveFocus();
     fireEvent.click(refreshBtn);
 
     await waitFor(() => {
       expect(refreshBtn).toHaveAttribute('aria-busy', 'true');
-      expect(refreshBtn).toBeDisabled();
+      expect(refreshBtn).toHaveAttribute('aria-disabled', 'true');
+      expect(refreshBtn).not.toBeDisabled();
+      expect(refreshBtn).toHaveFocus();
     });
+
+    // Clicking while aria-disabled is a no-op.
+    fireEvent.click(refreshBtn);
+    expect(fetchCount).toBe(settledCount + 1);
 
     releaseManualRefresh();
 
     await waitFor(() => {
       expect(refreshBtn).toHaveAttribute('aria-busy', 'false');
-      expect(refreshBtn).not.toBeDisabled();
+      expect(refreshBtn).not.toHaveAttribute('aria-disabled');
+      expect(refreshBtn).toHaveFocus();
     });
     expect(fetchCount).toBe(settledCount + 1);
   });
@@ -415,14 +425,17 @@ describe('PipelineSyncStatusPanel', () => {
     // Pagination Next advances offset to 25, then Previous returns to 0.
     const nextBtn = screen.getByTestId(`pipeline-timeline-next-${PIPELINE_ID}`);
     const prevBtn = screen.getByTestId(`pipeline-timeline-prev-${PIPELINE_ID}`);
-    expect(prevBtn).toBeDisabled();
-    expect(nextBtn).not.toBeDisabled();
+    expect(prevBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(prevBtn).not.toBeDisabled();
+    expect(nextBtn).not.toHaveAttribute('aria-disabled');
 
     fireEvent.click(nextBtn);
     await waitFor(() => {
       expect(timelineRequests.at(-1)?.offset).toBe('25');
     });
-    expect(prevBtn).not.toBeDisabled();
+    await waitFor(() => {
+      expect(prevBtn).not.toHaveAttribute('aria-disabled');
+    });
 
     // Filtering by category passes event_types and resets offset to 0.
     fireEvent.click(screen.getByTestId(`pipeline-timeline-filter-auto_pause-${PIPELINE_ID}`));
@@ -637,9 +650,13 @@ describe('PipelineSyncStatusPanel', () => {
       within(warningBanner).getByText('Server temporarily unavailable (503).'),
     ).toBeInTheDocument();
 
-    // Verify warning banner is rendered directly after panelHeader (statusStrip) inside the panel.
+    // Verify warning banner is rendered first inside the active tabpanel after the header status strip.
     const statusStrip = screen.getByTestId(`pipeline-sync-summary-status-${PIPELINE_ID}`);
-    expect(statusStrip.parentElement?.nextElementSibling?.firstElementChild).toBe(warningBanner);
+    const activeTabPanel = screen.getByRole('tabpanel', { name: 'Sync Status' });
+    expect(activeTabPanel.firstElementChild).toBe(warningBanner);
+    expect(
+      statusStrip.compareDocumentPosition(warningBanner) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
     expect(panel).toContainElement(statusStrip);
     expect(panel).toContainElement(warningBanner);
 
@@ -751,7 +768,11 @@ describe('PipelineSyncStatusPanel', () => {
       `pipeline-sync-summary-refresh-error-${PIPELINE_ID}`,
     );
     const statusStrip = screen.getByTestId(`pipeline-sync-summary-status-${PIPELINE_ID}`);
-    expect(statusStrip.parentElement?.nextElementSibling).toBe(warningBanner);
+    const activeTabPanel = screen.getByRole('tabpanel', { name: 'Sync Status' });
+    expect(activeTabPanel.firstElementChild).toBe(warningBanner);
+    expect(
+      statusStrip.compareDocumentPosition(warningBanner) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
     expect(emptyPanel).toContainElement(warningBanner);
     expect(screen.getByText('No sync history yet')).toBeInTheDocument();
     expect(
@@ -962,5 +983,305 @@ describe('PipelineSyncStatusPanel', () => {
     expect(renderCounts.rows).toBe(beforeSelect.rows + 1);
     expect(renderCounts.tables).toBe(beforeSelect.tables);
     expect(renderCounts.badge).toBe(beforeSelect.badge);
+  });
+
+  it('synchronizes DOM focus and roving tabIndex across tabs with Arrow, Home, and End keys', async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.get(`${API_BASE}/pipelines/${PIPELINE_ID}/sync-summary`, () =>
+        HttpResponse.json(PARTIAL_SYNC_SUMMARY),
+      ),
+      http.get(`${API_BASE}/pipelines/${PIPELINE_ID}/timeline`, () =>
+        HttpResponse.json({
+          pipeline_id: PIPELINE_ID,
+          items: [],
+          total: 0,
+          limit: 25,
+          offset: 0,
+          has_more: false,
+        } satisfies PipelineTimelineResponse),
+      ),
+    );
+
+    renderPanel();
+
+    const syncTab = await screen.findByTestId(`pipeline-sync-tab-${PIPELINE_ID}`);
+    const timelineTab = screen.getByTestId(`pipeline-timeline-tab-${PIPELINE_ID}`);
+
+    expect(syncTab).toHaveAttribute('aria-selected', 'true');
+    expect(syncTab).toHaveAttribute('tabindex', '0');
+    expect(timelineTab).toHaveAttribute('aria-selected', 'false');
+    expect(timelineTab).toHaveAttribute('tabindex', '-1');
+
+    syncTab.focus();
+    expect(syncTab).toHaveFocus();
+
+    await user.keyboard('{ArrowRight}');
+    expect(timelineTab).toHaveFocus();
+    expect(timelineTab).toHaveAttribute('aria-selected', 'true');
+    expect(timelineTab).toHaveAttribute('tabindex', '0');
+    expect(syncTab).toHaveAttribute('tabindex', '-1');
+    expect(screen.getByRole('tabpanel', { name: 'Timeline' })).toBeInTheDocument();
+
+    await user.keyboard('{ArrowLeft}');
+    expect(syncTab).toHaveFocus();
+    expect(syncTab).toHaveAttribute('aria-selected', 'true');
+    expect(syncTab).toHaveAttribute('tabindex', '0');
+    expect(timelineTab).toHaveAttribute('tabindex', '-1');
+
+    await user.keyboard('{End}');
+    expect(timelineTab).toHaveFocus();
+    expect(timelineTab).toHaveAttribute('aria-selected', 'true');
+
+    await user.keyboard('{Home}');
+    expect(syncTab).toHaveFocus();
+    expect(syncTab).toHaveAttribute('aria-selected', 'true');
+  });
+
+  it('retains focus on Previous and Next during fetches and at page boundaries while guarding disabled clicks', async () => {
+    const user = userEvent.setup();
+    const offsetsRequested: string[] = [];
+    let releasePageTwo: () => void = () => {};
+    let holdPageTwo = true;
+
+    const pageOneItem: PipelineTimelineResponse['items'][number] = {
+      id: 'audit:1',
+      category: 'run',
+      action: 'run.committed',
+      occurred_at: '2026-12-24T14:00:00Z',
+      actor_display: 'riley.operator',
+      actor_role: 'operator',
+      summary: 'Run page 1 event',
+      run_id: null,
+      schema_change_id: null,
+      metadata: {},
+    };
+    const pageTwoItem: PipelineTimelineResponse['items'][number] = {
+      ...pageOneItem,
+      id: 'audit:2',
+      summary: 'Run page 2 event',
+    };
+
+    server.use(
+      http.get(`${API_BASE}/pipelines/${PIPELINE_ID}/sync-summary`, () =>
+        HttpResponse.json(PARTIAL_SYNC_SUMMARY),
+      ),
+      http.get(`${API_BASE}/pipelines/${PIPELINE_ID}/timeline`, async ({ request }) => {
+        const offset = new URL(request.url).searchParams.get('offset') ?? '0';
+        offsetsRequested.push(offset);
+        if (offset === '25' && holdPageTwo) {
+          holdPageTwo = false;
+          await new Promise<void>((resolve) => {
+            releasePageTwo = resolve;
+          });
+        }
+        const isSecondPage = offset === '25';
+        return HttpResponse.json({
+          pipeline_id: PIPELINE_ID,
+          items: [isSecondPage ? pageTwoItem : pageOneItem],
+          total: 26,
+          limit: 25,
+          offset: Number(offset),
+          has_more: !isSecondPage,
+        } satisfies PipelineTimelineResponse);
+      }),
+    );
+
+    renderPanel();
+    await user.click(await screen.findByTestId(`pipeline-timeline-tab-${PIPELINE_ID}`));
+    expect(await screen.findByText('Run page 1 event')).toBeInTheDocument();
+
+    const prevBtn = screen.getByTestId(`pipeline-timeline-prev-${PIPELINE_ID}`);
+    const nextBtn = screen.getByTestId(`pipeline-timeline-next-${PIPELINE_ID}`);
+
+    // At page 1 boundary, Previous is aria-disabled, remains focusable, and ignores clicks.
+    expect(prevBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(prevBtn).not.toBeDisabled();
+    prevBtn.focus();
+    expect(prevBtn).toHaveFocus();
+    await user.click(prevBtn);
+    expect(offsetsRequested).toEqual(['0']);
+    expect(prevBtn).toHaveFocus();
+
+    // Clicking Next keeps focus on Next while fetching (aria-disabled + aria-busy) and ignores duplicate clicks.
+    nextBtn.focus();
+    expect(nextBtn).toHaveFocus();
+    fireEvent.click(nextBtn);
+
+    await waitFor(() => {
+      expect(nextBtn).toHaveAttribute('aria-busy', 'true');
+      expect(nextBtn).toHaveAttribute('aria-disabled', 'true');
+      expect(nextBtn).not.toBeDisabled();
+      expect(nextBtn).toHaveFocus();
+    });
+
+    fireEvent.click(nextBtn);
+    expect(offsetsRequested).toEqual(['0', '25']);
+
+    releasePageTwo();
+
+    // At last page boundary, Next remains aria-disabled and retains focus instead of dropping to document.body.
+    expect(await screen.findByText('Run page 2 event')).toBeInTheDocument();
+    await waitFor(() => {
+      expect(nextBtn).toHaveAttribute('aria-busy', 'false');
+      expect(nextBtn).toHaveAttribute('aria-disabled', 'true');
+      expect(nextBtn).toHaveFocus();
+    });
+    expect(prevBtn).not.toHaveAttribute('aria-disabled');
+  });
+
+  it('restores focus to the All category chip when Show all events unmounts on click', async () => {
+    const user = userEvent.setup();
+    const sampleItem: PipelineTimelineResponse['items'][number] = {
+      id: 'audit:99',
+      category: 'run',
+      action: 'run.committed',
+      occurred_at: '2026-12-24T12:00:00Z',
+      actor_display: 'riley.operator',
+      actor_role: 'operator',
+      summary: 'Recovered timeline event',
+      run_id: null,
+      schema_change_id: null,
+      metadata: {},
+    };
+
+    server.use(
+      http.get(`${API_BASE}/pipelines/${PIPELINE_ID}/sync-summary`, () =>
+        HttpResponse.json(PARTIAL_SYNC_SUMMARY),
+      ),
+      http.get(`${API_BASE}/pipelines/${PIPELINE_ID}/timeline`, ({ request }) => {
+        const url = new URL(request.url);
+        const hasFilters = url.searchParams.has('event_types') || url.searchParams.has('from');
+        return HttpResponse.json({
+          pipeline_id: PIPELINE_ID,
+          items: hasFilters ? [] : [sampleItem],
+          total: hasFilters ? 0 : 1,
+          limit: 25,
+          offset: 0,
+          has_more: false,
+        } satisfies PipelineTimelineResponse);
+      }),
+    );
+
+    renderPanel();
+    await user.click(await screen.findByTestId(`pipeline-timeline-tab-${PIPELINE_ID}`));
+
+    const showAllBtn = await screen.findByRole('button', { name: 'Show all events' });
+    const allCategoryChip = screen.getByTestId(`pipeline-timeline-filter-all-${PIPELINE_ID}`);
+
+    showAllBtn.focus();
+    expect(showAllBtn).toHaveFocus();
+
+    await user.keyboard('{Enter}');
+
+    await waitFor(() => {
+      expect(screen.queryByRole('button', { name: 'Show all events' })).not.toBeInTheDocument();
+      expect(allCategoryChip).toHaveFocus();
+    });
+    expect(await screen.findByText('Recovered timeline event')).toBeInTheDocument();
+  });
+
+  it('mounts a persistent polite status region that suppresses initial load and announces filter, empty-state, and pagination updates', async () => {
+    const user = userEvent.setup();
+    const runItem: PipelineTimelineResponse['items'][number] = {
+      id: 'audit:1',
+      category: 'run',
+      action: 'run.committed',
+      occurred_at: '2026-12-24T14:00:00Z',
+      actor_display: 'riley.operator',
+      actor_role: 'operator',
+      summary: 'Run committed',
+      run_id: null,
+      schema_change_id: null,
+      metadata: {},
+    };
+    const autoPauseItem: PipelineTimelineResponse['items'][number] = {
+      id: 'audit:2',
+      category: 'auto_pause',
+      action: 'pipeline.schedule.auto_disabled',
+      occurred_at: '2026-12-24T13:00:00Z',
+      actor_display: 'System',
+      actor_role: 'system:scheduler',
+      summary: 'Schedule auto-paused',
+      run_id: null,
+      schema_change_id: null,
+      metadata: {},
+    };
+
+    server.use(
+      http.get(`${API_BASE}/pipelines/${PIPELINE_ID}/sync-summary`, () =>
+        HttpResponse.json(PARTIAL_SYNC_SUMMARY),
+      ),
+      http.get(`${API_BASE}/pipelines/${PIPELINE_ID}/timeline`, ({ request }) => {
+        const url = new URL(request.url);
+        const eventTypes = url.searchParams.get('event_types');
+        const offset = Number(url.searchParams.get('offset') ?? '0');
+
+        if (eventTypes === 'schema_change') {
+          return HttpResponse.json({
+            pipeline_id: PIPELINE_ID,
+            items: [],
+            total: 0,
+            limit: 25,
+            offset: 0,
+            has_more: false,
+          } satisfies PipelineTimelineResponse);
+        }
+        if (eventTypes === 'auto_pause') {
+          return HttpResponse.json({
+            pipeline_id: PIPELINE_ID,
+            items: [autoPauseItem],
+            total: 1,
+            limit: 25,
+            offset: 0,
+            has_more: false,
+          } satisfies PipelineTimelineResponse);
+        }
+        const items = offset === 0 ? [runItem, autoPauseItem] : [autoPauseItem];
+        return HttpResponse.json({
+          pipeline_id: PIPELINE_ID,
+          items,
+          total: 26,
+          limit: 25,
+          offset,
+          has_more: offset === 0,
+        } satisfies PipelineTimelineResponse);
+      }),
+    );
+
+    renderPanel();
+    await user.click(await screen.findByTestId(`pipeline-timeline-tab-${PIPELINE_ID}`));
+    expect(await screen.findByText('Run committed')).toBeInTheDocument();
+
+    // Persistent polite status region is pre-mounted and empty on initial Timeline load.
+    const statusRegion = screen.getByTestId(`pipeline-timeline-status-${PIPELINE_ID}`);
+    expect(statusRegion).toHaveAttribute('role', 'status');
+    expect(statusRegion).toHaveAttribute('aria-live', 'polite');
+    expect(statusRegion).toHaveAttribute('aria-atomic', 'true');
+    expect(statusRegion).toBeEmptyDOMElement();
+
+    // Pagination announces the new range.
+    await user.click(screen.getByTestId(`pipeline-timeline-next-${PIPELINE_ID}`));
+    await waitFor(() => {
+      expect(statusRegion).toHaveTextContent('Showing 26–26 of 26 events');
+    });
+
+    // Category filter announces filtered range.
+    await user.click(screen.getByTestId(`pipeline-timeline-filter-auto_pause-${PIPELINE_ID}`));
+    await waitFor(() => {
+      expect(statusRegion).toHaveTextContent('Showing 1–1 of 1 event');
+    });
+
+    // Empty filtered result announces empty state.
+    await user.click(screen.getByTestId(`pipeline-timeline-filter-schema_change-${PIPELINE_ID}`));
+    await waitFor(() => {
+      expect(statusRegion).toHaveTextContent('No matching timeline events.');
+    });
+
+    // Switching away and back to Timeline suppresses initial mount announcement again.
+    await user.click(screen.getByTestId(`pipeline-sync-tab-${PIPELINE_ID}`));
+    await user.click(screen.getByTestId(`pipeline-timeline-tab-${PIPELINE_ID}`));
+    const remountedStatusRegion = screen.getByTestId(`pipeline-timeline-status-${PIPELINE_ID}`);
+    expect(remountedStatusRegion).toBeEmptyDOMElement();
   });
 });
