@@ -1970,4 +1970,292 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
       payload_properties: [{ key: 'title', value_template: '{event_kind}: {summary}' }],
     });
   });
+
+  it('links custom header and payload property row errors via aria-invalid and aria-describedby', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'security');
+    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+    const formRegion = await screen.findByRole('region', { name: /new alert channel/i });
+
+    await user.click(within(formRegion).getByRole('button', { name: /generic https/i }));
+    const nameInput = within(formRegion).getByLabelText(/^name$/i);
+    await user.click(nameInput);
+    await user.paste('Webhook Error Links');
+    const urlInput = within(formRegion).getByLabelText(/endpoint url/i);
+    await user.click(urlInput);
+    await user.paste('https://hooks.example.com/errors');
+
+    // 1. Failing header name links error to name input
+    await user.click(within(formRegion).getByRole('button', { name: /add header/i }));
+    await user.click(within(formRegion).getByRole('button', { name: /save channel/i }));
+
+    const headerName = within(formRegion).getByLabelText(/custom header 1 name/i);
+    const headerValue = within(formRegion).getByLabelText(/custom header 1 value$/i);
+    const nameErrorId = headerName.getAttribute('aria-describedby');
+    expect(headerName).toHaveAttribute('aria-invalid', 'true');
+    expect(nameErrorId).toBeTruthy();
+    expect(document.getElementById(nameErrorId!)).toHaveTextContent(/header name is required/i);
+    expect(headerValue).not.toHaveAttribute('aria-invalid', 'true');
+
+    // 2. Failing plain header value links error to value input
+    await user.click(headerName);
+    await user.paste('X-Custom-Token');
+    await user.click(within(formRegion).getByRole('button', { name: /save channel/i }));
+
+    const valueErrorId = headerValue.getAttribute('aria-describedby');
+    expect(headerName).not.toHaveAttribute('aria-invalid', 'true');
+    expect(headerValue).toHaveAttribute('aria-invalid', 'true');
+    expect(valueErrorId).toBeTruthy();
+    expect(document.getElementById(valueErrorId!)).toHaveTextContent(
+      /enter a value for header "x-custom-token"/i,
+    );
+
+    // 3. Failing secret header links error to secret select
+    await user.selectOptions(
+      within(formRegion).getByLabelText(/custom header 1 value source/i),
+      'secret',
+    );
+    await user.click(within(formRegion).getByRole('button', { name: /save channel/i }));
+
+    const headerSecret = within(formRegion).getByLabelText(/custom header 1 secret/i);
+    const secretErrorId = headerSecret.getAttribute('aria-describedby');
+    expect(headerSecret).toHaveAttribute('aria-invalid', 'true');
+    expect(secretErrorId).toBeTruthy();
+    expect(document.getElementById(secretErrorId!)).toHaveTextContent(
+      /select a webhook_signing secret/i,
+    );
+
+    // 4. Failing secret header prefix links error to prefix input
+    await user.selectOptions(headerSecret, SECRET_PAGERDUTY_WEBHOOK);
+    const headerPrefix = within(formRegion).getByLabelText(/custom header 1 value prefix/i);
+    await user.click(headerPrefix);
+    await user.paste('Bearer\u0007 ');
+    await user.click(within(formRegion).getByRole('button', { name: /save channel/i }));
+
+    const prefixErrorId = headerPrefix.getAttribute('aria-describedby');
+    expect(headerSecret).not.toHaveAttribute('aria-invalid', 'true');
+    expect(headerPrefix).toHaveAttribute('aria-invalid', 'true');
+    expect(prefixErrorId).toBeTruthy();
+    expect(document.getElementById(prefixErrorId!)).toHaveTextContent(
+      /prefix must not contain control characters/i,
+    );
+
+    // Fix prefix so header passes, then verify payload property key error link
+    await user.clear(headerPrefix);
+    await user.click(headerPrefix);
+    await user.paste('Bearer ');
+
+    await user.click(within(formRegion).getByRole('tab', { name: /message body/i }));
+    await user.click(within(formRegion).getByRole('button', { name: /custom properties/i }));
+    const propKey = within(formRegion).getByLabelText(/property 1 json key/i);
+    await user.clear(propKey);
+    await user.click(within(formRegion).getByRole('button', { name: /save channel/i }));
+
+    const propErrorId = propKey.getAttribute('aria-describedby');
+    expect(propKey).toHaveAttribute('aria-invalid', 'true');
+    expect(propErrorId).toBeTruthy();
+    expect(document.getElementById(propErrorId!)).toHaveTextContent(
+      /json property key is required/i,
+    );
+  });
+
+  it('defers cross-tab validation focus on Save channel and Send test until the target tab mounts', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'security');
+    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+    const formRegion = await screen.findByRole('region', { name: /new alert channel/i });
+
+    await user.click(within(formRegion).getByRole('button', { name: /generic https/i }));
+    const nameInput = within(formRegion).getByLabelText(/^name$/i);
+    await user.click(nameInput);
+    await user.paste('Cross Tab Focus Hook');
+    const urlInput = within(formRegion).getByLabelText(/endpoint url/i);
+    await user.click(urlInput);
+    await user.paste('http://insecure.example.com/hook');
+
+    // Switch to Message Body tab and submit -> switches to Settings & Headers and focuses URL
+    await user.click(within(formRegion).getByRole('tab', { name: /message body/i }));
+    await user.click(within(formRegion).getByRole('button', { name: /save channel/i }));
+
+    await waitFor(() => {
+      expect(within(formRegion).getByLabelText(/endpoint url/i)).toHaveFocus();
+    });
+
+    // Fix URL, add header with missing value, switch to Message Body, click Send test -> focuses header value
+    const mountedUrlInput = within(formRegion).getByLabelText(/endpoint url/i);
+    await user.clear(mountedUrlInput);
+    await user.click(mountedUrlInput);
+    await user.paste('https://hooks.example.com/cross-tab');
+    await user.click(within(formRegion).getByRole('button', { name: /add header/i }));
+    const headerName = within(formRegion).getByLabelText(/custom header 1 name/i);
+    await user.click(headerName);
+    await user.paste('X-Api-Key');
+
+    await user.click(within(formRegion).getByRole('tab', { name: /message body/i }));
+    await user.click(within(formRegion).getByRole('button', { name: /send test/i }));
+
+    await waitFor(() => {
+      expect(within(formRegion).getByLabelText(/custom header 1 value$/i)).toHaveFocus();
+    });
+
+    // Fix header value, create invalid property on Message Body, return to Settings & Headers, test Save & Send test
+    const headerValue = within(formRegion).getByLabelText(/custom header 1 value$/i);
+    await user.click(headerValue);
+    await user.paste('token-123');
+
+    await user.click(within(formRegion).getByRole('tab', { name: /message body/i }));
+    await user.click(within(formRegion).getByRole('button', { name: /custom properties/i }));
+    await user.clear(within(formRegion).getByLabelText(/property 1 json key/i));
+
+    await user.click(within(formRegion).getByRole('tab', { name: /settings & headers/i }));
+    await user.click(within(formRegion).getByRole('button', { name: /save channel/i }));
+    await waitFor(() => {
+      expect(within(formRegion).getByLabelText(/property 1 json key/i)).toHaveFocus();
+    });
+
+    await user.click(within(formRegion).getByRole('tab', { name: /settings & headers/i }));
+    await user.click(within(formRegion).getByRole('button', { name: /send test/i }));
+    await waitFor(() => {
+      expect(within(formRegion).getByLabelText(/property 1 json key/i)).toHaveFocus();
+    });
+  });
+
+  it('preserves focus via useFocusHandoff when removing custom header and payload property rows', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'security');
+    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+    const formRegion = await screen.findByRole('region', { name: /new alert channel/i });
+
+    await user.click(within(formRegion).getByRole('button', { name: /generic https/i }));
+
+    // Add 3 custom headers
+    const addHeaderBtn = within(formRegion).getByRole('button', { name: /add header/i });
+    await user.click(addHeaderBtn);
+    await user.click(addHeaderBtn);
+    await user.click(addHeaderBtn);
+
+    const h1 = within(formRegion).getByLabelText(/custom header 1 name/i);
+    await user.click(h1);
+    await user.paste('X-First');
+    const h2 = within(formRegion).getByLabelText(/custom header 2 name/i);
+    await user.click(h2);
+    await user.paste('X-Second');
+    const h3 = within(formRegion).getByLabelText(/custom header 3 name/i);
+    await user.click(h3);
+    await user.paste('X-Third');
+
+    // Remove middle -> focus moves to next row (X-Third)
+    await user.click(within(formRegion).getByRole('button', { name: /remove header x-second/i }));
+    await waitFor(() => {
+      expect(within(formRegion).getByLabelText(/custom header 2 name/i)).toHaveValue('X-Third');
+      expect(within(formRegion).getByLabelText(/custom header 2 name/i)).toHaveFocus();
+    });
+
+    // Remove last -> focus moves to previous row (X-First)
+    await user.click(within(formRegion).getByRole('button', { name: /remove header x-third/i }));
+    await waitFor(() => {
+      expect(within(formRegion).getByLabelText(/custom header 1 name/i)).toHaveValue('X-First');
+      expect(within(formRegion).getByLabelText(/custom header 1 name/i)).toHaveFocus();
+    });
+
+    // Remove last remaining -> focus moves to Add header button
+    await user.click(within(formRegion).getByRole('button', { name: /remove header x-first/i }));
+    await waitFor(() => {
+      expect(addHeaderBtn).toHaveFocus();
+    });
+
+    // Payload properties handoff: next -> prev -> Add property
+    await user.click(within(formRegion).getByRole('tab', { name: /message body/i }));
+    await user.click(within(formRegion).getByRole('button', { name: /custom properties/i }));
+    const addPropBtn = within(formRegion).getByRole('button', { name: /add property/i });
+    await user.click(addPropBtn);
+    await user.click(addPropBtn);
+
+    const p2Key = within(formRegion).getByLabelText(/property 2 json key/i);
+    await user.click(p2Key);
+    await user.paste('severity');
+    const p3Key = within(formRegion).getByLabelText(/property 3 json key/i);
+    await user.click(p3Key);
+    await user.paste('source');
+
+    // Focus p2 value template first so removing p2 also clears lastFocusedPropInputRef
+    await user.click(within(formRegion).getByLabelText(/property 2 value template/i));
+    await user.click(within(formRegion).getByRole('button', { name: /remove property severity/i }));
+    await waitFor(() => {
+      expect(within(formRegion).getByLabelText(/property 2 json key/i)).toHaveValue('source');
+      expect(within(formRegion).getByLabelText(/property 2 json key/i)).toHaveFocus();
+    });
+
+    await user.click(within(formRegion).getByRole('button', { name: /remove property source/i }));
+    await waitFor(() => {
+      expect(within(formRegion).getByLabelText(/property 1 json key/i)).toHaveValue('title');
+      expect(within(formRegion).getByLabelText(/property 1 json key/i)).toHaveFocus();
+    });
+
+    await user.click(within(formRegion).getByRole('button', { name: /remove property title/i }));
+    await waitFor(() => {
+      expect(addPropBtn).toHaveFocus();
+    });
+  });
+
+  it('wires InlineDisclosure for Live JSON preview and announces variable chip insertions with focus', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'security');
+    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+    const formRegion = await screen.findByRole('region', { name: /new alert channel/i });
+
+    await user.click(within(formRegion).getByRole('button', { name: /generic https/i }));
+    await user.click(within(formRegion).getByRole('tab', { name: /message body/i }));
+    await user.click(within(formRegion).getByRole('button', { name: /custom properties/i }));
+
+    // Persistent polite status region is mounted before the first chip click
+    const chipStatus = within(formRegion).getByTestId('webhook-variable-chip-status');
+    expect(chipStatus).toHaveAttribute('role', 'status');
+    expect(chipStatus).toHaveAttribute('aria-live', 'polite');
+    expect(chipStatus).toHaveAttribute('aria-atomic', 'true');
+    expect(chipStatus).toHaveTextContent('');
+
+    // Fallback insertion (no property value input focused yet) focuses row 1 value input and announces status
+    await user.click(within(formRegion).getByRole('button', { name: '{severity}' }));
+    await waitFor(() => {
+      const prop1Val = within(formRegion).getByLabelText(/property 1 value template/i);
+      expect(prop1Val).toHaveValue('{event_kind}: {summary}{severity}');
+      expect(prop1Val).toHaveFocus();
+    });
+    expect(chipStatus).toHaveTextContent(/inserted \{severity\} into title/i);
+
+    // Removing the only property clears lastFocusedPropInputRef; next chip click creates a row, focuses its value input, and announces status
+    await user.click(within(formRegion).getByRole('button', { name: /remove property title/i }));
+    await user.click(within(formRegion).getByRole('button', { name: '{resource_id}' }));
+    await waitFor(() => {
+      expect(within(formRegion).getByLabelText(/property 1 json key/i)).toHaveValue('resource_id');
+      const createdVal = within(formRegion).getByLabelText(/property 1 value template/i);
+      expect(createdVal).toHaveValue('{resource_id}');
+      expect(createdVal).toHaveFocus();
+    });
+    expect(chipStatus).toHaveTextContent(/added property "resource_id" with \{resource_id\}/i);
+
+    // Live JSON preview uses InlineDisclosure: aria-expanded, aria-controls, Escape close, focusFirstOnOpen={false}
+    const previewToggle = within(formRegion).getByRole('button', { name: /live json preview/i });
+    expect(previewToggle).toHaveAttribute('aria-expanded', 'true');
+    const panelId = previewToggle.getAttribute('aria-controls');
+    expect(panelId).toBeTruthy();
+    const previewPanel = document.getElementById(panelId!);
+    expect(previewPanel).not.toBeNull();
+    expect(within(previewPanel!).getByTestId('webhook-live-json-preview')).toBeInTheDocument();
+
+    previewToggle.focus();
+    await user.keyboard('{Escape}');
+    expect(previewToggle).toHaveAttribute('aria-expanded', 'false');
+    expect(previewToggle).not.toHaveAttribute('aria-controls');
+    expect(within(formRegion).queryByTestId('webhook-live-json-preview')).not.toBeInTheDocument();
+    expect(previewToggle).toHaveFocus();
+
+    // Re-opening keeps focus on the toggle button instead of moving into read-only <pre>
+    await user.click(previewToggle);
+    expect(previewToggle).toHaveAttribute('aria-expanded', 'true');
+    expect(previewToggle).toHaveAttribute('aria-controls');
+    expect(within(formRegion).getByTestId('webhook-live-json-preview')).toBeInTheDocument();
+    expect(previewToggle).toHaveFocus();
+  });
 });
