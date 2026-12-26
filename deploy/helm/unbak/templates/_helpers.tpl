@@ -146,6 +146,15 @@ Container image helper for worker.
 {{- end }}
 
 {{/*
+Normalized public console origin for unbak-server --public-url (strips trailing slashes).
+*/}}
+{{- define "unbak.server.publicUrl" -}}
+{{- if .Values.server.publicUrl -}}
+{{- regexReplaceAll "/+$" .Values.server.publicUrl "" -}}
+{{- end -}}
+{{- end }}
+
+{{/*
 Enforce server runtime guards while InMemoryStore is the active backend:
 - server.bootstrap.admin.existingSecretName must be set (unless server.bootstrap.allowEmptyAdmin is true)
   so operators and workers can authenticate via POST /api/auth/login.
@@ -176,7 +185,7 @@ Enforce server runtime guards while InMemoryStore is the active backend:
 {{- if not (trim .Values.server.publicUrl) -}}
 {{- fail "server.publicUrl must not be whitespace-only (leave empty to unset)" -}}
 {{- end -}}
-{{- $publicUrl := regexReplaceAll "/+$" .Values.server.publicUrl "" -}}
+{{- $publicUrl := include "unbak.server.publicUrl" . -}}
 {{- if not (regexMatch "^https?://(\\[[0-9A-Fa-f:.]+\\]|[A-Za-z0-9.-]+)(:[0-9]{1,5})?$" $publicUrl) -}}
 {{- fail (printf "Invalid server.publicUrl %q: expected an http:// or https:// origin (host or [ipv6] with optional :port) without path, query, fragment, userinfo, whitespace, or backslash (e.g. https://console.example.com)" .Values.server.publicUrl) -}}
 {{- end -}}

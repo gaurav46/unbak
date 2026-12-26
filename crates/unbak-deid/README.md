@@ -12,7 +12,8 @@ Arrow `RecordBatch`es with ten de-identification techniques:
    encoded to the column's Arrow type, plus a bijective Feistel-based format-preserving mode
    preserving punctuation/length (e.g., SSN `XXX-XX-XXXX`, phones, MRNs).
 2. **Realistic Consistent Fakes** (`fake.rs`): seeded by
-   `HMAC-SHA256(key, entity_type | "|" | entity_key | "|" | column_name)` by default, or by an
+   `HMAC-SHA256(key, entity_type | "|" | entity_key | "|" | column_name)` by default (using
+   `consistency_key_column` when `consistent_with` is set, otherwise `entity_key_column`), or by an
    optional `link_group` via `fake_array_with_link_group` and `DOMAIN_FAKE_LINKED` so correlated
    columns share a synthetic persona, covering all 16 `FakeKind` generators: `FirstName`,
    `LastName`, `FullName`, `Email` (RFC 2606 `@synthetic.invalid`), `Phone` (NANP `555-01xx`),
@@ -21,6 +22,7 @@ Arrow `RecordBatch`es with ten de-identification techniques:
    documentation IPv4 `TEST-NET-1/2/3`), `Uuid` (RFC 4122 v4), `State` (2-letter US postal code),
    `Zip` (5-digit US ZIP), and `Country` (ISO 3166-1 country name).
 3. **Per-Entity Date Shift** (`date_shift.rs`): `HMAC-SHA256(key, entity_type | "|" | entity_key)`
+   (using `consistency_key_column` when `consistent_with` is set, otherwise `entity_key_column`)
    mapped to a consistent non-zero offset in `[-max_days, +max_days]` preserving exact `b - a`
    intervals across all date/timestamp columns of the entity, with optional HIPAA Safe Harbor
    DOB > 89 age bucketing and optional `patient ↔ member` link inheritance.
@@ -46,7 +48,8 @@ Arrow `RecordBatch`es with ten de-identification techniques:
    `preserve_case`). When `consistent == false` (default), uses an unkeyed CSPRNG
    (`getrandom::fill`) buffered in zeroized scratch memory with no key required; when
    `consistent == true`, derives deterministic pseudorandom bytes via domain-separated HMAC-SHA256
-   (`DOMAIN_CHAR_SCRAMBLE`) over `(entity_type, value, block_counter)`.
+   (`DOMAIN_CHAR_SCRAMBLE`) over `(entity_type, value, block_counter)`, or seeded by a reference
+   column (`consistent_with` / `consistency_key_column`) when configured.
 7. **Capture-Group Regex Masking** (`regex_mask.rs`): `regex_mask_array` evaluates ordered
    linear-time `regex` patterns, applies the first matching pattern (all non-overlapping matches
    when `replace_all == true` or the first match when `replace_all == false`), masks each
@@ -57,8 +60,8 @@ Arrow `RecordBatch`es with ten de-identification techniques:
    `Int64`, `UInt8`, `Float32`, `Float64`, and `Decimal128` columns with optional `[min, max]`
    clamping and target Arrow type bounds. Uses unkeyed OS CSPRNG (`getrandom::fill`) in zeroized
    scratch memory when `consistent == false` (default), or deterministic HMAC-SHA256
-   (`DOMAIN_NOISE`) when `consistent == true`, and preserves `NULL` cells when
-   `preserve_nulls == true`.
+   (`DOMAIN_NOISE`, optionally seeded by a `consistent_with` / `consistency_key_column` reference
+   column) when `consistent == true`, and preserves `NULL` cells when `preserve_nulls == true`.
 9. **Typed Constant Replacement** (`constant.rs`): `constant_array` parses the configured literal
    once per batch via `unbak_policy::parse_constant_literal` and materializes an Arrow array
    matching the source column's `LogicalType` and `DataType`, preserving `NULL`s when
@@ -69,10 +72,14 @@ Arrow `RecordBatch`es with ten de-identification techniques:
     and preserving `NULL`s), while `custom_categorical_array` performs single-pass `O(log K)`
     weighted sampling from a compiled `WeightedCategoryTable` of approved `CustomCategoryValue`
     entries. Both support unkeyed OS CSPRNG (`consistent == false`) or domain-separated HMAC-SHA256
-    entity seeds (`DOMAIN_CATEGORICAL` / `DOMAIN_CUSTOM_CATEGORICAL` when `consistent == true`).
+    entity seeds (`DOMAIN_CATEGORICAL` / `DOMAIN_CUSTOM_CATEGORICAL` when `consistent == true`,
+    using `consistency_key_column` when `consistent_with` is set or falling back to
+    `entity_key_column`).
 
 Also enforces compiled `RowRule::ExcludeWhen` row filtering, `RowRule::ConditionalColumn` per-row
-overrides, and automatic dropping of hidden helper columns (`CompiledTablePlan::hidden_columns`).
+overrides, `consistent_with` / `consistency_key_column` reference-column seeding across
+`character_scramble`, `date_shift`, `fake`, `noise`, `categorical`, and `custom_categorical`, and
+automatic dropping of hidden helper columns (`CompiledTablePlan::hidden_columns`).
 
 ## Invariants
 

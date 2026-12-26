@@ -7,7 +7,7 @@ description: Verify changes to unbak end-to-end across its Governance Console we
 
 Project-local verification skill for `gaurav46/unbak`. Use this whenever you need to prove a change works against the real running application — not just unit tests — across `unbak`'s three primary user-facing surfaces:
 
-1. **Governance Console Web UI** (`ui/`, React 19 + TypeScript + Vite 8, 10 authenticated screens + `LoginScreen`, browser `ML-KEM-768` credential encapsulation and `ML-DSA-65` client-side audit verification).
+1. **Governance Console Web UI** (`ui/`, React 19 + TypeScript + Vite 8, 11 authenticated screens + `LoginScreen`, browser `ML-KEM-768` credential encapsulation and `ML-DSA-65` client-side audit verification).
 2. **Control-Plane HTTP/WebSocket API** (`unbak-server`, Axum REST API under `/api` + `GET /api/events/ws`, in-memory `InMemoryStore` with `UNBAK_KEK_FILE` envelope encryption and `ML-DSA-65` signed bearer tokens & audit chain).
 3. **Offline CLI** (`unbak` from `crates/unbak-cli`, stable `--json` v1 envelope for `catalog --demo`, `plan --demo`, `run --demo`, `verify`, `openapi`, and `lake views`).
 
@@ -87,8 +87,9 @@ UI_PID=$!
 
 ### Isolation rules
 
-- **Side-by-side safe:** Multiple verification runs can run concurrently because each run allocates its own free loopback ports (`SERVER_PORT`, `UI_PORT`), its own `SCRATCH_DIR` (`/tmp/unbak-verify-<run_id>`), and its own `PROOF_DIR` (`/tmp/unbak-proof-<run_id>`).
+- **Isolated ports and dirs:** Each run allocates its own free loopback ports (`SERVER_PORT`, `UI_PORT`), its own `SCRATCH_DIR` (`/tmp/unbak-verify-<run_id>`), and its own `PROOF_DIR` (`/tmp/unbak-proof-<run_id>`).
 - **Never share ports or reuse a developer's `:8080` / `:5173` stack:** `launch.sh` uses `--strictPort` on Vite and auto-selects free ephemeral ports by default. If a requested port is already bound, startup fails closed rather than double-driving an existing instance.
+- **One Vite UI per checkout:** Vite's command lock rejects a second UI from the same `ui/` directory even on a free port. Tear down an existing live or mock UI with `cleanup.sh` before launching another UI. A `--skip-ui` live API/CLI instance can still run beside a UI.
 - **Secure context requirement:** Browser sign-in (`ML-KEM-768` via `crypto.subtle`) requires `http://127.0.0.1:<port>` or `http://localhost:<port>` (or HTTPS). Never drive the UI over a non-loopback plain HTTP IP.
 
 ---
@@ -122,14 +123,14 @@ See [features/README.md](features/README.md) for the full feature map and step-b
 
 Prefer stable ARIA roles, accessible names, labels, and route paths (defined in `ui/src/lib/router.ts` and `ui/src/lib/screenMeta.ts`):
 
-- **Routes:** `/connections`, `/catalog`, `/classifications`, `/policies`, `/approvals`, `/pipelines`, `/keys`, `/users`, `/security`, `/account`.
+- **Routes:** `/connections`, `/catalog`, `/classifications`, `/policies`, `/presets`, `/approvals`, `/pipelines`, `/keys`, `/users`, `/security`, `/account`.
 - **Sign-in (`LoginScreen`):**
   - Wait for encrypted sign-in banner: `page.getByText(/encrypted sign-in active/i)`
   - Fill `page.getByLabel('Username')` and `page.getByLabel('Password')`
   - Click `page.getByRole('button', { name: /^sign in$/i })`
   - Assert signed-in header region: `page.getByRole('region', { name: /signed-in user/i })`
-- **Navigation rail links:** `page.getByRole('link', { name: /connections & snapshots|catalog explorer|classification queue|policy editor|approvals|pipelines & runs|keys & secrets|users & access|security & audit/i })`
-- **Sign out:** `page.getByRole('button', { name: /sign out/i })` → verify `page.getByRole('heading', { name: /sign in to unbak/i })`.
+- **Navigation rail links:** `page.getByRole('link', { name: /connections & snapshots|catalog explorer|classification queue|policy editor|transform presets|approvals|pipelines & runs|keys & secrets|users & access|security & audit/i })`. Accessible names include the full screen label even when the rail shows a short label such as **Presets**.
+- **Sign out:** open the account menu with `page.getByRole('region', { name: /signed-in user/i }).getByRole('button', { name: /account menu$/i })`, then click `page.getByRole('menu', { name: /^account menu$/i }).getByRole('menuitem', { name: /sign out/i })` → verify `page.getByRole('heading', { name: /sign in to unbak/i })`. Desktop has no standalone header **Sign out** button.
 - **Running a targeted Playwright verification script against a live or mock instance:**
   Use `ui/node_modules/playwright-core` (or `@playwright/test`) from `ui/` with `executablePath` auto-resolved to `/usr/bin/google-chrome` or `~/.cache/ms-playwright` Chromium (never run `npx playwright install` in offline/pre-provisioned sandboxes).
 
@@ -165,8 +166,11 @@ source "$STATE_FILE"
 # Synthetic partitioned execution under bounded ByteBudget
 "${CLI_BIN}" --json run --demo --source mssql-bak --table dbo.patients --columns patient_id,status --workers 2 --partitions 4
 
-# Verify an exported audit log JSON file from the live server
-curl -fsS -H "Authorization: Bearer ${ADMIN_TOKEN}" "${SERVER_URL}/api/audit" > "${SCRATCH_DIR}/audit.json"
+# Verify an exported audit log JSON file from the live server.
+# GET /api/audit is a paged list (default limit 100). Request a full page and
+# confirm has_more is false, or use GET /api/audit/export?format=json.
+curl -fsS -H "Authorization: Bearer ${ADMIN_TOKEN}" "${SERVER_URL}/api/audit?limit=500" > "${SCRATCH_DIR}/audit.json"
+jq -e '.has_more == false' "${SCRATCH_DIR}/audit.json"
 "${CLI_BIN}" --json verify --audit-file "${SCRATCH_DIR}/audit.json"
 ```
 
@@ -224,5 +228,8 @@ All helper scripts live under `.cursor/skills/verify-unbak/scripts/` and are exe
 See [features/README.md](features/README.md) for the indexed user-facing feature playbooks:
 - [features/auth-and-pqc-security.md](features/auth-and-pqc-security.md)
 - [features/connections-and-catalog.md](features/connections-and-catalog.md)
+- [features/classification-queue.md](features/classification-queue.md)
 - [features/policies-and-four-eyes-approvals.md](features/policies-and-four-eyes-approvals.md)
+- [features/transform-presets.md](features/transform-presets.md)
+- [features/pipelines-and-runs.md](features/pipelines-and-runs.md)
 - [features/cli-plan-run-verify.md](features/cli-plan-run-verify.md)
