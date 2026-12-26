@@ -19,13 +19,27 @@ import {
 import { resolveDefaultScreen } from './lib/screenAccess';
 import { getScreenMeta, type ScreenId } from './lib/screenMeta';
 import { useDocumentTitle } from './lib/useDocumentTitle';
-import { InviteActivationScreen } from './screens/InviteActivationScreen';
 import { LoginScreen } from './screens/LoginScreen';
-import { PasswordResetScreen } from './screens/PasswordResetScreen';
 
 const AuthenticatedWorkspace = lazyWithRetry(
   () => import('./AuthenticatedWorkspace').then((m) => ({ default: m.AuthenticatedWorkspace })),
   { id: 'workspace' },
+);
+
+const InviteActivationScreen = lazyWithRetry(
+  () =>
+    import('./screens/InviteActivationScreen').then((m) => ({
+      default: m.InviteActivationScreen,
+    })),
+  { id: 'invite-activation' },
+);
+
+const PasswordResetScreen = lazyWithRetry(
+  () =>
+    import('./screens/PasswordResetScreen').then((m) => ({
+      default: m.PasswordResetScreen,
+    })),
+  { id: 'password-reset' },
 );
 
 export interface AppProps {
@@ -77,9 +91,16 @@ function AuthenticatedApp({ initialScreen }: { initialScreen?: ScreenId }) {
     parsePublicAuthRoute(window.location.pathname),
   );
   const [preservePublicRouteOnSignOut, setPreservePublicRouteOnSignOut] = useState(false);
+  const [focusSignInHeading, setFocusSignInHeading] = useState(false);
 
   useEffect(() => {
-    const onPopState = () => setPublicRoute(parsePublicAuthRoute(window.location.pathname));
+    const onPopState = () => {
+      const nextPublicRoute = parsePublicAuthRoute(window.location.pathname);
+      if (nextPublicRoute !== null) {
+        setFocusSignInHeading(false);
+      }
+      setPublicRoute(nextPublicRoute);
+    };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
@@ -88,6 +109,7 @@ function AuthenticatedApp({ initialScreen }: { initialScreen?: ScreenId }) {
     if (window.location.pathname !== '/') {
       window.history.replaceState(null, '', '/');
     }
+    setFocusSignInHeading(true);
     setPublicRoute(null);
   };
 
@@ -136,6 +158,7 @@ function AuthenticatedApp({ initialScreen }: { initialScreen?: ScreenId }) {
         setPreservePublicRouteOnSignOut(false);
       }
     } else if (nextUserId !== null) {
+      setFocusSignInHeading(false);
       if (expiredSession !== null) {
         const sameExpiredUser = expiredSession.userId === nextUserId;
         setHasSignedOutOrSwitched(!sameExpiredUser);
@@ -186,28 +209,34 @@ function AuthenticatedApp({ initialScreen }: { initialScreen?: ScreenId }) {
   const activeNav = getScreenMeta(activeScreen);
   useDocumentTitle(user ? activeNav.label : null);
 
-  const currentView = user
-    ? activeNav.label
-    : publicRoute?.kind === 'invite'
+  const publicViewLabel =
+    publicRoute?.kind === 'invite'
       ? 'Activate account'
       : publicRoute?.kind === 'password-reset'
         ? 'Reset password'
         : 'Sign in';
+  const currentView = user ? activeNav.label : publicViewLabel;
   const prevViewRef = useRef<string | null>(null);
+  const prevAuthenticatedRef = useRef<boolean>(Boolean(user));
   useEffect(() => {
     if (prevViewRef.current !== null && prevViewRef.current !== currentView) {
-      announce(
-        user
-          ? `Navigated to ${activeNav.label}`
-          : publicRoute?.kind === 'invite'
+      if (user) {
+        announce(`Navigated to ${activeNav.label}`);
+      } else if (prevAuthenticatedRef.current) {
+        announce(
+          publicRoute?.kind === 'invite'
             ? 'Signed out. Activate your unbak account'
             : publicRoute?.kind === 'password-reset'
               ? 'Signed out. Reset your password'
               : 'Signed out. Sign in to unbak',
-      );
+        );
+      } else {
+        announce(`Navigated to ${publicViewLabel}`);
+      }
     }
     prevViewRef.current = currentView;
-  }, [announce, currentView, user, activeNav.label, publicRoute]);
+    prevAuthenticatedRef.current = Boolean(user);
+  }, [announce, currentView, user, activeNav.label, publicViewLabel, publicRoute]);
 
   useEffect(() => {
     return () => {
@@ -215,22 +244,61 @@ function AuthenticatedApp({ initialScreen }: { initialScreen?: ScreenId }) {
     };
   }, [nextUserId]);
 
+  const publicRouteKind = publicRoute?.kind ?? null;
+  const publicRouteToken = publicRoute?.token ?? null;
+  useEffect(() => {
+    return () => {
+      if (publicRouteKind === 'invite') {
+        InviteActivationScreen.resetIfFailed();
+      } else if (publicRouteKind === 'password-reset') {
+        PasswordResetScreen.resetIfFailed();
+      }
+    };
+  }, [publicRouteKind, publicRouteToken, nextUserId]);
+
   if (!user) {
     if (publicRoute?.kind === 'invite') {
       return (
-        <InviteActivationScreen
-          token={publicRoute.token}
-          onBackToSignIn={handleBackToSignIn}
-          onActivated={handleInviteActivated}
-        />
+        <ErrorBoundary
+          key={`invite:${publicRoute.token}`}
+          fullScreen
+          title="Unable to load account activation."
+          description="This screen could not be loaded. Click Try again to retry."
+          onReset={() => {
+            InviteActivationScreen.reset();
+          }}
+        >
+          <Suspense fallback={<ScreenLoadingFallback />}>
+            <InviteActivationScreen
+              token={publicRoute.token}
+              onBackToSignIn={handleBackToSignIn}
+              onActivated={handleInviteActivated}
+            />
+          </Suspense>
+        </ErrorBoundary>
       );
     }
     if (publicRoute?.kind === 'password-reset') {
-      return <PasswordResetScreen token={publicRoute.token} onBackToSignIn={handleBackToSignIn} />;
+      return (
+        <ErrorBoundary
+          key={`password-reset:${publicRoute.token}`}
+          fullScreen
+          title="Unable to load password reset."
+          description="This screen could not be loaded. Click Try again to retry."
+          onReset={() => {
+            PasswordResetScreen.reset();
+          }}
+        >
+          <Suspense fallback={<ScreenLoadingFallback />}>
+            <PasswordResetScreen token={publicRoute.token} onBackToSignIn={handleBackToSignIn} />
+          </Suspense>
+        </ErrorBoundary>
+      );
     }
     return (
       <LoginScreen
         preservedScreen={sessionEndKind === 'involuntary' ? (expiredSession?.screen ?? null) : null}
+        focusHeadingOnMount={focusSignInHeading}
       />
     );
   }

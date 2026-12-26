@@ -983,3 +983,64 @@ describe('permission-aware landing and zero-403 catalog gating', () => {
     unmount();
   });
 });
+
+describe('public auth route focus and announcements', () => {
+  it('leaves initial sign-in page focus untouched while focusing LoginScreen heading and announcing return from public auth routes', async () => {
+    const user = userEvent.setup();
+
+    // 1. Initial page load on / does not programmatically move focus to the heading.
+    window.history.replaceState(null, '', '/');
+    const initialRender = render(<App />);
+    const initialHeading = screen.getByRole('heading', { name: /sign in to unbak/i, level: 1 });
+    expect(initialHeading).not.toHaveFocus();
+    initialRender.unmount();
+
+    // 2. Returning to sign in from InviteActivationScreen announces the route change and focuses LoginScreen h1.
+    window.history.replaceState(null, '', '/invite/unbak_inv_nonexistent_token');
+    const inviteRender = render(<App />);
+    await screen.findByRole('heading', { name: /invitation link is no longer valid/i });
+
+    await user.click(screen.getByRole('button', { name: /return to sign in/i }));
+
+    const loginHeadingFromInvite = await screen.findByRole('heading', {
+      name: /sign in to unbak/i,
+      level: 1,
+    });
+    expect(window.location.pathname).toBe('/');
+    await waitFor(() => {
+      expect(loginHeadingFromInvite).toHaveFocus();
+    });
+    expect(screen.getByTestId('live-announcer')).toHaveTextContent(/navigated to sign in/i);
+    inviteRender.unmount();
+
+    // 3. Returning to sign in from PasswordResetScreen completion announces the route change and focuses LoginScreen h1.
+    window.history.replaceState(null, '', '/reset-password/unbak_rst_seed_casey_demo');
+    const resetRender = render(<App />);
+    expect(
+      await screen.findByRole('form', { name: /confirm password reset/i }),
+    ).toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /update password/i })).toBeEnabled();
+    });
+
+    await user.click(screen.getByLabelText(/^new password$/i));
+    await user.paste('CaseyResetPass!2026');
+    await user.click(screen.getByLabelText(/^confirm password$/i));
+    await user.paste('CaseyResetPass!2026');
+    await user.click(screen.getByRole('button', { name: /update password/i }));
+
+    await screen.findByRole('heading', { name: /password updated/i });
+    await user.click(screen.getByRole('button', { name: /sign in with new password/i }));
+
+    const loginHeadingFromReset = await screen.findByRole('heading', {
+      name: /sign in to unbak/i,
+      level: 1,
+    });
+    expect(window.location.pathname).toBe('/');
+    await waitFor(() => {
+      expect(loginHeadingFromReset).toHaveFocus();
+    });
+    expect(screen.getByTestId('live-announcer')).toHaveTextContent(/navigated to sign in/i);
+    resetRender.unmount();
+  });
+});

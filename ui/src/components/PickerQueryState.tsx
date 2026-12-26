@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react';
+import { useCallback, useId, useRef, type ReactNode, type RefObject } from 'react';
 import { Loader2 } from 'lucide-react';
 import { Select, type SelectProps } from './FormControls';
 import { LoadingStatus } from './LiveStatusRegion';
@@ -24,6 +24,8 @@ export interface PickerQueryStateProps extends PickerQueryStatus {
   errorTitle?: string;
   /** Fallback detail message when `error` has no readable message. */
   errorFallback?: string;
+  /** Optional DOM `id` applied to the compact `QueryErrorBanner` for `aria-describedby` wiring. */
+  errorId?: string;
   /** Empty-state view rendered only when `!isLoading && !error && isEmpty`. */
   emptyContent?: ReactNode;
   /** Optional fallback control rendered above the compact error banner when the lookup fails. */
@@ -36,6 +38,8 @@ export interface PickerQueryStateProps extends PickerQueryStatus {
   errorTestId?: string;
   /** Optional `data-testid` applied to the `LoadingStatus` container. */
   loadingTestId?: string;
+  /** Optional element to focus when recovery unmounts the compact error banner after Retry. */
+  returnFocusRef?: RefObject<HTMLElement | null>;
   /** Ready picker control rendered only when `!isLoading && !error && !(isEmpty && emptyContent)`. */
   children: ReactNode;
 }
@@ -46,7 +50,7 @@ export interface PickerQueryStateProps extends PickerQueryStatus {
  *
  * Enforces mutually exclusive state rendering in strict order:
  * 1. Loading (`role="status"` via `LoadingStatus`)
- * 2. Error (`role="alert"` with Retry via compact `QueryErrorBanner`, plus optional `fallbackContent`)
+ * 2. Error (`role="alert"` with optional Retry via compact `QueryErrorBanner`, plus optional `fallbackContent`)
  * 3. Empty (`emptyContent`, only when `!isLoading && !error && isEmpty`)
  * 4. Ready picker control (`children`)
  */
@@ -59,12 +63,14 @@ export function PickerQueryState({
   loadingLabel = 'Loading…',
   errorTitle,
   errorFallback,
+  errorId,
   emptyContent,
   fallbackContent,
   className,
   loadingClassName,
   errorTestId,
   loadingTestId,
+  returnFocusRef,
   children,
 }: PickerQueryStateProps) {
   if (isLoading) {
@@ -84,13 +90,15 @@ export function PickerQueryState({
   if (error) {
     const banner = (
       <QueryErrorBanner
+        id={errorId}
         compact
         error={error}
         title={errorTitle}
         fallback={errorFallback}
-        onRetry={onRetry ?? (() => {})}
+        onRetry={onRetry}
         isRetrying={isFetching}
         testId={errorTestId}
+        returnFocusRef={returnFocusRef}
       />
     );
 
@@ -140,8 +148,14 @@ export interface QueryBackedSelectProps extends SelectProps, PickerQueryStatus {
   loadingTestId?: string;
 }
 
+const NOOP = () => {};
+
 /**
  * Convenience wrapper combining `PickerQueryState` with the shared `Select` form control.
+ *
+ * Keeps a labeled native `<Select>` mounted during loading and empty-value error states so
+ * external `<label htmlFor>` associations remain valid (WCAG 2.2 SC 1.3.1), and restores
+ * keyboard focus directly to the recovered `<Select>` after Retry (WCAG 2.2 SC 2.4.3).
  */
 export function QueryBackedSelect({
   isLoading,
@@ -159,26 +173,118 @@ export function QueryBackedSelect({
   errorTestId,
   loadingTestId,
   children,
-  ...selectProps
+  ref: externalRef,
+  className,
+  disabled,
+  value,
+  defaultValue,
+  onChange,
+  'aria-busy': ariaBusy,
+  'aria-describedby': ariaDescribedBy,
+  ...placeholderSelectProps
 }: QueryBackedSelectProps) {
+  const internalSelectRef = useRef<HTMLSelectElement | null>(null);
+  const generatedId = useId();
+  const resolvedLoadingLabel = loadingLabel ?? 'Loading…';
+
+  const setSelectRef = useCallback(
+    (node: HTMLSelectElement | null) => {
+      internalSelectRef.current = node;
+      if (typeof externalRef === 'function') {
+        const cleanup = externalRef(node);
+        if (typeof cleanup === 'function') {
+          return () => {
+            internalSelectRef.current = null;
+            cleanup();
+          };
+        }
+        return undefined;
+      }
+      if (externalRef) {
+        externalRef.current = node;
+      }
+      return undefined;
+    },
+    [externalRef],
+  );
+
+  const isErrorWithFallback = !isLoading && Boolean(error) && fallbackContent !== undefined;
+  const isEmptyWithContent = !isLoading && !error && Boolean(isEmpty) && emptyContent !== undefined;
+
+  if (isErrorWithFallback || isEmptyWithContent) {
+    return (
+      <PickerQueryState
+        isLoading={false}
+        error={error}
+        isFetching={isFetching}
+        onRetry={onRetry}
+        isEmpty={isEmpty}
+        loadingLabel={resolvedLoadingLabel}
+        errorTitle={errorTitle}
+        errorFallback={errorFallback}
+        emptyContent={emptyContent}
+        fallbackContent={fallbackContent}
+        className={stateClassName}
+        loadingClassName={loadingClassName}
+        errorTestId={errorTestId}
+        loadingTestId={loadingTestId}
+        returnFocusRef={internalSelectRef}
+      >
+        {null}
+      </PickerQueryState>
+    );
+  }
+
+  const isDisabledError = !isLoading && Boolean(error);
+  const errorBannerId = isDisabledError ? `${generatedId}-error` : undefined;
+  const effectiveDescribedBy = isDisabledError
+    ? [ariaDescribedBy, errorBannerId].filter(Boolean).join(' ') || undefined
+    : ariaDescribedBy;
+  const isPlaceholder = Boolean(isLoading) || isDisabledError;
+  const selectClassName =
+    className && /\bw-full\b/.test(className) ? className : `w-full ${className ?? ''}`.trim();
+
   return (
-    <PickerQueryState
-      isLoading={isLoading}
-      error={error}
-      isFetching={isFetching}
-      onRetry={onRetry}
-      isEmpty={isEmpty}
-      loadingLabel={loadingLabel}
-      errorTitle={errorTitle}
-      errorFallback={errorFallback}
-      emptyContent={emptyContent}
-      fallbackContent={fallbackContent}
-      className={stateClassName}
-      loadingClassName={loadingClassName}
-      errorTestId={errorTestId}
-      loadingTestId={loadingTestId}
-    >
-      <Select {...selectProps}>{children}</Select>
-    </PickerQueryState>
+    <div className={`space-y-1.5 ${stateClassName ?? ''}`.trim()}>
+      <Select
+        {...placeholderSelectProps}
+        ref={setSelectRef}
+        disabled={isPlaceholder ? true : disabled}
+        aria-busy={isLoading ? 'true' : ariaBusy}
+        aria-describedby={effectiveDescribedBy}
+        value={isPlaceholder ? (value !== undefined ? '' : undefined) : value}
+        defaultValue={
+          isPlaceholder ? (value === undefined ? defaultValue : undefined) : defaultValue
+        }
+        onChange={isPlaceholder ? (value !== undefined ? (onChange ?? NOOP) : undefined) : onChange}
+        className={selectClassName}
+      >
+        {isLoading ? (
+          <option value="">{resolvedLoadingLabel}</option>
+        ) : isDisabledError ? (
+          <option value="">Unavailable</option>
+        ) : (
+          children
+        )}
+      </Select>
+      {(isLoading || isDisabledError) && (
+        <PickerQueryState
+          isLoading={isLoading}
+          error={error}
+          isFetching={isFetching}
+          onRetry={onRetry}
+          loadingLabel={resolvedLoadingLabel}
+          errorTitle={errorTitle}
+          errorFallback={errorFallback}
+          errorId={errorBannerId}
+          loadingClassName={loadingClassName}
+          errorTestId={errorTestId}
+          loadingTestId={loadingTestId}
+          returnFocusRef={internalSelectRef}
+        >
+          {null}
+        </PickerQueryState>
+      )}
+    </div>
   );
 }

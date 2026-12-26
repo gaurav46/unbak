@@ -4761,4 +4761,170 @@ describe('TransformPresetDrawer', () => {
     expect(keySelect.tagName).toBe('SELECT');
     expect(keySelect).toHaveValue('patient-token-key');
   });
+
+  it('seeds custom_categorical values when switching JSON path rule and regex capture group actions', async () => {
+    const user = userEvent.setup();
+
+    const jsonDrawer = renderStatefulDrawer({
+      initialColumnRule: {
+        column: 'profile_json',
+        action: 'json_mask',
+        classification: 'phi.quasi',
+        transform_params: {
+          path_rules: [
+            {
+              path: '$.customer.tier',
+              action: 'redact',
+              transform_params: { mask_char: '*', keep_last: 4 },
+            },
+          ],
+          on_parse_error: 'null',
+        },
+      },
+    });
+    const jsonDialog = screen.getByRole('dialog');
+    const rule0Card = within(jsonDialog).getByTestId('path-rule-0');
+    const pathActionSelect = within(rule0Card).getByLabelText<HTMLSelectElement>(/leaf action/i);
+    await user.selectOptions(pathActionSelect, 'custom_categorical');
+
+    const lastJsonPatch = jsonDrawer.onUpdateSpy.mock.calls.at(-1)?.[0] as
+      Partial<PolicyColumnRule> | undefined;
+    expect(lastJsonPatch?.transform_params?.path_rules?.[0]).toMatchObject({
+      path: '$.customer.tier',
+      action: 'custom_categorical',
+      transform_params: {
+        values: [
+          { value: 'Gold', weight: 60 },
+          { value: 'Silver', weight: 30 },
+          { value: 'Bronze', weight: 10 },
+        ],
+      },
+    });
+    jsonDrawer.unmount();
+
+    const regexDrawer = renderStatefulDrawer({
+      initialColumnRule: {
+        column: 'order_note',
+        action: 'regex_mask',
+        classification: 'phi.quasi',
+        transform_params: {
+          regex_rules: [
+            {
+              pattern: 'Tier:([A-Za-z]+)',
+              groups: [
+                {
+                  action: 'redact',
+                  transform_params: { mask_char: '*', keep_last: 0 },
+                },
+              ],
+            },
+          ],
+          replace_all: true,
+          on_no_match: 'null',
+        },
+      },
+    });
+    const regexDialog = screen.getByRole('dialog');
+    const groupActionSelect =
+      within(regexDialog).getByLabelText<HTMLSelectElement>(/group 1 action/i);
+    await user.selectOptions(groupActionSelect, 'custom_categorical');
+
+    const lastRegexPatch = regexDrawer.onUpdateSpy.mock.calls.at(-1)?.[0] as
+      Partial<PolicyColumnRule> | undefined;
+    expect(lastRegexPatch?.transform_params?.regex_rules?.[0]?.groups?.[0]).toMatchObject({
+      action: 'custom_categorical',
+      transform_params: {
+        values: [
+          { value: 'Gold', weight: 60 },
+          { value: 'Silver', weight: 30 },
+          { value: 'Bronze', weight: 10 },
+        ],
+      },
+    });
+  });
+
+  it('shows empty-state recovery for missing custom_categorical values and inline errors for invalid category, categorical, and noise inputs', async () => {
+    const user = userEvent.setup();
+
+    // 1. Missing values shows empty-state warning + one-click recovery (no phantom rows).
+    const emptyDrawer = renderStatefulDrawer({
+      initialColumnRule: {
+        column: 'tier',
+        action: 'custom_categorical',
+        classification: 'public',
+        transform_params: null,
+      },
+    });
+    const emptyDialog = screen.getByRole('dialog');
+    expect(within(emptyDialog).queryByLabelText('Category value 1')).not.toBeInTheDocument();
+    expect(within(emptyDialog).getByRole('alert')).toHaveTextContent(
+      /at least one category value is required/i,
+    );
+
+    await user.click(within(emptyDialog).getByRole('button', { name: /load default categories/i }));
+    expect(within(emptyDialog).getByLabelText('Category value 1')).toHaveValue('Gold');
+    expect(within(emptyDialog).getByLabelText('Category value 2')).toHaveValue('Silver');
+    expect(within(emptyDialog).getByLabelText('Category value 3')).toHaveValue('Bronze');
+
+    // 2. Adding a row flags empty value and preserves invalid weight 0 with inline alert.
+    await user.click(within(emptyDialog).getByRole('button', { name: /\+ add value/i }));
+    const value4 = within(emptyDialog).getByLabelText('Category value 4');
+    const weight4 = within(emptyDialog).getByLabelText('Category weight 4');
+    expect(value4).toHaveAttribute('aria-invalid', 'true');
+    expect(within(emptyDialog).getByRole('alert')).toHaveTextContent(/category value is required/i);
+
+    fireEvent.change(weight4, { target: { value: '0' } });
+    fireEvent.blur(weight4);
+    expect(weight4).toHaveValue(0);
+    expect(weight4).toHaveAttribute('aria-invalid', 'true');
+    expect(within(emptyDialog).getByRole('alert')).toHaveTextContent(
+      /category value is required\. weight must be at least 1\./i,
+    );
+    emptyDrawer.unmount();
+
+    // 3. Categorical max_categories out of bounds keeps raw text and renders inline alert.
+    const catDrawer = renderStatefulDrawer({
+      initialColumnRule: {
+        column: 'status',
+        action: 'categorical',
+        classification: 'public',
+        transform_params: { max_categories: 100 },
+      },
+    });
+    const catDialog = screen.getByRole('dialog');
+    const maxCatInput = within(catDialog).getByLabelText(/max distinct categories/i);
+    fireEvent.change(maxCatInput, { target: { value: '0' } });
+    fireEvent.blur(maxCatInput);
+    expect(maxCatInput).toHaveValue(0);
+    expect(maxCatInput).toHaveAttribute('aria-invalid', 'true');
+    expect(within(catDialog).getByRole('alert')).toHaveTextContent(/1 and 100000/i);
+
+    fireEvent.change(maxCatInput, { target: { value: '100001' } });
+    expect(maxCatInput).toHaveValue(100001);
+    expect(maxCatInput).toHaveAttribute('aria-invalid', 'true');
+    catDrawer.unmount();
+
+    // 4. Noise scale <= 0 keeps raw text on blur and renders inline alert.
+    renderStatefulDrawer({
+      initialColumnRule: {
+        column: 'amount',
+        action: 'noise',
+        classification: 'public',
+        transform_params: { noise_mode: 'additive', scale: 5, preserve_nulls: true },
+      },
+    });
+    const noiseDialog = screen.getByRole('dialog');
+    const scaleInput = within(noiseDialog).getByLabelText(/^scale$/i);
+    fireEvent.change(scaleInput, { target: { value: '0' } });
+    fireEvent.blur(scaleInput);
+    expect(scaleInput).toHaveValue(0);
+    expect(scaleInput).toHaveAttribute('aria-invalid', 'true');
+    expect(within(noiseDialog).getByRole('alert')).toHaveTextContent(
+      /positive number greater than 0/i,
+    );
+
+    fireEvent.change(scaleInput, { target: { value: '-2' } });
+    expect(scaleInput).toHaveValue(-2);
+    expect(scaleInput).toHaveAttribute('aria-invalid', 'true');
+  });
 });
