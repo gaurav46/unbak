@@ -910,7 +910,6 @@ export function useCreatePolicy() {
 }
 
 const IMMUTABLE_POLICY_VERSION_STATES: ReadonlySet<PolicyVersionState> = new Set([
-  'approved',
   'rejected',
   'retired',
 ]);
@@ -1286,10 +1285,23 @@ export function usePolicyDecision() {
         queryKey: ['policies', 'include-archived'],
         exact: true,
       });
-      void queryClient.invalidateQueries({
-        queryKey: ['policies', variables.policyId, 'versions', variables.version],
-        exact: true,
-      });
+      if (variables.decision === 'approve') {
+        void queryClient.invalidateQueries({
+          queryKey: ['policies', variables.policyId, 'versions'],
+          predicate: (query) => {
+            if (query.queryKey.length === 4 && query.queryKey[3] === variables.version) {
+              return true;
+            }
+            const cached = query.state.data as PolicyExport | undefined;
+            return cached?.version?.state === 'approved';
+          },
+        });
+      } else {
+        void queryClient.invalidateQueries({
+          queryKey: ['policies', variables.policyId, 'versions', variables.version],
+          exact: true,
+        });
+      }
       void queryClient.invalidateQueries({
         queryKey: ['policies', variables.policyId, 'versions-list'],
       });

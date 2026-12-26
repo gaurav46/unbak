@@ -159,17 +159,25 @@ export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly Inv
       ];
       if (event.parent_id) {
         const versionKey = ['policies', event.parent_id, 'versions'] as const;
+        const isApproved = event.kind === 'policy_version_approved';
         targets.push({
           lane: 'operational',
           dedupeKey: serializeInvalidationKey(
             versionKey,
             false,
-            `policy-version:${event.resource_id}`,
+            isApproved
+              ? `policy-version-approved:${event.resource_id}`
+              : `policy-version:${event.resource_id}`,
           ),
           filter: {
             queryKey: versionKey,
-            predicate: (query) =>
-              (query.state.data as PolicyExport | undefined)?.version?.id === event.resource_id,
+            predicate: (query) => {
+              const version = (query.state.data as PolicyExport | undefined)?.version;
+              if (version?.id === event.resource_id) {
+                return true;
+              }
+              return isApproved && version?.state === 'approved';
+            },
           },
         });
         targets.push(opTarget(['policies', event.parent_id, 'versions-list']));
