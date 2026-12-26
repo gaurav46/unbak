@@ -5486,6 +5486,193 @@ describe('PolicyEditorScreen', () => {
     expect(consistentSelect).toHaveValue('');
     expect(within(drawer).queryByText(/foreign_col/i)).not.toBeInTheDocument();
   });
+
+  it('shows grid-level key loading and error banners with Retry recovery and manual key input fallback in All Columns view', async () => {
+    const user = userEvent.setup();
+    let failKeys = true;
+    let releaseFirstKeys!: () => void;
+    const firstKeysGate = new Promise<void>((resolve) => {
+      releaseFirstKeys = resolve;
+    });
+
+    server.use(
+      http.get(`${API_BASE}/keys`, async () => {
+        if (failKeys) {
+          await firstKeysGate;
+          return HttpResponse.json({ error: 'keys service unavailable' }, { status: 503 });
+        }
+        return HttpResponse.json([
+          {
+            id: 'k-patient-1',
+            name: 'patient-token-key',
+            purpose: 'tokenization',
+            version: 1,
+            algorithm: 'hmac-sha256',
+            created_at: '2026-01-01T00:00:00Z',
+          },
+        ]);
+      }),
+    );
+
+    renderAppAs('casey.admin', 'policies');
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+
+    await user.click(await screen.findByRole('button', { name: /^all columns$/i }));
+    await screen.findByTestId('policy-all-columns-grid');
+
+    // While /keys is loading: grid-level loading strip appears and no (unregistered) suffix renders.
+    expect(await screen.findByTestId('policy-column-grid-keys-loading')).toHaveTextContent(
+      'Loading tokenization keys…',
+    );
+    const mrnKeyWhileLoading = screen.getByLabelText('Key name for dbo.Patients.mrn');
+    expect(mrnKeyWhileLoading.tagName).toBe('SELECT');
+    expect(mrnKeyWhileLoading).toBeDisabled();
+    expect(mrnKeyWhileLoading).toHaveValue('patient-token-key');
+    expect(screen.queryByText(/\(unregistered\)/i)).not.toBeInTheDocument();
+
+    // Release first /keys request with 503 -> warning banner with Retry and manual TextInput fallback.
+    releaseFirstKeys();
+    const errorBanner = await screen.findByTestId('policy-column-grid-keys-error');
+    expect(errorBanner).toHaveTextContent('Could not load tokenization keys');
+    const mrnKeyOnError = screen.getByLabelText('Key name for dbo.Patients.mrn');
+    expect(mrnKeyOnError.tagName).toBe('INPUT');
+    expect(mrnKeyOnError).toBeEnabled();
+    expect(mrnKeyOnError).toHaveValue('patient-token-key');
+    expect(screen.queryByText(/\(unregistered\)/i)).not.toBeInTheDocument();
+
+    // Click Retry -> /keys succeeds, banner disappears, select renders registered key version.
+    failKeys = false;
+    await user.click(within(errorBanner).getByRole('button', { name: /retry/i }));
+    await waitFor(() => {
+      expect(screen.queryByTestId('policy-column-grid-keys-error')).not.toBeInTheDocument();
+    });
+    const mrnKeyRecovered = screen.getByLabelText('Key name for dbo.Patients.mrn');
+    expect(mrnKeyRecovered.tagName).toBe('SELECT');
+    expect(mrnKeyRecovered).toBeEnabled();
+    expect(
+      within(mrnKeyRecovered).getByRole('option', { name: 'patient-token-key (v1)' }),
+    ).toBeInTheDocument();
+  });
+
+  it('supports bulk preset selection, presets error retry, lower-env guardrails, mutual exclusion, and cross-table preset application in All Columns view', async () => {
+    const user = userEvent.setup();
+    let failPresets = true;
+    server.use(
+      http.get(`${API_BASE}/transform-presets`, () => {
+        if (failPresets) {
+          return HttpResponse.json({ error: 'presets temporarily unavailable' }, { status: 503 });
+        }
+        return HttpResponse.json([
+          {
+            id: 'preset-zip3',
+            name: 'ZIP3 Safe Harbor',
+            description: 'Generalize ZIP to 3 digits',
+            action: 'generalize',
+            key_name: null,
+            transform_params: { prefix_len: 3 },
+            built_in: true,
+            created_by: 'system',
+            created_at: '2026-01-01T00:00:00Z',
+            updated_at: '2026-01-01T00:00:00Z',
+          },
+          {
+            id: 'preset-dob-shift',
+            name: 'HIPAA Safe Harbor DOB Shift',
+            description: 'Consistent date shift',
+            action: 'date_shift',
+            key_name: 'patient-token-key',
+            transform_params: { max_days: 30 },
+            built_in: true,
+            created_by: 'system',
+            created_at: '2026-01-01T00:00:00Z',
+            updated_at: '2026-01-01T00:00:00Z',
+          },
+        ]);
+      }),
+    );
+
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+
+    await user.click(await screen.findByRole('button', { name: /^all columns$/i }));
+    const grid = await screen.findByTestId('policy-all-columns-grid');
+    const bulkBar = screen.getByRole('region', { name: /bulk column actions/i });
+
+    // Presets query error surfaces Retry inside AllColumnsRuleEditor's BulkColumnActionBar.
+    expect(await within(bulkBar).findByText('Could not load presets')).toBeInTheDocument();
+    failPresets = false;
+    await user.click(within(bulkBar).getByRole('button', { name: /retry/i }));
+    const bulkPresetSelect = await within(bulkBar).findByLabelText(
+      /apply preset to selected columns/i,
+    );
+
+    // Filter to patient_id across included tables (dbo.Patients and dbo.Encounters) and select both.
+    await user.type(screen.getByLabelText(/^filter columns$/i), 'patient_id');
+    await user.click(screen.getByLabelText(/included tables only/i));
+    await user.click(within(grid).getByRole('checkbox', { name: /select all visible columns/i }));
+    expect(within(bulkBar).getByText('2 selected')).toBeInTheDocument();
+
+    const bulkClassificationSelect = within(bulkBar).getByLabelText(/bulk classification/i);
+    const bulkActionSelect = within(bulkBar).getByLabelText(/bulk action/i);
+    const applyButton = within(bulkBar).getByRole('button', { name: /^apply$/i });
+
+    // Switch bulk classification to public -> ZIP3 Safe Harbor is enabled and selectable.
+    await user.selectOptions(bulkClassificationSelect, 'public');
+    const zip3Option = within(bulkPresetSelect).getByRole('option', { name: 'ZIP3 Safe Harbor' });
+    expect(zip3Option).toBeEnabled();
+    await user.selectOptions(bulkPresetSelect, (zip3Option as HTMLOptionElement).value);
+    expect(applyButton).toBeEnabled();
+
+    // Switch bulk classification to phi.direct -> active generalize preset becomes invalid:
+    // preset select is aria-invalid, alert renders, and Apply is disabled.
+    await user.selectOptions(bulkClassificationSelect, 'phi.direct');
+    expect(bulkPresetSelect).toHaveAttribute('aria-invalid', 'true');
+    expect(applyButton).toBeDisabled();
+    expect(within(bulkBar).getByRole('alert')).toHaveTextContent(
+      /blocked in lower-env: `generalize` is not allowed for phi\.direct/i,
+    );
+    expect(
+      within(bulkPresetSelect).getByRole('option', {
+        name: 'ZIP3 Safe Harbor (Blocked in lower-env)',
+      }),
+    ).toBeDisabled();
+
+    // Selecting an explicit bulk action clears bulkPresetId (and vice versa).
+    await user.selectOptions(bulkActionSelect, 'redact');
+    expect(bulkPresetSelect).toHaveValue('__unchanged__');
+    expect(bulkActionSelect).toHaveValue('redact');
+
+    // Reset classification to Keep classification and pick a valid lower-env preset.
+    await user.selectOptions(bulkClassificationSelect, '__unchanged__');
+    const dobShiftOption = within(bulkPresetSelect).getByRole('option', {
+      name: 'HIPAA Safe Harbor DOB Shift',
+    });
+    await user.selectOptions(bulkPresetSelect, (dobShiftOption as HTMLOptionElement).value);
+    expect(bulkActionSelect).toHaveValue('__unchanged__');
+    expect(applyButton).toBeEnabled();
+
+    // Apply across both tables and verify both columns updated + multi-table undo banner announces preset name.
+    await user.click(applyButton);
+    expect(within(grid).getByLabelText('Action for dbo.Patients.patient_id')).toHaveValue(
+      'date_shift',
+    );
+    expect(within(grid).getByLabelText('Action for dbo.Encounters.patient_id')).toHaveValue(
+      'date_shift',
+    );
+    expect(
+      within(grid).getByRole('button', {
+        name: /configure parameters for dbo\.Patients\.patient_id/i,
+      }),
+    ).toHaveTextContent(/patient-token-key.*±30d/i);
+    expect(
+      within(grid).getByRole('button', {
+        name: /configure parameters for dbo\.Encounters\.patient_id/i,
+      }),
+    ).toHaveTextContent(/patient-token-key.*±30d/i);
+    expect(screen.getByTestId('policy-undo-banner')).toHaveTextContent(
+      /applied preset "HIPAA Safe Harbor DOB Shift" to 2 columns across 2 tables/i,
+    );
+  });
 });
 
 describe('BulkColumnActionBar', () => {

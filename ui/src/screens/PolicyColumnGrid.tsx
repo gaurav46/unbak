@@ -10,7 +10,7 @@ import {
 } from 'react';
 import { createPortal } from 'react-dom';
 import { useVirtualizer, type Rect } from '@tanstack/react-virtual';
-import { KeyRound, Lock, MessageSquare, MessageSquareText, Search } from 'lucide-react';
+import { KeyRound, Loader2, Lock, MessageSquare, MessageSquareText, Search } from 'lucide-react';
 import type {
   ClassificationLabel,
   ColumnAction,
@@ -22,6 +22,9 @@ import type {
 } from '../api/types';
 import { ActionGuardrailField } from '../components/ActionGuardrailField';
 import { Checkbox, Select, TextArea, TextInput } from '../components/FormControls';
+import { LoadingStatus } from '../components/LiveStatusRegion';
+import type { PickerQueryStatus } from '../components/PickerQueryState';
+import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import { SchemaDriftInlineBadge } from '../components/SchemaChangesPanel';
 import { ScrollableRegion } from '../components/ScrollableRegion';
 import { SimilarColumnsPopover } from '../components/SimilarColumnsPopover';
@@ -227,7 +230,11 @@ interface PolicyColumnGridProps {
   canPreview: boolean;
   presetsById: ReadonlyMap<string, TransformPresetRecord>;
   tableColumn?: { onSelectTable: (tableKey: string) => void };
-  keyNameColumn?: { canReadKeys: boolean; tokenizationKeys: readonly SecretRef[] };
+  keyNameColumn?: {
+    canReadKeys: boolean;
+    tokenizationKeys: readonly SecretRef[];
+    keysQueryStatus?: PickerQueryStatus;
+  };
   onToggleSelectRow: (rowKey: string) => void;
   onSetColumn: (tableKey: string, columnName: string, next: PolicyColumnRule | null) => void;
   onPatchColumn: (tableKey: string, columnName: string, patch: Partial<PolicyColumnRule>) => void;
@@ -614,497 +621,550 @@ export function PolicyColumnGrid({
   const previewColIndex = parametersColIndex + 1;
   const colCount = canPreview ? previewColIndex : parametersColIndex;
 
-  return (
-    <ScrollableRegion
-      ref={scrollContainerRef}
-      axis="both"
-      data-testid={scrollContainerTestId}
-      ariaLabel={scrollContainerAriaLabel}
-      className={scrollContainerClassName}
-    >
-      <div
-        role="table"
-        aria-labelledby={tableAriaLabelledBy}
-        aria-rowcount={rowCount > 0 ? rowCount + 1 : 2}
-        aria-colcount={colCount}
-        className={`${minWidthClass} text-left text-xs`}
-      >
-        <div role="rowgroup" className="sticky top-0 z-10">
-          <div
-            role="row"
-            aria-rowindex={1}
-            className={`grid ${gridColsClass} items-center border-b border-slate-200 bg-slate-50 px-3 py-2 text-[11px] font-semibold uppercase tracking-wider text-slate-500`}
-          >
-            <div role="columnheader" aria-colindex={1}>
-              <Checkbox
-                ref={(el) => {
-                  if (el) el.indeterminate = someVisibleSelected;
-                }}
-                aria-label="Select all visible columns"
-                checked={allVisibleSelected}
-                disabled={rowCount === 0}
-                onChange={onToggleSelectAllVisible}
-              />
-            </div>
-            <div role="columnheader" aria-colindex={2}>
-              Allow
-            </div>
-            {hasTableColumn && (
-              <div role="columnheader" aria-colindex={tableColIndex}>
-                Table
-              </div>
-            )}
-            <div role="columnheader" aria-colindex={columnColIndex}>
-              Column
-            </div>
-            <div role="columnheader" aria-colindex={notesColIndex} className="text-center">
-              Notes
-            </div>
-            <div role="columnheader" aria-colindex={classificationColIndex}>
-              Classification
-            </div>
-            <div role="columnheader" aria-colindex={actionColIndex}>
-              Action
-            </div>
-            {hasKeyNameColumn && (
-              <div role="columnheader" aria-colindex={keyNameColIndex}>
-                Key name
-              </div>
-            )}
-            <div role="columnheader" aria-colindex={parametersColIndex}>
-              Parameters
-            </div>
-            {canPreview && (
-              <div role="columnheader" aria-colindex={previewColIndex} className="text-center">
-                Preview
-              </div>
-            )}
-          </div>
-        </div>
+  const keysQueryStatus = keyNameColumn?.canReadKeys ? keyNameColumn.keysQueryStatus : undefined;
+  const keysLoading = Boolean(keysQueryStatus?.isLoading);
+  const keysError = keysQueryStatus?.error;
 
-        {rowCount === 0 ? (
-          <div role="rowgroup">
-            <div role="row" aria-rowindex={2}>
-              <div
-                role="cell"
-                aria-colindex={1}
-                aria-colspan={colCount}
-                className="px-4 py-8 text-xs text-slate-500"
-              >
-                No columns match the current filter.
-              </div>
-            </div>
-          </div>
-        ) : (
-          <div role="rowgroup" style={{ height: `${totalHeight}px`, position: 'relative' }}>
-            {virtualRows.map((virtualRow) => {
-              const row = getRow(virtualRow.index);
-              if (!row) return null;
-              const {
-                rowKey,
-                tableKey: tKey,
-                name,
-                ariaLabelName,
-                catalogLabel,
-                rule: col,
-                drift,
-                tableIncluded,
-                tablePreserved,
-                selected,
-                isPreviewing,
-                isConfiguring,
-                allowDisabledTitle,
-                similarity,
-              } = row;
-              const isRowPreserved = Boolean(tablePreserved);
-              const rowEditable = editable && !isRowPreserved;
-              const rowParametersDisabled = parametersDisabled || isRowPreserved;
-              const preservedControlTitle = isRowPreserved
-                ? `${tKey} is in Preserve destination mode. Saved column rules are read-only until you switch table mode.`
-                : undefined;
-              const forbiddenActions = col
-                ? getLowerEnvForbiddenActions(environment, col.classification)
-                : [];
-              const forbiddenSet = new Set<ColumnAction>(forbiddenActions);
-              const isCurrentActionForbidden = Boolean(col && forbiddenSet.has(col.action));
-              const safeReplacementAction = col
-                ? getLowerEnvRecommendedSafeAction(col.classification)
-                : 'tokenize';
-              const blockedHint = formatLowerEnvBlockedHint(forbiddenActions);
-              const forbiddenReason =
-                col && isCurrentActionForbidden
-                  ? getLowerEnvForbiddenActionReason(col.action, col.classification)
-                  : null;
-              return (
-                <div
-                  key={rowKey}
-                  role="row"
-                  aria-rowindex={virtualRow.index + 2}
-                  data-index={virtualRow.index}
-                  data-lower-env-forbidden={isCurrentActionForbidden ? 'true' : undefined}
-                  style={{
-                    position: 'absolute',
-                    top: 0,
-                    left: 0,
-                    width: '100%',
-                    height: `${virtualRow.size}px`,
-                    transform: `translateY(${virtualRow.start}px)`,
-                  }}
-                  className={`grid ${gridColsClass} items-center border-b border-slate-100 px-3 ${
-                    isCurrentActionForbidden
-                      ? 'bg-rose-50/80 hover:bg-rose-50'
-                      : selected || isPreviewing || isConfiguring
-                        ? 'bg-indigo-50/70'
-                        : isRowPreserved
-                          ? 'bg-slate-50/70 hover:bg-slate-100/70'
-                          : 'hover:bg-slate-50/90'
-                  }`}
-                >
-                  <div role="cell" aria-colindex={1}>
-                    <Checkbox
-                      aria-label={`Select column ${ariaLabelName}`}
-                      checked={selected}
-                      onChange={() => onToggleSelectRow(rowKey)}
-                    />
-                  </div>
-                  <div role="cell" aria-colindex={2}>
-                    <Checkbox
-                      aria-label={`Allow column ${ariaLabelName}`}
-                      checked={Boolean(col)}
-                      disabled={!rowEditable || !tableIncluded}
-                      title={allowDisabledTitle ?? preservedControlTitle}
-                      onChange={(e) => {
-                        const label = asLabel(catalogLabel);
-                        onSetColumn(
-                          tKey,
-                          name,
-                          e.target.checked
-                            ? {
-                                column: name,
-                                action: defaultColumnAction(label, environment),
-                                classification: label,
-                              }
-                            : null,
-                        );
-                      }}
-                    />
-                  </div>
-                  {tableColumn && (
-                    <div
-                      role="cell"
-                      aria-colindex={tableColIndex}
-                      className="pr-2 min-w-0 flex items-center gap-1"
-                    >
-                      <button
-                        type="button"
-                        onClick={() => tableColumn.onSelectTable(tKey)}
-                        title={`Open ${tKey} table rules`}
-                        className={`truncate font-mono text-[11px] font-medium hover:underline cursor-pointer ${
-                          isRowPreserved ? 'text-slate-600' : 'text-indigo-800'
-                        }`}
-                      >
-                        {tKey}
-                      </button>
-                      {isRowPreserved && (
-                        <span
-                          title={preservedControlTitle}
-                          className="inline-flex shrink-0 items-center gap-0.5 rounded-full border border-sky-200 bg-sky-100 px-1.5 py-0.5 text-[10px] font-semibold text-sky-900"
-                        >
-                          <Lock className="h-2.5 w-2.5" aria-hidden="true" />
-                          Preserved
-                        </span>
-                      )}
-                      {!tableIncluded && (
-                        <span className="shrink-0 rounded bg-slate-100 px-1 py-0.5 text-[10px] font-medium text-slate-600">
-                          excl
-                        </span>
-                      )}
-                    </div>
-                  )}
-                  <div
-                    role="cell"
-                    aria-colindex={columnColIndex}
-                    className={`pr-2 min-w-0 flex items-center gap-1.5 ${
-                      isPreviewing || isConfiguring
-                        ? 'font-semibold text-indigo-900'
-                        : isRowPreserved
-                          ? 'text-slate-600'
-                          : ''
-                    }`}
-                  >
-                    <span className="font-mono truncate" title={name}>
-                      {name}
-                    </span>
-                    {similarity && similarity.similarColumns.length > 0 ? (
-                      <SimilarColumnsPopover
-                        similarity={similarity}
-                        ariaLabelName={ariaLabelName}
-                        onFilterSimilarColumns={onFilterSimilarColumns}
-                        scrollContainerRef={scrollContainerRef}
-                      />
-                    ) : null}
-                    {drift ? <SchemaDriftInlineBadge change={drift} /> : null}
-                  </div>
-                  <div
-                    role="cell"
-                    aria-colindex={notesColIndex}
-                    className="flex justify-center pr-1"
-                  >
-                    {col ? (
-                      (() => {
-                        const trimmedComment = col.comment?.trim() ?? '';
-                        const hasComment = trimmedComment.length > 0;
-                        const isCommentOpen = activeCommentTarget?.rowKey === rowKey;
-                        const buttonLabel = rowEditable
-                          ? hasComment
-                            ? `Edit comment for ${ariaLabelName}`
-                            : `Add comment for ${ariaLabelName}`
-                          : hasComment
-                            ? `View comment for ${ariaLabelName}`
-                            : `No comment for ${ariaLabelName}`;
-                        return (
-                          <button
-                            type="button"
-                            aria-label={buttonLabel}
-                            aria-expanded={isCommentOpen}
-                            title={
-                              hasComment
-                                ? trimmedComment
-                                : rowEditable
-                                  ? `Add comment for ${ariaLabelName}`
-                                  : (preservedControlTitle ?? 'Policy version is read-only.')
-                            }
-                            onClick={(e) => {
-                              if (isCommentOpen) {
-                                setActiveCommentTarget(null);
-                              } else {
-                                setActiveCommentTarget({
-                                  rowKey,
-                                  tableKey: tKey,
-                                  columnName: name,
-                                  triggerEl: e.currentTarget,
-                                  initialComment: trimmedComment,
-                                  editable: rowEditable,
-                                  readOnlyReason: preservedControlTitle,
-                                });
-                              }
-                            }}
-                            className={`inline-flex h-7 w-7 items-center justify-center rounded-md transition-colors ${
-                              hasComment
-                                ? 'bg-indigo-100 text-indigo-800 ring-1 ring-indigo-300 hover:bg-indigo-200/70'
-                                : 'text-slate-500 hover:bg-slate-100 hover:text-slate-700'
-                            } ${isCommentOpen ? 'ring-2 ring-indigo-500' : ''}`}
-                          >
-                            {hasComment ? (
-                              <MessageSquareText className="h-3.5 w-3.5" aria-hidden="true" />
-                            ) : (
-                              <MessageSquare className="h-3.5 w-3.5" aria-hidden="true" />
-                            )}
-                          </button>
-                        );
-                      })()
-                    ) : (
-                      <span className="text-slate-400" aria-hidden="true">
-                        —
-                      </span>
-                    )}
-                  </div>
-                  <div role="cell" aria-colindex={classificationColIndex} className="pr-2 min-w-0">
-                    {col ? (
-                      <Select
-                        aria-label={`Classification for ${ariaLabelName}`}
-                        disabled={!rowEditable}
-                        title={preservedControlTitle}
-                        value={col.classification ?? ''}
-                        onChange={(e) =>
-                          onPatchColumn(tKey, name, { classification: asLabel(e.target.value) })
-                        }
-                        className="w-full rounded-md px-2 py-1 text-xs"
-                      >
-                        <option value="">Unclassified</option>
-                        {POLICY_CLASSIFICATION_LABELS.map((l) => (
-                          <option key={l} value={l}>
-                            {formatClassificationLabel(l)}
-                          </option>
-                        ))}
-                      </Select>
-                    ) : (
-                      <ClassificationBadge label={catalogLabel} />
-                    )}
-                  </div>
-                  <div role="cell" aria-colindex={actionColIndex} className="pr-2 min-w-0">
-                    {col ? (
-                      <ActionGuardrailField
-                        ariaLabel={`Action for ${ariaLabelName}`}
-                        value={col.action}
-                        actions={POLICY_COLUMN_ACTIONS}
-                        forbiddenSet={forbiddenSet}
-                        isCurrentActionForbidden={isCurrentActionForbidden}
-                        disabled={!rowEditable}
-                        title={preservedControlTitle}
-                        onChange={(nextValue) => {
-                          const nextAction = nextValue as ColumnAction;
-                          onPatchColumn(
-                            tKey,
-                            name,
-                            applyRuleActionChange(col, nextAction, {
-                              environment,
-                              classification: col.classification,
-                            }),
-                          );
-                        }}
-                        safeReplacementAction={safeReplacementAction}
-                        showQuickFix={rowEditable}
-                        onApplySafeReplacement={(safeAction) =>
-                          onPatchColumn(
-                            tKey,
-                            name,
-                            applyRuleActionChange(col, safeAction, {
-                              environment,
-                              classification: col.classification,
-                            }),
-                          )
-                        }
-                        forbiddenReason={forbiddenReason}
-                        blockedHint={blockedHint}
-                        truncateNotice
-                        containerClassName="flex flex-col gap-1"
-                        controlRowClassName="flex items-center gap-1.5 min-w-0"
-                        selectClassName="min-w-0 flex-1 rounded-md px-2 py-1 text-xs"
-                        quickFixButtonClassName="px-2 py-1 text-[11px]"
-                      />
-                    ) : (
-                      <span className="text-slate-500">
-                        {tableIncluded ? 'denied' : 'table excluded'}
-                      </span>
-                    )}
-                  </div>
-                  {keyNameColumn && (
-                    <div role="cell" aria-colindex={keyNameColIndex} className="pr-2 min-w-0">
-                      {col && actionSupportsKeyName(col.action, col.transform_params) ? (
-                        keyNameColumn.canReadKeys ? (
-                          <Select
-                            aria-label={`Key name for ${ariaLabelName}`}
-                            disabled={!rowEditable}
-                            title={preservedControlTitle}
-                            value={col.key_name ?? ''}
-                            onChange={(e) =>
-                              onPatchColumn(tKey, name, {
-                                key_name: e.target.value || null,
-                              })
-                            }
-                            className="w-full min-w-[7.5rem] rounded-md px-2 py-1 font-mono text-xs"
-                          >
-                            <option value="">Select key…</option>
-                            {col.key_name &&
-                              !keyNameColumn.tokenizationKeys.some(
-                                (k) => k.name === col.key_name,
-                              ) && (
-                                <option value={col.key_name}>{col.key_name} (unregistered)</option>
-                              )}
-                            {keyNameColumn.tokenizationKeys.map((k) => (
-                              <option key={k.id} value={k.name}>
-                                {k.name} (v{k.version})
-                              </option>
-                            ))}
-                          </Select>
-                        ) : (
-                          <TextInput
-                            aria-label={`Key name for ${ariaLabelName}`}
-                            disabled={!rowEditable}
-                            title={preservedControlTitle}
-                            value={col.key_name ?? ''}
-                            onChange={(e) =>
-                              onPatchColumn(tKey, name, {
-                                key_name: e.target.value || null,
-                              })
-                            }
-                            placeholder="patient-token-key"
-                            className="w-full min-w-[7.5rem] rounded-md px-2 py-1 font-mono text-xs"
-                          />
-                        )
-                      ) : (
-                        <span className="text-slate-400" aria-hidden="true">
-                          —
-                        </span>
-                      )}
-                    </div>
-                  )}
-                  <div role="cell" aria-colindex={parametersColIndex} className="pr-2 min-w-0">
-                    {col ? (
-                      (() => {
-                        const paramsSummary = summarizeColumnParams(col, presetsById);
-                        return (
-                          <button
-                            type="button"
-                            aria-label={`Configure parameters for ${ariaLabelName}: ${paramsSummary}`}
-                            aria-pressed={isConfiguring}
-                            disabled={rowParametersDisabled}
-                            title={isRowPreserved ? preservedControlTitle : paramsSummary}
-                            onClick={(e) => onConfigureColumn?.(tKey, name, e.currentTarget)}
-                            className={`inline-flex max-w-full items-center truncate rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${
-                              isConfiguring
-                                ? 'border-primary bg-indigo-100 text-indigo-950'
-                                : 'border-outline bg-slate-100 text-slate-700 hover:border-primary hover:bg-indigo-50 hover:text-indigo-900'
-                            }`}
-                          >
-                            <span className="truncate">{paramsSummary}</span>
-                          </button>
-                        );
-                      })()
-                    ) : (
-                      <span className="text-slate-500" aria-hidden="true">
-                        —
-                      </span>
-                    )}
-                  </div>
-                  {canPreview && (
-                    <div
-                      role="cell"
-                      aria-colindex={previewColIndex}
-                      className="flex justify-center"
-                    >
-                      {col ? (
-                        <button
-                          type="button"
-                          aria-label={`Preview ${ariaLabelName}`}
-                          aria-pressed={isPreviewing}
-                          title={
-                            isPreviewing
-                              ? `Previewing ${ariaLabelName}`
-                              : `Preview ${ariaLabelName}`
-                          }
-                          onClick={() => onPreviewColumn?.(tKey, name)}
-                          className={`inline-flex items-center justify-center rounded-md p-1.5 transition-colors ${
-                            isPreviewing
-                              ? 'bg-indigo-100 text-indigo-800 ring-1 ring-indigo-300'
-                              : 'text-slate-500 hover:bg-indigo-50 hover:text-indigo-700'
-                          }`}
-                        >
-                          <Search className="h-3.5 w-3.5" aria-hidden="true" />
-                        </button>
-                      ) : (
-                        <span className="text-slate-400" aria-hidden="true">
-                          —
-                        </span>
-                      )}
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </div>
-      {activeCommentTarget && (
-        <ColumnCommentPopover
-          key={activeCommentTarget.rowKey}
-          target={activeCommentTarget}
-          scrollContainerRef={scrollContainerRef}
-          onSave={handleSaveComment}
-          onClose={closeCommentPopover}
+  return (
+    <>
+      {keysLoading && (
+        <LoadingStatus
+          testId="policy-column-grid-keys-loading"
+          className="border-b border-slate-200 bg-slate-50 px-4 py-2 text-xs text-slate-700 flex items-center gap-2"
+        >
+          <Loader2
+            className="h-3.5 w-3.5 animate-spin shrink-0 text-slate-600"
+            aria-hidden="true"
+          />
+          <span>Loading tokenization keys…</span>
+        </LoadingStatus>
+      )}
+      {!keysLoading && Boolean(keysError) && (
+        <QueryErrorBanner
+          tone="warning"
+          compact
+          error={keysError}
+          title="Could not load tokenization keys"
+          fallback="Enter key names manually or retry."
+          onRetry={keysQueryStatus?.onRetry}
+          isRetrying={Boolean(keysQueryStatus?.isFetching)}
+          returnFocusRef={scrollContainerRef}
+          testId="policy-column-grid-keys-error"
+          className="rounded-none border-x-0 border-t-0 px-4 py-2"
         />
       )}
-    </ScrollableRegion>
+      <ScrollableRegion
+        ref={scrollContainerRef}
+        axis="both"
+        data-testid={scrollContainerTestId}
+        ariaLabel={scrollContainerAriaLabel}
+        className={scrollContainerClassName}
+      >
+        <div
+          role="table"
+          aria-labelledby={tableAriaLabelledBy}
+          aria-rowcount={rowCount > 0 ? rowCount + 1 : 2}
+          aria-colcount={colCount}
+          className={`${minWidthClass} text-left text-xs`}
+        >
+          <div role="rowgroup" className="sticky top-0 z-10">
+            <div
+              role="row"
+              aria-rowindex={1}
+              className={`grid ${gridColsClass} items-center border-b border-slate-200 bg-slate-50 px-3 py-2 text-[11px] font-semibold uppercase tracking-wider text-slate-500`}
+            >
+              <div role="columnheader" aria-colindex={1}>
+                <Checkbox
+                  ref={(el) => {
+                    if (el) el.indeterminate = someVisibleSelected;
+                  }}
+                  aria-label="Select all visible columns"
+                  checked={allVisibleSelected}
+                  disabled={rowCount === 0}
+                  onChange={onToggleSelectAllVisible}
+                />
+              </div>
+              <div role="columnheader" aria-colindex={2}>
+                Allow
+              </div>
+              {hasTableColumn && (
+                <div role="columnheader" aria-colindex={tableColIndex}>
+                  Table
+                </div>
+              )}
+              <div role="columnheader" aria-colindex={columnColIndex}>
+                Column
+              </div>
+              <div role="columnheader" aria-colindex={notesColIndex} className="text-center">
+                Notes
+              </div>
+              <div role="columnheader" aria-colindex={classificationColIndex}>
+                Classification
+              </div>
+              <div role="columnheader" aria-colindex={actionColIndex}>
+                Action
+              </div>
+              {hasKeyNameColumn && (
+                <div role="columnheader" aria-colindex={keyNameColIndex}>
+                  Key name
+                </div>
+              )}
+              <div role="columnheader" aria-colindex={parametersColIndex}>
+                Parameters
+              </div>
+              {canPreview && (
+                <div role="columnheader" aria-colindex={previewColIndex} className="text-center">
+                  Preview
+                </div>
+              )}
+            </div>
+          </div>
+
+          {rowCount === 0 ? (
+            <div role="rowgroup">
+              <div role="row" aria-rowindex={2}>
+                <div
+                  role="cell"
+                  aria-colindex={1}
+                  aria-colspan={colCount}
+                  className="px-4 py-8 text-xs text-slate-500"
+                >
+                  No columns match the current filter.
+                </div>
+              </div>
+            </div>
+          ) : (
+            <div role="rowgroup" style={{ height: `${totalHeight}px`, position: 'relative' }}>
+              {virtualRows.map((virtualRow) => {
+                const row = getRow(virtualRow.index);
+                if (!row) return null;
+                const {
+                  rowKey,
+                  tableKey: tKey,
+                  name,
+                  ariaLabelName,
+                  catalogLabel,
+                  rule: col,
+                  drift,
+                  tableIncluded,
+                  tablePreserved,
+                  selected,
+                  isPreviewing,
+                  isConfiguring,
+                  allowDisabledTitle,
+                  similarity,
+                } = row;
+                const isRowPreserved = Boolean(tablePreserved);
+                const rowEditable = editable && !isRowPreserved;
+                const rowParametersDisabled = parametersDisabled || isRowPreserved;
+                const preservedControlTitle = isRowPreserved
+                  ? `${tKey} is in Preserve destination mode. Saved column rules are read-only until you switch table mode.`
+                  : undefined;
+                const forbiddenActions = col
+                  ? getLowerEnvForbiddenActions(environment, col.classification)
+                  : [];
+                const forbiddenSet = new Set<ColumnAction>(forbiddenActions);
+                const isCurrentActionForbidden = Boolean(col && forbiddenSet.has(col.action));
+                const safeReplacementAction = col
+                  ? getLowerEnvRecommendedSafeAction(col.classification)
+                  : 'tokenize';
+                const blockedHint = formatLowerEnvBlockedHint(forbiddenActions);
+                const forbiddenReason =
+                  col && isCurrentActionForbidden
+                    ? getLowerEnvForbiddenActionReason(col.action, col.classification)
+                    : null;
+                return (
+                  <div
+                    key={rowKey}
+                    role="row"
+                    aria-rowindex={virtualRow.index + 2}
+                    data-index={virtualRow.index}
+                    data-lower-env-forbidden={isCurrentActionForbidden ? 'true' : undefined}
+                    style={{
+                      position: 'absolute',
+                      top: 0,
+                      left: 0,
+                      width: '100%',
+                      height: `${virtualRow.size}px`,
+                      transform: `translateY(${virtualRow.start}px)`,
+                    }}
+                    className={`grid ${gridColsClass} items-center border-b border-slate-100 px-3 ${
+                      isCurrentActionForbidden
+                        ? 'bg-rose-50/80 hover:bg-rose-50'
+                        : selected || isPreviewing || isConfiguring
+                          ? 'bg-indigo-50/70'
+                          : isRowPreserved
+                            ? 'bg-slate-50/70 hover:bg-slate-100/70'
+                            : 'hover:bg-slate-50/90'
+                    }`}
+                  >
+                    <div role="cell" aria-colindex={1}>
+                      <Checkbox
+                        aria-label={`Select column ${ariaLabelName}`}
+                        checked={selected}
+                        onChange={() => onToggleSelectRow(rowKey)}
+                      />
+                    </div>
+                    <div role="cell" aria-colindex={2}>
+                      <Checkbox
+                        aria-label={`Allow column ${ariaLabelName}`}
+                        checked={Boolean(col)}
+                        disabled={!rowEditable || !tableIncluded}
+                        title={allowDisabledTitle ?? preservedControlTitle}
+                        onChange={(e) => {
+                          const label = asLabel(catalogLabel);
+                          onSetColumn(
+                            tKey,
+                            name,
+                            e.target.checked
+                              ? {
+                                  column: name,
+                                  action: defaultColumnAction(label, environment),
+                                  classification: label,
+                                }
+                              : null,
+                          );
+                        }}
+                      />
+                    </div>
+                    {tableColumn && (
+                      <div
+                        role="cell"
+                        aria-colindex={tableColIndex}
+                        className="pr-2 min-w-0 flex items-center gap-1"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => tableColumn.onSelectTable(tKey)}
+                          title={`Open ${tKey} table rules`}
+                          className={`truncate font-mono text-[11px] font-medium hover:underline cursor-pointer ${
+                            isRowPreserved ? 'text-slate-600' : 'text-indigo-800'
+                          }`}
+                        >
+                          {tKey}
+                        </button>
+                        {isRowPreserved && (
+                          <span
+                            title={preservedControlTitle}
+                            className="inline-flex shrink-0 items-center gap-0.5 rounded-full border border-sky-200 bg-sky-100 px-1.5 py-0.5 text-[10px] font-semibold text-sky-900"
+                          >
+                            <Lock className="h-2.5 w-2.5" aria-hidden="true" />
+                            Preserved
+                          </span>
+                        )}
+                        {!tableIncluded && (
+                          <span className="shrink-0 rounded bg-slate-100 px-1 py-0.5 text-[10px] font-medium text-slate-600">
+                            excl
+                          </span>
+                        )}
+                      </div>
+                    )}
+                    <div
+                      role="cell"
+                      aria-colindex={columnColIndex}
+                      className={`pr-2 min-w-0 flex items-center gap-1.5 ${
+                        isPreviewing || isConfiguring
+                          ? 'font-semibold text-indigo-900'
+                          : isRowPreserved
+                            ? 'text-slate-600'
+                            : ''
+                      }`}
+                    >
+                      <span className="font-mono truncate" title={name}>
+                        {name}
+                      </span>
+                      {similarity && similarity.similarColumns.length > 0 ? (
+                        <SimilarColumnsPopover
+                          similarity={similarity}
+                          ariaLabelName={ariaLabelName}
+                          onFilterSimilarColumns={onFilterSimilarColumns}
+                          scrollContainerRef={scrollContainerRef}
+                        />
+                      ) : null}
+                      {drift ? <SchemaDriftInlineBadge change={drift} /> : null}
+                    </div>
+                    <div
+                      role="cell"
+                      aria-colindex={notesColIndex}
+                      className="flex justify-center pr-1"
+                    >
+                      {col ? (
+                        (() => {
+                          const trimmedComment = col.comment?.trim() ?? '';
+                          const hasComment = trimmedComment.length > 0;
+                          const isCommentOpen = activeCommentTarget?.rowKey === rowKey;
+                          const buttonLabel = rowEditable
+                            ? hasComment
+                              ? `Edit comment for ${ariaLabelName}`
+                              : `Add comment for ${ariaLabelName}`
+                            : hasComment
+                              ? `View comment for ${ariaLabelName}`
+                              : `No comment for ${ariaLabelName}`;
+                          return (
+                            <button
+                              type="button"
+                              aria-label={buttonLabel}
+                              aria-expanded={isCommentOpen}
+                              title={
+                                hasComment
+                                  ? trimmedComment
+                                  : rowEditable
+                                    ? `Add comment for ${ariaLabelName}`
+                                    : (preservedControlTitle ?? 'Policy version is read-only.')
+                              }
+                              onClick={(e) => {
+                                if (isCommentOpen) {
+                                  setActiveCommentTarget(null);
+                                } else {
+                                  setActiveCommentTarget({
+                                    rowKey,
+                                    tableKey: tKey,
+                                    columnName: name,
+                                    triggerEl: e.currentTarget,
+                                    initialComment: trimmedComment,
+                                    editable: rowEditable,
+                                    readOnlyReason: preservedControlTitle,
+                                  });
+                                }
+                              }}
+                              className={`inline-flex h-7 w-7 items-center justify-center rounded-md transition-colors ${
+                                hasComment
+                                  ? 'bg-indigo-100 text-indigo-800 ring-1 ring-indigo-300 hover:bg-indigo-200/70'
+                                  : 'text-slate-500 hover:bg-slate-100 hover:text-slate-700'
+                              } ${isCommentOpen ? 'ring-2 ring-indigo-500' : ''}`}
+                            >
+                              {hasComment ? (
+                                <MessageSquareText className="h-3.5 w-3.5" aria-hidden="true" />
+                              ) : (
+                                <MessageSquare className="h-3.5 w-3.5" aria-hidden="true" />
+                              )}
+                            </button>
+                          );
+                        })()
+                      ) : (
+                        <span className="text-slate-400" aria-hidden="true">
+                          —
+                        </span>
+                      )}
+                    </div>
+                    <div
+                      role="cell"
+                      aria-colindex={classificationColIndex}
+                      className="pr-2 min-w-0"
+                    >
+                      {col ? (
+                        <Select
+                          aria-label={`Classification for ${ariaLabelName}`}
+                          disabled={!rowEditable}
+                          title={preservedControlTitle}
+                          value={col.classification ?? ''}
+                          onChange={(e) =>
+                            onPatchColumn(tKey, name, { classification: asLabel(e.target.value) })
+                          }
+                          className="w-full rounded-md px-2 py-1 text-xs"
+                        >
+                          <option value="">Unclassified</option>
+                          {POLICY_CLASSIFICATION_LABELS.map((l) => (
+                            <option key={l} value={l}>
+                              {formatClassificationLabel(l)}
+                            </option>
+                          ))}
+                        </Select>
+                      ) : (
+                        <ClassificationBadge label={catalogLabel} />
+                      )}
+                    </div>
+                    <div role="cell" aria-colindex={actionColIndex} className="pr-2 min-w-0">
+                      {col ? (
+                        <ActionGuardrailField
+                          ariaLabel={`Action for ${ariaLabelName}`}
+                          value={col.action}
+                          actions={POLICY_COLUMN_ACTIONS}
+                          forbiddenSet={forbiddenSet}
+                          isCurrentActionForbidden={isCurrentActionForbidden}
+                          disabled={!rowEditable}
+                          title={preservedControlTitle}
+                          onChange={(nextValue) => {
+                            const nextAction = nextValue as ColumnAction;
+                            onPatchColumn(
+                              tKey,
+                              name,
+                              applyRuleActionChange(col, nextAction, {
+                                environment,
+                                classification: col.classification,
+                              }),
+                            );
+                          }}
+                          safeReplacementAction={safeReplacementAction}
+                          showQuickFix={rowEditable}
+                          onApplySafeReplacement={(safeAction) =>
+                            onPatchColumn(
+                              tKey,
+                              name,
+                              applyRuleActionChange(col, safeAction, {
+                                environment,
+                                classification: col.classification,
+                              }),
+                            )
+                          }
+                          forbiddenReason={forbiddenReason}
+                          blockedHint={blockedHint}
+                          truncateNotice
+                          containerClassName="flex flex-col gap-1"
+                          controlRowClassName="flex items-center gap-1.5 min-w-0"
+                          selectClassName="min-w-0 flex-1 rounded-md px-2 py-1 text-xs"
+                          quickFixButtonClassName="px-2 py-1 text-[11px]"
+                        />
+                      ) : (
+                        <span className="text-slate-500">
+                          {tableIncluded ? 'denied' : 'table excluded'}
+                        </span>
+                      )}
+                    </div>
+                    {keyNameColumn && (
+                      <div role="cell" aria-colindex={keyNameColIndex} className="pr-2 min-w-0">
+                        {col && actionSupportsKeyName(col.action, col.transform_params) ? (
+                          !keyNameColumn.canReadKeys || (!keysLoading && Boolean(keysError)) ? (
+                            <TextInput
+                              aria-label={`Key name for ${ariaLabelName}`}
+                              disabled={!rowEditable}
+                              title={preservedControlTitle}
+                              value={col.key_name ?? ''}
+                              onChange={(e) =>
+                                onPatchColumn(tKey, name, {
+                                  key_name: e.target.value || null,
+                                })
+                              }
+                              placeholder="patient-token-key"
+                              className="w-full min-w-[7.5rem] rounded-md px-2 py-1 font-mono text-xs"
+                            />
+                          ) : keysLoading ? (
+                            <Select
+                              aria-label={`Key name for ${ariaLabelName}`}
+                              disabled
+                              title={preservedControlTitle}
+                              value={col.key_name ?? ''}
+                              onChange={() => {}}
+                              className="w-full min-w-[7.5rem] rounded-md px-2 py-1 font-mono text-xs"
+                            >
+                              {col.key_name ? (
+                                <option value={col.key_name}>{col.key_name}</option>
+                              ) : (
+                                <option value="">Loading keys…</option>
+                              )}
+                            </Select>
+                          ) : (
+                            <Select
+                              aria-label={`Key name for ${ariaLabelName}`}
+                              disabled={!rowEditable}
+                              title={preservedControlTitle}
+                              value={col.key_name ?? ''}
+                              onChange={(e) =>
+                                onPatchColumn(tKey, name, {
+                                  key_name: e.target.value || null,
+                                })
+                              }
+                              className="w-full min-w-[7.5rem] rounded-md px-2 py-1 font-mono text-xs"
+                            >
+                              <option value="">Select key…</option>
+                              {col.key_name &&
+                                !keyNameColumn.tokenizationKeys.some(
+                                  (k) => k.name === col.key_name,
+                                ) && (
+                                  <option value={col.key_name}>
+                                    {col.key_name} (unregistered)
+                                  </option>
+                                )}
+                              {keyNameColumn.tokenizationKeys.map((k) => (
+                                <option key={k.id} value={k.name}>
+                                  {k.name} (v{k.version})
+                                </option>
+                              ))}
+                            </Select>
+                          )
+                        ) : (
+                          <span className="text-slate-400" aria-hidden="true">
+                            —
+                          </span>
+                        )}
+                      </div>
+                    )}
+                    <div role="cell" aria-colindex={parametersColIndex} className="pr-2 min-w-0">
+                      {col ? (
+                        (() => {
+                          const paramsSummary = summarizeColumnParams(col, presetsById);
+                          return (
+                            <button
+                              type="button"
+                              aria-label={`Configure parameters for ${ariaLabelName}: ${paramsSummary}`}
+                              aria-pressed={isConfiguring}
+                              disabled={rowParametersDisabled}
+                              title={isRowPreserved ? preservedControlTitle : paramsSummary}
+                              onClick={(e) => onConfigureColumn?.(tKey, name, e.currentTarget)}
+                              className={`inline-flex max-w-full items-center truncate rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${
+                                isConfiguring
+                                  ? 'border-primary bg-indigo-100 text-indigo-950'
+                                  : 'border-outline bg-slate-100 text-slate-700 hover:border-primary hover:bg-indigo-50 hover:text-indigo-900'
+                              }`}
+                            >
+                              <span className="truncate">{paramsSummary}</span>
+                            </button>
+                          );
+                        })()
+                      ) : (
+                        <span className="text-slate-500" aria-hidden="true">
+                          —
+                        </span>
+                      )}
+                    </div>
+                    {canPreview && (
+                      <div
+                        role="cell"
+                        aria-colindex={previewColIndex}
+                        className="flex justify-center"
+                      >
+                        {col ? (
+                          <button
+                            type="button"
+                            aria-label={`Preview ${ariaLabelName}`}
+                            aria-pressed={isPreviewing}
+                            title={
+                              isPreviewing
+                                ? `Previewing ${ariaLabelName}`
+                                : `Preview ${ariaLabelName}`
+                            }
+                            onClick={() => onPreviewColumn?.(tKey, name)}
+                            className={`inline-flex items-center justify-center rounded-md p-1.5 transition-colors ${
+                              isPreviewing
+                                ? 'bg-indigo-100 text-indigo-800 ring-1 ring-indigo-300'
+                                : 'text-slate-500 hover:bg-indigo-50 hover:text-indigo-700'
+                            }`}
+                          >
+                            <Search className="h-3.5 w-3.5" aria-hidden="true" />
+                          </button>
+                        ) : (
+                          <span className="text-slate-400" aria-hidden="true">
+                            —
+                          </span>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+        {activeCommentTarget && (
+          <ColumnCommentPopover
+            key={activeCommentTarget.rowKey}
+            target={activeCommentTarget}
+            scrollContainerRef={scrollContainerRef}
+            onSave={handleSaveComment}
+            onClose={closeCommentPopover}
+          />
+        )}
+      </ScrollableRegion>
+    </>
   );
 }
