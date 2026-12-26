@@ -470,14 +470,66 @@ describe('ConnectorSetupGuidePanel', () => {
       kind: 'iceberg',
       objectStoreUrl: 'gs://bucket$(whoami)/warehouse',
       namespace: 'bad;ns',
+      catalogUri: 'https://user:pass@catalog.synthetic.example',
     });
     const icebergPrereq = unsafeIceberg.sections.find((s) => s.id === 'prerequisites')?.checklist;
     expect(icebergPrereq?.[0]?.status).toBe('unverified');
     expect(icebergPrereq?.[1]?.status).toBe('unverified');
+    expect(icebergPrereq?.[2]).toMatchObject({
+      code: undefined,
+      status: 'optional',
+    });
     const fallbackIceberg = unsafeIceberg.sections.find((s) => s.id === 'permissions')
       ?.snippets?.[0]?.code;
     expect(fallbackIceberg).toContain('arn:aws:s3:::synthetic-warehouse');
     expect(fallbackIceberg).not.toContain('whoami');
+
+    const bareCatalogIceberg = getConnectorSetupGuide({
+      kind: 'iceberg',
+      catalogUri: 'https://',
+    });
+    expect(
+      bareCatalogIceberg.sections.find((s) => s.id === 'prerequisites')?.checklist?.[2],
+    ).toMatchObject({
+      code: undefined,
+      status: 'optional',
+    });
+
+    const jsSchemeMssql = getConnectorSetupGuide({
+      kind: 'mssql-bak',
+      uri: 'javascript:alert(1)',
+    });
+    expect(
+      jsSchemeMssql.sections.find((s) => s.id === 'prerequisites')?.checklist?.[1]?.status,
+    ).toBe('unverified');
+
+    const unsafeSshPg = getConnectorSetupGuide({
+      kind: 'postgres',
+      sshTunnelMethod: 'ssh_key',
+      sshTunnelHost: 'bastion.example;id',
+      sshTunnelPort: '22$(whoami)',
+      secretId: 'sec-pg-1',
+    });
+    expect(unsafeSshPg.sections.find((s) => s.id === 'ssh')?.snippets?.[0]?.code).toBe(
+      'ssh-keyscan -p 22 bastion.synthetic.example | ssh-keygen -lf -',
+    );
+    expect(
+      unsafeSshPg.sections.find((s) => s.id === 'prerequisites')?.checklist?.[1],
+    ).toMatchObject({
+      label: 'Connection secret selected (verify read-only role)',
+      status: 'configured',
+    });
+
+    const chWithSecret = getConnectorSetupGuide({
+      kind: 'clickhouse',
+      secretId: 'sec-ch-1',
+    });
+    expect(
+      chWithSecret.sections.find((s) => s.id === 'prerequisites')?.checklist?.[2],
+    ).toMatchObject({
+      label: 'Connection secret selected (verify ingest user)',
+      status: 'configured',
+    });
   });
 
   it('updates prerequisites and permission snippets live when typing into source and sink forms', async () => {

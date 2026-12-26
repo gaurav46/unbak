@@ -105,6 +105,19 @@ function getValidHttpUri(raw: string | undefined): string | null {
   if (!trimmed || !/^https?:\/\//i.test(trimmed) || hasUnsafeUriChars(trimmed)) {
     return null;
   }
+  try {
+    const parsed = new URL(trimmed);
+    if (
+      (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') ||
+      !parsed.hostname ||
+      parsed.username ||
+      parsed.password
+    ) {
+      return null;
+    }
+  } catch {
+    return null;
+  }
   return trimmed;
 }
 
@@ -187,9 +200,16 @@ function buildAzureRbacSnippet(
   };
 }
 
+const SSH_HOST_RE = /^(?:[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?|[0-9A-Fa-f:]+)$/;
+
 function buildSshKeyscanCommand(host: string | undefined, port: string | undefined): string {
-  const safeHost = host?.trim() || 'bastion.synthetic.example';
-  const safePort = port?.trim() || '22';
+  const trimmedHost = host?.trim() ?? '';
+  const safeHost =
+    trimmedHost && SSH_HOST_RE.test(trimmedHost) ? trimmedHost : 'bastion.synthetic.example';
+  const trimmedPort = port?.trim() ?? '';
+  const parsedPort = /^\d{1,5}$/.test(trimmedPort) ? Number(trimmedPort) : NaN;
+  const safePort =
+    Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65535 ? trimmedPort : '22';
   return `ssh-keyscan -p ${safePort} ${safeHost} | ssh-keygen -lf -`;
 }
 
@@ -256,7 +276,9 @@ function buildPostgresGuide(ctx: SetupGuideContext): ConnectorSetupGuide {
           },
           {
             id: 'pg-role',
-            label: 'Dedicated read-only role',
+            label: hasSecretId
+              ? 'Connection secret selected (verify read-only role)'
+              : 'Dedicated read-only role',
             code: 'unbak_ro',
             status: hasSecretId ? 'configured' : 'unverified',
           },
@@ -524,7 +546,9 @@ function buildClickHouseGuide(ctx: SetupGuideContext): ConnectorSetupGuide {
           },
           {
             id: 'ch-user',
-            label: 'Dedicated ingest user stored in Keys & Secrets',
+            label: hasSecretId
+              ? 'Connection secret selected (verify ingest user)'
+              : 'Dedicated ingest user stored in Keys & Secrets',
             code: 'unbak_writer',
             status: hasSecretId ? 'configured' : 'unverified',
           },
