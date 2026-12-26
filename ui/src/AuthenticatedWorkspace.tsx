@@ -612,13 +612,10 @@ function AuthenticatedWorkspaceContent({
 
   const handleSelectKeysTab = useCallback(
     (tab: KeysTab) => {
-      commitRoute(
-        {
-          screen: 'keys',
-          params: tab === 'pqc' ? { tab } : {},
-        },
-        { replace: true },
-      );
+      commitRoute({
+        screen: 'keys',
+        params: tab === 'pqc' ? { tab } : {},
+      });
     },
     [commitRoute],
   );
