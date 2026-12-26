@@ -8,6 +8,7 @@ import { SlideOverDrawer } from './SlideOverDrawer';
 import { QueryErrorBanner } from './QueryErrorBanner';
 import { useColumnPreview } from './useColumnPreview';
 import { useSession } from '../context/SessionContext';
+import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 
 export interface ColumnPreviewDrawerProps {
   policyId: string;
@@ -31,6 +32,7 @@ export function ColumnPreviewDrawer({
   const unmaskHelpId = useId();
   const reasonInputId = useId();
   const closeButtonRef = useRef<HTMLButtonElement | null>(null);
+  const unmaskTriggerRef = useRef<HTMLButtonElement | null>(null);
   const { hasPermission } = useSession();
   const canUnmask = hasPermission('samples:unmask');
 
@@ -38,6 +40,13 @@ export function ColumnPreviewDrawer({
   const [reasonInput, setReasonInput] = useState('');
   const [reasonError, setReasonError] = useState<string | null>(null);
   const [unmaskedReason, setUnmaskedReason] = useState<string | null>(null);
+
+  const armReturnToMaskedFocusRestore = useDismissFocusRestore({
+    isVisible: unmaskedReason !== null,
+    returnFocusRef: unmaskTriggerRef,
+    fallbackRef: closeButtonRef,
+    fallbackToMainContent: false,
+  });
 
   const isUnmaskFormActive = showUnmaskForm && unmaskedReason === null;
 
@@ -90,6 +99,7 @@ export function ColumnPreviewDrawer({
   };
 
   const handleReturnToMasked = () => {
+    armReturnToMaskedFocusRestore();
     setUnmaskedReason(null);
     setReasonInput('');
     setReasonError(null);
@@ -168,105 +178,113 @@ export function ColumnPreviewDrawer({
         />
       )}
 
-      {columnResult && columnResult.warnings.length > 0 && (
-        <section
-          aria-label="Policy validation warnings"
-          data-testid="column-preview-warnings"
-          className="space-y-1.5 rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900"
-        >
-          <div className="flex items-center gap-1.5 font-semibold text-amber-900">
-            <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-700" aria-hidden="true" />
-            <span>Policy validation warnings</span>
-          </div>
-          <ul className="list-disc space-y-1 pl-4 leading-relaxed">
-            {columnResult.warnings.map((warning) => (
-              <li key={warning}>{warning}</li>
-            ))}
-          </ul>
-        </section>
-      )}
+      <div role="status" aria-live="polite" aria-atomic="true" className="empty:m-0">
+        {columnResult && columnResult.warnings.length > 0 && (
+          <section
+            aria-label="Policy validation warnings"
+            data-testid="column-preview-warnings"
+            className="space-y-1.5 rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900"
+          >
+            <div className="flex items-center gap-1.5 font-semibold text-amber-900">
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-700" aria-hidden="true" />
+              <span>Policy validation warnings</span>
+            </div>
+            <ul className="list-disc space-y-1 pl-4 leading-relaxed">
+              {columnResult.warnings.map((warning) => (
+                <li key={warning}>{warning}</li>
+              ))}
+            </ul>
+          </section>
+        )}
+      </div>
 
-      {columnResult && (
-        <div
-          data-testid="column-preview-info"
-          className={`flex items-start gap-2.5 rounded-lg border p-3 text-xs leading-relaxed ${
-            columnResult.sample_source === 'catalog_unmasked'
-              ? 'border-amber-300 bg-amber-50 text-amber-900'
-              : 'border-indigo-200 bg-indigo-50/70 text-indigo-900'
-          }`}
-        >
-          <Info
-            className={`mt-0.5 h-4 w-4 shrink-0 ${
+      <div role="status" aria-live="polite" aria-atomic="true" className="empty:m-0">
+        {columnResult && (
+          <div
+            data-testid="column-preview-info"
+            className={`flex items-start gap-2.5 rounded-lg border p-3 text-xs leading-relaxed ${
               columnResult.sample_source === 'catalog_unmasked'
-                ? 'text-amber-700'
-                : 'text-indigo-700'
+                ? 'border-amber-300 bg-amber-50 text-amber-900'
+                : 'border-indigo-200 bg-indigo-50/70 text-indigo-900'
             }`}
-            aria-hidden="true"
-          />
-          <span>
-            {columnResult.sample_source === 'catalog_masked' && (
-              <>
-                Showing {columnResult.samples.length} masked catalog{' '}
-                {columnResult.samples.length === 1 ? 'sample' : 'samples'}
-                {columnResult.key_name ? (
-                  <>
-                    {' '}
-                    with ephemeral preview key{' '}
-                    <span className="font-mono font-semibold">{columnResult.key_name}</span>
-                  </>
-                ) : null}
-                . Raw PHI is never exposed.
-              </>
-            )}
-            {columnResult.sample_source === 'synthetic' && (
-              <>
-                No cached samples for this column — showing {columnResult.samples.length} synthetic{' '}
-                <span className="font-mono font-semibold">{columnResult.logical_type}</span> inputs
-                {columnResult.key_name ? (
-                  <>
-                    {' '}
-                    with ephemeral preview key{' '}
-                    <span className="font-mono font-semibold">{columnResult.key_name}</span>
-                  </>
-                ) : null}
-                .
-              </>
-            )}
-            {columnResult.sample_source === 'catalog_unmasked' && (
-              <>
-                Showing {columnResult.samples.length} audited unmasked catalog{' '}
-                {columnResult.samples.length === 1 ? 'sample' : 'samples'}
-                {columnResult.key_name ? (
-                  <>
-                    {' '}
-                    with ephemeral preview key{' '}
-                    <span className="font-mono font-semibold">{columnResult.key_name}</span>
-                  </>
-                ) : null}
-                {preview?.audit_entry_id ? (
-                  <>
-                    {' '}
-                    (audit <span className="font-mono font-semibold">{preview.audit_entry_id}</span>
-                    ).
-                  </>
-                ) : (
-                  '.'
-                )}
-              </>
-            )}
-          </span>
-        </div>
-      )}
+          >
+            <Info
+              className={`mt-0.5 h-4 w-4 shrink-0 ${
+                columnResult.sample_source === 'catalog_unmasked'
+                  ? 'text-amber-700'
+                  : 'text-indigo-700'
+              }`}
+              aria-hidden="true"
+            />
+            <span>
+              {columnResult.sample_source === 'catalog_masked' && (
+                <>
+                  Showing {columnResult.samples.length} masked catalog{' '}
+                  {columnResult.samples.length === 1 ? 'sample' : 'samples'}
+                  {columnResult.key_name ? (
+                    <>
+                      {' '}
+                      with ephemeral preview key{' '}
+                      <span className="font-mono font-semibold">{columnResult.key_name}</span>
+                    </>
+                  ) : null}
+                  . Raw PHI is never exposed.
+                </>
+              )}
+              {columnResult.sample_source === 'synthetic' && (
+                <>
+                  No cached samples for this column — showing {columnResult.samples.length}{' '}
+                  synthetic{' '}
+                  <span className="font-mono font-semibold">{columnResult.logical_type}</span>{' '}
+                  inputs
+                  {columnResult.key_name ? (
+                    <>
+                      {' '}
+                      with ephemeral preview key{' '}
+                      <span className="font-mono font-semibold">{columnResult.key_name}</span>
+                    </>
+                  ) : null}
+                  .
+                </>
+              )}
+              {columnResult.sample_source === 'catalog_unmasked' && (
+                <>
+                  Showing {columnResult.samples.length} audited unmasked catalog{' '}
+                  {columnResult.samples.length === 1 ? 'sample' : 'samples'}
+                  {columnResult.key_name ? (
+                    <>
+                      {' '}
+                      with ephemeral preview key{' '}
+                      <span className="font-mono font-semibold">{columnResult.key_name}</span>
+                    </>
+                  ) : null}
+                  {preview?.audit_entry_id ? (
+                    <>
+                      {' '}
+                      (audit{' '}
+                      <span className="font-mono font-semibold">{preview.audit_entry_id}</span>).
+                    </>
+                  ) : (
+                    '.'
+                  )}
+                </>
+              )}
+            </span>
+          </div>
+        )}
+      </div>
 
-      {columnResult?.dropped && (
-        <div
-          data-testid="column-preview-dropped"
-          className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-700"
-        >
-          Column will be omitted from the target output (<span className="font-mono">drop</span>
-          ).
-        </div>
-      )}
+      <div role="status" aria-live="polite" aria-atomic="true" className="empty:m-0">
+        {columnResult?.dropped && (
+          <div
+            data-testid="column-preview-dropped"
+            className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-700"
+          >
+            Column will be omitted from the target output (<span className="font-mono">drop</span>
+            ).
+          </div>
+        )}
+      </div>
 
       {columnResult && (
         <div
@@ -338,6 +356,10 @@ export function ColumnPreviewDrawer({
                 ) : (
                   <button
                     {...triggerProps}
+                    ref={(node) => {
+                      triggerProps.ref.current = node;
+                      unmaskTriggerRef.current = node;
+                    }}
                     type="button"
                     onClick={toggle}
                     className="inline-flex items-center gap-1 font-medium text-indigo-700 hover:underline"
