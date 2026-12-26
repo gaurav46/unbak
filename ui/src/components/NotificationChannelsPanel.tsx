@@ -618,6 +618,7 @@ interface ChannelFieldErrors {
   url?: string;
   recipients?: string;
   events?: string;
+  payloadProperties?: string;
 }
 
 interface SmtpFieldErrors {
@@ -2781,12 +2782,17 @@ export function NotificationChannelsPanel({
                                                 disabled={isHeaderRowSecretLocked}
                                                 invalid={rowErr?.field === 'secret'}
                                                 aria-describedby={
-                                                  rowErr?.field === 'secret' ? rowErrorId : undefined
+                                                  rowErr?.field === 'secret'
+                                                    ? rowErrorId
+                                                    : undefined
                                                 }
                                                 fallbackContent={
                                                   trimmedRowSecret !== '' ? (
                                                     <TextInput
-                                                      id={customHeaderFieldId(headerRow.id, 'secret')}
+                                                      id={customHeaderFieldId(
+                                                        headerRow.id,
+                                                        'secret',
+                                                      )}
                                                       aria-label={`Custom header ${idx + 1} secret`}
                                                       type="text"
                                                       disabled={isHeaderRowSecretLocked}

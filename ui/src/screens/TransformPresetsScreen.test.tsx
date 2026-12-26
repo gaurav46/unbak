@@ -7,6 +7,7 @@ import { API_BASE } from '../api/client';
 import { LiveAnnouncerProvider } from '../context/LiveAnnouncerContext';
 import { SessionProvider } from '../context/SessionContext';
 import { issueMockSession } from '../mocks/handlers';
+import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
 import { TransformPresetsScreen } from './TransformPresetsScreen';
 

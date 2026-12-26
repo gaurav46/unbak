@@ -10,6 +10,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  useEffect,
   useId,
   useMemo,
   useRef,
@@ -303,6 +304,27 @@ function ImportPipelineModalBody({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const jsonTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const summaryActionRef = useRef<HTMLButtonElement | null>(null);
+  const pendingRetryFocusIdRef = useRef<string | null>(null);
+
+  const retryLookupWithFocus = (targetId: string, status: PickerQueryStatus) => {
+    pendingRetryFocusIdRef.current = targetId;
+    status.onRetry?.();
+  };
+
+  useEffect(() => {
+    const targetId = pendingRetryFocusIdRef.current;
+    if (!targetId) return;
+    const statusMap: Record<string, PickerQueryStatus> = {
+      'import-source-connection': connectionsQueryStatus,
+      'import-target-sink': sinksQueryStatus,
+      'import-approved-policy': policiesQueryStatus,
+      'import-policy-version': approvedVersionsQueryStatus,
+    };
+    const status = statusMap[targetId];
+    if (!status || status.isLoading || status.isFetching || status.error) return;
+    pendingRetryFocusIdRef.current = null;
+    focusFieldById(targetId);
+  }, [connectionsQueryStatus, sinksQueryStatus, policiesQueryStatus, approvedVersionsQueryStatus]);
 
   const jsonPreviewId = useId();
   const formErrorId = useId();
@@ -641,41 +663,45 @@ function ImportPipelineModalBody({
             </span>
           </div>
 
-          {connectionsQueryStatus.error && (
+          {Boolean(connectionsQueryStatus.error) && (
             <QueryErrorBanner
               error={connectionsQueryStatus.error}
               title="Unable to load source connections."
-              onRetry={() => connectionsQueryStatus.onRetry?.()}
+              onRetry={() =>
+                retryLookupWithFocus('import-source-connection', connectionsQueryStatus)
+              }
               isRetrying={connectionsQueryStatus.isFetching}
               compact
               testId="import-connections-error-banner"
             />
           )}
-          {sinksQueryStatus.error && (
+          {Boolean(sinksQueryStatus.error) && (
             <QueryErrorBanner
               error={sinksQueryStatus.error}
               title="Unable to load target sinks."
-              onRetry={() => sinksQueryStatus.onRetry?.()}
+              onRetry={() => retryLookupWithFocus('import-target-sink', sinksQueryStatus)}
               isRetrying={sinksQueryStatus.isFetching}
               compact
               testId="import-sinks-error-banner"
             />
           )}
-          {policiesQueryStatus.error && (
+          {Boolean(policiesQueryStatus.error) && (
             <QueryErrorBanner
               error={policiesQueryStatus.error}
               title="Unable to load policies."
-              onRetry={() => policiesQueryStatus.onRetry?.()}
+              onRetry={() => retryLookupWithFocus('import-approved-policy', policiesQueryStatus)}
               isRetrying={policiesQueryStatus.isFetching}
               compact
               testId="import-policies-error-banner"
             />
           )}
-          {hasSelectedPolicy && approvedVersionsQueryStatus.error && (
+          {hasSelectedPolicy && Boolean(approvedVersionsQueryStatus.error) && (
             <QueryErrorBanner
               error={approvedVersionsQueryStatus.error}
               title="Unable to load approved policy versions."
-              onRetry={() => approvedVersionsQueryStatus.onRetry?.()}
+              onRetry={() =>
+                retryLookupWithFocus('import-policy-version', approvedVersionsQueryStatus)
+              }
               isRetrying={approvedVersionsQueryStatus.isFetching}
               compact
               testId="import-policy-versions-error-banner"
@@ -699,8 +725,7 @@ function ImportPipelineModalBody({
                 {...connectionsQueryStatus}
                 error={undefined}
                 disabled={
-                  Boolean(connectionsQueryStatus.isLoading) ||
-                  Boolean(connectionsQueryStatus.error)
+                  Boolean(connectionsQueryStatus.isLoading) || Boolean(connectionsQueryStatus.error)
                 }
                 loadingLabel="Loading source connections…"
                 errorTitle="Could not load source connections"

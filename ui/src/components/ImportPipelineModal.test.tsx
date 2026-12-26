@@ -672,7 +672,7 @@ describe('ImportPipelineModal accessibility', () => {
     await user.click(within(modal).getByRole('button', { name: /done editing/i }));
 
     const errorAlert = await within(modal).findByRole('alert');
-    expect(errorAlert).toHaveTextContent(/could not load source connections/i);
+    expect(errorAlert).toHaveTextContent(/unable to load source connections/i);
 
     const connectionSelect = within(modal).getByLabelText<HTMLSelectElement>(/source connection/i);
     expect(connectionSelect).toBeDisabled();
@@ -683,7 +683,7 @@ describe('ImportPipelineModal accessibility', () => {
 
     await waitFor(() => {
       expect(connectionSelect).not.toBeDisabled();
-      expect(within(modal).queryByText(/could not load source connections/i)).toBeNull();
+      expect(within(modal).queryByText(/unable to load source connections/i)).toBeNull();
     });
     expect(
       within(connectionSelect).getByRole('option', { name: 'recovered-postgres' }),

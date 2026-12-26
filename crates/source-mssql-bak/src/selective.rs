@@ -12,8 +12,10 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 use unbak_core::{BudgetPermit, ByteBudget, Error as CoreError};
 
+#[cfg(any(test, feature = "test-support"))]
+use crate::container::ChunkKind;
 use crate::container::{
-    BakContainer, ChunkKind, DEFAULT_COALESCED_CHUNK_SPAN_BYTES, coalesced_chunk_scratch_bytes,
+    BakContainer, DEFAULT_COALESCED_CHUNK_SPAN_BYTES, coalesced_chunk_scratch_bytes,
 };
 use crate::error::{BakError, BakResult};
 use crate::page::{PAGE_SIZE, Page, PageType};
