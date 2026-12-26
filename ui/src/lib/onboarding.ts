@@ -1,8 +1,17 @@
+import type { GovernanceStageCompletion } from './governanceStages';
 import { formatRbacRequirement } from './rbacGuidance';
 
 export const ONBOARDING_DISMISSED_STORAGE_PREFIX = 'unbak.onboardingDismissed.v1:';
 
-export type NextSetupActionKind = 'add-source' | 'add-sink' | 'jump-to-snapshots' | 'open-catalog';
+export type NextSetupActionKind =
+  | 'add-source'
+  | 'add-sink'
+  | 'jump-to-snapshots'
+  | 'open-classifications'
+  | 'open-policy-editor'
+  | 'open-users'
+  | 'open-approvals'
+  | 'open-pipelines';
 
 export interface NextSetupAction {
   kind: NextSetupActionKind;
@@ -13,9 +22,14 @@ export interface NextSetupStepInput {
   hasConnections: boolean;
   hasSinks: boolean;
   hasSnapshots: boolean;
-  /** True when all 6 governance workflow stages in StageHandoffBar are complete. */
-  isGovernanceComplete: boolean;
+  completedStages: GovernanceStageCompletion;
+  hasApprover: boolean | undefined;
   canManageConnections: boolean;
+  canReviewClassifications: boolean;
+  canAuthorPolicies: boolean;
+  canApprovePolicies: boolean;
+  canManageUsers: boolean;
+  canManagePipelines: boolean;
 }
 
 export interface NextSetupStepState {
@@ -33,16 +47,19 @@ export interface NextSetupStepState {
  * Progress counts (`X of 6 complete`) are owned exclusively by `StageHandoffBar`.
  */
 export function computeNextSetupStep(input: NextSetupStepInput): NextSetupStepState {
-  const { hasConnections, hasSinks, hasSnapshots, isGovernanceComplete, canManageConnections } =
-    input;
-
-  const isSetupComplete = hasConnections && hasSinks && hasSnapshots && isGovernanceComplete;
-  if (isSetupComplete) {
-    return {
-      isSetupComplete: true,
-      prompt: '',
-    };
-  }
+  const {
+    hasConnections,
+    hasSinks,
+    hasSnapshots,
+    completedStages,
+    hasApprover,
+    canManageConnections,
+    canReviewClassifications,
+    canAuthorPolicies,
+    canApprovePolicies,
+    canManageUsers,
+    canManagePipelines,
+  } = input;
 
   if (!hasConnections) {
     return {
@@ -74,10 +91,64 @@ export function computeNextSetupStep(input: NextSetupStepInput): NextSetupStepSt
     };
   }
 
+  if (!completedStages.classifications) {
+    return {
+      isSetupComplete: false,
+      prompt: 'Review detected PHI and secret classifications for your discovered snapshots.',
+      ...(canReviewClassifications
+        ? { action: { kind: 'open-classifications', label: 'Review Classifications' } }
+        : {
+            roleNote: formatRbacRequirement(
+              'classifications:review',
+              'review classification suggestions',
+            ),
+          }),
+    };
+  }
+
+  if (!completedStages.policies) {
+    return {
+      isSetupComplete: false,
+      prompt: 'Author a de-identification policy for your classified tables.',
+      ...(canAuthorPolicies
+        ? { action: { kind: 'open-policy-editor', label: 'Open Policy Editor' } }
+        : { roleNote: formatRbacRequirement('policies:author', 'author policies') }),
+    };
+  }
+
+  if (!completedStages.approvals) {
+    if (hasApprover === false) {
+      return {
+        isSetupComplete: false,
+        prompt: 'Add a second user with the Approver role to enable four-eyes policy approval.',
+        ...(canManageUsers
+          ? { action: { kind: 'open-users', label: 'Open Users & Access' } }
+          : { roleNote: formatRbacRequirement('users:manage', 'provision an Approver account') }),
+      };
+    }
+
+    return {
+      isSetupComplete: false,
+      prompt: 'Review and approve a submitted policy version before creating pipelines.',
+      ...(canApprovePolicies
+        ? { action: { kind: 'open-approvals', label: 'Open Approvals' } }
+        : { roleNote: formatRbacRequirement('policies:approve', 'approve policy versions') }),
+    };
+  }
+
+  if (!completedStages.pipelines) {
+    return {
+      isSetupComplete: false,
+      prompt: 'Create a pipeline from an approved policy to complete workspace setup.',
+      ...(canManagePipelines
+        ? { action: { kind: 'open-pipelines', label: 'Open Pipelines' } }
+        : { roleNote: formatRbacRequirement('pipelines:manage', 'create pipelines') }),
+    };
+  }
+
   return {
-    isSetupComplete: false,
-    prompt: 'Review discovered tables in the catalog to continue governance setup.',
-    action: { kind: 'open-catalog', label: 'Open Catalog' },
+    isSetupComplete: true,
+    prompt: '',
   };
 }
 

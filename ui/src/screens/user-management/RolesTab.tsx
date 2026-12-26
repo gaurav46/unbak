@@ -7,7 +7,7 @@ import {
   type RefObject,
   type SubmitEvent,
 } from 'react';
-import { AlertTriangle, Plus, Trash2, Users } from 'lucide-react';
+import { Plus, Trash, TriangleExclamationPoint, Users } from 'lucide-react';
 import { errorMessage } from '../../api/client';
 import { useCreateRole, useDeleteRole, useRoles, useUpdateRole } from '../../api/hooks';
 import type { Permission, PermissionInfo, RoleRecord } from '../../api/types';
@@ -803,7 +803,7 @@ function RolePermissionEditor({
               confirming={confirmDelete}
               onConfirmingChange={setConfirmDelete}
               triggerLabel="Delete role"
-              triggerIcon={<Trash2 className="h-3.5 w-3.5" aria-hidden="true" />}
+              triggerIcon={<Trash className="h-3.5 w-3.5" aria-hidden="true" />}
               triggerDisabled={role.user_count > 0}
               triggerTitle={
                 role.user_count > 0
@@ -834,7 +834,7 @@ function RolePermissionEditor({
           className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-950"
         >
           <div className="flex items-start sm:items-center gap-2.5 min-w-0 flex-1">
-            <AlertTriangle
+            <TriangleExclamationPoint
               className="h-4 w-4 text-amber-700 shrink-0 mt-0.5 sm:mt-0"
               aria-hidden="true"
             />

@@ -5,15 +5,16 @@ Users sign in to the `unbak` Governance Console using browser-side NIST FIPS 203
 ## Sub-features
 
 - `pqc-login`: Sign in on `LoginScreen` with `ML-KEM-768` envelope encryption and confirm the signed-in user region renders with effective roles.
-- `pqc-key-posture`: Inspect active `ML-KEM-768` credential KEM and `ML-DSA-65` audit/token signing keys on **Security & Audit**.
-- `audit-verify-browser`: Trigger independent client-side `ML-DSA-65` signature verification on the **Audit Log** tab for the loaded page and confirm zero invalid entries.
+- `pqc-key-posture`: Inspect active `ML-KEM-768` credential KEM and `ML-DSA-65` audit/token signing keys on **Keys & Secrets** (**Post-Quantum Keys** tab).
+- `audit-verify-browser`: Trigger independent client-side `ML-DSA-65` signature verification on the tabless **Audit Log** screen for the loaded page and confirm zero invalid entries.
 - `audit-verify-api`: Confirm server-side full-chain verification via `GET /api/audit/verify`. List a page with `GET /api/audit`; download a full JSON export with `GET /api/audit/export?format=json`.
 - `sign-out`: Open the header account menu, choose **Sign out**, and confirm the session ends and returns to `LoginScreen`.
 
 ## How to get to it (user POV)
 
 - **Web UI Login:** Navigate to `${UI_URL}/`. Unauthenticated visitors land on `LoginScreen`, except `/invite/:token` and `/reset-password/:token`, which render the public activation and password-reset screens.
-- **Web UI Security & Audit:** Click the navigation rail link **Security & Audit** (`/security`), or open `/security?tab=pqc` for PQC Key Management and `/security?tab=audit` for the Audit Log.
+- **Web UI Keys & Secrets (Post-Quantum Keys):** Click the navigation rail link **Keys & Secrets** (`/keys`) and select the **Post-Quantum Keys** tab, or open `/keys?tab=pqc` directly.
+- **Web UI Audit Log:** Click the navigation rail link **Audit Log** (`/security`, also accessible via the `/audit` alias).
 - **Web UI Users & Access / Account:** Click **Users & Access** (`/users`), or open the header account menu and choose **Account & API Tokens** to reach **Account Settings** (`/account`).
 - **REST API:** `GET /api/crypto/pqc-keys`, `POST /api/crypto/pqc-challenge`, `POST /api/auth/login`, `GET /api/audit`, `GET /api/audit/export`, `GET /api/audit/verify`, `POST /api/auth/logout`.
 
@@ -23,8 +24,8 @@ Preconditions: Live instance started with `.cursor/skills/verify-unbak/scripts/l
 
 - **Verify encrypted login readiness:** Load `${UI_URL}/` in Playwright and assert `await expect(page.getByText(/encrypted sign-in active/i)).toBeVisible()`. Observable result: emerald security status banner confirms `ML-KEM-768` public key was fetched from `unbak-server` via Vite proxy.
 - **Sign in as bootstrap admin:** Fill `page.getByLabel('Username')` with `admin`, fill `page.getByLabel('Password')` with the trimmed contents of `$ADMIN_PW_FILE`, click `page.getByRole('button', { name: /^sign in$/i })`, and assert `await expect(page.getByRole('region', { name: /signed-in user/i })).toContainText('admin')`. Observable result: POST `/api/auth/login` sends `pqc_encrypted_password` (no `password` field), returns an `unbak_pqt_` token, and loads **Connections & Snapshots**.
-- **Inspect PQC keys in UI:** Click `page.getByRole('link', { name: /security & audit/i })`, assert `await expect(page.getByRole('heading', { name: 'Security & Audit', level: 1 })).toBeVisible()`, and click `page.getByRole('tab', { name: /^pqc key management$/i })`. Observable result: `page.getByRole('region', { name: /active post-quantum keys/i })` lists active `ML-KEM-768` and `ML-DSA-65` key IDs matching `GET ${SERVER_URL}/api/crypto/pqc-keys`.
-- **Run client-side ML-DSA-65 audit verification:** Click `page.getByRole('tab', { name: /^audit log$/i })`, click `page.getByRole('button', { name: /verify ml-dsa-65 signatures \(client-side\)/i })`, and assert `await expect(page.getByText(/verified locally in browser/i)).toBeVisible()`. Capture `${PROOF_DIR}/security-audit-verified.png`. Observable result: the browser verifies `ML-DSA-65` signatures for the loaded audit page via `@noble/post-quantum` Web Worker. On a fresh live instance the success copy is `audit signatures verified locally in browser.`; a partial unfiltered page says `audit signatures on this page verified locally in browser (<N> total entries — use Server verify for full-chain verification).`, and a filtered view says `visible filtered audit signatures verified locally in browser (use Server verify to check the full chain).`.
+- **Inspect PQC keys in UI:** Click `page.getByRole('link', { name: /keys & secrets/i })`, assert `await expect(page.getByRole('heading', { name: 'Keys & Secrets', level: 1 })).toBeVisible()`, and click `page.getByRole('tab', { name: /^post-quantum keys$/i })`. Observable result: `page.getByRole('region', { name: /active post-quantum keys/i })` lists active `ML-KEM-768` and `ML-DSA-65` key IDs matching `GET ${SERVER_URL}/api/crypto/pqc-keys`.
+- **Run client-side ML-DSA-65 audit verification:** Click `page.getByRole('link', { name: /audit log/i })`, assert `await expect(page.getByRole('heading', { name: 'Audit Log', level: 1 })).toBeVisible()`, click `page.getByRole('button', { name: /verify ml-dsa-65 signatures \(client-side\)/i })`, and assert `await expect(page.getByText(/verified locally in browser/i)).toBeVisible()`. Capture `${PROOF_DIR}/security-audit-verified.png`. Observable result: the browser verifies `ML-DSA-65` signatures for the loaded audit page via `@noble/post-quantum` Web Worker. On a fresh live instance the success copy is `audit signatures verified locally in browser.`; a partial unfiltered page says `audit signatures on this page verified locally in browser (<N> total entries — use Server verify for full-chain verification).`, and a filtered view says `visible filtered audit signatures verified locally in browser (use Server verify to check the full chain).`.
 - **Cross-check server-side audit chain via API:** Run:
   ```bash
   ADMIN_TOKEN="$(jq -n --arg p "$(cat "$ADMIN_PW_FILE")" '{username:"admin",password:$p}' \

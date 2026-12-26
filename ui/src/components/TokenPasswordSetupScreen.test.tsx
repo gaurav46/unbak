@@ -1,6 +1,6 @@
 import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { CheckCircle2 } from 'lucide-react';
+import { CircleCheck } from 'lucide-react';
 import { describe, expect, it, vi } from 'vitest';
 import { ThemeProvider } from '../context/ThemeContext';
 import {
@@ -35,7 +35,7 @@ function renderScreen(overrides: Partial<TokenPasswordSetupScreenProps> = {}) {
     canSubmit: true,
     pendingLabel: 'Activating account…',
     submitLabel: 'Activate account & sign in',
-    submitIcon: <CheckCircle2 className="h-4 w-4" aria-hidden="true" />,
+    submitIcon: <CircleCheck className="h-4 w-4" aria-hidden="true" />,
     onPasswordChange: vi.fn(),
     onConfirmPasswordChange: vi.fn(),
     onSubmit: vi.fn(),

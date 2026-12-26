@@ -173,35 +173,6 @@ impl Classifier {
         Some(suggestions)
     }
 
-    /// Classify every column in `table` and return **all** candidate label suggestions above
-    /// [`ClassifierConfig::min_score_threshold`] (useful when inspecting secondary signals).
-    ///
-    /// Results are sorted deterministically by `(table, column, suggested_label, detector)`.
-    #[must_use]
-    pub fn classify_table_all_signals(
-        &self,
-        table: &TableMeta,
-        samples: &[RecordBatch],
-    ) -> Vec<ClassificationSuggestion> {
-        let table_name = table.id.to_string();
-        let schema_index = BatchSchemaIndex::new(samples);
-        let mut col_indices = Vec::with_capacity(samples.len());
-        let mut suggestions = Vec::new();
-
-        for column in &table.columns {
-            schema_index.resolve_column(&column.name, &mut col_indices);
-            suggestions.extend(self.evaluate_column_candidates(
-                &table_name,
-                column,
-                samples,
-                &col_indices,
-            ));
-        }
-
-        sort_suggestions(&mut suggestions);
-        suggestions
-    }
-
     fn evaluate_column_candidates(
         &self,
         table_name: &str,

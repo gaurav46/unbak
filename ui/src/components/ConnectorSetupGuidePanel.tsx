@@ -1,10 +1,10 @@
 import { useCallback, useRef, useSyncExternalStore } from 'react';
 import {
-  AlertCircle,
   BookOpen,
   Check,
   Circle,
   CircleDot,
+  CircleExclamationPoint,
   ClipboardList,
   Copy,
   Database,
@@ -106,7 +106,7 @@ function SectionIcon({
     case 'network':
       return <Database className={cls} aria-hidden="true" />;
     case 'errors':
-      return <AlertCircle className={cls} aria-hidden="true" />;
+      return <CircleExclamationPoint className={cls} aria-hidden="true" />;
     default: {
       const _exhaustive: never = sectionId;
       return _exhaustive;
@@ -148,7 +148,7 @@ function GuideSnippetBlock({ snippet }: { snippet: GuideSnippet }) {
           {isCopied ? (
             <Check className="h-3 w-3 text-emerald-700" aria-hidden="true" />
           ) : isFailed ? (
-            <AlertCircle className="h-3 w-3 text-rose-700" aria-hidden="true" />
+            <CircleExclamationPoint className="h-3 w-3 text-rose-700" aria-hidden="true" />
           ) : (
             <Copy className="h-3 w-3 text-slate-500" aria-hidden="true" />
           )}

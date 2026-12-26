@@ -1226,48 +1226,6 @@ pub fn is_valid_us_zip(raw: &str) -> bool {
     }
 }
 
-/// Compute Shannon entropy in bits per byte over `s` (`0.0` for empty or single-symbol strings).
-#[must_use]
-pub fn shannon_entropy(s: &str) -> f64 {
-    let bytes = s.as_bytes();
-    if bytes.is_empty() {
-        return 0.0;
-    }
-    let mut counts = [0_u32; 256];
-    for &b in bytes {
-        counts[usize::from(b)] = counts[usize::from(b)].saturating_add(1);
-    }
-    #[expect(clippy::cast_precision_loss)]
-    let total = bytes.len() as f64;
-    let mut entropy = 0.0_f64;
-    for &count in &counts {
-        if count > 0 {
-            let p = f64::from(count) / total;
-            entropy -= p * p.log2();
-        }
-    }
-    entropy
-}
-
-/// Returns `true` if `raw` looks like a high-entropy secret (non-whitespace, `len >= min_len`,
-/// exceeding `min_entropy`, and not already a structured email/phone/SSN/payment-card value).
-#[must_use]
-pub fn is_high_entropy_secret(raw: &str, min_len: usize, min_entropy: f64) -> bool {
-    let trimmed = raw.trim();
-    if trimmed.len() < min_len || trimmed.is_empty() {
-        return false;
-    }
-    if is_valid_email(trimmed)
-        || is_valid_us_phone(trimmed)
-        || is_valid_ssn(trimmed, true)
-        || is_valid_luhn_card(trimmed)
-    {
-        return false;
-    }
-
-    is_high_entropy_secret_body(trimmed, min_entropy)
-}
-
 fn is_high_entropy_secret_body(trimmed: &str, min_entropy: f64) -> bool {
     let bytes = trimmed.as_bytes();
     if bytes.is_empty() {
@@ -1600,24 +1558,26 @@ mod tests {
     }
 
     #[test]
-    fn shannon_entropy_jwt_and_pem_detectors_work() {
-        assert_eq!(shannon_entropy(""), 0.0);
-        assert_eq!(shannon_entropy("aaaaaaaa"), 0.0);
-        assert!((shannon_entropy("0123456789abcdef") - 4.0).abs() < 1e-9);
-
-        assert!(is_high_entropy_secret("k9XmP2vL8qR4wN7zB3cF6hJ1", 16, 3.8));
-        assert!(is_high_entropy_secret(
+    fn high_entropy_secret_jwt_and_pem_detectors_work() {
+        assert!(!is_high_entropy_secret_body("", 3.8));
+        assert!(!is_high_entropy_secret_body("aaaaaaaa", 3.8));
+        assert!(is_high_entropy_secret_body("k9XmP2vL8qR4wN7zB3cF6hJ1", 3.8));
+        assert!(is_high_entropy_secret_body(
             "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b",
-            16,
             3.8
         ));
-        assert!(!is_high_entropy_secret("CANARY-MRN-00001", 16, 3.8));
-        assert!(!is_high_entropy_secret(
-            "patient06@synthetic.invalid",
-            16,
+        assert!(!is_high_entropy_secret_body("CANARY-MRN-00001", 3.8));
+        assert!(!is_high_entropy_secret_body(
+            "has space in token 1234567890!",
             3.8
         ));
-        assert!(!is_high_entropy_secret("short123!", 16, 3.8));
+
+        let config = ProfilerConfig::default();
+        for excluded in ["patient06@synthetic.invalid", "short123!"] {
+            let mut stats = StringStats::default();
+            stats.observe(excluded, &config);
+            assert_eq!(stats.high_entropy_matches, 0);
+        }
 
         let synth_jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzeW50aGV0aWMifQ.dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
         assert!(is_jwt(synth_jwt));
@@ -1823,31 +1783,26 @@ mod tests {
         };
 
         let samples = [
-            "900-12-3456",
-            "  900-12-3456  ",
-            "900123456",
-            "  900123456  ",
-            "  k9XmP2vL8qR4wN7zB3cF6hJ1  ",
-            "  9f86d081884c7d659a2feaa0c55ad015a3bf4f1b  ",
-            "  patient06@synthetic.invalid  ",
-            "  (212) 555-0199  ",
-            "  4111-1111-1111-1111  ",
-            "  123-45-6789  ",
-            "   ",
-            "token with internal space k9XmP2vL8qR4wN7zB3cF6hJ1",
+            ("900-12-3456", 0),
+            ("  900-12-3456  ", 0),
+            ("900123456", 0),
+            ("  900123456  ", 0),
+            ("  k9XmP2vL8qR4wN7zB3cF6hJ1  ", 1),
+            ("  9f86d081884c7d659a2feaa0c55ad015a3bf4f1b  ", 1),
+            ("  patient06@synthetic.invalid  ", 0),
+            ("  (212) 555-0199  ", 0),
+            ("  4111-1111-1111-1111  ", 0),
+            ("  123-45-6789  ", 0),
+            ("   ", 0),
+            ("token with internal space k9XmP2vL8qR4wN7zB3cF6hJ1", 0),
         ];
 
-        for value in samples {
+        for (value, expected_secret) in samples {
             let mut stats = StringStats::default();
             stats.observe(value, &config);
-            let expected_secret = usize::from(is_high_entropy_secret(
-                value,
-                config.min_secret_len,
-                config.min_secret_entropy,
-            ));
             assert_eq!(
                 stats.high_entropy_matches, expected_secret,
-                "secret parity mismatch for {value:?}"
+                "secret match mismatch for {value:?}"
             );
         }
 

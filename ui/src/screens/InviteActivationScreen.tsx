@@ -1,4 +1,4 @@
-import { CheckCircle2, Mail } from 'lucide-react';
+import { CircleCheck, Mail } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import { useAcceptInvitation, useValidateInvitation } from '../api/publicAuthHooks';
 import {
@@ -129,7 +129,7 @@ export function InviteActivationScreen({
       canSubmit={setup.canSubmit}
       pendingLabel="Activating…"
       submitLabel="Activate account & sign in"
-      submitIcon={<CheckCircle2 className="h-4 w-4" aria-hidden="true" />}
+      submitIcon={<CircleCheck className="h-4 w-4" aria-hidden="true" />}
       onPasswordChange={setup.handlePasswordChange}
       onConfirmPasswordChange={setup.handleConfirmPasswordChange}
       onSubmit={setup.handleSubmit}
