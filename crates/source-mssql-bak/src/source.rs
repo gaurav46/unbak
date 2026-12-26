@@ -2347,10 +2347,12 @@ fn build_selective_v2_window_plan(
     data_chunks: &[usize],
     lob_cache_bytes: usize,
     lob_decomp_scratch: usize,
+    extra_held_bytes: usize,
     max_uncomp: usize,
     ctx: &DecodeContext,
 ) -> BakResult<SelectiveV2Plan> {
-    let avail_for_windows = ctx.budget.capacity().saturating_sub(lob_cache_bytes);
+    let external_held_bytes = lob_cache_bytes.saturating_add(extra_held_bytes);
+    let avail_for_windows = ctx.budget.capacity().saturating_sub(external_held_bytes);
     let plan = plan_selected_chunks(
         &meta.container,
         data_chunks,
@@ -2359,7 +2361,7 @@ fn build_selective_v2_window_plan(
         meta.v2_total_compressed_bytes,
     )?;
     let desired_lob_scratch = lob_cache_bytes.min(ctx.max_lob_bytes);
-    let post_decomp_base = lob_cache_bytes
+    let post_decomp_base = external_held_bytes
         .saturating_add(plan.total_uncomp)
         .saturating_add(lob_decomp_scratch);
     let post_decomp_headroom = ctx.budget.capacity().saturating_sub(post_decomp_base);
@@ -2367,7 +2369,7 @@ fn build_selective_v2_window_plan(
     finalize_selective_v2_plan(
         plan,
         V2PlanLobBudget {
-            external_held_bytes: lob_cache_bytes,
+            external_held_bytes,
             persistent_bytes: lob_decomp_scratch,
             scratch_bytes: lob_scratch_bytes,
             scratch_overflow_ctx: "selective_v2_lob_scratch",
@@ -2833,6 +2835,7 @@ impl<'a> SelectiveV2Source<'a> {
             &data_chunks,
             self.lob_cache_bytes,
             self.lob_decomp_scratch,
+            0,
             self.max_uncomp,
             ctx,
         )?;
@@ -2848,6 +2851,7 @@ impl<'a> SelectiveV2Source<'a> {
                 &data_chunks,
                 self.lob_cache_bytes,
                 self.lob_decomp_scratch,
+                0,
                 self.max_uncomp,
                 ctx,
             )?;
@@ -3008,6 +3012,7 @@ impl PageWindowSource for SelectiveV2Source<'_> {
                     &rem_chunks,
                     self.lob_cache_bytes,
                     self.lob_decomp_scratch,
+                    0,
                     self.max_uncomp,
                     ctx,
                 )?;
@@ -3289,6 +3294,8 @@ enum TableDataPageCursor<'a> {
     Owned {
         offsets: Vec<u64>,
         pos: usize,
+        // Declared after `offsets` so the Vec drops before releasing bytes to `ByteBudget`.
+        permit: Option<BudgetPermit>,
     },
     Multi {
         slices: Vec<&'a [u64]>,
@@ -3321,11 +3328,36 @@ impl<'a> TableDataPageCursor<'a> {
         Self::from_slices(slices)
     }
 
-    fn from_owned(offsets: Vec<u64>) -> Self {
+    fn from_owned(offsets: Vec<u64>, permit: Option<BudgetPermit>) -> Self {
         if offsets.is_empty() {
+            drop(offsets);
+            drop(permit);
             Self::Empty
         } else {
-            Self::Owned { offsets, pos: 0 }
+            Self::Owned {
+                offsets,
+                pos: 0,
+                permit,
+            }
+        }
+    }
+
+    fn permit_bytes(&self) -> usize {
+        match self {
+            Self::Owned { permit, .. } => permit.as_ref().map_or(0, BudgetPermit::bytes),
+            Self::Empty | Self::Single { .. } | Self::Multi { .. } => 0,
+        }
+    }
+
+    /// Release any `ByteBudget`-tracked owned continuation buffer, returning the next unconsumed
+    /// MTF offset (if any) so the caller can resume from it on a subsequent window.
+    fn release_owned(&mut self) -> Option<u64> {
+        if matches!(self, Self::Owned { .. }) {
+            let resume_off = self.peek();
+            *self = Self::Empty;
+            resume_off
+        } else {
+            None
         }
     }
 
@@ -3356,7 +3388,7 @@ impl<'a> TableDataPageCursor<'a> {
         match self {
             Self::Empty => None,
             Self::Single { offsets, pos } => offsets.get(*pos).copied(),
-            Self::Owned { offsets, pos } => offsets.get(*pos).copied(),
+            Self::Owned { offsets, pos, .. } => offsets.get(*pos).copied(),
             Self::Multi { heap, .. } => heap.peek().map(|&(Reverse(off), _, _)| off),
         }
     }
@@ -3376,11 +3408,14 @@ impl<'a> TableDataPageCursor<'a> {
                 }
                 Some(val)
             }
-            Self::Owned { offsets, pos } => {
+            Self::Owned { offsets, pos, .. } => {
                 let val = *offsets.get(*pos)?;
                 *pos += 1;
                 while offsets.get(*pos).copied() == Some(val) {
                     *pos += 1;
+                }
+                if *pos >= offsets.len() {
+                    *self = Self::Empty;
                 }
                 Some(val)
             }
@@ -3434,16 +3469,23 @@ fn compute_truncation_watermark(meta: &CachedBackupMetadata, data_au_ids: &[u64]
 
 /// Attempt to collect remaining target page MTF offsets (`>= resume_start_off`) in MTF stream
 /// order using `AllocationIndex` selective ranges when every AU in `data_au_ids` has IAM
-/// coverage and the remaining page count stays within [`MAX_SELECTIVE_SAMPLE_CONTINUATION_PAGES`].
+/// coverage, the remaining page count stays within [`MAX_SELECTIVE_SAMPLE_CONTINUATION_PAGES`],
+/// and the allocation fits within `max_bytes` of available `ByteBudget`.
 ///
-/// Returns `Ok(None)` when IAM coverage is absent/incomplete or the remaining page count exceeds
-/// the selective continuation cap, signaling the caller to fall back to bounded streaming.
+/// Returns `Ok(None)` when IAM coverage is absent/incomplete, the remaining page count exceeds
+/// the selective continuation cap, or `ByteBudget` cannot non-blockingly accommodate the buffer,
+/// signaling the caller to fall back to bounded streaming.
 fn try_collect_selective_continuation_pages(
     meta: &CachedBackupMetadata,
     data_au_ids: &[u64],
     resume_start_off: u64,
-) -> BakResult<Option<Vec<u64>>> {
-    if data_au_ids.is_empty() || meta.alloc_index.iam_pages.is_empty() {
+    budget: &ByteBudget,
+    max_bytes: usize,
+) -> BakResult<Option<(Vec<u64>, Option<BudgetPermit>)>> {
+    const INITIAL_CONTINUATION_CAP: usize = 64;
+    let elem_size = std::mem::size_of::<u64>();
+    let max_pages = MAX_SELECTIVE_SAMPLE_CONTINUATION_PAGES.min(max_bytes / elem_size);
+    if max_pages == 0 || data_au_ids.is_empty() || meta.alloc_index.iam_pages.is_empty() {
         return Ok(None);
     }
     let all_aus_have_iam = data_au_ids.iter().all(|au| {
@@ -3462,7 +3504,10 @@ fn try_collect_selective_continuation_pages(
     if ranges.is_empty() {
         return Ok(None);
     }
-    let mut offsets = Vec::new();
+    // Declare `permit` before `offsets` so on any early return `offsets` drops before `permit`
+    // releases bytes back to `ByteBudget` (Rust drops locals in reverse declaration order).
+    let mut permit: Option<BudgetPermit> = None;
+    let mut offsets: Vec<u64> = Vec::new();
     for range in ranges {
         let (fid_i16, lower, upper) = resolve_selective_page_bounds(range)?;
         if lower >= upper {
@@ -3473,8 +3518,37 @@ fn try_collect_selective_continuation_pages(
                 break;
             }
             if mtf_off >= resume_start_off {
-                if offsets.len() >= MAX_SELECTIVE_SAMPLE_CONTINUATION_PAGES {
+                if offsets.len() >= max_pages {
                     return Ok(None);
+                }
+                if offsets.len() == offsets.capacity() {
+                    let cur_cap = offsets.capacity();
+                    let remaining_cap = max_pages.saturating_sub(cur_cap);
+                    let desired_add = if cur_cap == 0 {
+                        INITIAL_CONTINUATION_CAP.min(remaining_cap)
+                    } else {
+                        cur_cap.min(remaining_cap)
+                    };
+                    if desired_add == 0 {
+                        return Ok(None);
+                    }
+                    let delta_bytes =
+                        desired_add
+                            .checked_mul(elem_size)
+                            .ok_or(BakError::Overflow {
+                                context: "sample_selective_continuation_bytes",
+                            })?;
+                    let extra = match budget.try_acquire(delta_bytes) {
+                        Ok(Some(p)) => p,
+                        Ok(None) | Err(CoreError::BudgetExceeded { .. }) => return Ok(None),
+                        Err(err) => return Err(BakError::Core(err)),
+                    };
+                    if let Some(active) = permit.as_mut() {
+                        active.merge(extra).map_err(BakError::Core)?;
+                    } else {
+                        permit = Some(extra);
+                    }
+                    offsets.reserve_exact(desired_add);
                 }
                 offsets.push(mtf_off);
             }
@@ -3482,7 +3556,20 @@ fn try_collect_selective_continuation_pages(
     }
     offsets.sort_unstable();
     offsets.dedup();
-    Ok(Some(offsets))
+    if offsets.is_empty() {
+        drop(offsets);
+        drop(permit);
+        return Ok(Some((Vec::new(), None)));
+    }
+    offsets.shrink_to_fit();
+    let retained_bytes = offsets.capacity().saturating_mul(elem_size);
+    if let Some(active) = permit.as_mut() {
+        let excess = active.bytes().saturating_sub(retained_bytes);
+        if excess > 0 {
+            active.release(excess).map_err(BakError::Core)?;
+        }
+    }
+    Ok(Some((offsets, permit)))
 }
 
 fn streaming_v2_bounds_from_offset(
@@ -3525,6 +3612,7 @@ struct SampleIndexedV2Source<'a> {
     data_au_ids: Vec<u64>,
     cursor: TableDataPageCursor<'a>,
     truncation_watermark: Option<u64>,
+    continuation_resume_off: Option<u64>,
     streaming_fallback: Option<Box<StreamingV2Source<'a>>>,
     allowed_lob_aus: Arc<HashSet<u64>>,
     lob_cache_bytes: usize,
@@ -3558,6 +3646,7 @@ impl<'a> SampleIndexedV2Source<'a> {
             data_au_ids: data_au_ids.to_vec(),
             cursor,
             truncation_watermark,
+            continuation_resume_off: None,
             streaming_fallback: None,
             allowed_lob_aus,
             lob_cache_bytes,
@@ -3580,24 +3669,41 @@ impl<'a> SampleIndexedV2Source<'a> {
     }
 
     fn transition_past_watermark(&mut self, ctx: &DecodeContext) -> BakResult<bool> {
-        let Some(wm) = self.truncation_watermark.take() else {
+        let resume_start_off = if let Some(wm) = self.truncation_watermark.take() {
+            let Some(start) = wm.checked_add(PAGE_SIZE as u64) else {
+                self.cursor = TableDataPageCursor::Empty;
+                return Ok(false);
+            };
+            start
+        } else if let Some(start) = self.continuation_resume_off.take() {
+            start
+        } else {
             return Ok(false);
         };
-        let Some(resume_start_off) = wm.checked_add(PAGE_SIZE as u64) else {
-            self.cursor = TableDataPageCursor::Empty;
-            return Ok(false);
-        };
-        if let Some(rem_offsets) = try_collect_selective_continuation_pages(
+        let min_working = self
+            .meta
+            .v2_max_chunk_uncomp
+            .max(PAGE_SIZE)
+            .saturating_add(self.lob_cache_bytes)
+            .saturating_add(self.lob_decomp_scratch);
+        let headroom = ctx.budget.capacity().saturating_sub(min_working);
+        let max_continuation_bytes = MAX_SELECTIVE_SAMPLE_CONTINUATION_PAGES
+            .saturating_mul(std::mem::size_of::<u64>())
+            .min(headroom / 2);
+        if let Some((rem_offsets, rem_permit)) = try_collect_selective_continuation_pages(
             self.meta,
             &self.data_au_ids,
             resume_start_off,
+            &ctx.budget,
+            max_continuation_bytes,
         )? {
-            self.cursor = TableDataPageCursor::from_owned(rem_offsets);
+            self.cursor = TableDataPageCursor::from_owned(rem_offsets, rem_permit);
             return Ok(!self.cursor.is_empty());
         }
         // Release prefix persistent permits before handing off to bounded streaming fallback so
         // `ByteBudget` never encounters hold-and-wait across phases.
         self.release_persistent_permits();
+        self.continuation_resume_off = None;
         self.cursor = TableDataPageCursor::Empty;
         let bounds = streaming_v2_bounds_from_offset(&self.meta.container, resume_start_off);
         let fallback = StreamingV2Source::new(
@@ -3642,6 +3748,7 @@ impl<'a> SampleIndexedV2Source<'a> {
                     &base_chunks,
                     self.lob_cache_bytes,
                     self.lob_decomp_scratch,
+                    self.cursor.permit_bytes(),
                     self.max_uncomp,
                     ctx,
                 )?;
@@ -3695,6 +3802,45 @@ impl<'a> SampleIndexedV2Source<'a> {
             .saturating_add(stats.chunks_decompressed);
         Ok(Some(window))
     }
+
+    fn narrow_active_window(
+        meta: &CachedBackupMetadata,
+        lob_cache_bytes: usize,
+        lob_decomp_scratch: usize,
+        cursor_permit_bytes: usize,
+        max_uncomp: usize,
+        active: &mut ActiveSampleV2Window,
+        ctx: &DecodeContext,
+    ) -> BakResult<bool> {
+        let Some(rem_pages) = active.page_offsets.get(active.page_idx..) else {
+            return Ok(false);
+        };
+        if rem_pages.is_empty() {
+            return Ok(false);
+        }
+        let mut chunk_set = BTreeSet::new();
+        for &mtf_off in rem_pages {
+            for c_idx in chunks_overlapping_page(&meta.container, mtf_off) {
+                chunk_set.insert(c_idx);
+            }
+        }
+        let rem_chunks: Vec<usize> = chunk_set.into_iter().collect();
+        if rem_chunks.is_empty() {
+            return Ok(false);
+        }
+        if rem_chunks.len() < active.plan.plan.unique_count {
+            active.plan = build_selective_v2_window_plan(
+                meta,
+                &rem_chunks,
+                lob_cache_bytes,
+                lob_decomp_scratch,
+                cursor_permit_bytes,
+                max_uncomp,
+                ctx,
+            )?;
+        }
+        Ok(true)
+    }
 }
 
 impl PageWindowSource for SampleIndexedV2Source<'_> {
@@ -3705,6 +3851,7 @@ impl PageWindowSource for SampleIndexedV2Source<'_> {
         self.active_window.is_some()
             || !self.cursor.is_empty()
             || self.truncation_watermark.is_some()
+            || self.continuation_resume_off.is_some()
     }
 
     fn decode_next_window(&mut self, ctx: &mut DecodeContext) -> BakResult<WindowOutcome> {
@@ -3732,6 +3879,7 @@ impl PageWindowSource for SampleIndexedV2Source<'_> {
             .fold(0usize, usize::saturating_add)
             .saturating_add(lob_held)
             .saturating_add(scratch_held)
+            .saturating_add(self.cursor.permit_bytes())
             .saturating_add(lob_persistent_permit.bytes())
             .saturating_add(lob_scratch_permit.bytes())
             .saturating_add(batch_reserve.bytes());
@@ -3780,40 +3928,30 @@ impl PageWindowSource for SampleIndexedV2Source<'_> {
             self.lob_decomp_scratch,
             ctx,
         )?;
+        let cursor_permit_bytes = self.cursor.permit_bytes();
+        let meta = self.meta;
+        let lob_cache_bytes = self.lob_cache_bytes;
+        let lob_decomp_scratch = self.lob_decomp_scratch;
+        let max_uncomp = self.max_uncomp;
         map_v2_window_outcome(decode_result?, &mut self.active_window, |active| {
-            let Some(rem_pages) = active.page_offsets.get(active.page_idx..) else {
-                return Ok(false);
-            };
-            if rem_pages.is_empty() {
-                return Ok(false);
-            }
-            let mut chunk_set = BTreeSet::new();
-            for &mtf_off in rem_pages {
-                for c_idx in chunks_overlapping_page(&self.meta.container, mtf_off) {
-                    chunk_set.insert(c_idx);
-                }
-            }
-            let rem_chunks: Vec<usize> = chunk_set.into_iter().collect();
-            if rem_chunks.is_empty() {
-                return Ok(false);
-            }
-            if rem_chunks.len() < active.plan.plan.unique_count {
-                active.plan = build_selective_v2_window_plan(
-                    self.meta,
-                    &rem_chunks,
-                    self.lob_cache_bytes,
-                    self.lob_decomp_scratch,
-                    self.max_uncomp,
-                    ctx,
-                )?;
-            }
-            Ok(true)
+            Self::narrow_active_window(
+                meta,
+                lob_cache_bytes,
+                lob_decomp_scratch,
+                cursor_permit_bytes,
+                max_uncomp,
+                active,
+                ctx,
+            )
         })
     }
 
     fn release_persistent_permits(&mut self) {
         if let Some(fallback) = self.streaming_fallback.as_mut() {
             fallback.release_persistent_permits();
+        }
+        if let Some(resume_off) = self.cursor.release_owned() {
+            self.continuation_resume_off = Some(resume_off);
         }
         self.decomp_scratch.release_scratch_buffers();
         release_lob_resolver(&mut self.lob_resolver, &mut self.lob_stats);
@@ -3851,6 +3989,7 @@ struct SampleIndexedUncompressedSource<'a> {
     data_au_ids: Vec<u64>,
     cursor: TableDataPageCursor<'a>,
     truncation_watermark: Option<u64>,
+    continuation_resume_off: Option<u64>,
     streaming_fallback: Option<Box<StreamingUncompressedSource<'a>>>,
     lookahead: Vec<u64>,
     lookahead_idx: usize,
@@ -3904,6 +4043,7 @@ impl<'a> SampleIndexedUncompressedSource<'a> {
             data_au_ids: data_au_ids.to_vec(),
             cursor,
             truncation_watermark,
+            continuation_resume_off: None,
             streaming_fallback: None,
             lookahead: Vec::with_capacity(max_lookahead_pages),
             lookahead_idx: 0,
@@ -3939,22 +4079,36 @@ impl<'a> SampleIndexedUncompressedSource<'a> {
     }
 
     fn transition_past_watermark(&mut self, ctx: &DecodeContext) -> BakResult<bool> {
-        let Some(wm) = self.truncation_watermark.take() else {
+        let resume_start_off = if let Some(wm) = self.truncation_watermark.take() {
+            let Some(start) = wm.checked_add(PAGE_SIZE as u64) else {
+                self.cursor = TableDataPageCursor::Empty;
+                return Ok(false);
+            };
+            start
+        } else if let Some(start) = self.continuation_resume_off.take() {
+            start
+        } else {
             return Ok(false);
         };
-        let Some(resume_start_off) = wm.checked_add(PAGE_SIZE as u64) else {
-            self.cursor = TableDataPageCursor::Empty;
-            return Ok(false);
-        };
-        if let Some(rem_offsets) = try_collect_selective_continuation_pages(
+        let min_working = PAGE_SIZE
+            .saturating_add(self.lob_cache_bytes)
+            .saturating_add(self.lob_scratch_bytes);
+        let headroom = ctx.budget.capacity().saturating_sub(min_working);
+        let max_continuation_bytes = MAX_SELECTIVE_SAMPLE_CONTINUATION_PAGES
+            .saturating_mul(std::mem::size_of::<u64>())
+            .min(headroom / 2);
+        if let Some((rem_offsets, rem_permit)) = try_collect_selective_continuation_pages(
             self.meta,
             &self.data_au_ids,
             resume_start_off,
+            &ctx.budget,
+            max_continuation_bytes,
         )? {
-            self.cursor = TableDataPageCursor::from_owned(rem_offsets);
+            self.cursor = TableDataPageCursor::from_owned(rem_offsets, rem_permit);
             return Ok(!self.cursor.is_empty());
         }
         self.release_persistent_permits();
+        self.continuation_resume_off = None;
         self.cursor = TableDataPageCursor::Empty;
         let end_off = self
             .meta
@@ -3986,12 +4140,13 @@ impl<'a> SampleIndexedUncompressedSource<'a> {
             .ok_or(BakError::Overflow {
                 context: "sample_uncompressed_working_bytes",
             })?;
-        let base_held =
-            self.lob_cache_bytes
-                .checked_add(window_bytes)
-                .ok_or(BakError::Overflow {
-                    context: "sample_uncompressed_working_bytes",
-                })?;
+        let base_held = self
+            .lob_cache_bytes
+            .checked_add(window_bytes)
+            .and_then(|v| v.checked_add(self.cursor.permit_bytes()))
+            .ok_or(BakError::Overflow {
+                context: "sample_uncompressed_working_bytes",
+            })?;
         let remaining_data_bytes = active_pages.len().saturating_mul(PAGE_SIZE);
         let batch_reserve_bytes = compute_batch_reserve_bytes(
             remaining_data_bytes,
@@ -4017,6 +4172,7 @@ impl PageWindowSource for SampleIndexedUncompressedSource<'_> {
         self.lookahead_idx < self.lookahead.len()
             || !self.cursor.is_empty()
             || self.truncation_watermark.is_some()
+            || self.continuation_resume_off.is_some()
     }
 
     fn decode_next_window(&mut self, ctx: &mut DecodeContext) -> BakResult<WindowOutcome> {
@@ -4070,6 +4226,7 @@ impl PageWindowSource for SampleIndexedUncompressedSource<'_> {
             win_permit
                 .bytes()
                 .saturating_add(lob_held)
+                .saturating_add(self.cursor.permit_bytes())
                 .saturating_add(batch_reserve.bytes()),
         );
         let active_pages = &self.lookahead[..active_len];
@@ -4112,6 +4269,9 @@ impl PageWindowSource for SampleIndexedUncompressedSource<'_> {
     fn release_persistent_permits(&mut self) {
         if let Some(fallback) = self.streaming_fallback.as_mut() {
             fallback.release_persistent_permits();
+        }
+        if let Some(resume_off) = self.cursor.release_owned() {
+            self.continuation_resume_off = Some(resume_off);
         }
         release_lob_resolver(&mut self.lob_resolver, &mut self.lob_stats);
     }
@@ -5667,13 +5827,27 @@ impl MetadataScanAccumulator {
 
         let (actual_add, extra) = if let Some(p) = try_acquire_add(desired_add)? {
             (desired_add, p)
-        } else if let Some(p) = try_acquire_add(1)? {
-            (1, p)
         } else {
-            return Err(BakError::Core(CoreError::BudgetExceeded {
-                requested: self.permit_bytes().saturating_add(elem_size),
-                capacity: self.budget.capacity(),
-            }));
+            let mut fallback_add = (self.budget.available() / elem_size)
+                .min(desired_add.saturating_sub(1))
+                .max(1);
+            let mut acquired_fallback = None;
+            while fallback_add > 0 {
+                if let Some(p) = try_acquire_add(fallback_add)? {
+                    acquired_fallback = Some((fallback_add, p));
+                    break;
+                }
+                fallback_add /= 2;
+            }
+            match acquired_fallback {
+                Some(pair) => pair,
+                None => {
+                    return Err(BakError::Core(CoreError::BudgetExceeded {
+                        requested: self.permit_bytes().saturating_add(elem_size),
+                        capacity: self.budget.capacity(),
+                    }));
+                }
+            }
         };
         let acquired = extra.bytes();
         self.merge_permit(extra)?;
@@ -11599,5 +11773,145 @@ mod tests {
             retained_lob_bytes < old_lob_hashmap_bytes,
             "compact sorted LOB vec ({retained_lob_bytes} B) must be smaller than HashMap ({old_lob_hashmap_bytes} B)"
         );
+    }
+
+    #[tokio::test]
+    async fn selective_continuation_pages_are_budgeted_and_capped() {
+        let num_pages = DEFAULT_SAMPLE_PREFIX_PAGES_PER_AU + 16;
+        let fixture = build_spaced_lob_fixture(num_pages, 2, 0, 128);
+        let source = MssqlBakSource::from_bytes(fixture.mtf);
+        let setup_budget = Arc::new(ByteBudget::new(16 * 1024 * 1024).expect("budget"));
+        let ctx = Ctx::new(
+            RunId::new("selective-continuation-budget"),
+            Arc::clone(&setup_budget),
+            CancellationToken::new(),
+        );
+        let meta = source.ensure_metadata(&ctx).await.expect("ensure_metadata");
+        let data_aus = meta.discovered.layouts[&fixture.table_id]
+            .allocation_unit_ids
+            .clone();
+        let wm = compute_truncation_watermark(&meta, &data_aus).expect("watermark");
+        let resume_start_off = wm.checked_add(PAGE_SIZE as u64).expect("resume_start_off");
+
+        // 1. Sufficient budget: acquires exact retained permit and releases on cursor drain/drop.
+        let cont_budget = ByteBudget::new(1024 * 1024).expect("cont_budget");
+        let (offsets, permit) = try_collect_selective_continuation_pages(
+            &meta,
+            &data_aus,
+            resume_start_off,
+            &cont_budget,
+            1024 * 1024,
+        )
+        .expect("collect")
+        .expect("some continuation");
+        assert!(
+            offsets.len() >= 16,
+            "expected at least 16 continuation pages, got {}",
+            offsets.len()
+        );
+        let expected_bytes = offsets.capacity() * std::mem::size_of::<u64>();
+        assert_eq!(
+            permit.as_ref().map_or(0, BudgetPermit::bytes),
+            expected_bytes
+        );
+        assert_eq!(cont_budget.stats().in_use, expected_bytes);
+
+        let mut cursor = TableDataPageCursor::from_owned(offsets, permit);
+        assert_eq!(cursor.permit_bytes(), expected_bytes);
+        let first = cursor.next().expect("first offset");
+        assert!(first >= resume_start_off);
+        // Releasing owned cursor frees the permit and returns the next resume offset.
+        let saved_resume = cursor.release_owned();
+        assert!(saved_resume.is_some());
+        assert_eq!(cursor.permit_bytes(), 0);
+        assert_eq!(cont_budget.stats().in_use, 0);
+
+        // 2. Cap smaller than remaining pages: returns Ok(None) and leaks 0 bytes.
+        let small_cap = 4 * std::mem::size_of::<u64>();
+        let capped = try_collect_selective_continuation_pages(
+            &meta,
+            &data_aus,
+            resume_start_off,
+            &cont_budget,
+            small_cap,
+        )
+        .expect("capped collect");
+        assert!(capped.is_none());
+        assert_eq!(cont_budget.stats().in_use, 0);
+
+        // 3. Exhausted ByteBudget: returns Ok(None) cleanly and leaks 0 bytes.
+        let exhausted = ByteBudget::new(std::mem::size_of::<u64>()).expect("tiny budget");
+        let held = exhausted
+            .try_acquire(std::mem::size_of::<u64>())
+            .expect("acq")
+            .expect("permit");
+        let none = try_collect_selective_continuation_pages(
+            &meta,
+            &data_aus,
+            resume_start_off,
+            &exhausted,
+            1024 * 1024,
+        )
+        .expect("exhausted collect");
+        assert!(none.is_none());
+        drop(held);
+        assert_eq!(exhausted.stats().in_use, 0);
+    }
+
+    #[test]
+    fn reserve_lob_slot_budgeted_chunks_remaining_capacity_near_exhaustion() {
+        let elem_size = std::mem::size_of::<(PageId, LobPageLocation)>();
+        // INITIAL_LOB_CAP is 16; give budget room for 26 entries so doubling (16 -> 32) fails
+        // while 10 slots remain available.
+        let total_slots = 26usize;
+        let budget = Arc::new(ByteBudget::new(total_slots * elem_size).expect("budget"));
+        let mut acc = MetadataScanAccumulator::new(Arc::clone(&budget));
+
+        for i in 0..16i32 {
+            acc.reserve_lob_slot_budgeted().expect("initial 16 slots");
+            acc.lob_page_locations.push((
+                PageId::new(1, i),
+                LobPageLocation {
+                    au_id: 1,
+                    mtf_offset: 0,
+                },
+            ));
+        }
+        assert_eq!(acc.lob_page_locations.capacity(), 16);
+
+        // Next reservation cannot double (+16), so it should claim all 10 remaining slots in one
+        // single reservation instead of growing by 1 per element.
+        acc.reserve_lob_slot_budgeted().expect("chunked fallback");
+        assert_eq!(acc.lob_page_locations.capacity(), total_slots);
+        assert_eq!(budget.stats().in_use, total_slots * elem_size);
+        let rejections_after_fallback = budget.stats().rejections;
+
+        for i in 16..i32::try_from(total_slots).expect("i32") {
+            acc.reserve_lob_slot_budgeted().expect("fast path slot");
+            acc.lob_page_locations.push((
+                PageId::new(1, i),
+                LobPageLocation {
+                    au_id: 1,
+                    mtf_offset: 0,
+                },
+            ));
+        }
+        assert_eq!(
+            budget.stats().rejections,
+            rejections_after_fallback,
+            "remaining 9 slots must hit fast path with zero extra budget checks or reallocations"
+        );
+
+        // One more entry exceeds total capacity and fails cleanly with BudgetExceeded.
+        let err = acc
+            .reserve_lob_slot_budgeted()
+            .expect_err("27th slot must fail");
+        assert!(
+            matches!(err, BakError::Core(CoreError::BudgetExceeded { .. })),
+            "expected BudgetExceeded, got {err:?}"
+        );
+
+        drop(acc);
+        assert_eq!(budget.stats().in_use, 0);
     }
 }
