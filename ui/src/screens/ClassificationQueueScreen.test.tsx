@@ -754,7 +754,7 @@ describe('ClassificationQueueScreen', () => {
     await user.click(within(ssnCard).getByRole('button', { name: /^accept$/i }));
 
     const acceptingBtn = await within(ssnCard).findByRole('button', { name: /accepting…/i });
-    expect(acceptingBtn).toBeDisabled();
+    expect(acceptingBtn).toHaveAttribute('aria-disabled', 'true');
     expect(acceptingBtn).toHaveAttribute('aria-busy', 'true');
     // Sibling card's Accept button remains enabled.
     expect(within(firstNameCard).getByRole('button', { name: /^accept$/i })).toBeEnabled();
@@ -1363,10 +1363,14 @@ describe('ClassificationQueueScreen', () => {
     await user.click(within(ssnCard).getByRole('button', { name: /^accept$/i }));
     await user.click(within(firstNameCard).getByRole('button', { name: /^accept$/i }));
 
-    expect(await within(ssnCard).findByRole('button', { name: /accepting…/i })).toBeDisabled();
-    expect(
-      await within(firstNameCard).findByRole('button', { name: /accepting…/i }),
-    ).toBeDisabled();
+    const ssnAcceptingBtn = await within(ssnCard).findByRole('button', { name: /accepting…/i });
+    expect(ssnAcceptingBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(ssnAcceptingBtn).toHaveAttribute('aria-busy', 'true');
+    const firstNameAcceptingBtn = await within(firstNameCard).findByRole('button', {
+      name: /accepting…/i,
+    });
+    expect(firstNameAcceptingBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(firstNameAcceptingBtn).toHaveAttribute('aria-busy', 'true');
 
     // Settle card B first while card A stays in flight.
     await waitFor(() => expect(gates.size).toBe(2));
@@ -1379,7 +1383,9 @@ describe('ClassificationQueueScreen', () => {
       ).not.toBeInTheDocument();
     });
     expect(within(firstNameCard).getByRole('button', { name: /^accept$/i })).toBeEnabled();
-    expect(within(ssnCard).getByRole('button', { name: /accepting…/i })).toBeDisabled();
+    const remainingSsnAcceptingBtn = within(ssnCard).getByRole('button', { name: /accepting…/i });
+    expect(remainingSsnAcceptingBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(remainingSsnAcceptingBtn).toHaveAttribute('aria-busy', 'true');
 
     // Settle card A -> unlocks cleanly without reload.
     gates.get(ssnId!)?.();
@@ -1424,13 +1430,17 @@ describe('ClassificationQueueScreen', () => {
     // Select ssn and start bulk accept.
     await user.click(within(ssnCard).getByRole('checkbox', { name: /select dbo\.Patients\.ssn/i }));
     await user.click(screen.getByRole('button', { name: /accept selected \(1\)/i }));
-    expect(await within(ssnCard).findByRole('button', { name: /accepting…/i })).toBeDisabled();
+    const bulkAcceptingBtn = await within(ssnCard).findByRole('button', { name: /accepting…/i });
+    expect(bulkAcceptingBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(bulkAcceptingBtn).toHaveAttribute('aria-busy', 'true');
 
     // Start single-card reject on first_name while bulk accept is still in flight.
     await user.click(within(firstNameCard).getByRole('button', { name: /^reject$/i }));
-    expect(
-      await within(firstNameCard).findByRole('button', { name: /rejecting…/i }),
-    ).toBeDisabled();
+    const singleRejectingBtn = await within(firstNameCard).findByRole('button', {
+      name: /rejecting…/i,
+    });
+    expect(singleRejectingBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(singleRejectingBtn).toHaveAttribute('aria-busy', 'true');
 
     await waitFor(() => expect(gates.size).toBe(2));
     const [ssnId, firstNameId] = [...gates.keys()];
@@ -1443,7 +1453,9 @@ describe('ClassificationQueueScreen', () => {
       ).not.toBeInTheDocument();
     });
     expect(within(firstNameCard).getByRole('button', { name: /^reject$/i })).toBeEnabled();
-    expect(within(ssnCard).getByRole('button', { name: /accepting…/i })).toBeDisabled();
+    const stillAcceptingBtn = within(ssnCard).getByRole('button', { name: /accepting…/i });
+    expect(stillAcceptingBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(stillAcceptingBtn).toHaveAttribute('aria-busy', 'true');
 
     // Resolve bulk review -> bulk toolbar and card both unlock.
     gates.get(ssnId!)?.();
@@ -2011,7 +2023,9 @@ describe('ClassificationQueueScreen', () => {
     await waitFor(() => {
       expect(unmaskCalls).toBe(1);
     });
-    expect(within(card).getByRole('button', { name: /unmasking…/i })).toBeDisabled();
+    const unmaskingBtn = within(card).getByRole('button', { name: /unmasking…/i });
+    expect(unmaskingBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(unmaskingBtn).toHaveAttribute('aria-busy', 'true');
 
     // Pressing Enter while pending does not trigger a duplicate request.
     await user.keyboard('{Enter}');
@@ -2305,7 +2319,10 @@ describe('ClassificationQueueScreen', () => {
     await waitFor(() => {
       expect(discoverCalls).toBe(1);
     });
-    expect(await screen.findByRole('button', { name: /scanning…/i })).toBeDisabled();
+    const scanningRescanBtn = await screen.findByRole('button', { name: /scanning…/i });
+    expect(scanningRescanBtn).toHaveFocus();
+    expect(scanningRescanBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(scanningRescanBtn).toHaveAttribute('aria-busy', 'true');
     expect(screen.getByTestId('queue-rescan-status-region')).toHaveTextContent(
       /sensitivity re-scan queued/i,
     );
@@ -2531,7 +2548,7 @@ describe('ClassificationQueueScreen', () => {
     );
     const activeJobView = renderAppAs('casey.admin', 'classifications');
     const scanningBtn = await screen.findByRole('button', { name: /scanning…/i });
-    expect(scanningBtn).toBeDisabled();
+    expect(scanningBtn).toHaveAttribute('aria-disabled', 'true');
     expect(scanningBtn).toHaveAttribute('aria-busy', 'true');
     activeJobView.unmount();
 
@@ -3171,5 +3188,127 @@ describe('ClassificationQueueScreen', () => {
     expect(screen.getByTestId('rule-packs-error-region')).toHaveTextContent(
       /failed to update clinical-custom-ids: rule store temporarily locked/i,
     );
+  });
+
+  it('preserves focus on pending card Retry buttons and restores focus after LiveStatusRegion Retry Failed and Re-scan Now actions', async () => {
+    const user = userEvent.setup();
+    let reviewAttempt = 0;
+    let releaseCardRetry!: () => void;
+    let releaseBannerRetry!: () => void;
+
+    server.use(
+      http.post(`${API_BASE}/classifications/:id/review`, async ({ params }) => {
+        reviewAttempt += 1;
+        if (reviewAttempt === 1) {
+          return HttpResponse.json({ error: 'Transient review failure' }, { status: 503 });
+        }
+        if (reviewAttempt === 2) {
+          await new Promise<void>((resolve) => {
+            releaseCardRetry = resolve;
+          });
+          return HttpResponse.json({ error: 'Still failing on card retry' }, { status: 503 });
+        }
+        await new Promise<void>((resolve) => {
+          releaseBannerRetry = resolve;
+        });
+        return HttpResponse.json({
+          id: '00000000-0000-4000-8011-000000000099',
+          column_id: '00000000-0000-4000-8006-000000000001',
+          suggestion_id: String(params.id),
+          label: 'phi.direct',
+          rationale: null,
+          reviewed_by: '00000000-0000-4000-8001-000000000006',
+          version: 1,
+          created_at: '2026-12-26T00:00:00Z',
+        });
+      }),
+    );
+
+    renderAppAs('casey.admin', 'classifications');
+    const ssnCard = await screen.findByRole('article', {
+      name: /classification suggestion for dbo\.Patients\.ssn/i,
+    });
+
+    // 1. Trigger a card review failure -> card Retry button appears.
+    await user.click(within(ssnCard).getByRole('button', { name: /^accept$/i }));
+    const cardRetryBtn = await within(ssnCard).findByRole('button', { name: /^retry$/i });
+
+    // Activate card Retry -> error strip clears while retry runs, restoring focus to card heading instead of document.body.
+    await user.click(cardRetryBtn);
+    await waitFor(() => expect(reviewAttempt).toBe(2));
+    expect(document.activeElement).not.toBe(document.body);
+    expect(within(ssnCard).getByRole('heading', { name: /dbo\.Patients\.ssn/i })).toHaveFocus();
+    const pendingAcceptBtn = within(ssnCard).getByRole('button', { name: /accepting…/i });
+    expect(pendingAcceptBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(pendingAcceptBtn).toHaveAttribute('aria-busy', 'true');
+
+    releaseCardRetry();
+    await waitFor(() => {
+      expect(within(ssnCard).getByRole('button', { name: /^retry$/i })).toBeInTheDocument();
+    });
+
+    // 2. Activate banner Retry Failed -> resolves and switches alert banner to success, restoring focus near queue controls.
+    const retryFailedBtn = await screen.findByRole('button', { name: /retry failed \(1\)/i });
+    await user.click(retryFailedBtn);
+    await waitFor(() => expect(reviewAttempt).toBe(3));
+    releaseBannerRetry();
+
+    await waitFor(() => {
+      expect(screen.queryByRole('button', { name: /retry failed/i })).not.toBeInTheDocument();
+    });
+    expect(document.activeElement).not.toBe(document.body);
+    expect(
+      screen.getByLabelText(/filter suggestions by table or column/i) === document.activeElement ||
+        screen.getByRole('main').contains(document.activeElement),
+    ).toBe(true);
+
+    // 3. Switch to Custom Rules tab -> save a pack so "Re-scan Now" appears, click it, and verify focus restores to heading.
+    let discoverCalls = 0;
+    let releaseDiscover!: () => void;
+    server.use(
+      http.post(`${API_BASE}/connections/:id/discover`, async ({ params }) => {
+        discoverCalls += 1;
+        await new Promise<void>((resolve) => {
+          releaseDiscover = resolve;
+        });
+        return HttpResponse.json(
+          {
+            id: '00000000-0000-4000-8fff-000000000889',
+            connection_id: String(params.id),
+            status: 'pending',
+            trigger_source: 'manual',
+            requested_by: '00000000-0000-4000-8001-000000000006',
+            lease_owner: null,
+            lease_expires_at: null,
+            snapshot_id: null,
+            tables_discovered: 0,
+            suggestions_registered: 0,
+            error_detail: null,
+            created_at: new Date().toISOString(),
+            started_at: null,
+            finished_at: null,
+          },
+          { status: 202 },
+        );
+      }),
+    );
+
+    await user.click(screen.getByRole('tab', { name: /custom rules/i }));
+    const rulesHeading = await screen.findByRole('heading', {
+      name: /custom sensitivity rule packs/i,
+    });
+    const toggleSwitch = await screen.findByRole('switch', {
+      name: /enable regional-billing-codes/i,
+    });
+    await user.click(toggleSwitch);
+
+    const rescanNowBtn = await screen.findByRole('button', { name: /re-scan now/i });
+    await user.click(rescanNowBtn);
+    await waitFor(() => expect(discoverCalls).toBe(1));
+    await waitFor(() => {
+      expect(screen.queryByRole('button', { name: /re-scan now/i })).not.toBeInTheDocument();
+    });
+    expect(rulesHeading).toHaveFocus();
+    releaseDiscover();
   });
 });

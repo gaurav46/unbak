@@ -115,6 +115,7 @@ export function DiscoveryStatusStrip({
       const element = target.current;
       if (!element || !element.isConnected) continue;
       if (element instanceof HTMLButtonElement && element.disabled) continue;
+      if (element.getAttribute('aria-disabled') === 'true') continue;
       restoreFocusOrFallback(target);
       if (document.activeElement === element) return;
     }

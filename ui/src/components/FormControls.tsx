@@ -510,8 +510,9 @@ export interface ActionButtonProps extends ComponentPropsWithRef<'button'> {
   /** True while the mutation or async action triggered by this button is in flight. */
   pending?: boolean;
   /**
-   * When `true`, keeps the button focusable while `pending` (using `aria-disabled="true"`
+   * When `true` (default), keeps the button focusable while `pending` (using `aria-disabled="true"`
    * instead of native `disabled`) so activating the button does not drop keyboard focus.
+   * Pass `false` to opt into native `disabled` while pending.
    */
   preserveFocusWhenPending?: boolean;
   /** Replacement label shown alongside the spinner while `pending` is true. */
@@ -541,7 +542,7 @@ export function ActionButton({
   tone = 'primary',
   type = 'button',
   pending = false,
-  preserveFocusWhenPending = false,
+  preserveFocusWhenPending = true,
   pendingLabel,
   icon,
   disabled,

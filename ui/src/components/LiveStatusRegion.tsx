@@ -104,9 +104,31 @@ export function LiveStatusRegion({
     restoreOnUnmount: true,
   });
 
+  const armPoliteActionFocusRestore = useDismissFocusRestore({
+    isVisible: Boolean(politeMessage && action),
+    returnFocusRef,
+    restoreOnUnmount: true,
+  });
+
+  const armAlertActionFocusRestore = useDismissFocusRestore({
+    isVisible: Boolean(alertMessage && action),
+    returnFocusRef,
+    restoreOnUnmount: true,
+  });
+
   const handleDismiss = () => {
     armFocusRestore();
     onDismiss?.();
+  };
+
+  const handlePoliteAction = () => {
+    armPoliteActionFocusRestore();
+    action?.onClick();
+  };
+
+  const handleAlertAction = () => {
+    armAlertActionFocusRestore();
+    action?.onClick();
   };
 
   return (
@@ -137,7 +159,7 @@ export function LiveStatusRegion({
             {action && (
               <button
                 type="button"
-                onClick={action.onClick}
+                onClick={handlePoliteAction}
                 className={`rounded-full border px-3 py-1 text-xs font-semibold transition-colors shrink-0 ${styles.actionButton}`}
               >
                 {action.label}
@@ -171,7 +193,7 @@ export function LiveStatusRegion({
               {action && (
                 <button
                   type="button"
-                  onClick={action.onClick}
+                  onClick={handleAlertAction}
                   className={`rounded-full border px-3 py-1 text-xs font-semibold transition-colors shrink-0 ${styles.actionButton}`}
                 >
                   {action.label}
