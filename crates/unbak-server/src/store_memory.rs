@@ -2983,6 +2983,12 @@ struct RunPartitionStatusCounts {
     completed: u32,
 }
 
+#[derive(Debug, Default)]
+struct PrunedNotificationChannels {
+    pruned_channel_ids: Vec<Uuid>,
+    auto_paused_channel_ids: Vec<Uuid>,
+}
+
 /// Aggregate per-table row and byte counters from the latest completed run for the given policy
 /// and connection so downstream and upstream-lookup subset estimates can be calibrated.
 fn latest_completed_run_calibration(
@@ -8387,6 +8393,39 @@ impl InMemoryStore {
         self.notification_subscription_mask.store(mask);
     }
 
+    fn prune_deleted_pipelines_from_notification_channels(
+        channels: &mut BTreeMap<Uuid, NotificationChannel>,
+        deleted_pipeline_ids: &[Uuid],
+    ) -> PrunedNotificationChannels {
+        let mut result = PrunedNotificationChannels::default();
+        if deleted_pipeline_ids.is_empty() {
+            return result;
+        }
+        let now = Timestamp::now();
+        for channel in channels.values_mut() {
+            if channel.pipeline_ids.is_empty() {
+                continue;
+            }
+            let before_len = channel.pipeline_ids.len();
+            channel
+                .pipeline_ids
+                .retain(|pid| !deleted_pipeline_ids.contains(pid));
+            if channel.pipeline_ids.len() < before_len {
+                result.pruned_channel_ids.push(channel.id);
+                channel.updated_at = now;
+                if channel.pipeline_ids.is_empty() {
+                    let was_enabled = channel.enabled;
+                    channel.enabled = false;
+                    if was_enabled {
+                        channel.auto_paused_reason = Some("scoped_pipeline_deleted".to_owned());
+                        result.auto_paused_channel_ids.push(channel.id);
+                    }
+                }
+            }
+        }
+        result
+    }
+
     fn write(&self) -> Result<RwLockWriteGuard<'_, StoreInner>> {
         self.inner
             .write()
@@ -11194,6 +11233,7 @@ impl MetadataStore for InMemoryStore {
                 )));
             }
 
+            let mut pruned_channels = PrunedNotificationChannels::default();
             if cascade {
                 for &pipeline_id in &dependent_pipeline_ids {
                     if let Some(active_run) = guard.find_blocking_active_run(pipeline_id) {
@@ -11278,6 +11318,16 @@ impl MetadataStore for InMemoryStore {
                     }
                     guard.policies.remove(&policy_id);
                     guard.sync_policy_preset_index(policy_id);
+                }
+
+                let deleted_pipeline_ids: Vec<Uuid> =
+                    dependent_pipeline_ids.iter().copied().collect();
+                pruned_channels = Self::prune_deleted_pipelines_from_notification_channels(
+                    &mut guard.notification_channels,
+                    &deleted_pipeline_ids,
+                );
+                if !pruned_channels.pruned_channel_ids.is_empty() {
+                    self.publish_notification_routing_snapshot(&guard.notification_channels);
                 }
             }
 
@@ -11409,21 +11459,30 @@ impl MetadataStore for InMemoryStore {
                 || pipelines_deleted > 0;
 
             let audit_event = if deleted {
+                let mut metadata = json!({
+                    "cascade": cascade,
+                    "connections_deleted": connections_deleted,
+                    "sinks_deleted": sinks_deleted,
+                    "snapshots_deleted": snapshots_deleted,
+                    "suggestions_deleted": suggestions_deleted,
+                    "policies_deleted": policies_deleted,
+                    "pipelines_deleted": pipelines_deleted,
+                });
+                if !pruned_channels.pruned_channel_ids.is_empty() {
+                    metadata["pruned_notification_channel_ids"] =
+                        json!(pruned_channels.pruned_channel_ids);
+                }
+                if !pruned_channels.auto_paused_channel_ids.is_empty() {
+                    metadata["auto_paused_notification_channel_ids"] =
+                        json!(pruned_channels.auto_paused_channel_ids);
+                }
                 Some(AuditEvent {
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
                     action: "onboarding.sample_dataset.delete".to_owned(),
                     resource_kind: "sample_dataset".to_owned(),
                     resource_id: SAMPLE_CONNECTION_ID.to_string(),
-                    metadata: json!({
-                        "cascade": cascade,
-                        "connections_deleted": connections_deleted,
-                        "sinks_deleted": sinks_deleted,
-                        "snapshots_deleted": snapshots_deleted,
-                        "suggestions_deleted": suggestions_deleted,
-                        "policies_deleted": policies_deleted,
-                        "pipelines_deleted": pipelines_deleted,
-                    }),
+                    metadata,
                 })
             } else {
                 None
@@ -17687,13 +17746,31 @@ impl MetadataStore for InMemoryStore {
                 }
             }
 
+            let pruned_channels = Self::prune_deleted_pipelines_from_notification_channels(
+                &mut guard.notification_channels,
+                &[pipeline_id],
+            );
+            if !pruned_channels.pruned_channel_ids.is_empty() {
+                self.publish_notification_routing_snapshot(&guard.notification_channels);
+            }
+
+            let mut metadata = json!({"name": existing.name});
+            if !pruned_channels.pruned_channel_ids.is_empty() {
+                metadata["pruned_notification_channel_ids"] =
+                    json!(pruned_channels.pruned_channel_ids);
+            }
+            if !pruned_channels.auto_paused_channel_ids.is_empty() {
+                metadata["auto_paused_notification_channel_ids"] =
+                    json!(pruned_channels.auto_paused_channel_ids);
+            }
+
             let audit_event = AuditEvent {
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "pipeline.delete".to_owned(),
                 resource_kind: "pipeline".to_owned(),
                 resource_id: pipeline_id.to_string(),
-                metadata: json!({"name": existing.name}),
+                metadata,
             };
             Ok((
                 DeletePipelineResponse {
@@ -23849,6 +23926,7 @@ impl MetadataStore for InMemoryStore {
                 pipeline_ids,
                 environments,
                 enabled: req.enabled,
+                auto_paused_reason: None,
                 secret_id: req.secret_id,
                 custom_headers,
                 payload_properties,
@@ -23912,6 +23990,7 @@ impl MetadataStore for InMemoryStore {
                 existing_kind,
                 existing_url,
                 existing_recipients,
+                existing_pipeline_ids,
                 existing_secret_id,
                 existing_custom_headers,
                 existing_payload_properties,
@@ -23923,6 +24002,7 @@ impl MetadataStore for InMemoryStore {
                         existing.kind,
                         existing.url.clone(),
                         existing.recipients.clone(),
+                        existing.pipeline_ids.clone(),
                         existing.secret_id,
                         existing.custom_headers.clone(),
                         existing.payload_properties.clone(),
@@ -23993,7 +24073,9 @@ impl MetadataStore for InMemoryStore {
             )?;
             if let Some(ref pipeline_ids) = next_pipeline_ids {
                 for &pipeline_id in pipeline_ids {
-                    if !guard.pipelines.contains_key(&pipeline_id) {
+                    if !existing_pipeline_ids.contains(&pipeline_id)
+                        && !guard.pipelines.contains_key(&pipeline_id)
+                    {
                         return Err(ServerError::NotFound {
                             resource: "pipeline",
                             id: pipeline_id.to_string(),
@@ -24029,6 +24111,9 @@ impl MetadataStore for InMemoryStore {
                     entry.events = events;
                 }
                 if let Some(pipeline_ids) = next_pipeline_ids {
+                    if !pipeline_ids.is_empty() {
+                        entry.auto_paused_reason = None;
+                    }
                     entry.pipeline_ids = pipeline_ids;
                 }
                 if let Some(environments) = next_environments {
@@ -24036,6 +24121,9 @@ impl MetadataStore for InMemoryStore {
                 }
                 if let Some(enabled) = req.enabled {
                     entry.enabled = enabled;
+                    if enabled {
+                        entry.auto_paused_reason = None;
+                    }
                 }
                 entry.secret_id = next_secret_id;
                 entry.custom_headers = validated_custom_headers;
@@ -54612,5 +54700,386 @@ mod tests {
         assert!(cleared.schedule_cron.is_none());
         assert!(!cleared.schedule_enabled);
         assert!(cleared.next_run_at.is_none());
+    }
+
+    #[tokio::test]
+    async fn delete_pipeline_prunes_channel_scopes_and_auto_pauses_last_scoped_channel() {
+        let store = InMemoryStore::new();
+        let (op, p1) = setup_lineage_test_pipeline(&store, simple_public_table_rules()).await;
+        let p2 = store
+            .clone_pipeline(
+                &op,
+                p1.id,
+                ClonePipelineRequest {
+                    name: "second-scoped-pipeline".to_owned(),
+                    ..ClonePipelineRequest::default()
+                },
+            )
+            .await
+            .expect("clone second pipeline");
+
+        let single_scoped = store
+            .create_notification_channel(
+                &op,
+                CreateNotificationChannelRequest {
+                    name: "single-scoped-alerts".to_owned(),
+                    kind: NotificationChannelKind::SlackWebhook,
+                    url: "https://hooks.slack.com/services/T000/B000/SINGLE".to_owned(),
+                    recipients: Vec::new(),
+                    events: vec![crate::RealtimeEventKind::RunFailed],
+                    pipeline_ids: vec![p1.id],
+                    environments: Vec::new(),
+                    enabled: true,
+                    secret_id: None,
+                    custom_headers: Vec::new(),
+                    payload_properties: Vec::new(),
+                },
+            )
+            .await
+            .expect("create single-scoped channel");
+
+        let multi_scoped = store
+            .create_notification_channel(
+                &op,
+                CreateNotificationChannelRequest {
+                    name: "multi-scoped-alerts".to_owned(),
+                    kind: NotificationChannelKind::SlackWebhook,
+                    url: "https://hooks.slack.com/services/T000/B000/MULTI".to_owned(),
+                    recipients: Vec::new(),
+                    events: vec![crate::RealtimeEventKind::RunFailed],
+                    pipeline_ids: vec![p1.id, p2.id],
+                    environments: Vec::new(),
+                    enabled: true,
+                    secret_id: None,
+                    custom_headers: Vec::new(),
+                    payload_properties: Vec::new(),
+                },
+            )
+            .await
+            .expect("create multi-scoped channel");
+
+        let workspace_wide = store
+            .create_notification_channel(
+                &op,
+                CreateNotificationChannelRequest {
+                    name: "workspace-wide-alerts".to_owned(),
+                    kind: NotificationChannelKind::SlackWebhook,
+                    url: "https://hooks.slack.com/services/T000/B000/ALL".to_owned(),
+                    recipients: Vec::new(),
+                    events: vec![crate::RealtimeEventKind::RunFailed],
+                    pipeline_ids: Vec::new(),
+                    environments: Vec::new(),
+                    enabled: true,
+                    secret_id: None,
+                    custom_headers: Vec::new(),
+                    payload_properties: Vec::new(),
+                },
+            )
+            .await
+            .expect("create workspace-wide channel");
+
+        store
+            .delete_pipeline(&op, p1.id)
+            .await
+            .expect("delete first pipeline");
+
+        let single_after = store
+            .get_notification_channel(single_scoped.id)
+            .await
+            .expect("get single channel");
+        assert!(single_after.pipeline_ids.is_empty());
+        assert!(!single_after.enabled);
+        assert_eq!(
+            single_after.auto_paused_reason.as_deref(),
+            Some("scoped_pipeline_deleted")
+        );
+
+        let multi_after = store
+            .get_notification_channel(multi_scoped.id)
+            .await
+            .expect("get multi channel");
+        assert_eq!(multi_after.pipeline_ids, vec![p2.id]);
+        assert!(multi_after.enabled);
+        assert!(multi_after.auto_paused_reason.is_none());
+
+        let wide_after = store
+            .get_notification_channel(workspace_wide.id)
+            .await
+            .expect("get workspace-wide channel");
+        assert!(wide_after.pipeline_ids.is_empty());
+        assert!(wide_after.enabled);
+        assert!(wide_after.auto_paused_reason.is_none());
+
+        let audit = store
+            .list_audit(AuditListParams {
+                action: Some("pipeline.delete".to_owned()),
+                ..AuditListParams::default()
+            })
+            .await
+            .expect("list pipeline.delete audit entries");
+        let entry = audit
+            .entries
+            .into_iter()
+            .find(|e| e.resource_id == p1.id.to_string())
+            .expect("pipeline.delete audit entry");
+        let pruned_ids = entry.metadata["pruned_notification_channel_ids"]
+            .as_array()
+            .expect("pruned_notification_channel_ids array");
+        assert!(pruned_ids.contains(&json!(single_scoped.id)));
+        assert!(pruned_ids.contains(&json!(multi_scoped.id)));
+        let auto_paused_ids = entry.metadata["auto_paused_notification_channel_ids"]
+            .as_array()
+            .expect("auto_paused_notification_channel_ids array");
+        assert_eq!(auto_paused_ids, &[json!(single_scoped.id)]);
+
+        // Re-enabling the channel clears auto_paused_reason.
+        let resumed = store
+            .update_notification_channel(
+                &op,
+                single_scoped.id,
+                UpdateNotificationChannelRequest {
+                    enabled: Some(true),
+                    ..UpdateNotificationChannelRequest::default()
+                },
+            )
+            .await
+            .expect("re-enable single channel");
+        assert!(resumed.enabled);
+        assert!(resumed.auto_paused_reason.is_none());
+    }
+
+    #[tokio::test]
+    async fn delete_sample_dataset_cascade_prunes_and_auto_pauses_notification_channels() {
+        let store = InMemoryStore::new();
+        let admin = mk_fast_user(&store, "sample-cascade-admin", vec![Role::Admin]).await;
+        let seeded = store
+            .seed_sample_dataset(Some(&admin))
+            .await
+            .expect("seed sample dataset");
+
+        let policy = store
+            .create_policy(
+                &admin,
+                CreatePolicyRequest {
+                    name: "sample-policy".to_owned(),
+                    description: "sample policy".to_owned(),
+                    connection_id: seeded.connection.id,
+                    sink_id: seeded.sink.id,
+                    environment: PolicyEnvironment::LowerEnv,
+                    target_mode: TargetMode::Lake,
+                },
+            )
+            .await
+            .expect("create sample policy");
+        let pv = store
+            .create_policy_version(
+                &admin,
+                policy.id,
+                CreatePolicyVersionRequest {
+                    definition: PolicyDefinition {
+                        tables: simple_public_table_rules(),
+                        subsetting: None,
+                    },
+                },
+            )
+            .await
+            .expect("create policy version");
+        store
+            .submit_policy_version(&admin, policy.id, pv.version)
+            .await
+            .expect("submit policy version");
+        let approver = mk_fast_user(&store, "peer-approver", vec![Role::Admin]).await;
+        store
+            .approve_policy_version(
+                &approver,
+                policy.id,
+                pv.version,
+                ApprovalDecisionRequest {
+                    comment: "approved".to_owned(),
+                },
+            )
+            .await
+            .expect("approve policy version");
+
+        let pipeline = store
+            .create_pipeline(
+                &admin,
+                CreatePipelineRequest {
+                    name: "sample-cascade-pipeline".to_owned(),
+                    connection_id: seeded.connection.id,
+                    sink_id: seeded.sink.id,
+                    policy_id: policy.id,
+                    policy_version: pv.version,
+                    target_mode: TargetMode::Lake,
+                    drift_policy: None,
+                    pre_run_freshness_check_enabled: None,
+                    pre_run_freshness_limit_secs: None,
+                    schedule_cron: None,
+                    schedule_timezone: None,
+                    post_job_scripts: Vec::new(),
+                    retry_max_attempts: None,
+                    retry_initial_delay_secs: None,
+                    retry_max_delay_secs: None,
+                    retry_backoff_multiplier: None,
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
+                    tag_ids: Vec::new(),
+                },
+            )
+            .await
+            .expect("create sample pipeline");
+
+        let channel = store
+            .create_notification_channel(
+                &admin,
+                CreateNotificationChannelRequest {
+                    name: "sample-scoped-channel".to_owned(),
+                    kind: NotificationChannelKind::SlackWebhook,
+                    url: "https://hooks.slack.com/services/T000/B000/SAMPLE".to_owned(),
+                    recipients: Vec::new(),
+                    events: vec![crate::RealtimeEventKind::RunFailed],
+                    pipeline_ids: vec![pipeline.id],
+                    environments: Vec::new(),
+                    enabled: true,
+                    secret_id: None,
+                    custom_headers: Vec::new(),
+                    payload_properties: Vec::new(),
+                },
+            )
+            .await
+            .expect("create channel scoped to sample pipeline");
+
+        let deleted = store
+            .delete_sample_dataset(&admin, true)
+            .await
+            .expect("cascade delete sample dataset");
+        assert!(deleted.deleted);
+        assert_eq!(deleted.pipelines_deleted, 1);
+
+        let channel_after = store
+            .get_notification_channel(channel.id)
+            .await
+            .expect("get channel after sample cascade");
+        assert!(channel_after.pipeline_ids.is_empty());
+        assert!(!channel_after.enabled);
+        assert_eq!(
+            channel_after.auto_paused_reason.as_deref(),
+            Some("scoped_pipeline_deleted")
+        );
+
+        let audit = store
+            .list_audit(AuditListParams {
+                action: Some("onboarding.sample_dataset.delete".to_owned()),
+                ..AuditListParams::default()
+            })
+            .await
+            .expect("list sample dataset delete audit");
+        let entry = audit
+            .entries
+            .first()
+            .expect("sample dataset delete audit entry");
+        assert_eq!(
+            entry.metadata["pruned_notification_channel_ids"],
+            json!([channel.id])
+        );
+        assert_eq!(
+            entry.metadata["auto_paused_notification_channel_ids"],
+            json!([channel.id])
+        );
+    }
+
+    #[tokio::test]
+    async fn update_notification_channel_allows_legacy_deleted_pipeline_ids_but_rejects_new_missing_ids()
+     {
+        let store = InMemoryStore::new();
+        let (op, live_pipeline) =
+            setup_lineage_test_pipeline(&store, simple_public_table_rules()).await;
+
+        let channel = store
+            .create_notification_channel(
+                &op,
+                CreateNotificationChannelRequest {
+                    name: "legacy-scope-channel".to_owned(),
+                    kind: NotificationChannelKind::SlackWebhook,
+                    url: "https://hooks.slack.com/services/T000/B000/LEGACY".to_owned(),
+                    recipients: Vec::new(),
+                    events: vec![crate::RealtimeEventKind::RunFailed],
+                    pipeline_ids: vec![live_pipeline.id],
+                    environments: Vec::new(),
+                    enabled: true,
+                    secret_id: None,
+                    custom_headers: Vec::new(),
+                    payload_properties: Vec::new(),
+                },
+            )
+            .await
+            .expect("create channel");
+
+        // Simulate a legacy channel that already holds a deleted pipeline ID.
+        let legacy_deleted_id = Uuid::new_v4();
+        {
+            let mut guard = store.write().expect("lock store");
+            guard
+                .notification_channels
+                .get_mut(&channel.id)
+                .expect("channel exists")
+                .pipeline_ids
+                .push(legacy_deleted_id);
+        }
+
+        // 1. Editing unrelated fields while leaving pipeline_ids untouched succeeds.
+        let renamed = store
+            .update_notification_channel(
+                &op,
+                channel.id,
+                UpdateNotificationChannelRequest {
+                    name: Some("legacy-scope-renamed".to_owned()),
+                    pipeline_ids: Some(vec![live_pipeline.id, legacy_deleted_id]),
+                    ..UpdateNotificationChannelRequest::default()
+                },
+            )
+            .await
+            .expect("rename channel with existing deleted pipeline ID");
+        assert_eq!(renamed.name, "legacy-scope-renamed");
+        assert_eq!(
+            renamed.pipeline_ids,
+            vec![live_pipeline.id, legacy_deleted_id]
+        );
+
+        // 2. Removing the deleted pipeline ID succeeds.
+        let cleaned = store
+            .update_notification_channel(
+                &op,
+                channel.id,
+                UpdateNotificationChannelRequest {
+                    pipeline_ids: Some(vec![live_pipeline.id]),
+                    ..UpdateNotificationChannelRequest::default()
+                },
+            )
+            .await
+            .expect("remove deleted pipeline ID");
+        assert_eq!(cleaned.pipeline_ids, vec![live_pipeline.id]);
+
+        // 3. Adding a newly supplied nonexistent pipeline ID still fails with 404.
+        let brand_new_missing = Uuid::new_v4();
+        let err = store
+            .update_notification_channel(
+                &op,
+                channel.id,
+                UpdateNotificationChannelRequest {
+                    pipeline_ids: Some(vec![live_pipeline.id, brand_new_missing]),
+                    ..UpdateNotificationChannelRequest::default()
+                },
+            )
+            .await
+            .expect_err("adding brand-new nonexistent pipeline ID must fail");
+        assert!(matches!(
+            err,
+            ServerError::NotFound {
+                resource: "pipeline",
+                ..
+            }
+        ));
     }
 }

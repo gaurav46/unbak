@@ -5020,6 +5020,25 @@ export const handlers: HttpHandler[] = [
           (pv) => !dependentPolicyIds.has(pv.policy_id),
         );
         state.policies = state.policies.filter((p) => !dependentPolicyIds.has(p.id));
+        if (dependentPipelineIds.size > 0) {
+          const nowIso = new Date().toISOString();
+          for (const channel of state.notificationChannels) {
+            const currentIds = channel.pipeline_ids ?? [];
+            if (currentIds.length === 0) continue;
+            const remaining = currentIds.filter((pid) => !dependentPipelineIds.has(pid));
+            if (remaining.length < currentIds.length) {
+              channel.pipeline_ids = remaining;
+              channel.updated_at = nowIso;
+              if (remaining.length === 0) {
+                const wasEnabled = channel.enabled;
+                channel.enabled = false;
+                if (wasEnabled) {
+                  channel.auto_paused_reason = 'scoped_pipeline_deleted';
+                }
+              }
+            }
+          }
+        }
       }
 
       const suggestionsDeleted = state.suggestions.filter((s) =>
@@ -10371,13 +10390,43 @@ export const handlers: HttpHandler[] = [
       }
     }
 
+    const prunedChannelIds: string[] = [];
+    const autoPausedChannelIds: string[] = [];
+    const pruneNowIso = new Date().toISOString();
+    for (const channel of state.notificationChannels) {
+      const currentIds = channel.pipeline_ids ?? [];
+      if (currentIds.length === 0) continue;
+      const remaining = currentIds.filter((pid) => pid !== pipelineId);
+      if (remaining.length < currentIds.length) {
+        prunedChannelIds.push(channel.id);
+        channel.pipeline_ids = remaining;
+        channel.updated_at = pruneNowIso;
+        if (remaining.length === 0) {
+          const wasEnabled = channel.enabled;
+          channel.enabled = false;
+          if (wasEnabled) {
+            channel.auto_paused_reason = 'scoped_pipeline_deleted';
+            autoPausedChannelIds.push(channel.id);
+          }
+        }
+      }
+    }
+
     await appendMockAuditEntry(state, {
       actor_id: caller.id,
       actor_role: primaryRoleOf(caller),
       action: 'pipeline.delete',
       resource_kind: 'pipeline',
       resource_id: pipelineId,
-      metadata: { name: existing.name },
+      metadata: {
+        name: existing.name,
+        ...(prunedChannelIds.length > 0
+          ? { pruned_notification_channel_ids: prunedChannelIds }
+          : {}),
+        ...(autoPausedChannelIds.length > 0
+          ? { auto_paused_notification_channel_ids: autoPausedChannelIds }
+          : {}),
+      },
     });
     emitMockEvent(caller, {
       kind: 'pipeline_deleted',
@@ -12215,11 +12264,15 @@ export const handlers: HttpHandler[] = [
       channel.events = [...new Set(body.events)];
     }
     if (body.pipeline_ids !== undefined && body.pipeline_ids !== null) {
+      const existingPipelineIds = channel.pipeline_ids ?? [];
       const pipelineIds = [...new Set(body.pipeline_ids)];
       for (const pid of pipelineIds) {
-        if (!state.pipelines.some((p) => p.id === pid)) {
+        if (!existingPipelineIds.includes(pid) && !state.pipelines.some((p) => p.id === pid)) {
           throw notFound('pipeline', pid);
         }
+      }
+      if (pipelineIds.length > 0) {
+        channel.auto_paused_reason = null;
       }
       channel.pipeline_ids = pipelineIds;
     }
@@ -12228,6 +12281,9 @@ export const handlers: HttpHandler[] = [
     }
     if (body.enabled !== undefined && body.enabled !== null) {
       channel.enabled = body.enabled;
+      if (body.enabled) {
+        channel.auto_paused_reason = null;
+      }
     }
     if (nextKind !== 'email' && body.secret_id !== undefined) {
       if (body.secret_id !== null) {

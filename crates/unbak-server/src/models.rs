@@ -7360,6 +7360,10 @@ pub struct NotificationChannel {
     pub environments: Vec<PolicyEnvironment>,
     /// Whether outbound delivery is currently enabled for this channel.
     pub enabled: bool,
+    /// Safe metadata-only reason explaining why the channel was automatically paused (for example
+    /// `"scoped_pipeline_deleted"` when its last scoped pipeline was deleted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_paused_reason: Option<String>,
     /// Optional envelope-encrypted secret reference used for HMAC-SHA256 signing of generic webhooks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret_id: Option<Uuid>,
@@ -7387,6 +7391,7 @@ impl fmt::Debug for NotificationChannel {
             .field("pipeline_ids", &self.pipeline_ids)
             .field("environments", &self.environments)
             .field("enabled", &self.enabled)
+            .field("auto_paused_reason", &self.auto_paused_reason)
             .field("secret_id", &self.secret_id)
             .field("custom_headers", &self.custom_headers)
             .field("payload_properties", &self.payload_properties)

@@ -2654,4 +2654,178 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
       within(formRegion).getByText('Select at least one subscribed event.'),
     ).toBeInTheDocument();
   });
+
+  it('renders auto-paused and deleted-pipeline warning badges, exposes Other subscribed events, and removes deleted pipelines cleanly', async () => {
+    const user = userEvent.setup();
+    const channelId = '00000000-0000-4000-8020-000000000199';
+    const deletedPipelineId = 'f4a9c210-0000-4000-8000-000000000001';
+    let currentChannel = {
+      id: channelId,
+      name: 'Prod Failure Alerts',
+      kind: 'slack_webhook' as const,
+      url: 'https://hooks.slack.com/services/T000/B000/XXXX',
+      recipients: [],
+      events: ['run_failed', 'worker_fleet_updated'],
+      pipeline_ids: [deletedPipelineId],
+      environments: ['prod-analytics'],
+      enabled: false,
+      auto_paused_reason: 'scoped_pipeline_deleted' as string | null,
+      secret_id: null,
+      custom_headers: [],
+      payload_properties: [],
+      created_at: '2026-12-01T10:00:00Z',
+      updated_at: '2026-12-01T10:05:00Z',
+    };
+    const patchBodies: Record<string, unknown>[] = [];
+
+    server.use(
+      http.get(`${API_BASE}/notifications/channels`, () => HttpResponse.json([currentChannel])),
+      http.patch(`${API_BASE}/notifications/channels/${channelId}`, async ({ request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        patchBodies.push(body);
+        currentChannel = {
+          ...currentChannel,
+          name: (body.name as string | undefined) ?? currentChannel.name,
+          events: (body.events as string[] | undefined) ?? currentChannel.events,
+          pipeline_ids: (body.pipeline_ids as string[] | undefined) ?? currentChannel.pipeline_ids,
+          enabled: (body.enabled as boolean | undefined) ?? currentChannel.enabled,
+          auto_paused_reason: body.enabled === true ? null : currentChannel.auto_paused_reason,
+          updated_at: '2026-12-01T10:10:00Z',
+        };
+        return HttpResponse.json(currentChannel);
+      }),
+    );
+
+    renderAppAs('casey.admin', 'security');
+    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+
+    const channelsRegion = await screen.findByRole('region', {
+      name: /configured alert channels/i,
+    });
+    expect(await within(channelsRegion).findByText('Prod Failure Alerts')).toBeInTheDocument();
+    expect(
+      within(channelsRegion).getByText('Auto-paused: scoped pipeline deleted'),
+    ).toBeInTheDocument();
+    expect(await within(channelsRegion).findByText(/deleted pipeline \(/i)).toBeInTheDocument();
+    expect(within(channelsRegion).getByText('f4a9c210')).toBeInTheDocument();
+    expect(within(channelsRegion).queryByText('pipeline:f4a9c210')).not.toBeInTheDocument();
+    expect(within(channelsRegion).getByText('Worker fleet updated')).toBeInTheDocument();
+
+    // Open Edit Alert Channel form
+    await user.click(
+      within(channelsRegion).getByRole('button', { name: /^edit prod failure alerts$/i }),
+    );
+    const editForm = screen.getByRole('region', { name: /edit alert channel/i });
+
+    // Other subscribed events subsection shows the extra backend event kind as a checked checkbox
+    expect(within(editForm).getByText('Other subscribed events (1)')).toBeInTheDocument();
+    const extraEventCheckbox = within(editForm).getByRole('checkbox', {
+      name: /worker fleet updated/i,
+    });
+    expect(extraEventCheckbox).toBeChecked();
+    await user.click(extraEventCheckbox);
+    expect(extraEventCheckbox).not.toBeChecked();
+    expect(within(editForm).getByText('Other subscribed events (0)')).toBeInTheDocument();
+
+    // Deleted pipeline callout appears above live checklist and supports bulk removal
+    expect(within(editForm).getByText('1 deleted pipeline in scope')).toBeInTheDocument();
+    await user.click(within(editForm).getByRole('button', { name: /remove deleted pipelines/i }));
+    expect(within(editForm).queryByText('1 deleted pipeline in scope')).not.toBeInTheDocument();
+
+    await user.click(within(editForm).getByRole('button', { name: /update channel/i }));
+    expect(
+      await within(editForm).findByText(/updated alert channel "prod failure alerts"/i),
+    ).toBeInTheDocument();
+
+    expect(patchBodies).toHaveLength(1);
+    expect(patchBodies[0]).toMatchObject({
+      events: ['run_failed'],
+      pipeline_ids: [],
+    });
+  });
+
+  it('allows operators without catalog:read to view preserved scope chips, remove deleted pipelines, and save edits', async () => {
+    const user = userEvent.setup();
+    const baseSession = issueMockSession('casey.admin');
+    const noCatalogSession = {
+      ...baseSession,
+      user: {
+        ...baseSession.user,
+        permissions: baseSession.user.permissions.filter((perm) => perm !== 'catalog:read'),
+      },
+    };
+    const channelId = '00000000-0000-4000-8020-000000000201';
+    const preservedPipelineId = 'd1e2f3a4-0000-4000-8000-000000000002';
+    let currentChannel = {
+      id: channelId,
+      name: 'No Catalog Ops Channel',
+      kind: 'slack_webhook' as const,
+      url: 'https://hooks.slack.com/services/T000/B000/NOCAT',
+      recipients: [],
+      events: ['run_failed'],
+      pipeline_ids: [preservedPipelineId],
+      environments: [],
+      enabled: true,
+      secret_id: null,
+      custom_headers: [],
+      payload_properties: [],
+      created_at: '2026-12-01T10:00:00Z',
+      updated_at: '2026-12-01T10:05:00Z',
+    };
+    const patchBodies: Record<string, unknown>[] = [];
+
+    server.use(
+      http.get(`${API_BASE}/notifications/channels`, () => HttpResponse.json([currentChannel])),
+      http.patch(`${API_BASE}/notifications/channels/${channelId}`, async ({ request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        patchBodies.push(body);
+        currentChannel = {
+          ...currentChannel,
+          name: (body.name as string | undefined) ?? currentChannel.name,
+          pipeline_ids: (body.pipeline_ids as string[] | undefined) ?? currentChannel.pipeline_ids,
+          updated_at: '2026-12-01T10:10:00Z',
+        };
+        return HttpResponse.json(currentChannel);
+      }),
+    );
+
+    render(<App initialScreen="security" initialSession={noCatalogSession} />);
+    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+
+    const channelsRegion = await screen.findByRole('region', {
+      name: /configured alert channels/i,
+    });
+    expect(await within(channelsRegion).findByText('No Catalog Ops Channel')).toBeInTheDocument();
+    expect(within(channelsRegion).getByText(/scoped pipeline \(/i)).toBeInTheDocument();
+    expect(within(channelsRegion).getByText('d1e2f3a4')).toBeInTheDocument();
+
+    await user.click(
+      within(channelsRegion).getByRole('button', { name: /^edit no catalog ops channel$/i }),
+    );
+    const editForm = screen.getByRole('region', { name: /edit alert channel/i });
+
+    expect(within(editForm).getByText('1 preserved pipeline in scope')).toBeInTheDocument();
+    expect(
+      within(editForm).getByRole('button', { name: /remove scoped pipeline d1e2f3a4/i }),
+    ).toBeInTheDocument();
+
+    // Remove the preserved pipeline chip and rename the channel
+    await user.click(within(editForm).getByRole('button', { name: /remove deleted pipelines/i }));
+    expect(within(editForm).queryByText('1 preserved pipeline in scope')).not.toBeInTheDocument();
+
+    const nameInput = within(editForm).getByLabelText(/^name$/i);
+    await user.clear(nameInput);
+    await user.click(nameInput);
+    await user.paste('No Catalog Ops Renamed');
+    await user.click(within(editForm).getByRole('button', { name: /update channel/i }));
+
+    expect(
+      await within(editForm).findByText(/updated alert channel "no catalog ops renamed"/i),
+    ).toBeInTheDocument();
+    expect(patchBodies).toHaveLength(1);
+    expect(patchBodies[0]).toMatchObject({
+      name: 'No Catalog Ops Renamed',
+      pipeline_ids: [],
+    });
+  });
 });

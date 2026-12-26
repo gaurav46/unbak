@@ -160,7 +160,12 @@ const ALL_EVENT_LABELS: ReadonlyMap<RealtimeEventKind, string> = new Map(
 );
 
 function eventKindLabel(kind: RealtimeEventKind): string {
-  return ALL_EVENT_LABELS.get(kind) ?? kind.replaceAll('_', ' ');
+  const mapped = ALL_EVENT_LABELS.get(kind);
+  if (mapped) {
+    return mapped;
+  }
+  const readable = kind.replaceAll('_', ' ');
+  return readable.length > 0 ? readable.charAt(0).toUpperCase() + readable.slice(1) : readable;
 }
 
 const ENVIRONMENT_OPTIONS: readonly {
@@ -713,6 +718,7 @@ export function NotificationChannelsPanel({
   const configuredChannelsHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const configureSmtpButtonRef = useRef<HTMLButtonElement | null>(null);
   const deliveryChannelFilterRef = useRef<HTMLSelectElement | null>(null);
+  const pipelinesFieldsetRef = useRef<HTMLFieldSetElement | null>(null);
 
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editBaseline, setEditBaseline] = useState<ChannelFormSnapshot | null>(null);
@@ -867,6 +873,42 @@ export function NotificationChannelsPanel({
   const pipelineNameById = useMemo(
     () => new Map(pipelines.map((pipeline) => [pipeline.id, pipeline.name])),
     [pipelines],
+  );
+  const unresolvedPipelineIds = useMemo(() => {
+    if (canReadCatalog) {
+      if (!pipelinesQuery.isSuccess) {
+        return [];
+      }
+      return selectedPipelineIds.filter((pid) => !pipelineNameById.has(pid));
+    }
+    return selectedPipelineIds;
+  }, [canReadCatalog, pipelinesQuery.isSuccess, selectedPipelineIds, pipelineNameById]);
+  const armUnresolvedPipelinesFocusRestore = useDismissFocusRestore({
+    isVisible: unresolvedPipelineIds.length > 0,
+    returnFocusRef: pipelinesFieldsetRef,
+  });
+  const removeUnresolvedPipelines = useCallback(() => {
+    if (unresolvedPipelineIds.length === 0) {
+      return;
+    }
+    armUnresolvedPipelinesFocusRestore();
+    const toRemove = new Set(unresolvedPipelineIds);
+    setSelectedPipelineIds((prev) => prev.filter((pid) => !toRemove.has(pid)));
+  }, [unresolvedPipelineIds, armUnresolvedPipelinesFocusRestore]);
+  const otherEventKinds = useMemo(() => {
+    const result: RealtimeEventKind[] = [];
+    const seen = new Set<RealtimeEventKind>();
+    for (const evKind of [...(editBaseline?.events ?? []), ...selectedEvents]) {
+      if (!ALL_EVENT_LABELS.has(evKind) && !seen.has(evKind)) {
+        seen.add(evKind);
+        result.push(evKind);
+      }
+    }
+    return result;
+  }, [editBaseline, selectedEvents]);
+  const otherSubscribedEventCount = useMemo(
+    () => otherEventKinds.filter((evKind) => selectedEvents.includes(evKind)).length,
+    [otherEventKinds, selectedEvents],
   );
   const filteredChannelName = useMemo(
     () => channels.find((ch) => ch.id === effectiveDeliveryChannelFilter)?.name ?? null,
@@ -2189,6 +2231,13 @@ export function NotificationChannelsPanel({
                           <span className="rounded-full border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-700">
                             {channelKindLabel(channel.kind)}
                           </span>
+                          {!channel.enabled &&
+                            channel.auto_paused_reason === 'scoped_pipeline_deleted' && (
+                              <span className="inline-flex items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-900">
+                                <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden="true" />
+                                Auto-paused: scoped pipeline deleted
+                              </span>
+                            )}
                           {channel.secret_id && (
                             <span className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-800">
                               <Lock className="h-3 w-3" aria-hidden="true" />
@@ -2251,14 +2300,45 @@ export function NotificationChannelsPanel({
                                   {environmentLabel(env)}
                                 </span>
                               ))}
-                              {(channel.pipeline_ids ?? []).map((pid) => (
-                                <span
-                                  key={pid}
-                                  className="rounded-full border border-slate-300 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-800"
-                                >
-                                  {pipelineNameById.get(pid) ?? `pipeline:${pid.slice(0, 8)}`}
-                                </span>
-                              ))}
+                              {(channel.pipeline_ids ?? []).map((pid) => {
+                                const resolvedName = pipelineNameById.get(pid);
+                                if (resolvedName) {
+                                  return (
+                                    <span
+                                      key={pid}
+                                      className="rounded-full border border-slate-300 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-800"
+                                    >
+                                      {resolvedName}
+                                    </span>
+                                  );
+                                }
+                                const shortId = pid.slice(0, 8);
+                                if (canReadCatalog && pipelinesQuery.isSuccess) {
+                                  return (
+                                    <span
+                                      key={pid}
+                                      className="inline-flex items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-900"
+                                    >
+                                      <AlertTriangle
+                                        className="h-3 w-3 shrink-0"
+                                        aria-hidden="true"
+                                      />
+                                      <span>
+                                        Deleted pipeline (
+                                        <span className="font-mono">{shortId}</span>)
+                                      </span>
+                                    </span>
+                                  );
+                                }
+                                return (
+                                  <span
+                                    key={pid}
+                                    className="rounded-full border border-slate-300 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-800"
+                                  >
+                                    Scoped pipeline (<span className="font-mono">{shortId}</span>)
+                                  </span>
+                                );
+                              })}
                             </>
                           )}
                         </div>
@@ -3348,6 +3428,24 @@ export function NotificationChannelsPanel({
                         </>
                       )}
                     </InlineDisclosure>
+
+                    {otherEventKinds.length > 0 && (
+                      <div className="mt-2 space-y-2 rounded-lg border border-slate-200 bg-white p-2.5">
+                        <div className="text-[11px] font-semibold text-slate-600">
+                          Other subscribed events ({otherSubscribedEventCount})
+                        </div>
+                        {otherEventKinds.map((evKind) => (
+                          <OptionCheckboxItem
+                            key={evKind}
+                            id={`notif-event-${evKind}`}
+                            label={eventKindLabel(evKind)}
+                            description={`Backend event: ${evKind}`}
+                            checked={selectedEvents.includes(evKind)}
+                            onChange={() => toggleEvent(evKind)}
+                          />
+                        ))}
+                      </div>
+                    )}
                   </div>
                   <FieldError id="notif-events-error" error={fieldErrors.events} />
                 </fieldset>
@@ -3373,10 +3471,64 @@ export function NotificationChannelsPanel({
                   </p>
                 </fieldset>
 
-                <fieldset className="space-y-2">
+                <fieldset
+                  ref={pipelinesFieldsetRef}
+                  tabIndex={-1}
+                  className="space-y-2 focus-ring-visible rounded-lg"
+                >
                   <legend className="text-xs font-semibold text-slate-700">
                     Pipelines (optional)
                   </legend>
+                  {unresolvedPipelineIds.length > 0 && (
+                    <div className="space-y-2 rounded-xl border border-amber-200 bg-amber-50 p-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-amber-900">
+                          <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                          <span>
+                            {canReadCatalog
+                              ? `${unresolvedPipelineIds.length} deleted ${unresolvedPipelineIds.length === 1 ? 'pipeline' : 'pipelines'} in scope`
+                              : `${unresolvedPipelineIds.length} preserved ${unresolvedPipelineIds.length === 1 ? 'pipeline' : 'pipelines'} in scope`}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={removeUnresolvedPipelines}
+                          className="rounded text-xs font-semibold text-amber-900 underline hover:text-amber-950 focus-ring-visible"
+                        >
+                          Remove deleted pipelines
+                        </button>
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {unresolvedPipelineIds.map((pid) => {
+                          const shortId = pid.slice(0, 8);
+                          return (
+                            <span
+                              key={pid}
+                              className="inline-flex items-center gap-1.5 rounded-md border border-amber-300 bg-white px-2 py-0.5 text-xs font-medium text-amber-900"
+                            >
+                              <span>
+                                {canReadCatalog ? 'Deleted pipeline' : 'Scoped pipeline'} (
+                                <span className="font-mono">{shortId}</span>)
+                              </span>
+                              <button
+                                type="button"
+                                aria-label={`Remove ${canReadCatalog ? 'deleted' : 'scoped'} pipeline ${shortId}`}
+                                onClick={() => {
+                                  if (unresolvedPipelineIds.length === 1) {
+                                    armUnresolvedPipelinesFocusRestore();
+                                  }
+                                  togglePipelineId(pid);
+                                }}
+                                className="rounded p-0.5 text-amber-800 hover:bg-amber-100 hover:text-amber-950 focus-ring-visible"
+                              >
+                                <X className="h-3 w-3" aria-hidden="true" />
+                              </button>
+                            </span>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
                   {canReadCatalog ? (
                     <PickerQueryState
                       isLoading={pipelinesQuery.isLoading}
