@@ -862,6 +862,55 @@
         ],
         "type": "string"
       },
+      "ClassificationListResponse": {
+        "properties": {
+          "has_more": {
+            "type": "boolean"
+          },
+          "has_reviewed": {
+            "type": "boolean"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/ClassificationSuggestion"
+            },
+            "type": "array"
+          },
+          "limit": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "offset": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "snapshot_total": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "tables": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "total": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "total",
+          "snapshot_total",
+          "has_reviewed",
+          "tables",
+          "limit",
+          "offset",
+          "has_more"
+        ],
+        "type": "object"
+      },
       "ClassificationRecord": {
         "properties": {
           "column_id": {
@@ -23935,6 +23984,73 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "in": "query",
+            "name": "status",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/SuggestionStatus"
+            }
+          },
+          {
+            "description": "Exact schema-qualified table reference (e.g. dbo.Patients)",
+            "in": "query",
+            "name": "table_ref",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Effective sensitivity label (approved_classification.label or suggested_label)",
+            "in": "query",
+            "name": "label",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/ClassificationLabel"
+            }
+          },
+          {
+            "description": "Minimum rounded confidence percentage (0-100)",
+            "in": "query",
+            "name": "min_score",
+            "required": false,
+            "schema": {
+              "maximum": 100,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Case-insensitive substring matched against table_ref.column_name",
+            "in": "query",
+            "name": "search",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Maximum number of suggestions to return (default 100, clamped to 1..=500)",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "maximum": 500,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Zero-based starting offset into the canonical suggestion ordering (default 0)",
+            "in": "query",
+            "name": "offset",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
           }
         ],
         "responses": {
@@ -23942,10 +24058,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "items": {
-                    "$ref": "#/components/schemas/ClassificationSuggestion"
-                  },
-                  "type": "array"
+                  "$ref": "#/components/schemas/ClassificationListResponse"
                 }
               }
             },
@@ -24010,7 +24123,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "List classification suggestions (catalog:read; masked samples require samples:view_masked)",
+        "summary": "List paginated, server-filtered classification suggestions (catalog:read; masked samples require samples:view_masked)",
         "tags": [
           "classification"
         ]

@@ -200,6 +200,25 @@ describe('postJobSql', () => {
       });
       expect(unqualifiedOk.status).toBe('valid');
     });
+
+    it('enforces the 255-character ClickHouse identifier limit matching sink.rs MAX_IDENT_LEN', () => {
+      const okIdent = `v_${'a'.repeat(253)}`;
+      expect(okIdent.length).toBe(255);
+      const okResult = validatePostJobSql(`SYSTEM REFRESH VIEW analytics.${okIdent};`, {
+        dialect: 'clickhouse',
+        allowedDatabase: 'analytics',
+      });
+      expect(okResult.status).toBe('valid');
+
+      const tooLongIdent = `v_${'a'.repeat(254)}`;
+      expect(tooLongIdent.length).toBe(256);
+      const errResult = validatePostJobSql(`SYSTEM REFRESH VIEW analytics.${tooLongIdent};`, {
+        dialect: 'clickhouse',
+        allowedDatabase: 'analytics',
+      });
+      expect(errResult.status).toBe('error');
+      expect(errResult.diagnostics[0]?.message).toMatch(/maximum length of 255/i);
+    });
   });
 
   describe('beautifyPostJobSql', () => {

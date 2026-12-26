@@ -14,9 +14,9 @@ use arrow_array::{
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use unbak_classify::{
     Classifier, ClassifierConfig, ClassifyError, ColumnRule, ColumnTypeClass, ProfilerConfig,
-    RulePack, SampleMasker, SensitivityLabel, SensitivityLabelExt, contains_free_text_phi_token,
-    is_high_entropy_secret, is_jwt, is_pem_material, is_valid_email, is_valid_luhn_card,
-    is_valid_npi, is_valid_ssn, is_valid_us_phone, is_valid_us_zip, luhn_check,
+    RulePack, SampleMasker, SensitivityLabel, contains_free_text_phi_token, is_jwt,
+    is_pem_material, is_valid_email, is_valid_luhn_card, is_valid_npi, is_valid_ssn,
+    is_valid_us_phone, is_valid_us_zip, luhn_check, recommended_v1_action,
     timestamp_year_and_is_midnight,
 };
 use unbak_core::{ColumnMeta, Sensitive, TableId, TableMeta};
@@ -50,28 +50,28 @@ fn table(name: &str, cols: &[(&str, LogicalType)]) -> TableMeta {
 
 #[test]
 fn sensitivity_label_recommended_v1_actions_cover_all_variants() {
-    assert_eq!(SensitivityLabel::Secret.recommended_v1_action(), "drop");
+    assert_eq!(recommended_v1_action(SensitivityLabel::Secret), "drop");
     assert_eq!(
-        SensitivityLabel::FreeTextPossiblePhi.recommended_v1_action(),
+        recommended_v1_action(SensitivityLabel::FreeTextPossiblePhi),
         "drop"
     );
     assert_eq!(
-        SensitivityLabel::PhiDirect.recommended_v1_action(),
+        recommended_v1_action(SensitivityLabel::PhiDirect),
         "tokenize_or_fake"
     );
     assert_eq!(
-        SensitivityLabel::Pii.recommended_v1_action(),
+        recommended_v1_action(SensitivityLabel::Pii),
         "tokenize_or_fake"
     );
     assert_eq!(
-        SensitivityLabel::PhiQuasi.recommended_v1_action(),
+        recommended_v1_action(SensitivityLabel::PhiQuasi),
         "generalize_or_date_shift"
     );
     assert_eq!(
-        SensitivityLabel::Confidential.recommended_v1_action(),
+        recommended_v1_action(SensitivityLabel::Confidential),
         "review"
     );
-    assert_eq!(SensitivityLabel::Public.recommended_v1_action(), "keep");
+    assert_eq!(recommended_v1_action(SensitivityLabel::Public), "keep");
 }
 
 #[test]
@@ -254,10 +254,10 @@ fn classifier_config_and_profiler_config_validation_errors() {
 }
 
 #[test]
-fn classifier_all_signals_tie_breaking_threshold_filtering_and_accessors() {
+fn classifier_tie_breaking_threshold_filtering_and_accessors() {
     // Construct a custom pack where multiple rules hit the same column with identical scores
     // across different sensitivity labels to exercise severity_rank tie-breaking AND
-    // classify_table_all_signals() AND threshold filtering.
+    // threshold filtering.
     let pack = RulePack {
         name: "tie-break".to_owned(),
         version: "1.0.0".to_owned(),
@@ -380,16 +380,11 @@ fn classifier_all_signals_tie_breaking_threshold_filtering_and_accessors() {
         ],
     );
 
-    // Winner on equal 0.70 scores MUST be `Secret` (highest severity_rank = 7).
+    // Winner on equal 0.70 scores MUST be `Secret` (highest severity_rank = 7), and `weak_col` is filtered out.
     let winners = classifier.classify_table(&tbl, &[]);
     assert_eq!(winners.len(), 1);
     assert_eq!(winners[0].column, "multi_col");
     assert_eq!(winners[0].suggested_label, SensitivityLabel::Secret);
-
-    // All signals returns all 7 distinct labels for `multi_col`, and filters out `weak_col`.
-    let all = classifier.classify_table_all_signals(&tbl, &[]);
-    assert_eq!(all.len(), 7);
-    assert!(all.iter().all(|s| s.column == "multi_col"));
 }
 
 #[test]
@@ -547,24 +542,17 @@ fn profilers_cover_all_arrow_types_batches_caps_and_edge_cases() {
 
 #[test]
 fn sample_masker_covers_all_arrow_types_and_edge_cases() {
-    let masker_strict = SampleMasker::new().with_synthetic_ssns(false);
-    // With synthetic SSNs disabled, 900-xx-xxxx falls back to <redacted:N chars>.
+    let masker = SampleMasker::new();
+    // Real-format SSN masks as ***-**-xxxx.
     assert_eq!(
-        masker_strict.mask_value(&Sensitive::new("900-16-1234"), SensitivityLabel::PhiDirect),
-        "<redacted:11 chars>"
-    );
-    // Real-format SSN still masks as ***-**-xxxx.
-    assert_eq!(
-        masker_strict.mask_value(&Sensitive::new("123-45-6789"), SensitivityLabel::PhiDirect),
+        masker.mask_value(&Sensitive::new("123-45-6789"), SensitivityLabel::PhiDirect),
         "***-**-6789"
     );
     // PhiQuasi fallback on non-ZIP non-date string.
     assert_eq!(
-        masker_strict.mask_value(&Sensitive::new("unknown-quasi"), SensitivityLabel::PhiQuasi),
+        masker.mask_value(&Sensitive::new("unknown-quasi"), SensitivityLabel::PhiQuasi),
         "<redacted:13 chars>"
     );
-
-    let masker = SampleMasker::new();
     let schema = Arc::new(Schema::new(vec![
         Field::new("lstr", DataType::LargeUtf8, true),
         Field::new("lbin", DataType::LargeBinary, true),
@@ -709,13 +697,8 @@ fn validator_negative_and_boundary_cases() {
     ));
     assert!(!contains_free_text_phi_token("... --- !!!", true));
 
-    // is_valid_ssn & is_high_entropy_secret quick boundaries
+    // is_valid_ssn quick boundary
     assert!(!is_valid_ssn("123-45-678", true));
-    assert!(!is_high_entropy_secret(
-        "has space in token 1234567890!",
-        16,
-        3.8
-    ));
 
     // timestamp_year_and_is_midnight for Second, Millisecond, Nanosecond
     assert_eq!(

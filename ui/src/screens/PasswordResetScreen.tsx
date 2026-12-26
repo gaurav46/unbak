@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { CheckCircle2, KeyRound } from 'lucide-react';
+import { CircleCheck, KeyRound } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import { useConfirmPasswordReset, useValidatePasswordReset } from '../api/publicAuthHooks';
 import { ActionButton, Heading } from '../components/FormControls';
@@ -71,7 +71,7 @@ export function PasswordResetScreen({ token, onBackToSignIn }: PasswordResetScre
             className="rounded-xl border border-emerald-200 bg-white p-6 space-y-4"
           >
             <div className="flex items-start gap-2.5 text-emerald-900">
-              <CheckCircle2
+              <CircleCheck
                 className="mt-0.5 h-5 w-5 shrink-0 text-emerald-700"
                 aria-hidden="true"
               />

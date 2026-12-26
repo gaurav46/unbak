@@ -12,5 +12,11 @@ describe('rbacGuidance', () => {
     expect(formatRbacRequirement('pipelines:manage')).toBe(
       'Requires Operator or Admin role to create or manage pipelines.',
     );
+    expect(formatRbacRequirement('classifications:review')).toBe(
+      'Requires Data Steward or Admin role to review classification suggestions.',
+    );
+    expect(formatRbacRequirement('policies:approve')).toBe(
+      'Requires Approver or Admin role to approve policy versions.',
+    );
   });
 });

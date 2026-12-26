@@ -26,12 +26,12 @@ export interface ScreenAccessRule {
  */
 export const SCREEN_LANDING_PRIORITY: readonly ScreenId[] = [
   'connections',
-  'catalog',
+  'approvals',
   'classifications',
   'policies',
-  'presets',
-  'approvals',
   'pipelines',
+  'catalog',
+  'presets',
   'keys',
   'users',
   'alerts',
@@ -46,13 +46,28 @@ export const SCREEN_LANDING_PRIORITY: readonly ScreenId[] = [
  * guides permission-aware routing and navigation cues.
  */
 export const SCREEN_ACCESS_REGISTRY: Record<ScreenId, ScreenAccessRule> = {
-  connections: { requiredAnyPermissions: ['catalog:read'] },
+  connections: {
+    requiredAnyPermissions: ['catalog:read'],
+    defaultLandingPermissions: ['connections:manage'],
+  },
   catalog: { requiredAnyPermissions: ['catalog:read'] },
-  classifications: { requiredAnyPermissions: ['catalog:read'] },
-  policies: { requiredAnyPermissions: ['catalog:read'] },
+  classifications: {
+    requiredAnyPermissions: ['catalog:read'],
+    defaultLandingPermissions: ['classifications:review', 'classifications:rules_manage'],
+  },
+  policies: {
+    requiredAnyPermissions: ['catalog:read'],
+    defaultLandingPermissions: ['policies:author'],
+  },
   presets: { requiredAnyPermissions: ['catalog:read'] },
-  approvals: { requiredAnyPermissions: ['catalog:read'] },
-  pipelines: { requiredAnyPermissions: ['catalog:read'] },
+  approvals: {
+    requiredAnyPermissions: ['catalog:read'],
+    defaultLandingPermissions: ['policies:approve'],
+  },
+  pipelines: {
+    requiredAnyPermissions: ['catalog:read'],
+    defaultLandingPermissions: ['pipelines:manage', 'runs:execute', 'pipelines:dry_run'],
+  },
   keys: {
     requiredAnyPermissions: ['keys:read', 'keys:manage', 'audit:read'],
     defaultLandingPermissions: ['keys:read', 'keys:manage'],

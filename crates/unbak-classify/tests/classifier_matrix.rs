@@ -18,8 +18,7 @@ use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use proptest::prelude::*;
 use unbak_classify::{
     ClassificationSuggestion, Classifier, ClassifierConfig, ProfilerConfig, RulePack, SampleMasker,
-    SensitivityLabel, is_high_entropy_secret, is_jwt, is_pem_material, is_valid_luhn_card,
-    is_valid_npi, is_valid_ssn, shannon_entropy,
+    SensitivityLabel, is_jwt, is_pem_material, is_valid_luhn_card, is_valid_npi, is_valid_ssn,
 };
 use unbak_core::{ColumnMeta, Sensitive, TableId, TableMeta};
 use unbak_testkit::{
@@ -519,8 +518,6 @@ fn direct_validator_sanity_checks() {
     assert!(!is_valid_ssn("900-00-0001", false));
     assert!(is_valid_luhn_card("4111111111111111"));
     assert!(is_valid_npi("1234567893"));
-    assert!(shannon_entropy("aB3$fG7!kL9@pQ2#") >= 3.99);
-    assert!(is_high_entropy_secret("aB3$fG7!kL9@pQ2#xZ8*", 16, 3.8));
     assert!(is_jwt(
         "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ0ZXN0In0.signature_segment_123"
     ));

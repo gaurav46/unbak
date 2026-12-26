@@ -14,8 +14,8 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use unbak_core::{ByteBudget, ColumnMeta, Ctx, RunId, Sensitive, TableId, TableMeta, Zeroizing};
 use unbak_server::models::{
-    CatalogResponse, ClassificationSuggestion, Connection, DiscoveryJob, DiscoveryJobStatus,
-    LoginResponse, Role, SourceSnapshot,
+    CatalogResponse, Connection, DiscoveryJob, DiscoveryJobStatus, LoginResponse, Role,
+    SourceSnapshot,
 };
 use unbak_server::{
     AppState, InMemoryStore, MetadataStore, NewUser, build_router, hash_password_async,
@@ -233,7 +233,7 @@ async fn worker_leases_and_completes_discovery_and_sanitizes_failures_against_li
     assert_eq!(catalog.tables.len(), 1);
     assert_eq!(catalog.tables[0].table_name, "patients");
 
-    let suggestions: Vec<ClassificationSuggestion> = http
+    let suggestions_page: unbak_server::models::ClassificationListResponse = http
         .get(format!(
             "{base_url}/api/snapshots/{}/classifications",
             completed.snapshot.id
@@ -245,6 +245,7 @@ async fn worker_leases_and_completes_discovery_and_sanitizes_failures_against_li
         .json()
         .await
         .expect("classifications json");
+    let suggestions = suggestions_page.items;
     assert!(suggestions.len() >= 2);
     let suggestions_json = serde_json::to_string(&suggestions).expect("json");
     assert!(!suggestions_json.contains("900-12-3456"));

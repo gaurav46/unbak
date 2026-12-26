@@ -77,7 +77,7 @@ interface FormatToken {
 }
 
 const MAX_HEAD_TOKENS = 6;
-const MAX_IDENT_BYTES = 128;
+const MAX_IDENT_BYTES = 255;
 const STRICT_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 /**

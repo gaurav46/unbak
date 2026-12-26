@@ -14,12 +14,12 @@ import { flushSync } from 'react-dom';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   Activity,
-  AlertTriangle,
-  BarChart3,
+  ChartColumn,
   Check,
   ChevronDown,
   ChevronRight,
   ChevronUp,
+  CirclePlay,
   Clock,
   Copy,
   Download,
@@ -27,21 +27,21 @@ import {
   FileCheck,
   Info,
   KeyRound,
-  Link2,
+  LinkHorizontal,
   Pause,
   Pencil,
   Play,
-  PlayCircle,
   Plus,
   Printer,
   RefreshCw,
   RotateCcw,
   ScanSearch,
   Search,
-  ShieldAlert,
   ShieldCheck,
+  ShieldExclamationPoint,
   SlidersHorizontal,
-  Trash2,
+  Trash,
+  TriangleExclamationPoint,
   Upload,
   X,
 } from 'lucide-react';
@@ -293,6 +293,7 @@ export interface PipelinesRunsScreenProps {
   selectedPolicyId?: string | null;
   onSelectRun?: (runId: string | null) => void;
   onSelectPipeline?: (pipelineId: string | null) => void;
+  onClearPolicy?: () => void;
   onSelectScreen?: (screen: ScreenId) => void;
   onNavigate?: (route: AppRoute) => boolean;
 }
@@ -358,6 +359,7 @@ export function PipelinesRunsScreen({
   selectedPolicyId = null,
   onSelectRun,
   onSelectPipeline,
+  onClearPolicy,
   onSelectScreen,
   onNavigate,
 }: PipelinesRunsScreenProps = {}) {
@@ -552,6 +554,15 @@ export function PipelinesRunsScreen({
       setShowCreate(true);
     }
   }
+  const handleCreateOpenChange = useCallback(
+    (nextOpen: boolean) => {
+      setShowCreate(nextOpen);
+      if (!nextOpen && selectedPolicyId) {
+        onClearPolicy?.();
+      }
+    },
+    [selectedPolicyId, onClearPolicy],
+  );
   const [editingPipelineId, setEditingPipelineId] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<{ id: string; name: string } | null>(null);
   const [deleteError, setDeleteError] = useState<string | null>(null);
@@ -1164,7 +1175,7 @@ export function PipelinesRunsScreen({
         </PermissionNotice>
       )}
       <section aria-labelledby="pipelines-heading" className="space-y-3 print:hidden">
-        <InlineDisclosure open={showCreate} onOpenChange={setShowCreate}>
+        <InlineDisclosure open={showCreate} onOpenChange={handleCreateOpenChange}>
           {({ open, triggerProps, panelProps, toggle }) => (
             <>
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1349,7 +1360,7 @@ export function PipelinesRunsScreen({
                     onOpenManageTags={canCreate ? handleOpenManageTags : undefined}
                     onNavigate={onNavigate}
                     onSelectScreen={onSelectScreen}
-                    onDone={() => setShowCreate(false)}
+                    onDone={() => handleCreateOpenChange(false)}
                   />
                 </div>
               )}
@@ -1376,7 +1387,7 @@ export function PipelinesRunsScreen({
               >
                 <div className="flex items-start gap-2.5">
                   {hasErrors && (
-                    <AlertTriangle
+                    <TriangleExclamationPoint
                       className="mt-0.5 h-4 w-4 shrink-0 text-rose-700"
                       aria-hidden="true"
                     />
@@ -1482,7 +1493,7 @@ export function PipelinesRunsScreen({
               />
             ) : (
               <EmptyState
-                icon={PlayCircle}
+                icon={CirclePlay}
                 title="No pipelines yet"
                 description={
                   !policiesQuery.isLoading && policies.length === 0
@@ -1875,7 +1886,7 @@ export function PipelinesRunsScreen({
                                 aria-label={`Delete ${pipe.name}`}
                                 iconOnly
                               >
-                                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                                <Trash className="h-3.5 w-3.5" aria-hidden="true" />
                               </OutlinedButton>
                             </div>
                           </div>
@@ -1937,7 +1948,7 @@ export function PipelinesRunsScreen({
                                   : ''
                               }`}
                             >
-                              <BarChart3 className="h-3.5 w-3.5" aria-hidden="true" />
+                              <ChartColumn className="h-3.5 w-3.5" aria-hidden="true" />
                               Status &amp; History
                             </OutlinedButton>
                             {canCreate && (
@@ -2010,7 +2021,7 @@ export function PipelinesRunsScreen({
                               className="rounded-lg border border-rose-200 bg-rose-50/70 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
                             >
                               <div className="flex items-start gap-2.5 min-w-0">
-                                <AlertTriangle
+                                <TriangleExclamationPoint
                                   className="h-4 w-4 text-rose-700 shrink-0 mt-0.5"
                                   aria-hidden="true"
                                 />
@@ -2262,7 +2273,7 @@ export function PipelinesRunsScreen({
                   aria-live="polite"
                   className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-1.5 text-amber-900 flex items-center gap-1.5"
                 >
-                  <AlertTriangle
+                  <TriangleExclamationPoint
                     className="h-3.5 w-3.5 shrink-0 text-amber-700"
                     aria-hidden="true"
                   />
@@ -2298,7 +2309,10 @@ export function PipelinesRunsScreen({
             role="alert"
             className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-900 flex items-center gap-2 print:hidden"
           >
-            <AlertTriangle className="h-4 w-4 shrink-0 text-rose-700" aria-hidden="true" />
+            <TriangleExclamationPoint
+              className="h-4 w-4 shrink-0 text-rose-700"
+              aria-hidden="true"
+            />
             <span>Start date must be on or before end date.</span>
           </div>
         )}
@@ -2904,7 +2918,10 @@ function ClearDestinationModal({
             role="note"
             className="flex items-start gap-2.5 p-3 rounded-xl bg-rose-50 border border-rose-200/80 text-xs text-rose-900"
           >
-            <AlertTriangle className="h-4 w-4 text-rose-600 shrink-0 mt-0.5" aria-hidden="true" />
+            <TriangleExclamationPoint
+              className="h-4 w-4 text-rose-600 shrink-0 mt-0.5"
+              aria-hidden="true"
+            />
             <p className="leading-relaxed">
               This empties destination tables in{' '}
               <span className="font-semibold">
@@ -3030,7 +3047,7 @@ function ClearDestinationModal({
                 data-testid="clear-destination-missing-tables-warning"
                 className="ml-6 flex items-start gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-[11px] text-amber-950"
               >
-                <AlertTriangle
+                <TriangleExclamationPoint
                   className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700"
                   aria-hidden="true"
                 />
@@ -3509,7 +3526,7 @@ function RunOptionsModal({
                   data-testid="run-options-missing-tables-warning"
                   className="flex items-start gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-[11px] text-amber-950"
                 >
-                  <AlertTriangle
+                  <TriangleExclamationPoint
                     className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700"
                     aria-hidden="true"
                   />
@@ -4608,15 +4625,25 @@ function EditPipelineForm({
     excludePipelineId: pipeline.id,
   });
 
+  const isApprovedVersionsReady = !approvedVersionsQuery.isLoading && !approvedVersionsQuery.error;
+  const approvedVersionOptions = approvedVersions.map((pv) => ({
+    id: pv.id,
+    version: pv.version,
+    isApproved: true,
+  }));
   const versionOptions = approvedVersions.some((pv) => pv.version === pipeline.policy_version)
-    ? approvedVersions
+    ? approvedVersionOptions
     : [
-        ...approvedVersions,
+        ...approvedVersionOptions,
         {
           id: `${pipeline.policy_id}-v${pipeline.policy_version}`,
           version: pipeline.policy_version,
+          isApproved: false,
         },
       ];
+  const isSelectedVersionApproved =
+    !isApprovedVersionsReady || approvedVersions.some((pv) => pv.version === policyVersion);
+  const policyVersionWarningId = `edit-pipeline-policy-version-warning-${pipeline.id}`;
 
   const schedulesChanged = !areScheduleInputsEqual(
     initialSerializedSchedules,
@@ -4659,6 +4686,7 @@ function EditPipelineForm({
     }
     if (requiresClearConfirmation && !confirmClearSchedules) return;
     if (approvedVersionsQuery.isLoading || approvedVersionsQuery.error) return;
+    if (!isSelectedVersionApproved) return;
     setError(null);
     update.mutate(
       {
@@ -4712,28 +4740,53 @@ function EditPipelineForm({
             />
           )}
         </FormField>
-        <label className="block">
-          <span className="font-medium text-slate-700">Policy version (approved)</span>
-          <Select
-            value={String(policyVersion)}
-            disabled={approvedVersionsQuery.isLoading}
-            onChange={(e) => {
-              const parsed = Number.parseInt(e.target.value, 10);
-              if (Number.isFinite(parsed)) setPolicyVersion(parsed);
-            }}
-            className="mt-1 w-full rounded-md px-2 py-1"
-          >
-            {approvedVersionsQuery.isLoading ? (
-              <option value={String(pipeline.policy_version)}>Loading approved versions…</option>
-            ) : (
-              versionOptions.map((pv) => (
-                <option key={pv.id} value={String(pv.version)}>
-                  v{pv.version} (Approved)
-                </option>
-              ))
-            )}
-          </Select>
-        </label>
+        <div>
+          <label className="block">
+            <span className="font-medium text-slate-700">Policy version (approved)</span>
+            <Select
+              value={String(policyVersion)}
+              disabled={approvedVersionsQuery.isLoading}
+              aria-describedby={!isSelectedVersionApproved ? policyVersionWarningId : undefined}
+              onChange={(e) => {
+                const parsed = Number.parseInt(e.target.value, 10);
+                if (Number.isFinite(parsed)) {
+                  setPolicyVersion(parsed);
+                  setError(null);
+                }
+              }}
+              className="mt-1 w-full rounded-md px-2 py-1"
+            >
+              {approvedVersionsQuery.isLoading ? (
+                <option value={String(pipeline.policy_version)}>Loading approved versions…</option>
+              ) : approvedVersionsQuery.error ? (
+                <option value={String(pipeline.policy_version)}>v{pipeline.policy_version}</option>
+              ) : (
+                versionOptions.map((pv) => (
+                  <option key={pv.id} value={String(pv.version)}>
+                    v{pv.version} ({pv.isApproved ? 'Approved' : 'Retired'})
+                  </option>
+                ))
+              )}
+            </Select>
+          </label>
+          {!isSelectedVersionApproved && (
+            <div
+              id={policyVersionWarningId}
+              role="alert"
+              className="mt-1.5 flex items-start gap-2 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-2 text-[11px] text-amber-950"
+            >
+              <TriangleExclamationPoint
+                className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700"
+                aria-hidden="true"
+              />
+              <p>
+                {approvedVersions.length > 0
+                  ? `Policy version v${policyVersion} is retired and cannot be saved. Select an approved version to save changes.`
+                  : `Policy version v${policyVersion} is retired and no approved policy version is available. Approve a policy version before saving changes.`}
+              </p>
+            </div>
+          )}
+        </div>
         <ReadOnlyTargetModeField targetMode={pipeline.target_mode} />
         <div>
           <label className="block">
@@ -4873,6 +4926,7 @@ function EditPipelineForm({
           disabled={
             approvedVersionsQuery.isLoading ||
             Boolean(approvedVersionsQuery.error) ||
+            !isSelectedVersionApproved ||
             !name.trim() ||
             isScheduleInvalid ||
             (requiresClearConfirmation && !confirmClearSchedules) ||
@@ -5444,7 +5498,7 @@ function MultiScheduleListEditor({
                       aria-label={`Remove ${displayLabel}`}
                       className="inline-flex items-center justify-center rounded-md p-1 text-slate-500 hover:bg-rose-50 hover:text-rose-700 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 disabled:opacity-50"
                     >
-                      <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                      <Trash className="h-3.5 w-3.5" aria-hidden="true" />
                     </button>
                   </div>
                 </div>
@@ -5523,7 +5577,7 @@ function MultiScheduleListEditor({
                       aria-label={`Remove ${displayLabel}`}
                       className="inline-flex items-center justify-center rounded-md p-1 text-slate-500 hover:bg-rose-50 hover:text-rose-700 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 disabled:opacity-50"
                     >
-                      <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                      <Trash className="h-3.5 w-3.5" aria-hidden="true" />
                     </button>
                   </div>
                 </div>
@@ -7110,7 +7164,10 @@ const RunAbortControls = memo(function RunAbortControls({
           cancelClassName="inline-flex min-h-9 items-center justify-center rounded-full border border-outline bg-white px-3.5 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-50 transition-colors"
           confirmSummary={
             <div className="flex items-center gap-2.5 min-w-0 text-xs text-rose-950">
-              <AlertTriangle className="h-4 w-4 text-rose-700 shrink-0" aria-hidden="true" />
+              <TriangleExclamationPoint
+                className="h-4 w-4 text-rose-700 shrink-0"
+                aria-hidden="true"
+              />
               <p className="min-w-0">
                 <strong className="font-semibold">Abort active run?</strong>{' '}
                 <span className="text-rose-900">
@@ -7849,7 +7906,7 @@ function RunDetail({
                 </>
               ) : (
                 <>
-                  <Link2 className="h-3 w-3 shrink-0" aria-hidden="true" />
+                  <LinkHorizontal className="h-3 w-3 shrink-0" aria-hidden="true" />
                   Copy link
                 </>
               )}
@@ -7965,7 +8022,10 @@ function RunDetail({
             role="status"
             className="flex items-start gap-2.5 rounded-lg border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-950"
           >
-            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
+            <TriangleExclamationPoint
+              className="mt-0.5 h-4 w-4 shrink-0 text-amber-700"
+              aria-hidden="true"
+            />
             <div>
               <p className="font-semibold">
                 Data snapshot committed — post-job SQL stage failed ({postJobFailedCount}{' '}
@@ -7984,7 +8044,10 @@ function RunDetail({
             role="status"
             className="flex items-start gap-2.5 rounded-lg border border-amber-200 bg-amber-50/80 px-3.5 py-2 text-xs text-amber-950"
           >
-            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" aria-hidden="true" />
+            <TriangleExclamationPoint
+              className="mt-0.5 h-4 w-4 shrink-0 text-amber-600"
+              aria-hidden="true"
+            />
             <span>
               Data snapshot committed with {postJobWarnedCount} post-job script{' '}
               {postJobWarnedCount === 1 ? 'warning' : 'warnings'} (warn &amp; continue policy).
@@ -7997,7 +8060,10 @@ function RunDetail({
             role="status"
             className="flex items-center gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2 text-xs font-medium text-amber-900"
           >
-            <AlertTriangle className="h-4 w-4 text-amber-600 shrink-0" aria-hidden="true" />
+            <TriangleExclamationPoint
+              className="h-4 w-4 text-amber-600 shrink-0"
+              aria-hidden="true"
+            />
             <span>
               Partial recovery in progress:{' '}
               {activePartitions > 0
@@ -8620,7 +8686,7 @@ function RunDetail({
               className="flex items-center gap-2 text-sm font-semibold text-slate-900"
             >
               {leakScanFailed ? (
-                <ShieldAlert className="h-4 w-4 text-rose-600" aria-hidden="true" />
+                <ShieldExclamationPoint className="h-4 w-4 text-rose-600" aria-hidden="true" />
               ) : (
                 <FileCheck className="h-4 w-4 text-emerald-600" aria-hidden="true" />
               )}
@@ -8693,7 +8759,7 @@ function RunDetail({
                       role="alert"
                       className="flex items-center gap-1.5 rounded-lg border border-rose-300 bg-rose-50 px-2.5 py-1.5 font-medium text-rose-900"
                     >
-                      <ShieldAlert
+                      <ShieldExclamationPoint
                         className="h-3.5 w-3.5 shrink-0 text-rose-600"
                         aria-hidden="true"
                       />
@@ -9199,7 +9265,7 @@ const JobLogPanel = memo(function JobLogPanel({ run }: JobLogPanelProps) {
 
       {data?.truncated && (
         <div className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-950">
-          <AlertTriangle
+          <TriangleExclamationPoint
             className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700"
             aria-hidden="true"
           />
