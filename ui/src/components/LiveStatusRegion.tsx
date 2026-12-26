@@ -193,34 +193,22 @@ export function LiveStatusRegion({
     action?.onClick();
   };
 
-  if (variant === 'inline') {
-    return (
-      <>
-        <div
-          ref={statusRef}
-          tabIndex={statusRef ? -1 : undefined}
-          role="status"
-          aria-live="polite"
-          aria-atomic="true"
-          data-testid={testId}
-          className={politeMessage ? className : 'sr-only'}
-        >
-          {politeMessage}
-        </div>
-        {alertMessage && (
-          <div role="alert" data-testid={alertTestId} className={className}>
-            {alertMessage}
-          </div>
-        )}
-      </>
-    );
-  }
+  const statusClassName =
+    variant === 'inline'
+      ? politeMessage
+        ? className
+        : 'sr-only'
+      : politeMessage
+        ? 'min-w-0 wrap-break-word'
+        : undefined;
 
   return (
     <>
       <div
         data-testid={politeMessage ? bannerTestId : undefined}
-        className={politeMessage ? politeContainerClass : 'sr-only'}
+        className={
+          variant === 'inline' ? undefined : politeMessage ? politeContainerClass : 'sr-only'
+        }
       >
         <div className={politeMessage ? politeContentClass : undefined}>
           {politeMessage && resolvedIcon}
@@ -231,7 +219,7 @@ export function LiveStatusRegion({
             aria-live="polite"
             aria-atomic="true"
             data-testid={testId}
-            className={politeMessage ? 'min-w-0 wrap-break-word' : undefined}
+            className={statusClassName}
           >
             {politeMessage}
           </div>
