@@ -608,20 +608,27 @@ export function CatalogColumnPanel({
       closeFiltersPopover(false);
     };
 
-    const handleReposition = () => {
+    const handleReposition = (event?: Event) => {
+      if (
+        event?.type === 'scroll' &&
+        event.target instanceof Node &&
+        filtersPopoverRef.current?.contains(event.target)
+      ) {
+        return;
+      }
       positionFiltersPopover();
     };
 
     document.addEventListener('keydown', handleKeyDown);
     document.addEventListener('pointerdown', handlePointerDown);
     window.addEventListener('resize', handleReposition, { passive: true });
-    window.addEventListener('scroll', handleReposition, { passive: true });
+    window.addEventListener('scroll', handleReposition, { passive: true, capture: true });
 
     return () => {
       document.removeEventListener('keydown', handleKeyDown);
       document.removeEventListener('pointerdown', handlePointerDown);
       window.removeEventListener('resize', handleReposition);
-      window.removeEventListener('scroll', handleReposition);
+      window.removeEventListener('scroll', handleReposition, { capture: true });
     };
   }, [isFiltersOpen, closeFiltersPopover, positionFiltersPopover]);
 
@@ -639,6 +646,7 @@ export function CatalogColumnPanel({
   const handleClearFacetsOnly = () => {
     hasFilteredRef.current = true;
     setFacetFilters(EMPTY_CATALOG_FACET_FILTERS);
+    facetSearchInputRef.current?.focus();
   };
 
   const handleClearAllFromChips = () => {
@@ -848,7 +856,11 @@ export function CatalogColumnPanel({
               </div>
             </div>
 
-            <div className="max-h-[380px] space-y-4 overflow-y-auto p-3">
+            <ScrollableRegion
+              axis="y"
+              ariaLabel="Filter options"
+              className="max-h-[380px] space-y-4 p-3"
+            >
               {visibleFacetGroups.length === 0 ? (
                 <p className="px-1.5 py-4 text-center text-xs text-slate-500">
                   {facetSearch.trim()
@@ -892,7 +904,7 @@ export function CatalogColumnPanel({
                   </fieldset>
                 ))
               )}
-            </div>
+            </ScrollableRegion>
 
             <div className="flex items-center justify-between border-t border-slate-200 bg-slate-50 px-3 py-2.5">
               <button

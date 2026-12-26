@@ -1362,4 +1362,49 @@ describe('CatalogExplorerScreen and SnapshotPicker', () => {
     ).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: /^filters$/i })).toBeInTheDocument();
   });
+
+  it('uses a keyboard-scrollable options region, returns focus on Clear all, and repositions on nested scroll', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'catalog');
+
+    expect(await screen.findByRole('heading', { name: 'dbo.Patients' })).toBeInTheDocument();
+
+    const filtersButton = screen.getByRole('button', { name: /^filters$/i });
+    let triggerTop = 100;
+    vi.spyOn(filtersButton, 'getBoundingClientRect').mockImplementation(() => ({
+      top: triggerTop,
+      bottom: triggerTop + 32,
+      left: 200,
+      right: 290,
+      width: 90,
+      height: 32,
+      x: 200,
+      y: triggerTop,
+      toJSON: () => ({}),
+    }));
+
+    await user.click(filtersButton);
+    const popover = screen.getByRole('dialog', { name: /filter columns/i });
+
+    // Popover options list is rendered as a keyboard-focusable ScrollableRegion.
+    const optionsRegion = within(popover).getByRole('region', { name: /filter options/i });
+    expect(optionsRegion).toHaveAttribute('tabindex', '0');
+
+    // Capture-phase scroll listener repositions the popover when a nested container scrolls.
+    expect(popover.style.top).toBe('140px');
+    triggerTop = 180;
+    const nestedScroller = screen.getByTestId('virtualized-column-grid');
+    fireEvent.scroll(nestedScroller);
+    expect(popover.style.top).toBe('220px');
+
+    // Clear all inside the popover disables itself and returns focus to Search filters.
+    const classificationGroup = within(popover).getByRole('group', { name: /^classification$/i });
+    await user.click(within(classificationGroup).getByLabelText(/direct phi/i));
+    const clearAllButton = within(popover).getByRole('button', { name: /^clear all$/i });
+    expect(clearAllButton).toBeEnabled();
+
+    await user.click(clearAllButton);
+    expect(clearAllButton).toBeDisabled();
+    expect(within(popover).getByLabelText(/search filters/i)).toHaveFocus();
+  });
 });
