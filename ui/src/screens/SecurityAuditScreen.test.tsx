@@ -11,7 +11,7 @@ import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
 
 describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
-  it('unlocks System Status for Viewer without audit:read or keys:manage, skips pqc-keys and audit fetches, and hides restricted tabs', async () => {
+  it('gates Audit Log for Viewer without audit:read and skips pqc-keys and audit fetches', async () => {
     let pqcKeysCalled = false;
     let auditCalled = false;
     server.use(
@@ -27,48 +27,25 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
 
     renderAppAs('pat.viewer', 'security');
 
-    expect(await screen.findByTestId('system-status-panel')).toBeInTheDocument();
-    expect(screen.getByRole('tab', { name: /system status/i })).toHaveAttribute(
-      'aria-selected',
-      'true',
-    );
-    expect(screen.getByTestId('security-tabs-permission-note')).toHaveTextContent(
-      /audit log, pqc keys, and alert channels require security permissions/i,
-    );
-    expect(screen.queryByTestId('security-restricted-tab-notice')).not.toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: 'Audit Log', level: 1 })).toBeVisible();
     expect(
-      screen.queryByRole('region', { name: /post-quantum security posture/i }),
-    ).not.toBeInTheDocument();
-    expect(
-      screen.queryByText(/end-to-end nist post-quantum cryptography active/i),
-    ).not.toBeInTheDocument();
+      await screen.findByRole('heading', { name: /audit log access requires audit:read/i }),
+    ).toBeInTheDocument();
     expect(pqcKeysCalled).toBe(false);
     expect(auditCalled).toBe(false);
-    expect(screen.queryByRole('tab', { name: /audit log/i })).not.toBeInTheDocument();
-    expect(screen.queryByRole('tab', { name: /pqc key management/i })).not.toBeInTheDocument();
-    expect(
-      screen.queryByRole('tab', { name: /alert channels & webhooks/i }),
-    ).not.toBeInTheDocument();
-    expect(
-      screen.queryByRole('form', { name: /rotate post-quantum keys/i }),
-    ).not.toBeInTheDocument();
     expect(
       screen.queryByRole('region', { name: /post-quantum signed audit log/i }),
     ).not.toBeInTheDocument();
   });
 
-  it('shows a compact inline notice when a user without security permissions lands on a security-only tab while keeping System Status usable', async () => {
-    window.history.replaceState(null, '', '/security?tab=audit');
+  it('redirects legacy /security?tab=system to /system for Viewer without permission banners', async () => {
+    window.history.replaceState(null, '', '/security?tab=system');
     renderAppAs('pat.viewer');
 
+    expect(await screen.findByRole('heading', { name: 'System Status', level: 1 })).toBeVisible();
     expect(await screen.findByTestId('system-status-panel')).toBeInTheDocument();
-    const notice = await screen.findByTestId('security-restricted-tab-notice');
-    expect(notice).toHaveTextContent(/security & audit permissions required/i);
-    expect(notice).toHaveTextContent(/audit log requires/i);
-    expect(screen.getByRole('tab', { name: /system status/i })).toHaveAttribute(
-      'aria-selected',
-      'true',
-    );
+    expect(window.location.pathname).toBe('/system');
+    expect(screen.queryByTestId('security-restricted-tab-notice')).not.toBeInTheDocument();
   });
 
   it('gives Approver read-only access to the Security & Audit screen without key rotation', async () => {
@@ -115,20 +92,14 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
     expect(screen.getByTestId('server-verify-status')).toBe(serverStatus);
   });
 
-  it('lets Admin rotate ML-KEM-768 & ML-DSA-65 keys and verify all pre- and post-rotation audit signatures locally', async () => {
+  it('lets Admin rotate ML-KEM-768 & ML-DSA-65 keys in Keys & Secrets and verify all pre- and post-rotation audit signatures locally', async () => {
     const user = userEvent.setup();
-    renderAppAs('casey.admin', 'security');
+    window.history.replaceState(null, '', '/keys?tab=pqc');
+    renderAppAs('casey.admin');
 
     expect(
       await screen.findByText(/end-to-end nist post-quantum cryptography active/i),
     ).toBeInTheDocument();
-
-    // Admin with audit:read defaults to the Audit Log tab.
-    expect(screen.getByRole('tab', { name: /^audit log$/i })).toHaveAttribute(
-      'aria-selected',
-      'true',
-    );
-    await user.click(screen.getByRole('tab', { name: /^pqc key management$/i }));
 
     const activeKeysRegion = await screen.findByRole('region', {
       name: /active post-quantum keys/i,
@@ -155,8 +126,9 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
     expect(within(activeKeysRegion).getByText('pqc-audit-v2')).toBeInTheDocument();
     expect(screen.getByText(/retired ml-dsa-65 verifying keys/i)).toBeInTheDocument();
 
-    // Switch back to Audit Log and verify all entries (v1-signed and v2-signed) client-side.
-    await user.click(screen.getByRole('tab', { name: /^audit log$/i }));
+    // Navigate to Audit Log and verify all entries (v1-signed and v2-signed) client-side.
+    const nav = screen.getByRole('navigation', { name: 'Primary navigation' });
+    await user.click(within(nav).getByRole('link', { name: /audit log/i }));
     await user.click(
       await screen.findByRole('button', {
         name: /verify ml-dsa-65 signatures \(client-side\)/i,
@@ -416,9 +388,13 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
       expect(signals).toHaveLength(1);
       expect(signals[0]?.aborted).toBe(false);
 
-      // Rotate PQC keys while verification is in flight -> aborts first run and keeps banner absent.
-      await user.click(screen.getByRole('tab', { name: /^pqc key management$/i }));
-      const rotateForm = screen.getByRole('form', { name: /rotate post-quantum keys/i });
+      // Navigate to Keys & Secrets -> Post-Quantum Keys while verification is in flight -> aborts first run.
+      const nav = screen.getByRole('navigation', { name: 'Primary navigation' });
+      await user.click(within(nav).getByRole('link', { name: /keys & secrets/i }));
+      await user.click(await screen.findByRole('tab', { name: /post-quantum keys/i }));
+      expect(signals[0]?.aborted).toBe(true);
+
+      const rotateForm = await screen.findByRole('form', { name: /rotate post-quantum keys/i });
       await user.type(
         within(rotateForm).getByLabelText(/rotation justification/i),
         'Rotate mid-verify',
@@ -432,9 +408,8 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
       );
 
       expect(await screen.findByText(/rotated pqc keys cleanly/i)).toBeInTheDocument();
-      expect(signals[0]?.aborted).toBe(true);
 
-      await user.click(screen.getByRole('tab', { name: /^audit log$/i }));
+      await user.click(within(nav).getByRole('link', { name: /audit log/i }));
       const verifyBtnAfterRotate = await screen.findByRole('button', {
         name: /verify ml-dsa-65 signatures \(client-side\)/i,
       });
@@ -966,8 +941,10 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
     expect(within(auditSection).getByLabelText(/^action$/i)).toHaveValue('');
     expect(await within(auditSection).findByText('system.pqc.bootstrap')).toBeInTheDocument();
 
-    // Switch to PQC Key Management tab -> rotate PQC keys and dismiss LiveStatusRegion banner.
-    await user.click(screen.getByRole('tab', { name: /pqc key management/i }));
+    // Navigate to Keys & Secrets -> Post-Quantum Keys tab -> rotate PQC keys and dismiss LiveStatusRegion banner.
+    const nav = screen.getByRole('navigation', { name: 'Primary navigation' });
+    await user.click(within(nav).getByRole('link', { name: /keys & secrets/i }));
+    await user.click(await screen.findByRole('tab', { name: /post-quantum keys/i }));
     const rotateStatus = await screen.findByTestId('pqc-rotate-status');
     expect(rotateStatus).toHaveAttribute('role', 'status');
     expect(rotateStatus).toBeEmptyDOMElement();
@@ -989,7 +966,7 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
     expect(rotateStatus).toBeEmptyDOMElement();
   });
 
-  it('defaults to PQC Key Management tab when user has only keys:manage and preserves keyboard tab navigation', async () => {
+  it('defaults to Post-Quantum Keys tab on Keys & Secrets when user has only keys:manage and preserves keyboard tab navigation', async () => {
     const user = userEvent.setup();
     const baseSession = issueMockSession('casey.admin');
     const keysOnlySession = {
@@ -1003,23 +980,22 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
       },
     };
 
-    const rendered = render(<App initialScreen="security" initialSession={keysOnlySession} />);
-    const pqcTab = await screen.findByRole('tab', { name: /^pqc key management$/i });
+    const rendered = render(<App initialScreen="keys" initialSession={keysOnlySession} />);
+    const pqcTab = await screen.findByRole('tab', { name: /^post-quantum keys$/i });
     expect(pqcTab).toHaveAttribute('aria-selected', 'true');
-    expect(screen.queryByRole('tab', { name: /^audit log$/i })).not.toBeInTheDocument();
     expect(
       await screen.findByRole('region', { name: /active post-quantum keys/i }),
     ).toBeInTheDocument();
     expect(screen.getByRole('form', { name: /rotate post-quantum keys/i })).toBeInTheDocument();
     rendered.unmount();
 
-    // Verify keyboard navigation (ArrowRight / ArrowLeft / Home / End) for a user with audit:read.
-    renderAppAs('morgan.approver', 'security');
-    const auditTab = await screen.findByRole('tab', { name: /^audit log$/i });
-    const pqcReadOnlyTab = screen.getByRole('tab', { name: /^pqc key management$/i });
-    expect(auditTab).toHaveAttribute('aria-selected', 'true');
+    // Verify keyboard navigation (ArrowRight / Home) for Approver with keys:read on Keys & Secrets.
+    renderAppAs('morgan.approver', 'keys');
+    const secretsTab = await screen.findByRole('tab', { name: /^secrets & tokenization$/i });
+    const pqcReadOnlyTab = screen.getByRole('tab', { name: /^post-quantum keys$/i });
+    expect(secretsTab).toHaveAttribute('aria-selected', 'true');
 
-    auditTab.focus();
+    secretsTab.focus();
     await user.keyboard('{ArrowRight}');
     expect(pqcReadOnlyTab).toHaveAttribute('aria-selected', 'true');
     expect(pqcReadOnlyTab).toHaveFocus();
@@ -1031,8 +1007,8 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
     ).not.toBeInTheDocument();
 
     await user.keyboard('{Home}');
-    expect(auditTab).toHaveAttribute('aria-selected', 'true');
-    expect(auditTab).toHaveFocus();
+    expect(secretsTab).toHaveAttribute('aria-selected', 'true');
+    expect(secretsTab).toHaveFocus();
   });
 
   it('filters and exports audit records by actor_id and resets actor_id with Reset filters', async () => {
@@ -1309,8 +1285,8 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
 
     server.events.on('request:start', onRequest);
     try {
-      renderAppAs('casey.admin', 'security');
-      await user.click(await screen.findByRole('tab', { name: /pqc key management/i }));
+      window.history.replaceState(null, '', '/keys?tab=pqc');
+      renderAppAs('casey.admin');
       expect(await screen.findByText('pqc-kem-v1')).toBeInTheDocument();
 
       const rotateForm = screen.getByRole('form', { name: /rotate post-quantum keys/i });
@@ -2359,8 +2335,8 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
       }),
     );
 
-    renderAppAs('casey.admin', 'security');
-    await user.click(await screen.findByRole('tab', { name: /^pqc key management$/i }));
+    window.history.replaceState(null, '', '/keys?tab=pqc');
+    renderAppAs('casey.admin');
 
     const rotateForm = await screen.findByRole('form', { name: /rotate post-quantum keys/i });
     await user.type(
@@ -2413,31 +2389,32 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
   it.each([
     {
       tab: 'pqc',
+      expectedPath: '/keys',
       waitForPanel: () => screen.findByRole('region', { name: /active post-quantum keys/i }),
     },
     {
       tab: 'notifications',
+      expectedPath: '/alerts',
       waitForPanel: () => screen.findByRole('heading', { level: 2, name: /new alert channel/i }),
     },
     {
       tab: 'system',
+      expectedPath: '/system',
       waitForPanel: () => screen.findByTestId('system-status-panel'),
     },
   ] as const)(
-    'skips /audit, /users, and /roles requests when mounting on the $tab tab as Admin and fetches on demand when switching to Audit Log',
-    async ({ tab, waitForPanel }) => {
+    'redirects legacy /security?tab=$tab to $expectedPath, skips /audit, /users, and /roles requests, and fetches on demand when navigating to Audit Log',
+    async ({ tab, expectedPath, waitForPanel }) => {
       const user = userEvent.setup();
       let auditRequests = 0;
       let usersRequests = 0;
       let rolesRequests = 0;
-      let pqcKeysRequests = 0;
 
       const onRequest = ({ request }: { request: Request }) => {
         const { pathname } = new URL(request.url);
         if (pathname === `${API_BASE}/audit`) auditRequests += 1;
         if (pathname === `${API_BASE}/users`) usersRequests += 1;
         if (pathname === `${API_BASE}/roles`) rolesRequests += 1;
-        if (pathname === `${API_BASE}/crypto/pqc-keys`) pqcKeysRequests += 1;
       };
       server.events.on('request:start', onRequest);
 
@@ -2445,17 +2422,15 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
         window.history.replaceState(null, '', `/security?tab=${tab}`);
         renderAppAs('casey.admin');
 
-        expect(
-          await screen.findByText(/end-to-end nist post-quantum cryptography active/i),
-        ).toBeInTheDocument();
         expect(await waitForPanel()).toBeInTheDocument();
+        expect(window.location.pathname).toBe(expectedPath);
 
-        expect(pqcKeysRequests).toBeGreaterThanOrEqual(1);
         expect(auditRequests).toBe(0);
         expect(usersRequests).toBe(0);
         expect(rolesRequests).toBe(0);
 
-        await user.click(screen.getByRole('tab', { name: /^audit log$/i }));
+        const nav = screen.getByRole('navigation', { name: 'Primary navigation' });
+        await user.click(within(nav).getByRole('link', { name: /audit log/i }));
 
         expect(await screen.findByText('system.pqc.bootstrap')).toBeInTheDocument();
         await waitFor(() => {
@@ -2471,7 +2446,7 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
     },
   );
 
-  it('does not refetch /audit immediately when rotating PQC keys on the pqc tab, and fetches fresh entries when returning to Audit Log', async () => {
+  it('does not refetch /audit immediately when rotating PQC keys on /keys?tab=pqc, and fetches fresh entries when returning to Audit Log', async () => {
     const user = userEvent.setup();
     let auditRequests = 0;
 
@@ -2482,13 +2457,15 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
     server.events.on('request:start', onRequest);
 
     try {
-      // Load Audit Log first so the ['audit'] query is cached before switching to PQC.
+      // Load Audit Log first so the ['audit'] query is cached before navigating to Keys -> Post-Quantum Keys.
       renderAppAs('casey.admin', 'security');
       expect(await screen.findByText('system.pqc.bootstrap')).toBeInTheDocument();
       const auditRequestsBeforePqc = auditRequests;
       expect(auditRequestsBeforePqc).toBeGreaterThanOrEqual(1);
 
-      await user.click(screen.getByRole('tab', { name: /^pqc key management$/i }));
+      const nav = screen.getByRole('navigation', { name: 'Primary navigation' });
+      await user.click(within(nav).getByRole('link', { name: /keys & secrets/i }));
+      await user.click(await screen.findByRole('tab', { name: /^post-quantum keys$/i }));
       const rotateForm = await screen.findByRole('form', { name: /rotate post-quantum keys/i });
 
       const reasonInput = within(rotateForm).getByLabelText(/rotation justification/i);
@@ -2504,10 +2481,10 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
       );
 
       expect(await screen.findByText(/rotated pqc keys cleanly/i)).toBeInTheDocument();
-      // Rotating keys invalidates ['audit'], but must not trigger an immediate refetch while pqc is active.
+      // Rotating keys invalidates ['audit'], but must not trigger an immediate refetch while Keys is active.
       expect(auditRequests).toBe(auditRequestsBeforePqc);
 
-      await user.click(screen.getByRole('tab', { name: /^audit log$/i }));
+      await user.click(within(nav).getByRole('link', { name: /audit log/i }));
       await waitFor(() => {
         expect(auditRequests).toBeGreaterThan(auditRequestsBeforePqc);
       });

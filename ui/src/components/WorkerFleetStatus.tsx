@@ -160,7 +160,7 @@ export function WorkerFleetHeaderControl({ onNavigate }: WorkerFleetHeaderContro
 
   const handleOpenSystemStatusTab = () => {
     setOpen(false);
-    onNavigate?.({ screen: 'security', params: { tab: 'system' } });
+    onNavigate?.({ screen: 'system', params: {} });
   };
 
   return (
@@ -236,7 +236,7 @@ export function WorkerFleetHeaderControl({ onNavigate }: WorkerFleetHeaderContro
                 onClick={handleOpenSystemStatusTab}
                 className="text-xs font-medium text-primary hover:underline"
               >
-                Open System Status tab
+                Open System Status
               </button>
             )}
           </div>

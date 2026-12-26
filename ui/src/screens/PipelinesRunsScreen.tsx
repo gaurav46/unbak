@@ -1141,9 +1141,7 @@ export function PipelinesRunsScreen({
       <WorkerOfflineBanner
         workflowContext="pipeline runs"
         onOpenSystemStatus={
-          onNavigate
-            ? () => onNavigate({ screen: 'security', params: { tab: 'system' } })
-            : undefined
+          onNavigate ? () => onNavigate({ screen: 'system', params: {} }) : undefined
         }
       />
       {accessNotice && (

@@ -853,7 +853,7 @@ describe('KeysSecretsScreen', () => {
       '/policies?policyId=00000000-0000-4000-8008-000000000001',
     );
     const alertLink = screen.getByRole('link', { name: /alert: sec-ops-pagerduty/i });
-    expect(alertLink).toHaveAttribute('href', '/security?tab=notifications');
+    expect(alertLink).toHaveAttribute('href', '/alerts');
 
     // Verify probe_job is a static badge with tooltip and NOT a link
     const probeBadge = screen.getByText('Probe: nightly-probe');
@@ -873,7 +873,7 @@ describe('KeysSecretsScreen', () => {
       expect(window.location.search).toBe('?policyId=00000000-0000-4000-8008-000000000001');
     });
 
-    // Navigate back to /keys and test Delete Secret blocker dialog link closes dialog and navigates to /security?tab=notifications
+    // Navigate back to /keys and test Delete Secret blocker dialog link closes dialog and navigates to /alerts
     await user.click(screen.getByRole('link', { name: /keys & secrets/i }));
     expect(await screen.findByText('multi-ref-secret')).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: /delete secret multi-ref-secret/i }));
@@ -881,11 +881,42 @@ describe('KeysSecretsScreen', () => {
     await user.click(within(deleteDialog).getByRole('link', { name: /alert: sec-ops-pagerduty/i }));
     await waitFor(() => {
       expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
-      expect(window.location.pathname).toBe('/security');
-      expect(window.location.search).toBe('?tab=notifications');
+      expect(window.location.pathname).toBe('/alerts');
+      expect(window.location.search).toBe('');
     });
 
     window.history.replaceState(null, '', '/');
+  });
+
+  it('guards unsaved Post-Quantum Keys rotation justification when switching tabs in Keys & Secrets', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'keys');
+
+    const pqcTab = await screen.findByRole('tab', { name: /post-quantum keys/i });
+    await user.click(pqcTab);
+    expect(window.location.pathname + window.location.search).toBe('/keys?tab=pqc');
+
+    const rotateForm = await screen.findByRole('form', { name: /rotate post-quantum keys/i });
+    await user.type(
+      within(rotateForm).getByLabelText(/rotation justification/i),
+      'Unsaved rotation reason',
+    );
+
+    // Switching back to Secrets & Tokenization opens UnsavedChangesDialog.
+    await user.click(screen.getByRole('tab', { name: /secrets & tokenization/i }));
+    const dialog = await screen.findByRole('dialog', { name: /unsaved pqc rotation form/i });
+    await user.click(within(dialog).getByRole('button', { name: /^stay$/i }));
+    expect(pqcTab).toHaveAttribute('aria-selected', 'true');
+
+    // Discarding allows switching back to Secrets & Tokenization.
+    await user.click(screen.getByRole('tab', { name: /secrets & tokenization/i }));
+    const discardDialog = await screen.findByRole('dialog', { name: /unsaved pqc rotation form/i });
+    await user.click(within(discardDialog).getByRole('button', { name: /discard changes/i }));
+    expect(await screen.findByRole('tab', { name: /secrets & tokenization/i })).toHaveAttribute(
+      'aria-selected',
+      'true',
+    );
+    expect(window.location.pathname + window.location.search).toBe('/keys');
   });
 
   it('deep-links from Policy Editor Manage keys to /keys?secretId=<id> and highlights the active tokenization key', async () => {

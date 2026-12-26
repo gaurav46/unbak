@@ -249,15 +249,13 @@ describe('Secondary query error recovery and retry controls', () => {
     server.resetHandlers();
     await user.click(within(banner).getByRole('button', { name: 'Retry' }));
 
-    const posture = await screen.findByRole('region', { name: 'Post-quantum security posture' });
-    expect(await within(posture).findByText(/KEM:/)).toBeInTheDocument();
-    expect(screen.queryByTestId('pqc-keys-error-banner')).not.toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.queryByTestId('pqc-keys-error-banner')).not.toBeInTheDocument();
+      expect(verifyBtn).toBeEnabled();
+    });
     expect(
       screen.queryByText('Client-side verification requires active post-quantum keys.'),
     ).not.toBeInTheDocument();
-    await waitFor(() => {
-      expect(verifyBtn).toBeEnabled();
-    });
   });
 
   it('recovers UserManagementScreen permissions catalog on Retry while keeping tabs usable', async () => {

@@ -1,4 +1,4 @@
-import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -48,7 +48,7 @@ describe('AppShell', () => {
     expect(screen.queryAllByRole('complementary')).toHaveLength(0);
   });
 
-  it('includes Security & Audit in the navigation rail and removes post-quantum copy from Users & Access header', async () => {
+  it('groups navigation into Workflow and Administration sections and navigates to Audit Log, Alerts, and System Status', async () => {
     const user = userEvent.setup();
     renderAppAs('casey.admin', 'users');
 
@@ -56,16 +56,22 @@ describe('AppShell', () => {
     expect(screen.getByText('Users, custom roles, and granular permissions')).toBeInTheDocument();
     expect(screen.queryByText(/post-quantum security/i)).not.toBeInTheDocument();
 
-    const securityLink = screen.getByRole('link', { name: /security & audit/i });
-    expect(securityLink).toHaveAttribute('href', '/security');
+    const nav = screen.getByRole('navigation', { name: 'Primary navigation' });
+    expect(within(nav).getByText('Workflow')).toBeInTheDocument();
+    expect(within(nav).getByText('Administration')).toBeInTheDocument();
 
-    await user.click(securityLink);
-    expect(
-      await screen.findByRole('heading', { name: 'Security & Audit', level: 1 }),
-    ).toBeVisible();
-    expect(
-      await screen.findByText(/end-to-end nist post-quantum cryptography active/i),
-    ).toBeInTheDocument();
+    const auditLink = within(nav).getByRole('link', { name: /audit log/i });
+    expect(auditLink).toHaveAttribute('href', '/security');
+
+    const alertsLink = within(nav).getByRole('link', { name: /alerts & webhooks/i });
+    expect(alertsLink).toHaveAttribute('href', '/alerts');
+
+    const systemLink = within(nav).getByRole('link', { name: /system status/i });
+    expect(systemLink).toHaveAttribute('href', '/system');
+
+    await user.click(auditLink);
+    expect(await screen.findByRole('heading', { name: 'Audit Log', level: 1 })).toBeVisible();
+    expect(await screen.findByText(/tamper-evident audit log/i)).toBeInTheDocument();
   });
 
   it('toggles the compact mobile account/theme menu, supports Escape dismissal with focus restoration, and preserves Signed-in user region', async () => {
@@ -282,46 +288,48 @@ describe('AppShell', () => {
     expect(mobileMenuButton).toHaveAttribute('aria-expanded', 'false');
   });
 
-  it('shows horizontal nav scroll cues when Primary navigation overflows and scrolls on chevron click', async () => {
+  it('opens a grouped mobile navigation drawer with all 12 destinations, Escape dismissal, focus restoration, and zero horizontal scroll chevrons', async () => {
     const user = userEvent.setup();
     renderAppAs('casey.admin', 'connections');
     await screen.findByRole('heading', { name: /connections/i, level: 2 });
 
-    const nav = screen.getByRole('navigation', { name: 'Primary navigation' });
-    const wrapper = screen.getByTestId('primary-nav-scroll-wrapper');
-    let scrollLeftValue = 0;
-
-    Object.defineProperty(nav, 'clientWidth', { configurable: true, value: 300 });
-    Object.defineProperty(nav, 'scrollWidth', { configurable: true, value: 640 });
-    Object.defineProperty(nav, 'scrollLeft', {
-      configurable: true,
-      get: () => scrollLeftValue,
-      set: (value: number) => {
-        scrollLeftValue = value;
-      },
-    });
-    const scrollByMock = vi.fn(({ left = 0 }: ScrollToOptions) => {
-      scrollLeftValue = Math.max(0, Math.min(340, scrollLeftValue + left));
-    });
-    Object.defineProperty(nav, 'scrollBy', { configurable: true, value: scrollByMock });
-
-    fireEvent.scroll(nav);
-    expect(wrapper).toHaveAttribute('data-can-scroll-right', 'true');
-    expect(wrapper).toHaveAttribute('data-can-scroll-left', 'false');
-
-    const scrollRightBtn = screen.getByRole('button', { name: /scroll navigation right/i });
-    await user.click(scrollRightBtn);
-    expect(scrollByMock).toHaveBeenCalledWith({ left: 160, behavior: 'smooth' });
-    expect(wrapper).toHaveAttribute('data-can-scroll-left', 'true');
-    expect(screen.getByRole('button', { name: /scroll navigation left/i })).toBeInTheDocument();
-
-    // Scrolling to the far right hides the right scroll cue.
-    scrollLeftValue = 340;
-    fireEvent.scroll(nav);
-    expect(wrapper).toHaveAttribute('data-can-scroll-right', 'false');
+    expect(screen.queryByTestId('primary-nav-scroll-wrapper')).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: /scroll navigation left/i }),
+    ).not.toBeInTheDocument();
     expect(
       screen.queryByRole('button', { name: /scroll navigation right/i }),
     ).not.toBeInTheDocument();
+
+    const openDrawerBtn = screen.getByRole('button', { name: /open navigation menu/i });
+    expect(openDrawerBtn).toHaveAttribute('aria-expanded', 'false');
+
+    await user.click(openDrawerBtn);
+    expect(openDrawerBtn).toHaveAttribute('aria-expanded', 'true');
+
+    const drawer = screen.getByRole('dialog', { name: /navigation menu/i });
+    expect(within(drawer).getByText('Workflow')).toBeInTheDocument();
+    expect(within(drawer).getByText('Administration')).toBeInTheDocument();
+
+    // Only one Primary navigation landmark is exposed while the drawer is open.
+    expect(screen.getAllByRole('navigation')).toHaveLength(1);
+    const drawerNav = within(drawer).getByRole('navigation', { name: 'Primary navigation' });
+    expect(within(drawerNav).getAllByRole('link')).toHaveLength(12);
+
+    // Escape closes the drawer and restores focus to the trigger button.
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('dialog', { name: /navigation menu/i })).not.toBeInTheDocument();
+    expect(openDrawerBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(openDrawerBtn).toHaveFocus();
+
+    // Opening again and selecting a destination navigates and closes the drawer.
+    await user.click(openDrawerBtn);
+    const reopenedDrawer = screen.getByRole('dialog', { name: /navigation menu/i });
+    await user.click(within(reopenedDrawer).getByRole('link', { name: /alerts & webhooks/i }));
+    expect(
+      await screen.findByRole('heading', { name: 'Alerts & Webhooks', level: 1 }),
+    ).toBeVisible();
+    expect(screen.queryByRole('dialog', { name: /navigation menu/i })).not.toBeInTheDocument();
   });
 
   it('derives Catalog Explorer accessible name from native content without aria-label override or duplicate badge counts', async () => {
@@ -450,9 +458,17 @@ describe('AppShell sticky header offset', () => {
     expect(usersLink).toHaveAttribute('data-restricted', 'true');
     expect(within(usersLink).getByTestId('nav-restricted-lock-users')).toBeInTheDocument();
 
-    const securityLink = within(nav).getByRole('link', { name: /security & audit/i });
-    expect(securityLink).not.toHaveAttribute('data-restricted');
-    expect(screen.queryByTestId('nav-restricted-lock-security')).not.toBeInTheDocument();
+    const alertsLink = within(nav).getByRole('link', { name: 'Alerts & Webhooks (restricted)' });
+    expect(alertsLink).toHaveAttribute('data-restricted', 'true');
+    expect(within(alertsLink).getByTestId('nav-restricted-lock-alerts')).toBeInTheDocument();
+
+    const auditLink = within(nav).getByRole('link', { name: 'Audit Log (restricted)' });
+    expect(auditLink).toHaveAttribute('data-restricted', 'true');
+    expect(within(auditLink).getByTestId('nav-restricted-lock-security')).toBeInTheDocument();
+
+    const systemLink = within(nav).getByRole('link', { name: /system status/i });
+    expect(systemLink).not.toHaveAttribute('data-restricted');
+    expect(screen.queryByTestId('nav-restricted-lock-system')).not.toBeInTheDocument();
   });
 
   it('renders header h1 without truncate so long page titles can wrap on narrow viewports', async () => {
@@ -470,7 +486,7 @@ describe('AppShell sticky header offset', () => {
       'leading-snug',
       'sm:leading-7',
     );
-    expect(heading.parentElement?.parentElement).toHaveClass('flex-wrap');
+    expect(heading.closest('header')?.firstElementChild).toHaveClass('flex-wrap');
   });
 
   it('restores focus to the desktop and mobile account menu buttons when ChangePasswordDialog closes', async () => {
@@ -671,112 +687,29 @@ describe('AppShell sticky header offset', () => {
     expect(mobileChangePasswordButton.querySelector('svg.lucide-key-round')).not.toBeNull();
   });
 
-  it('auto-scrolls the active nav tab into view on mount and screen changes, respects reduced motion, and refreshes scroll cues', async () => {
-    const user = userEvent.setup();
-    let reduceMotion = false;
-    vi.stubGlobal('matchMedia', (query: string) => ({
-      matches: query === '(prefers-reduced-motion: reduce)' ? reduceMotion : false,
-      media: query,
-      onchange: null,
-      addListener: vi.fn(),
-      removeListener: vi.fn(),
-      addEventListener: vi.fn(),
-      removeEventListener: vi.fn(),
-      dispatchEvent: vi.fn(),
-    }));
-
-    const scrollCalls: Array<{
-      href: string | null;
-      options: boolean | ScrollIntoViewOptions | undefined;
-    }> = [];
-    let scrollLeftValue = 0;
-
-    const originalScrollIntoViewDesc = Object.getOwnPropertyDescriptor(
-      HTMLElement.prototype,
-      'scrollIntoView',
-    );
-    const scrollIntoViewMock = vi.fn(function (
-      this: HTMLElement,
-      options?: boolean | ScrollIntoViewOptions,
-    ) {
-      scrollCalls.push({ href: this.getAttribute('href'), options });
-      if (this.getAttribute('href') === '/security') {
-        scrollLeftValue = 340;
-      } else if (this.getAttribute('href') === '/users') {
-        scrollLeftValue = 260;
-      }
-    });
-    Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', {
-      configurable: true,
-      writable: true,
-      value: scrollIntoViewMock,
-    });
-
-    try {
-      renderAppAs('casey.admin', 'security');
-      await screen.findByRole('heading', { name: 'Security & Audit', level: 1 });
-
-      const nav = screen.getByRole('navigation', { name: 'Primary navigation' });
-      const wrapper = screen.getByTestId('primary-nav-scroll-wrapper');
-      Object.defineProperty(nav, 'clientWidth', { configurable: true, value: 300 });
-      Object.defineProperty(nav, 'scrollWidth', { configurable: true, value: 640 });
-      Object.defineProperty(nav, 'scrollLeft', {
-        configurable: true,
-        get: () => scrollLeftValue,
-        set: (value: number) => {
-          scrollLeftValue = value;
-        },
-      });
-
-      expect(scrollCalls).toContainEqual({
-        href: '/security',
-        options: { block: 'nearest', inline: 'nearest', behavior: 'smooth' },
-      });
-
-      // Switch to reduced motion and navigate to Users & Access.
-      reduceMotion = true;
-      await user.click(within(nav).getByRole('link', { name: /users & access/i }));
-      await screen.findByRole('heading', { name: 'Users & Access', level: 1 });
-
-      expect(scrollCalls).toContainEqual({
-        href: '/users',
-        options: { block: 'nearest', inline: 'nearest', behavior: 'auto' },
-      });
-      await waitFor(() => {
-        expect(wrapper).toHaveAttribute('data-can-scroll-left', 'true');
-        expect(wrapper).toHaveAttribute('data-can-scroll-right', 'true');
-      });
-    } finally {
-      if (originalScrollIntoViewDesc) {
-        Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', originalScrollIntoViewDesc);
-      } else {
-        Reflect.deleteProperty(HTMLElement.prototype, 'scrollIntoView');
-      }
-    }
+  it('canonicalizes legacy /security?tab=* URLs to their dedicated routes on load', async () => {
+    window.history.replaceState(null, '', '/security?tab=notifications');
+    renderAppAs('casey.admin');
+    expect(
+      await screen.findByRole('heading', { name: 'Alerts & Webhooks', level: 1 }),
+    ).toBeVisible();
+    expect(window.location.pathname).toBe('/alerts');
+    expect(window.location.search).toBe('');
   });
 
-  it('guards active-tab auto-scroll cleanly when scrollIntoView is unavailable', async () => {
-    const originalScrollIntoViewDesc = Object.getOwnPropertyDescriptor(
-      HTMLElement.prototype,
-      'scrollIntoView',
-    );
-    Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', {
-      configurable: true,
-      writable: true,
-      value: undefined,
-    });
+  it('canonicalizes legacy /security?tab=pqc URL to /keys?tab=pqc on load', async () => {
+    window.history.replaceState(null, '', '/security?tab=pqc');
+    renderAppAs('casey.admin');
+    expect(await screen.findByRole('heading', { name: 'Keys & Secrets', level: 1 })).toBeVisible();
+    expect(window.location.pathname).toBe('/keys');
+    expect(window.location.search).toBe('?tab=pqc');
+  });
 
-    try {
-      renderAppAs('casey.admin', 'users');
-      expect(
-        await screen.findByRole('heading', { name: 'Users & Access', level: 1 }),
-      ).toBeVisible();
-    } finally {
-      if (originalScrollIntoViewDesc) {
-        Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', originalScrollIntoViewDesc);
-      } else {
-        Reflect.deleteProperty(HTMLElement.prototype, 'scrollIntoView');
-      }
-    }
+  it('canonicalizes legacy /security?tab=system URL to /system on load', async () => {
+    window.history.replaceState(null, '', '/security?tab=system');
+    renderAppAs('casey.admin');
+    expect(await screen.findByRole('heading', { name: 'System Status', level: 1 })).toBeVisible();
+    expect(window.location.pathname).toBe('/system');
+    expect(window.location.search).toBe('');
   });
 });

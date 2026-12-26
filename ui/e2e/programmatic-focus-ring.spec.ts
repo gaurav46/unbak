@@ -19,9 +19,8 @@ test.describe('Programmatic focus ring visibility (WCAG 2.2 SC 2.4.7)', () => {
 
     await page
       .getByRole('navigation', { name: 'Primary navigation' })
-      .getByRole('link', { name: /security & audit/i })
+      .getByRole('link', { name: /alerts & webhooks/i })
       .click();
-    await page.getByRole('tab', { name: /alert channels & webhooks/i }).click();
 
     const channelsRegion = page.getByRole('region', { name: /configured alert channels/i });
     const heading = channelsRegion.getByRole('heading', { name: /configured channels/i, level: 2 });

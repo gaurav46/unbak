@@ -1013,9 +1013,7 @@ export function ConnectionsSnapshotsScreen({
       <WorkerOfflineBanner
         workflowContext="connection tests and snapshot discovery scans"
         onOpenSystemStatus={
-          onNavigate
-            ? () => onNavigate({ screen: 'security', params: { tab: 'system' } })
-            : undefined
+          onNavigate ? () => onNavigate({ screen: 'system', params: {} }) : undefined
         }
       />
       {!canRegister && (

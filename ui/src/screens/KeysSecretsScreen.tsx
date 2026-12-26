@@ -32,14 +32,18 @@ import {
 import { LiveStatusRegion } from '../components/LiveStatusRegion';
 import { ModalDialog } from '../components/ModalDialog';
 import { PermissionNotice } from '../components/PermissionNotice';
+import { PqcKeyManagementPanel } from '../components/PqcKeyManagementPanel';
 import { ScrollableRegion } from '../components/ScrollableRegion';
+import { Tabs, type TabItem } from '../components/Tabs';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useSession } from '../context/SessionContext';
+import type { RegisterDirtyGuard, RequestNavigation } from '../lib/dirtyGuard';
 import { formatTimestamp } from '../lib/format';
 import {
   isModifiedClick,
   serializeRoute,
   type AppRoute,
+  type KeysTab,
   type KeysUnusedParam,
 } from '../lib/router';
 import { useCopyFeedback } from '../lib/useCopyFeedback';
@@ -79,8 +83,8 @@ function usageTargetRoute(usage: SecretUsageRef): { route: AppRoute; screenLabel
     case 'notification_channel':
     case 'smtp_settings':
       return {
-        route: { screen: 'security', params: { tab: 'notifications' } },
-        screenLabel: 'Security & Alerts',
+        route: { screen: 'alerts', params: {} },
+        screenLabel: 'Alerts & Webhooks',
       };
     case 'probe_job':
     default:
@@ -142,10 +146,14 @@ interface KeysFilterParams {
 }
 
 export interface KeysSecretsScreenProps {
+  selectedTab?: KeysTab | null;
+  onSelectTab?: (tab: KeysTab) => void;
   selectedSecretId?: string | null;
   selectedPurpose?: string | null;
   selectedUnused?: boolean;
   onUpdateFilterParams?: (params: KeysFilterParams) => void;
+  onRegisterDirtyGuard?: RegisterDirtyGuard;
+  onRequestNavigation?: RequestNavigation;
   onNavigate?: (route: AppRoute) => boolean | void;
 }
 
@@ -173,16 +181,48 @@ function purposeBadgeClass(purpose: string): string {
 }
 
 export function KeysSecretsScreen({
+  selectedTab: routeTab = null,
+  onSelectTab,
   selectedSecretId = null,
   selectedPurpose = null,
   selectedUnused = false,
   onUpdateFilterParams,
+  onRegisterDirtyGuard,
+  onRequestNavigation,
   onNavigate,
 }: KeysSecretsScreenProps = {}) {
   const { hasPermission } = useSession();
   const announce = useLiveAnnounce();
   const canReadKeys = hasPermission('keys:read');
   const canManageKeys = hasPermission('keys:manage');
+  const canViewPqcKeys = canReadKeys || canManageKeys || hasPermission('audit:read');
+
+  const availableTabs = useMemo<TabItem<KeysTab>[]>(() => {
+    const tabs: TabItem<KeysTab>[] = [{ id: 'secrets', label: 'Secrets & Tokenization' }];
+    if (canViewPqcKeys) {
+      tabs.push({ id: 'pqc', label: 'Post-Quantum Keys' });
+    }
+    return tabs;
+  }, [canViewPqcKeys]);
+
+  const defaultTab: KeysTab = !canReadKeys && canViewPqcKeys ? 'pqc' : 'secrets';
+  const [localTab, setLocalTab] = useState<KeysTab | null>(routeTab);
+  const requestedTab = onSelectTab ? (routeTab ?? localTab) : localTab;
+  const activeTab: KeysTab =
+    requestedTab && availableTabs.some((t) => t.id === requestedTab) ? requestedTab : defaultTab;
+
+  const handleSelectTab = (nextTab: KeysTab) => {
+    if (nextTab === activeTab) return;
+    const apply = () => {
+      setLocalTab(nextTab);
+      onSelectTab?.(nextTab);
+    };
+    if (onRequestNavigation) {
+      onRequestNavigation(apply);
+    } else {
+      apply();
+    }
+  };
 
   const keysQuery = useKeys(canReadKeys);
   const rotateKey = useRotateKey();
@@ -465,7 +505,7 @@ export function KeysSecretsScreen({
     }
   }, [selectedSecretId, filteredSecrets]);
 
-  return (
+  const secretsPanel = (
     <div className="space-y-6">
       {!canReadKeys ? (
         <section
@@ -1177,5 +1217,25 @@ export function KeysSecretsScreen({
         </div>
       )}
     </div>
+  );
+
+  if (availableTabs.length <= 1) {
+    return secretsPanel;
+  }
+
+  return (
+    <Tabs
+      tabs={availableTabs}
+      activeTab={activeTab}
+      onTabChange={handleSelectTab}
+      ariaLabel="Keys and secrets sections"
+      className="space-y-4"
+      renderPanel={(tabId) => {
+        if (tabId === 'pqc') {
+          return <PqcKeyManagementPanel onRegisterDirtyGuard={onRegisterDirtyGuard} />;
+        }
+        return secretsPanel;
+      }}
+    />
   );
 }

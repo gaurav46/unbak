@@ -39,16 +39,15 @@ const SCREEN_LABELS: Record<ScreenId, string> = {
   pipelines: 'Pipelines & Runs',
   keys: 'Keys & Secrets',
   users: 'Users & Access',
-  security: 'Security & Audit',
+  alerts: 'Alerts & Webhooks',
+  security: 'Audit Log',
+  system: 'System Status',
   account: 'Account Settings',
 };
 
 function routeDestinationLabel(route: AppRoute): string {
-  if (route.screen === 'security') {
-    if (route.params.tab === 'pqc') return 'PQC Key Management';
-    if (route.params.tab === 'audit') return 'Audit Log';
-    if (route.params.tab === 'notifications') return 'Alert Channels & Webhooks';
-    if (route.params.tab === 'system') return 'System Status';
+  if (route.screen === 'keys' && route.params.tab === 'pqc') {
+    return 'Post-Quantum Keys';
   }
   if (route.screen === 'users' && route.params.tab === 'roles') {
     return 'Roles & Permissions';
@@ -286,10 +285,7 @@ export function RealtimeHeaderControls({
       completed = true;
       focusMainContent();
     };
-    const navigated = onNavigate(
-      { screen: 'security', params: { tab: 'notifications' } },
-      { onComplete: finish },
-    );
+    const navigated = onNavigate({ screen: 'alerts', params: {} }, { onComplete: finish });
     if (navigated !== false) {
       finish();
     }

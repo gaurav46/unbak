@@ -145,7 +145,7 @@ describe('router', () => {
     });
     expect(parseRoute('/users', '?tab=invalid')).toEqual({ screen: 'users', params: {} });
     expect(parseRoute('/users', '?tab=pqc')).toEqual({
-      screen: 'security',
+      screen: 'keys',
       params: { tab: 'pqc' },
     });
 
@@ -163,11 +163,32 @@ describe('router', () => {
     const securityRoute = parseRoute('/security', '');
     expect(securityRoute).toEqual({ screen: 'security', params: {} });
     expect(serializeRoute(securityRoute)).toBe('/security');
+    expect(parseRoute('/audit', '')).toEqual({ screen: 'security', params: {} });
 
-    const securitySystemRoute = parseRoute('/security', '?tab=system');
-    expect(securitySystemRoute).toEqual({ screen: 'security', params: { tab: 'system' } });
-    expect(serializeRoute(securitySystemRoute)).toBe('/security?tab=system');
+    // Legacy Security & Audit tab URLs redirect to their dedicated destinations.
+    expect(parseRoute('/security', '?tab=notifications')).toEqual({
+      screen: 'alerts',
+      params: {},
+    });
+    expect(parseRoute('/security', '?tab=system')).toEqual({
+      screen: 'system',
+      params: {},
+    });
+    expect(parseRoute('/security', '?tab=pqc')).toEqual({
+      screen: 'keys',
+      params: { tab: 'pqc' },
+    });
     expect(parseRoute('/security', '?tab=invalid')).toEqual({ screen: 'security', params: {} });
+
+    expect(parseRoute('/alerts', '')).toEqual({ screen: 'alerts', params: {} });
+    expect(serializeRoute({ screen: 'alerts', params: {} })).toBe('/alerts');
+    expect(parseRoute('/system', '')).toEqual({ screen: 'system', params: {} });
+    expect(serializeRoute({ screen: 'system', params: {} })).toBe('/system');
+
+    const keysPqcRoute = parseRoute('/keys', '?tab=pqc');
+    expect(keysPqcRoute).toEqual({ screen: 'keys', params: { tab: 'pqc' } });
+    expect(serializeRoute(keysPqcRoute)).toBe('/keys?tab=pqc');
+    expect(parseRoute('/keys', '?tab=invalid')).toEqual({ screen: 'keys', params: {} });
 
     const keysRoute = parseRoute(
       '/keys',
@@ -267,11 +288,11 @@ describe('router', () => {
         }),
       ),
     ).toEqual({
-      screen: 'security',
+      screen: 'keys',
       params: { tab: 'pqc' },
     });
 
-    // Legacy pqc_keys_rotated payloads carrying screen: "users" still route to Security -> PQC Key Management.
+    // Legacy pqc_keys_rotated payloads carrying screen: "users" still route to Keys -> Post-Quantum Keys.
     expect(
       routeFromRealtimeEvent(
         makeEvent({
@@ -283,7 +304,7 @@ describe('router', () => {
         }),
       ),
     ).toEqual({
-      screen: 'security',
+      screen: 'keys',
       params: { tab: 'pqc' },
     });
 
@@ -298,7 +319,7 @@ describe('router', () => {
         }),
       ),
     ).toEqual({
-      screen: 'security',
+      screen: 'keys',
       params: { tab: 'pqc' },
     });
 
@@ -313,8 +334,8 @@ describe('router', () => {
         }),
       ),
     ).toEqual({
-      screen: 'security',
-      params: { tab: 'system' },
+      screen: 'system',
+      params: {},
     });
 
     expect(
@@ -328,8 +349,23 @@ describe('router', () => {
         }),
       ),
     ).toEqual({
-      screen: 'security',
-      params: { tab: 'system' },
+      screen: 'system',
+      params: {},
+    });
+
+    expect(
+      routeFromRealtimeEvent(
+        makeEvent({
+          kind: 'notification_channel_created',
+          screen: 'security',
+          resource_kind: 'notification_channel',
+          resource_id: 'chan-1',
+          parent_id: null,
+        }),
+      ),
+    ).toEqual({
+      screen: 'alerts',
+      params: {},
     });
 
     expect(
