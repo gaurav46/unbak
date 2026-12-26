@@ -182,7 +182,7 @@ export function PqcKeyManagementPanel({ onRegisterDirtyGuard }: PqcKeyManagement
 
       {pqcKeys && pqcKeys.retired_signing_keys.length > 0 && (
         <section className="rounded-2xl border border-slate-200 bg-white p-4 space-y-2">
-          <Heading level="card" className="uppercase tracking-wide text-slate-500">
+          <Heading level="card" tone="muted" className="uppercase tracking-wide">
             Retired ML-DSA-65 Verifying Keys ({pqcKeys.retired_signing_keys.length})
           </Heading>
           <p className="text-xs text-slate-600">

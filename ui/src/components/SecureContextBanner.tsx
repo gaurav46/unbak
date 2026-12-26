@@ -36,7 +36,7 @@ export function SecureContextBanner({
       <div role="alert" className="flex items-start gap-2.5">
         <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" aria-hidden="true" />
         <div className="min-w-0">
-          <Heading level="card" className="text-amber-950">
+          <Heading level="card" tone="warning">
             Secure connection required
           </Heading>
           <p className="mt-0.5 text-[11px] leading-relaxed text-amber-900">

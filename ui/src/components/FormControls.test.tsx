@@ -1030,4 +1030,28 @@ describe('FormControls', () => {
     const card = screen.getByRole('heading', { level: 3, name: 'Preset Card' });
     expect(card).toHaveClass('text-heading-card', 'font-semibold', 'text-on-surface');
   });
+
+  it('applies Heading tone classes without conflicting default text-on-surface and supports polymorphic paragraph refs', () => {
+    const paragraphRef = createRef<HTMLParagraphElement>();
+    render(
+      <div>
+        <Heading level="card" tone="muted">
+          Retired Keys
+        </Heading>
+        <Heading level="card" tone="warning" as="p" ref={paragraphRef} tabIndex={-1}>
+          Secure connection required
+        </Heading>
+      </div>,
+    );
+
+    const muted = screen.getByRole('heading', { level: 2, name: 'Retired Keys' });
+    expect(muted).toHaveClass('text-heading-card', 'font-semibold', 'text-slate-500');
+    expect(muted).not.toHaveClass('text-on-surface');
+
+    const warning = screen.getByText('Secure connection required');
+    expect(warning.tagName).toBe('P');
+    expect(paragraphRef.current).toBe(warning);
+    expect(warning).toHaveClass('text-heading-card', 'font-semibold', 'text-amber-950');
+    expect(warning).not.toHaveClass('text-on-surface');
+  });
 });

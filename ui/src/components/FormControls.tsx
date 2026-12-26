@@ -6,6 +6,7 @@ import {
   useMemo,
   useRef,
   type ComponentPropsWithRef,
+  type ElementType,
   type ReactNode,
 } from 'react';
 import { AlertCircle, Loader2, X } from 'lucide-react';
@@ -878,28 +879,48 @@ export function Switch({
 }
 
 type HeadingLevel = 'page' | 'section' | 'dialog' | 'drawer' | 'card';
+type HeadingTone = 'default' | 'muted' | 'warning';
 type HeadingElement = 'h1' | 'h2' | 'h3' | 'h4' | 'p';
 
-export interface HeadingProps extends ComponentPropsWithRef<'h2'> {
+export type HeadingProps<T extends HeadingElement = 'h2'> = Omit<ComponentPropsWithRef<T>, 'as'> & {
   /** Semantic Material 3 heading scale level (`page`, `section`, `dialog`, `drawer`, `card`). */
   level: HeadingLevel;
+  /** Semantic text color tone (`default`, `muted`, `warning`). Defaults to `'default'`. */
+  tone?: HeadingTone;
   /** HTML element to render. Defaults to `'h1'` for `level="page"` and `'h2'` for other levels. */
-  as?: HeadingElement;
-}
+  as?: T;
+};
 
 const HEADING_LEVEL_CLASSES: Record<HeadingLevel, string> = {
-  page: 'text-base leading-snug sm:text-heading-page sm:leading-7 font-medium text-on-surface',
-  section: 'text-heading-section font-semibold text-on-surface',
-  dialog: 'text-heading-dialog font-semibold text-on-surface',
-  drawer: 'text-heading-drawer font-semibold text-on-surface',
-  card: 'text-heading-card font-semibold text-on-surface',
+  page: 'text-base leading-snug sm:text-heading-page sm:leading-7 font-medium',
+  section: 'text-heading-section font-semibold',
+  dialog: 'text-heading-dialog font-semibold',
+  drawer: 'text-heading-drawer font-semibold',
+  card: 'text-heading-card font-semibold',
+};
+
+const HEADING_TONE_CLASSES: Record<HeadingTone, string> = {
+  default: 'text-on-surface',
+  muted: 'text-slate-500',
+  warning: 'text-amber-950',
 };
 
 /**
  * Shared Material 3 heading primitive mapping semantic levels (`page`, `section`, `dialog`,
  * `drawer`, `card`) to consistent size, line height, and font weight tokens from `src/index.css`.
  */
-export function Heading({ level, as, className, ...props }: HeadingProps) {
-  const Tag = as ?? (level === 'page' ? 'h1' : 'h2');
-  return <Tag {...props} className={cx(HEADING_LEVEL_CLASSES[level], className)} />;
+export function Heading<T extends HeadingElement = 'h2'>({
+  level,
+  tone = 'default',
+  as,
+  className,
+  ...props
+}: HeadingProps<T>) {
+  const Tag = (as ?? (level === 'page' ? 'h1' : 'h2')) as ElementType;
+  return (
+    <Tag
+      {...props}
+      className={cx(HEADING_LEVEL_CLASSES[level], HEADING_TONE_CLASSES[tone], className)}
+    />
+  );
 }

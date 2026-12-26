@@ -217,7 +217,7 @@ export function LoginScreen({
           >
             <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" aria-hidden="true" />
             <div className="min-w-0 space-y-1">
-              <Heading level="card" className="text-amber-950">
+              <Heading level="card" tone="warning">
                 Session expired
               </Heading>
               <p className="text-amber-900">{sessionEndedReason}</p>
