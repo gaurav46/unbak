@@ -27,6 +27,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use futures::future::try_join_all;
 use hmac::{Hmac, KeyInit as _, Mac as _};
 use jiff::Timestamp;
 use lettre::message::{Mailbox, MultiPart};
@@ -41,7 +42,7 @@ use tokio::net::lookup_host;
 use tokio::sync::{OnceCell, Semaphore, mpsc};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
-use unbak_core::Zeroizing;
+use unbak_core::{SecretBytes, Zeroizing};
 use uuid::Uuid;
 
 use crate::auth::AuthUser;
@@ -1248,50 +1249,61 @@ fn format_smtp_response(
     (smtp_code, response_snippet)
 }
 
-async fn send_email_attempt(
+enum PreparedWebhookHeaderValue {
+    Plain(reqwest::header::HeaderValue),
+    Secret(Zeroizing<String>),
+}
+
+struct PreparedWebhookHeader {
+    name: reqwest::header::HeaderName,
+    value: PreparedWebhookHeaderValue,
+}
+
+struct PreparedWebhookDelivery {
+    target_url: reqwest::Url,
+    body_bytes: Vec<u8>,
+    event_kind_header: String,
+    delivery_id_header: String,
+    signing_secret: Option<SecretBytes>,
+    custom_headers: Vec<PreparedWebhookHeader>,
+}
+
+struct PreparedEmailDelivery {
+    smtp: ResolvedWorkspaceSmtpSettings,
+    credentials: Option<SmtpCredentials>,
+    message: Message,
+}
+
+enum PreparedDelivery {
+    Webhook(PreparedWebhookDelivery),
+    Email(PreparedEmailDelivery),
+}
+
+async fn prepare_email_delivery(
     store: &dyn MetadataStore,
     channel: &NotificationChannel,
     event: &RealtimeEvent,
     delivery_id: Uuid,
     is_test: bool,
-    config: NotificationDispatcherConfig,
-) -> AttemptOutcome {
+) -> std::result::Result<PreparedEmailDelivery, AttemptOutcome> {
     let smtp = match load_workspace_smtp_settings(store).await {
         Ok(settings) => settings,
         Err(err) => {
-            return AttemptOutcome::FailedPermanent {
+            return Err(AttemptOutcome::FailedPermanent {
                 http_status: None,
                 detail: err.message().to_owned(),
                 response_snippet: None,
-            };
+            });
         }
     };
 
     if channel.recipients.is_empty() {
-        return AttemptOutcome::FailedPermanent {
+        return Err(AttemptOutcome::FailedPermanent {
             http_status: None,
             detail: "email channel has no configured recipients".to_owned(),
             response_snippet: None,
-        };
+        });
     }
-
-    let target_ip = match resolve_and_validate_smtp_ip(&smtp.host, config.probe_policy).await {
-        Ok(ip) => ip,
-        Err(SsrfDnsError::Blocked(detail)) => {
-            return AttemptOutcome::Blocked {
-                http_status: None,
-                detail,
-                response_snippet: None,
-            };
-        }
-        Err(SsrfDnsError::Transient(detail)) => {
-            return AttemptOutcome::Retryable {
-                http_status: None,
-                detail,
-                response_snippet: None,
-            };
-        }
-    };
 
     let email_content = build_email_alert_content(event, delivery_id, is_test);
     let message = match build_smtp_message(&smtp.from_address, &channel.recipients, email_content) {
@@ -1304,11 +1316,11 @@ async fn send_email_attempt(
                 }
                 SmtpMessageBuildError::BuildFailed => "failed to construct outbound email message",
             };
-            return AttemptOutcome::FailedPermanent {
+            return Err(AttemptOutcome::FailedPermanent {
                 http_status: None,
                 detail: detail.to_owned(),
                 response_snippet: None,
-            };
+            });
         }
     };
 
@@ -1316,9 +1328,39 @@ async fn send_email_attempt(
         match unwrap_smtp_credentials(store, smtp.username.as_deref(), smtp.secret_id).await {
             Ok(creds) => creds,
             Err(detail) => {
-                return AttemptOutcome::FailedPermanent {
+                return Err(AttemptOutcome::FailedPermanent {
                     http_status: None,
                     detail: detail.to_owned(),
+                    response_snippet: None,
+                });
+            }
+        };
+
+    Ok(PreparedEmailDelivery {
+        smtp,
+        credentials,
+        message,
+    })
+}
+
+async fn send_prepared_email_attempt(
+    prepared: &PreparedEmailDelivery,
+    config: NotificationDispatcherConfig,
+) -> AttemptOutcome {
+    let target_ip =
+        match resolve_and_validate_smtp_ip(&prepared.smtp.host, config.probe_policy).await {
+            Ok(ip) => ip,
+            Err(SsrfDnsError::Blocked(detail)) => {
+                return AttemptOutcome::Blocked {
+                    http_status: None,
+                    detail,
+                    response_snippet: None,
+                };
+            }
+            Err(SsrfDnsError::Transient(detail)) => {
+                return AttemptOutcome::Retryable {
+                    http_status: None,
+                    detail,
                     response_snippet: None,
                 };
             }
@@ -1326,14 +1368,14 @@ async fn send_email_attempt(
 
     let cache_key = build_smtp_transport_cache_key(
         target_ip,
-        smtp.host,
-        smtp.port,
-        smtp.tls_mode,
+        prepared.smtp.host.clone(),
+        prepared.smtp.port,
+        prepared.smtp.tls_mode,
         config,
-        credentials.as_ref(),
+        prepared.credentials.as_ref(),
     );
     let per_attempt_timeout = cache_key.per_attempt_timeout;
-    let transport = match shared_smtp_transport(cache_key, credentials).await {
+    let transport = match shared_smtp_transport(cache_key, prepared.credentials.clone()).await {
         Ok(transport) => transport,
         Err(detail) => {
             return AttemptOutcome::FailedPermanent {
@@ -1344,7 +1386,12 @@ async fn send_email_attempt(
         }
     };
 
-    match timeout(per_attempt_timeout, transport.send(message)).await {
+    match timeout(
+        per_attempt_timeout,
+        transport.send(prepared.message.clone()),
+    )
+    .await
+    {
         Ok(Ok(response)) => {
             let (smtp_code, response_snippet) = format_smtp_response(&response);
             AttemptOutcome::Delivered {
@@ -1462,8 +1509,262 @@ pub async fn send_transactional_email(
     }
 }
 
-#[expect(clippy::too_many_arguments)]
-async fn send_single_attempt(
+enum PendingWebhookHeader {
+    Plain {
+        name: reqwest::header::HeaderName,
+        value: reqwest::header::HeaderValue,
+    },
+    Secret {
+        name: reqwest::header::HeaderName,
+    },
+}
+
+struct PendingSecretWebhookHeader<'a> {
+    validated_name: String,
+    secret_id: Uuid,
+    value_prefix: Option<&'a str>,
+}
+
+async fn prepare_webhook_delivery(
+    store: &dyn MetadataStore,
+    channel: &NotificationChannel,
+    event: &RealtimeEvent,
+    payload: &Value,
+    delivery_id: Uuid,
+    config: NotificationDispatcherConfig,
+) -> std::result::Result<PreparedWebhookDelivery, AttemptOutcome> {
+    let target_url = match validate_target_url(&channel.url, config) {
+        Ok(url) => url,
+        Err(detail) => {
+            return Err(AttemptOutcome::Blocked {
+                http_status: None,
+                detail,
+                response_snippet: None,
+            });
+        }
+    };
+
+    let body_bytes = match serde_json::to_vec(payload) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            return Err(AttemptOutcome::FailedPermanent {
+                http_status: None,
+                detail: format!("failed to serialize notification payload: {err}"),
+                response_snippet: None,
+            });
+        }
+    };
+
+    let event_kind_header = serde_json::to_value(event.kind)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_else(|| "unknown".to_owned());
+    let delivery_id_header = delivery_id.to_string();
+
+    // Validate all custom header names, plain values, and shape invariants before awaiting
+    // concurrent secret unwraps so permanent configuration errors preserve deterministic ordering
+    // and never trigger unnecessary KEK lookups.
+    let mut pending_headers: Vec<PendingWebhookHeader> = Vec::new();
+    let mut pending_secret_headers: Vec<PendingSecretWebhookHeader<'_>> = Vec::new();
+    if channel.kind == NotificationChannelKind::GenericWebhook && !channel.custom_headers.is_empty()
+    {
+        pending_headers.reserve(channel.custom_headers.len());
+        for header in &channel.custom_headers {
+            let validated_name = match validate_webhook_header_name(&header.name) {
+                Ok(n) => n,
+                Err(err) => {
+                    return Err(AttemptOutcome::FailedPermanent {
+                        http_status: None,
+                        detail: format!("invalid custom header configuration: {err}"),
+                        response_snippet: None,
+                    });
+                }
+            };
+            let header_name =
+                match reqwest::header::HeaderName::from_bytes(validated_name.as_bytes()) {
+                    Ok(name) => name,
+                    Err(_) => {
+                        return Err(AttemptOutcome::FailedPermanent {
+                            http_status: None,
+                            detail: format!(
+                                "custom header `{validated_name}` is not a valid HTTP header name"
+                            ),
+                            response_snippet: None,
+                        });
+                    }
+                };
+            match (&header.value, header.secret_id) {
+                (Some(plain), None) => {
+                    if plain.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                        return Err(AttemptOutcome::FailedPermanent {
+                            http_status: None,
+                            detail: format!(
+                                "custom header `{validated_name}` value contains forbidden control characters"
+                            ),
+                            response_snippet: None,
+                        });
+                    }
+                    let val = match reqwest::header::HeaderValue::from_str(plain) {
+                        Ok(val) => val,
+                        Err(_) => {
+                            return Err(AttemptOutcome::FailedPermanent {
+                                http_status: None,
+                                detail: format!(
+                                    "custom header `{validated_name}` value is not a valid HTTP header value"
+                                ),
+                                response_snippet: None,
+                            });
+                        }
+                    };
+                    pending_headers.push(PendingWebhookHeader::Plain {
+                        name: header_name,
+                        value: val,
+                    });
+                }
+                (None, Some(secret_id)) => {
+                    pending_headers.push(PendingWebhookHeader::Secret { name: header_name });
+                    pending_secret_headers.push(PendingSecretWebhookHeader {
+                        validated_name,
+                        secret_id,
+                        value_prefix: header.value_prefix.as_deref(),
+                    });
+                }
+                _ => {
+                    return Err(AttemptOutcome::FailedPermanent {
+                        http_status: None,
+                        detail: format!(
+                            "custom header `{validated_name}` must specify either a value or a secret"
+                        ),
+                        response_snippet: None,
+                    });
+                }
+            }
+        }
+    }
+
+    let signing_secret_fut = async {
+        if channel.kind == NotificationChannelKind::GenericWebhook
+            && let Some(secret_id) = channel.secret_id
+        {
+            store
+                .unwrap_webhook_signing_secret(secret_id)
+                .await
+                .map(Some)
+                .map_err(|_| AttemptOutcome::FailedPermanent {
+                    http_status: None,
+                    detail: "signing secret unavailable or could not be unwrapped".to_owned(),
+                    response_snippet: None,
+                })
+        } else {
+            Ok(None)
+        }
+    };
+
+    let custom_header_secrets_fut = try_join_all(pending_secret_headers.into_iter().map(
+        |pending| async move {
+            let validated_name = pending.validated_name;
+            let secret_bytes = match store.unwrap_webhook_signing_secret(pending.secret_id).await {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    return Err(AttemptOutcome::FailedPermanent {
+                        http_status: None,
+                        detail: format!(
+                            "custom header `{validated_name}` secret unavailable or could not be unwrapped"
+                        ),
+                        response_snippet: None,
+                    });
+                }
+            };
+            let secret_text = match std::str::from_utf8(secret_bytes.expose_secret()) {
+                Ok(s) => s,
+                Err(_) => {
+                    return Err(AttemptOutcome::FailedPermanent {
+                        http_status: None,
+                        detail: format!(
+                            "custom header `{validated_name}` secret is not valid UTF-8"
+                        ),
+                        response_snippet: None,
+                    });
+                }
+            };
+            if secret_text.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                return Err(AttemptOutcome::FailedPermanent {
+                    http_status: None,
+                    detail: format!(
+                        "custom header `{validated_name}` secret contains forbidden control characters"
+                    ),
+                    response_snippet: None,
+                });
+            }
+            let prefix = pending.value_prefix.unwrap_or("");
+            if prefix.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                return Err(AttemptOutcome::FailedPermanent {
+                    http_status: None,
+                    detail: format!(
+                        "custom header `{validated_name}` prefix contains forbidden control characters"
+                    ),
+                    response_snippet: None,
+                });
+            }
+            let mut combined =
+                Zeroizing::new(String::with_capacity(prefix.len() + secret_text.len()));
+            combined.push_str(prefix);
+            combined.push_str(secret_text);
+            if reqwest::header::HeaderValue::from_str(&combined).is_err() {
+                return Err(AttemptOutcome::FailedPermanent {
+                    http_status: None,
+                    detail: format!(
+                        "custom header `{validated_name}` resolved value is not a valid HTTP header value"
+                    ),
+                    response_snippet: None,
+                });
+            }
+            Ok(combined)
+        },
+    ));
+
+    let (signing_secret, resolved_secret_headers) =
+        tokio::try_join!(signing_secret_fut, custom_header_secrets_fut)?;
+
+    let mut resolved_secret_iter = resolved_secret_headers.into_iter();
+    let mut custom_headers = Vec::with_capacity(pending_headers.len());
+    for slot in pending_headers {
+        match slot {
+            PendingWebhookHeader::Plain { name, value } => {
+                custom_headers.push(PreparedWebhookHeader {
+                    name,
+                    value: PreparedWebhookHeaderValue::Plain(value),
+                });
+            }
+            PendingWebhookHeader::Secret { name } => {
+                let Some(secret_value) = resolved_secret_iter.next() else {
+                    return Err(AttemptOutcome::FailedPermanent {
+                        http_status: None,
+                        detail: format!(
+                            "custom header `{name}` secret unavailable or could not be unwrapped"
+                        ),
+                        response_snippet: None,
+                    });
+                };
+                custom_headers.push(PreparedWebhookHeader {
+                    name,
+                    value: PreparedWebhookHeaderValue::Secret(secret_value),
+                });
+            }
+        }
+    }
+
+    Ok(PreparedWebhookDelivery {
+        target_url,
+        body_bytes,
+        event_kind_header,
+        delivery_id_header,
+        signing_secret,
+        custom_headers,
+    })
+}
+
+async fn prepare_delivery(
     store: &dyn MetadataStore,
     channel: &NotificationChannel,
     event: &RealtimeEvent,
@@ -1471,59 +1772,35 @@ async fn send_single_attempt(
     delivery_id: Uuid,
     is_test: bool,
     config: NotificationDispatcherConfig,
+) -> std::result::Result<PreparedDelivery, AttemptOutcome> {
+    if channel.kind == NotificationChannelKind::Email {
+        prepare_email_delivery(store, channel, event, delivery_id, is_test)
+            .await
+            .map(PreparedDelivery::Email)
+    } else {
+        prepare_webhook_delivery(store, channel, event, payload, delivery_id, config)
+            .await
+            .map(PreparedDelivery::Webhook)
+    }
+}
+
+async fn send_prepared_webhook_attempt(
+    prepared: &PreparedWebhookDelivery,
+    config: NotificationDispatcherConfig,
     client_override: Option<&reqwest::Client>,
 ) -> AttemptOutcome {
-    if channel.kind == NotificationChannelKind::Email {
-        return send_email_attempt(store, channel, event, delivery_id, is_test, config).await;
-    }
-
-    let target_url = match validate_target_url(&channel.url, config) {
-        Ok(url) => url,
-        Err(detail) => {
-            return AttemptOutcome::Blocked {
-                http_status: None,
-                detail,
-                response_snippet: None,
-            };
-        }
-    };
-
-    let body_bytes = match serde_json::to_vec(payload) {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            return AttemptOutcome::FailedPermanent {
-                http_status: None,
-                detail: format!("failed to serialize notification payload: {err}"),
-                response_snippet: None,
-            };
-        }
-    };
-
     let timestamp = Timestamp::now().as_second().to_string();
-    let signature_header = if channel.kind == NotificationChannelKind::GenericWebhook
-        && let Some(secret_id) = channel.secret_id
-    {
-        match store.unwrap_webhook_signing_secret(secret_id).await {
-            Ok(secret_bytes) => {
-                match compute_webhook_signature(
-                    secret_bytes.expose_secret(),
-                    &timestamp,
-                    &body_bytes,
-                ) {
-                    Some(sig) => Some(sig),
-                    None => {
-                        return AttemptOutcome::FailedPermanent {
-                            http_status: None,
-                            detail: "failed to compute HMAC-SHA256 webhook signature".to_owned(),
-                            response_snippet: None,
-                        };
-                    }
-                }
-            }
-            Err(_) => {
+    let signature_header = if let Some(signing_secret) = &prepared.signing_secret {
+        match compute_webhook_signature(
+            signing_secret.expose_secret(),
+            &timestamp,
+            &prepared.body_bytes,
+        ) {
+            Some(sig) => Some(sig),
+            None => {
                 return AttemptOutcome::FailedPermanent {
                     http_status: None,
-                    detail: "signing secret unavailable or could not be unwrapped".to_owned(),
+                    detail: "failed to compute HMAC-SHA256 webhook signature".to_owned(),
                     response_snippet: None,
                 };
             }
@@ -1547,158 +1824,42 @@ async fn send_single_attempt(
     };
 
     let per_attempt_timeout = config.request_timeout.min(NOTIFICATION_HTTP_TIMEOUT);
-    let event_kind_header = serde_json::to_value(event.kind)
-        .ok()
-        .and_then(|v| v.as_str().map(str::to_owned))
-        .unwrap_or_else(|| "unknown".to_owned());
-
-    let mut resolved_custom_headers: Vec<(
-        reqwest::header::HeaderName,
-        reqwest::header::HeaderValue,
-    )> = Vec::new();
-    if channel.kind == NotificationChannelKind::GenericWebhook && !channel.custom_headers.is_empty()
-    {
-        for header in &channel.custom_headers {
-            let validated_name = match validate_webhook_header_name(&header.name) {
-                Ok(n) => n,
-                Err(err) => {
-                    return AttemptOutcome::FailedPermanent {
-                        http_status: None,
-                        detail: format!("invalid custom header configuration: {err}"),
-                        response_snippet: None,
-                    };
-                }
-            };
-            let header_name =
-                match reqwest::header::HeaderName::from_bytes(validated_name.as_bytes()) {
-                    Ok(name) => name,
-                    Err(_) => {
-                        return AttemptOutcome::FailedPermanent {
-                            http_status: None,
-                            detail: format!(
-                                "custom header `{validated_name}` is not a valid HTTP header name"
-                            ),
-                            response_snippet: None,
-                        };
-                    }
-                };
-            let header_value = match (&header.value, header.secret_id) {
-                (Some(plain), None) => {
-                    if plain.bytes().any(|b| b < 0x20 || b == 0x7f) {
-                        return AttemptOutcome::FailedPermanent {
-                            http_status: None,
-                            detail: format!(
-                                "custom header `{validated_name}` value contains forbidden control characters"
-                            ),
-                            response_snippet: None,
-                        };
-                    }
-                    match reqwest::header::HeaderValue::from_str(plain) {
-                        Ok(val) => val,
-                        Err(_) => {
-                            return AttemptOutcome::FailedPermanent {
-                                http_status: None,
-                                detail: format!(
-                                    "custom header `{validated_name}` value is not a valid HTTP header value"
-                                ),
-                                response_snippet: None,
-                            };
-                        }
-                    }
-                }
-                (None, Some(secret_id)) => {
-                    let secret_bytes = match store.unwrap_webhook_signing_secret(secret_id).await {
-                        Ok(bytes) => bytes,
-                        Err(_) => {
-                            return AttemptOutcome::FailedPermanent {
-                                http_status: None,
-                                detail: format!(
-                                    "custom header `{validated_name}` secret unavailable or could not be unwrapped"
-                                ),
-                                response_snippet: None,
-                            };
-                        }
-                    };
-                    let secret_text = match std::str::from_utf8(secret_bytes.expose_secret()) {
-                        Ok(s) => s,
-                        Err(_) => {
-                            return AttemptOutcome::FailedPermanent {
-                                http_status: None,
-                                detail: format!(
-                                    "custom header `{validated_name}` secret is not valid UTF-8"
-                                ),
-                                response_snippet: None,
-                            };
-                        }
-                    };
-                    if secret_text.bytes().any(|b| b < 0x20 || b == 0x7f) {
-                        return AttemptOutcome::FailedPermanent {
-                            http_status: None,
-                            detail: format!(
-                                "custom header `{validated_name}` secret contains forbidden control characters"
-                            ),
-                            response_snippet: None,
-                        };
-                    }
-                    let prefix = header.value_prefix.as_deref().unwrap_or("");
-                    if prefix.bytes().any(|b| b < 0x20 || b == 0x7f) {
-                        return AttemptOutcome::FailedPermanent {
-                            http_status: None,
-                            detail: format!(
-                                "custom header `{validated_name}` prefix contains forbidden control characters"
-                            ),
-                            response_snippet: None,
-                        };
-                    }
-                    let mut combined =
-                        Zeroizing::new(String::with_capacity(prefix.len() + secret_text.len()));
-                    combined.push_str(prefix);
-                    combined.push_str(secret_text);
-                    match reqwest::header::HeaderValue::from_str(&combined) {
-                        Ok(mut val) => {
-                            val.set_sensitive(true);
-                            val
-                        }
-                        Err(_) => {
-                            return AttemptOutcome::FailedPermanent {
-                                http_status: None,
-                                detail: format!(
-                                    "custom header `{validated_name}` resolved value is not a valid HTTP header value"
-                                ),
-                                response_snippet: None,
-                            };
-                        }
-                    }
-                }
-                _ => {
-                    return AttemptOutcome::FailedPermanent {
-                        http_status: None,
-                        detail: format!(
-                            "custom header `{validated_name}` must specify either a value or a secret"
-                        ),
-                        response_snippet: None,
-                    };
-                }
-            };
-            resolved_custom_headers.push((header_name, header_value));
-        }
-    }
-
     let mut req_builder = client
-        .post(target_url)
+        .post(prepared.target_url.clone())
         .timeout(per_attempt_timeout)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .header("X-Unbak-Timestamp", &timestamp)
-        .header("X-Unbak-Event", &event_kind_header)
-        .header("X-Unbak-Delivery", delivery_id.to_string())
-        .body(body_bytes);
+        .header("X-Unbak-Event", &prepared.event_kind_header)
+        .header("X-Unbak-Delivery", &prepared.delivery_id_header)
+        .body(prepared.body_bytes.clone());
 
     if let Some(sig) = signature_header {
         req_builder = req_builder.header("X-Unbak-Signature-256", sig);
     }
 
-    for (header_name, header_value) in resolved_custom_headers {
-        req_builder = req_builder.header(header_name, header_value);
+    for header in &prepared.custom_headers {
+        let header_value = match &header.value {
+            PreparedWebhookHeaderValue::Plain(val) => val.clone(),
+            PreparedWebhookHeaderValue::Secret(secret_val) => {
+                match reqwest::header::HeaderValue::from_str(secret_val) {
+                    Ok(mut val) => {
+                        val.set_sensitive(true);
+                        val
+                    }
+                    Err(_) => {
+                        return AttemptOutcome::FailedPermanent {
+                            http_status: None,
+                            detail: format!(
+                                "custom header `{}` resolved value is not a valid HTTP header value",
+                                header.name
+                            ),
+                            response_snippet: None,
+                        };
+                    }
+                }
+            }
+        };
+        req_builder = req_builder.header(header.name.clone(), header_value);
     }
 
     let snippet_timeout = per_attempt_timeout.min(Duration::from_secs(1));
@@ -1768,6 +1929,47 @@ async fn send_single_attempt(
     }
 }
 
+async fn send_prepared_attempt(
+    prepared: &PreparedDelivery,
+    config: NotificationDispatcherConfig,
+    client_override: Option<&reqwest::Client>,
+) -> AttemptOutcome {
+    match prepared {
+        PreparedDelivery::Email(email) => send_prepared_email_attempt(email, config).await,
+        PreparedDelivery::Webhook(webhook) => {
+            send_prepared_webhook_attempt(webhook, config, client_override).await
+        }
+    }
+}
+
+#[expect(clippy::too_many_arguments)]
+async fn send_single_attempt(
+    store: &dyn MetadataStore,
+    channel: &NotificationChannel,
+    event: &RealtimeEvent,
+    payload: &Value,
+    delivery_id: Uuid,
+    is_test: bool,
+    config: NotificationDispatcherConfig,
+    client_override: Option<&reqwest::Client>,
+) -> AttemptOutcome {
+    let prepared = match prepare_delivery(
+        store,
+        channel,
+        event,
+        payload,
+        delivery_id,
+        is_test,
+        config,
+    )
+    .await
+    {
+        Ok(prepared) => prepared,
+        Err(outcome) => return outcome,
+    };
+    send_prepared_attempt(&prepared, config, client_override).await
+}
+
 /// Deliver a [`RealtimeEvent`] to a single [`NotificationChannel`] with exponential-backoff
 /// retries, recording the final [`NotificationDelivery`] in `store`.
 pub async fn deliver_to_channel(
@@ -1821,107 +2023,159 @@ async fn deliver_to_channel_inner(
     let mut final_error: Option<String> = None;
     let mut final_response_snippet: Option<String> = None;
 
-    for attempt_idx in 0..max_attempts.max(1) {
-        if attempt_idx > 0 {
-            let shift = attempt_idx.saturating_sub(1).min(6);
-            let multiplier = 1u32.checked_shl(shift).unwrap_or(64);
-            let delay = config.base_backoff.saturating_mul(multiplier);
-            tokio::select! {
-                biased;
-                () = shutdown.cancelled() => {
-                    final_error = Some("delivery cancelled during server shutdown".to_owned());
-                    break;
+    let prepared = tokio::select! {
+        biased;
+        () = shutdown.cancelled() => {
+            final_error = Some("delivery cancelled during server shutdown".to_owned());
+            None
+        }
+        prepared = prepare_delivery(
+            store,
+            channel,
+            event,
+            &payload,
+            delivery_id,
+            is_test,
+            config,
+        ) => match prepared {
+            Ok(prepared) => Some(prepared),
+            Err(outcome) => {
+                match outcome {
+                    AttemptOutcome::Delivered {
+                        http_status,
+                        response_snippet,
+                    } => {
+                        final_status = NotificationDeliveryStatus::Delivered;
+                        final_http_status = Some(http_status);
+                        final_error = None;
+                        final_response_snippet = response_snippet;
+                    }
+                    AttemptOutcome::Blocked {
+                        http_status,
+                        detail,
+                        response_snippet,
+                    } => {
+                        final_status = NotificationDeliveryStatus::Blocked;
+                        final_http_status = http_status;
+                        final_error = Some(sanitize_error_detail(&detail));
+                        final_response_snippet = response_snippet;
+                    }
+                    AttemptOutcome::FailedPermanent {
+                        http_status,
+                        detail,
+                        response_snippet,
+                    }
+                    | AttemptOutcome::Retryable {
+                        http_status,
+                        detail,
+                        response_snippet,
+                    } => {
+                        final_status = NotificationDeliveryStatus::Failed;
+                        final_http_status = http_status;
+                        final_error = Some(sanitize_error_detail(&detail));
+                        final_response_snippet = response_snippet;
+                    }
                 }
-                () = tokio::time::sleep(delay) => {}
+                None
             }
         }
+    };
 
-        // Acquire the global concurrency permit only around `send_single_attempt` so backoff
-        // sleeps never tie up global outbound slots needed by healthy channels.
-        let attempt_permit = if let Some(semaphore) = global_concurrency {
-            tokio::select! {
-                biased;
-                () = shutdown.cancelled() => {
-                    final_error = Some("delivery cancelled during server shutdown".to_owned());
-                    break;
+    if let Some(prepared) = prepared {
+        for attempt_idx in 0..max_attempts.max(1) {
+            if attempt_idx > 0 {
+                let shift = attempt_idx.saturating_sub(1).min(6);
+                let multiplier = 1u32.checked_shl(shift).unwrap_or(64);
+                let delay = config.base_backoff.saturating_mul(multiplier);
+                tokio::select! {
+                    biased;
+                    () = shutdown.cancelled() => {
+                        final_error = Some("delivery cancelled during server shutdown".to_owned());
+                        break;
+                    }
+                    () = tokio::time::sleep(delay) => {}
                 }
-                acquired = semaphore.acquire() => {
-                    match acquired {
-                        Ok(permit) => Some(permit),
-                        Err(_) => {
-                            final_error = Some("delivery cancelled during server shutdown".to_owned());
-                            break;
+            }
+
+            // Acquire the global concurrency permit only around `send_prepared_attempt` so backoff
+            // sleeps and secret unwrapping never tie up global outbound slots needed by healthy
+            // channels.
+            let attempt_permit = if let Some(semaphore) = global_concurrency {
+                tokio::select! {
+                    biased;
+                    () = shutdown.cancelled() => {
+                        final_error = Some("delivery cancelled during server shutdown".to_owned());
+                        break;
+                    }
+                    acquired = semaphore.acquire() => {
+                        match acquired {
+                            Ok(permit) => Some(permit),
+                            Err(_) => {
+                                final_error = Some("delivery cancelled during server shutdown".to_owned());
+                                break;
+                            }
                         }
                     }
                 }
-            }
-        } else {
-            None
-        };
+            } else {
+                None
+            };
 
-        attempts = attempt_idx + 1;
-        let outcome = tokio::select! {
-            biased;
-            () = shutdown.cancelled() => {
-                drop(attempt_permit);
-                final_error = Some("delivery cancelled during server shutdown".to_owned());
-                break;
-            }
-            outcome = send_single_attempt(
-                store,
-                channel,
-                event,
-                &payload,
-                delivery_id,
-                is_test,
-                config,
-                client_override,
-            ) => outcome,
-        };
-        drop(attempt_permit);
+            attempts = attempt_idx + 1;
+            let outcome = tokio::select! {
+                biased;
+                () = shutdown.cancelled() => {
+                    drop(attempt_permit);
+                    final_error = Some("delivery cancelled during server shutdown".to_owned());
+                    break;
+                }
+                outcome = send_prepared_attempt(&prepared, config, client_override) => outcome,
+            };
+            drop(attempt_permit);
 
-        match outcome {
-            AttemptOutcome::Delivered {
-                http_status,
-                response_snippet,
-            } => {
-                final_status = NotificationDeliveryStatus::Delivered;
-                final_http_status = Some(http_status);
-                final_error = None;
-                final_response_snippet = response_snippet;
-                break;
-            }
-            AttemptOutcome::Blocked {
-                http_status,
-                detail,
-                response_snippet,
-            } => {
-                final_status = NotificationDeliveryStatus::Blocked;
-                final_http_status = http_status;
-                final_error = Some(sanitize_error_detail(&detail));
-                final_response_snippet = response_snippet;
-                break;
-            }
-            AttemptOutcome::FailedPermanent {
-                http_status,
-                detail,
-                response_snippet,
-            } => {
-                final_status = NotificationDeliveryStatus::Failed;
-                final_http_status = http_status;
-                final_error = Some(sanitize_error_detail(&detail));
-                final_response_snippet = response_snippet;
-                break;
-            }
-            AttemptOutcome::Retryable {
-                http_status,
-                detail,
-                response_snippet,
-            } => {
-                final_status = NotificationDeliveryStatus::Failed;
-                final_http_status = http_status;
-                final_error = Some(sanitize_error_detail(&detail));
-                final_response_snippet = response_snippet;
+            match outcome {
+                AttemptOutcome::Delivered {
+                    http_status,
+                    response_snippet,
+                } => {
+                    final_status = NotificationDeliveryStatus::Delivered;
+                    final_http_status = Some(http_status);
+                    final_error = None;
+                    final_response_snippet = response_snippet;
+                    break;
+                }
+                AttemptOutcome::Blocked {
+                    http_status,
+                    detail,
+                    response_snippet,
+                } => {
+                    final_status = NotificationDeliveryStatus::Blocked;
+                    final_http_status = http_status;
+                    final_error = Some(sanitize_error_detail(&detail));
+                    final_response_snippet = response_snippet;
+                    break;
+                }
+                AttemptOutcome::FailedPermanent {
+                    http_status,
+                    detail,
+                    response_snippet,
+                } => {
+                    final_status = NotificationDeliveryStatus::Failed;
+                    final_http_status = http_status;
+                    final_error = Some(sanitize_error_detail(&detail));
+                    final_response_snippet = response_snippet;
+                    break;
+                }
+                AttemptOutcome::Retryable {
+                    http_status,
+                    detail,
+                    response_snippet,
+                } => {
+                    final_status = NotificationDeliveryStatus::Failed;
+                    final_http_status = http_status;
+                    final_error = Some(sanitize_error_detail(&detail));
+                    final_response_snippet = response_snippet;
+                }
             }
         }
     }
@@ -8232,6 +8486,634 @@ mod tests {
         assert_eq!(active_workers.load(Ordering::SeqCst), 0);
 
         hang_release.notify_waiters();
+        server.abort();
+    }
+
+    struct CountingKekProvider {
+        kek_id: String,
+        material: Zeroizing<[u8; unbak_keys::KEK_LEN]>,
+        get_kek_calls: Arc<AtomicUsize>,
+        in_flight: Arc<AtomicUsize>,
+        max_in_flight: Arc<AtomicUsize>,
+        barrier: Arc<StdMutex<Option<Arc<tokio::sync::Barrier>>>>,
+    }
+
+    impl CountingKekProvider {
+        fn new() -> Self {
+            let mut raw = Zeroizing::new([0u8; unbak_keys::KEK_LEN]);
+            getrandom::fill(&mut raw[..]).expect("fill test kek bytes");
+            Self {
+                kek_id: "default-kek".to_owned(),
+                material: raw,
+                get_kek_calls: Arc::new(AtomicUsize::new(0)),
+                in_flight: Arc::new(AtomicUsize::new(0)),
+                max_in_flight: Arc::new(AtomicUsize::new(0)),
+                barrier: Arc::new(StdMutex::new(None)),
+            }
+        }
+
+        fn reset_metrics(&self) {
+            self.get_kek_calls.store(0, Ordering::SeqCst);
+            self.in_flight.store(0, Ordering::SeqCst);
+            self.max_in_flight.store(0, Ordering::SeqCst);
+        }
+
+        fn set_barrier(&self, barrier: Option<Arc<tokio::sync::Barrier>>) {
+            *self
+                .barrier
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = barrier;
+        }
+
+        fn calls(&self) -> usize {
+            self.get_kek_calls.load(Ordering::SeqCst)
+        }
+
+        fn peak_in_flight(&self) -> usize {
+            self.max_in_flight.load(Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl unbak_keys::KekProvider for CountingKekProvider {
+        async fn active_kek_id(&self) -> unbak_keys::Result<String> {
+            Ok(self.kek_id.clone())
+        }
+
+        async fn get_kek(&self, kek_id: &str) -> unbak_keys::Result<unbak_keys::KekMaterial> {
+            if kek_id != self.kek_id {
+                return Err(unbak_keys::KeyError::KekNotFound {
+                    kek_id: kek_id.to_owned(),
+                });
+            }
+            self.get_kek_calls.fetch_add(1, Ordering::SeqCst);
+            let current = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_in_flight.fetch_max(current, Ordering::SeqCst);
+
+            let maybe_barrier = self
+                .barrier
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if let Some(barrier) = maybe_barrier {
+                tokio::time::timeout(Duration::from_secs(3), barrier.wait())
+                    .await
+                    .expect("concurrent KEK barrier timed out (unwraps were not concurrent)");
+            }
+
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            unbak_keys::KekMaterial::from_bytes(kek_id, self.material.as_slice().to_vec())
+        }
+    }
+
+    async fn create_pqc_webhook_secret(
+        store: &InMemoryStore,
+        admin: &AuthUser,
+        name: &str,
+        plaintext: &str,
+    ) -> Uuid {
+        use base64::Engine as _;
+
+        let pqc_keys = store.pqc_public_keys().await.expect("pqc keys");
+        let challenge = store.issue_pqc_challenge().await.expect("pqc challenge");
+        let kem_pk = base64::engine::general_purpose::STANDARD
+            .decode(&pqc_keys.credential_kem.public_key_b64)
+            .expect("decode kem pk");
+        let aad = format!("keys.create:{name}:webhook_signing:{}", challenge.challenge);
+        let mut env = unbak_keys::pqc::encapsulate_seal(
+            &kem_pk,
+            &pqc_keys.credential_kem.key_id,
+            aad.as_bytes(),
+            plaintext.as_bytes(),
+        )
+        .expect("seal test webhook value");
+        env.challenge = Some(challenge.challenge);
+        store
+            .create_secret(
+                admin,
+                CreateSecretRequest {
+                    name: name.to_owned(),
+                    purpose: "webhook_signing".to_owned(),
+                    kek_id: None,
+                    ciphertext_hex: None,
+                    wrapped_dek_hex: None,
+                    pqc_encrypted_secret: Some(env),
+                },
+            )
+            .await
+            .expect("create webhook_signing secret")
+            .id
+    }
+
+    #[tokio::test]
+    async fn webhook_retries_prepare_and_unwrap_secrets_once_concurrently_and_refresh_signatures() {
+        use crate::models::WebhookCustomHeader;
+
+        let kek = Arc::new(CountingKekProvider::new());
+        let store = Arc::new(InMemoryStore::new().with_kek_provider(kek.clone()));
+        let (admin, _, _) = create_admin_and_secret(&store).await;
+
+        let signing_material = Zeroizing::new(format!("whsec-{}", Uuid::new_v4().simple()));
+        let signing_id =
+            create_pqc_webhook_secret(&store, &admin, "retry-signing-key", &signing_material).await;
+
+        let header_materials: Vec<Zeroizing<String>> = (0..4)
+            .map(|i| Zeroizing::new(format!("hdr-{i}-{}", Uuid::new_v4().simple())))
+            .collect();
+        let mut header_secret_ids = Vec::with_capacity(header_materials.len());
+        for (i, val) in header_materials.iter().enumerate() {
+            let id =
+                create_pqc_webhook_secret(&store, &admin, &format!("retry-hdr-key-{i}"), val).await;
+            header_secret_ids.push(id);
+        }
+
+        let captured: Arc<Mutex<Vec<CapturedRequest>>> = Arc::new(Mutex::new(Vec::new()));
+        let hit_counter = Arc::new(AtomicUsize::new(0));
+        let app = Router::new().route(
+            "/hook",
+            post({
+                let captured = Arc::clone(&captured);
+                let hit_counter = Arc::clone(&hit_counter);
+                move |headers: HeaderMap, body: Bytes| {
+                    let captured = Arc::clone(&captured);
+                    let hit_counter = Arc::clone(&hit_counter);
+                    async move {
+                        let attempt = hit_counter.fetch_add(1, Ordering::SeqCst);
+                        captured
+                            .lock()
+                            .await
+                            .push(CapturedRequest { headers, body });
+                        if attempt < 3 {
+                            StatusCode::SERVICE_UNAVAILABLE
+                        } else {
+                            StatusCode::OK
+                        }
+                    }
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut channel = test_channel(
+            NotificationChannelKind::GenericWebhook,
+            format!("http://{addr}/hook"),
+            vec![RealtimeEventKind::RunFailed],
+            Some(signing_id),
+        );
+        channel.custom_headers = vec![
+            WebhookCustomHeader {
+                name: "X-Plain-First".to_owned(),
+                value: Some("alpha".to_owned()),
+                secret_id: None,
+                value_prefix: None,
+            },
+            WebhookCustomHeader {
+                name: "Authorization".to_owned(),
+                value: None,
+                secret_id: Some(header_secret_ids[0]),
+                value_prefix: Some("Bearer ".to_owned()),
+            },
+            WebhookCustomHeader {
+                name: "X-Api-Key-1".to_owned(),
+                value: None,
+                secret_id: Some(header_secret_ids[1]),
+                value_prefix: None,
+            },
+            WebhookCustomHeader {
+                name: "X-Plain-Middle".to_owned(),
+                value: Some("beta".to_owned()),
+                secret_id: None,
+                value_prefix: None,
+            },
+            WebhookCustomHeader {
+                name: "X-Api-Key-2".to_owned(),
+                value: None,
+                secret_id: Some(header_secret_ids[2]),
+                value_prefix: Some("Token ".to_owned()),
+            },
+            WebhookCustomHeader {
+                name: "X-Api-Key-3".to_owned(),
+                value: None,
+                secret_id: Some(header_secret_ids[3]),
+                value_prefix: None,
+            },
+        ];
+
+        // 1 signing secret + 4 secret-backed custom headers = 5 concurrent unwraps.
+        // A 5-party barrier proves all 5 unwraps execute concurrently in a single batch.
+        kek.reset_metrics();
+        kek.set_barrier(Some(Arc::new(tokio::sync::Barrier::new(5))));
+
+        let shutdown = CancellationToken::new();
+        let event = test_event(RealtimeEventKind::RunFailed);
+        let delivery = deliver_to_channel(
+            store.as_ref(),
+            &channel,
+            &event,
+            false,
+            fast_loopback_config(),
+            &shutdown,
+        )
+        .await;
+
+        assert_eq!(delivery.status, NotificationDeliveryStatus::Delivered);
+        assert_eq!(delivery.attempts, 4);
+        assert_eq!(kek.calls(), 5, "all 5 secrets must be unwrapped once total");
+        assert_eq!(
+            kek.peak_in_flight(),
+            5,
+            "signing secret and custom header secrets must unwrap concurrently"
+        );
+
+        let requests = captured.lock().await;
+        assert_eq!(requests.len(), 4);
+        let expected_auth = Zeroizing::new(format!("Bearer {}", header_materials[0].as_str()));
+        let expected_tok = Zeroizing::new(format!("Token {}", header_materials[2].as_str()));
+        for req in requests.iter() {
+            assert_eq!(req.headers.get("x-plain-first").unwrap(), "alpha");
+            assert_eq!(req.headers.get("x-plain-middle").unwrap(), "beta");
+            assert_eq!(
+                req.headers.get("authorization").unwrap().as_bytes(),
+                expected_auth.as_bytes()
+            );
+            assert_eq!(
+                req.headers.get("x-api-key-1").unwrap().as_bytes(),
+                header_materials[1].as_bytes()
+            );
+            assert_eq!(
+                req.headers.get("x-api-key-2").unwrap().as_bytes(),
+                expected_tok.as_bytes()
+            );
+            assert_eq!(
+                req.headers.get("x-api-key-3").unwrap().as_bytes(),
+                header_materials[3].as_bytes()
+            );
+
+            let ts = req
+                .headers
+                .get("x-unbak-timestamp")
+                .expect("timestamp header")
+                .to_str()
+                .expect("utf-8 timestamp");
+            let sig = req
+                .headers
+                .get("x-unbak-signature-256")
+                .expect("signature header")
+                .to_str()
+                .expect("utf-8 signature");
+            let expected_sig =
+                compute_webhook_signature(signing_material.as_bytes(), ts, &req.body)
+                    .expect("compute expected sig");
+            assert_eq!(sig, expected_sig);
+        }
+        drop(requests);
+
+        // Verify per-attempt X-Unbak-Timestamp and X-Unbak-Signature-256 refresh on a single
+        // PreparedWebhookDelivery when time advances across a second boundary.
+        kek.reset_metrics();
+        kek.set_barrier(None);
+        let delivery_id = Uuid::new_v4();
+        let (payload, _) = build_payload_and_preview(&channel, &event, delivery_id, false);
+        let prepared = prepare_webhook_delivery(
+            store.as_ref(),
+            &channel,
+            &event,
+            &payload,
+            delivery_id,
+            fast_loopback_config(),
+        )
+        .await
+        .ok()
+        .expect("prepare webhook delivery");
+        assert_eq!(kek.calls(), 5);
+
+        let before_count = captured.lock().await.len();
+        let first_outcome =
+            send_prepared_webhook_attempt(&prepared, fast_loopback_config(), None).await;
+        assert!(matches!(first_outcome, AttemptOutcome::Delivered { .. }));
+
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let second_outcome =
+            send_prepared_webhook_attempt(&prepared, fast_loopback_config(), None).await;
+        assert!(matches!(second_outcome, AttemptOutcome::Delivered { .. }));
+        assert_eq!(
+            kek.calls(),
+            5,
+            "reusing prepared delivery must not unwrap secrets again"
+        );
+
+        let requests = captured.lock().await;
+        let r1 = &requests[before_count];
+        let r2 = &requests[before_count + 1];
+        let ts1 = r1
+            .headers
+            .get("x-unbak-timestamp")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        let ts2 = r2
+            .headers
+            .get("x-unbak-timestamp")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        let sig1 = r1
+            .headers
+            .get("x-unbak-signature-256")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        let sig2 = r2
+            .headers
+            .get("x-unbak-signature-256")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert_ne!(ts1, ts2, "X-Unbak-Timestamp must refresh on every attempt");
+        assert_ne!(
+            sig1, sig2,
+            "X-Unbak-Signature-256 must recompute for each attempt's timestamp"
+        );
+        assert_eq!(
+            sig1,
+            compute_webhook_signature(signing_material.as_bytes(), ts1, &r1.body).unwrap()
+        );
+        assert_eq!(
+            sig2,
+            compute_webhook_signature(signing_material.as_bytes(), ts2, &r2.body).unwrap()
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn email_retries_prepare_and_unwrap_smtp_credentials_once() {
+        use crate::models::{CreateNotificationChannelRequest, SmtpTlsMode};
+
+        let kek = Arc::new(CountingKekProvider::new());
+        let store = Arc::new(InMemoryStore::new().with_kek_provider(kek.clone()));
+        let (admin, _, _) = create_admin_and_secret(&store).await;
+
+        let channel = store
+            .create_notification_channel(
+                &admin,
+                CreateNotificationChannelRequest {
+                    name: "Retry Email".to_owned(),
+                    kind: NotificationChannelKind::Email,
+                    url: String::new(),
+                    recipients: vec!["ops@example.com".to_owned()],
+                    events: vec![RealtimeEventKind::RunFailed],
+                    pipeline_ids: Vec::new(),
+                    environments: Vec::new(),
+                    enabled: true,
+                    secret_id: None,
+                    custom_headers: Vec::new(),
+                    payload_properties: Vec::new(),
+                },
+            )
+            .await
+            .expect("create email channel");
+
+        let (addr, captured, _accepted_connections, smtp_handle) = spawn_mock_smtp_server(vec![
+            "451 4.3.0 Temporary failure 1".to_owned(),
+            "451 4.3.0 Temporary failure 2".to_owned(),
+            "451 4.3.0 Temporary failure 3".to_owned(),
+            "250 2.0.0 OK queued".to_owned(),
+        ])
+        .await;
+
+        let smtp_pw = format!("pw-{}", Uuid::new_v4().simple());
+        store
+            .configure_startup_smtp_relay(
+                "127.0.0.1",
+                addr.port(),
+                SmtpTlsMode::StartTls,
+                "alerts@unbak.local",
+                Some("unbak-relay"),
+                Some(SecretBytes::new(smtp_pw.into_bytes())),
+            )
+            .await
+            .expect("configure smtp");
+
+        kek.reset_metrics();
+        let shutdown = CancellationToken::new();
+        let event = test_event(RealtimeEventKind::RunFailed);
+        let delivery = deliver_to_channel(
+            store.as_ref(),
+            &channel,
+            &event,
+            false,
+            fast_loopback_smtp_config(),
+            &shutdown,
+        )
+        .await;
+
+        assert_eq!(delivery.status, NotificationDeliveryStatus::Delivered);
+        assert_eq!(delivery.attempts, 4);
+        assert_eq!(
+            kek.calls(),
+            1,
+            "SMTP credentials must be unwrapped once across all 4 retry attempts"
+        );
+        assert_eq!(captured.lock().await.len(), 1);
+
+        smtp_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn prepare_delivery_validates_headers_before_secret_unwraps_and_records_single_attempt() {
+        use crate::models::WebhookCustomHeader;
+
+        let kek = Arc::new(CountingKekProvider::new());
+        let store = Arc::new(InMemoryStore::new().with_kek_provider(kek.clone()));
+        let (admin, _, _) = create_admin_and_secret(&store).await;
+
+        let signing_id = create_pqc_webhook_secret(
+            &store,
+            &admin,
+            "unused-signing-key",
+            &format!("whsec-{}", Uuid::new_v4().simple()),
+        )
+        .await;
+        let header_secret_id = create_pqc_webhook_secret(
+            &store,
+            &admin,
+            "unused-hdr-key",
+            &format!("hdr-{}", Uuid::new_v4().simple()),
+        )
+        .await;
+
+        // 1. Invalid plain custom header value fails permanently BEFORE awaiting secret unwraps.
+        let mut bad_header_channel = test_channel(
+            NotificationChannelKind::GenericWebhook,
+            "http://127.0.0.1:9/hook".to_owned(),
+            vec![RealtimeEventKind::RunFailed],
+            Some(signing_id),
+        );
+        bad_header_channel.custom_headers = vec![
+            WebhookCustomHeader {
+                name: "Authorization".to_owned(),
+                value: None,
+                secret_id: Some(header_secret_id),
+                value_prefix: Some("Bearer ".to_owned()),
+            },
+            WebhookCustomHeader {
+                name: "X-Invalid-Plain".to_owned(),
+                value: Some("bad\r\nheader".to_owned()),
+                secret_id: None,
+                value_prefix: None,
+            },
+        ];
+
+        kek.reset_metrics();
+        let shutdown = CancellationToken::new();
+        let event = test_event(RealtimeEventKind::RunFailed);
+        let failed = deliver_to_channel(
+            store.as_ref(),
+            &bad_header_channel,
+            &event,
+            false,
+            fast_loopback_config(),
+            &shutdown,
+        )
+        .await;
+
+        assert_eq!(failed.status, NotificationDeliveryStatus::Failed);
+        assert_eq!(failed.attempts, 1);
+        assert!(
+            failed
+                .error_detail
+                .as_deref()
+                .unwrap_or_default()
+                .contains("forbidden control characters"),
+            "unexpected error detail: {:?}",
+            failed.error_detail
+        );
+        assert_eq!(
+            kek.calls(),
+            0,
+            "invalid custom header must fail before unwrapping any secrets"
+        );
+
+        // 2. SSRF-blocked URL fails with Blocked, 1 attempt, and 0 secret unwraps.
+        let mut blocked_channel = test_channel(
+            NotificationChannelKind::GenericWebhook,
+            "https://localhost/hook".to_owned(),
+            vec![RealtimeEventKind::RunFailed],
+            Some(signing_id),
+        );
+        blocked_channel.custom_headers = vec![WebhookCustomHeader {
+            name: "Authorization".to_owned(),
+            value: None,
+            secret_id: Some(header_secret_id),
+            value_prefix: Some("Bearer ".to_owned()),
+        }];
+
+        let mut strict_cfg = fast_loopback_config();
+        strict_cfg.probe_policy = ProbePolicy::strict();
+        let blocked = deliver_to_channel(
+            store.as_ref(),
+            &blocked_channel,
+            &event,
+            false,
+            strict_cfg,
+            &shutdown,
+        )
+        .await;
+
+        assert_eq!(blocked.status, NotificationDeliveryStatus::Blocked);
+        assert_eq!(blocked.attempts, 1);
+        assert_eq!(
+            kek.calls(),
+            0,
+            "SSRF-blocked URL must fail before unwrapping any secrets"
+        );
+    }
+
+    #[tokio::test]
+    async fn draft_channel_test_unwraps_webhook_secrets_concurrently() {
+        use crate::models::{TestNotificationChannelDraftRequest, WebhookCustomHeader};
+
+        let kek = Arc::new(CountingKekProvider::new());
+        let store = Arc::new(InMemoryStore::new().with_kek_provider(kek.clone()));
+        let (admin, _, _) = create_admin_and_secret(&store).await;
+
+        let signing_id = create_pqc_webhook_secret(
+            &store,
+            &admin,
+            "draft-signing-key",
+            &format!("whsec-{}", Uuid::new_v4().simple()),
+        )
+        .await;
+        let hdr_1 = create_pqc_webhook_secret(
+            &store,
+            &admin,
+            "draft-hdr-key-1",
+            &format!("hdr1-{}", Uuid::new_v4().simple()),
+        )
+        .await;
+        let hdr_2 = create_pqc_webhook_secret(
+            &store,
+            &admin,
+            "draft-hdr-key-2",
+            &format!("hdr2-{}", Uuid::new_v4().simple()),
+        )
+        .await;
+
+        let app = Router::new().route("/draft", post(|| async { StatusCode::OK }));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        kek.reset_metrics();
+        kek.set_barrier(Some(Arc::new(tokio::sync::Barrier::new(3))));
+
+        let resp = test_notification_channel_draft(
+            store.as_ref(),
+            &admin,
+            TestNotificationChannelDraftRequest {
+                channel_id: None,
+                name: "Concurrent Draft".to_owned(),
+                kind: NotificationChannelKind::GenericWebhook,
+                url: format!("http://{addr}/draft"),
+                recipients: Vec::new(),
+                events: vec![RealtimeEventKind::RunFailed],
+                secret_id: Some(signing_id),
+                custom_headers: vec![
+                    WebhookCustomHeader {
+                        name: "Authorization".to_owned(),
+                        value: None,
+                        secret_id: Some(hdr_1),
+                        value_prefix: Some("Bearer ".to_owned()),
+                    },
+                    WebhookCustomHeader {
+                        name: "X-Custom-Auth".to_owned(),
+                        value: None,
+                        secret_id: Some(hdr_2),
+                        value_prefix: None,
+                    },
+                ],
+                payload_properties: Vec::new(),
+            },
+            fast_loopback_config(),
+        )
+        .await
+        .expect("draft test should succeed");
+
+        assert_eq!(resp.status, NotificationDeliveryStatus::Delivered);
+        assert_eq!(kek.calls(), 3);
+        assert_eq!(
+            kek.peak_in_flight(),
+            3,
+            "draft channel test must unwrap signing and header secrets concurrently"
+        );
+
         server.abort();
     }
 }
