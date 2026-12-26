@@ -832,7 +832,7 @@ describe('LoginScreen', () => {
 
     render(<App />);
 
-    const main = screen.getByRole('main');
+    const main = await screen.findByRole('main');
     expect(main).toHaveAttribute('id', 'main-content');
     expect(main).toHaveAttribute('tabindex', '-1');
 
