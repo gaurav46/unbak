@@ -202,12 +202,15 @@ independently by `unbak-worker --allow-private-probe-networks`), `--probe-allow-
 (dev-only: allows control-plane pre-flight checks and outbound notification webhooks to target
 `127.0.0.0/8`, `::1`, and `localhost` when running natively against local services; pair with
 `unbak-worker --allow-loopback-probes` and never enable in production), `--smtp-host` +
-`--smtp-from` (paired; optional workspace SMTP relay hostname and verified `From:` address for
-outbound `email` notification channels), `--smtp-port` (default `587` for STARTTLS; use `465` for
-implicit TLS), `--smtp-tls-mode` (`starttls` default or `tls`), `--smtp-username` (optional SMTP
-auth username; requires `--smtp-host`), `--smtp-password-file` (optional path to SMTP relay
-password file, encrypted at rest in `unbak-keys` under purpose `smtp_credential`; requires
-`--smtp-host`), and `--seed-sample-dataset` (default `false`; seeds the built-in synthetic
+`--smtp-from` (paired; optional workspace SMTP relay hostname and verified `From:` address
+powering both outbound `email` notification channels and transactional user invitation and password
+reset emails — when unconfigured, `POST /api/auth/password-reset/request` returns `accepted: false`
+while user invitations fall back to manual link delivery), `--smtp-port` (default `587` for
+STARTTLS; use `465` for implicit TLS), `--smtp-tls-mode` (`starttls` default or `tls`),
+`--smtp-username` (optional SMTP auth username; requires `--smtp-host`), `--smtp-password-file`
+(optional path to SMTP relay password file, encrypted at rest in `unbak-keys` under purpose
+`smtp_credential`; requires `--smtp-host`), and `--seed-sample-dataset` (default `false`; seeds the
+built-in synthetic
 healthcare sample dataset — source connection, target sink, discovered snapshot, 4 catalog tables,
 and 5 masked classification suggestions — at startup). Passing only one flag from any bootstrap
 pair or the `--smtp-host` / `--smtp-from` pair (or passing `--smtp-username` or

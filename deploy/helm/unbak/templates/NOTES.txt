@@ -45,11 +45,12 @@ unbak {{ .Chart.AppVersion }} has been deployed to namespace "{{ .Release.Namesp
 
 3. CURRENT RUNTIME LIMITS:
    - Container images: Multi-arch ghcr.io/gaurav46/unbak-server:{{ .Chart.AppVersion }} and
-     ghcr.io/gaurav46/unbak-worker:{{ .Chart.AppVersion }} images are built from the in-repo distroless
-     Dockerfile and published on `v*` tags by `.github/workflows/release.yml` (PR build checks run in
-     `.github/workflows/ci.yml`). Until a `v{{ .Chart.AppVersion }}` release tag is published, build
-     locally via `docker build --target unbak-server` / `docker build --target unbak-worker`, push to
-     your registry, and override `server.image` and `worker.image` (or `global.imageRegistry`).
+     ghcr.io/gaurav46/unbak-worker:{{ .Chart.AppVersion }} images are packaged from pre-built Linux
+     binaries via `Dockerfile.release` and published on `v*` tags by `.github/workflows/release.yml`
+     (PR build checks in `.github/workflows/ci.yml` validate the multi-stage `Dockerfile`). Until a
+     `v{{ .Chart.AppVersion }}` release tag is published, build locally from the multi-stage
+     `Dockerfile` via `docker build --target unbak-server` / `docker build --target unbak-worker`,
+     push to your registry, and override `server.image` and `worker.image` (or `global.imageRegistry`).
    - Control plane (unbak-server): Initializes InMemoryStore (state and ML-DSA-65 sessions are ephemeral
      and not shared across replicas or pod restarts; keep server.replicaCount=1 until Postgres persistence
      ships) and serves /healthz (reporting storage_mode="in_memory" unauthenticated without environment
