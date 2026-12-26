@@ -2916,12 +2916,20 @@ pub trait MetadataStore: Send + Sync {
     ///
     /// By default returns policies whose latest version is `in_review`, plus any policy in
     /// `include_policy_ids` and any entry matching `version_id`. When `show_all` is `true`,
-    /// includes every policy with at least one version.
+    /// includes every non-archived policy with at least one version.
+    ///
+    /// When `include_definitions` is `false`, `current.version.definition` and
+    /// `previous.version.definition` are `None` (avoiding deep clones of rule trees) and
+    /// `table_count` is populated. Optional `offset` and `limit` slice the deterministically
+    /// ordered queue before assembling export payloads.
     async fn list_approval_queue(
         &self,
         show_all: bool,
         include_policy_ids: &[Uuid],
         version_id: Option<Uuid>,
+        include_definitions: bool,
+        limit: Option<usize>,
+        offset: Option<usize>,
     ) -> Result<Vec<ApprovalQueueEntry>>;
 
     /// Load catalog column metadata, reviewed classifications, and cached samples (masked by

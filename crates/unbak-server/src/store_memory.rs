@@ -95,10 +95,10 @@ use crate::models::{
     PipelineScheduleStatus, PipelineSyncRunPoint, PipelineSyncSummaryResponse,
     PipelineTableFreshness, PipelineTag, PipelineTimelineCategory, PipelineTimelineItem,
     PipelineTimelineResponse, PlannedReadMode, Policy, PolicyColumnRule, PolicyDecisionResponse,
-    PolicyDefinition, PolicyEnvironment, PolicyExport, PolicyRowRule, PolicyTableRef,
-    PolicyTableRule, PolicyVersion, PolicyVersionState, PolicyVersionSummary, PostJobFailurePolicy,
-    PostJobScript, PostJobScriptExecution, PostJobScriptInput, PostJobScriptStatus,
-    PqcChallengeResponse, PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary,
+    PolicyDefinition, PolicyEnvironment, PolicyExport, PolicyExportSummary, PolicyRowRule,
+    PolicyTableRef, PolicyTableRule, PolicyVersion, PolicyVersionState, PolicyVersionSummary,
+    PostJobFailurePolicy, PostJobScript, PostJobScriptExecution, PostJobScriptInput,
+    PostJobScriptStatus, PqcChallengeResponse, PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary,
     PqcPublicKeysResponse, PresetImportConflictMode, PreviewSchemaChangesForDraftRequest,
     PreviewSchemaChangesForDraftResponse, ProbeJob, ProbeJobStatus, ProbeJobTargetKind,
     ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus, PropagatePolicyDraftOutcome,
@@ -3628,6 +3628,33 @@ impl StoreInner {
         })
     }
 
+    fn build_policy_export_summary(
+        &self,
+        policy: &Policy,
+        version: u32,
+        include_definition: bool,
+    ) -> Option<PolicyExportSummary> {
+        let pv = self.policy_versions.get(&(policy.id, version))?;
+        let table_count = (!include_definition).then_some(pv.definition.tables.len());
+        let version_summary = self.enrich_policy_version_summary(pv, include_definition);
+        let approvals = self
+            .approvals
+            .get(&pv.id)
+            .map(|list| {
+                list.iter()
+                    .map(|a| self.enrich_approval_record(a))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(PolicyExportSummary {
+            export_version: "1".to_owned(),
+            policy: include_definition.then(|| policy.clone()),
+            version: version_summary,
+            approvals,
+            table_count,
+        })
+    }
+
     fn role_record(&self, role: &StoredRole) -> RoleRecord {
         let user_count = u32::try_from(self.users_by_role.get(&role.name).map_or(0, HashSet::len))
             .unwrap_or(u32::MAX);
@@ -4312,6 +4339,18 @@ impl StoreInner {
         self.insert_policy_version_with_target_index(pv, target_index);
     }
 
+    fn recompute_latest_approved_version(&mut self, policy_id: Uuid) {
+        let latest_approved = self
+            .policy_versions
+            .range((policy_id, 0)..=(policy_id, u32::MAX))
+            .rev()
+            .find(|(_, pv)| pv.state == PolicyVersionState::Approved)
+            .map(|((_, v), _)| *v);
+        if let Some(policy) = self.policies.get_mut(&policy_id) {
+            policy.latest_approved_version = latest_approved;
+        }
+    }
+
     fn insert_policy_version_with_target_index(
         &mut self,
         pv: PolicyVersion,
@@ -4320,14 +4359,30 @@ impl StoreInner {
         let key = (pv.policy_id, pv.version);
         let pv_id = pv.id;
         let policy_id = pv.policy_id;
+        let pv_version = pv.version;
+        let pv_is_approved = pv.state == PolicyVersionState::Approved;
         self.index_policy_version_key_names(policy_id, &pv.definition);
-        if let Some(prev) = self.policy_versions.insert(key, pv) {
+        let replaced_approved = if let Some(prev) = self.policy_versions.insert(key, pv) {
             self.policy_version_key_by_id.remove(&prev.id);
             self.policy_version_targets.remove(&prev.id);
             self.unindex_policy_version_key_names(prev.policy_id, &prev.definition);
-        }
+            prev.state == PolicyVersionState::Approved
+        } else {
+            false
+        };
         self.policy_version_key_by_id.insert(pv_id, key);
         self.policy_version_targets.insert(pv_id, target_index);
+        if pv_is_approved {
+            if let Some(policy) = self.policies.get_mut(&policy_id) {
+                policy.latest_approved_version = Some(
+                    policy
+                        .latest_approved_version
+                        .map_or(pv_version, |cur| cur.max(pv_version)),
+                );
+            }
+        } else if replaced_approved {
+            self.recompute_latest_approved_version(policy_id);
+        }
         self.sync_policy_preset_index(policy_id);
     }
 
@@ -4336,6 +4391,9 @@ impl StoreInner {
         self.policy_version_key_by_id.remove(&prev.id);
         self.policy_version_targets.remove(&prev.id);
         self.unindex_policy_version_key_names(prev.policy_id, &prev.definition);
+        if prev.state == PolicyVersionState::Approved {
+            self.recompute_latest_approved_version(prev.policy_id);
+        }
         self.sync_policy_preset_index(prev.policy_id);
         Some(prev)
     }
@@ -15616,13 +15674,19 @@ impl MetadataStore for InMemoryStore {
         show_all: bool,
         include_policy_ids: &[Uuid],
         version_id: Option<Uuid>,
+        include_definitions: bool,
+        limit: Option<usize>,
+        offset: Option<usize>,
     ) -> Result<Vec<ApprovalQueueEntry>> {
         let guard = self.read()?;
         let include_set: HashSet<Uuid> = include_policy_ids.iter().copied().collect();
         let matched_version: Option<(Uuid, u32)> =
             version_id.and_then(|vid| guard.policy_version_key_by_id.get(&vid).copied());
 
-        let mut entries = Vec::new();
+        // `guard.policies` is a BTreeMap<Uuid, Policy>, so iterating its values yields a
+        // deterministic policy order (UUID ascending), and emitting latest_version before any
+        // historical matched_ver_for_policy preserves descending version order per policy.
+        let mut candidates: Vec<(Uuid, u32)> = Vec::new();
         for policy in guard.policies.values() {
             if policy.latest_version == 0 {
                 continue;
@@ -15645,44 +15709,49 @@ impl MetadataStore for InMemoryStore {
                 continue;
             }
 
-            let mut hydrated_policy = policy.clone();
-            hydrated_policy.latest_approved_version = guard
-                .policy_versions
-                .range((policy.id, 0)..=(policy.id, u32::MAX))
-                .rev()
-                .find(|(_, pv)| pv.state == PolicyVersionState::Approved)
-                .map(|((_, v), _)| *v);
-            let baseline_for = |target_ver: u32| -> Option<PolicyExport> {
-                let prev_ver = hydrated_policy
-                    .latest_approved_version
-                    .filter(|&approved| approved < target_ver)
-                    .or_else(|| (target_ver > 1).then_some(target_ver - 1))?;
-                guard.build_policy_export(&hydrated_policy, prev_ver)
-            };
-
             if include_latest
-                && let Some(current) =
-                    guard.build_policy_export(&hydrated_policy, hydrated_policy.latest_version)
+                && guard
+                    .policy_versions
+                    .contains_key(&(policy.id, policy.latest_version))
             {
-                let previous = baseline_for(hydrated_policy.latest_version);
-                entries.push(ApprovalQueueEntry {
-                    policy: hydrated_policy.clone(),
-                    current,
-                    previous,
-                });
+                candidates.push((policy.id, policy.latest_version));
             }
-
             if let Some(target_ver) = matched_ver_for_policy
-                && target_ver != hydrated_policy.latest_version
-                && let Some(current) = guard.build_policy_export(&hydrated_policy, target_ver)
+                && target_ver != policy.latest_version
+                && guard.policy_versions.contains_key(&(policy.id, target_ver))
             {
-                let previous = baseline_for(target_ver);
-                entries.push(ApprovalQueueEntry {
-                    policy: hydrated_policy.clone(),
-                    current,
-                    previous,
-                });
+                candidates.push((policy.id, target_ver));
             }
+        }
+
+        let start = offset.unwrap_or(0).min(candidates.len());
+        let end = match limit {
+            Some(lim) => start.saturating_add(lim).min(candidates.len()),
+            None => candidates.len(),
+        };
+        let window = &candidates[start..end];
+
+        let mut entries = Vec::with_capacity(window.len());
+        for &(policy_id, target_ver) in window {
+            let Some(policy) = guard.policies.get(&policy_id) else {
+                continue;
+            };
+            let Some(current) =
+                guard.build_policy_export_summary(policy, target_ver, include_definitions)
+            else {
+                continue;
+            };
+            let prev_ver = policy
+                .latest_approved_version
+                .filter(|&approved| approved < target_ver)
+                .or_else(|| (target_ver > 1).then_some(target_ver - 1));
+            let previous = prev_ver
+                .and_then(|v| guard.build_policy_export_summary(policy, v, include_definitions));
+            entries.push(ApprovalQueueEntry {
+                policy: policy.clone(),
+                current,
+                previous,
+            });
         }
         Ok(entries)
     }
@@ -44935,7 +45004,7 @@ mod tests {
         let queue_start = Instant::now();
         for _ in 0..READ_ITERS {
             let queue = store
-                .list_approval_queue(false, &[], Some(target_v9_id))
+                .list_approval_queue(false, &[], Some(target_v9_id), true, None, None)
                 .await
                 .expect("list_approval_queue");
             assert_eq!(queue.len(), 2);
@@ -44944,6 +45013,70 @@ mod tests {
             assert_eq!(queue[1].current.version.version, 9);
         }
         let queue_elapsed = queue_start.elapsed();
+
+        // 2b. Measure show_all=true full vs summary mode (lock-hold duration & serialized bytes).
+        let mut full_durations = Vec::with_capacity(READ_ITERS as usize);
+        let mut baseline_bytes = 0usize;
+        for iter in 0..READ_ITERS {
+            let t0 = Instant::now();
+            let queue = store
+                .list_approval_queue(true, &[], None, true, None, None)
+                .await
+                .expect("list_approval_queue show_all full");
+            full_durations.push(t0.elapsed());
+            assert_eq!(queue.len(), 200);
+            if iter == 0 {
+                baseline_bytes = serde_json::to_vec(&queue)
+                    .expect("serialize full queue")
+                    .len();
+            }
+        }
+        let mut summary_durations = Vec::with_capacity(READ_ITERS as usize);
+        let mut summary_bytes = 0usize;
+        for iter in 0..READ_ITERS {
+            let t0 = Instant::now();
+            let queue = store
+                .list_approval_queue(true, &[], None, false, None, None)
+                .await
+                .expect("list_approval_queue show_all summary");
+            summary_durations.push(t0.elapsed());
+            assert_eq!(queue.len(), 200);
+            if iter == 0 {
+                for entry in &queue {
+                    assert!(
+                        entry.current.version.definition.is_none(),
+                        "summary mode must omit current definition"
+                    );
+                    assert_eq!(entry.current.table_count, Some(4));
+                    if let Some(prev) = &entry.previous {
+                        assert!(
+                            prev.version.definition.is_none(),
+                            "summary mode must omit previous definition"
+                        );
+                        assert_eq!(prev.table_count, Some(4));
+                    }
+                }
+                summary_bytes = serde_json::to_vec(&queue)
+                    .expect("serialize summary queue")
+                    .len();
+            }
+        }
+        full_durations.sort_unstable();
+        summary_durations.sort_unstable();
+        let full_mean = full_durations.iter().copied().sum::<Duration>() / READ_ITERS;
+        let summary_mean = summary_durations.iter().copied().sum::<Duration>() / READ_ITERS;
+        let p95_idx = ((READ_ITERS as usize) * 95 / 100).min(READ_ITERS as usize - 1);
+        let full_p95 = full_durations[p95_idx];
+        let summary_p95 = summary_durations[p95_idx];
+        let payload_reduction_pct =
+            100.0 * (1.0 - (summary_bytes as f64) / (baseline_bytes as f64));
+        assert!(
+            payload_reduction_pct >= 80.0,
+            "expected >= 80% payload byte reduction, got {payload_reduction_pct:.1}% (baseline={baseline_bytes}B, summary={summary_bytes}B)"
+        );
+        eprintln!(
+            "200 policies show_all approval queue: full mean={full_mean:?} p95={full_p95:?} ({baseline_bytes} B) vs summary mean={summary_mean:?} p95={summary_p95:?} ({summary_bytes} B, -{payload_reduction_pct:.1}% bytes)"
+        );
 
         // 3. Measure approve_policy_version (retire prior approved version of target policy).
         const WRITE_ITERS: u32 = 20;
@@ -45594,7 +45727,7 @@ mod tests {
 
         // Default queue: only active InReview policy (skips zero-version, Draft, and Archived).
         let default_q = store
-            .list_approval_queue(false, &[], None)
+            .list_approval_queue(false, &[], None, true, None, None)
             .await
             .expect("default queue");
         assert_eq!(default_q.len(), 1);
@@ -45608,7 +45741,7 @@ mod tests {
 
         // show_all: includes active non-zero policies (pol_in_review and pol_approved_draft), still skips zero and archived.
         let show_all_q = store
-            .list_approval_queue(true, &[], None)
+            .list_approval_queue(true, &[], None, true, None, None)
             .await
             .expect("show_all queue");
         let show_all_ids: HashSet<Uuid> = show_all_q.iter().map(|e| e.policy.id).collect();
@@ -45619,7 +45752,7 @@ mod tests {
 
         // include_policy_ids: explicitly requested archived policy is included; zero-version policy remains skipped.
         let inc_q = store
-            .list_approval_queue(false, &[pol_archived, pol_zero], None)
+            .list_approval_queue(false, &[pol_archived, pol_zero], None, true, None, None)
             .await
             .expect("include_policy_ids queue");
         let inc_ids: HashSet<Uuid> = inc_q.iter().map(|e| e.policy.id).collect();
@@ -45627,7 +45760,7 @@ mod tests {
 
         // version_id pointing to archived policy's version includes it.
         let archived_ver_q = store
-            .list_approval_queue(false, &[], Some(archived_v1_id))
+            .list_approval_queue(false, &[], Some(archived_v1_id), true, None, None)
             .await
             .expect("archived version_id queue");
         let archived_ver_ids: HashSet<Uuid> = archived_ver_q.iter().map(|e| e.policy.id).collect();
@@ -45638,7 +45771,7 @@ mod tests {
 
         // version_id pointing to non-latest v1 of pol_approved_draft includes only v1 (not Draft v2).
         let non_latest_q = store
-            .list_approval_queue(false, &[], Some(approved_draft_v1_id))
+            .list_approval_queue(false, &[], Some(approved_draft_v1_id), true, None, None)
             .await
             .expect("non-latest version_id queue");
         let draft_entries: Vec<u32> = non_latest_q
@@ -45650,7 +45783,7 @@ mod tests {
 
         // version_id pointing to non-latest v1 of pol_in_review includes both latest v2 and matched v1.
         let both_q = store
-            .list_approval_queue(false, &[], Some(in_review_v1_id))
+            .list_approval_queue(false, &[], Some(in_review_v1_id), true, None, None)
             .await
             .expect("both latest and matched version_id queue");
         let in_review_versions: Vec<u32> = both_q
@@ -45659,6 +45792,46 @@ mod tests {
             .map(|e| e.current.version.version)
             .collect();
         assert_eq!(in_review_versions, vec![2, 1]);
+
+        // Summary mode (`include_definitions = false`) omits full definitions and populates `table_count`.
+        let summary_q = store
+            .list_approval_queue(true, &[], None, false, None, None)
+            .await
+            .expect("summary queue");
+        assert_eq!(summary_q.len(), 2);
+        for entry in &summary_q {
+            assert!(
+                entry.current.version.definition.is_none(),
+                "summary mode must omit current.version.definition"
+            );
+            assert_eq!(entry.current.table_count, Some(0));
+            if let Some(prev) = &entry.previous {
+                assert!(
+                    prev.version.definition.is_none(),
+                    "summary mode must omit previous.version.definition"
+                );
+                assert_eq!(prev.table_count, Some(0));
+            }
+        }
+
+        // Pagination (`limit` and `offset`) slices the deterministic order cleanly.
+        let page0 = store
+            .list_approval_queue(true, &[], None, false, Some(1), Some(0))
+            .await
+            .expect("page 0");
+        let page1 = store
+            .list_approval_queue(true, &[], None, false, Some(1), Some(1))
+            .await
+            .expect("page 1");
+        let page2 = store
+            .list_approval_queue(true, &[], None, false, Some(1), Some(2))
+            .await
+            .expect("page 2");
+        assert_eq!(page0.len(), 1);
+        assert_eq!(page1.len(), 1);
+        assert!(page2.is_empty());
+        assert_eq!(page0[0].policy.id, summary_q[0].policy.id);
+        assert_eq!(page1[0].policy.id, summary_q[1].policy.id);
     }
 
     #[tokio::test]

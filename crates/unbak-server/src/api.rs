@@ -3756,11 +3756,27 @@ async fn export_policy(
     ))
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct ApprovalQueueQuery {
     show_all: bool,
     include_policy_ids: Vec<Uuid>,
     version_id: Option<Uuid>,
+    include_definitions: bool,
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
+impl Default for ApprovalQueueQuery {
+    fn default() -> Self {
+        Self {
+            show_all: false,
+            include_policy_ids: Vec::new(),
+            version_id: None,
+            include_definitions: true,
+            limit: None,
+            offset: None,
+        }
+    }
 }
 
 impl<S> FromRequestParts<S> for ApprovalQueueQuery
@@ -3776,6 +3792,9 @@ where
         let mut parsed = Self::default();
         let mut seen_show_all = false;
         let mut seen_version_id = false;
+        let mut seen_include_definitions = false;
+        let mut seen_limit = false;
+        let mut seen_offset = false;
         let Some(raw_query) = parts.uri.query() else {
             return Ok(parsed);
         };
@@ -3820,6 +3839,52 @@ where
                     })?;
                     parsed.version_id = Some(id);
                 }
+                "include_definitions" => {
+                    if seen_include_definitions {
+                        return Err(ServerError::Validation(
+                            "invalid query parameter format".to_owned(),
+                        ));
+                    }
+                    seen_include_definitions = true;
+                    parsed.include_definitions = match value {
+                        "true" => true,
+                        "false" => false,
+                        _ => {
+                            return Err(ServerError::Validation(
+                                "invalid query parameter format".to_owned(),
+                            ));
+                        }
+                    };
+                }
+                "limit" => {
+                    if seen_limit {
+                        return Err(ServerError::Validation(
+                            "invalid query parameter format".to_owned(),
+                        ));
+                    }
+                    seen_limit = true;
+                    let limit = value.parse::<usize>().map_err(|_| {
+                        ServerError::Validation("invalid query parameter format".to_owned())
+                    })?;
+                    if limit == 0 {
+                        return Err(ServerError::Validation(
+                            "invalid query parameter format".to_owned(),
+                        ));
+                    }
+                    parsed.limit = Some(limit);
+                }
+                "offset" => {
+                    if seen_offset {
+                        return Err(ServerError::Validation(
+                            "invalid query parameter format".to_owned(),
+                        ));
+                    }
+                    seen_offset = true;
+                    let offset = value.parse::<usize>().map_err(|_| {
+                        ServerError::Validation("invalid query parameter format".to_owned())
+                    })?;
+                    parsed.offset = Some(offset);
+                }
                 _ => {}
             }
         }
@@ -3836,7 +3901,14 @@ async fn list_approval_queue(
     Ok(Json(
         state
             .store
-            .list_approval_queue(query.show_all, &query.include_policy_ids, query.version_id)
+            .list_approval_queue(
+                query.show_all,
+                &query.include_policy_ids,
+                query.version_id,
+                query.include_definitions,
+                query.limit,
+                query.offset,
+            )
             .await?,
     ))
 }

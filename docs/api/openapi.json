@@ -298,7 +298,7 @@
       "ApprovalQueueEntry": {
         "properties": {
           "current": {
-            "$ref": "#/components/schemas/PolicyExport"
+            "$ref": "#/components/schemas/PolicyExportSummary"
           },
           "policy": {
             "$ref": "#/components/schemas/Policy"
@@ -306,7 +306,7 @@
           "previous": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/PolicyExport"
+                "$ref": "#/components/schemas/PolicyExportSummary"
               },
               {
                 "type": "null"
@@ -5655,6 +5655,35 @@
         "required": [
           "export_version",
           "policy",
+          "version",
+          "approvals"
+        ],
+        "type": "object"
+      },
+      "PolicyExportSummary": {
+        "properties": {
+          "approvals": {
+            "items": {
+              "$ref": "#/components/schemas/ApprovalRecord"
+            },
+            "type": "array"
+          },
+          "export_version": {
+            "type": "string"
+          },
+          "policy": {
+            "$ref": "#/components/schemas/Policy"
+          },
+          "table_count": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "version": {
+            "$ref": "#/components/schemas/PolicyVersionSummary"
+          }
+        },
+        "required": [
+          "export_version",
           "version",
           "approvals"
         ],
@@ -11260,6 +11289,36 @@
             "schema": {
               "format": "uuid",
               "type": "string"
+            }
+          },
+          {
+            "description": "Include full PolicyDefinition rule trees on current and previous exports (defaults to true; set false for compact summary entries with table_count)",
+            "in": "query",
+            "name": "include_definitions",
+            "required": false,
+            "schema": {
+              "default": true,
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "Optional maximum number of deterministically ordered approval queue entries to return",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Optional number of deterministically ordered approval queue entries to skip before returning results",
+            "in": "query",
+            "name": "offset",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
             }
           }
         ],

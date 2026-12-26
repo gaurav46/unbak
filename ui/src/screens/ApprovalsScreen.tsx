@@ -60,6 +60,21 @@ import { useCopyFeedback } from '../lib/useCopyFeedback';
 import { useFocusHandoff } from '../lib/useFocusHandoff';
 import { observeElementRectWithFallback } from '../lib/virtualizer';
 
+const MAX_CONCURRENT_LAZY_EXPORTS = 4;
+const EMPTY_POLICY_TABLES: readonly PolicyTableRule[] = [];
+
+interface LazyExportQueueState {
+  active: ReadonlySet<string>;
+  waiting: readonly string[];
+  authorized: ReadonlySet<string>;
+}
+
+const INITIAL_LAZY_EXPORT_QUEUE: LazyExportQueueState = {
+  active: new Set(),
+  waiting: [],
+  authorized: new Set(),
+};
+
 interface ApprovalPreviewTarget {
   policyId: string;
   versionId: string;
@@ -131,8 +146,65 @@ export function ApprovalsScreen({
     showAll,
     includePolicyIds: includedPolicyIds,
     versionId: selectedVersionId,
+    includeDefinitions: false,
     enabled: canReadCatalog,
   });
+  const [lazyExportQueue, setLazyExportQueue] =
+    useState<LazyExportQueueState>(INITIAL_LAZY_EXPORT_QUEUE);
+  const handleRequestExportSlot = useCallback((cardId: string, priority: boolean) => {
+    setLazyExportQueue((prev) => {
+      if (prev.active.has(cardId) || prev.waiting.includes(cardId)) {
+        return prev;
+      }
+      if (prev.active.size < MAX_CONCURRENT_LAZY_EXPORTS) {
+        const nextActive = new Set(prev.active);
+        nextActive.add(cardId);
+        const nextAuthorized = prev.authorized.has(cardId)
+          ? prev.authorized
+          : new Set(prev.authorized).add(cardId);
+        return {
+          active: nextActive,
+          waiting: prev.waiting,
+          authorized: nextAuthorized,
+        };
+      }
+      const nextWaiting = priority ? [cardId, ...prev.waiting] : [...prev.waiting, cardId];
+      return {
+        active: prev.active,
+        waiting: nextWaiting,
+        authorized: prev.authorized,
+      };
+    });
+  }, []);
+  const handleReleaseExportSlot = useCallback((cardId: string) => {
+    setLazyExportQueue((prev) => {
+      const wasActive = prev.active.has(cardId);
+      const waitingIdx = prev.waiting.indexOf(cardId);
+      if (!wasActive && waitingIdx === -1) {
+        return prev;
+      }
+      const nextActive = new Set(prev.active);
+      nextActive.delete(cardId);
+      const nextWaiting =
+        waitingIdx === -1 ? [...prev.waiting] : prev.waiting.filter((id) => id !== cardId);
+      let nextAuthorized: Set<string> | null = null;
+      while (nextActive.size < MAX_CONCURRENT_LAZY_EXPORTS && nextWaiting.length > 0) {
+        const promoted = nextWaiting.shift();
+        if (promoted) {
+          nextActive.add(promoted);
+          if (!prev.authorized.has(promoted)) {
+            nextAuthorized ??= new Set(prev.authorized);
+            nextAuthorized.add(promoted);
+          }
+        }
+      }
+      return {
+        active: nextActive,
+        waiting: nextWaiting,
+        authorized: nextAuthorized ?? prev.authorized,
+      };
+    });
+  }, []);
   const governanceReadiness = useGovernanceStageReadiness({ enabled: canReadCatalog });
   const handleSelectStage = resolveStageSelectHandler(onSelectScreen, onNavigate);
   const handleOpenUsers =
@@ -392,6 +464,9 @@ export function ApprovalsScreen({
               entry={entry}
               currentUserId={user.id}
               highlighted={matchedEntry?.current.version.id === entry.current.version.id}
+              exportAuthorized={lazyExportQueue.authorized.has(entry.current.version.id)}
+              onRequestExportSlot={handleRequestExportSlot}
+              onReleaseExportSlot={handleReleaseExportSlot}
               copiedLinkUrl={copiedLinkUrl}
               onCopyLink={handleCopyLink}
               onOpenPolicy={onOpenPolicy}
@@ -443,6 +518,9 @@ interface ApprovalCardProps {
   entry: ApprovalQueueEntry;
   currentUserId: string;
   highlighted?: boolean;
+  exportAuthorized: boolean;
+  onRequestExportSlot: (cardId: string, priority: boolean) => void;
+  onReleaseExportSlot: (cardId: string) => void;
   copiedLinkUrl: string | null;
   onCopyLink: (url: string, label: string) => void;
   onOpenPolicy?: (policyId: string) => void;
@@ -464,6 +542,9 @@ const ApprovalCard = memo(function ApprovalCard({
   entry,
   currentUserId,
   highlighted = false,
+  exportAuthorized,
+  onRequestExportSlot,
+  onReleaseExportSlot,
   copiedLinkUrl,
   onCopyLink,
   onOpenPolicy,
@@ -479,12 +560,87 @@ const ApprovalCard = memo(function ApprovalCard({
   const [activeTab, setActiveTab] = useState<'changes' | 'full'>('changes');
   const [auditOpen, setAuditOpen] = useState(false);
   const [baselineMode, setBaselineMode] = useState<'approved' | 'previous'>('approved');
+  const [isInViewport, setIsInViewport] = useState(
+    () => typeof IntersectionObserver === 'undefined',
+  );
+  const [userExpanded, setUserExpanded] = useState(false);
+  const cardRef = useRef<HTMLElement | null>(null);
   const changesTabRef = useRef<HTMLButtonElement | null>(null);
   const fullTabRef = useRef<HTMLButtonElement | null>(null);
 
   const { policy, current, previous } = entry;
   const version = current.version;
-  const tables = version.definition.tables;
+  const needsCurrentExport = current.version.definition == null;
+  const needsApprovedBaselineExport = previous != null && previous.version.definition == null;
+  const needsAnyExport = needsCurrentExport || needsApprovedBaselineExport;
+  const isCardActive = highlighted || isInViewport || userExpanded;
+
+  useEffect(() => {
+    if (!needsAnyExport || typeof IntersectionObserver === 'undefined') {
+      return;
+    }
+    const node = cardRef.current;
+    if (!node) return;
+    const observer = new IntersectionObserver(
+      (observerEntries) => {
+        const hit = observerEntries[0];
+        if (hit) {
+          setIsInViewport(hit.isIntersecting);
+        }
+      },
+      { rootMargin: '200px 0px' },
+    );
+    observer.observe(node);
+    return () => {
+      observer.disconnect();
+    };
+  }, [needsAnyExport]);
+
+  const currentExportQuery = usePolicyVersion(
+    policy.id,
+    needsCurrentExport && exportAuthorized ? version.version : null,
+  );
+  const previousExportQuery = usePolicyVersion(
+    policy.id,
+    needsApprovedBaselineExport && exportAuthorized && previous ? previous.version.version : null,
+  );
+
+  const currentExportSettled =
+    !needsCurrentExport ||
+    currentExportQuery.data !== undefined ||
+    currentExportQuery.error !== null;
+  const previousExportSettled =
+    !needsApprovedBaselineExport ||
+    previousExportQuery.data !== undefined ||
+    previousExportQuery.error !== null;
+  const lazyExportsSettled = currentExportSettled && previousExportSettled;
+
+  useEffect(() => {
+    if (!needsAnyExport) return;
+    if (isCardActive && !lazyExportsSettled) {
+      onRequestExportSlot(version.id, highlighted);
+    } else {
+      onReleaseExportSlot(version.id);
+    }
+    return () => {
+      onReleaseExportSlot(version.id);
+    };
+  }, [
+    needsAnyExport,
+    isCardActive,
+    lazyExportsSettled,
+    highlighted,
+    version.id,
+    onRequestExportSlot,
+    onReleaseExportSlot,
+  ]);
+
+  const currentDefinition =
+    current.version.definition ?? currentExportQuery.data?.version.definition ?? null;
+  const previousDefinition =
+    previous?.version.definition ?? previousExportQuery.data?.version.definition ?? null;
+  const tables = currentDefinition?.tables ?? EMPTY_POLICY_TABLES;
+  const tableCount = currentDefinition?.tables.length ?? current.table_count ?? null;
   const tableIndexByKey = useMemo(() => {
     const map = new Map<string, IndexedTableRule>();
     for (const tableRule of tables) {
@@ -517,6 +673,25 @@ const ApprovalCard = memo(function ApprovalCard({
     baselineMode === 'previous' && hasDistinctPriorVersion && immediatePriorVersion !== null;
   const isLoadingPreviousBaseline = isPreviousBaselineMode && immediatePriorQuery.isLoading;
   const previousBaselineError = isPreviousBaselineMode ? immediatePriorQuery.error : null;
+  const isLoadingCurrentExport =
+    needsCurrentExport &&
+    currentDefinition === null &&
+    currentExportQuery.error === null &&
+    (exportAuthorized || isCardActive);
+  const currentExportError = needsCurrentExport ? currentExportQuery.error : null;
+  const isLoadingApprovedBaseline =
+    !isPreviousBaselineMode &&
+    needsApprovedBaselineExport &&
+    previousDefinition === null &&
+    previousExportQuery.error === null &&
+    (exportAuthorized || isCardActive);
+  const approvedBaselineError =
+    !isPreviousBaselineMode && needsApprovedBaselineExport ? previousExportQuery.error : null;
+  const isLoadingDiff =
+    isLoadingCurrentExport || isLoadingPreviousBaseline || isLoadingApprovedBaseline;
+  const diffError = currentExportError ?? previousBaselineError ?? approvedBaselineError;
+  const isWaitingForViewport =
+    needsAnyExport && !isCardActive && !exportAuthorized && currentDefinition === null;
   const activeBaseline = isPreviousBaselineMode ? immediatePriorQuery.data : previous;
   const activeBaselineIsApproved = baselineIsApproved && !isPreviousBaselineMode;
   const shareUrl = buildAbsoluteRouteUrl({
@@ -552,18 +727,15 @@ const ApprovalCard = memo(function ApprovalCard({
   });
   const hashCopied = copiedHash !== null;
   const handleCopyHash = () => copyHash(version.definition_hash);
-  const activeBaselineDefinition = activeBaseline?.version.definition;
+  const activeBaselineDefinition = isPreviousBaselineMode
+    ? immediatePriorQuery.data?.version.definition
+    : (previousDefinition ?? undefined);
   const diff = useMemo(
     () =>
-      isLoadingPreviousBaseline || previousBaselineError
+      isLoadingDiff || diffError || currentDefinition === null
         ? []
-        : diffPolicyDefinitions(activeBaselineDefinition, version.definition),
-    [
-      isLoadingPreviousBaseline,
-      previousBaselineError,
-      activeBaselineDefinition,
-      version.definition,
-    ],
+        : diffPolicyDefinitions(activeBaselineDefinition, currentDefinition),
+    [isLoadingDiff, diffError, activeBaselineDefinition, currentDefinition],
   );
   const inReview = version.state === 'in_review';
   const isApprover = hasPermission('policies:approve');
@@ -634,6 +806,7 @@ const ApprovalCard = memo(function ApprovalCard({
 
   return (
     <article
+      ref={cardRef}
       aria-label={`Approval review for ${policy.name} version ${version.version}`}
       data-highlighted={highlighted ? 'true' : undefined}
       className={`rounded-xl border bg-white shadow-xs overflow-hidden ${
@@ -785,7 +958,10 @@ const ApprovalCard = memo(function ApprovalCard({
             aria-selected={activeTab === 'changes'}
             aria-controls={activeTab === 'changes' ? changesPanelId : undefined}
             tabIndex={activeTab === 'changes' ? 0 : -1}
-            onClick={() => setActiveTab('changes')}
+            onClick={() => {
+              setActiveTab('changes');
+              setUserExpanded(true);
+            }}
             onKeyDown={handleTabKeyDown}
             className={`rounded-md px-3 py-1.5 text-xs transition-colors ${
               activeTab === 'changes'
@@ -793,8 +969,14 @@ const ApprovalCard = memo(function ApprovalCard({
                 : 'font-medium text-slate-600 hover:text-slate-900'
             }`}
           >
-            {isLoadingPreviousBaseline || previousBaselineError
-              ? `Changes vs v${immediatePriorVersion}`
+            {isLoadingDiff || diffError || currentDefinition === null
+              ? isPreviousBaselineMode
+                ? `Changes vs v${immediatePriorVersion}`
+                : activeBaseline
+                  ? activeBaselineIsApproved
+                    ? `Changes vs approved v${activeBaseline.version.version}`
+                    : `Changes vs v${activeBaseline.version.version}`
+                  : 'Changes'
               : activeBaseline
                 ? activeBaselineIsApproved
                   ? `Changes vs approved v${activeBaseline.version.version} (${diff.length})`
@@ -809,7 +991,10 @@ const ApprovalCard = memo(function ApprovalCard({
             aria-selected={activeTab === 'full'}
             aria-controls={activeTab === 'full' ? fullPanelId : undefined}
             tabIndex={activeTab === 'full' ? 0 : -1}
-            onClick={() => setActiveTab('full')}
+            onClick={() => {
+              setActiveTab('full');
+              setUserExpanded(true);
+            }}
             onKeyDown={handleTabKeyDown}
             className={`rounded-md px-3 py-1.5 text-xs transition-colors ${
               activeTab === 'full'
@@ -817,22 +1002,49 @@ const ApprovalCard = memo(function ApprovalCard({
                 : 'font-medium text-slate-600 hover:text-slate-900'
             }`}
           >
-            Full policy ({tables.length} {tables.length === 1 ? 'table' : 'tables'})
+            {tableCount !== null
+              ? `Full policy (${tableCount} ${tableCount === 1 ? 'table' : 'tables'})`
+              : 'Full policy'}
           </button>
         </div>
 
         {activeTab === 'changes' ? (
           <div id={changesPanelId} role="tabpanel" aria-labelledby={changesTabId}>
-            {isLoadingPreviousBaseline ? (
+            {isWaitingForViewport ? (
+              <div className="flex items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-600">
+                <span>Policy rules load automatically when this card enters view.</span>
+                <OutlinedButton
+                  type="button"
+                  onClick={() => setUserExpanded(true)}
+                  className="rounded-md px-2.5 py-1 text-xs font-medium"
+                >
+                  Load policy diff
+                </OutlinedButton>
+              </div>
+            ) : isLoadingDiff ? (
               <LoadingStatus as="p" className="text-xs text-slate-600">
-                Loading v{immediatePriorVersion} for comparison…
+                {isLoadingPreviousBaseline
+                  ? `Loading v${immediatePriorVersion} for comparison…`
+                  : `Loading policy diff for v${version.version}…`}
               </LoadingStatus>
-            ) : previousBaselineError ? (
+            ) : diffError ? (
               <QueryErrorBanner
-                error={previousBaselineError}
-                title={`Unable to load v${immediatePriorVersion} for comparison.`}
-                onRetry={() => void immediatePriorQuery.refetch()}
-                isRetrying={immediatePriorQuery.isFetching}
+                error={diffError}
+                title={
+                  previousBaselineError
+                    ? `Unable to load v${immediatePriorVersion} for comparison.`
+                    : `Unable to load policy rules for v${version.version}.`
+                }
+                onRetry={() => {
+                  if (currentExportError) void currentExportQuery.refetch();
+                  if (previousBaselineError) void immediatePriorQuery.refetch();
+                  if (approvedBaselineError) void previousExportQuery.refetch();
+                }}
+                isRetrying={
+                  currentExportQuery.isFetching ||
+                  immediatePriorQuery.isFetching ||
+                  previousExportQuery.isFetching
+                }
               />
             ) : (
               <PolicyDiffTable
@@ -853,102 +1065,131 @@ const ApprovalCard = memo(function ApprovalCard({
           </div>
         ) : (
           <div id={fullPanelId} role="tabpanel" aria-labelledby={fullTabId} className="space-y-3">
-            {(() => {
-              const subsetting = version.definition.subsetting;
-              const cycleBreaks = subsetting?.cycle_break_edges ?? [];
-              const virtualFks = subsetting?.virtual_foreign_keys ?? [];
-              return (
-                <section
-                  aria-label="Policy subsetting"
-                  data-testid="full-policy-subsetting"
-                  className="rounded-lg border border-slate-200 bg-white overflow-hidden"
+            {isWaitingForViewport ? (
+              <div className="flex items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-600">
+                <span>Full policy definition loads automatically when this card enters view.</span>
+                <OutlinedButton
+                  type="button"
+                  onClick={() => setUserExpanded(true)}
+                  className="rounded-md px-2.5 py-1 text-xs font-medium"
                 >
-                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50 px-3.5 py-2 text-xs">
-                    <span className="font-semibold text-slate-900">Subsetting</span>
-                    {subsetting ? (
-                      <span className="font-mono text-[11px] text-slate-700">
-                        {subsetting.targets
-                          .map((t) => `${t.target_schema}.${t.target_table} @ ${t.sample_percent}%`)
-                          .join(', ')}
-                      </span>
-                    ) : (
-                      <span className="text-[11px] text-slate-600">
-                        Disabled — all non-truncated tables copy 100% of rows
-                      </span>
-                    )}
-                  </div>
-                  {subsetting && (
-                    <div className="space-y-2 px-3.5 py-2.5 text-xs text-slate-700">
-                      {subsetting.targets.length > 0 && (
-                        <ul className="space-y-1 font-mono text-[11px] text-slate-800">
-                          {subsetting.targets.map((t) => (
-                            <li
-                              key={`${t.target_schema}.${t.target_table}`}
-                              className="flex flex-wrap items-center gap-x-2"
-                            >
-                              <span>
-                                {t.target_schema}.{t.target_table} @ {t.sample_percent}%
-                              </span>
-                              {t.root_predicate && (
-                                <span className="text-slate-600">where {t.root_predicate}</span>
-                              )}
-                            </li>
-                          ))}
-                        </ul>
-                      )}
-                      <div className="flex flex-wrap gap-x-4 gap-y-1 font-mono text-[11px]">
-                        <span>seed={subsetting.seed_ref}</span>
-                        <span>lookup={subsetting.lookup_mode ?? 'full'}</span>
-                        <span>out_of_subset={subsetting.out_of_subset_mode ?? 'full'}</span>
-                        {cycleBreaks.length > 0 && (
-                          <span>
-                            cycle_breaks=
-                            {cycleBreaks
+                  Load full policy
+                </OutlinedButton>
+              </div>
+            ) : isLoadingCurrentExport ? (
+              <LoadingStatus as="p" className="text-xs text-slate-600">
+                Loading full policy definition…
+              </LoadingStatus>
+            ) : currentExportError ? (
+              <QueryErrorBanner
+                error={currentExportError}
+                title={`Unable to load full policy for v${version.version}.`}
+                onRetry={() => void currentExportQuery.refetch()}
+                isRetrying={currentExportQuery.isFetching}
+              />
+            ) : (
+              <>
+                {(() => {
+                  const subsetting = currentDefinition?.subsetting;
+                  const cycleBreaks = subsetting?.cycle_break_edges ?? [];
+                  const virtualFks = subsetting?.virtual_foreign_keys ?? [];
+                  return (
+                    <section
+                      aria-label="Policy subsetting"
+                      data-testid="full-policy-subsetting"
+                      className="rounded-lg border border-slate-200 bg-white overflow-hidden"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50 px-3.5 py-2 text-xs">
+                        <span className="font-semibold text-slate-900">Subsetting</span>
+                        {subsetting ? (
+                          <span className="font-mono text-[11px] text-slate-700">
+                            {subsetting.targets
                               .map(
-                                (edge) =>
-                                  `${edge.from_schema}.${edge.from_table}:${edge.constraint_name}`,
+                                (t) =>
+                                  `${t.target_schema}.${t.target_table} @ ${t.sample_percent}%`,
                               )
                               .join(', ')}
                           </span>
+                        ) : (
+                          <span className="text-[11px] text-slate-600">
+                            Disabled — all non-truncated tables copy 100% of rows
+                          </span>
                         )}
                       </div>
-                      {virtualFks.length > 0 && (
-                        <div>
-                          <span className="font-semibold text-slate-700">
-                            Virtual foreign keys ({virtualFks.length}):
-                          </span>
-                          <ul className="mt-1 space-y-1 font-mono text-[11px] text-slate-800">
-                            {virtualFks.map((vfk) => (
-                              <li key={vfk.name}>
-                                {vfk.name}: {vfk.child_schema}.{vfk.child_table}(
-                                {vfk.child_columns.join(', ')}) → {vfk.parent_schema}.
-                                {vfk.parent_table}({vfk.parent_columns.join(', ')})
-                              </li>
-                            ))}
-                          </ul>
+                      {subsetting && (
+                        <div className="space-y-2 px-3.5 py-2.5 text-xs text-slate-700">
+                          {subsetting.targets.length > 0 && (
+                            <ul className="space-y-1 font-mono text-[11px] text-slate-800">
+                              {subsetting.targets.map((t) => (
+                                <li
+                                  key={`${t.target_schema}.${t.target_table}`}
+                                  className="flex flex-wrap items-center gap-x-2"
+                                >
+                                  <span>
+                                    {t.target_schema}.{t.target_table} @ {t.sample_percent}%
+                                  </span>
+                                  {t.root_predicate && (
+                                    <span className="text-slate-600">where {t.root_predicate}</span>
+                                  )}
+                                </li>
+                              ))}
+                            </ul>
+                          )}
+                          <div className="flex flex-wrap gap-x-4 gap-y-1 font-mono text-[11px]">
+                            <span>seed={subsetting.seed_ref}</span>
+                            <span>lookup={subsetting.lookup_mode ?? 'full'}</span>
+                            <span>out_of_subset={subsetting.out_of_subset_mode ?? 'full'}</span>
+                            {cycleBreaks.length > 0 && (
+                              <span>
+                                cycle_breaks=
+                                {cycleBreaks
+                                  .map(
+                                    (edge) =>
+                                      `${edge.from_schema}.${edge.from_table}:${edge.constraint_name}`,
+                                  )
+                                  .join(', ')}
+                              </span>
+                            )}
+                          </div>
+                          {virtualFks.length > 0 && (
+                            <div>
+                              <span className="font-semibold text-slate-700">
+                                Virtual foreign keys ({virtualFks.length}):
+                              </span>
+                              <ul className="mt-1 space-y-1 font-mono text-[11px] text-slate-800">
+                                {virtualFks.map((vfk) => (
+                                  <li key={vfk.name}>
+                                    {vfk.name}: {vfk.child_schema}.{vfk.child_table}(
+                                    {vfk.child_columns.join(', ')}) → {vfk.parent_schema}.
+                                    {vfk.parent_table}({vfk.parent_columns.join(', ')})
+                                  </li>
+                                ))}
+                              </ul>
+                            </div>
+                          )}
                         </div>
                       )}
-                    </div>
-                  )}
-                </section>
-              );
-            })()}
+                    </section>
+                  );
+                })()}
 
-            {tables.length === 0 ? (
-              <p className="text-xs text-slate-600">
-                No tables allowed in this policy version (deny-by-default).
-              </p>
-            ) : (
-              <FullPolicyTableList
-                tables={tables}
-                policyId={policy.id}
-                policyName={policy.name}
-                versionId={version.id}
-                versionNumber={version.version}
-                canPreview={canPreview}
-                activePreviewKey={canPreview ? activePreviewKey : null}
-                onPreviewColumn={onPreviewColumn}
-              />
+                {tables.length === 0 ? (
+                  <p className="text-xs text-slate-600">
+                    No tables allowed in this policy version (deny-by-default).
+                  </p>
+                ) : (
+                  <FullPolicyTableList
+                    tables={tables}
+                    policyId={policy.id}
+                    policyName={policy.name}
+                    versionId={version.id}
+                    versionNumber={version.version}
+                    canPreview={canPreview}
+                    activePreviewKey={canPreview ? activePreviewKey : null}
+                    onPreviewColumn={onPreviewColumn}
+                  />
+                )}
+              </>
             )}
           </div>
         )}
