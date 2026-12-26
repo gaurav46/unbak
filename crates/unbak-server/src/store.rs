@@ -3896,15 +3896,6 @@ pub fn normalize_policy_column_comment(raw: Option<&str>) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Normalize per-column comments in a [`PolicyDefinition`] in place.
-pub fn normalize_policy_definition_comments(definition: &mut PolicyDefinition) {
-    for table in &mut definition.tables {
-        for col in &mut table.columns {
-            col.comment = normalize_policy_column_comment(col.comment.as_deref());
-        }
-    }
-}
-
 /// Validate a declarative [`PolicyDefinition`] using a borrowed-key lookup closure for reviewed
 /// catalog classifications.
 ///
