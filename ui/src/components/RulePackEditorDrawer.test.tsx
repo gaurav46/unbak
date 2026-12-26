@@ -1506,4 +1506,194 @@ describe('RulePackEditorDrawer', () => {
       transform_params: { max_days: 45 },
     });
   });
+
+  it('keeps focus on presets Retry while fetching, blocks duplicate retries, and moves focus to the rule preset Select or close button when presetsError clears', async () => {
+    const user = userEvent.setup();
+    const customPreset: TransformPresetRecord = {
+      id: '22222222-2222-2222-2222-222222222222',
+      name: 'Tokenize MRN',
+      description: 'MRN tokenization',
+      action: 'tokenize',
+      key_name: 'patient-token-key',
+      transform_params: null,
+      built_in: false,
+      created_by: null,
+      updated_by: null,
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:00:00Z',
+    };
+
+    let fetchCount = 0;
+    const retryGate: { finish: (() => void) | null } = { finish: null };
+    server.use(
+      http.get(`${API_BASE}/transform-presets`, () => {
+        fetchCount += 1;
+        if (fetchCount === 1) {
+          return HttpResponse.json({ message: 'Transient error' }, { status: 500 });
+        }
+        return new Promise<Response>((resolve) => {
+          retryGate.finish = () => {
+            resolve(HttpResponse.json([customPreset]));
+          };
+        });
+      }),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+
+    const multiRulePack = makeRulePack({
+      rules: [
+        {
+          id: 'custom.member_mrn',
+          description: 'Member MRN',
+          label: 'phi.direct',
+          name_pattern: '(?:^|_)member_mrn(?:$|_)',
+          preferred_types: ['string'],
+          required_types: [],
+          base_score: 0.9,
+          type_match_bonus: 0.05,
+        },
+        {
+          id: 'custom.account_id',
+          description: 'Account ID',
+          label: 'phi.direct',
+          name_pattern: '(?:^|_)account_id(?:$|_)',
+          preferred_types: ['string'],
+          required_types: [],
+          base_score: 0.9,
+          type_match_bonus: 0.05,
+        },
+      ],
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <RulePackEditorDrawer
+          open
+          mode="edit"
+          initialPack={multiRulePack}
+          saving={false}
+          serverError={null}
+          onClose={() => {}}
+          onSubmit={() => {}}
+        />
+      </QueryClientProvider>,
+    );
+
+    const rule2 = screen.getByRole('group', { name: 'Rule #2' });
+    const rule2Select = within(rule2).getByLabelText('Recommended Transform Preset');
+    const rule2ErrorBanner = await within(rule2).findByTestId('rule-preset-error-1');
+    const retryBtn = within(rule2ErrorBanner).getByRole('button', { name: /retry/i });
+
+    retryBtn.focus();
+    expect(retryBtn).toHaveFocus();
+    await user.keyboard('{Enter}');
+    expect(fetchCount).toBe(2);
+
+    await waitFor(() => {
+      expect(retryBtn).toHaveAttribute('aria-busy', 'true');
+    });
+    expect(retryBtn).toHaveTextContent('Retrying…');
+    expect(retryBtn).not.toBeDisabled();
+    expect(retryBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(retryBtn).toHaveFocus();
+
+    // Duplicate activations while fetching must be suppressed.
+    await user.click(retryBtn);
+    await user.keyboard('{Enter}');
+    expect(fetchCount).toBe(2);
+    expect(retryBtn).toHaveFocus();
+
+    // When presetsError clears and the banner unmounts, focus moves to Rule #2's preset Select.
+    retryGate.finish?.();
+    await waitFor(() => {
+      expect(within(rule2).queryByTestId('rule-preset-error-1')).not.toBeInTheDocument();
+    });
+    expect(rule2Select).toHaveFocus();
+  });
+
+  it('falls back to the drawer close button when presetsError clears and the retried rule preset Select is unavailable', async () => {
+    const user = userEvent.setup();
+    let fetchCount = 0;
+    const retryGate: { finish: (() => void) | null } = { finish: null };
+    server.use(
+      http.get(`${API_BASE}/transform-presets`, () => {
+        fetchCount += 1;
+        if (fetchCount === 1) {
+          return HttpResponse.json({ message: 'Transient error' }, { status: 500 });
+        }
+        return new Promise<Response>((resolve) => {
+          retryGate.finish = () => {
+            resolve(HttpResponse.json([]));
+          };
+        });
+      }),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+
+    const multiRulePack = makeRulePack({
+      rules: [
+        {
+          id: 'custom.member_mrn',
+          description: 'Member MRN',
+          label: 'phi.direct',
+          name_pattern: '(?:^|_)member_mrn(?:$|_)',
+          preferred_types: ['string'],
+          required_types: [],
+          base_score: 0.9,
+          type_match_bonus: 0.05,
+        },
+        {
+          id: 'custom.account_id',
+          description: 'Account ID',
+          label: 'phi.direct',
+          name_pattern: '(?:^|_)account_id(?:$|_)',
+          preferred_types: ['string'],
+          required_types: [],
+          base_score: 0.9,
+          type_match_bonus: 0.05,
+        },
+      ],
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <RulePackEditorDrawer
+          open
+          mode="edit"
+          initialPack={multiRulePack}
+          saving={false}
+          serverError={null}
+          onClose={() => {}}
+          onSubmit={() => {}}
+        />
+      </QueryClientProvider>,
+    );
+
+    const rule2 = screen.getByRole('group', { name: 'Rule #2' });
+    const rule2ErrorBanner = await within(rule2).findByTestId('rule-preset-error-1');
+    const retryBtn = within(rule2ErrorBanner).getByRole('button', { name: /retry/i });
+
+    retryBtn.focus();
+    await user.keyboard('{Enter}');
+    await waitFor(() => {
+      expect(retryBtn).toHaveAttribute('aria-busy', 'true');
+    });
+
+    // Remove Rule #2 while the retry is in flight, then drop focus to body as if its banner unmounted.
+    fireEvent.click(within(rule2).getByRole('button', { name: 'Remove rule 2' }));
+    (document.activeElement as HTMLElement | null)?.blur();
+    expect(document.activeElement).toBe(document.body);
+
+    retryGate.finish?.();
+    await waitFor(() => {
+      expect(screen.queryByTestId('rule-preset-error-0')).not.toBeInTheDocument();
+    });
+    expect(screen.getByRole('button', { name: 'Close rule pack editor' })).toHaveFocus();
+  });
 });

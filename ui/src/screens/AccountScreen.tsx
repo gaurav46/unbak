@@ -1541,16 +1541,16 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
                               Current
                             </span>
                           ) : (
-                            <button
+                            <OutlinedButton
                               ref={getSessionRevokeRef(removableIndex)}
-                              type="button"
-                              disabled={isRevoking || signingOutOthers}
+                              pending={isRevoking}
+                              disabled={signingOutOthers}
                               aria-label={`Revoke session ${session.device}`}
                               onClick={() => void handleRevokeSession(session, removableIndex)}
-                              className="inline-flex h-8 items-center justify-center rounded-full border border-outline-variant bg-surface px-3.5 text-xs font-medium text-on-surface hover:border-primary hover:text-primary transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                              className="inline-flex h-8 items-center justify-center rounded-full px-3.5 text-xs font-medium transition-colors"
                             >
                               {isRevoking ? 'Revoking…' : 'Revoke'}
-                            </button>
+                            </OutlinedButton>
                           )}
                         </td>
                       </tr>
