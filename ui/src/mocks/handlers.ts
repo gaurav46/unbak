@@ -42,6 +42,8 @@ import type {
   ClassificationLabel,
   ClassificationRulePackRecord,
   ClonePipelineRequest,
+  ImportPipelineRequest,
+  PipelineExport,
   ClonePolicyRequest,
   ColumnAction,
   ColumnPreviewResult,
@@ -75,6 +77,7 @@ import type {
   Permission,
   PermissionOverride,
   Pipeline,
+  PipelineScheduleEntry,
   PipelineScheduleStatus,
   PipelineSyncRunPoint,
   PipelineSyncSummaryResponse,
@@ -85,6 +88,7 @@ import type {
   PipelineTimelineItem,
   PipelineTimelineResponse,
   PolicyColumnRule,
+  TableMode,
   TableSyncStatus,
   PolicyDefinition,
   PolicyEnvironment,
@@ -7110,10 +7114,17 @@ export const handlers: HttpHandler[] = [
     const catalogTables = catalog?.tables ?? [];
     const tableRules = new Map<
       string,
-      Map<
-        string,
-        { action: ColumnAction; classification: ClassificationLabel | null; comment: string | null }
-      >
+      {
+        mode: TableMode;
+        columns: Map<
+          string,
+          {
+            action: ColumnAction;
+            classification: ClassificationLabel | null;
+            comment: string | null;
+          }
+        >;
+      }
     >();
     for (const t of resolvedDefinition.tables) {
       const colMap = new Map<
@@ -7127,7 +7138,10 @@ export const handlers: HttpHandler[] = [
           comment: c.comment?.trim() || null,
         });
       }
-      tableRules.set(`${t.schema_name}.${t.table_name}`, colMap);
+      tableRules.set(`${t.schema_name}.${t.table_name}`, {
+        mode: t.mode ?? 'de_identify',
+        columns: colMap,
+      });
     }
 
     const bestSuggestionByCol = new Map<string, (typeof state.suggestions)[number]>();
@@ -7196,6 +7210,7 @@ export const handlers: HttpHandler[] = [
       const tableRef = `${tbl.schema_name}.${tbl.table_name}`;
       const activeTable = tableRules.get(tableRef);
       const included = activeTable !== undefined;
+      const emitsSourceRows = (activeTable?.mode ?? 'de_identify') === 'de_identify';
       let tblTotal = 0;
       let tblAtRisk = 0;
       let tblProtected = 0;
@@ -7206,7 +7221,7 @@ export const handlers: HttpHandler[] = [
         tblTotal += 1;
         totalColumns += 1;
         const bestSug = bestSuggestionByCol.get(col.id);
-        const activeRule = activeTable?.get(col.name);
+        const activeRule = activeTable?.columns.get(col.name);
         const currentAction = activeRule?.action ?? null;
         const policyComment = activeRule?.comment?.trim() || null;
         const approvedLabel = (col.classification_label ?? null) as ClassificationLabel | null;
@@ -7267,7 +7282,7 @@ export const handlers: HttpHandler[] = [
           continue;
         }
 
-        if (currentAction === null || currentAction === 'keep') {
+        if (emitsSourceRows && (currentAction === null || currentAction === 'keep')) {
           tblAtRisk += 1;
           atRiskColumns += 1;
           atRiskNames.push(col.name);
@@ -8851,14 +8866,33 @@ export const handlers: HttpHandler[] = [
         });
         continue;
       }
-      if (!pipe.schedule_cron) {
+      const entries: PipelineScheduleEntry[] =
+        pipe.schedules && pipe.schedules.length > 0
+          ? pipe.schedules
+          : pipe.schedule_cron
+            ? [
+                {
+                  id: nextMockId(MOCK_ID_KIND.pipeline),
+                  label: null,
+                  cron: pipe.schedule_cron,
+                  timezone: pipe.schedule_timezone ?? null,
+                  enabled: pipe.schedule_enabled,
+                  next_run_at: pipe.next_run_at ?? null,
+                  last_scheduled_at: pipe.last_scheduled_at ?? null,
+                },
+              ]
+            : [];
+      if (entries.length === 0) {
         skipped.push({
           pipeline_id: pipelineId,
           reason: 'manual-only pipeline has no cron schedule',
         });
         continue;
       }
-      if (pipe.schedule_enabled === body.schedule_enabled) {
+      const alreadyInTargetState = body.schedule_enabled
+        ? entries.every((entry) => entry.enabled)
+        : entries.every((entry) => !entry.enabled);
+      if (alreadyInTargetState) {
         skipped.push({
           pipeline_id: pipelineId,
           reason: body.schedule_enabled
@@ -8877,27 +8911,49 @@ export const handlers: HttpHandler[] = [
           });
           continue;
         }
-        const validated = validateCronExpression(
-          pipe.schedule_cron,
-          new Date(),
-          pipe.schedule_timezone,
-        );
-        if (!validated.valid) {
+        const nextEntries: PipelineScheduleEntry[] = [];
+        let cronErr: string | null = null;
+        for (const entry of entries) {
+          const validated = validateCronExpression(entry.cron, new Date(), entry.timezone ?? null);
+          if (!validated.valid) {
+            cronErr = validated.error;
+            break;
+          }
+          nextEntries.push({
+            ...entry,
+            enabled: true,
+            next_run_at: validated.nextRunIso,
+          });
+        }
+        if (cronErr) {
           errors.push({
             pipeline_id: pipelineId,
             code: 'bad_request',
-            message: validated.error,
+            message: cronErr,
           });
           continue;
         }
+        pipe.schedules = nextEntries;
+        const earliest = [...nextEntries]
+          .filter((e) => e.enabled)
+          .sort((a, b) => (a.next_run_at ?? '').localeCompare(b.next_run_at ?? ''))[0];
+        pipe.schedule_cron = earliest?.cron ?? null;
+        pipe.schedule_timezone = earliest?.timezone ?? null;
         pipe.schedule_enabled = true;
-        pipe.next_run_at = validated.nextRunIso;
+        pipe.next_run_at = earliest?.next_run_at ?? null;
         pipe.consecutive_failures = 0;
         pipe.first_failure_at = null;
         pipe.failure_warning_sent_at = null;
         pipe.auto_disabled_at = null;
         pipe.auto_disable_reason = null;
       } else {
+        pipe.schedules = entries.map((entry) => ({
+          ...entry,
+          enabled: false,
+          next_run_at: null,
+        }));
+        pipe.schedule_cron = pipe.schedules[0]?.cron ?? null;
+        pipe.schedule_timezone = pipe.schedules[0]?.timezone ?? null;
         pipe.schedule_enabled = false;
         pipe.next_run_at = null;
       }
@@ -8934,6 +8990,278 @@ export const handlers: HttpHandler[] = [
 
     return { updated, skipped, errors };
   }),
+  route('get', '/pipelines/{id}/export', async ({ params, caller }) => {
+    requirePermission(caller, 'catalog:read');
+    const id = params.id ?? '';
+    const pipe = state.pipelines.find((p) => p.id === id);
+    if (!pipe) throw notFound('pipeline', id);
+    const conn = state.connections.find((c) => c.id === pipe.connection_id);
+    const sink = state.sinks.find((s) => s.id === pipe.sink_id);
+    const pol = state.policies.find((p) => p.id === pipe.policy_id);
+    const exported: PipelineExport = {
+      export_version: '1',
+      pipeline: {
+        name: pipe.name,
+        connection_id: pipe.connection_id,
+        sink_id: pipe.sink_id,
+        policy_id: pipe.policy_id,
+        policy_version: pipe.policy_version,
+        target_mode: pipe.target_mode,
+        drift_policy: pipe.drift_policy,
+        pre_run_freshness_check_enabled: pipe.pre_run_freshness_check_enabled,
+        pre_run_freshness_limit_secs: pipe.pre_run_freshness_limit_secs,
+        schedule_cron: pipe.schedule_cron ?? null,
+        schedule_timezone: pipe.schedule_timezone ?? null,
+        schedule_enabled: pipe.schedule_enabled,
+        failure_warning_count: pipe.failure_warning_count ?? null,
+        failure_warning_window_hours: pipe.failure_warning_window_hours,
+        failure_auto_disable_count: pipe.failure_auto_disable_count ?? null,
+        failure_auto_disable_window_hours: pipe.failure_auto_disable_window_hours,
+        post_job_scripts: (pipe.post_job_scripts ?? []).map((s) => ({
+          name: s.name,
+          sql: s.sql,
+          enabled: s.enabled,
+          timeout_secs: s.timeout_secs,
+          on_failure: s.on_failure,
+        })),
+        retry_max_attempts: pipe.retry_max_attempts,
+        retry_initial_delay_secs: pipe.retry_initial_delay_secs,
+        retry_max_delay_secs: pipe.retry_max_delay_secs,
+        retry_backoff_multiplier: pipe.retry_backoff_multiplier,
+        destination_namespace_mode: pipe.destination_namespace_mode,
+        destination_namespace_format: pipe.destination_namespace_format ?? null,
+        destination_table_prefix: pipe.destination_table_prefix ?? null,
+        tag_ids: (pipe.tags ?? []).map((t) => t.id),
+      },
+      references: {
+        connection_name: conn?.name ?? null,
+        sink_name: sink?.name ?? null,
+        policy_name: pol?.name ?? null,
+        tags: (pipe.tags ?? []).map((t) => ({ id: t.id, name: t.name, color: t.color })),
+      },
+    };
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: primaryRoleOf(caller),
+      action: 'pipeline.export',
+      resource_kind: 'pipeline',
+      resource_id: pipe.id,
+      metadata: {
+        export_version: exported.export_version,
+        name: exported.pipeline.name,
+      },
+    });
+    return exported;
+  }),
+  route(
+    'post',
+    '/pipelines/import',
+    async ({ request, caller }) => {
+      requirePermission(caller, 'pipelines:manage');
+      const body = await jsonBody<ImportPipelineRequest>(request);
+      if (!body || typeof body !== 'object' || !body.export || typeof body.export !== 'object') {
+        throw badRequest('pipeline import payload must include an export object');
+      }
+      if (body.export.export_version !== '1') {
+        throw badRequest('export_version: unsupported pipeline export version (expected "1")');
+      }
+      const mode = body.mode ?? 'create';
+      if (mode === 'create' && body.target_pipeline_id) {
+        throw badRequest('target_pipeline_id: must be omitted when mode is `create`');
+      }
+      if (mode === 'update' && !body.target_pipeline_id) {
+        throw badRequest('target_pipeline_id: required when mode is `update`');
+      }
+
+      const cfg = body.export.pipeline;
+      if (!cfg || typeof cfg !== 'object') {
+        throw badRequest('export.pipeline: missing required pipeline configuration');
+      }
+      const overrides = body.overrides ?? {};
+      const nextName = (overrides.name ?? cfg.name ?? '').trim();
+      if (!nextName) {
+        throw validation('name: pipeline name must be non-empty');
+      }
+
+      const existing =
+        mode === 'update'
+          ? state.pipelines.find((p) => p.id === body.target_pipeline_id)
+          : undefined;
+      if (mode === 'update' && !existing) {
+        throw notFound('pipeline', body.target_pipeline_id ?? '');
+      }
+      if (
+        existing &&
+        state.runs.some(
+          (r) =>
+            r.pipeline_id === existing.id &&
+            (r.status === 'planned' ||
+              r.status === 'running' ||
+              r.status === 'committing' ||
+              r.status === 'post_job'),
+        )
+      ) {
+        throw conflict(`pipeline \`${existing.name}\` cannot be updated while a run is active`);
+      }
+      if (state.pipelines.some((p) => p.id !== existing?.id && p.name === nextName)) {
+        throw conflict(`pipeline \`${nextName}\` already exists`);
+      }
+
+      const connectionId = overrides.connection_id ?? cfg.connection_id;
+      const sinkId = overrides.sink_id ?? cfg.sink_id;
+      const policyId = overrides.policy_id ?? cfg.policy_id;
+      const policyVersion = overrides.policy_version ?? cfg.policy_version;
+      const targetMode = cfg.target_mode;
+      const driftPolicy = cfg.drift_policy;
+
+      if (!state.connections.some((c) => c.id === connectionId)) {
+        throw notFound('connection', connectionId);
+      }
+      if (!state.sinks.some((s) => s.id === sinkId)) {
+        throw notFound('sink', sinkId);
+      }
+      const policy = findPolicy(policyId);
+      if (policy.archived_at) {
+        throw conflict(`archived policy \`${policy.name}\` cannot be bound to a pipeline`);
+      }
+      const pv = findVersion(policyId, policyVersion);
+      if (pv.state !== 'approved') {
+        throw validation(
+          `pipeline requires an approved policy version (v${pv.version} is ${pv.state})`,
+        );
+      }
+      if (connectionId !== policy.connection_id) {
+        throw validation(
+          `pipeline connection_id \`${connectionId}\` does not match policy \`${policy.id}\` connection_id \`${policy.connection_id}\``,
+        );
+      }
+      if (sinkId !== policy.sink_id) {
+        throw validation(
+          `pipeline sink_id \`${sinkId}\` does not match policy \`${policy.id}\` sink_id \`${policy.sink_id}\``,
+        );
+      }
+      if (targetMode !== policy.target_mode) {
+        throw validation(
+          `pipeline target_mode \`${targetMode}\` does not match policy \`${policy.id}\` target_mode \`${policy.target_mode}\``,
+        );
+      }
+
+      let rawCron = cfg.schedule_cron?.trim() || null;
+      const rawTz = rawCron ? cfg.schedule_timezone?.trim() || null : null;
+      if (rawTz && !isValidTimeZone(rawTz)) {
+        throw badRequest(`invalid IANA timezone \`${rawTz}\``);
+      }
+      let nextRunAt: string | null = null;
+      const activateSchedule = Boolean(body.activate_schedule);
+      if (rawCron) {
+        const validated = validateCronExpression(rawCron, new Date(), rawTz);
+        if (!validated.valid) throw badRequest(validated.error);
+        rawCron = validated.normalized;
+        if (activateSchedule) {
+          nextRunAt = validated.nextRunIso;
+        }
+      } else if (activateSchedule) {
+        throw badRequest('cannot activate schedule when schedule_cron is not set');
+      }
+
+      const requestedTagIds = overrides.tag_ids ?? cfg.tag_ids ?? [];
+      const resolvedTags = requestedTagIds.map((tagId) => {
+        const tag = state.pipelineTags.find((t) => t.id === tagId);
+        if (!tag) throw notFound('pipeline_tag', tagId);
+        return { ...tag };
+      });
+
+      const nowIso = new Date().toISOString();
+      const postJobScripts = (cfg.post_job_scripts ?? []).map((s) => ({
+        id: s.id ?? crypto.randomUUID(),
+        name: s.name,
+        sql: s.sql,
+        enabled: s.enabled ?? true,
+        timeout_secs: s.timeout_secs ?? 60,
+        on_failure: s.on_failure ?? 'fail_run',
+      }));
+
+      const nextPipe: Pipeline = {
+        id: existing ? existing.id : crypto.randomUUID(),
+        name: nextName,
+        connection_id: connectionId,
+        sink_id: sinkId,
+        policy_id: policyId,
+        policy_version: policyVersion,
+        target_mode: targetMode,
+        drift_policy: driftPolicy,
+        pre_run_freshness_check_enabled: cfg.pre_run_freshness_check_enabled ?? false,
+        pre_run_freshness_limit_secs: cfg.pre_run_freshness_limit_secs ?? 900,
+        pending_freshness_discovery_job_id: null,
+        pending_freshness_scheduled_for: null,
+        pending_freshness_snapshot_at: null,
+        schedule_cron: rawCron,
+        schedule_timezone: rawTz,
+        schedule_enabled: activateSchedule,
+        next_run_at: nextRunAt,
+        last_scheduled_at: existing?.last_scheduled_at ?? null,
+        consecutive_failures: existing?.consecutive_failures ?? 0,
+        first_failure_at: existing?.first_failure_at ?? null,
+        failure_warning_sent_at: existing?.failure_warning_sent_at ?? null,
+        auto_disabled_at:
+          activateSchedule || !rawCron ? null : (existing?.auto_disabled_at ?? null),
+        auto_disable_reason:
+          activateSchedule || !rawCron ? null : (existing?.auto_disable_reason ?? null),
+        failure_warning_count:
+          cfg.failure_warning_count === undefined ? 2 : cfg.failure_warning_count,
+        failure_warning_window_hours: cfg.failure_warning_window_hours ?? 96,
+        failure_auto_disable_count:
+          cfg.failure_auto_disable_count === undefined ? 5 : cfg.failure_auto_disable_count,
+        failure_auto_disable_window_hours: cfg.failure_auto_disable_window_hours ?? 168,
+        post_job_scripts: postJobScripts,
+        retry_max_attempts: cfg.retry_max_attempts ?? 5,
+        retry_initial_delay_secs: cfg.retry_initial_delay_secs ?? 10,
+        retry_max_delay_secs: cfg.retry_max_delay_secs ?? 300,
+        retry_backoff_multiplier: cfg.retry_backoff_multiplier ?? 2.0,
+        destination_namespace_mode: cfg.destination_namespace_mode ?? 'destination_defined',
+        destination_namespace_format: cfg.destination_namespace_format ?? null,
+        destination_table_prefix: cfg.destination_table_prefix ?? null,
+        tags: resolvedTags,
+        created_by: existing?.created_by ?? caller.id,
+        created_at: existing?.created_at ?? nowIso,
+      };
+
+      if (existing) {
+        const idx = state.pipelines.findIndex((p) => p.id === existing.id);
+        if (idx !== -1) state.pipelines[idx] = nextPipe;
+      } else {
+        state.pipelines.push(nextPipe);
+      }
+
+      await appendMockAuditEntry(state, {
+        actor_id: caller.id,
+        actor_role: primaryRoleOf(caller),
+        action: 'pipeline.import',
+        resource_kind: 'pipeline',
+        resource_id: nextPipe.id,
+        metadata: {
+          mode,
+          export_version: body.export.export_version,
+          name: nextPipe.name,
+          policy_id: nextPipe.policy_id,
+          policy_version: nextPipe.policy_version,
+          schedule_enabled: nextPipe.schedule_enabled,
+        },
+      });
+      emitMockEvent(caller, {
+        kind: mode === 'create' ? 'pipeline_created' : 'pipeline_updated',
+        resourceKind: 'pipeline',
+        resourceId: nextPipe.id,
+        summary:
+          mode === 'create'
+            ? `${caller.username} imported pipeline "${nextPipe.name}"`
+            : `${caller.username} updated pipeline "${nextPipe.name}" via JSON import`,
+        severity: mode === 'create' ? 'success' : 'info',
+      });
+      return nextPipe;
+    },
+    { status: 201 },
+  ),
   route(
     'post',
     '/pipelines/{id}/clone',
@@ -9086,6 +9414,19 @@ export const handlers: HttpHandler[] = [
         schedule_enabled: desiredEnabled,
         next_run_at: nextRunAt,
         last_scheduled_at: null,
+        schedules: nextCron
+          ? [
+              {
+                id: nextMockId(MOCK_ID_KIND.pipeline),
+                label: null,
+                cron: nextCron,
+                timezone: nextTimezone,
+                enabled: desiredEnabled,
+                next_run_at: nextRunAt,
+                last_scheduled_at: null,
+              },
+            ]
+          : [],
         consecutive_failures: 0,
         first_failure_at: null,
         failure_warning_sent_at: null,
@@ -9248,6 +9589,19 @@ export const handlers: HttpHandler[] = [
         schedule_enabled: scheduleEnabled,
         next_run_at: nextRunAt,
         last_scheduled_at: null,
+        schedules: normalizedCron
+          ? [
+              {
+                id: nextMockId(MOCK_ID_KIND.pipeline),
+                label: null,
+                cron: normalizedCron,
+                timezone: normalizedTimezone,
+                enabled: scheduleEnabled,
+                next_run_at: nextRunAt,
+                last_scheduled_at: null,
+              },
+            ]
+          : [],
         consecutive_failures: 0,
         first_failure_at: null,
         failure_warning_sent_at: null,
@@ -9474,6 +9828,21 @@ export const handlers: HttpHandler[] = [
     existing.schedule_timezone = nextScheduleTimezone;
     existing.schedule_enabled = nextScheduleEnabled;
     existing.next_run_at = nextRunAt;
+    if (Object.hasOwn(body, 'schedule_cron') || Object.hasOwn(body, 'schedule_timezone')) {
+      existing.schedules = nextScheduleCron
+        ? [
+            {
+              id: existing.schedules?.[0]?.id ?? nextMockId(MOCK_ID_KIND.pipeline),
+              label: existing.schedules?.[0]?.label ?? null,
+              cron: nextScheduleCron,
+              timezone: nextScheduleTimezone,
+              enabled: nextScheduleEnabled,
+              next_run_at: nextRunAt,
+              last_scheduled_at: existing.schedules?.[0]?.last_scheduled_at ?? null,
+            },
+          ]
+        : [];
+    }
     if (body.post_job_scripts !== undefined) {
       existing.post_job_scripts = normalizeMockPostJobScripts(body.post_job_scripts);
     }
@@ -9567,59 +9936,161 @@ export const handlers: HttpHandler[] = [
     if (!pipe) throw notFound('pipeline', id);
     const body = await jsonBody<UpdatePipelineScheduleRequest>(request);
 
-    let nextTimezone = pipe.schedule_timezone ?? null;
-    if (Object.hasOwn(body, 'schedule_timezone')) {
-      const rawTz = body.schedule_timezone;
-      if (rawTz === null || rawTz === undefined || rawTz.trim() === '') {
-        nextTimezone = null;
-      } else {
-        const trimmedTz = rawTz.trim();
-        if (!isValidTimeZone(trimmedTz)) {
-          throw badRequest(`invalid IANA timezone \`${trimmedTz}\``);
-        }
-        nextTimezone = trimmedTz;
-      }
-    }
+    let nextSchedules: PipelineScheduleEntry[];
+    let nextCron: string | null;
+    let nextTimezone: string | null;
+    let nextEnabled: boolean;
+    let nextRunAt: string | null;
 
-    let nextCron = pipe.schedule_cron;
-    let cronProvided = false;
-    if (Object.hasOwn(body, 'schedule_cron')) {
-      cronProvided = true;
-      const raw = body.schedule_cron;
-      if (raw === null || raw === undefined || raw.trim() === '') {
-        nextCron = null;
-        nextTimezone = null;
-      } else {
-        const validated = validateCronExpression(raw, new Date(), nextTimezone);
+    if (Array.isArray(body.schedules)) {
+      if (body.schedules.length > 10) {
+        throw validation('pipelines support at most 10 schedule configurations');
+      }
+      const existingById = new Map((pipe.schedules ?? []).map((entry) => [entry.id, entry]));
+      const seenPairs = new Set<string>();
+      const resolved: PipelineScheduleEntry[] = [];
+      for (const input of body.schedules) {
+        const rawTz = input.timezone;
+        let entryTz: string | null = null;
+        if (rawTz !== null && rawTz !== undefined && rawTz.trim() !== '') {
+          const trimmedTz = rawTz.trim();
+          if (!isValidTimeZone(trimmedTz)) {
+            throw badRequest(`invalid IANA timezone \`${trimmedTz}\``);
+          }
+          entryTz = trimmedTz;
+        }
+        const validated = validateCronExpression(input.cron ?? '', new Date(), entryTz);
         if (!validated.valid) {
           throw badRequest(validated.error);
         }
-        nextCron = validated.normalized;
+        const pairKey = `${validated.normalized}|${entryTz ?? 'UTC'}`;
+        if (seenPairs.has(pairKey)) {
+          throw validation(
+            `duplicate schedule configuration for \`${validated.normalized}\` (${entryTz ?? 'UTC'})`,
+          );
+        }
+        seenPairs.add(pairKey);
+        const trimmedLabel = input.label?.trim() ? input.label.trim() : null;
+        const prev = input.id ? existingById.get(input.id) : undefined;
+        resolved.push({
+          id: prev?.id ?? input.id ?? nextMockId(MOCK_ID_KIND.pipeline),
+          label: trimmedLabel,
+          cron: validated.normalized,
+          timezone: entryTz,
+          enabled: Boolean(input.enabled),
+          next_run_at: input.enabled ? validated.nextRunIso : null,
+          last_scheduled_at: prev?.last_scheduled_at ?? null,
+        });
       }
-    }
-
-    let nextEnabled: boolean;
-    if (nextCron === null) {
-      if (body.schedule_enabled === true) {
-        throw badRequest('cannot enable schedule without a valid cron expression');
+      nextSchedules = resolved;
+      const enabledEntries = resolved
+        .filter((e) => e.enabled)
+        .sort((a, b) => (a.next_run_at ?? '').localeCompare(b.next_run_at ?? ''));
+      const primary = enabledEntries[0] ?? resolved[0] ?? null;
+      nextCron = primary?.cron ?? null;
+      nextTimezone = primary?.timezone ?? null;
+      nextEnabled = enabledEntries.length > 0;
+      nextRunAt = enabledEntries[0]?.next_run_at ?? null;
+    } else if (
+      !Object.hasOwn(body, 'schedule_cron') &&
+      !Object.hasOwn(body, 'schedule_timezone') &&
+      typeof body.schedule_enabled === 'boolean' &&
+      (pipe.schedules?.length ?? 0) > 1
+    ) {
+      const targetEnabled = body.schedule_enabled;
+      const resolved: PipelineScheduleEntry[] = [];
+      for (const entry of pipe.schedules ?? []) {
+        let entryNext: string | null = null;
+        if (targetEnabled) {
+          const validated = validateCronExpression(entry.cron, new Date(), entry.timezone ?? null);
+          if (!validated.valid) {
+            throw badRequest(validated.error);
+          }
+          entryNext = validated.nextRunIso;
+        }
+        resolved.push({
+          ...entry,
+          enabled: targetEnabled,
+          next_run_at: entryNext,
+        });
       }
-      nextEnabled = false;
-      nextTimezone = null;
-    } else if (typeof body.schedule_enabled === 'boolean') {
-      nextEnabled = body.schedule_enabled;
-    } else if (cronProvided) {
-      nextEnabled = pipe.schedule_cron === null ? true : pipe.schedule_enabled;
+      nextSchedules = resolved;
+      const enabledEntries = resolved
+        .filter((e) => e.enabled)
+        .sort((a, b) => (a.next_run_at ?? '').localeCompare(b.next_run_at ?? ''));
+      const primary = enabledEntries[0] ?? resolved[0] ?? null;
+      nextCron = primary?.cron ?? null;
+      nextTimezone = primary?.timezone ?? null;
+      nextEnabled = enabledEntries.length > 0;
+      nextRunAt = enabledEntries[0]?.next_run_at ?? null;
     } else {
-      nextEnabled = pipe.schedule_enabled;
-    }
-
-    let nextRunAt: string | null = null;
-    if (nextCron && nextEnabled) {
-      const validated = validateCronExpression(nextCron, new Date(), nextTimezone);
-      if (!validated.valid) {
-        throw badRequest(validated.error);
+      nextTimezone = pipe.schedule_timezone ?? null;
+      if (Object.hasOwn(body, 'schedule_timezone')) {
+        const rawTz = body.schedule_timezone;
+        if (rawTz === null || rawTz === undefined || rawTz.trim() === '') {
+          nextTimezone = null;
+        } else {
+          const trimmedTz = rawTz.trim();
+          if (!isValidTimeZone(trimmedTz)) {
+            throw badRequest(`invalid IANA timezone \`${trimmedTz}\``);
+          }
+          nextTimezone = trimmedTz;
+        }
       }
-      nextRunAt = validated.nextRunIso;
+
+      nextCron = pipe.schedule_cron ?? null;
+      let cronProvided = false;
+      if (Object.hasOwn(body, 'schedule_cron')) {
+        cronProvided = true;
+        const raw = body.schedule_cron;
+        if (raw === null || raw === undefined || raw.trim() === '') {
+          nextCron = null;
+          nextTimezone = null;
+        } else {
+          const validated = validateCronExpression(raw, new Date(), nextTimezone);
+          if (!validated.valid) {
+            throw badRequest(validated.error);
+          }
+          nextCron = validated.normalized;
+        }
+      }
+
+      if (nextCron === null) {
+        if (body.schedule_enabled === true) {
+          throw badRequest('cannot enable schedule without a valid cron expression');
+        }
+        nextEnabled = false;
+        nextTimezone = null;
+      } else if (typeof body.schedule_enabled === 'boolean') {
+        nextEnabled = body.schedule_enabled;
+      } else if (cronProvided) {
+        nextEnabled = pipe.schedule_cron === null ? true : pipe.schedule_enabled;
+      } else {
+        nextEnabled = pipe.schedule_enabled;
+      }
+
+      nextRunAt = null;
+      if (nextCron && nextEnabled) {
+        const validated = validateCronExpression(nextCron, new Date(), nextTimezone);
+        if (!validated.valid) {
+          throw badRequest(validated.error);
+        }
+        nextRunAt = validated.nextRunIso;
+      }
+
+      nextSchedules = nextCron
+        ? [
+            {
+              id: pipe.schedules?.[0]?.id ?? nextMockId(MOCK_ID_KIND.pipeline),
+              label: pipe.schedules?.[0]?.label ?? null,
+              cron: nextCron,
+              timezone: nextTimezone,
+              enabled: nextEnabled,
+              next_run_at: nextRunAt,
+              last_scheduled_at: pipe.schedules?.[0]?.last_scheduled_at ?? null,
+            },
+          ]
+        : [];
     }
 
     const nextWarnCount = Object.hasOwn(body, 'failure_warning_count')
@@ -9682,6 +10153,7 @@ export const handlers: HttpHandler[] = [
     const wasEnabled = pipe.schedule_enabled;
     const wasAutoDisabled = Boolean(pipe.auto_disabled_at);
 
+    pipe.schedules = nextSchedules;
     pipe.schedule_cron = nextCron;
     pipe.schedule_timezone = nextTimezone;
     pipe.schedule_enabled = nextEnabled;

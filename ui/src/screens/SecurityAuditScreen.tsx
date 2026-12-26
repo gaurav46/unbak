@@ -283,6 +283,7 @@ export function SecurityAuditScreen({
     requestedTab && availableTabs.some((t) => t.id === requestedTab)
       ? requestedTab
       : availableTabs[0]!.id;
+  const isAuditTabActive = activeTab === 'audit';
   const restrictedRequestedTab: Exclude<SecurityTab, 'system'> | null =
     !hasSecurityPermissions && routeTab !== null && routeTab !== 'system' ? routeTab : null;
 
@@ -301,8 +302,8 @@ export function SecurityAuditScreen({
 
   const pqcKeysQuery = usePqcKeys({ enabled: canViewPqcPosture });
   const rotateKeys = useRotatePqcKeys();
-  const rolesQuery = useRoles(canReadRoles);
-  const usersQuery = useUsers(canReadUsers);
+  const rolesQuery = useRoles(isAuditTabActive && canReadRoles);
+  const usersQuery = useUsers(isAuditTabActive && canReadUsers);
   const [auditOffset, setAuditOffset] = useState(0);
   const [sortOrder, setSortOrder] = useState<AuditSortOrder>('desc');
   const [startDate, setStartDate] = useState('');
@@ -377,12 +378,15 @@ export function SecurityAuditScreen({
     trimmedResourceIdFilter,
   );
 
-  const auditQuery = useAuditLog(canReadAudit && !dateRangeInvalid && !actorIdInvalid, {
-    limit: AUDIT_PAGE_SIZE,
-    offset: auditOffset,
-    order: sortOrder,
-    ...queryFilters,
-  });
+  const auditQuery = useAuditLog(
+    isAuditTabActive && canReadAudit && !dateRangeInvalid && !actorIdInvalid,
+    {
+      limit: AUDIT_PAGE_SIZE,
+      offset: auditOffset,
+      order: sortOrder,
+      ...queryFilters,
+    },
+  );
   const exportAudit = useExportAuditLog();
   const serverVerify = useVerifyAuditLog();
 

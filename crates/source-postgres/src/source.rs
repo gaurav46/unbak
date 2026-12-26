@@ -115,7 +115,7 @@ pub struct KeyBounds {
     pub max: i64,
 }
 
-/// Structured request handed to [`PostgresBackend::copy_to_stdout`].
+/// Structured request handed to [`PostgresBackend::copy_to_stdout_stream`].
 ///
 /// Live PostgreSQL driver implementations execute `query.sql()` directly over the Postgres wire
 /// protocol (`COPY ... TO STDOUT (FORMAT binary)`). Offline/mock backends may also inspect
@@ -157,28 +157,15 @@ pub trait PostgresBackend: Send + Sync {
     ) -> PgResult<Option<KeyBounds>>;
 
     /// Execute `request.query.sql()` (`COPY (SELECT ...) TO STDOUT (FORMAT binary)`) and return
-    /// the raw `PGCOPY` binary stream bytes.
-    async fn copy_to_stdout(&self, ctx: &Ctx, request: CopyRequest) -> PgResult<Vec<u8>>;
-
-    /// Execute `request.query.sql()` (`COPY (SELECT ...) TO STDOUT (FORMAT binary)`) and return
     /// a bounded chunk stream of raw `PGCOPY` binary wire bytes.
     ///
-    /// Live driver implementations should override this method to yield wire chunks directly as
-    /// they arrive from PostgreSQL without buffering the full partition. The default
-    /// implementation delegates to [`Self::copy_to_stdout`] and chunks the resulting buffer into
-    /// [`DEFAULT_COPY_CHUNK_BYTES`] slices.
+    /// Live driver implementations yield wire chunks directly as they arrive from PostgreSQL
+    /// without buffering the full partition.
     async fn copy_to_stdout_stream(
         &self,
         ctx: &Ctx,
         request: CopyRequest,
-    ) -> PgResult<PgCopyByteStream> {
-        let wire = self.copy_to_stdout(ctx, request).await?;
-        Ok(chunk_vec_stream(
-            wire,
-            DEFAULT_COPY_CHUNK_BYTES,
-            ctx.cancel().clone(),
-        ))
-    }
+    ) -> PgResult<PgCopyByteStream>;
 }
 
 /// Immutable cached [`Catalog`] snapshot paired with an `O(log T)` [`TableId`] lookup index,
@@ -1093,15 +1080,6 @@ fn channel_batch_stream(
     Box::pin(s)
 }
 
-fn chunk_vec_stream(
-    bytes: Vec<u8>,
-    chunk_bytes: usize,
-    cancel: CancellationToken,
-) -> PgCopyByteStream {
-    let arc: Arc<[u8]> = Arc::from(bytes);
-    chunk_arc_stream(arc, chunk_bytes, cancel)
-}
-
 fn chunk_arc_stream(
     bytes: Arc<[u8]>,
     chunk_bytes: usize,
@@ -1295,15 +1273,6 @@ impl PostgresBackend for InMemoryPostgresBackend {
             (Some(min), Some(max)) => Some(KeyBounds { min, max }),
             _ => None,
         })
-    }
-
-    async fn copy_to_stdout(&self, ctx: &Ctx, request: CopyRequest) -> PgResult<Vec<u8>> {
-        let mut stream = self.copy_to_stdout_stream(ctx, request).await?;
-        let mut out = Vec::new();
-        while let Some(chunk) = stream.next().await {
-            out.extend_from_slice(&chunk?);
-        }
-        Ok(out)
     }
 
     async fn copy_to_stdout_stream(
@@ -1942,10 +1911,6 @@ mod tests {
             Ok(None)
         }
 
-        async fn copy_to_stdout(&self, _ctx: &Ctx, _request: CopyRequest) -> PgResult<Vec<u8>> {
-            Ok(self.chunks.concat())
-        }
-
         async fn copy_to_stdout_stream(
             &self,
             _ctx: &Ctx,
@@ -2240,7 +2205,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn backend_key_bounds_and_copy_to_stdout_validate_tables_columns_and_cancel() {
+    async fn backend_key_bounds_and_copy_to_stdout_stream_validate_tables_columns_and_cancel() {
         let (meta, batch) = sample_table_and_batch();
         let mut backend = InMemoryPostgresBackend::new();
         backend
@@ -2255,7 +2220,7 @@ mod tests {
             cancel,
         );
 
-        // Backend key_bounds & copy_to_stdout error branches directly.
+        // Backend key_bounds & copy_to_stdout_stream error branches directly.
         assert!(matches!(
             backend
                 .key_bounds(&ctx, &TableId::new("public", "nope"), "id")
@@ -2291,19 +2256,19 @@ mod tests {
         };
         assert!(matches!(
             backend
-                .copy_to_stdout(&cancel_ctx, mk_req(meta.id.clone(), "id"))
+                .copy_to_stdout_stream(&cancel_ctx, mk_req(meta.id.clone(), "id"))
                 .await,
             Err(PgSourceError::Core(CoreError::Cancelled))
         ));
         assert!(matches!(
             backend
-                .copy_to_stdout(&ctx, mk_req(TableId::new("public", "nope"), "id"))
+                .copy_to_stdout_stream(&ctx, mk_req(TableId::new("public", "nope"), "id"))
                 .await,
             Err(PgSourceError::UnknownTable { .. })
         ));
         assert!(matches!(
             backend
-                .copy_to_stdout(&ctx, mk_req(meta.id.clone(), "missing"))
+                .copy_to_stdout_stream(&ctx, mk_req(meta.id.clone(), "missing"))
                 .await,
             Err(PgSourceError::Core(CoreError::UnknownColumn { .. }))
         ));

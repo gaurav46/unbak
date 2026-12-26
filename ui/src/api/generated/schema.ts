@@ -1005,6 +1005,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/pipelines/import": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Import a versioned pipeline JSON bundle (v1) to create a new pipeline or update an existing pipeline; schedules stay paused unless activate_schedule is true (pipelines:manage) */
+        post: operations["importPipeline"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/pipelines/{id}": {
         parameters: {
             query?: never;
@@ -1068,6 +1085,23 @@ export interface paths {
         put?: never;
         /** Compute deterministic read plan and cost estimates (pipelines:dry_run) */
         post: operations["dryRunPipeline"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/pipelines/{id}/export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Export a pipeline's portable configuration as a versioned v1 JSON bundle with human-readable reference names (catalog:read) */
+        get: operations["exportPipeline"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -3113,6 +3147,25 @@ export interface components {
             lease_ttl_secs?: number | null;
             worker_id: string;
         };
+        ImportPipelineOverrides: {
+            /** Format: uuid */
+            connection_id?: string | null;
+            name?: string | null;
+            /** Format: uuid */
+            policy_id?: string | null;
+            policy_version?: number | null;
+            /** Format: uuid */
+            sink_id?: string | null;
+            tag_ids?: string[] | null;
+        };
+        ImportPipelineRequest: {
+            activate_schedule?: boolean;
+            export: components["schemas"]["PipelineExport"];
+            mode?: components["schemas"]["PipelineImportMode"];
+            overrides?: components["schemas"]["ImportPipelineOverrides"] | null;
+            /** Format: uuid */
+            target_pipeline_id?: string | null;
+        };
         ImportTransformPresetItemResult: {
             error?: string | null;
             final_name?: string | null;
@@ -3405,10 +3458,81 @@ export interface components {
             schedule_cron?: string | null;
             schedule_enabled: boolean;
             schedule_timezone?: string | null;
+            schedules?: components["schemas"]["PipelineScheduleEntry"][];
             /** Format: uuid */
             sink_id: string;
             tags: components["schemas"]["PipelineTag"][];
             target_mode: components["schemas"]["TargetMode"];
+        };
+        PipelineExport: {
+            /** @enum {string} */
+            export_version: "1";
+            pipeline: components["schemas"]["PipelineExportConfig"];
+            references?: components["schemas"]["PipelineExportReferences"];
+        };
+        PipelineExportConfig: {
+            /** Format: uuid */
+            connection_id: string;
+            destination_namespace_format?: string | null;
+            destination_namespace_mode?: components["schemas"]["DestinationNamespaceMode"];
+            destination_table_prefix?: string | null;
+            drift_policy: components["schemas"]["DriftPolicy"];
+            failure_auto_disable_count?: number | null;
+            failure_auto_disable_window_hours?: number;
+            failure_warning_count?: number | null;
+            failure_warning_window_hours?: number;
+            name: string;
+            /** Format: uuid */
+            policy_id: string;
+            policy_version: number;
+            post_job_scripts?: components["schemas"]["PostJobScriptInput"][];
+            pre_run_freshness_check_enabled?: boolean;
+            pre_run_freshness_limit_secs?: number;
+            retry_backoff_multiplier?: number;
+            retry_initial_delay_secs?: number;
+            retry_max_attempts?: number;
+            retry_max_delay_secs?: number;
+            schedule_cron?: string | null;
+            schedule_enabled?: boolean;
+            schedule_timezone?: string | null;
+            /** Format: uuid */
+            sink_id: string;
+            tag_ids?: string[];
+            target_mode: components["schemas"]["TargetMode"];
+        };
+        PipelineExportReferences: {
+            connection_name?: string | null;
+            policy_name?: string | null;
+            sink_name?: string | null;
+            tags?: components["schemas"]["PipelineExportTagRef"][];
+        };
+        PipelineExportTagRef: {
+            color: components["schemas"]["PipelineTagColor"];
+            /** Format: uuid */
+            id: string;
+            name: string;
+        };
+        /** @enum {string} */
+        PipelineImportMode: "create" | "update";
+        PipelineScheduleEntry: {
+            cron: string;
+            enabled: boolean;
+            /** Format: uuid */
+            id: string;
+            label?: string | null;
+            /** Format: date-time */
+            last_scheduled_at?: string | null;
+            /** Format: date-time */
+            next_run_at?: string | null;
+            timezone?: string | null;
+        };
+        PipelineScheduleEntryInput: {
+            cron: string;
+            enabled?: boolean;
+            /** Format: uuid */
+            id?: string | null;
+            label?: string | null;
+            timezone?: string | null;
         };
         /** @enum {string} */
         PipelineScheduleStatus: "active" | "paused" | "manual";
@@ -4629,6 +4753,7 @@ export interface components {
             schedule_cron?: string | null;
             schedule_enabled?: boolean;
             schedule_timezone?: string | null;
+            schedules?: components["schemas"]["PipelineScheduleEntryInput"][];
         };
         UpdatePipelineTagRequest: {
             color?: components["schemas"]["PipelineTagColor"];
@@ -10405,6 +10530,100 @@ export interface operations {
             };
         };
     };
+    importPipeline: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ImportPipelineRequest"];
+            };
+        };
+        responses: {
+            /** @description Existing pipeline updated via JSON import */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Pipeline"];
+                };
+            };
+            /** @description Success */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Pipeline"];
+                };
+            };
+            /** @description Unsupported export_version, unknown schema fields, invalid mode/target_pipeline_id, or invalid cron schedule */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Unapproved policy version, invalid failure thresholds, invalid retry settings, or invalid post-job SQL */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
     deletePipeline: {
         parameters: {
             query?: never;
@@ -10745,6 +10964,81 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["DryRunResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    exportPipeline: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource UUID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PipelineExport"];
                 };
             };
             /** @description Unauthorized */

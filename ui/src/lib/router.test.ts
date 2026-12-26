@@ -4,6 +4,7 @@ import {
   buildAbsoluteRouteUrl,
   isModifiedClick,
   isScreenId,
+  parsePublicAuthRoute,
   parseRoute,
   resolveInitialRoute,
   routeFromRealtimeEvent,
@@ -540,5 +541,48 @@ describe('router', () => {
       });
       expect(serializeRoute({ screen: 'policies', params: { policyId: bad } })).toBe('/policies');
     }
+  });
+
+  it('parses public invite and password-reset routes and ignores workspace paths', () => {
+    expect(parsePublicAuthRoute('/invite/unbak_inv_abc')).toEqual({
+      kind: 'invite',
+      token: 'unbak_inv_abc',
+    });
+    expect(parsePublicAuthRoute('/invite/unbak_inv_abc/')).toEqual({
+      kind: 'invite',
+      token: 'unbak_inv_abc',
+    });
+    expect(parsePublicAuthRoute('/invite/token%20with%20space')).toEqual({
+      kind: 'invite',
+      token: 'token with space',
+    });
+    expect(parsePublicAuthRoute('/invite/%E0%A4%A')).toEqual({
+      kind: 'invite',
+      token: '%E0%A4%A',
+    });
+
+    expect(parsePublicAuthRoute('/reset-password/unbak_rst_xyz')).toEqual({
+      kind: 'password-reset',
+      token: 'unbak_rst_xyz',
+    });
+    expect(parsePublicAuthRoute('/reset-password/unbak_rst_xyz/')).toEqual({
+      kind: 'password-reset',
+      token: 'unbak_rst_xyz',
+    });
+    expect(parsePublicAuthRoute('/reset-password/token%2B1')).toEqual({
+      kind: 'password-reset',
+      token: 'token+1',
+    });
+    expect(parsePublicAuthRoute('/reset-password/%E0%A4%A')).toEqual({
+      kind: 'password-reset',
+      token: '%E0%A4%A',
+    });
+
+    expect(parsePublicAuthRoute('/')).toBeNull();
+    expect(parsePublicAuthRoute('/connections')).toBeNull();
+    expect(parsePublicAuthRoute('/invite/')).toBeNull();
+    expect(parsePublicAuthRoute('/invite/a/b')).toBeNull();
+    expect(parsePublicAuthRoute('/reset-password/')).toBeNull();
+    expect(parsePublicAuthRoute('/reset-password/a/b')).toBeNull();
   });
 });

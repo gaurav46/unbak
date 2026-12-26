@@ -579,7 +579,7 @@ fn build_policy_and_cls(
         subsetting: Some(SubsettingConfig {
             targets: vec![SubsetTarget {
                 target_table: TableId::new("dbo", "customers"),
-                sample_percent: 10,
+                sample_percent: 10.0,
                 root_predicate: None,
             }],
             seed_ref: "deterministic-seed-v1".to_owned(),
@@ -1625,12 +1625,12 @@ async fn related_parent_and_child_targets_retain_union_and_cascade_to_grandchild
             targets: vec![
                 SubsetTarget {
                     target_table: TableId::new("dbo", "customers"),
-                    sample_percent: 10,
+                    sample_percent: 10.0,
                     root_predicate: None,
                 },
                 SubsetTarget {
                     target_table: TableId::new("dbo", "orders"),
-                    sample_percent: 100,
+                    sample_percent: 100.0,
                     root_predicate: Some(RowPredicate::parse("total_cents >= 15000").unwrap()),
                 },
             ],
@@ -1956,4 +1956,126 @@ async fn clear_only_run_truncates_without_source_reads_or_post_job_scripts() {
         assert!(committed.contains_key(&TableId::new("dbo", "orders")));
         assert!(!committed.contains_key(&TableId::new("dbo", "customers")));
     }
+}
+
+#[tokio::test]
+async fn sub_one_percent_sampling_is_accurate_deterministic_and_nested() {
+    use arrow_schema::{DataType, Field, Schema};
+    use unbak_worker::subset::{KeptKeyStore, RootSampleTransform};
+
+    // 1. Direct RootSampleTransform accuracy & monotonic nesting across 10,000 rows:
+    //    0.5% (~50 rows) must be a strict/non-empty subset of 1.0% (~100 rows) and 33.33% (~3,333 rows).
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    let ids: Vec<i64> = (1..=10_000).collect();
+    let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(Int64Array::from(ids))])
+        .expect("build batch");
+
+    let sample_ids = |pct: f64| -> BTreeSet<i64> {
+        let store = Arc::new(
+            KeptKeyStore::new(DEFAULT_KEPT_KEY_MEMORY_BUDGET, std::env::temp_dir())
+                .expect("key store"),
+        );
+        let transform = RootSampleTransform::new(
+            TableId::new("dbo", "customers"),
+            pct,
+            "sub-one-percent-seed".to_owned(),
+            vec!["id".to_owned()],
+            None,
+            vec![],
+            vec![],
+            store,
+        );
+        let out = transform.apply(batch.clone()).expect("apply sample");
+        collect_i64_col(&[out], "id")
+    };
+
+    let kept_half = sample_ids(0.5);
+    let kept_half_repeat = sample_ids(0.5);
+    let kept_one = sample_ids(1.0);
+    let kept_third = sample_ids(33.33);
+
+    assert_eq!(
+        kept_half, kept_half_repeat,
+        "0.5% sampling must be deterministic"
+    );
+    assert!(
+        (20..=90).contains(&kept_half.len()),
+        "expected ~50 rows (0.5% of 10,000), got {}",
+        kept_half.len()
+    );
+    assert!(
+        (60..=150).contains(&kept_one.len()),
+        "expected ~100 rows (1.0% of 10,000), got {}",
+        kept_one.len()
+    );
+    assert!(
+        (3_100..=3_550).contains(&kept_third.len()),
+        "expected ~3,333 rows (33.33% of 10,000), got {}",
+        kept_third.len()
+    );
+    assert!(
+        kept_half.is_subset(&kept_one),
+        "0.5% sample must nest inside 1.0% sample for the same seed"
+    );
+    assert!(
+        kept_one.is_subset(&kept_third),
+        "1.0% sample must nest inside 33.33% sample for the same seed"
+    );
+
+    // 2. Full WorkerRunner E2E at 0.5% preserves FK integrity and nests inside 10.0%.
+    let run_with_pct = |pct: f64| async move {
+        let source = Arc::new(MultiTableSyntheticSource::new(2));
+        let sink = Arc::new(MemoryMultiTableSink::new());
+        let (mut policy, cls) = build_policy_and_cls(LookupTableMode::ReferencedOnly);
+        policy.subsetting.as_mut().unwrap().targets[0].sample_percent = pct;
+        let plan = PolicyCompiler::compile_policy(&policy, &source.catalog, &cls).expect("compile");
+        let kp = NoopKeyProvider;
+        let mut table_transforms: BTreeMap<TableId, Vec<Arc<dyn Transform>>> = BTreeMap::new();
+        for (tid, tplan) in &plan.tables {
+            let deid = DeidTransform::from_plan(tplan.clone(), &kp)
+                .await
+                .expect("deid");
+            table_transforms.insert(tid.clone(), vec![Arc::new(deid)]);
+        }
+        let ctx = Ctx::new(
+            RunId::new("run-sub-one-pct"),
+            Arc::new(ByteBudget::new(16 * 1024 * 1024).unwrap()),
+            CancellationToken::new(),
+        );
+        WorkerRunner::run_policy_plan(
+            &ctx,
+            2,
+            8 * 1024 * 1024,
+            DEFAULT_KEPT_KEY_MEMORY_BUDGET,
+            Arc::clone(&source) as Arc<dyn Source>,
+            Arc::clone(&sink) as Arc<dyn Sink>,
+            &plan,
+            WriteMode::Raw,
+            &table_transforms,
+        )
+        .await
+        .expect("run_policy_plan");
+        sink
+    };
+
+    let sink_half = run_with_pct(0.5).await;
+    let sink_ten = run_with_pct(10.0).await;
+
+    let half_committed = sink_half.committed.lock().unwrap();
+    let ten_committed = sink_ten.committed.lock().unwrap();
+    let half_customers = collect_i64_col(
+        &half_committed[&TableId::new("dbo", "customers")],
+        "customer_id",
+    );
+    let ten_customers = collect_i64_col(
+        &ten_committed[&TableId::new("dbo", "customers")],
+        "customer_id",
+    );
+    let half_order_customers = collect_i64_col(
+        &half_committed[&TableId::new("dbo", "orders")],
+        "customer_id",
+    );
+
+    assert!(half_customers.is_subset(&ten_customers));
+    assert!(half_order_customers.is_subset(&half_customers));
 }

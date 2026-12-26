@@ -74,6 +74,7 @@ import {
   NO_MATCH_FALLBACKS,
   PARSE_ERROR_FALLBACKS,
   sanitizeTransformParamsForAction,
+  seedTransformParamsForAction,
   validateLinkGroupName,
 } from '../lib/transformParams';
 import {
@@ -976,11 +977,12 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
       if (i !== index) return rule;
       const merged: PathRuleParam = { ...rule, ...patch };
       if (patch.action && patch.action !== rule.action) {
-        const sanitizedSub = sanitizeTransformParamsForAction(
+        const seededSub = seedTransformParamsForAction(
           patch.action,
           merged.transform_params,
+          columnContext,
         );
-        merged.transform_params = sanitizedSub ?? undefined;
+        merged.transform_params = seededSub ?? undefined;
       }
       if (!actionSupportsKeyName(merged.action, merged.transform_params)) {
         delete merged.key_name;
@@ -1089,8 +1091,12 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
         if (gIdx !== groupIndex) return grp;
         const merged: RegexCaptureGroupParam = { ...grp, ...patch };
         if (patch.action && patch.action !== grp.action) {
-          const sanitized = sanitizeTransformParamsForAction(patch.action, merged.transform_params);
-          merged.transform_params = sanitized ?? undefined;
+          const seeded = seedTransformParamsForAction(
+            patch.action,
+            merged.transform_params,
+            regexColumnContext,
+          );
+          merged.transform_params = seeded ?? undefined;
         }
         if (!actionSupportsKeyName(merged.action, merged.transform_params)) {
           delete merged.key_name;

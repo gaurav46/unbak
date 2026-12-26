@@ -1479,10 +1479,10 @@ export function getLowerEnvForbiddenActions(
 ): ColumnAction[] {
   if (environment !== 'lower-env' || !label) return [];
   if (label === 'phi.direct' || label === 'free_text_possible_phi') {
-    return ['keep', 'generalize', 'cast'];
+    return ['keep', 'generalize', 'cast', 'categorical', 'noise'];
   }
   if (label === 'secret') {
-    return ['keep', 'redact', 'generalize', 'cast'];
+    return ['keep', 'redact', 'generalize', 'cast', 'categorical', 'noise'];
   }
   return [];
 }
@@ -1500,6 +1500,9 @@ export function validateTransformParams(
     }
     if (action === 'regex_mask') {
       return `${context}: \`regex_mask\` requires at least one regex rule`;
+    }
+    if (action === 'custom_categorical') {
+      return `${context}: \`custom_categorical\` requires \`transform_params.values\` with at least one category value`;
     }
     return null;
   }
@@ -1597,8 +1600,26 @@ export function validateTransformParams(
   if (hasCustomCategorical && action !== 'custom_categorical') {
     return `${context}: custom_categorical parameter (\`values\`) is only valid for action \`custom_categorical\`, not \`${action}\``;
   }
-  if (action === 'custom_categorical' && (!params.values || params.values.length === 0)) {
-    return `${context}: \`custom_categorical\` requires at least one category value`;
+  if (action === 'custom_categorical') {
+    if (!params.values || params.values.length === 0) {
+      return `${context}: \`custom_categorical\` requires at least one category value`;
+    }
+    if (params.values.length > 1024) {
+      return `${context}: \`custom_categorical\` exceeds maximum of 1024 values (got ${params.values.length})`;
+    }
+    for (let i = 0; i < params.values.length; i += 1) {
+      const entry = params.values[i]!;
+      if (!entry.value) {
+        return `${context}: \`custom_categorical\` values[${i}] must be non-empty`;
+      }
+      if (
+        entry.weight !== undefined &&
+        entry.weight !== null &&
+        (!Number.isInteger(entry.weight) || entry.weight < 1)
+      ) {
+        return `${context}: \`custom_categorical\` values[${i}] weight must be >= 1 (got ${entry.weight})`;
+      }
+    }
   }
   if (isSemiStructured) {
     if (!params.path_rules || params.path_rules.length === 0) {
@@ -1858,11 +1879,12 @@ export function validatePolicyDefinition(
     const seenTargets = new Set<string>();
     for (const target of sub.targets) {
       if (
-        !Number.isInteger(target.sample_percent) ||
-        target.sample_percent < 1 ||
+        typeof target.sample_percent !== 'number' ||
+        !Number.isFinite(target.sample_percent) ||
+        target.sample_percent < 0.01 ||
         target.sample_percent > 100
       ) {
-        return `subsetting sample_percent must be between 1 and 100 (got ${target.sample_percent})`;
+        return `subsetting sample_percent must be a finite number between 0.01 and 100 (got ${target.sample_percent})`;
       }
       const targetKey = `${target.target_schema}.${target.target_table}`;
       if (seenTargets.has(targetKey)) {
@@ -2343,6 +2365,7 @@ export function createInitialMockState(): MockState {
       schedule_enabled: false,
       next_run_at: null,
       last_scheduled_at: null,
+      schedules: [],
       consecutive_failures: 0,
       first_failure_at: null,
       failure_warning_sent_at: null,
@@ -2400,6 +2423,17 @@ export function createInitialMockState(): MockState {
       schedule_enabled: true,
       next_run_at: '2026-12-15T02:00:00Z',
       last_scheduled_at: null,
+      schedules: [
+        {
+          id: '00000000-0000-4000-8000-000000009301',
+          label: 'Daily refresh',
+          cron: '0 2 * * *',
+          timezone: null,
+          enabled: true,
+          next_run_at: '2026-12-15T02:00:00Z',
+          last_scheduled_at: null,
+        },
+      ],
       consecutive_failures: 0,
       first_failure_at: null,
       failure_warning_sent_at: null,

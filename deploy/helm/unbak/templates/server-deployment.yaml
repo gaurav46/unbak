@@ -46,6 +46,9 @@ spec:
             {{- range .Values.server.corsOrigins }}
             - {{ printf "--cors-origin=%s" . | quote }}
             {{- end }}
+            {{- if .Values.server.publicUrl }}
+            - {{ printf "--public-url=%s" .Values.server.publicUrl | quote }}
+            {{- end }}
             {{- if .Values.server.bootstrap.admin.existingSecretName }}
             - {{ printf "--bootstrap-admin-user=%s" .Values.server.bootstrap.admin.user | quote }}
             - {{ printf "--bootstrap-admin-password-file=%s" (clean .Values.server.bootstrap.admin.mountPath) | quote }}

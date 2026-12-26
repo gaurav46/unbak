@@ -38,13 +38,17 @@ Partition-aware execution engine and control-plane lease loop for unbak (ADR 001
   preparing the sink with the exact compiled Arrow output schema and committing zero rows. Tables
   configured with `TableMode::PreserveDestination` skip `source.plan`, `source.read`,
   `sink.prepare`, `sink.write`, and `sink.commit` entirely, leaving existing destination rows
-  untouched and emitting a zero-row `TableExecutionReport`.
-- **Post-commit SQL script execution (`post_job.rs`, `subset.rs`):** `execute_post_job_scripts`
+  untouched and emitting a zero-row `TableExecutionReport`. For destination clear-only runs,
+  `WorkerRunner::run_policy_plan_clear_only` invokes `run_policy_plan_inner` with `clear_only = true`
+  and optional `selected_tables` filtering (`None` targets all policy tables; `Some` targets only
+  the requested `TableId` subset), routing every targeted table through `TableMode::Truncate`
+  (`sink.prepare` followed by a zero-row `sink.commit`) and skipping `source.plan`, `source.read`,
+  and `post_job_scripts` unconditionally.
+- **Post-commit SQL script execution (`post_job.rs`):** `execute_post_job_scripts`
   (`post_job.rs`) runs enabled `PostJobScriptSpec` scripts sequentially immediately after
-  `Sink::commit` succeeds, and `WorkerRunner::run_policy_plan_with_post_job_scripts` (`subset.rs`)
-  runs enabled scripts after all wave commits succeed without rolling back committed tables. Both
-  observe `ctx.cancel()` and each script's `timeout`, and sanitize SQL errors via
-  `unbak_core::sanitize_sql_error`. A failing script never rolls back committed sink data:
+  `Sink::commit` succeeds, observing `ctx.cancel()` and each script's `timeout`, and sanitizing SQL
+  errors via `unbak_core::sanitize_sql_error`. A failing script never rolls back committed sink
+  data:
   `PostJobFailurePolicy::FailRun` (`fail_run`) marks the script `failed`, skips remaining scripts,
   and sets `PostJobExecutionSummary::failed = true` while preserving `CommitInfo`, whereas
   `PostJobFailurePolicy::WarnContinue` (`warn_continue`) records a sanitized warning, marks the

@@ -36,6 +36,33 @@ export interface AppRoute {
   params: RouteParams;
 }
 
+export type PublicAuthRoute =
+  { kind: 'invite'; token: string } | { kind: 'password-reset'; token: string } | null;
+
+/**
+ * Parse a public unauthenticated auth pathname (`/invite/:token` or `/reset-password/:token`).
+ * Returns `null` for all workspace and root paths.
+ */
+export function parsePublicAuthRoute(pathname: string): PublicAuthRoute {
+  const inviteMatch = /^\/invite\/([^/]+)\/?$/.exec(pathname);
+  if (inviteMatch?.[1]) {
+    try {
+      return { kind: 'invite', token: decodeURIComponent(inviteMatch[1]) };
+    } catch {
+      return { kind: 'invite', token: inviteMatch[1] };
+    }
+  }
+  const resetMatch = /^\/reset-password\/([^/]+)\/?$/.exec(pathname);
+  if (resetMatch?.[1]) {
+    try {
+      return { kind: 'password-reset', token: decodeURIComponent(resetMatch[1]) };
+    } catch {
+      return { kind: 'password-reset', token: resetMatch[1] };
+    }
+  }
+  return null;
+}
+
 const SCREEN_PATHS: Record<ScreenId, string> = {
   connections: '/connections',
   catalog: '/catalog',

@@ -38,7 +38,7 @@ process, review and the DCO, see [CONTRIBUTING.md](../CONTRIBUTING.md).
 - No `unwrap()`, `expect()` or `panic!` on any path that input can reach in library code. The
   workspace warns on `clippy::unwrap_used`, `expect_used` and `panic`, and CI turns warnings into
   errors. `clippy.toml` allows them in tests. Outside tests, an invariant that is truly impossible
-  may use `expect("why this cannot fail")` with a local `#[allow]`.
+  may use `expect("why this cannot fail")` with a local `#[expect(clippy::expect_used)]`.
 - No unbounded growth: channels are bounded and buffers are reserved from the budget. Every queue gets a documented cap.
 
 ### Configuration and environment
@@ -47,7 +47,7 @@ process, review and the DCO, see [CONTRIBUTING.md](../CONTRIBUTING.md).
   Binaries (`unbak-cli`, `unbak-server`, `unbak-worker`) parse flags with `clap` and pass typed
   configuration down.
 - The one reviewed exception is `unbak-keys` reading the *path* in `UNBAK_KEK_FILE`, marked with
-  `#[allow(clippy::disallowed_methods)]` and a comment. Copy that pattern only with a reviewer's agreement.
+  `#[expect(clippy::disallowed_methods)]` and a comment. Copy that pattern only with a reviewer's agreement.
 - Tests and benches may read `UNBAK_TESTDATA_CACHE` (the synthetic factory cache) and `HOME`.
 - Logging uses `tracing` with `RUST_LOG` (`EnvFilter`), set up only in binaries.
 
@@ -80,8 +80,9 @@ process, review and the DCO, see [CONTRIBUTING.md](../CONTRIBUTING.md).
 
 - `rustfmt` with the repository `rustfmt.toml` (edition 2024, Unix newlines). Run `cargo fmt --all`.
 - Lint levels live in the root `Cargo.toml` `[workspace.lints]` (`unsafe_code = "forbid"`,
-  `missing_docs = "warn"`, `clippy::all` plus `unwrap_used`, `expect_used`, `panic`). Every crate opts
-  in with `[lints] workspace = true`. CI runs clippy with `-D warnings`.
+  `missing_docs = "warn"`, `clippy::all` plus `allow_attributes`, `unwrap_used`, `expect_used`,
+  `panic`). Workspace crates must use `#[expect(...)]` instead of `#[allow(...)]` for local lint
+  suppressions. Every crate opts in with `[lints] workspace = true`. CI runs clippy with `-D warnings`.
 - `#![warn(clippy::pedantic)]` at the top of `lib.rs` in the input-facing and governance crates:
   every `source-*`, `sink-iceberg`, `unbak-deid`, `unbak-policy`, `unbak-classify` and `unbak-keys`.
   New source and governance crates do the same.

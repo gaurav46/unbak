@@ -226,7 +226,7 @@ x-shape[kind="arrow-right"]{clip-path:polygon(0 30%,60% 30%,60% 0,100% 50%,60% 1
 
 </section>
 <section data-notes="Unmasked values are shown only to approvers who explicitly unmask, and every unmask is audited. Business rules live on the server; the UI only reflects them." id="screens">
-<div class="head"><p class="eyebrow">The UI</p><h2>Thirteen authenticated screens, all shipped</h2></div>
+<div class="head"><p class="eyebrow">The UI</p><h2>Eleven authenticated screens, all shipped</h2></div>
 <table class="rise" style="--i:1">
 <tr class="hd"><th style="width:28%">Screen</th><th style="width:72%">What it does</th></tr>
 <tr><td>Connections &amp; Snapshots</td><td>Backup locations, sinks, full and differential chains</td></tr>
@@ -240,10 +240,8 @@ x-shape[kind="arrow-right"]{clip-path:polygon(0 30%,60% 30%,60% 0,100% 50%,60% 1
 <tr><td>Users &amp; Access</td><td>Users, custom roles, 18-permission RBAC matrix and overrides</td></tr>
 <tr><td>Security &amp; Audit</td><td>FIPS 203/204 PQC keys, audit filtering/export, client-side ML-DSA-65 verify, Alert Channels &amp; Webhooks</td></tr>
 <tr><td>Account Settings</td><td>Personal profile, effective permissions, ML-DSA-65 API tokens</td></tr>
-<tr><td>Invite Activation</td><td>Self-service invitation link validation and ML-KEM-768 activation</td></tr>
-<tr><td>Password Reset</td><td>Self-service reset request, token check, ML-KEM-768 confirmation</td></tr>
 </table>
-<p class="note">React, TypeScript and Vite. API types are generated from the server’s OpenAPI, so the UI can be built against mocks in parallel.</p>
+<p class="note">React, TypeScript and Vite, plus 3 public auth screens outside AppShell (LoginScreen, InviteActivationScreen, PasswordResetScreen). API types are generated from the server’s OpenAPI, so the UI can be built against mocks in parallel.</p>
 
 </section>
 <section data-notes="pw = person-weeks. P3 is now committed scope because production sources use PAGE compression and columnstore; its research starts in the second half of P1 against the backup factory. P1 exit also requires zero leaks in the canary scan and identical output from one worker and four." id="phases" class="dark">
