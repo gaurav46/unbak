@@ -1,8 +1,8 @@
 import { useState, type SubmitEvent } from 'react';
 import { AlertTriangle, ArrowLeft, CheckCircle2, KeyRound, Loader2, Shield } from 'lucide-react';
 import { errorMessage } from '../api/client';
-import { useConfirmPasswordReset, useValidatePasswordReset } from '../api/hooks';
 import { usePqcKeys } from '../api/pqcKeys';
+import { useConfirmPasswordReset, useValidatePasswordReset } from '../api/publicAuthHooks';
 import {
   ActionButton,
   FormErrorSummary,
