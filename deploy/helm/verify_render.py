@@ -19,6 +19,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 from clap_flags import extract_clap_long_flags  # noqa: E402
+
 CHART_DIR = REPO_ROOT / "deploy" / "helm" / "unbak"
 SERVER_MAIN_RS = REPO_ROOT / "crates" / "unbak-server" / "src" / "main.rs"
 WORKER_MAIN_RS = REPO_ROOT / "crates" / "unbak-worker" / "src" / "main.rs"
