@@ -2143,3 +2143,348 @@ async fn preview_enforces_fail_closed_masking_across_discovery_review_and_previe
         );
     }
 }
+
+#[tokio::test]
+async fn lower_env_forbids_noise_across_column_row_and_mask_rules() {
+    let h = setup_harness().await;
+
+    let (pol_status, pol_list) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/policies",
+        Some(&h.steward_tok),
+        None,
+    )
+    .await;
+    assert_eq!(pol_status, StatusCode::OK, "list policies: {pol_list}");
+    let pol_body = pol_list
+        .as_array()
+        .expect("policies array")
+        .iter()
+        .find(|p| p["id"] == json!(h.policy_id))
+        .expect("lower-env policy in list");
+    let conn_id: Uuid = serde_json::from_value(pol_body["connection_id"].clone()).expect("conn_id");
+    let sink_id: Uuid = serde_json::from_value(pol_body["sink_id"].clone()).expect("sink_id");
+
+    let (prod_status, prod_body) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/policies",
+        Some(&h.steward_tok),
+        Some(json!({
+            "name": "Prod-Analytics Noise Policy",
+            "description": "Synthetic prod-analytics noise policy",
+            "connection_id": conn_id,
+            "sink_id": sink_id,
+            "environment": "prod-analytics",
+            "target_mode": "raw"
+        })),
+    )
+    .await;
+    assert_eq!(
+        prod_status,
+        StatusCode::CREATED,
+        "create prod policy: {prod_body}"
+    );
+    let prod_policy_id: Uuid =
+        serde_json::from_value(prod_body["id"].clone()).expect("prod_policy_id");
+
+    let lower_versions_uri = format!("/api/policies/{}/versions", h.policy_id);
+    let lower_preview_uri = format!("/api/policies/{}/preview", h.policy_id);
+    let prod_versions_uri = format!("/api/policies/{prod_policy_id}/versions");
+
+    // Register a snapshot with Int64 `patient_id` and Utf8 `payload`/`status` on `dbo.patients`
+    // (unclassified in catalog so each test iteration supplies the target classification).
+    let noise_snapshot = h
+        .store
+        .register_snapshot(
+            conn_id,
+            "noise_guardrail.bak".to_owned(),
+            Some("ClinicalDW".to_owned()),
+            Some("00000020:00000030:0001".to_owned()),
+            vec![CatalogTableDto {
+                id: Uuid::new_v4(),
+                schema_name: "dbo".to_owned(),
+                table_name: "patients".to_owned(),
+                primary_key: vec!["patient_id".to_owned()],
+                estimated_rows: Some(100),
+                estimated_bytes: Some(8_192),
+                description: None,
+                columns: vec![
+                    CatalogColumnDto {
+                        id: Uuid::new_v4(),
+                        ordinal: 0,
+                        name: "patient_id".to_owned(),
+                        native_type: "bigint".to_owned(),
+                        logical_type: "int64".to_owned(),
+                        nullable: false,
+                        is_primary_key: true,
+                        unsupported_reason: None,
+                        classification_label: None,
+                        description: None,
+                    },
+                    CatalogColumnDto {
+                        id: Uuid::new_v4(),
+                        ordinal: 1,
+                        name: "payload".to_owned(),
+                        native_type: "nvarchar(max)".to_owned(),
+                        logical_type: "utf8".to_owned(),
+                        nullable: true,
+                        is_primary_key: false,
+                        unsupported_reason: None,
+                        classification_label: None,
+                        description: None,
+                    },
+                    CatalogColumnDto {
+                        id: Uuid::new_v4(),
+                        ordinal: 2,
+                        name: "status".to_owned(),
+                        native_type: "nvarchar(32)".to_owned(),
+                        logical_type: "utf8".to_owned(),
+                        nullable: false,
+                        is_primary_key: false,
+                        unsupported_reason: None,
+                        classification_label: None,
+                        description: None,
+                    },
+                ],
+                foreign_keys: Vec::new(),
+            }],
+        )
+        .await
+        .expect("register noise snapshot");
+
+    let tiny_mult = json!({ "noise_mode": "multiplicative", "scale": 1e-20 });
+    let small_add = json!({ "noise_mode": "additive", "scale": 0.01 });
+
+    // 1. Top-level column rules & conditional row overrides on sensitive labels in lower-env -> 422.
+    for classification in ["phi.direct", "free_text_possible_phi", "secret"] {
+        for noise_params in [&tiny_mult, &small_add] {
+            let top_table_rule = json!({
+                "schema_name": "dbo",
+                "table_name": "patients",
+                "entity_type": null,
+                "entity_key_column": null,
+                "columns": [{
+                    "column": "patient_id",
+                    "classification": classification,
+                    "action": "noise",
+                    "entity_type": null,
+                    "key_name": null,
+                    "transform_params": noise_params
+                }],
+                "rows": []
+            });
+            let (ver_status, ver_body) = send_json(
+                &h.app,
+                Method::POST,
+                &lower_versions_uri,
+                Some(&h.steward_tok),
+                Some(json!({ "definition": { "tables": [top_table_rule.clone()] } })),
+            )
+            .await;
+            assert_eq!(
+                ver_status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "expected 422 for top-level noise on {classification}, got {ver_body}"
+            );
+
+            let (prev_status, prev_body) = send_json(
+                &h.app,
+                Method::POST,
+                &lower_preview_uri,
+                Some(&h.steward_tok),
+                Some(json!({
+                    "snapshot_id": noise_snapshot.id,
+                    "table_rule": top_table_rule
+                })),
+            )
+            .await;
+            assert_eq!(prev_status, StatusCode::OK, "preview: {prev_body}");
+            let resp: PolicyPreviewResponse =
+                serde_json::from_value(prev_body).expect("parse preview resp");
+            assert!(
+                resp.columns[0]
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains("lower-env")),
+                "expected lower-env preview warning for {classification}, got {:?}",
+                resp.columns[0].warnings
+            );
+
+            let row_override_table = json!({
+                "schema_name": "dbo",
+                "table_name": "patients",
+                "entity_type": null,
+                "entity_key_column": null,
+                "columns": [
+                    {
+                        "column": "patient_id",
+                        "classification": classification,
+                        "action": "null",
+                        "entity_type": null,
+                        "key_name": null
+                    },
+                    {
+                        "column": "status",
+                        "classification": "public",
+                        "action": "keep",
+                        "entity_type": null,
+                        "key_name": null
+                    }
+                ],
+                "rows": [{
+                    "predicate": "status = 'VIP'",
+                    "action": "override_columns",
+                    "column_overrides": {
+                        "patient_id": {
+                            "action": "noise",
+                            "transform_params": noise_params
+                        }
+                    }
+                }]
+            });
+            let (ov_status, ov_body) = send_json(
+                &h.app,
+                Method::POST,
+                &lower_versions_uri,
+                Some(&h.steward_tok),
+                Some(json!({ "definition": { "tables": [row_override_table] } })),
+            )
+            .await;
+            assert_eq!(
+                ov_status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "expected 422 for row override noise on {classification}, got {ov_body}"
+            );
+        }
+
+        // 2. json_mask, xml_mask, and regex_mask leaf noise sub-rules in lower-env -> 422 + warning.
+        let mask_cases = [
+            (
+                "json_mask",
+                json!({
+                    "path_rules": [{
+                        "path": "$.patient.id",
+                        "action": "noise",
+                        "transform_params": tiny_mult
+                    }],
+                    "on_parse_error": "null"
+                }),
+            ),
+            (
+                "xml_mask",
+                json!({
+                    "path_rules": [{
+                        "path": "/record/patient/id",
+                        "action": "noise",
+                        "transform_params": tiny_mult
+                    }],
+                    "on_parse_error": "null"
+                }),
+            ),
+            (
+                "regex_mask",
+                json!({
+                    "regex_rules": [{
+                        "pattern": "ID-([0-9]+)",
+                        "groups": [{
+                            "action": "noise",
+                            "transform_params": small_add
+                        }]
+                    }],
+                    "replace_all": true,
+                    "on_no_match": "null"
+                }),
+            ),
+        ];
+
+        for (mask_action, mask_params) in mask_cases {
+            let mask_table_rule = json!({
+                "schema_name": "dbo",
+                "table_name": "patients",
+                "entity_type": null,
+                "entity_key_column": null,
+                "columns": [{
+                    "column": "payload",
+                    "classification": classification,
+                    "action": mask_action,
+                    "entity_type": null,
+                    "key_name": null,
+                    "transform_params": mask_params
+                }],
+                "rows": []
+            });
+            let (ver_status, ver_body) = send_json(
+                &h.app,
+                Method::POST,
+                &lower_versions_uri,
+                Some(&h.steward_tok),
+                Some(json!({ "definition": { "tables": [mask_table_rule.clone()] } })),
+            )
+            .await;
+            assert_eq!(
+                ver_status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "expected 422 for {mask_action}/noise on {classification}, got {ver_body}"
+            );
+
+            let (prev_status, prev_body) = send_json(
+                &h.app,
+                Method::POST,
+                &lower_preview_uri,
+                Some(&h.steward_tok),
+                Some(json!({ "table_rule": mask_table_rule })),
+            )
+            .await;
+            assert_eq!(prev_status, StatusCode::OK, "mask preview: {prev_body}");
+            let resp: PolicyPreviewResponse =
+                serde_json::from_value(prev_body).expect("parse mask preview resp");
+            assert!(
+                resp.columns[0]
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains("lower-env")),
+                "expected lower-env warning for {mask_action}/noise on {classification}, got {:?}",
+                resp.columns[0].warnings
+            );
+        }
+    }
+
+    // 3. Allowed: non-sensitive labels in lower-env and sensitive labels in prod-analytics -> 201.
+    for (uri, classification) in [
+        (&lower_versions_uri, "phi.quasi"),
+        (&lower_versions_uri, "public"),
+        (&prod_versions_uri, "phi.direct"),
+        (&prod_versions_uri, "secret"),
+    ] {
+        let allowed_table = json!({
+            "schema_name": "dbo",
+            "table_name": "patients",
+            "entity_type": null,
+            "entity_key_column": null,
+            "columns": [{
+                "column": "patient_id",
+                "classification": classification,
+                "action": "noise",
+                "entity_type": null,
+                "key_name": null,
+                "transform_params": small_add
+            }],
+            "rows": []
+        });
+        let (ok_status, ok_body) = send_json(
+            &h.app,
+            Method::POST,
+            uri,
+            Some(&h.steward_tok),
+            Some(json!({ "definition": { "tables": [allowed_table] } })),
+        )
+        .await;
+        assert_eq!(
+            ok_status,
+            StatusCode::CREATED,
+            "expected 201 for noise on {classification} at {uri}, got {ok_body}"
+        );
+    }
+}

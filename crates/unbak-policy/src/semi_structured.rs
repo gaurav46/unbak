@@ -66,10 +66,7 @@ pub enum SemiStructuredLeafAction {
     /// Type cast.
     Cast,
     /// Numeric perturbation (`noise`).
-    Noise {
-        /// True when the configured noise scale is non-positive (`<= 0.0`), which acts as a no-op.
-        zero_scale: bool,
-    },
+    Noise,
     /// Fixed constant literal replacement (`constant`).
     Constant,
     /// Nested `json_mask` (always forbidden inside a semi-structured mask).
@@ -99,7 +96,7 @@ impl SemiStructuredLeafAction {
             Self::DateShift => "date_shift",
             Self::Generalize => "generalize",
             Self::Cast => "cast",
-            Self::Noise { .. } => "noise",
+            Self::Noise => "noise",
             Self::Constant => "constant",
             Self::JsonMask => "json_mask",
             Self::XmlMask => "xml_mask",
@@ -136,9 +133,7 @@ impl From<&ColumnRule> for SemiStructuredLeafAction {
             ColumnRule::DateShift { .. } => Self::DateShift,
             ColumnRule::Generalize { .. } => Self::Generalize,
             ColumnRule::Cast(_) => Self::Cast,
-            ColumnRule::Noise { scale, .. } => Self::Noise {
-                zero_scale: scale.get() <= 0.0,
-            },
+            ColumnRule::Noise { .. } => Self::Noise,
             ColumnRule::Constant { .. } => Self::Constant,
             ColumnRule::JsonMask { .. } => Self::JsonMask,
             ColumnRule::XmlMask { .. } => Self::XmlMask,
@@ -442,9 +437,9 @@ pub const fn validate_lower_env_parse_error_fallback(
 
 /// Return `true` when `action` violates the `lower-env` sensitivity guardrail for `label`.
 ///
-/// - `phi.direct` and `free_text_possible_phi` forbid `keep`, `cast`, `generalize`, and `redact`
-///   with `keep_last > MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST`.
-/// - `secret` forbids `keep`, `cast`, `redact`, and `generalize`.
+/// - `phi.direct` and `free_text_possible_phi` forbid `keep`, `cast`, `generalize`, `noise`, and
+///   `redact` with `keep_last > MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST`.
+/// - `secret` forbids `keep`, `cast`, `redact`, `generalize`, and `noise`.
 /// - All other classifications allow every leaf sub-rule action.
 pub(crate) const fn is_lower_env_leaf_action_forbidden(
     label: ClassificationLabel,
@@ -455,7 +450,7 @@ pub(crate) const fn is_lower_env_leaf_action_forbidden(
             SemiStructuredLeafAction::Keep
             | SemiStructuredLeafAction::Cast
             | SemiStructuredLeafAction::Generalize
-            | SemiStructuredLeafAction::Noise { zero_scale: true } => true,
+            | SemiStructuredLeafAction::Noise => true,
             SemiStructuredLeafAction::Redact { keep_last } => {
                 keep_last > MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST
             }
@@ -467,7 +462,7 @@ pub(crate) const fn is_lower_env_leaf_action_forbidden(
                 | SemiStructuredLeafAction::Cast
                 | SemiStructuredLeafAction::Redact { .. }
                 | SemiStructuredLeafAction::Generalize
-                | SemiStructuredLeafAction::Noise { zero_scale: true }
+                | SemiStructuredLeafAction::Noise
         ),
         ClassificationLabel::PhiQuasi
         | ClassificationLabel::Pii
@@ -478,9 +473,9 @@ pub(crate) const fn is_lower_env_leaf_action_forbidden(
 
 /// Validate a single semi-structured leaf sub-rule against `lower-env` sensitivity guardrails.
 ///
-/// - `phi.direct` and `free_text_possible_phi` forbid `keep`, `cast`, `generalize`, and `redact`
-///   with `keep_last > MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST`.
-/// - `secret` forbids `keep`, `cast`, `redact`, and `generalize`.
+/// - `phi.direct` and `free_text_possible_phi` forbid `keep`, `cast`, `generalize`, `noise`, and
+///   `redact` with `keep_last > MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST`.
+/// - `secret` forbids `keep`, `cast`, `redact`, `generalize`, and `noise`.
 /// - All other classifications allow every leaf sub-rule action.
 ///
 /// # Errors
@@ -748,6 +743,7 @@ mod tests {
             for forbidden in [
                 SemiStructuredLeafAction::Generalize,
                 SemiStructuredLeafAction::Cast,
+                SemiStructuredLeafAction::Noise,
             ] {
                 assert_eq!(
                     validate_lower_env_semi_structured_sub_rule(label, 0, forbidden),
@@ -779,6 +775,7 @@ mod tests {
             SemiStructuredLeafAction::Redact { keep_last: 0 },
             safe_redact,
             SemiStructuredLeafAction::Generalize,
+            SemiStructuredLeafAction::Noise,
         ] {
             assert_eq!(
                 validate_lower_env_semi_structured_sub_rule(
@@ -833,6 +830,14 @@ mod tests {
             );
             assert_eq!(
                 validate_lower_env_semi_structured_sub_rule(label, 0, excessive_redact),
+                Ok(())
+            );
+            assert_eq!(
+                validate_lower_env_semi_structured_sub_rule(
+                    label,
+                    0,
+                    SemiStructuredLeafAction::Noise
+                ),
                 Ok(())
             );
         }
