@@ -1165,6 +1165,7 @@ pub const MAX_NOTIFICATION_CHANNELS: usize = 128;
 pub struct NotificationRoutingSnapshot {
     subscription_mask: NotificationSubscriptionMask,
     channels_by_kind: [Vec<NotificationChannel>; RealtimeEventKind::COUNT],
+    enabled_channel_ids: Vec<Uuid>,
 }
 
 impl Default for NotificationRoutingSnapshot {
@@ -1180,6 +1181,7 @@ impl NotificationRoutingSnapshot {
         Self {
             subscription_mask: NotificationSubscriptionMask::EMPTY,
             channels_by_kind: std::array::from_fn(|_| Vec::new()),
+            enabled_channel_ids: Vec::new(),
         }
     }
 
@@ -1190,6 +1192,10 @@ impl NotificationRoutingSnapshot {
         let mut enabled: Vec<&NotificationChannel> =
             channels.into_iter().filter(|c| c.enabled).collect();
         enabled.sort_by_key(|c| (c.created_at, c.id));
+
+        let mut enabled_channel_ids: Vec<Uuid> = enabled.iter().map(|c| c.id).collect();
+        enabled_channel_ids.sort_unstable();
+        enabled_channel_ids.dedup();
 
         let mut subscription_mask = NotificationSubscriptionMask::EMPTY;
         let mut channels_by_kind: [Vec<NotificationChannel>; RealtimeEventKind::COUNT] =
@@ -1208,6 +1214,7 @@ impl NotificationRoutingSnapshot {
         Self {
             subscription_mask,
             channels_by_kind,
+            enabled_channel_ids,
         }
     }
 
@@ -1222,6 +1229,12 @@ impl NotificationRoutingSnapshot {
     #[must_use]
     pub const fn is_subscribed(&self, kind: RealtimeEventKind) -> bool {
         self.subscription_mask.contains(kind)
+    }
+
+    /// Return `true` if `channel_id` is present as an enabled channel in this snapshot.
+    #[must_use]
+    pub fn contains_channel(&self, channel_id: Uuid) -> bool {
+        self.enabled_channel_ids.binary_search(&channel_id).is_ok()
     }
 
     /// Return the pre-sorted slice of enabled channels subscribed to `kind` in `(created_at, id)`
@@ -1257,6 +1270,17 @@ impl NotificationRoutingSubscription {
     #[must_use]
     pub fn current_snapshot(&self) -> Arc<NotificationRoutingSnapshot> {
         Arc::clone(&*self.snapshot_rx.borrow())
+    }
+
+    /// Wait until the store publishes a newer [`NotificationRoutingSnapshot`] and return it.
+    ///
+    /// # Errors
+    /// Returns [`watch::error::RecvError`] if the store's routing sender has been dropped.
+    pub async fn changed(
+        &mut self,
+    ) -> std::result::Result<Arc<NotificationRoutingSnapshot>, watch::error::RecvError> {
+        self.snapshot_rx.changed().await?;
+        Ok(Arc::clone(&*self.snapshot_rx.borrow_and_update()))
     }
 
     /// Return `true` if at least one enabled channel currently subscribes to `kind` via an O(1)
