@@ -1,10 +1,15 @@
-import { screen, waitFor, within } from '@testing-library/react';
+import { act, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { describe, expect, it, vi } from 'vitest';
 import { API_BASE } from '../api/client';
-import type { PolicyPreviewResponse, PolicyPrivacySummaryResponse } from '../api/types';
+import type {
+  PolicyPreviewResponse,
+  PolicyPrivacySummaryResponse,
+  RealtimeEvent,
+} from '../api/types';
 import * as exportLib from '../lib/export';
+import { emitSimulatedRemotePacket } from '../lib/realtime/mockRealtimeBus';
 import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
 
@@ -1035,5 +1040,168 @@ describe('Privacy Hub Summary & Recommended Rules Drawer', () => {
       name: /allow column first_name/i,
     });
     expect(allowFirstNameAfter).not.toBeChecked();
+  });
+
+  it('refetches coverage on remote classification_reviewed, disables stale CSV/JSON exports while syncing, and exports updated counts', async () => {
+    const user = userEvent.setup();
+    const downloadSpy = vi
+      .spyOn(exportLib, 'triggerBlobDownload')
+      .mockImplementation(() => undefined);
+
+    const snapshotId = '00000000-0000-4000-8004-000000000001';
+    let summaryRequests = 0;
+    const summaryGate: { release: (() => void) | null } = { release: null };
+
+    server.use(
+      http.post(`${API_BASE}/policies/:id/privacy-summary`, async ({ params }) => {
+        summaryRequests += 1;
+        const callIndex = summaryRequests;
+        if (callIndex > 1) {
+          await new Promise<void>((resolve) => {
+            summaryGate.release = resolve;
+          });
+        }
+        const atRisk = callIndex === 1 ? 2 : 1;
+        const protectedCols = callIndex === 1 ? 1 : 2;
+        const response: PolicyPrivacySummaryResponse = {
+          policy_id: String(params.id),
+          snapshot_id: snapshotId,
+          environment: 'lower-env',
+          total_columns: 4,
+          at_risk_columns: atRisk,
+          protected_columns: protectedCols,
+          not_sensitive_columns: 1,
+          at_risk_pct: (atRisk / 4) * 100,
+          protected_pct: (protectedCols / 4) * 100,
+          not_sensitive_pct: 25,
+          total_recommendations: atRisk,
+          similar_column_groups: [],
+          tables: [
+            {
+              schema_name: 'dbo',
+              table_name: 'Patients',
+              table_ref: 'dbo.Patients',
+              included: true,
+              total_columns: 4,
+              at_risk_columns: atRisk,
+              protected_columns: protectedCols,
+              not_sensitive_columns: 1,
+              at_risk_column_names: atRisk === 2 ? ['first_name', 'ssn'] : ['ssn'],
+            },
+          ],
+          columns: [
+            {
+              schema_name: 'dbo',
+              table_name: 'Patients',
+              table_ref: 'dbo.Patients',
+              column_name: 'first_name',
+              logical_type: 'utf8',
+              table_included: true,
+              status: callIndex === 1 ? 'at_risk' : 'protected',
+              label: callIndex === 1 ? 'phi.direct' : 'public',
+              label_source: 'approved',
+              current_action: callIndex === 1 ? null : 'keep',
+              recommended_action: callIndex === 1 ? 'fake' : null,
+              detector: 'hipaa-18.name',
+              confidence_score: 0.98,
+            },
+          ],
+          recommendation_groups: [],
+        };
+        return HttpResponse.json(response);
+      }),
+    );
+
+    try {
+      renderAppAs('alex.steward', 'policies');
+      await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+
+      const strip = await screen.findByTestId('privacy-hub-strip');
+      const csvBtn = await within(strip).findByTestId('privacy-hub-export-csv');
+      const jsonBtn = within(strip).getByTestId('privacy-hub-export-json');
+      const syncStatus = within(strip).getByTestId('privacy-hub-sync-status');
+
+      await waitFor(() => {
+        expect(csvBtn).toBeEnabled();
+        expect(jsonBtn).toBeEnabled();
+        expect(strip).toHaveAttribute('aria-busy', 'false');
+      });
+      expect(within(strip).getByTestId('privacy-hub-at-risk-metric')).toHaveTextContent(
+        '2 At-Risk (50%)',
+      );
+      expect(summaryRequests).toBe(1);
+
+      const remoteReviewEvent: RealtimeEvent = {
+        id: '00000000-0000-4000-8fff-privacyhub01',
+        seq: 900,
+        occurred_at: '2026-12-20T12:00:00Z',
+        kind: 'classification_reviewed',
+        screen: 'classifications',
+        actor_id: '00000000-0000-4000-8001-000000000002',
+        actor_username: 'morgan.approver',
+        actor_role: 'approver',
+        resource_kind: 'classification',
+        resource_id: 'cls-remote-privacy-hub-1',
+        parent_id: null,
+        route_context: { snapshot_id: snapshotId },
+        summary: 'morgan.approver reviewed dbo.Patients.first_name',
+        affected_user_ids: null,
+        severity: 'info',
+      };
+
+      act(() => {
+        emitSimulatedRemotePacket({ event: remoteReviewEvent });
+      });
+
+      // Wait for the 200 ms operational coalesce window to flush and trigger the privacy-summary refetch.
+      await waitFor(() => {
+        expect(summaryRequests).toBe(2);
+      });
+
+      // While refetching, Policy Editor enters isSyncingCoverage and blocks stale CSV and JSON exports.
+      expect(strip).toHaveAttribute('aria-busy', 'true');
+      expect(syncStatus).toHaveTextContent('Updating coverage…');
+      expect(csvBtn).toBeDisabled();
+      expect(jsonBtn).toBeDisabled();
+
+      // Release the refetch and verify updated counts render and exports contain post-review data.
+      summaryGate.release?.();
+      await waitFor(() => {
+        expect(csvBtn).toBeEnabled();
+        expect(jsonBtn).toBeEnabled();
+        expect(strip).toHaveAttribute('aria-busy', 'false');
+      });
+      expect(within(strip).getByTestId('privacy-hub-at-risk-metric')).toHaveTextContent(
+        '1 At-Risk (25%)',
+      );
+      expect(within(strip).getByTestId('privacy-hub-protected-metric')).toHaveTextContent(
+        '2 Protected (50%)',
+      );
+
+      await user.click(csvBtn);
+      await user.click(jsonBtn);
+      expect(downloadSpy).toHaveBeenCalledTimes(2);
+
+      const [csvContent] = downloadSpy.mock.calls[0]!;
+      expect(typeof csvContent).toBe('string');
+      if (typeof csvContent !== 'string') throw new Error('Expected string CSV payload');
+      expect(csvContent).toContain('first_name');
+      expect(csvContent).toContain('protected');
+
+      const [jsonContent] = downloadSpy.mock.calls[1]!;
+      expect(typeof jsonContent).toBe('string');
+      if (typeof jsonContent !== 'string') throw new Error('Expected string JSON payload');
+      const parsed = JSON.parse(jsonContent) as {
+        snapshot_id: string | null;
+        at_risk_columns: number;
+        protected_columns: number;
+      };
+      expect(parsed.snapshot_id).toBe(snapshotId);
+      expect(parsed.at_risk_columns).toBe(1);
+      expect(parsed.protected_columns).toBe(2);
+    } finally {
+      summaryGate.release?.();
+      downloadSpy.mockRestore();
+    }
   });
 });

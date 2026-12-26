@@ -610,4 +610,332 @@ describe('DestinationNamingSection', () => {
       collisionSpy.mockRestore();
     }
   });
+
+  it('exposes visible namespace mode descriptions via aria-describedby without native title tooltips', () => {
+    const { rerender } = render(
+      <DestinationNamingSection
+        idPrefix="a11y-mode"
+        sink={CLICKHOUSE_SINK}
+        tables={TABLES}
+        draft={{ mode: 'destination_defined', format: '', tablePrefix: '' }}
+        onChange={vi.fn()}
+      />,
+    );
+
+    const radiogroup = screen.getByRole('radiogroup', { name: 'Namespace mode' });
+    expect(radiogroup).toHaveAttribute('aria-describedby', 'a11y-mode-namespace-mode-description');
+
+    const descriptionEl = document.getElementById('a11y-mode-namespace-mode-description');
+    expect(descriptionEl).toBeInTheDocument();
+    expect(descriptionEl).toHaveTextContent(
+      'Write tables into the sink default database or namespace.',
+    );
+
+    for (const radio of screen.getAllByRole('radio')) {
+      expect(radio).not.toHaveAttribute('title');
+    }
+
+    rerender(
+      <DestinationNamingSection
+        idPrefix="a11y-mode"
+        sink={CLICKHOUSE_SINK}
+        tables={TABLES}
+        draft={{ mode: 'source_defined', format: '', tablePrefix: '' }}
+        onChange={vi.fn()}
+      />,
+    );
+    expect(descriptionEl).toHaveTextContent(
+      'Preserve each source table schema as the destination namespace.',
+    );
+
+    rerender(
+      <DestinationNamingSection
+        idPrefix="a11y-mode"
+        sink={CLICKHOUSE_SINK}
+        tables={TABLES}
+        draft={{ mode: 'custom', format: '', tablePrefix: '' }}
+        onChange={vi.fn()}
+      />,
+    );
+    expect(descriptionEl).toHaveTextContent(
+      'Route tables using a custom identifier or ${SOURCE_NAMESPACE} template.',
+    );
+
+    // Falls back to tabStopMode (first option) when draft.mode is null or unrecognized.
+    rerender(
+      <DestinationNamingSection
+        idPrefix="a11y-mode"
+        sink={CLICKHOUSE_SINK}
+        tables={TABLES}
+        draft={{ mode: null, format: '', tablePrefix: '' }}
+        onChange={vi.fn()}
+      />,
+    );
+    expect(descriptionEl).toHaveTextContent(
+      'Write tables into the sink default database or namespace.',
+    );
+
+    rerender(
+      <DestinationNamingSection
+        idPrefix="a11y-mode"
+        sink={CLICKHOUSE_SINK}
+        tables={TABLES}
+        draft={{ mode: 'unknown_mode' as DestinationNamespaceMode, format: '', tablePrefix: '' }}
+        onChange={vi.fn()}
+      />,
+    );
+    expect(descriptionEl).toHaveTextContent(
+      'Write tables into the sink default database or namespace.',
+    );
+  });
+
+  it('wraps the preview table in a focusable ScrollableRegion with scoped column headers and keeps overflow footer outside scroll track', () => {
+    const manyTables = Array.from({ length: 8 }, (_, idx) => ({
+      schema_name: 'analytics_warehouse',
+      table_name: `very_long_unspaced_source_table_identifier_${idx + 1}`,
+    }));
+
+    render(
+      <DestinationNamingSection
+        idPrefix="a11y-table"
+        sink={CLICKHOUSE_SINK}
+        tables={manyTables}
+        draft={{ mode: 'source_defined', format: '', tablePrefix: 'stg_' }}
+        onChange={vi.fn()}
+      />,
+    );
+
+    const heading = document.getElementById('a11y-table-preview-heading');
+    expect(heading).toHaveTextContent('Resolved destination preview');
+
+    const scrollRegion = screen.getByRole('region', { name: 'Resolved destination preview' });
+    expect(scrollRegion).toHaveAttribute('aria-labelledby', 'a11y-table-preview-heading');
+    expect(scrollRegion).toHaveAttribute('tabindex', '0');
+    expect(scrollRegion).toHaveClass('overflow-x-auto');
+
+    const table = screen.getByRole('table');
+    expect(scrollRegion).toContainElement(table);
+
+    const headers = screen.getAllByRole('columnheader');
+    expect(headers).toHaveLength(2);
+    expect(headers[0]).toHaveTextContent('Source table');
+    expect(headers[0]).toHaveAttribute('scope', 'col');
+    expect(headers[1]).toHaveTextContent('ClickHouse target');
+    expect(headers[1]).toHaveAttribute('scope', 'col');
+
+    const overflowFooter = screen.getByText('+2 more tables');
+    expect(scrollRegion).not.toContainElement(overflowFooter);
+  });
+
+  it('maintains a single persistent polite live status region across loading, clean, collision, and combined collision-plus-incomplete states', () => {
+    const siblingColliding = {
+      id: 'pipe-other',
+      name: 'existing-orders-ch',
+      sink_id: 'sink-ch-1',
+      policy_id: 'pol-other',
+      policy_version: 2,
+      destination_namespace_mode: 'destination_defined',
+      destination_namespace_format: null,
+      destination_table_prefix: 'stg_',
+    } as Pipeline;
+
+    const siblingUnchecked = {
+      id: 'pipe-unchecked',
+      name: 'unchecked-billing-ch',
+      sink_id: 'sink-ch-1',
+      policy_id: 'pol-missing',
+      policy_version: 1,
+      destination_namespace_mode: 'destination_defined',
+      destination_namespace_format: null,
+      destination_table_prefix: 'stg_',
+    } as Pipeline;
+
+    const { rerender } = render(
+      <DestinationNamingSection
+        idPrefix="a11y-live"
+        sink={CLICKHOUSE_SINK}
+        tables={TABLES}
+        draft={{ mode: 'destination_defined', format: '', tablePrefix: 'stg_' }}
+        onChange={vi.fn()}
+        isSiblingTablesLoading
+      />,
+    );
+
+    const statusNodesLoading = screen.getAllByRole('status');
+    expect(statusNodesLoading).toHaveLength(1);
+    const liveStatus = statusNodesLoading[0]!;
+    expect(liveStatus).toHaveAttribute('aria-live', 'polite');
+    expect(liveStatus).toHaveAttribute('aria-atomic', 'true');
+    expect(liveStatus).toHaveTextContent(
+      /Checking sibling pipelines on sink analytics-clickhouse/i,
+    );
+
+    // Transition to verified clean — same persistent DOM node.
+    rerender(
+      <DestinationNamingSection
+        idPrefix="a11y-live"
+        sink={CLICKHOUSE_SINK}
+        tables={TABLES}
+        draft={{ mode: 'destination_defined', format: '', tablePrefix: 'stg_' }}
+        onChange={vi.fn()}
+      />,
+    );
+    expect(screen.getAllByRole('status')).toHaveLength(1);
+    expect(screen.getByRole('status')).toBe(liveStatus);
+    expect(liveStatus).toHaveTextContent(/No collisions on sink analytics-clickhouse/i);
+
+    // Transition to collision-only — same persistent DOM node, no nested role="status".
+    rerender(
+      <DestinationNamingSection
+        idPrefix="a11y-live"
+        sink={CLICKHOUSE_SINK}
+        tables={TABLES}
+        draft={{ mode: 'destination_defined', format: '', tablePrefix: 'stg_' }}
+        onChange={vi.fn()}
+        otherPipelines={[siblingColliding]}
+        policyTablesByKey={
+          new Map([['pol-other:2', [{ schema_name: 'public', table_name: 'orders' }]]])
+        }
+      />,
+    );
+    expect(screen.getAllByRole('status')).toHaveLength(1);
+    expect(screen.getByRole('status')).toBe(liveStatus);
+    expect(liveStatus).toHaveTextContent(/Target collision on sink analytics-clickhouse/i);
+
+    // Transition to combined collision + incomplete check — both warnings live inside the single region.
+    rerender(
+      <DestinationNamingSection
+        idPrefix="a11y-live"
+        sink={CLICKHOUSE_SINK}
+        tables={TABLES}
+        draft={{ mode: 'destination_defined', format: '', tablePrefix: 'stg_' }}
+        onChange={vi.fn()}
+        otherPipelines={[siblingColliding, siblingUnchecked]}
+        policyTablesByKey={
+          new Map([['pol-other:2', [{ schema_name: 'public', table_name: 'orders' }]]])
+        }
+        onRetry={vi.fn()}
+      />,
+    );
+    expect(screen.getAllByRole('status')).toHaveLength(1);
+    expect(screen.getByRole('status')).toBe(liveStatus);
+    expect(liveStatus).toHaveTextContent(/Target collision on sink analytics-clickhouse/i);
+    expect(liveStatus).toHaveTextContent(
+      /Collision check incomplete on sink analytics-clickhouse \(1 of 2 sibling pipelines unchecked\)/i,
+    );
+  });
+
+  it('resolves current tables once per keystroke and does not re-index sibling tables while typing', () => {
+    const siblingPipelines: Pipeline[] = Array.from({ length: 5 }, (_, i) => ({
+      id: `pipe-sib-${i}`,
+      name: `sibling-${i}`,
+      sink_id: 'sink-ch-1',
+      policy_id: `pol-sib-${i}`,
+      policy_version: 1,
+      destination_namespace_mode: 'destination_defined',
+      destination_namespace_format: null,
+      destination_table_prefix: `sib${i}_`,
+    })) as Pipeline[];
+    const policyTablesByKey = new Map(
+      siblingPipelines.map((p) => [
+        `${p.policy_id}:${p.policy_version}`,
+        [
+          { schema_name: 'public', table_name: 'orders' },
+          { schema_name: 'billing', table_name: 'invoices' },
+          { schema_name: 'crm', table_name: 'accounts' },
+        ],
+      ]),
+    );
+
+    const resolveSpy = vi.spyOn(destinationNamingLib, 'resolveDestinationTarget');
+    const indexSpy = vi.spyOn(destinationNamingLib, 'buildSiblingDestinationIndex');
+
+    try {
+      function StatefulTypingHarness() {
+        const [draft, setDraft] = useState<DestinationNamingDraft>({
+          mode: 'custom',
+          format: 'staging_${SOURCE_NAMESPACE}',
+          tablePrefix: '',
+        });
+        return (
+          <DestinationNamingSection
+            idPrefix="typing-test"
+            sink={CLICKHOUSE_SINK}
+            tables={TABLES}
+            draft={draft}
+            onChange={setDraft}
+            otherPipelines={siblingPipelines}
+            policyTablesByKey={policyTablesByKey}
+          />
+        );
+      }
+
+      render(<StatefulTypingHarness />);
+      expect(indexSpy).toHaveBeenCalledTimes(1);
+      expect(resolveSpy).toHaveBeenCalledTimes(TABLES.length);
+
+      indexSpy.mockClear();
+      resolveSpy.mockClear();
+
+      const prefixInput = screen.getByLabelText('Table prefix');
+      const keystrokes = ['s', 'st', 'stg', 'stg_'];
+      for (const value of keystrokes) {
+        fireEvent.change(prefixInput, { target: { value } });
+      }
+
+      expect(indexSpy).not.toHaveBeenCalled();
+      expect(resolveSpy).toHaveBeenCalledTimes(TABLES.length * keystrokes.length);
+      expect(screen.getByText('staging_public.stg_orders')).toBeInTheDocument();
+    } finally {
+      resolveSpy.mockRestore();
+      indexSpy.mockRestore();
+    }
+  });
+
+  it('keeps sibling index and collision memo stable across unrelated parent re-renders when otherPipelines is omitted', () => {
+    const stableDraft: DestinationNamingDraft = {
+      mode: 'destination_defined',
+      format: '',
+      tablePrefix: 'stg_',
+    };
+    const onChange = vi.fn();
+    const indexSpy = vi.spyOn(destinationNamingLib, 'buildSiblingDestinationIndex');
+    const collisionSpy = vi.spyOn(destinationNamingLib, 'detectDestinationCollisions');
+
+    try {
+      function ParentWithoutOtherPipelines() {
+        const [label, setLabel] = useState('initial');
+        return (
+          <div>
+            <input
+              aria-label="Unrelated label"
+              value={label}
+              onChange={(e) => setLabel(e.target.value)}
+            />
+            <DestinationNamingSection
+              idPrefix="omitted-siblings"
+              sink={CLICKHOUSE_SINK}
+              tables={TABLES}
+              draft={stableDraft}
+              onChange={onChange}
+            />
+          </div>
+        );
+      }
+
+      render(<ParentWithoutOtherPipelines />);
+      expect(indexSpy).toHaveBeenCalledTimes(1);
+      expect(collisionSpy).toHaveBeenCalledTimes(1);
+
+      const input = screen.getByLabelText('Unrelated label');
+      fireEvent.change(input, { target: { value: 'updated-1' } });
+      fireEvent.change(input, { target: { value: 'updated-2' } });
+
+      expect(indexSpy).toHaveBeenCalledTimes(1);
+      expect(collisionSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      indexSpy.mockRestore();
+      collisionSpy.mockRestore();
+    }
+  });
 });

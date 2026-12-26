@@ -55,7 +55,7 @@ import { AsyncSection } from '../components/AsyncSection';
 import { DeleteResourceDialog } from '../components/DeleteResourceDialog';
 import {
   DiscoveryStatusStrip,
-  WORKER_PENDING_TIMEOUT_MS,
+  isDiscoveryPendingTimedOut,
 } from '../components/DiscoveryStatusStrip';
 import { EmptyState } from '../components/EmptyState';
 import {
@@ -487,13 +487,8 @@ export function ClassificationQueueScreen({
     isDiscoveryActive ? 1_000 : 30_000,
   );
 
-  const pendingTimedOut = Boolean(
-    isDiscoveryActive &&
-    latestDiscoveryJob?.status === 'pending' &&
-    !Number.isNaN(Date.parse(latestDiscoveryJob.created_at)) &&
-    liveNowMs !== null &&
-    liveNowMs - Date.parse(latestDiscoveryJob.created_at) >= WORKER_PENDING_TIMEOUT_MS,
-  );
+  const pendingTimedOut =
+    isDiscoveryActive && isDiscoveryPendingTimedOut(latestDiscoveryJob, liveNowMs);
 
   const showCancelError =
     Boolean(cancelDiscovery.error) &&
@@ -1557,12 +1552,15 @@ export function ClassificationQueueScreen({
                         job={latestDiscoveryJob}
                         nowMs={liveNowMs}
                         pendingTimedOut={pendingTimedOut}
-                        canManageConnections={!rescanDisabled}
+                        canScan={!rescanDisabled}
                         isTriggering={triggerDiscovery.isPending}
                         isCancelling={isCancelDiscoveryPending}
                         onRetry={handleQueueRescan}
                         onCancel={handleCancelScan}
-                        returnFocusRef={rescanButtonRef}
+                        primaryFocusRef={rescanButtonRef}
+                        showCompletedIcon
+                        showFailedIcon
+                        subSecondLabel="Just now"
                       />
                     )
                   )}

@@ -21,6 +21,7 @@ import { ScrollableRegion } from '../components/ScrollableRegion';
 import type { SnapshotSelection } from '../components/SnapshotPicker';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { formatNumber } from '../lib/format';
+import { useDebouncedValue } from '../lib/useDebouncedValue';
 import { useDismissFocusRestore, useListRemovalFocus } from '../lib/useDismissFocusRestore';
 import { observeElementRectWithFallback } from '../lib/virtualizer';
 import {
@@ -48,6 +49,35 @@ import {
 
 const FILTERS_POPOVER_VIEWPORT_MARGIN = 8;
 const FILTERS_POPOVER_GAP = 8;
+
+const FOCUSABLE_SELECTOR =
+  'a[href], area[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), iframe, [contenteditable]:not([contenteditable="false"]), [tabindex]:not([tabindex="-1"])';
+
+function isElementFocusable(el: HTMLElement, boundary: HTMLElement): boolean {
+  if (el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true') {
+    return false;
+  }
+  if (el.hidden || el.closest('[hidden], [inert]')) {
+    return false;
+  }
+
+  let current: HTMLElement | null = el;
+  while (current && current !== boundary) {
+    const style = window.getComputedStyle(current);
+    if (style.display === 'none' || style.visibility === 'hidden') {
+      return false;
+    }
+    current = current.parentElement;
+  }
+
+  return true;
+}
+
+function getFocusableElements(container: HTMLElement): HTMLElement[] {
+  return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter((el) =>
+    isElementFocusable(el, container),
+  );
+}
 
 /** Track width of the sticky `name` column (`210px` in `grid-cols-[56px_210px_...]`). */
 const STICKY_NAME_COLUMN_WIDTH_PX = 210;
@@ -381,6 +411,10 @@ export function CatalogColumnPanel({
   );
   const [isFiltersOpen, setIsFiltersOpen] = useState(false);
   const [facetSearch, setFacetSearch] = useState('');
+  const debouncedFacetSearch = useDebouncedValue(facetSearch, {
+    delayMs: announceDebounceMs,
+    flushImmediately: (value) => value.trim().length === 0,
+  });
   const hasFilteredRef = useRef(false);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const columnFilterInputRef = useRef<HTMLInputElement | null>(null);
@@ -446,7 +480,25 @@ export function CatalogColumnPanel({
       .filter((group) => group.options.length > 0);
   }, [facetGroups, facetSearch]);
 
-  const popoverResetKey = `${allTablesMode ? 'all' : (activeTable?.id ?? '')}:${columnFilter}:${serializedFacetFilters}`;
+  const popoverResetKey = `${selection.snapshotId ?? ''}:${allTablesMode ? 'all' : (activeTable?.id ?? '')}:${columnFilter}:${serializedFacetFilters}`;
+  const filtersContextKey = `${selection.snapshotId ?? ''}:${activeTable?.id ?? ''}:${String(allTablesMode)}`;
+  const [prevFiltersContextKey, setPrevFiltersContextKey] = useState(filtersContextKey);
+  if (prevFiltersContextKey !== filtersContextKey) {
+    setPrevFiltersContextKey(filtersContextKey);
+    if (isFiltersOpen) {
+      setIsFiltersOpen(false);
+    }
+    if (facetSearch !== '') {
+      setFacetSearch('');
+    }
+  }
+
+  useEffect(() => {
+    if (scrollContainerRef.current) {
+      scrollContainerRef.current.scrollTop = 0;
+      scrollContainerRef.current.scrollLeft = 0;
+    }
+  }, [activeTable?.id, allTablesMode, selection.snapshotId]);
 
   useEffect(() => {
     if (!hasFilteredRef.current) return;
@@ -593,10 +645,77 @@ export function CatalogColumnPanel({
         event.preventDefault();
         event.stopPropagation();
         closeFiltersPopover(true);
+        return;
+      }
+
+      if (event.key === 'Tab') {
+        const popoverEl = filtersPopoverRef.current;
+        if (!popoverEl) return;
+
+        const focusable = getFocusableElements(popoverEl);
+        if (focusable.length === 0) {
+          event.preventDefault();
+          popoverEl.focus();
+          return;
+        }
+
+        const first = focusable[0]!;
+        const last = focusable[focusable.length - 1]!;
+        const active = document.activeElement;
+        const activeIndex = active instanceof HTMLElement ? focusable.indexOf(active) : -1;
+
+        if (
+          activeIndex === -1 &&
+          active instanceof HTMLElement &&
+          active !== popoverEl &&
+          popoverEl.contains(active)
+        ) {
+          event.preventDefault();
+          if (event.shiftKey) {
+            let prevTarget: HTMLElement | undefined;
+            for (let i = focusable.length - 1; i >= 0; i -= 1) {
+              if (
+                active.compareDocumentPosition(focusable[i]!) & Node.DOCUMENT_POSITION_PRECEDING
+              ) {
+                prevTarget = focusable[i];
+                break;
+              }
+            }
+            (prevTarget ?? last).focus();
+          } else {
+            const nextTarget = focusable.find((el) =>
+              Boolean(active.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING),
+            );
+            (nextTarget ?? first).focus();
+          }
+          return;
+        }
+
+        if (event.shiftKey) {
+          if (activeIndex <= 0) {
+            event.preventDefault();
+            last.focus();
+          }
+        } else if (activeIndex === -1 || activeIndex === focusable.length - 1) {
+          event.preventDefault();
+          first.focus();
+        }
       }
     };
 
     const handlePointerDown = (event: PointerEvent) => {
+      const target = event.target;
+      if (!(target instanceof Node)) return;
+      if (
+        filtersButtonRef.current?.contains(target) ||
+        filtersPopoverRef.current?.contains(target)
+      ) {
+        return;
+      }
+      closeFiltersPopover(false);
+    };
+
+    const handleFocusIn = (event: FocusEvent) => {
       const target = event.target;
       if (!(target instanceof Node)) return;
       if (
@@ -621,12 +740,14 @@ export function CatalogColumnPanel({
 
     document.addEventListener('keydown', handleKeyDown);
     document.addEventListener('pointerdown', handlePointerDown);
+    document.addEventListener('focusin', handleFocusIn);
     window.addEventListener('resize', handleReposition, { passive: true });
     window.addEventListener('scroll', handleReposition, { passive: true, capture: true });
 
     return () => {
       document.removeEventListener('keydown', handleKeyDown);
       document.removeEventListener('pointerdown', handlePointerDown);
+      document.removeEventListener('focusin', handleFocusIn);
       window.removeEventListener('resize', handleReposition);
       window.removeEventListener('scroll', handleReposition, { capture: true });
     };
@@ -670,6 +791,15 @@ export function CatalogColumnPanel({
         onRetry();
       }
     : undefined;
+
+  const trimmedFacetSearch = facetSearch.trim();
+  const trimmedDebouncedFacetSearch = debouncedFacetSearch.trim();
+  const emptyFacetMessage =
+    trimmedFacetSearch.length === 0
+      ? 'No filters available.'
+      : trimmedDebouncedFacetSearch === trimmedFacetSearch
+        ? `No filters match “${trimmedDebouncedFacetSearch}”.`
+        : 'No filters match your search.';
 
   return (
     <section
@@ -831,6 +961,7 @@ export function CatalogColumnPanel({
             id={filtersPopoverId}
             role="dialog"
             aria-label="Filter columns"
+            tabIndex={-1}
             style={{
               position: 'fixed',
               top: FILTERS_POPOVER_VIEWPORT_MARGIN,
@@ -856,53 +987,52 @@ export function CatalogColumnPanel({
               </div>
             </div>
 
-            <ScrollableRegion
-              axis="y"
-              ariaLabel="Filter options"
-              className="max-h-[380px] space-y-4 p-3"
-            >
-              {visibleFacetGroups.length === 0 ? (
-                <p className="px-1.5 py-4 text-center text-xs text-slate-500">
-                  {facetSearch.trim()
-                    ? `No filters match “${facetSearch.trim()}”.`
-                    : 'No filters available.'}
-                </p>
-              ) : (
-                visibleFacetGroups.map((group) => (
-                  <fieldset key={group.key} className="space-y-1">
-                    <legend className="mb-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
-                      {group.label}
-                    </legend>
-                    {group.options.map((option, optionIndex) => {
-                      const countId = `${filtersPopoverId}-${group.key}-${String(optionIndex)}-count`;
-                      return (
-                        <div
-                          key={`${group.key}:${option.value}`}
-                          className="flex items-center justify-between gap-2 rounded px-1.5 py-1 hover:bg-slate-50"
-                        >
-                          <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-2">
-                            <Checkbox
-                              checked={option.selected}
-                              aria-describedby={countId}
-                              onChange={() => handleToggleFacet(group.key, option.value)}
-                            />
-                            <span
-                              className={`truncate text-xs text-slate-900 ${group.monospace ? 'font-mono' : ''}`}
-                            >
-                              {option.label}
-                            </span>
-                          </label>
-                          <span
-                            id={countId}
-                            className="shrink-0 text-[11px] font-medium text-slate-500 tabular-nums"
+            <ScrollableRegion axis="y" ariaLabel="Filter options" className="max-h-[380px] p-3">
+              <div role="status" aria-live="polite" aria-atomic="true">
+                {visibleFacetGroups.length === 0 && (
+                  <p className="px-1.5 py-4 text-center text-xs text-slate-500">
+                    {emptyFacetMessage}
+                  </p>
+                )}
+              </div>
+              {visibleFacetGroups.length > 0 && (
+                <div className="space-y-4">
+                  {visibleFacetGroups.map((group) => (
+                    <fieldset key={group.key} className="space-y-1">
+                      <legend className="mb-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                        {group.label}
+                      </legend>
+                      {group.options.map((option, optionIndex) => {
+                        const countId = `${filtersPopoverId}-${group.key}-${String(optionIndex)}-count`;
+                        return (
+                          <div
+                            key={`${group.key}:${option.value}`}
+                            className="flex items-center justify-between gap-2 rounded px-1.5 py-1 hover:bg-slate-50"
                           >
-                            {formatNumber(option.count)}
-                          </span>
-                        </div>
-                      );
-                    })}
-                  </fieldset>
-                ))
+                            <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-2">
+                              <Checkbox
+                                checked={option.selected}
+                                aria-describedby={countId}
+                                onChange={() => handleToggleFacet(group.key, option.value)}
+                              />
+                              <span
+                                className={`truncate text-xs text-slate-900 ${group.monospace ? 'font-mono' : ''}`}
+                              >
+                                {option.label}
+                              </span>
+                            </label>
+                            <span
+                              id={countId}
+                              className="shrink-0 text-[11px] font-medium text-slate-500 tabular-nums"
+                            >
+                              {formatNumber(option.count)}
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </fieldset>
+                  ))}
+                </div>
               )}
             </ScrollableRegion>
 

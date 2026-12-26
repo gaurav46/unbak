@@ -101,6 +101,10 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     accepts optional `drift_policy` updates on `UpdatePipelineRequest` (omitted leaves unchanged).
     Operators can also duplicate existing
     pipelines via `POST /api/pipelines/{id}/clone` (`pipelines:manage`, emitting `pipeline_created`),
+    export and import versioned pipeline bundles via `GET /api/pipelines/{id}/export`
+    (`catalog:read`, recording a `pipeline.export` audit entry) and `POST /api/pipelines/import`
+    (`pipelines:manage`, capped at 1 MiB via `PIPELINE_IMPORT_MAX_BODY_BYTES`, returning HTTP `201`
+    + `pipeline_created` in `create` mode or HTTP `200` + `pipeline_updated` in `update` mode),
     pause or resume schedules across multiple pipelines via `POST /api/pipelines/bulk-schedule`
     (`pipelines:manage`, emitting `pipeline_updated`), organize pipelines with reusable tags via
     `GET /api/pipeline-tags` (`catalog:read`) and `POST /api/pipeline-tags`,
@@ -214,6 +218,11 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     - All six public invitation and password-reset routes share the `LOGIN_MAX_BODY_BYTES`
       (`16 KiB`) body cap and `DEFAULT_LOGIN_REQUEST_TIMEOUT` (`10 s`) timeout with
       `POST /api/auth/login`.
+    - Canonical absolute console links in transactional invitation and password-reset emails are
+      configured via `--public-url` (falling back to `UNBAK_PUBLIC_URL` when omitted, with blank
+      `UNBAK_PUBLIC_URL` treated as unset). `unbak-server` validates `--public-url` /
+      `UNBAK_PUBLIC_URL` fail-closed at startup, requiring an `http://` or `https://` origin
+      without path, query, fragment, userinfo, whitespace, or control characters.
 - **Bounded Argon2id concurrency, login load shedding & HTTP timeouts:**
   - Simultaneous Argon2id hashing and verification tasks are bounded per server instance via
     `Argon2Limiter` (default cap `min(available_parallelism, 4).max(1)`), keeping `OwnedSemaphorePermit`
@@ -273,10 +282,12 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
 - **Policy privacy summary (`POST /api/policies/{id}/privacy-summary`):** requires `catalog:read`
   (request body capped at `PRIVACY_SUMMARY_MAX_BODY_BYTES`) and computes a metadata-only
   `PolicyPrivacySummaryResponse` summarizing classification coverage and de-identification posture
-  for a policy.
+  for a policy; tables in `TableMode::Truncate` or `TableMode::PreserveDestination` emit zero
+  source rows and stay excluded from At-Risk counts.
 - **Policy subset estimation (`POST /api/policies/{id}/subset-estimate`):** requires `catalog:read`
   (request body capped at `SUBSET_ESTIMATE_MAX_BODY_BYTES`) and offloads metadata-only FK-graph
-  row/byte estimation to `tokio::task::spawn_blocking`, returning `PolicySubsetEstimateResponse`.
+  row/byte estimation (accepting finite decimal `sample_percent` values from `0.01` to `100.0`) to
+  `tokio::task::spawn_blocking`, returning `PolicySubsetEstimateResponse`.
 - **Reusable transform presets (`/api/transform-presets`, `/api/transform-presets/{id}`):**
   `GET /api/transform-presets` (`catalog:read`) lists reusable transform presets;
   `POST /api/transform-presets`, `PATCH /api/transform-presets/{id}`, and

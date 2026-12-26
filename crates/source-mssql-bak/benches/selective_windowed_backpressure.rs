@@ -436,15 +436,15 @@ async fn run_benchmark() {
     }
     .expect("expected Selective partition");
     let target_page_offsets: Vec<u64> = alloc_index
-        .page_mtf_offsets
+        .page_mtf_offsets()
         .iter()
-        .filter(|(pid, _)| {
+        .filter(|&&(pid, _)| {
             u16::try_from(pid.file_id).ok() == Some(range.file_id)
                 && pid
                     .extent_id()
                     .is_some_and(|e| e >= range.start_extent && e < range.end_extent)
         })
-        .map(|(_, &off)| off)
+        .map(|&(_, off)| off)
         .collect();
 
     let before = run_before_full_partition_replan(&counting, &container, &target_page_offsets);

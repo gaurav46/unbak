@@ -4567,7 +4567,7 @@ describe('TransformPresetDrawer', () => {
 
     // Shows inline lower-env guardrail note for secret columns.
     expect(within(dialog).getByTestId('semi-structured-lower-env-guardrail')).toHaveTextContent(
-      /secret columns block keep, cast, redact, and generalize leaf actions/i,
+      /secret columns block keep, cast, redact, generalize, and noise leaf actions/i,
     );
 
     // Default path rule seeds character_scramble (with preserve_case: true), not redact.
@@ -4621,7 +4621,7 @@ describe('TransformPresetDrawer', () => {
       const dialog = screen.getByRole('dialog');
 
       expect(within(dialog).getByTestId('semi-structured-lower-env-guardrail')).toHaveTextContent(
-        /block keep, cast, and generalize leaf actions/i,
+        /block keep, cast, generalize, and noise leaf actions/i,
       );
 
       const rule0Card = within(dialog).getByTestId('path-rule-0');
@@ -5081,5 +5081,421 @@ describe('TransformPresetDrawer', () => {
     expect(manageLink).toHaveAttribute('href', '/presets');
     await user.click(manageLink);
     expect(onManagePresets).toHaveBeenCalledTimes(1);
+  });
+
+  it('restores focus when removing custom_categorical rows and uses an accessible 24px+ high-contrast remove button', async () => {
+    const user = userEvent.setup();
+    renderHarness({
+      canPreview: false,
+      initialColumnRule: {
+        column: 'tier',
+        action: 'custom_categorical',
+        classification: 'public',
+        transform_params: {
+          values: [
+            { value: 'Gold', weight: 5 },
+            { value: 'Silver', weight: 3 },
+            { value: 'Bronze', weight: 2 },
+          ],
+        },
+      },
+    });
+
+    await user.click(screen.getByRole('button', { name: /configure parameters for mrn/i }));
+    const dialog = screen.getByRole('dialog');
+
+    const removeBtn3 = within(dialog).getByRole('button', { name: 'Remove category 3' });
+    expect(removeBtn3).toHaveClass(
+      'inline-flex',
+      'min-h-6',
+      'min-w-6',
+      'items-center',
+      'justify-center',
+      'text-slate-600',
+      'hover:text-slate-800',
+    );
+    expect(removeBtn3).not.toHaveClass('text-slate-400');
+    const glyph = removeBtn3.querySelector('span[aria-hidden="true"]');
+    expect(glyph).not.toBeNull();
+    expect(glyph).toHaveTextContent('×');
+
+    // Removing the last row (3 -> 2) moves focus to the preceding surviving remove button.
+    await user.click(removeBtn3);
+    const removeBtn2 = within(dialog).getByRole('button', { name: 'Remove category 2' });
+    expect(removeBtn2).toHaveFocus();
+
+    // Removing the last removable row (2 -> 1, unmounting all remove buttons) moves focus to the first category value input.
+    await user.click(removeBtn2);
+    expect(
+      within(dialog).queryByRole('button', { name: /remove category/i }),
+    ).not.toBeInTheDocument();
+    const firstValueInput = within(dialog).getByLabelText('Category value 1');
+    expect(firstValueInput).toHaveFocus();
+  });
+
+  it('restores focus to the first category value input after clicking Load default categories', async () => {
+    const user = userEvent.setup();
+    renderHarness({
+      canPreview: false,
+      initialColumnRule: {
+        column: 'tier',
+        action: 'custom_categorical',
+        classification: 'public',
+        transform_params: {
+          values: [],
+        },
+      },
+    });
+
+    await user.click(screen.getByRole('button', { name: /configure parameters for mrn/i }));
+    const dialog = screen.getByRole('dialog');
+
+    const loadDefaultsBtn = within(dialog).getByRole('button', {
+      name: /load default categories/i,
+    });
+    await user.click(loadDefaultsBtn);
+
+    expect(
+      within(dialog).queryByRole('button', { name: /load default categories/i }),
+    ).not.toBeInTheDocument();
+    const firstValueInput = within(dialog).getByLabelText('Category value 1');
+    expect(firstValueInput).toHaveFocus();
+  });
+
+  it('links ConsistentWithSelector helper text to the select via aria-describedby without polluting its accessible name', async () => {
+    const user = userEvent.setup();
+    const queryClient = createQueryClient();
+    const session = issueMockSession('alex.steward');
+
+    function ConsistentSelectHarness() {
+      const [colRule, setColRule] = useState<PolicyColumnRule>({
+        column: 'billing_amount',
+        action: 'noise',
+        classification: 'public',
+        transform_params: {
+          noise_mode: 'additive',
+          scale: 5,
+          consistent: true,
+        },
+      });
+      return (
+        <QueryClientProvider client={queryClient}>
+          <LiveAnnouncerProvider>
+            <SessionProvider initialSession={session}>
+              <TransformPresetDrawer
+                policyId={POLICY_CLINICAL}
+                snapshotId={SNAP_CLINICAL_FULL}
+                environment="lower-env"
+                tableRule={{
+                  schema_name: 'dbo',
+                  table_name: 'Invoices',
+                  columns: [colRule],
+                  rows: [],
+                }}
+                columnRule={colRule}
+                catalogColumns={[
+                  { name: 'account_id', dataType: 'Int64' },
+                  { name: 'billing_amount', dataType: 'Decimal128(10, 2)' },
+                ]}
+                presets={SAMPLE_PRESETS}
+                editable
+                canAuthor
+                canPreview={false}
+                onUpdateColumn={(patch) => setColRule((prev) => ({ ...prev, ...patch }))}
+                onClose={() => {}}
+              />
+            </SessionProvider>
+          </LiveAnnouncerProvider>
+        </QueryClientProvider>
+      );
+    }
+
+    render(<ConsistentSelectHarness />);
+    const dialog = screen.getByRole('dialog');
+
+    const refSelect = within(dialog).getByRole('combobox', { name: 'Consistent with' });
+    const describedById = refSelect.getAttribute('aria-describedby');
+    expect(describedById).toBeTruthy();
+    const descriptionEl = document.getElementById(describedById!);
+    expect(descriptionEl).not.toBeNull();
+    expect(refSelect).toHaveAccessibleDescription(
+      /derives deterministic noise from this column's own value/i,
+    );
+
+    await user.selectOptions(refSelect, 'account_id');
+    expect(refSelect).toHaveAccessibleDescription(
+      /derives deterministic noise from account_id instead of this column's own value/i,
+    );
+  });
+
+  it('links Action select via aria-describedby and restores focus to Action select after quick-fix replacement', async () => {
+    const user = userEvent.setup();
+    renderHarness({
+      canPreview: false,
+      environment: 'lower-env',
+      initialColumnRule: {
+        column: 'mrn',
+        action: 'categorical',
+        classification: 'phi.direct',
+      },
+    });
+
+    await user.click(screen.getByRole('button', { name: /configure parameters for mrn/i }));
+    const dialog = screen.getByRole('dialog');
+    const actionSelect = within(dialog).getByLabelText<HTMLSelectElement>('Action');
+    const alert = within(dialog).getByRole('alert');
+    expect(alert).toHaveTextContent(/blocked in lower-env: resampling can leak real phi/i);
+    expect(actionSelect).toHaveAttribute('aria-invalid', 'true');
+    expect(actionSelect).toHaveAttribute('aria-describedby', alert.id);
+
+    const quickFixBtn = within(dialog).getByRole('button', { name: 'Use tokenize' });
+    await user.click(quickFixBtn);
+
+    expect(actionSelect).toHaveValue('tokenize');
+    expect(actionSelect).toHaveFocus();
+    expect(actionSelect).not.toHaveAttribute('aria-invalid');
+    const hint = within(dialog).getByText(
+      /blocked in lower-env: keep, generalize, cast, noise, categorical/i,
+    );
+    expect(actionSelect).toHaveAttribute('aria-describedby', hint.id);
+  });
+
+  it('moves focus to the opposite enabled regex preview pager button when reaching the first or last sample', async () => {
+    const user = userEvent.setup();
+    renderHarness({
+      canPreview: true,
+      initialColumnRule: {
+        column: 'mrn',
+        action: 'regex_mask',
+        classification: 'phi.direct',
+        transform_params: {
+          regex_rules: [
+            {
+              pattern: '^ProductId:([0-9]{3})-BuyerId:([0-9]{3})$',
+              groups: [
+                { action: 'redact', transform_params: { mask_char: '*', keep_last: 0 } },
+                { action: 'redact', transform_params: { mask_char: '*', keep_last: 0 } },
+              ],
+            },
+          ],
+          on_no_match: 'redact',
+        },
+      },
+    });
+
+    await user.click(screen.getByRole('button', { name: /configure parameters for mrn/i }));
+    const dialog = screen.getByRole('dialog');
+    await waitFor(() => {
+      expect(within(dialog).getByTestId('regex-preview-pager')).toHaveTextContent('Sample 1 of 5');
+    });
+
+    const prevBtn = within(dialog).getByRole('button', { name: 'Previous sample' });
+    const nextBtn = within(dialog).getByRole('button', { name: 'Next sample' });
+
+    // Advance to the last sample (5 of 5): Next becomes disabled and focus moves to Previous.
+    for (let step = 0; step < 4; step += 1) {
+      await user.click(nextBtn);
+    }
+    expect(within(dialog).getByTestId('regex-preview-pager')).toHaveTextContent('Sample 5 of 5');
+    expect(nextBtn).toBeDisabled();
+    expect(prevBtn).toBeEnabled();
+    expect(prevBtn).toHaveFocus();
+
+    // Step back to the first sample (1 of 5): Previous becomes disabled and focus moves to Next.
+    for (let step = 0; step < 4; step += 1) {
+      await user.click(prevBtn);
+    }
+    expect(within(dialog).getByTestId('regex-preview-pager')).toHaveTextContent('Sample 1 of 5');
+    expect(prevBtn).toBeDisabled();
+    expect(nextBtn).toBeEnabled();
+    expect(nextBtn).toHaveFocus();
+  });
+
+  it('disables noise leaf actions in json_mask, xml_mask, and regex_mask on sensitive lower-env columns', () => {
+    const queryClient = createQueryClient();
+    const session = issueMockSession('alex.steward');
+
+    for (const action of ['json_mask', 'xml_mask'] as const) {
+      const rule: PolicyColumnRule = {
+        column: 'patient_payload',
+        action,
+        classification: 'phi.direct',
+      };
+      const { unmount } = render(
+        <QueryClientProvider client={queryClient}>
+          <LiveAnnouncerProvider>
+            <SessionProvider initialSession={session}>
+              <TransformPresetDrawer
+                policyId={POLICY_CLINICAL}
+                snapshotId={SNAP_CLINICAL_FULL}
+                environment="lower-env"
+                tableRule={{ ...SAMPLE_TABLE_RULE, columns: [rule] }}
+                columnRule={rule}
+                presets={SAMPLE_PRESETS}
+                editable
+                canAuthor
+                canPreview={false}
+                onUpdateColumn={vi.fn()}
+                onClose={vi.fn()}
+              />
+            </SessionProvider>
+          </LiveAnnouncerProvider>
+        </QueryClientProvider>,
+      );
+
+      const dialog = screen.getByRole('dialog');
+      const leafSelect = within(dialog).getByLabelText(/leaf action/i);
+      const noiseOpt = within(leafSelect).getByRole('option', {
+        name: 'noise (blocked in lower-env)',
+      });
+      expect(noiseOpt).toBeDisabled();
+      expect(within(leafSelect).getByRole('option', { name: 'tokenize' })).toBeEnabled();
+      unmount();
+    }
+
+    const regexRule: PolicyColumnRule = {
+      column: 'clinical_notes',
+      action: 'regex_mask',
+      classification: 'free_text_possible_phi',
+    };
+    render(
+      <QueryClientProvider client={queryClient}>
+        <LiveAnnouncerProvider>
+          <SessionProvider initialSession={session}>
+            <TransformPresetDrawer
+              policyId={POLICY_CLINICAL}
+              snapshotId={SNAP_CLINICAL_FULL}
+              environment="lower-env"
+              tableRule={{ ...SAMPLE_TABLE_RULE, columns: [regexRule] }}
+              columnRule={regexRule}
+              presets={SAMPLE_PRESETS}
+              editable
+              canAuthor
+              canPreview={false}
+              onUpdateColumn={vi.fn()}
+              onClose={vi.fn()}
+            />
+          </SessionProvider>
+        </LiveAnnouncerProvider>
+      </QueryClientProvider>,
+    );
+
+    const dialog = screen.getByRole('dialog');
+    const groupSelect = within(dialog).getByLabelText(/rule 1 group 1 action/i);
+    expect(
+      within(groupSelect).getByRole('option', { name: 'noise (blocked in lower-env)' }),
+    ).toBeDisabled();
+    expect(within(groupSelect).getByRole('option', { name: 'tokenize' })).toBeEnabled();
+  });
+
+  it('disables forbidden lower-env presets, blocks handlePresetChange, and offers a one-click safe action for active blocked presets', async () => {
+    const user = userEvent.setup();
+    const onUpdateColumn = vi.fn();
+    const queryClient = createQueryClient();
+    const session = issueMockSession('alex.steward');
+
+    const noisePreset: TransformPresetRecord = {
+      id: '00000000-0000-0000-0000-000000000901',
+      name: 'Add Gaussian Noise',
+      description: 'Perturb numeric values',
+      action: 'noise',
+      key_name: null,
+      transform_params: { noise_mode: 'additive', scale: 2 },
+      built_in: true,
+      created_by: null,
+      created_at: '2026-04-01T00:00:00Z',
+      updated_at: '2026-04-01T00:00:00Z',
+    };
+    const jsonNoisePreset: TransformPresetRecord = {
+      id: '00000000-0000-0000-0000-000000000902',
+      name: 'JSON Noise Leaf',
+      description: 'Adds noise to JSON leaf',
+      action: 'json_mask',
+      key_name: null,
+      transform_params: {
+        path_rules: [{ path: '$.patient.ssn', action: 'noise' }],
+        on_parse_error: 'null',
+      },
+      built_in: false,
+      created_by: 'alex.steward',
+      created_at: '2026-04-01T00:00:00Z',
+      updated_at: '2026-04-01T00:00:00Z',
+    };
+    const presets = [...SAMPLE_PRESETS, noisePreset, jsonNoisePreset];
+
+    const activeBlockedRule: PolicyColumnRule = {
+      column: 'patient_ssn',
+      action: 'json_mask',
+      classification: 'phi.direct',
+      key_name: null,
+      preset_id: jsonNoisePreset.id,
+      transform_params: {
+        path_rules: [{ path: '$.patient.ssn', action: 'noise' }],
+        on_parse_error: 'null',
+      },
+    };
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <LiveAnnouncerProvider>
+          <SessionProvider initialSession={session}>
+            <TransformPresetDrawer
+              policyId={POLICY_CLINICAL}
+              snapshotId={SNAP_CLINICAL_FULL}
+              environment="lower-env"
+              tableRule={{ ...SAMPLE_TABLE_RULE, columns: [activeBlockedRule] }}
+              columnRule={activeBlockedRule}
+              presets={presets}
+              editable
+              canAuthor
+              canPreview={false}
+              onUpdateColumn={onUpdateColumn}
+              onClose={vi.fn()}
+            />
+          </SessionProvider>
+        </LiveAnnouncerProvider>
+      </QueryClientProvider>,
+    );
+
+    const dialog = screen.getByRole('dialog');
+    const presetSelect = within(dialog).getByLabelText(/workspace preset/i);
+
+    // Forbidden top-level and nested-leaf presets render disabled with (Blocked in lower-env).
+    expect(
+      within(presetSelect).getByRole('option', {
+        name: 'Add Gaussian Noise (Blocked in lower-env)',
+      }),
+    ).toBeDisabled();
+    expect(
+      within(presetSelect).getByRole('option', {
+        name: 'JSON Noise Leaf (Blocked in lower-env)',
+      }),
+    ).toBeDisabled();
+    expect(
+      within(presetSelect).getByRole('option', { name: 'HIPAA Safe Harbor DOB Shift' }),
+    ).toBeEnabled();
+
+    // Even if a change event is dispatched for a blocked preset, handlePresetChange refuses to apply it.
+    fireEvent.change(presetSelect, { target: { value: noisePreset.id } });
+    expect(onUpdateColumn).not.toHaveBeenCalled();
+
+    // Active blocked preset highlights the picker, shows role="alert", and provides a one-click safe action.
+    expect(presetSelect).toHaveAttribute('aria-invalid', 'true');
+    const alerts = within(dialog).getAllByRole('alert');
+    const presetAlert = alerts.find((el) =>
+      /blocked in lower-env: path rule action `noise` is not allowed for phi\.direct/i.test(
+        el.textContent ?? '',
+      ),
+    );
+    expect(presetAlert).toBeDefined();
+
+    const safeButton = within(presetAlert!).getByRole('button', { name: 'Use tokenize' });
+    await user.click(safeButton);
+    expect(onUpdateColumn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        action: 'tokenize',
+        preset_id: null,
+      }),
+    );
   });
 });

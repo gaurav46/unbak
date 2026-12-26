@@ -16,7 +16,9 @@ import {
   type DestinationNamingDraft,
   type IntraPipelineDuplicate,
   SOURCE_NAMESPACE_TOKEN,
+  type SiblingDestinationIndex,
   type SourceTableRef,
+  buildSiblingDestinationIndex,
   detectDestinationCollisions,
   resolveDestinationTarget,
   sinkDefaultNamespace,
@@ -24,7 +26,9 @@ import {
   validateDestinationNamingDraft,
 } from '../lib/destinationNaming';
 import { FormField, TextInput } from './FormControls';
+import { ScrollableRegion } from './ScrollableRegion';
 
+const EMPTY_PIPELINES: readonly Pipeline[] = [];
 const EMPTY_POLICY_TABLES: ReadonlyMap<string, readonly SourceTableRef[]> = new Map();
 
 function formatSiblingCount(count: number): string {
@@ -85,7 +89,7 @@ export function DestinationNamingSection({
   tables,
   draft,
   onChange,
-  otherPipelines = [],
+  otherPipelines = EMPTY_PIPELINES,
   isPipelinesLoading = false,
   pipelinesError = null,
   policyTablesByKey,
@@ -116,14 +120,29 @@ export function DestinationNamingSection({
         ? 'ClickHouse target'
         : 'Destination target';
 
-  const validation = useMemo(
-    () => validateDestinationNamingDraft(draft, tables, defaultNs, sinkKind),
-    [draft, tables, defaultNs, sinkKind],
-  );
-
   const previewRows = useMemo(
     () => tables.map((t) => resolveDestinationTarget(t, draft, defaultNs, sinkKind)),
     [tables, draft, defaultNs, sinkKind],
+  );
+
+  const validation = useMemo(
+    () => validateDestinationNamingDraft(draft, tables, defaultNs, sinkKind, previewRows),
+    [draft, tables, defaultNs, sinkKind, previewRows],
+  );
+
+  const resolvedPolicyTablesByKey = policyTablesByKey ?? EMPTY_POLICY_TABLES;
+
+  const siblingIndex: SiblingDestinationIndex = useMemo(
+    () =>
+      buildSiblingDestinationIndex(
+        sinkId,
+        defaultNs,
+        sinkKind,
+        otherPipelines,
+        resolvedPolicyTablesByKey,
+        currentPipelineId,
+      ),
+    [sinkId, defaultNs, sinkKind, otherPipelines, resolvedPolicyTablesByKey, currentPipelineId],
   );
 
   const collisionReport: DestinationCollisionReport = useMemo(
@@ -134,8 +153,9 @@ export function DestinationNamingSection({
         defaultNs,
         sinkKind,
         otherPipelines,
-        policyTablesByKey ?? EMPTY_POLICY_TABLES,
+        resolvedPolicyTablesByKey,
         currentPipelineId,
+        siblingIndex,
       ),
     [
       previewRows,
@@ -143,8 +163,9 @@ export function DestinationNamingSection({
       defaultNs,
       sinkKind,
       otherPipelines,
-      policyTablesByKey,
+      resolvedPolicyTablesByKey,
       currentPipelineId,
+      siblingIndex,
     ],
   );
 
@@ -171,10 +192,16 @@ export function DestinationNamingSection({
 
   const radioRefs = useRef<Map<DestinationNamespaceMode, HTMLButtonElement>>(new Map());
   const modeLabelId = `${idPrefix}-namespace-mode-label`;
+  const modeDescriptionId = `${idPrefix}-namespace-mode-description`;
+  const previewHeadingId = `${idPrefix}-preview-heading`;
   const tabStopMode: DestinationNamespaceMode =
     MODE_OPTIONS.find((opt) => opt.value === draft.mode)?.value ??
     MODE_OPTIONS[0]?.value ??
     'destination_defined';
+  const activeModeDescription =
+    MODE_OPTIONS.find((opt) => opt.value === tabStopMode)?.description ??
+    MODE_OPTIONS[0]?.description ??
+    '';
 
   const handleModeKeyDown = (event: KeyboardEvent<HTMLButtonElement>, currentIndex: number) => {
     if (disabled) return;
@@ -266,6 +293,7 @@ export function DestinationNamingSection({
             <div
               role="radiogroup"
               aria-labelledby={modeLabelId}
+              aria-describedby={modeDescriptionId}
               className="grid grid-cols-1 sm:grid-cols-3 gap-2"
             >
               {MODE_OPTIONS.map((opt, index) => {
@@ -292,7 +320,6 @@ export function DestinationNamingSection({
                       })
                     }
                     onKeyDown={(event) => handleModeKeyDown(event, index)}
-                    title={opt.description}
                     className={`inline-flex items-center justify-center gap-1.5 rounded-lg border px-2.5 py-2 text-center text-xs transition-colors focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-700 disabled:opacity-50 ${
                       selected
                         ? 'border-emerald-600 bg-emerald-50 font-semibold text-emerald-800 shadow-2xs'
@@ -305,6 +332,9 @@ export function DestinationNamingSection({
                 );
               })}
             </div>
+            <p id={modeDescriptionId} className="mt-1.5 text-[11px] text-slate-600">
+              {activeModeDescription}
+            </p>
           </div>
 
           {draft.mode === 'custom' && (
@@ -378,7 +408,9 @@ export function DestinationNamingSection({
 
         <div className="space-y-2">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="font-medium text-slate-700">Resolved destination preview</span>
+            <span id={previewHeadingId} className="font-medium text-slate-700">
+              Resolved destination preview
+            </span>
             <span className="text-[11px] text-slate-600">
               {previewRows.length === 1 ? '1 table' : `${previewRows.length} tables`}
               {effectiveSinkId && !isChecking && hasIncompleteCheck
@@ -389,92 +421,104 @@ export function DestinationNamingSection({
             </span>
           </div>
 
-          <div className="overflow-hidden rounded-lg border border-slate-200 bg-white">
-            <table className="w-full border-collapse text-left text-xs">
-              <thead>
-                <tr className="border-b border-slate-200 bg-slate-50/80 text-[11px] font-medium text-slate-600">
-                  <th className="px-3 py-2 font-medium">Source table</th>
-                  <th className="px-3 py-2 font-medium">{targetColumnLabel}</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 font-mono text-[11px]">
-                {visibleRows.length === 0 ? (
-                  <tr>
-                    <td
-                      colSpan={2}
-                      className="px-3 py-4 text-center font-sans text-xs text-slate-500"
-                    >
-                      {isTablesLoading
-                        ? 'Loading policy tables…'
-                        : hasTablesError
-                          ? 'Unable to load policy tables.'
-                          : 'Select an approved policy version to preview resolved table targets.'}
-                    </td>
+          <div className="rounded-lg border border-slate-200 bg-white">
+            <ScrollableRegion
+              axis="x"
+              ariaLabelledBy={previewHeadingId}
+              className={hiddenRowCount > 0 ? 'rounded-t-lg' : 'rounded-lg'}
+            >
+              <table className="w-full border-collapse text-left text-xs">
+                <thead>
+                  <tr className="border-b border-slate-200 bg-slate-50/80 text-[11px] font-medium text-slate-600">
+                    <th scope="col" className="px-3 py-2 font-medium">
+                      Source table
+                    </th>
+                    <th scope="col" className="px-3 py-2 font-medium">
+                      {targetColumnLabel}
+                    </th>
                   </tr>
-                ) : (
-                  visibleRows.map((row, index) => {
-                    const fq = !row.error
-                      ? row.destinationNamespace
-                        ? `${row.destinationNamespace}.${row.destinationTable}`
-                        : null
-                      : null;
-                    const displayTarget = fq ?? row.destinationTable;
-                    const rowCrossCollisions = fq ? crossCollisionsByTarget.get(fq) : undefined;
-                    const rowIntraDuplicate = fq ? intraDuplicatesByTarget.get(fq) : undefined;
-                    const isCollidingRow = Boolean(rowCrossCollisions || rowIntraDuplicate);
-
-                    return (
-                      <tr
-                        key={`${row.sourceSchema}.${row.sourceTable}:${index}`}
-                        className={
-                          isCollidingRow ? 'bg-amber-50/70 border-l-2 border-amber-600' : undefined
-                        }
+                </thead>
+                <tbody className="divide-y divide-slate-100 font-mono text-[11px]">
+                  {visibleRows.length === 0 ? (
+                    <tr>
+                      <td
+                        colSpan={2}
+                        className="px-3 py-4 text-center font-sans text-xs text-slate-500"
                       >
-                        <td className="px-3 py-2 text-slate-800 wrap-break-word">
-                          {row.sourceSchema
-                            ? `${row.sourceSchema}.${row.sourceTable}`
-                            : row.sourceTable}
-                        </td>
-                        <td className="px-3 py-2 wrap-break-word">
-                          {row.error ? (
-                            <span className="font-sans text-rose-700">{row.error}</span>
-                          ) : (
-                            <div className="flex flex-wrap items-center justify-between gap-1.5">
-                              <span
-                                className={
-                                  isCollidingRow
-                                    ? 'font-medium text-amber-900'
-                                    : fq
-                                      ? 'font-medium text-emerald-800'
-                                      : 'font-medium text-slate-700'
-                                }
-                              >
-                                {displayTarget}
-                              </span>
-                              {rowCrossCollisions && rowCrossCollisions.length > 0 && (
-                                <span className="inline-flex items-center rounded-full border border-amber-300 bg-amber-100 px-2 py-0.5 font-sans text-[10px] font-medium text-amber-900">
-                                  Collision: {rowCrossCollisions[0]?.pipelineName}
-                                  {rowCrossCollisions.length > 1
-                                    ? ` +${rowCrossCollisions.length - 1}`
-                                    : ''}
+                        {isTablesLoading
+                          ? 'Loading policy tables…'
+                          : hasTablesError
+                            ? 'Unable to load policy tables.'
+                            : 'Select an approved policy version to preview resolved table targets.'}
+                      </td>
+                    </tr>
+                  ) : (
+                    visibleRows.map((row, index) => {
+                      const fq = !row.error
+                        ? row.destinationNamespace
+                          ? `${row.destinationNamespace}.${row.destinationTable}`
+                          : null
+                        : null;
+                      const displayTarget = fq ?? row.destinationTable;
+                      const rowCrossCollisions = fq ? crossCollisionsByTarget.get(fq) : undefined;
+                      const rowIntraDuplicate = fq ? intraDuplicatesByTarget.get(fq) : undefined;
+                      const isCollidingRow = Boolean(rowCrossCollisions || rowIntraDuplicate);
+
+                      return (
+                        <tr
+                          key={`${row.sourceSchema}.${row.sourceTable}:${index}`}
+                          className={
+                            isCollidingRow
+                              ? 'bg-amber-50/70 border-l-2 border-amber-600'
+                              : undefined
+                          }
+                        >
+                          <td className="px-3 py-2 text-slate-800 wrap-break-word">
+                            {row.sourceSchema
+                              ? `${row.sourceSchema}.${row.sourceTable}`
+                              : row.sourceTable}
+                          </td>
+                          <td className="px-3 py-2 wrap-break-word">
+                            {row.error ? (
+                              <span className="font-sans text-rose-700">{row.error}</span>
+                            ) : (
+                              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                                <span
+                                  className={
+                                    isCollidingRow
+                                      ? 'font-medium text-amber-900'
+                                      : fq
+                                        ? 'font-medium text-emerald-800'
+                                        : 'font-medium text-slate-700'
+                                  }
+                                >
+                                  {displayTarget}
                                 </span>
-                              )}
-                              {rowIntraDuplicate && (
-                                <span className="inline-flex items-center rounded-full border border-amber-300 bg-amber-100 px-2 py-0.5 font-sans text-[10px] font-medium text-amber-900">
-                                  Duplicate target
-                                </span>
-                              )}
-                            </div>
-                          )}
-                        </td>
-                      </tr>
-                    );
-                  })
-                )}
-              </tbody>
-            </table>
+                                {rowCrossCollisions && rowCrossCollisions.length > 0 && (
+                                  <span className="inline-flex items-center rounded-full border border-amber-300 bg-amber-100 px-2 py-0.5 font-sans text-[10px] font-medium text-amber-900">
+                                    Collision: {rowCrossCollisions[0]?.pipelineName}
+                                    {rowCrossCollisions.length > 1
+                                      ? ` +${rowCrossCollisions.length - 1}`
+                                      : ''}
+                                  </span>
+                                )}
+                                {rowIntraDuplicate && (
+                                  <span className="inline-flex items-center rounded-full border border-amber-300 bg-amber-100 px-2 py-0.5 font-sans text-[10px] font-medium text-amber-900">
+                                    Duplicate target
+                                  </span>
+                                )}
+                              </div>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </ScrollableRegion>
             {hiddenRowCount > 0 && (
-              <div className="border-t border-slate-100 bg-slate-50/60 px-3 py-1.5 text-[11px] text-slate-500">
+              <div className="rounded-b-lg border-t border-slate-100 bg-slate-50/60 px-3 py-1.5 text-[11px] text-slate-500">
                 +{hiddenRowCount} more {hiddenRowCount === 1 ? 'table' : 'tables'}
               </div>
             )}
@@ -489,185 +533,181 @@ export function DestinationNamingSection({
             </div>
           )}
 
-          {!effectiveSinkId ? (
-            <div className="flex items-center gap-1.5 text-[11px] text-slate-600">
-              <Info className="h-3.5 w-3.5 shrink-0 text-slate-500" aria-hidden="true" />
-              <span>Select a policy with an assigned sink to check destination collisions.</span>
-            </div>
-          ) : isChecking ? (
-            <div className="flex items-center gap-1.5 text-[11px] text-slate-600">
-              <Loader2
-                className="h-3.5 w-3.5 shrink-0 animate-spin text-slate-500"
-                aria-hidden="true"
-              />
-              <span>
-                {isSinkLoading
-                  ? 'Loading sink metadata…'
-                  : isTablesLoading
-                    ? 'Loading policy tables…'
-                    : isPipelinesLoading
-                      ? sink?.name
-                        ? `Loading sibling pipelines on sink ${sink.name}…`
-                        : 'Loading sibling pipelines…'
-                      : `Checking sibling pipelines on sink ${sinkName}…`}
-              </span>
-            </div>
-          ) : (
-            <div className="space-y-1.5">
-              {hasCollisions && (
-                <div
-                  role="status"
-                  className="flex items-start gap-2 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-2 text-[11px] text-amber-900"
-                >
-                  <AlertTriangle
-                    className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700"
-                    aria-hidden="true"
-                  />
-                  <div className="space-y-1">
-                    <p className="font-medium">
-                      Target collision on sink <span className="font-mono">{sinkName}</span>
-                    </p>
-                    {collisionReport.crossPipelineCollisions.length > 0 && (
-                      <p className="text-amber-900">
-                        {collisionReport.crossPipelineCollisions
-                          .slice(0, 3)
-                          .map(
-                            (c) =>
-                              `${c.target} conflicts with pipeline ${c.pipelineName} (v${c.policyVersion})`,
-                          )
-                          .join(', ')}
-                        {collisionReport.crossPipelineCollisions.length > 3
-                          ? ` +${collisionReport.crossPipelineCollisions.length - 3} more`
-                          : ''}
-                      </p>
-                    )}
-                    {collisionReport.intraPipelineDuplicates.length > 0 && (
-                      <p className="text-amber-900">
-                        Duplicate targets within this policy:{' '}
-                        {collisionReport.intraPipelineDuplicates
-                          .slice(0, 3)
-                          .map((d) => `${d.target} (${d.sourceTables.join(', ')})`)
-                          .join('; ')}
-                        {collisionReport.intraPipelineDuplicates.length > 3
-                          ? ` +${collisionReport.intraPipelineDuplicates.length - 3} more`
-                          : ''}
-                      </p>
-                    )}
-                  </div>
-                </div>
-              )}
-
-              {hasIncompleteCheck ? (
-                <div
-                  role={hasCollisions ? undefined : 'status'}
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-2 text-[11px] text-amber-900"
-                >
-                  <div className="flex items-start gap-2 min-w-0">
+          <div role="status" aria-live="polite" aria-atomic="true">
+            {!effectiveSinkId ? (
+              <div className="flex items-center gap-1.5 text-[11px] text-slate-600">
+                <Info className="h-3.5 w-3.5 shrink-0 text-slate-500" aria-hidden="true" />
+                <span>Select a policy with an assigned sink to check destination collisions.</span>
+              </div>
+            ) : isChecking ? (
+              <div className="flex items-center gap-1.5 text-[11px] text-slate-600">
+                <Loader2
+                  className="h-3.5 w-3.5 shrink-0 animate-spin text-slate-500"
+                  aria-hidden="true"
+                />
+                <span>
+                  {isSinkLoading
+                    ? 'Loading sink metadata…'
+                    : isTablesLoading
+                      ? 'Loading policy tables…'
+                      : isPipelinesLoading
+                        ? sink?.name
+                          ? `Loading sibling pipelines on sink ${sink.name}…`
+                          : 'Loading sibling pipelines…'
+                        : `Checking sibling pipelines on sink ${sinkName}…`}
+                </span>
+              </div>
+            ) : (
+              <div className="space-y-1.5">
+                {hasCollisions && (
+                  <div className="flex items-start gap-2 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-2 text-[11px] text-amber-900">
                     <AlertTriangle
                       className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700"
                       aria-hidden="true"
                     />
-                    <span>
-                      {isSinkUnavailable ? (
-                        hasPipelinesError ? (
-                          'Sink metadata and sibling pipelines are unavailable. Unable to verify destination collisions.'
-                        ) : (
-                          'Sink metadata unavailable. Unable to load sink details or verify destination collisions.'
-                        )
-                      ) : hasSinkError ? (
-                        <>
-                          Unable to refresh sink metadata for{' '}
-                          <span className="font-mono">{sinkName}</span>. Collision check may be
-                          outdated.
-                        </>
-                      ) : hasPipelinesError ? (
-                        <>
-                          Collision check unavailable on sink{' '}
-                          <span className="font-mono">{sinkName}</span>. Unable to load sibling
-                          pipelines.
-                        </>
-                      ) : hasTablesError ? (
-                        <>
-                          Unable to load policy tables to check collisions on sink{' '}
-                          <span className="font-mono">{sinkName}</span>.
-                        </>
-                      ) : collisionReport.uncheckedSiblingCount > 0 ? (
-                        <>
-                          Collision check incomplete on sink{' '}
-                          <span className="font-mono">{sinkName}</span> (
-                          {collisionReport.uncheckedSiblingCount} of{' '}
-                          {collisionReport.totalSiblingCount}{' '}
-                          {collisionReport.totalSiblingCount === 1
-                            ? 'sibling pipeline'
-                            : 'sibling pipelines'}{' '}
-                          unchecked).
-                        </>
-                      ) : (
-                        <>
-                          Unable to verify all sibling pipelines on sink{' '}
-                          <span className="font-mono">{sinkName}</span>.
-                        </>
+                    <div className="space-y-1">
+                      <p className="font-medium">
+                        Target collision on sink <span className="font-mono">{sinkName}</span>
+                      </p>
+                      {collisionReport.crossPipelineCollisions.length > 0 && (
+                        <p className="text-amber-900">
+                          {collisionReport.crossPipelineCollisions
+                            .slice(0, 3)
+                            .map(
+                              (c) =>
+                                `${c.target} conflicts with pipeline ${c.pipelineName} (v${c.policyVersion})`,
+                            )
+                            .join(', ')}
+                          {collisionReport.crossPipelineCollisions.length > 3
+                            ? ` +${collisionReport.crossPipelineCollisions.length - 3} more`
+                            : ''}
+                        </p>
                       )}
-                    </span>
+                      {collisionReport.intraPipelineDuplicates.length > 0 && (
+                        <p className="text-amber-900">
+                          Duplicate targets within this policy:{' '}
+                          {collisionReport.intraPipelineDuplicates
+                            .slice(0, 3)
+                            .map((d) => `${d.target} (${d.sourceTables.join(', ')})`)
+                            .join('; ')}
+                          {collisionReport.intraPipelineDuplicates.length > 3
+                            ? ` +${collisionReport.intraPipelineDuplicates.length - 3} more`
+                            : ''}
+                        </p>
+                      )}
+                    </div>
                   </div>
-                  {onRetry && (
-                    <button
-                      type="button"
-                      disabled={disabled || isRetrying}
-                      onClick={onRetry}
-                      className="inline-flex shrink-0 items-center gap-1 rounded-md border border-amber-400 bg-white px-2 py-1 text-[11px] font-medium text-amber-900 hover:bg-amber-100 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-700 disabled:opacity-50"
-                    >
-                      <RefreshCw
-                        className={`h-3 w-3 ${isRetrying ? 'animate-spin' : ''}`}
+                )}
+
+                {hasIncompleteCheck ? (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-2 text-[11px] text-amber-900">
+                    <div className="flex items-start gap-2 min-w-0">
+                      <AlertTriangle
+                        className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700"
                         aria-hidden="true"
                       />
-                      <span>{isRetrying ? 'Retrying…' : 'Retry'}</span>
-                    </button>
-                  )}
-                </div>
-              ) : tables.length === 0 ? (
-                <div className="flex items-center gap-1.5 text-[11px] text-slate-600">
-                  <Info className="h-3.5 w-3.5 shrink-0 text-slate-500" aria-hidden="true" />
-                  <span>No source tables selected to check for collisions.</span>
-                </div>
-              ) : hasCollisions ? (
-                collisionReport.totalSiblingCount > 0 && (
+                      <span>
+                        {isSinkUnavailable ? (
+                          hasPipelinesError ? (
+                            'Sink metadata and sibling pipelines are unavailable. Unable to verify destination collisions.'
+                          ) : (
+                            'Sink metadata unavailable. Unable to load sink details or verify destination collisions.'
+                          )
+                        ) : hasSinkError ? (
+                          <>
+                            Unable to refresh sink metadata for{' '}
+                            <span className="font-mono">{sinkName}</span>. Collision check may be
+                            outdated.
+                          </>
+                        ) : hasPipelinesError ? (
+                          <>
+                            Collision check unavailable on sink{' '}
+                            <span className="font-mono">{sinkName}</span>. Unable to load sibling
+                            pipelines.
+                          </>
+                        ) : hasTablesError ? (
+                          <>
+                            Unable to load policy tables to check collisions on sink{' '}
+                            <span className="font-mono">{sinkName}</span>.
+                          </>
+                        ) : collisionReport.uncheckedSiblingCount > 0 ? (
+                          <>
+                            Collision check incomplete on sink{' '}
+                            <span className="font-mono">{sinkName}</span> (
+                            {collisionReport.uncheckedSiblingCount} of{' '}
+                            {collisionReport.totalSiblingCount}{' '}
+                            {collisionReport.totalSiblingCount === 1
+                              ? 'sibling pipeline'
+                              : 'sibling pipelines'}{' '}
+                            unchecked).
+                          </>
+                        ) : (
+                          <>
+                            Unable to verify all sibling pipelines on sink{' '}
+                            <span className="font-mono">{sinkName}</span>.
+                          </>
+                        )}
+                      </span>
+                    </div>
+                    {onRetry && (
+                      <button
+                        type="button"
+                        disabled={disabled || isRetrying}
+                        onClick={onRetry}
+                        className="inline-flex shrink-0 items-center gap-1 rounded-md border border-amber-400 bg-white px-2 py-1 text-[11px] font-medium text-amber-900 hover:bg-amber-100 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-700 disabled:opacity-50"
+                      >
+                        <RefreshCw
+                          className={`h-3 w-3 ${isRetrying ? 'animate-spin' : ''}`}
+                          aria-hidden="true"
+                        />
+                        <span>{isRetrying ? 'Retrying…' : 'Retry'}</span>
+                      </button>
+                    )}
+                  </div>
+                ) : tables.length === 0 ? (
                   <div className="flex items-center gap-1.5 text-[11px] text-slate-600">
-                    <ListChecks
-                      className="h-3.5 w-3.5 shrink-0 text-slate-500"
+                    <Info className="h-3.5 w-3.5 shrink-0 text-slate-500" aria-hidden="true" />
+                    <span>No source tables selected to check for collisions.</span>
+                  </div>
+                ) : hasCollisions ? (
+                  collisionReport.totalSiblingCount > 0 && (
+                    <div className="flex items-center gap-1.5 text-[11px] text-slate-600">
+                      <ListChecks
+                        className="h-3.5 w-3.5 shrink-0 text-slate-500"
+                        aria-hidden="true"
+                      />
+                      <span>
+                        Checked {collisionReport.checkedSiblingCount} of{' '}
+                        {collisionReport.totalSiblingCount}{' '}
+                        {collisionReport.totalSiblingCount === 1
+                          ? 'sibling pipeline'
+                          : 'sibling pipelines'}{' '}
+                        on <span className="font-mono">{sinkName}</span>
+                      </span>
+                    </div>
+                  )
+                ) : isVerifiedClean ? (
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-emerald-800">
+                    <CheckCircle2
+                      className="h-3.5 w-3.5 shrink-0 text-emerald-700"
                       aria-hidden="true"
                     />
                     <span>
-                      Checked {collisionReport.checkedSiblingCount} of{' '}
-                      {collisionReport.totalSiblingCount}{' '}
-                      {collisionReport.totalSiblingCount === 1
-                        ? 'sibling pipeline'
-                        : 'sibling pipelines'}{' '}
-                      on <span className="font-mono">{sinkName}</span>
+                      No collisions on sink <span className="font-mono">{sinkName}</span>
+                      {collisionReport.totalSiblingCount > 0
+                        ? ` · Checked ${collisionReport.checkedSiblingCount} of ${collisionReport.totalSiblingCount} ${collisionReport.totalSiblingCount === 1 ? 'sibling pipeline' : 'sibling pipelines'}`
+                        : ''}
                     </span>
                   </div>
-                )
-              ) : isVerifiedClean ? (
-                <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-emerald-800">
-                  <CheckCircle2
-                    className="h-3.5 w-3.5 shrink-0 text-emerald-700"
-                    aria-hidden="true"
-                  />
-                  <span>
-                    No collisions on sink <span className="font-mono">{sinkName}</span>
-                    {collisionReport.totalSiblingCount > 0
-                      ? ` · Checked ${collisionReport.checkedSiblingCount} of ${collisionReport.totalSiblingCount} ${collisionReport.totalSiblingCount === 1 ? 'sibling pipeline' : 'sibling pipelines'}`
-                      : ''}
-                  </span>
-                </div>
-              ) : (
-                <div className="flex items-center gap-1.5 text-[11px] text-slate-600">
-                  <Info className="h-3.5 w-3.5 shrink-0 text-slate-500" aria-hidden="true" />
-                  <span>Fix invalid destination identifiers to verify collisions.</span>
-                </div>
-              )}
-            </div>
-          )}
+                ) : (
+                  <div className="flex items-center gap-1.5 text-[11px] text-slate-600">
+                    <Info className="h-3.5 w-3.5 shrink-0 text-slate-500" aria-hidden="true" />
+                    <span>Fix invalid destination identifiers to verify collisions.</span>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
         </div>
       </div>
     </section>

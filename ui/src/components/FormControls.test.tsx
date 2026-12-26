@@ -282,6 +282,65 @@ describe('FormControls', () => {
     expect(enabledRotate).not.toHaveAttribute('aria-describedby');
   });
 
+  it('keeps ActionButton focusable with aria-disabled="true" when preserveFocusWhenPending is set', () => {
+    const onClick = vi.fn();
+    const { rerender } = render(
+      <ActionButton
+        tone="outlined-primary"
+        preserveFocusWhenPending
+        pendingLabel="Refreshing…"
+        onClick={onClick}
+      >
+        Refresh
+      </ActionButton>,
+    );
+
+    const btn = screen.getByRole('button', { name: 'Refresh' });
+    btn.focus();
+    expect(btn).toHaveFocus();
+    expect(btn).toBeEnabled();
+    expect(btn).not.toHaveAttribute('aria-disabled');
+
+    rerender(
+      <ActionButton
+        tone="outlined-primary"
+        pending
+        preserveFocusWhenPending
+        pendingLabel="Refreshing…"
+        onClick={onClick}
+      >
+        Refresh
+      </ActionButton>,
+    );
+
+    const pendingBtn = screen.getByRole('button', { name: 'Refreshing…' });
+    expect(pendingBtn).toHaveFocus();
+    expect(pendingBtn).not.toBeDisabled();
+    expect(pendingBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(pendingBtn).toHaveAttribute('aria-busy', 'true');
+    expect(pendingBtn).toHaveClass('aria-disabled:cursor-not-allowed', 'aria-disabled:opacity-50');
+    fireEvent.click(pendingBtn);
+    expect(onClick).not.toHaveBeenCalled();
+
+    // Explicit disabled still applies native disabled even when preserveFocusWhenPending is set.
+    rerender(
+      <ActionButton
+        tone="outlined-primary"
+        disabled
+        pending
+        preserveFocusWhenPending
+        pendingLabel="Refreshing…"
+        onClick={onClick}
+      >
+        Refresh
+      </ActionButton>,
+    );
+
+    const disabledBtn = screen.getByRole('button', { name: 'Refreshing…' });
+    expect(disabledBtn).toBeDisabled();
+    expect(disabledBtn).not.toHaveAttribute('aria-disabled');
+  });
+
   it('renders Switch with role="switch", aria-checked, Material 3 tokens, sizes, disabledReason, and ref forwarding', () => {
     const switchRef = createRef<HTMLButtonElement>();
     const onClick = vi.fn();

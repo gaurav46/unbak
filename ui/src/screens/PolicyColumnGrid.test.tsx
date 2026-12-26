@@ -1,7 +1,7 @@
 import { useState } from 'react';
-import { render, screen, within } from '@testing-library/react';
+import { fireEvent, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { PolicyColumnRule, PolicyEnvironment } from '../api/types';
 import { filterColumnRows, type ColumnRowView } from '../lib/policyColumnRows';
 import {
@@ -249,14 +249,85 @@ describe('PolicyColumnGrid column comments and filter', () => {
     expect(summarySelect).toHaveAttribute('aria-invalid', 'true');
     const summaryRow = summarySelect.closest('[role="row"]') as HTMLElement;
     expect(summaryRow).toHaveAttribute('data-lower-env-forbidden', 'true');
-    expect(within(summaryRow).getByRole('alert')).toHaveTextContent(
-      /blocked in lower-env: resampling can leak real phi/i,
-    );
+    const summaryAlert = within(summaryRow).getByRole('alert');
+    expect(summaryAlert).toHaveTextContent(/blocked in lower-env: resampling can leak real phi/i);
+    expect(summarySelect).toHaveAttribute('aria-describedby', summaryAlert.id);
 
+    // Non-forbidden sensitive column links its action select to the blockedHint via aria-describedby.
+    const ssnRow = ssnSelect.closest('[role="row"]') as HTMLElement;
+    const ssnHint = within(ssnRow).getByText(
+      /blocked in lower-env: keep, generalize, cast, noise, categorical/i,
+    );
+    expect(ssnSelect).toHaveAttribute('aria-describedby', ssnHint.id);
+
+    // Activating quick-fix updates the action and moves focus to the action Select.
     await user.click(within(summaryRow).getByRole('button', { name: 'Use drop' }));
     expect(summarySelect).toHaveValue('drop');
+    expect(summarySelect).toHaveFocus();
     expect(summaryRow).not.toHaveAttribute('data-lower-env-forbidden');
     expect(within(summaryRow).queryByRole('alert')).toBeNull();
+  });
+
+  it('traps Tab and Shift+Tab inside ColumnCommentPopover and restores focus to trigger or #main-content', async () => {
+    const user = userEvent.setup();
+    render(
+      <main id="main-content" tabIndex={-1}>
+        <ColumnGridHarness
+          initialRules={[
+            {
+              column: 'mrn',
+              action: 'tokenize',
+              classification: 'phi.direct',
+              comment: 'Existing note',
+            },
+          ]}
+        />
+      </main>,
+    );
+
+    const editBtn = screen.getByRole('button', { name: /edit comment for dbo\.Patients\.mrn/i });
+    await user.click(editBtn);
+
+    const popover = screen.getByTestId('column-comment-popover');
+    const textarea = within(popover).getByRole('textbox', {
+      name: /comment for dbo\.Patients\.mrn/i,
+    });
+    const clearBtn = within(popover).getByRole('button', { name: 'Clear' });
+    const saveBtn = within(popover).getByRole('button', { name: 'Save' });
+
+    expect(textarea).toHaveFocus();
+    await user.tab();
+    expect(clearBtn).toHaveFocus();
+    await user.tab();
+    expect(saveBtn).toHaveFocus();
+    // Wrapping forward from last element returns to textarea rather than document.body.
+    await user.tab();
+    expect(textarea).toHaveFocus();
+    // Wrapping backward from first element moves to Save button rather than document.body.
+    await user.tab({ shift: true });
+    expect(saveBtn).toHaveFocus();
+
+    // Closing via Escape restores focus to trigger button when connected.
+    await user.keyboard('{Escape}');
+    expect(screen.queryByTestId('column-comment-popover')).toBeNull();
+    expect(editBtn).toHaveFocus();
+
+    // Closing via Save restores focus to trigger button when connected.
+    await user.click(editBtn);
+    await user.click(
+      within(screen.getByTestId('column-comment-popover')).getByRole('button', { name: 'Save' }),
+    );
+    expect(screen.queryByTestId('column-comment-popover')).toBeNull();
+    expect(editBtn).toHaveFocus();
+
+    // Enable "Has comment" filter, then Clear comment -> row unmounts and focus falls back to #main-content.
+    await user.click(screen.getByRole('checkbox', { name: /has comment/i }));
+    await user.click(screen.getByRole('button', { name: /edit comment for dbo\.Patients\.mrn/i }));
+    await user.click(
+      within(screen.getByTestId('column-comment-popover')).getByRole('button', { name: 'Clear' }),
+    );
+    expect(screen.queryByTestId('column-comment-popover')).toBeNull();
+    expect(document.getElementById('main-content')).toHaveFocus();
   });
 
   it('keeps all actions enabled in prod-analytics', () => {
@@ -275,5 +346,213 @@ describe('PolicyColumnGrid column comments and filter', () => {
     expect(within(ssnSelect).getByRole('option', { name: 'categorical' })).toBeEnabled();
     expect(within(ssnSelect).getByRole('option', { name: 'keep' })).toBeEnabled();
     expect(screen.queryByRole('alert')).toBeNull();
+  });
+});
+
+describe('PolicyColumnGrid lower-env height memoization and scroll scaling', () => {
+  function buildLargeLowerEnvRows(count: number): PolicyColumnRule[] {
+    return Array.from({ length: count }, (_, i) => ({
+      column: `col_${String(i).padStart(3, '0')}`,
+      action: i % 5 === 0 ? 'categorical' : i % 2 === 0 ? 'tokenize' : 'keep',
+      classification: i % 2 === 0 ? 'phi.direct' : 'public',
+    }));
+  }
+
+  it('bounds getRow calls per scroll tick to rendered viewport plus overscan on a 240-row lower-env grid', () => {
+    const rowCount = 240;
+    const overscan = 8;
+    const rules = buildLargeLowerEnvRows(rowCount);
+    const getRowRuleSpy = vi.fn((index: number) => rules[index]);
+    const getRowSpy = vi.fn((index: number): PolicyColumnGridRow | undefined => {
+      const rule = rules[index];
+      if (!rule) return undefined;
+      return {
+        rowKey: `dbo.LargeTable.${rule.column}`,
+        tableKey: 'dbo.LargeTable',
+        name: rule.column,
+        ariaLabelName: `dbo.LargeTable.${rule.column}`,
+        catalogLabel: rule.classification ?? null,
+        rule,
+        tableIncluded: true,
+        selected: false,
+        isPreviewing: false,
+        isConfiguring: false,
+      };
+    });
+
+    render(
+      <div>
+        <h2 id="large-grid-heading">Large Columns</h2>
+        <PolicyColumnGrid
+          scrollContainerTestId="large-column-grid"
+          scrollContainerAriaLabel="Large columns"
+          scrollContainerClassName="h-[320px]"
+          tableAriaLabelledBy="large-grid-heading"
+          rowCount={rowCount}
+          estimateRowHeight={48}
+          initialRect={{ width: 960, height: 320 }}
+          overscan={overscan}
+          rowHeightDataKey={rules}
+          getRowRule={getRowRuleSpy}
+          getRow={getRowSpy}
+          allVisibleSelected={false}
+          someVisibleSelected={false}
+          onToggleSelectAllVisible={() => {}}
+          editable={true}
+          environment="lower-env"
+          canPreview={false}
+          presetsById={new Map()}
+          onToggleSelectRow={() => {}}
+          onSetColumn={() => {}}
+          onPatchColumn={() => {}}
+        />
+      </div>,
+    );
+
+    const grid = screen.getByTestId('large-column-grid');
+    getRowSpy.mockClear();
+    getRowRuleSpy.mockClear();
+
+    const scrollOffsets = [240, 960, 2400, 4800, 7200, 9600];
+    for (const offset of scrollOffsets) {
+      getRowSpy.mockClear();
+      grid.scrollTop = offset;
+      fireEvent.scroll(grid);
+
+      const renderedCount = grid.querySelectorAll('[data-index]').length;
+      expect(renderedCount).toBeGreaterThan(0);
+      expect(renderedCount).toBeLessThan(rowCount);
+      // Viewport (~320 / 48 ≈ 7 rows) + 2 * overscan (16) = ~23 rendered rows.
+      expect(getRowSpy.mock.calls.length).toBeGreaterThan(0);
+      expect(getRowSpy.mock.calls.length).toBeLessThanOrEqual(renderedCount);
+      expect(getRowSpy.mock.calls.length).toBeLessThan(rowCount / 4);
+    }
+
+    // Scroll ticks must not rescan rowHeightSignature via getRowRule.
+    expect(getRowRuleSpy).not.toHaveBeenCalled();
+  });
+
+  it('skips full-grid height scans on comment popover toggle and unchanged rowHeightDataKey re-renders, and recalculates height on forbidden/allowed action changes', async () => {
+    const user = userEvent.setup();
+    const rowCount = 200;
+    const getRowRuleSpy = vi.fn();
+
+    function MemoizedHeightHarness() {
+      const [rules, setRules] = useState<PolicyColumnRule[]>(() =>
+        buildLargeLowerEnvRows(rowCount),
+      );
+      const [selectedRowKey, setSelectedRowKey] = useState<string | null>(null);
+
+      return (
+        <div>
+          <h2 id="memo-grid-heading">Memoized Columns</h2>
+          <button
+            type="button"
+            onClick={() =>
+              setSelectedRowKey((prev) =>
+                prev === 'dbo.LargeTable.col_000' ? null : 'dbo.LargeTable.col_000',
+              )
+            }
+          >
+            Toggle selection
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              setRules((prev) =>
+                prev.map((rule, idx) =>
+                  idx === 0
+                    ? {
+                        ...rule,
+                        action: rule.action === 'categorical' ? 'tokenize' : 'categorical',
+                      }
+                    : rule,
+                ),
+              )
+            }
+          >
+            Toggle row 0 action
+          </button>
+          <PolicyColumnGrid
+            scrollContainerTestId="memo-column-grid"
+            scrollContainerAriaLabel="Memoized columns"
+            scrollContainerClassName="h-[320px]"
+            tableAriaLabelledBy="memo-grid-heading"
+            rowCount={rules.length}
+            estimateRowHeight={48}
+            initialRect={{ width: 960, height: 320 }}
+            rowHeightDataKey={rules}
+            getRowRule={(index) => {
+              getRowRuleSpy(index);
+              return rules[index];
+            }}
+            getRow={(index): PolicyColumnGridRow | undefined => {
+              const rule = rules[index];
+              if (!rule) return undefined;
+              const rowKey = `dbo.LargeTable.${rule.column}`;
+              return {
+                rowKey,
+                tableKey: 'dbo.LargeTable',
+                name: rule.column,
+                ariaLabelName: rowKey,
+                catalogLabel: rule.classification ?? null,
+                rule,
+                tableIncluded: true,
+                selected: selectedRowKey === rowKey,
+                isPreviewing: false,
+                isConfiguring: false,
+              };
+            }}
+            allVisibleSelected={false}
+            someVisibleSelected={selectedRowKey !== null}
+            onToggleSelectAllVisible={() => {}}
+            editable={true}
+            environment="lower-env"
+            canPreview={false}
+            presetsById={new Map()}
+            onToggleSelectRow={(rowKey) => setSelectedRowKey(rowKey)}
+            onSetColumn={() => {}}
+            onPatchColumn={() => {}}
+          />
+        </div>
+      );
+    }
+
+    render(<MemoizedHeightHarness />);
+    const grid = screen.getByTestId('memo-column-grid');
+
+    // Row 0 starts with forbidden action 'categorical' on 'phi.direct' -> 84px height.
+    const row0Initial = grid.querySelector('[data-index="0"]') as HTMLElement;
+    expect(row0Initial).not.toBeNull();
+    expect(row0Initial.style.height).toBe('84px');
+
+    getRowRuleSpy.mockClear();
+
+    // 1. Opening and closing the comment popover (activeCommentTarget state) performs zero height scans.
+    const commentBtn = screen.getByRole('button', {
+      name: /add comment for dbo\.LargeTable\.col_000/i,
+    });
+    await user.click(commentBtn);
+    expect(screen.getByTestId('column-comment-popover')).toBeInTheDocument();
+    await user.keyboard('{Escape}');
+    expect(screen.queryByTestId('column-comment-popover')).toBeNull();
+    expect(getRowRuleSpy).not.toHaveBeenCalled();
+
+    // 2. Parent re-render with unchanged rowHeightDataKey (toggling selection) performs zero height scans.
+    await user.click(screen.getByRole('button', { name: 'Toggle selection' }));
+    expect(getRowRuleSpy).not.toHaveBeenCalled();
+
+    // 3. Updating row 0 from forbidden ('categorical') to allowed ('tokenize') recalculates height to 68px.
+    await user.click(screen.getByRole('button', { name: 'Toggle row 0 action' }));
+    expect(getRowRuleSpy).toHaveBeenCalled();
+    const row0Allowed = grid.querySelector('[data-index="0"]') as HTMLElement;
+    expect(row0Allowed.style.height).toBe('68px');
+
+    // 4. Updating row 0 back to forbidden ('categorical') recalculates height back to 84px.
+    getRowRuleSpy.mockClear();
+    await user.click(screen.getByRole('button', { name: 'Toggle row 0 action' }));
+    expect(getRowRuleSpy).toHaveBeenCalled();
+    const row0ForbiddenAgain = grid.querySelector('[data-index="0"]') as HTMLElement;
+    expect(row0ForbiddenAgain.style.height).toBe('84px');
   });
 });

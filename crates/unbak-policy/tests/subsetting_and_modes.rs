@@ -1419,3 +1419,365 @@ fn out_of_subset_mode_truncate_truncates_only_unconnected_tables_and_protects_tr
     let parsed: SubsettingConfig = serde_json::from_str(legacy_json).expect("legacy json");
     assert_eq!(parsed.out_of_subset_mode, OutOfSubsetTableMode::Full);
 }
+
+fn wide_table_fixture(
+    name: &str,
+    extra_cols: usize,
+    fk_cols: &[&str],
+    foreign_keys: Vec<ForeignKeyMeta>,
+    mode: TableMode,
+) -> (
+    TableMeta,
+    TablePolicy,
+    BTreeMap<String, ClassificationLabel>,
+) {
+    let id = TableId::new("dbo", name);
+    let mut columns = vec![col("id", 0, LogicalType::Int64, true)];
+    let mut col_policies = vec![ColumnPolicy::new("id", ColumnRule::Keep)];
+    let mut cls = BTreeMap::from([("id".to_owned(), ClassificationLabel::Public)]);
+    let mut ordinal = 1u32;
+
+    for &fk_col in fk_cols {
+        columns.push(col(fk_col, ordinal, LogicalType::Int64, false));
+        col_policies.push(ColumnPolicy::new(fk_col, ColumnRule::Keep));
+        cls.insert(fk_col.to_owned(), ClassificationLabel::Public);
+        ordinal += 1;
+    }
+    for i in 0..extra_cols {
+        let attr = format!("attr_{i:03}");
+        columns.push(col(&attr, ordinal, LogicalType::Utf8, false));
+        col_policies.push(ColumnPolicy::new(attr.clone(), ColumnRule::Keep));
+        cls.insert(attr, ClassificationLabel::Public);
+        ordinal += 1;
+    }
+
+    let meta = TableMeta {
+        id: id.clone(),
+        columns,
+        primary_key: vec!["id".to_owned()],
+        foreign_keys,
+        estimated_rows: Some(1_000),
+        estimated_bytes: None,
+    };
+    let policy = TablePolicy {
+        table: id,
+        mode,
+        columns: col_policies,
+        row_rules: vec![],
+        entity_binding: None,
+        extra_entity_keys: BTreeMap::new(),
+    };
+    (meta, policy, cls)
+}
+
+fn assert_identical_compile_error(
+    policy: &PolicySpec,
+    catalog: &Catalog,
+    cls: &BTreeMap<TableId, BTreeMap<String, ClassificationLabel>>,
+) -> PolicyError {
+    let approved_err = PolicyCompiler::compile_policy(policy, catalog, cls)
+        .expect_err("compile_policy should fail");
+    let preview_err = PolicyCompiler::compile_policy_preview(policy, catalog, cls)
+        .expect_err("compile_policy_preview should fail");
+    assert_eq!(format!("{approved_err:?}"), format!("{preview_err:?}"));
+    assert_eq!(approved_err.to_string(), preview_err.to_string());
+    approved_err
+}
+
+fn assert_unknown_column(err: &PolicyError, expected_table: &str, expected_col: &str) {
+    assert!(
+        matches!(
+            err,
+            PolicyError::UnknownColumn { table, column }
+                if table == expected_table && column == expected_col
+        ),
+        "expected UnknownColumn({expected_table}.{expected_col}), got {err:?}"
+    );
+}
+
+#[test]
+fn wide_tables_with_multiple_physical_and_virtual_fks_compile_identically() {
+    let accounts_id = TableId::new("dbo", "accounts");
+    let orders_id = TableId::new("dbo", "orders");
+    let line_items_id = TableId::new("dbo", "line_items");
+
+    let (acc_meta, acc_pol, acc_cls) =
+        wide_table_fixture("accounts", 60, &[], vec![], TableMode::DeIdentify);
+    let (ord_meta, ord_pol, ord_cls) = wide_table_fixture(
+        "orders",
+        60,
+        &[
+            "account_id",
+            "billing_account_id",
+            "v_owner_id",
+            "v_sponsor_id",
+        ],
+        vec![
+            ForeignKeyMeta {
+                name: "fk_orders_account".to_owned(),
+                columns: vec!["account_id".to_owned()],
+                referenced_table: accounts_id.clone(),
+                referenced_columns: vec!["id".to_owned()],
+            },
+            ForeignKeyMeta {
+                name: "fk_orders_billing".to_owned(),
+                columns: vec!["billing_account_id".to_owned()],
+                referenced_table: accounts_id.clone(),
+                referenced_columns: vec!["id".to_owned()],
+            },
+        ],
+        TableMode::DeIdentify,
+    );
+    let (item_meta, item_pol, item_cls) = wide_table_fixture(
+        "line_items",
+        60,
+        &["order_id", "account_id", "v_order_id", "v_account_id"],
+        vec![
+            ForeignKeyMeta {
+                name: "fk_items_order".to_owned(),
+                columns: vec!["order_id".to_owned()],
+                referenced_table: orders_id.clone(),
+                referenced_columns: vec!["id".to_owned()],
+            },
+            ForeignKeyMeta {
+                name: "fk_items_account".to_owned(),
+                columns: vec!["account_id".to_owned()],
+                referenced_table: accounts_id.clone(),
+                referenced_columns: vec!["id".to_owned()],
+            },
+        ],
+        TableMode::DeIdentify,
+    );
+
+    let catalog = Catalog {
+        source_kind: "synthetic".to_owned(),
+        database_name: Some("wide_test".to_owned()),
+        snapshot_id: Some("snap-wide".to_owned()),
+        tables: vec![acc_meta, ord_meta, item_meta],
+    };
+    let cls = BTreeMap::from([
+        (accounts_id.clone(), acc_cls),
+        (orders_id.clone(), ord_cls),
+        (line_items_id.clone(), item_cls),
+    ]);
+    let policy = PolicySpec {
+        id: "pol-wide-fks".to_owned(),
+        version: 1,
+        state: PolicyState::Approved,
+        environment: EnvironmentTag::LowerEnv,
+        tables: vec![acc_pol, ord_pol, item_pol],
+        subsetting: Some(SubsettingConfig {
+            targets: vec![SubsetTarget {
+                target_table: accounts_id.clone(),
+                sample_percent: 25.0,
+                root_predicate: Some(RowPredicate::parse("attr_000 = 'active'").expect("pred")),
+            }],
+            seed_ref: "seed-wide".to_owned(),
+            lookup_mode: LookupTableMode::Full,
+            out_of_subset_mode: unbak_policy::OutOfSubsetTableMode::Full,
+            cycle_break_edges: vec![],
+            virtual_foreign_keys: vec![
+                VirtualForeignKey {
+                    name: "vfk_orders_owner".to_owned(),
+                    child_table: orders_id.clone(),
+                    child_columns: vec!["v_owner_id".to_owned()],
+                    parent_table: accounts_id.clone(),
+                    parent_columns: vec!["id".to_owned()],
+                },
+                VirtualForeignKey {
+                    name: "vfk_orders_sponsor".to_owned(),
+                    child_table: orders_id.clone(),
+                    child_columns: vec!["v_sponsor_id".to_owned()],
+                    parent_table: accounts_id.clone(),
+                    parent_columns: vec!["id".to_owned()],
+                },
+                VirtualForeignKey {
+                    name: "vfk_items_order".to_owned(),
+                    child_table: line_items_id.clone(),
+                    child_columns: vec!["v_order_id".to_owned()],
+                    parent_table: orders_id.clone(),
+                    parent_columns: vec!["id".to_owned()],
+                },
+                VirtualForeignKey {
+                    name: "vfk_items_account".to_owned(),
+                    child_table: line_items_id.clone(),
+                    child_columns: vec!["v_account_id".to_owned()],
+                    parent_table: accounts_id.clone(),
+                    parent_columns: vec!["id".to_owned()],
+                },
+            ],
+        }),
+    };
+
+    let approved = PolicyCompiler::compile_policy(&policy, &catalog, &cls).expect("approved");
+    let preview = PolicyCompiler::compile_policy_preview(&policy, &catalog, &cls).expect("preview");
+    assert_eq!(approved, preview);
+    assert_eq!(approved.waves.len(), 3);
+    assert_eq!(approved.waves[0].tables[0].table, accounts_id);
+    assert_eq!(approved.waves[1].tables[0].table, orders_id);
+    assert_eq!(approved.waves[2].tables[0].table, line_items_id);
+
+    match &approved.waves[1].tables[0].role {
+        SubsetTableRole::Downstream { parent_filters } => {
+            let names: Vec<&str> = parent_filters
+                .iter()
+                .map(|f| f.constraint_name.as_str())
+                .collect();
+            assert_eq!(
+                names,
+                vec![
+                    "fk_orders_account",
+                    "fk_orders_billing",
+                    "vfk_orders_owner",
+                    "vfk_orders_sponsor",
+                ]
+            );
+        }
+        other => panic!("expected Downstream role for orders, got {other:?}"),
+    }
+}
+
+#[test]
+fn self_referential_fks_validate_columns_and_match_preview() {
+    let emp_id = TableId::new("dbo", "employees");
+    let (emp_meta, emp_pol, emp_cls) = wide_table_fixture(
+        "employees",
+        40,
+        &["manager_id", "mentor_id"],
+        vec![ForeignKeyMeta {
+            name: "fk_emp_manager".to_owned(),
+            columns: vec!["manager_id".to_owned()],
+            referenced_table: emp_id.clone(),
+            referenced_columns: vec!["id".to_owned()],
+        }],
+        TableMode::DeIdentify,
+    );
+    let mut catalog = Catalog {
+        source_kind: "synthetic".to_owned(),
+        database_name: Some("self_ref".to_owned()),
+        snapshot_id: Some("snap-self".to_owned()),
+        tables: vec![emp_meta],
+    };
+    let cls = BTreeMap::from([(emp_id.clone(), emp_cls)]);
+    let mut policy = PolicySpec {
+        id: "pol-self-ref".to_owned(),
+        version: 1,
+        state: PolicyState::Approved,
+        environment: EnvironmentTag::LowerEnv,
+        tables: vec![emp_pol],
+        subsetting: Some(SubsettingConfig {
+            targets: vec![SubsetTarget {
+                target_table: emp_id.clone(),
+                sample_percent: 50.0,
+                root_predicate: None,
+            }],
+            seed_ref: "seed-self".to_owned(),
+            lookup_mode: LookupTableMode::Full,
+            out_of_subset_mode: unbak_policy::OutOfSubsetTableMode::Full,
+            cycle_break_edges: vec![CycleBreakEdge {
+                from_table: emp_id.clone(),
+                constraint_name: "fk_emp_manager".to_owned(),
+            }],
+            virtual_foreign_keys: vec![],
+        }),
+    };
+
+    // Valid broken self-referential physical FK compiles identically in approved and preview modes.
+    let approved = PolicyCompiler::compile_policy(&policy, &catalog, &cls).expect("approved");
+    let preview = PolicyCompiler::compile_policy_preview(&policy, &catalog, &cls).expect("preview");
+    assert_eq!(approved, preview);
+    assert_eq!(approved.waves.len(), 1);
+
+    // Self-referential physical FK with unknown child + parent columns reports child column first.
+    policy
+        .subsetting
+        .as_mut()
+        .unwrap()
+        .cycle_break_edges
+        .clear();
+    catalog.tables[0].foreign_keys[0].columns = vec!["missing_mgr".to_owned()];
+    catalog.tables[0].foreign_keys[0].referenced_columns = vec!["missing_pk".to_owned()];
+    let err = assert_identical_compile_error(&policy, &catalog, &cls);
+    assert_unknown_column(&err, "dbo.employees", "missing_mgr");
+
+    // Self-referential virtual FK with unknown parent column fails with UnknownColumn.
+    catalog.tables[0].foreign_keys.clear();
+    policy.subsetting.as_mut().unwrap().virtual_foreign_keys = vec![VirtualForeignKey {
+        name: "vfk_emp_mentor".to_owned(),
+        child_table: emp_id.clone(),
+        child_columns: vec!["mentor_id".to_owned()],
+        parent_table: emp_id,
+        parent_columns: vec!["missing_parent_col".to_owned()],
+    }];
+    let err = assert_identical_compile_error(&policy, &catalog, &cls);
+    assert_unknown_column(&err, "dbo.employees", "missing_parent_col");
+}
+
+#[test]
+fn virtual_fk_invalid_columns_rejected_for_active_and_inactive_tables() {
+    let parent_id = TableId::new("dbo", "customers");
+    let child_id = TableId::new("dbo", "orders");
+
+    for (child_mode, parent_mode) in [
+        (TableMode::DeIdentify, TableMode::DeIdentify),
+        (TableMode::Truncate, TableMode::DeIdentify),
+        (TableMode::PreserveDestination, TableMode::DeIdentify),
+    ] {
+        let (parent_meta, parent_pol, parent_cls) =
+            wide_table_fixture("customers", 30, &[], vec![], parent_mode);
+        let (child_meta, child_pol, child_cls) =
+            wide_table_fixture("orders", 30, &["customer_id"], vec![], child_mode);
+        let catalog = Catalog {
+            source_kind: "synthetic".to_owned(),
+            database_name: Some("vfk_err".to_owned()),
+            snapshot_id: Some("snap-vfk-err".to_owned()),
+            tables: vec![parent_meta, child_meta],
+        };
+        let cls = BTreeMap::from([
+            (parent_id.clone(), parent_cls),
+            (child_id.clone(), child_cls),
+        ]);
+        let mut policy = PolicySpec {
+            id: "pol-vfk-err".to_owned(),
+            version: 1,
+            state: PolicyState::Approved,
+            environment: EnvironmentTag::LowerEnv,
+            tables: vec![parent_pol, child_pol],
+            subsetting: Some(SubsettingConfig {
+                targets: vec![SubsetTarget {
+                    target_table: parent_id.clone(),
+                    sample_percent: 10.0,
+                    root_predicate: None,
+                }],
+                seed_ref: "seed-vfk".to_owned(),
+                lookup_mode: LookupTableMode::Full,
+                out_of_subset_mode: unbak_policy::OutOfSubsetTableMode::Full,
+                cycle_break_edges: vec![],
+                virtual_foreign_keys: vec![VirtualForeignKey {
+                    name: "vfk_orders_customers".to_owned(),
+                    child_table: child_id.clone(),
+                    child_columns: vec!["no_such_child_col".to_owned()],
+                    parent_table: parent_id.clone(),
+                    parent_columns: vec!["id".to_owned()],
+                }],
+            }),
+        };
+
+        let err = assert_identical_compile_error(&policy, &catalog, &cls);
+        assert_unknown_column(&err, "dbo.orders", "no_such_child_col");
+
+        let vfk = &mut policy.subsetting.as_mut().unwrap().virtual_foreign_keys[0];
+        vfk.child_columns = vec!["customer_id".to_owned()];
+        vfk.parent_columns = vec!["no_such_parent_col".to_owned()];
+        let err = assert_identical_compile_error(&policy, &catalog, &cls);
+        assert_unknown_column(&err, "dbo.customers", "no_such_parent_col");
+
+        let vfk = &mut policy.subsetting.as_mut().unwrap().virtual_foreign_keys[0];
+        vfk.parent_columns = vec!["id".to_owned(), "attr_000".to_owned()];
+        let err = assert_identical_compile_error(&policy, &catalog, &cls);
+        assert!(
+            matches!(err, PolicyError::InvalidSubsetting { ref reason } if reason.contains("mismatched or empty column lists")),
+            "expected InvalidSubsetting for mismatched arity, got {err:?}"
+        );
+    }
+}

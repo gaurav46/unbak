@@ -5,6 +5,8 @@
 //! - Sparse, zero-match, and full-match `ConditionalColumn` overrides
 //! - Zero-match and partial-match (single & multi-predicate) `ExcludeWhen` row exclusions
 //! - Ordered capture-group `RegexMask` (`replace_all` true/false and `NoMatchFallback::Redact`)
+//! - Typed `Constant` replacement across primitive, decimal, string, and UUID columns
+//!   (`preserve_nulls` enabled and disabled)
 //!
 //! Run with:
 //! `cargo bench -p unbak-deid --bench deid_batch_throughput`
@@ -17,7 +19,9 @@ use std::hint::black_box;
 use std::sync::Arc;
 use std::time::Instant;
 
-use arrow_array::{Date32Array, Int64Array, RecordBatch, StringArray};
+use arrow_array::{
+    Date32Array, Decimal128Array, FixedSizeBinaryArray, Int64Array, RecordBatch, StringArray,
+};
 use arrow_schema::{DataType, Field, Schema};
 use unbak_core::{ColumnMeta, TableId, TableMeta, Transform};
 use unbak_deid::{CategoricalProfiler, DeidTransform};
@@ -2284,6 +2288,151 @@ async fn run_categorical_benches(keys: &EnvelopeKeyProvider) {
     bench_profiler_scenario("categorical_profile_pass1_1024cats", &batch_prof, 2_048);
 }
 
+fn build_constant_batch(rows: usize) -> (TableMeta, RecordBatch) {
+    let table_id = TableId::new("dbo", "constant_bench");
+    let dec_ty = LogicalType::decimal(10, 2).expect("decimal(10, 2)");
+    let meta = TableMeta {
+        id: table_id,
+        columns: vec![
+            col_meta(0, "id", LogicalType::Int64, false),
+            col_meta(1, "counter", LogicalType::Int64, true),
+            col_meta(2, "amount", dec_ty, true),
+            col_meta(3, "status", LogicalType::Utf8, true),
+            col_meta(4, "external_id", LogicalType::Uuid, true),
+        ],
+        primary_key: vec!["id".to_owned()],
+        foreign_keys: vec![],
+        estimated_rows: Some(rows as u64),
+        estimated_bytes: None,
+    };
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("counter", DataType::Int64, true),
+        Field::new("amount", DataType::Decimal128(10, 2), true),
+        Field::new("status", DataType::Utf8, true),
+        Field::new("external_id", DataType::FixedSizeBinary(16), true),
+    ]));
+
+    let ids: Vec<i64> = (0..rows)
+        .map(|i| i64::try_from(i + 1).expect("i64"))
+        .collect();
+    let counters: Vec<Option<i64>> = (0..rows)
+        .map(|i| (i % 10 != 0).then(|| i64::try_from(i).expect("i64")))
+        .collect();
+    let amounts: Vec<Option<i128>> = (0..rows)
+        .map(|i| (i % 10 != 0).then(|| i128::try_from(i * 100 + 25).expect("i128")))
+        .collect();
+    let statuses: Vec<Option<&str>> = (0..rows)
+        .map(|i| (i % 10 != 0).then_some("PENDING"))
+        .collect();
+    let uuids = FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+        (0..rows).map(|i| {
+            (i % 10 != 0).then(|| {
+                let mut bytes = [0_u8; 16];
+                bytes[..8].copy_from_slice(&(i as u64).to_be_bytes());
+                bytes
+            })
+        }),
+        16,
+    )
+    .expect("uuid array");
+
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from(ids)),
+            Arc::new(Int64Array::from(counters)),
+            Arc::new(Decimal128Array::from(amounts).with_data_type(DataType::Decimal128(10, 2))),
+            Arc::new(StringArray::from(statuses)),
+            Arc::new(uuids),
+        ],
+    )
+    .expect("constant bench batch");
+
+    (meta, batch)
+}
+
+async fn build_constant_transform(
+    meta: &TableMeta,
+    keys: &EnvelopeKeyProvider,
+    preserve_nulls: bool,
+) -> DeidTransform {
+    let policy = PolicySpec {
+        subsetting: None,
+        id: format!("pol-bench-constant-preserve-{preserve_nulls}"),
+        version: 1,
+        state: PolicyState::Approved,
+        environment: EnvironmentTag::LowerEnv,
+        tables: vec![TablePolicy {
+            mode: unbak_policy::TableMode::DeIdentify,
+            table: meta.id.clone(),
+            columns: vec![
+                ColumnPolicy::new("id", ColumnRule::Keep),
+                ColumnPolicy::new(
+                    "counter",
+                    ColumnRule::Constant {
+                        value: "42".to_owned(),
+                        preserve_nulls,
+                    },
+                ),
+                ColumnPolicy::new(
+                    "amount",
+                    ColumnRule::Constant {
+                        value: "99.95".to_owned(),
+                        preserve_nulls,
+                    },
+                ),
+                ColumnPolicy::new(
+                    "status",
+                    ColumnRule::Constant {
+                        value: "REDACTED_STATUS".to_owned(),
+                        preserve_nulls,
+                    },
+                ),
+                ColumnPolicy::new(
+                    "external_id",
+                    ColumnRule::Constant {
+                        value: "00112233-4455-6677-8899-aabbccddeeff".to_owned(),
+                        preserve_nulls,
+                    },
+                ),
+            ],
+            row_rules: vec![],
+            entity_binding: None,
+            extra_entity_keys: BTreeMap::new(),
+        }],
+    };
+    let classifications = BTreeMap::from([
+        ("id".to_owned(), ClassificationLabel::Public),
+        ("counter".to_owned(), ClassificationLabel::PhiQuasi),
+        ("amount".to_owned(), ClassificationLabel::PhiQuasi),
+        ("status".to_owned(), ClassificationLabel::PhiQuasi),
+        ("external_id".to_owned(), ClassificationLabel::PhiDirect),
+    ]);
+    let plan = PolicyCompiler::compile(&policy, meta, &classifications).expect("compile constant");
+    DeidTransform::from_plan(plan, keys)
+        .await
+        .expect("build constant transform")
+}
+
+async fn run_constant_benches(keys: &EnvelopeKeyProvider) {
+    let (meta_const, batch_const) = build_constant_batch(ROWS_PER_BATCH);
+    let t_keep_nulls = build_constant_transform(&meta_const, keys, true).await;
+    bench_scenario(
+        "constant_4cols_prim_dec_str_uuid_preserve_nulls",
+        &t_keep_nulls,
+        &batch_const,
+    );
+
+    let t_overwrite_nulls = build_constant_transform(&meta_const, keys, false).await;
+    bench_scenario(
+        "constant_4cols_prim_dec_str_uuid_overwrite_nulls",
+        &t_overwrite_nulls,
+        &batch_const,
+    );
+}
+
 fn main() {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -2498,5 +2647,8 @@ fn main() {
 
         // 10. Unkeyed categorical, custom_categorical, JSON leaf custom_categorical, and Pass 1 profiling.
         run_categorical_benches(&keys).await;
+
+        // 11. Typed Constant replacement across primitive, decimal, string, and UUID columns.
+        run_constant_benches(&keys).await;
     });
 }

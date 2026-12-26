@@ -2455,3 +2455,227 @@ async fn pipeline_import_validation_errors_and_atomic_rejection() {
     assert_eq!(pipelines.len(), 1);
     assert_eq!(pipelines[0].id, baseline.id);
 }
+
+#[tokio::test]
+async fn pipeline_export_import_preserves_multi_schedules_and_enforces_paused_update() {
+    let fx = setup_fixture().await;
+
+    // 1. Create source pipeline and configure 3 labeled schedules.
+    let (st, created_body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/pipelines",
+        Some(&fx.operator_tok),
+        Some(json!({
+            "name": "multi-schedule-source",
+            "connection_id": fx.connection_id,
+            "sink_id": fx.sink_id,
+            "policy_id": fx.policy_id,
+            "policy_version": 1,
+            "target_mode": "raw"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create source: {created_body}");
+    let source: Pipeline = serde_json::from_value(created_body).expect("source pipeline");
+
+    let (st, sched_body) = send_json(
+        &fx.app,
+        Method::PATCH,
+        &format!("/api/pipelines/{}/schedule", source.id),
+        Some(&fx.operator_tok),
+        Some(json!({
+            "schedules": [
+                {
+                    "label": "Weekday hourly",
+                    "cron": "0 * * * 1-5",
+                    "timezone": "America/New_York",
+                    "enabled": true
+                },
+                {
+                    "label": "Weekend full refresh",
+                    "cron": "0 3 * * 6,0",
+                    "timezone": "UTC",
+                    "enabled": true
+                },
+                {
+                    "label": "Month-end audit",
+                    "cron": "30 23 28 * *",
+                    "timezone": "Europe/London",
+                    "enabled": false
+                }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "set multi-schedules: {sched_body}");
+
+    // 2. Export v1 JSON and verify all 3 labeled schedules are present.
+    let (st, export_body) = send_json(
+        &fx.app,
+        Method::GET,
+        &format!("/api/pipelines/{}/export", source.id),
+        Some(&fx.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "export multi-schedule: {export_body}");
+    assert_eq!(export_body["export_version"], json!("1"));
+    let exported_schedules = export_body["pipeline"]["schedules"]
+        .as_array()
+        .expect("pipeline.schedules array");
+    assert_eq!(exported_schedules.len(), 3);
+    assert_eq!(exported_schedules[0]["label"], json!("Weekday hourly"));
+    assert_eq!(exported_schedules[0]["cron"], json!("0 * * * 1-5"));
+    assert_eq!(exported_schedules[0]["timezone"], json!("America/New_York"));
+    assert_eq!(exported_schedules[0]["enabled"], json!(true));
+    assert_eq!(
+        exported_schedules[1]["label"],
+        json!("Weekend full refresh")
+    );
+    assert_eq!(exported_schedules[1]["cron"], json!("0 3 * * 6,0"));
+    assert_eq!(exported_schedules[1]["timezone"], json!("UTC"));
+    assert_eq!(exported_schedules[1]["enabled"], json!(true));
+    assert_eq!(exported_schedules[2]["label"], json!("Month-end audit"));
+    assert_eq!(exported_schedules[2]["cron"], json!("30 23 28 * *"));
+    assert_eq!(exported_schedules[2]["timezone"], json!("Europe/London"));
+    assert_eq!(exported_schedules[2]["enabled"], json!(false));
+
+    // 3. Re-import in create mode with activate_schedule: true preserves all 3 schedules, labels, and enabled flags.
+    let (st, active_created_body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/pipelines/import",
+        Some(&fx.operator_tok),
+        Some(json!({
+            "mode": "create",
+            "export": export_body,
+            "overrides": { "name": "multi-schedule-reimported-active" },
+            "activate_schedule": true
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "import create active: {active_created_body}"
+    );
+    let active_created: Pipeline =
+        serde_json::from_value(active_created_body).expect("active created pipeline");
+    assert!(active_created.schedule_enabled);
+    assert_eq!(active_created.schedules.len(), 3);
+    assert_eq!(
+        active_created.schedules[0].label.as_deref(),
+        Some("Weekday hourly")
+    );
+    assert!(active_created.schedules[0].enabled);
+    assert!(active_created.schedules[0].next_run_at.is_some());
+    assert_eq!(
+        active_created.schedules[1].label.as_deref(),
+        Some("Weekend full refresh")
+    );
+    assert!(active_created.schedules[1].enabled);
+    assert!(active_created.schedules[1].next_run_at.is_some());
+    assert_eq!(
+        active_created.schedules[2].label.as_deref(),
+        Some("Month-end audit")
+    );
+    assert!(!active_created.schedules[2].enabled);
+    assert!(active_created.schedules[2].next_run_at.is_none());
+
+    // 4. Import in update mode with activate_schedule: false against an active multi-schedule pipeline
+    //    must disable EVERY schedule entry and return no duplicate-schedule error.
+    let (st, paused_update_body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/pipelines/import",
+        Some(&fx.operator_tok),
+        Some(json!({
+            "mode": "update",
+            "target_pipeline_id": source.id,
+            "export": export_body,
+            "activate_schedule": false
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "import update paused: {paused_update_body}"
+    );
+    let paused_updated: Pipeline =
+        serde_json::from_value(paused_update_body).expect("paused updated pipeline");
+    assert!(!paused_updated.schedule_enabled);
+    assert!(paused_updated.next_run_at.is_none());
+    assert_eq!(paused_updated.schedules.len(), 3);
+    for entry in &paused_updated.schedules {
+        assert!(
+            !entry.enabled,
+            "every schedule entry must be disabled when activate_schedule is false"
+        );
+        assert!(entry.next_run_at.is_none());
+    }
+
+    // 5. Legacy v1 bundle (omitting `schedules`) succeeds in both create and update modes
+    //    and clears orphan secondary schedules on update.
+    let mut legacy_export = export_body.clone();
+    legacy_export["pipeline"]
+        .as_object_mut()
+        .expect("pipeline obj")
+        .remove("schedules");
+    legacy_export["pipeline"]["schedule_cron"] = json!("0 4 * * *");
+    legacy_export["pipeline"]["schedule_timezone"] = json!("UTC");
+    legacy_export["pipeline"]["schedule_enabled"] = json!(true);
+
+    let (st, legacy_create_body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/pipelines/import",
+        Some(&fx.operator_tok),
+        Some(json!({
+            "mode": "create",
+            "export": legacy_export,
+            "overrides": { "name": "legacy-v1-created" },
+            "activate_schedule": false
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "legacy create: {legacy_create_body}"
+    );
+    let legacy_created: Pipeline =
+        serde_json::from_value(legacy_create_body).expect("legacy created");
+    assert_eq!(legacy_created.schedules.len(), 1);
+    assert_eq!(legacy_created.schedules[0].cron, "0 4 * * *");
+    assert!(!legacy_created.schedule_enabled);
+    assert!(!legacy_created.schedules[0].enabled);
+
+    let (st, legacy_update_body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/pipelines/import",
+        Some(&fx.operator_tok),
+        Some(json!({
+            "mode": "update",
+            "target_pipeline_id": active_created.id,
+            "export": legacy_export,
+            "overrides": { "name": "multi-schedule-reimported-active" },
+            "activate_schedule": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "legacy update: {legacy_update_body}");
+    let legacy_updated: Pipeline =
+        serde_json::from_value(legacy_update_body).expect("legacy updated");
+    assert_eq!(
+        legacy_updated.schedules.len(),
+        1,
+        "legacy v1 update must replace multi-schedule list without leaving orphan secondary schedules"
+    );
+    assert_eq!(legacy_updated.schedules[0].cron, "0 4 * * *");
+    assert!(!legacy_updated.schedule_enabled);
+    assert!(!legacy_updated.schedules[0].enabled);
+    assert!(legacy_updated.next_run_at.is_none());
+}

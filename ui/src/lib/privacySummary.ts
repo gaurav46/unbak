@@ -1,3 +1,4 @@
+import type { InvalidateQueryFilters, QueryKey } from '@tanstack/react-query';
 import type {
   PolicyDefinition,
   PolicyPrivacySummaryRequest,
@@ -64,4 +65,48 @@ export function projectPolicyDefinitionForPrivacySummary(
  */
 export function hashPolicyPrivacySummaryRequest(body: PolicyPrivacySummaryRequest): string {
   return hashDeterministicValue(body);
+}
+
+function isPrivacySummaryQueryKey(queryKey: QueryKey): boolean {
+  return queryKey.length === 4 && queryKey[0] === 'policies' && queryKey[2] === 'privacy-summary';
+}
+
+function extractPrivacySummarySnapshotId(data: unknown): string | null | undefined {
+  if (typeof data !== 'object' || data === null || !('snapshot_id' in data)) {
+    return undefined;
+  }
+  const { snapshot_id: cachedSnapshotId } = data;
+  if (typeof cachedSnapshotId === 'string') {
+    return cachedSnapshotId.length > 0 ? cachedSnapshotId : null;
+  }
+  return cachedSnapshotId === null ? null : undefined;
+}
+
+/**
+ * Create a React Query invalidation predicate matching `privacy-summary` queries under
+ * `['policies', *, 'privacy-summary', *]`.
+ *
+ * When a non-empty `snapshotId` is provided, matches cached entries whose
+ * `PolicyPrivacySummaryResponse.snapshot_id` equals `snapshotId` or is null/absent
+ * (e.g. unresolved or in-flight queries). When `snapshotId` is omitted, null, or empty,
+ * matches all `privacy-summary` queries.
+ */
+export function createPrivacySummaryQueryPredicate(
+  snapshotId?: string | null,
+): NonNullable<InvalidateQueryFilters['predicate']> {
+  const targetSnapshotId = snapshotId && snapshotId.length > 0 ? snapshotId : null;
+  return (query) => {
+    if (!isPrivacySummaryQueryKey(query.queryKey)) {
+      return false;
+    }
+    if (targetSnapshotId === null) {
+      return true;
+    }
+    const cachedSnapshotId = extractPrivacySummarySnapshotId(query.state.data);
+    return (
+      cachedSnapshotId === undefined ||
+      cachedSnapshotId === null ||
+      cachedSnapshotId === targetSnapshotId
+    );
+  };
 }
