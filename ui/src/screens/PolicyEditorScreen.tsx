@@ -2423,6 +2423,8 @@ function PolicyVersionEditor({
     let appliedCount = 0;
     let skippedPreservedCount = 0;
     const skippedPreservedTables = new Set<string>();
+    let skippedTruncatedCount = 0;
+    const skippedTruncatedTables = new Set<string>();
 
     for (const rule of rules) {
       const key = `${rule.schema_name}.${rule.table_name}`;
@@ -2430,6 +2432,11 @@ function PolicyVersionEditor({
       if (tableMode === 'preserve_destination') {
         skippedPreservedCount += 1;
         skippedPreservedTables.add(key);
+        continue;
+      }
+      if (tableMode === 'truncate') {
+        skippedTruncatedCount += 1;
+        skippedTruncatedTables.add(key);
         continue;
       }
       if (tableMode === undefined) continue;
@@ -2442,7 +2449,7 @@ function PolicyVersionEditor({
     if (appliedCount > 0) {
       update((tables) =>
         tables.map((tbl) => {
-          if (tbl.mode === 'preserve_destination') return tbl;
+          if (tbl.mode === 'preserve_destination' || tbl.mode === 'truncate') return tbl;
           const key = tableKey(tbl);
           const tableUpdates = byTable.get(key);
           if (!tableUpdates) return tbl;
@@ -2485,13 +2492,22 @@ function PolicyVersionEditor({
     }
 
     closeRecommendationsDrawer();
-    const skippedTableCount = skippedPreservedTables.size;
-    const skippedSummary =
-      skippedPreservedCount > 0
-        ? `Skipped ${skippedPreservedCount} ${skippedPreservedCount === 1 ? 'rule' : 'rules'} across ${skippedTableCount} preserved ${skippedTableCount === 1 ? 'table' : 'tables'} (read-only).`
-        : '';
+    const skippedParts: string[] = [];
+    if (skippedPreservedCount > 0) {
+      const preservedTableCount = skippedPreservedTables.size;
+      skippedParts.push(
+        `${skippedPreservedCount} ${skippedPreservedCount === 1 ? 'rule' : 'rules'} across ${preservedTableCount} preserved ${preservedTableCount === 1 ? 'table' : 'tables'} (read-only)`,
+      );
+    }
+    if (skippedTruncatedCount > 0) {
+      const truncatedTableCount = skippedTruncatedTables.size;
+      skippedParts.push(
+        `${skippedTruncatedCount} ${skippedTruncatedCount === 1 ? 'rule' : 'rules'} across ${truncatedTableCount} truncated ${truncatedTableCount === 1 ? 'table' : 'tables'} (0 rows emitted)`,
+      );
+    }
+    const skippedSummary = skippedParts.length > 0 ? `Skipped ${skippedParts.join(' and ')}.` : '';
 
-    if (appliedCount === 0 && skippedPreservedCount > 0) {
+    if (appliedCount === 0 && skippedSummary.length > 0) {
       const summaryText = `No rules applied. ${skippedSummary}`;
       setMessage({ tone: 'ok', text: summaryText });
       announce(summaryText);

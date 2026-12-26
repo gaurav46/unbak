@@ -1035,5 +1035,28 @@ describe('Privacy Hub Summary & Recommended Rules Drawer', () => {
       name: /allow column first_name/i,
     });
     expect(allowFirstNameAfter).not.toBeChecked();
+
+    // Switch dbo.Patients to truncate and verify stale recommendations are symmetrically skipped.
+    await user.selectOptions(modeSelect, 'truncate');
+    await waitFor(() => expect(reviewBtn).toBeEnabled());
+    await user.click(reviewBtn);
+    const truncateDrawer = await screen.findByRole('dialog', { name: /recommended rules/i });
+    await user.click(within(truncateDrawer).getByTestId('recommended-rules-apply-btn'));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: /recommended rules/i })).not.toBeInTheDocument();
+    });
+
+    const skippedTruncatedMessages = await screen.findAllByText(
+      /skipped 1 rule across 1 truncated table \(0 rows emitted\)/i,
+    );
+    expect(skippedTruncatedMessages.length).toBeGreaterThanOrEqual(1);
+
+    await user.selectOptions(modeSelect, 'de_identify');
+    expect(
+      within(screen.getByRole('table')).getByRole('checkbox', {
+        name: /allow column first_name/i,
+      }),
+    ).not.toBeChecked();
   });
 });
