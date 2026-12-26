@@ -7338,4 +7338,116 @@ describe('ConnectionsSnapshotsScreen', () => {
       expect(scanBtn).toHaveFocus();
     });
   });
+
+  it('shows pipeline usage counts on source and sink rows, navigates to Pipelines on click, and previews blocking dependencies in DeleteResourceDialog', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'connections');
+
+    const connectionsSection = await screen.findByRole('region', { name: /source connections/i });
+    const sinksSection = screen.getByRole('region', { name: /target sinks/i });
+    await within(connectionsSection).findByText('claims-postgres');
+    await within(sinksSection).findByText('clickhouse-lower-env');
+
+    // Usage badges appear once pipelines load and show counts or Unused.
+    const sinkUsageBtn = await within(sinksSection).findByRole('button', {
+      name: /view \d+ pipelines? using clickhouse-lower-env/i,
+    });
+    expect(sinkUsageBtn).toBeInTheDocument();
+
+    // Opening delete dialog on a referenced source connection shows Blocking dependencies before submit.
+    await user.click(
+      within(connectionsSection).getByRole('button', { name: /^delete clinical-backups-s3$/i }),
+    );
+    const deleteDialog = screen.getByRole('dialog', { name: /delete source connection/i });
+    const impactSummary = within(deleteDialog).getByTestId('delete-impact-summary');
+    expect(impactSummary).toHaveTextContent(/blocking dependencies \(\d+\)/i);
+    expect(impactSummary).toHaveTextContent(/pipelines \(\d+\):/i);
+    expect(impactSummary).toHaveTextContent(/policies \(\d+\):/i);
+    expect(impactSummary).toHaveTextContent(/snapshots \(\d+\):/i);
+    await user.click(within(deleteDialog).getByRole('button', { name: /^cancel$/i }));
+
+    // Clicking a pipeline usage badge navigates to the Pipelines screen.
+    await user.click(sinkUsageBtn);
+    expect(await screen.findByRole('heading', { name: /^pipelines/i })).toBeInTheDocument();
+  });
+
+  it('omits usage badges and shows a fallback note in DeleteResourceDialog when pipelines or policies queries fail', async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.get(`${API_BASE}/pipelines`, () =>
+        HttpResponse.json(
+          { error: { code: 'internal', message: 'Pipelines offline' } },
+          { status: 500 },
+        ),
+      ),
+      http.get(`${API_BASE}/policies`, () =>
+        HttpResponse.json(
+          { error: { code: 'internal', message: 'Policies offline' } },
+          { status: 500 },
+        ),
+      ),
+    );
+
+    renderAppAs('casey.admin', 'connections');
+    const sinksSection = await screen.findByRole('region', { name: /target sinks/i });
+    await within(sinksSection).findByText('clickhouse-lower-env');
+
+    // Usage badges are omitted when pipelinesQuery fails.
+    await waitFor(() => {
+      expect(
+        within(sinksSection).queryByRole('button', { name: /view \d+ pipelines? using/i }),
+      ).not.toBeInTheDocument();
+      expect(within(sinksSection).queryByText('Unused')).not.toBeInTheDocument();
+    });
+
+    // Delete dialog for a sink shows an explicit note instead of claiming zero dependencies.
+    await user.click(
+      within(sinksSection).getByRole('button', { name: /^delete clickhouse-lower-env$/i }),
+    );
+    const deleteDialog = screen.getByRole('dialog', { name: /delete target sink/i });
+    expect(await within(deleteDialog).findByTestId('delete-impact-note')).toHaveTextContent(
+      /unable to verify all dependent pipelines or policies/i,
+    );
+  });
+
+  it('caps long dependency lists in DeleteResourceDialog with a +N more suffix', async () => {
+    const user = userEvent.setup();
+    const sinkId = '00000000-0000-4000-8003-000000000001';
+    const connId = '00000000-0000-4000-8002-000000000001';
+    const basePipeline = {
+      connection_id: connId,
+      sink_id: sinkId,
+      policy_id: '00000000-0000-4000-8008-000000000001',
+      policy_version_id: '00000000-0000-4000-8009-000000000001',
+      created_by: '00000000-0000-4000-8001-000000000005',
+      created_at: '2026-11-02T09:46:00Z',
+    };
+    server.use(
+      http.get(`${API_BASE}/pipelines`, () =>
+        HttpResponse.json([
+          { ...basePipeline, id: '00000000-0000-4000-800b-000000000101', name: 'pipe-alpha' },
+          { ...basePipeline, id: '00000000-0000-4000-800b-000000000102', name: 'pipe-beta' },
+          { ...basePipeline, id: '00000000-0000-4000-800b-000000000103', name: 'pipe-gamma' },
+          { ...basePipeline, id: '00000000-0000-4000-800b-000000000104', name: 'pipe-delta' },
+          { ...basePipeline, id: '00000000-0000-4000-800b-000000000105', name: 'pipe-epsilon' },
+        ]),
+      ),
+    );
+
+    renderAppAs('casey.admin', 'connections');
+    const sinksSection = await screen.findByRole('region', { name: /target sinks/i });
+    await within(sinksSection).findByText('clickhouse-lower-env');
+    await within(sinksSection).findByRole('button', {
+      name: /view 5 pipelines using clickhouse-lower-env/i,
+    });
+
+    await user.click(
+      within(sinksSection).getByRole('button', { name: /^delete clickhouse-lower-env$/i }),
+    );
+    const deleteDialog = screen.getByRole('dialog', { name: /delete target sink/i });
+    const impactSummary = within(deleteDialog).getByTestId('delete-impact-summary');
+    expect(impactSummary).toHaveTextContent('Pipelines (5):');
+    expect(impactSummary).toHaveTextContent('pipe-alpha, pipe-beta, pipe-gamma, +2 more');
+    expect(impactSummary).not.toHaveTextContent('pipe-delta');
+  });
 });

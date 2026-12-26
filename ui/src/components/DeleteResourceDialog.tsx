@@ -8,6 +8,7 @@ export interface DeleteResourceDialogProps {
   resourceLabel: string;
   resourceName: string;
   description?: ReactNode;
+  impactNotice?: ReactNode;
   deleting: boolean;
   error: string | null;
   onCancel: () => void;
@@ -19,6 +20,7 @@ export function DeleteResourceDialog({
   resourceLabel,
   resourceName,
   description,
+  impactNotice,
   deleting,
   error,
   onCancel,
@@ -36,7 +38,7 @@ export function DeleteResourceDialog({
       describedBy={descriptionId}
       initialFocusRef={inputRef}
       preventClose={deleting}
-      className="w-full max-w-md rounded-xl border border-outline bg-white p-5 shadow-xl space-y-4"
+      className={`w-full ${impactNotice ? 'max-w-lg' : 'max-w-md'} rounded-xl border border-outline bg-white p-5 shadow-xl space-y-4`}
     >
       <DeleteResourceDialogBody
         titleId={titleId}
@@ -45,6 +47,7 @@ export function DeleteResourceDialog({
         resourceLabel={resourceLabel}
         resourceName={resourceName}
         description={description}
+        impactNotice={impactNotice}
         deleting={deleting}
         error={error}
         onCancel={onCancel}
@@ -61,6 +64,7 @@ interface DeleteResourceDialogBodyProps {
   resourceLabel: string;
   resourceName: string;
   description?: ReactNode;
+  impactNotice?: ReactNode;
   deleting: boolean;
   error: string | null;
   onCancel: () => void;
@@ -74,6 +78,7 @@ function DeleteResourceDialogBody({
   resourceLabel,
   resourceName,
   description,
+  impactNotice,
   deleting,
   error,
   onCancel,
@@ -105,6 +110,8 @@ function DeleteResourceDialogBody({
           </p>
         </div>
       </div>
+
+      {impactNotice}
 
       <div>
         <label htmlFor={inputId} className="block text-xs font-medium text-slate-700">
