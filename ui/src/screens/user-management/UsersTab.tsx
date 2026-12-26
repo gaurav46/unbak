@@ -188,8 +188,10 @@ export function UsersTab({
   const [showInviteForm, setShowInviteForm] = useState(false);
   const [freshLinksById, setFreshLinksById] = useState<Record<string, string>>({});
   const [latestFreshLink, setLatestFreshLink] = useState<FreshInviteLink | null>(null);
-  const [resendingInviteId, setResendingInviteId] = useState<string | null>(null);
-  const [revokingInviteId, setRevokingInviteId] = useState<string | null>(null);
+  const [resendingInviteIds, setResendingInviteIds] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const [revokingInviteIds, setRevokingInviteIds] = useState<ReadonlySet<string>>(() => new Set());
   const [editingUserId, setEditingUserId] = useState<string | null>(null);
   const [isEditingDirty, setIsEditingDirty] = useState(false);
   const [lastEditingUser, setLastEditingUser] = useState<UserProfile | null>(null);
@@ -399,7 +401,7 @@ export function UsersTab({
 
   const handleResendInvitation = async (inv: UserInvitation) => {
     setFeedback(null);
-    setResendingInviteId(inv.id);
+    setResendingInviteIds((prev) => new Set(prev).add(inv.id));
     try {
       const res = await resendInvitation.mutateAsync(inv.id);
       setFreshLinksById((prev) => ({ ...prev, [res.invitation.id]: res.invite_path }));
@@ -422,13 +424,18 @@ export function UsersTab({
     } catch (err) {
       setFeedback({ kind: 'err', text: errorMessage(err, 'Failed to resend invitation.') });
     } finally {
-      setResendingInviteId(null);
+      setResendingInviteIds((prev) => {
+        if (!prev.has(inv.id)) return prev;
+        const next = new Set(prev);
+        next.delete(inv.id);
+        return next;
+      });
     }
   };
 
   const handleRevokeInvitation = async (inv: UserInvitation) => {
     setFeedback(null);
-    setRevokingInviteId(inv.id);
+    setRevokingInviteIds((prev) => new Set(prev).add(inv.id));
     try {
       await revokeInvitation.mutateAsync(inv.id);
       setFreshLinksById((prev) => {
@@ -446,7 +453,12 @@ export function UsersTab({
     } catch (err) {
       setFeedback({ kind: 'err', text: errorMessage(err, 'Failed to revoke invitation.') });
     } finally {
-      setRevokingInviteId(null);
+      setRevokingInviteIds((prev) => {
+        if (!prev.has(inv.id)) return prev;
+        const next = new Set(prev);
+        next.delete(inv.id);
+        return next;
+      });
     }
   };
 
@@ -723,6 +735,10 @@ export function UsersTab({
                     <div {...invitePanelProps}>
                       <InviteUserForm
                         roles={roles}
+                        rolesError={rolesQuery.error}
+                        rolesLoading={rolesQuery.isLoading}
+                        rolesFetching={rolesQuery.isFetching}
+                        onRetryRoles={() => void rolesQuery.refetch()}
                         permissions={permissions}
                         callerPermissions={callerPermissions}
                         smtpConfigured={smtpConfigured}
@@ -796,10 +812,11 @@ export function UsersTab({
           freshLinksById={freshLinksById}
           latestFreshLink={latestFreshLink}
           onDismissFreshLink={() => setLatestFreshLink(null)}
-          resendingId={resendingInviteId}
-          revokingId={revokingInviteId}
+          resendingIds={resendingInviteIds}
+          revokingIds={revokingInviteIds}
           onResend={handleResendInvitation}
           onRevoke={handleRevokeInvitation}
+          fallbackFocusRef={feedbackRef}
         />
 
         {/* Users List */}
