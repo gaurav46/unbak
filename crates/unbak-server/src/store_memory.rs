@@ -16987,6 +16987,17 @@ impl MetadataStore for InMemoryStore {
             })
             .collect();
 
+        let schedules: Vec<PipelineScheduleEntryInput> = effective_schedule_entries(pipeline)
+            .into_iter()
+            .map(|entry| PipelineScheduleEntryInput {
+                id: None,
+                label: entry.label,
+                cron: entry.cron,
+                timezone: entry.timezone,
+                enabled: entry.enabled,
+            })
+            .collect();
+
         Ok(PipelineExport {
             export_version: PIPELINE_EXPORT_VERSION.to_owned(),
             pipeline: PipelineExportConfig {
@@ -17002,6 +17013,7 @@ impl MetadataStore for InMemoryStore {
                 schedule_cron: pipeline.schedule_cron.clone(),
                 schedule_timezone: pipeline.schedule_timezone.clone(),
                 schedule_enabled: pipeline.schedule_enabled,
+                schedules: Some(schedules),
                 failure_warning_count: pipeline.failure_warning_count,
                 failure_warning_window_hours: pipeline.failure_warning_window_hours,
                 failure_auto_disable_count: pipeline.failure_auto_disable_count,
@@ -17114,16 +17126,56 @@ impl MetadataStore for InMemoryStore {
             None,
         )?;
         let now = Timestamp::now();
-        let parsed_incoming_tz = parse_incoming_schedule_timezone(Some(cfg.schedule_timezone))?;
-        let parsed_incoming_cron = parse_incoming_schedule_cron(Some(cfg.schedule_cron))?;
-        let resolved_schedule = resolve_pipeline_schedule(
-            None,
-            parsed_incoming_cron,
-            parsed_incoming_tz,
-            ScheduleEnablePolicy::Force(req.activate_schedule),
-            true,
-            now,
-        )?;
+        let schedule_inputs: Vec<PipelineScheduleEntryInput> = match cfg.schedules {
+            Some(mut inputs) => {
+                if req.activate_schedule {
+                    if inputs.is_empty() {
+                        return Err(ServerError::BadRequest(
+                            "cannot enable schedule without a cron expression".to_owned(),
+                        ));
+                    }
+                    if inputs.iter().all(|entry| !entry.enabled) {
+                        for entry in &mut inputs {
+                            entry.enabled = true;
+                        }
+                    }
+                }
+                inputs
+            }
+            None => {
+                let parsed_incoming_tz =
+                    parse_incoming_schedule_timezone(Some(cfg.schedule_timezone))?;
+                let parsed_incoming_cron = parse_incoming_schedule_cron(Some(cfg.schedule_cron))?;
+                let resolved_scalar = resolve_pipeline_schedule(
+                    None,
+                    parsed_incoming_cron,
+                    parsed_incoming_tz,
+                    ScheduleEnablePolicy::Force(req.activate_schedule),
+                    true,
+                    now,
+                )?;
+                resolved_scalar
+                    .cron
+                    .map(|cron| {
+                        vec![PipelineScheduleEntryInput {
+                            id: None,
+                            label: None,
+                            cron,
+                            timezone: resolved_scalar.timezone,
+                            enabled: resolved_scalar.enabled,
+                        }]
+                    })
+                    .unwrap_or_default()
+            }
+        };
+        let mut resolved_schedules =
+            validate_and_resolve_schedule_entries(&schedule_inputs, &[], now)?;
+        if !req.activate_schedule {
+            for entry in &mut resolved_schedules {
+                entry.enabled = false;
+                entry.next_run_at = None;
+            }
+        }
 
         let (result_pipeline, script_audit_events) = self
             .audited_write(|guard| {
@@ -17197,19 +17249,14 @@ impl MetadataStore for InMemoryStore {
                 let (assigned_tag_ids, resolved_tags) =
                     validate_and_resolve_pipeline_tags(guard, &next_tag_ids)?;
 
-                let cleared_to_manual = resolved_schedule.cron.is_none();
+                let cleared_to_manual = resolved_schedules.is_empty();
+                let any_schedule_enabled = resolved_schedules.iter().any(|entry| entry.enabled);
                 let clear_pending_freshness = cleared_to_manual
-                    || !resolved_schedule.enabled
+                    || !any_schedule_enabled
                     || !cfg.pre_run_freshness_check_enabled;
 
                 let (pipeline, prev_scripts) = match existing {
                     Some(prev) => {
-                        let next_schedules = apply_scalar_schedule_update(
-                            &prev.schedules,
-                            &resolved_schedule,
-                            cleared_to_manual,
-                            prev.last_scheduled_at,
-                        )?;
                         let mut updated = Pipeline {
                             id: prev.id,
                             name: next_name.clone(),
@@ -17236,21 +17283,21 @@ impl MetadataStore for InMemoryStore {
                             } else {
                                 prev.pending_freshness_snapshot_at
                             },
-                            schedule_cron: resolved_schedule.cron.clone(),
-                            schedule_timezone: resolved_schedule.timezone.clone(),
-                            schedule_enabled: resolved_schedule.enabled,
-                            next_run_at: resolved_schedule.next_run_at,
+                            schedule_cron: None,
+                            schedule_timezone: None,
+                            schedule_enabled: false,
+                            next_run_at: None,
                             last_scheduled_at: prev.last_scheduled_at,
-                            schedules: next_schedules,
+                            schedules: resolved_schedules.clone(),
                             consecutive_failures: prev.consecutive_failures,
                             first_failure_at: prev.first_failure_at,
                             failure_warning_sent_at: prev.failure_warning_sent_at,
-                            auto_disabled_at: if cleared_to_manual || resolved_schedule.enabled {
+                            auto_disabled_at: if cleared_to_manual || any_schedule_enabled {
                                 None
                             } else {
                                 prev.auto_disabled_at
                             },
-                            auto_disable_reason: if cleared_to_manual || resolved_schedule.enabled {
+                            auto_disable_reason: if cleared_to_manual || any_schedule_enabled {
                                 None
                             } else {
                                 prev.auto_disable_reason.clone()
@@ -17284,21 +17331,6 @@ impl MetadataStore for InMemoryStore {
                         (updated, prev.post_job_scripts)
                     }
                     None => {
-                        let schedules =
-                            resolved_schedule
-                                .cron
-                                .as_ref()
-                                .map_or_else(Vec::new, |cron| {
-                                    vec![PipelineScheduleEntry {
-                                        id: Uuid::new_v4(),
-                                        label: None,
-                                        cron: cron.clone(),
-                                        timezone: resolved_schedule.timezone.clone(),
-                                        enabled: resolved_schedule.enabled,
-                                        next_run_at: resolved_schedule.next_run_at,
-                                        last_scheduled_at: None,
-                                    }]
-                                });
                         let mut created = Pipeline {
                             id: Uuid::new_v4(),
                             name: next_name.clone(),
@@ -17313,12 +17345,12 @@ impl MetadataStore for InMemoryStore {
                             pending_freshness_discovery_job_id: None,
                             pending_freshness_scheduled_for: None,
                             pending_freshness_snapshot_at: None,
-                            schedule_cron: resolved_schedule.cron.clone(),
-                            schedule_timezone: resolved_schedule.timezone.clone(),
-                            schedule_enabled: resolved_schedule.enabled,
-                            next_run_at: resolved_schedule.next_run_at,
+                            schedule_cron: None,
+                            schedule_timezone: None,
+                            schedule_enabled: false,
+                            next_run_at: None,
                             last_scheduled_at: None,
-                            schedules,
+                            schedules: resolved_schedules.clone(),
                             consecutive_failures: 0,
                             first_failure_at: None,
                             failure_warning_sent_at: None,
