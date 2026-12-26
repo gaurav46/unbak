@@ -1182,7 +1182,7 @@ function CascadePreviewBody({
                 <span
                   role="status"
                   aria-live="polite"
-                  className="ml-auto text-[11px] font-medium text-slate-500"
+                  className="ml-auto text-[11px] font-medium text-slate-600"
                 >
                   {isShowingPreviousEstimate ? 'Updating (previous estimate)…' : 'Updating…'}
                 </span>
