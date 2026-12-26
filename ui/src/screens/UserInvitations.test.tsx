@@ -1,3 +1,4 @@
+import { focusManager } from '@tanstack/react-query';
 import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
@@ -6,6 +7,23 @@ import { App } from '../App';
 import { API_BASE } from '../api/client';
 import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
+
+const PQC_KEYS_URL = `${API_BASE}/crypto/pqc-keys`;
+
+const SAMPLE_PQC_KEYS = {
+  credential_kem: {
+    algorithm: 'ML-KEM-768',
+    key_id: 'kem-recovered-2026',
+    public_key_b64: 'AAAA',
+    fingerprint_sha256: '0123456789abcdef0123456789abcdef',
+  },
+  audit_signature: {
+    algorithm: 'ML-DSA-65',
+    key_id: 'dsa-recovered-2026',
+    public_key_b64: 'BBBB',
+    fingerprint_sha256: 'fedcba9876543210fedcba9876543210',
+  },
+};
 
 afterEach(() => {
   window.history.pushState({}, '', '/');
@@ -204,5 +222,205 @@ describe('Email invitations, activation, and password reset flows', () => {
 
     expect(await screen.findByRole('heading', { name: /password updated/i })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /sign in with new password/i })).toBeInTheDocument();
+  });
+
+  it('lands on LoginScreen at / after activating an invitation and signing out', async () => {
+    const user = userEvent.setup();
+    window.history.pushState({}, '', '/invite/unbak_inv_seed_elena_demo');
+
+    render(<App />);
+
+    expect(
+      await screen.findByRole('heading', { name: /activate your unbak account/i }),
+    ).toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /activate account/i })).toBeEnabled();
+    });
+
+    await user.type(screen.getByLabelText(/^new password$/i), 'ElenaStrongPass!2026');
+    await user.type(screen.getByLabelText(/confirm password/i), 'ElenaStrongPass!2026');
+    await user.click(screen.getByRole('button', { name: /activate account/i }));
+
+    const userPanel = await screen.findByRole('region', { name: /signed-in user/i });
+    await user.click(within(userPanel).getByRole('button', { name: /account menu$/i }));
+    await user.click(
+      within(screen.getByRole('menu', { name: /^account menu$/i })).getByRole('menuitem', {
+        name: /sign out/i,
+      }),
+    );
+
+    expect(await screen.findByRole('heading', { name: /sign in to unbak/i })).toBeInTheDocument();
+    expect(
+      screen.queryByRole('heading', { name: /activate your unbak account/i }),
+    ).not.toBeInTheDocument();
+    expect(window.location.pathname).toBe('/');
+  });
+
+  it('shows connecting, Server unreachable with Retry, and window-focus recovery on InviteActivationScreen without clearing password fields', async () => {
+    const user = userEvent.setup();
+    let releaseInitial!: () => void;
+    const initialGate = new Promise<void>((resolve) => {
+      releaseInitial = resolve;
+    });
+    let offline = true;
+
+    server.use(
+      http.get(PQC_KEYS_URL, async () => {
+        await initialGate;
+        if (offline) {
+          return new HttpResponse('Bad Gateway', {
+            status: 502,
+            headers: { 'Content-Type': 'text/plain' },
+          });
+        }
+        return HttpResponse.json(SAMPLE_PQC_KEYS);
+      }),
+    );
+
+    window.history.pushState({}, '', '/invite/unbak_inv_seed_elena_demo');
+    render(<App />);
+
+    const statusRegion = screen.getByRole('region', { name: /activation security status/i });
+    expect(within(statusRegion).getByRole('status')).toHaveTextContent(
+      /connecting to unbak-server…/i,
+    );
+    expect(await screen.findByLabelText(/^new password$/i)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /activate account/i })).toBeDisabled();
+
+    // Type passwords before releasing the failed PQC key response.
+    await user.type(screen.getByLabelText(/^new password$/i), 'ElenaStrongPass!2026');
+    await user.type(screen.getByLabelText(/confirm password/i), 'ElenaStrongPass!2026');
+
+    releaseInitial();
+
+    await waitFor(() => {
+      expect(within(statusRegion).getByRole('alert')).toHaveTextContent(/server unreachable/i);
+    });
+    expect(statusRegion).toHaveClass('bg-rose-50');
+    expect(screen.getByRole('button', { name: /activate account/i })).toBeDisabled();
+
+    // Recover via manual Retry -> typed passwords stay intact and submit button unlocks.
+    offline = false;
+    await user.click(within(statusRegion).getByRole('button', { name: /^retry$/i }));
+
+    await waitFor(() => {
+      expect(statusRegion).toHaveTextContent(/encrypted submission active/i);
+    });
+    expect(screen.getByLabelText(/^new password$/i)).toHaveValue('ElenaStrongPass!2026');
+    expect(screen.getByLabelText(/confirm password/i)).toHaveValue('ElenaStrongPass!2026');
+    expect(screen.getByRole('button', { name: /activate account/i })).toBeEnabled();
+  });
+
+  it('recovers PQC key fetch on window focus on InviteActivationScreen', async () => {
+    let offline = true;
+
+    server.use(
+      http.get(PQC_KEYS_URL, () => {
+        if (offline) {
+          return new HttpResponse(null, { status: 502 });
+        }
+        return HttpResponse.json(SAMPLE_PQC_KEYS);
+      }),
+    );
+
+    window.history.pushState({}, '', '/invite/unbak_inv_seed_elena_demo');
+    render(<App />);
+
+    const statusRegion = screen.getByRole('region', { name: /activation security status/i });
+    await waitFor(() => {
+      expect(within(statusRegion).getByRole('alert')).toHaveTextContent(/server unreachable/i);
+    });
+
+    offline = false;
+    focusManager.setFocused(false);
+    focusManager.setFocused(true);
+
+    await waitFor(() => {
+      expect(statusRegion).toHaveTextContent(/encrypted submission active/i);
+    });
+    expect(await screen.findByRole('button', { name: /activate account/i })).toBeEnabled();
+  });
+
+  it('shows connecting, Server unreachable with Retry, and preserves typed passwords on PasswordResetScreen', async () => {
+    const user = userEvent.setup();
+    let releaseInitial!: () => void;
+    const initialGate = new Promise<void>((resolve) => {
+      releaseInitial = resolve;
+    });
+    let offline = true;
+
+    server.use(
+      http.get(PQC_KEYS_URL, async () => {
+        await initialGate;
+        if (offline) {
+          return new HttpResponse('Bad Gateway', {
+            status: 502,
+            headers: { 'Content-Type': 'text/plain' },
+          });
+        }
+        return HttpResponse.json(SAMPLE_PQC_KEYS);
+      }),
+    );
+
+    window.history.pushState({}, '', '/reset-password/unbak_rst_seed_casey_demo');
+    render(<App />);
+
+    const statusRegion = screen.getByRole('region', { name: /password reset security status/i });
+    expect(within(statusRegion).getByRole('status')).toHaveTextContent(
+      /connecting to unbak-server…/i,
+    );
+    expect(await screen.findByLabelText(/^new password$/i)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /update password/i })).toBeDisabled();
+
+    await user.type(screen.getByLabelText(/^new password$/i), 'CaseyResetPass!2026');
+    await user.type(screen.getByLabelText(/^confirm password$/i), 'CaseyResetPass!2026');
+
+    releaseInitial();
+
+    await waitFor(() => {
+      expect(within(statusRegion).getByRole('alert')).toHaveTextContent(/server unreachable/i);
+    });
+    expect(statusRegion).toHaveClass('bg-rose-50');
+    expect(screen.getByRole('button', { name: /update password/i })).toBeDisabled();
+
+    offline = false;
+    await user.click(within(statusRegion).getByRole('button', { name: /^retry$/i }));
+
+    await waitFor(() => {
+      expect(statusRegion).toHaveTextContent(/encrypted submission active/i);
+    });
+    expect(screen.getByLabelText(/^new password$/i)).toHaveValue('CaseyResetPass!2026');
+    expect(screen.getByLabelText(/^confirm password$/i)).toHaveValue('CaseyResetPass!2026');
+    expect(screen.getByRole('button', { name: /update password/i })).toBeEnabled();
+  });
+
+  it('recovers PQC key fetch on window focus on PasswordResetScreen', async () => {
+    let offline = true;
+
+    server.use(
+      http.get(PQC_KEYS_URL, () => {
+        if (offline) {
+          return new HttpResponse(null, { status: 502 });
+        }
+        return HttpResponse.json(SAMPLE_PQC_KEYS);
+      }),
+    );
+
+    window.history.pushState({}, '', '/reset-password/unbak_rst_seed_casey_demo');
+    render(<App />);
+
+    const statusRegion = screen.getByRole('region', { name: /password reset security status/i });
+    await waitFor(() => {
+      expect(within(statusRegion).getByRole('alert')).toHaveTextContent(/server unreachable/i);
+    });
+
+    offline = false;
+    focusManager.setFocused(false);
+    focusManager.setFocused(true);
+
+    await waitFor(() => {
+      expect(statusRegion).toHaveTextContent(/encrypted submission active/i);
+    });
+    expect(await screen.findByRole('button', { name: /update password/i })).toBeEnabled();
   });
 });

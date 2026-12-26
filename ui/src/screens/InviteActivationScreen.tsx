@@ -1,16 +1,7 @@
 import { useState, type SubmitEvent } from 'react';
-import {
-  AlertTriangle,
-  ArrowLeft,
-  CheckCircle2,
-  KeyRound,
-  Loader2,
-  Mail,
-  Shield,
-} from 'lucide-react';
+import { AlertTriangle, ArrowLeft, CheckCircle2, Loader2, Mail, Shield } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import { useAcceptInvitation, useValidateInvitation } from '../api/hooks';
-import { usePqcKeys } from '../api/pqcKeys';
 import {
   ActionButton,
   FormErrorSummary,
@@ -19,12 +10,15 @@ import {
   TextInput,
   focusFieldById,
 } from '../components/FormControls';
-import { SecureContextBanner } from '../components/SecureContextBanner';
+import {
+  PqcKeyStatusBanner,
+  isServerDisconnectError,
+  usePqcKeyStatus,
+} from '../components/PqcKeyStatusBanner';
 import { ThemeSwitcher } from '../components/ThemeSwitcher';
 import { formatRoleLabel, useSession } from '../context/SessionContext';
 import { formatTimestamp } from '../lib/format';
 import { sealChallengedPassword } from '../lib/pqcChallenge';
-import { isWebCryptoAvailable } from '../lib/pqcCommon';
 import { useDocumentTitle } from '../lib/useDocumentTitle';
 
 export interface InviteActivationScreenProps {
@@ -37,7 +31,6 @@ export function InviteActivationScreen({ token, onBackToSignIn }: InviteActivati
   const { activateSession } = useSession();
   const inviteQuery = useValidateInvitation(token);
   const acceptMutation = useAcceptInvitation();
-  const pqcKeysQuery = usePqcKeys({ retry: false });
 
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
@@ -47,10 +40,14 @@ export function InviteActivationScreen({ token, onBackToSignIn }: InviteActivati
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
 
-  const webCryptoAvailable = isWebCryptoAvailable();
-  const kemKey = pqcKeysQuery.data?.credential_kem;
+  const pqcStatus = usePqcKeyStatus({ onRecovered: () => setSubmitError(null) });
   const invite = inviteQuery.data;
-  const canSubmit = webCryptoAvailable && Boolean(kemKey) && Boolean(invite) && !pending;
+  const canSubmit =
+    pqcStatus.webCryptoAvailable &&
+    Boolean(pqcStatus.kemKey) &&
+    !pqcStatus.isOffline &&
+    Boolean(invite) &&
+    !pending;
 
   const handleSubmit = async (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -90,6 +87,9 @@ export function InviteActivationScreen({ token, onBackToSignIn }: InviteActivati
     } catch (err) {
       setSubmitError(errorMessage(err, 'Unable to activate account.'));
       setPending(false);
+      if (isServerDisconnectError(err)) {
+        await pqcStatus.refetchAfterDisconnect(err);
+      }
     }
   };
 
@@ -113,7 +113,16 @@ export function InviteActivationScreen({ token, onBackToSignIn }: InviteActivati
           </div>
         </div>
 
-        {!webCryptoAvailable && <SecureContextBanner ariaLabel="Activation security status" />}
+        <PqcKeyStatusBanner
+          ariaLabel="Activation security status"
+          webCryptoAvailable={pqcStatus.webCryptoAvailable}
+          isOffline={pqcStatus.isOffline}
+          isRetrying={pqcStatus.isRetrying}
+          offlineError={pqcStatus.offlineError}
+          kemKey={pqcStatus.kemKey}
+          onRetry={() => void pqcStatus.handleRetry()}
+          detailsId="invite-security-details"
+        />
 
         {inviteQuery.isLoading ? (
           <section
@@ -186,13 +195,6 @@ export function InviteActivationScreen({ token, onBackToSignIn }: InviteActivati
                 Invitation expires {formatTimestamp(invite.expires_at)}.
               </p>
             </div>
-
-            {kemKey && (
-              <div className="flex items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-900">
-                <KeyRound className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                <span>Password encrypted with ML-KEM-768 before leaving your browser.</span>
-              </div>
-            )}
 
             <FormField
               id="invite-password"

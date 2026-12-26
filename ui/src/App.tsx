@@ -87,7 +87,7 @@ function AuthenticatedApp({ initialScreen }: { initialScreen?: ScreenId }) {
     () => resolveInitialRoute(defaultScreen).screen,
   );
   const [publicRoute, setPublicRoute] = useState<PublicAuthRoute>(() =>
-    parsePublicAuthRoute(window.location.pathname),
+    user ? null : parsePublicAuthRoute(window.location.pathname),
   );
 
   useEffect(() => {
@@ -113,6 +113,9 @@ function AuthenticatedApp({ initialScreen }: { initialScreen?: ScreenId }) {
   if (trackedUserId !== nextUserId) {
     const leavingSignedInSession = trackedUserId !== null;
     setTrackedUserId(nextUserId);
+    if (publicRoute !== null) {
+      setPublicRoute(null);
+    }
     if (leavingSignedInSession && nextUserId === null && sessionEndKind === 'involuntary') {
       setHasSignedOutOrSwitched(false);
       setExpiredSession({ userId: trackedUserId, screen: activeScreen });

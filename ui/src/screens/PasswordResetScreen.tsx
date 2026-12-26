@@ -2,7 +2,6 @@ import { useState, type SubmitEvent } from 'react';
 import { AlertTriangle, ArrowLeft, CheckCircle2, KeyRound, Loader2, Shield } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import { useConfirmPasswordReset, useValidatePasswordReset } from '../api/hooks';
-import { usePqcKeys } from '../api/pqcKeys';
 import {
   ActionButton,
   FormErrorSummary,
@@ -11,11 +10,14 @@ import {
   TextInput,
   focusFieldById,
 } from '../components/FormControls';
-import { SecureContextBanner } from '../components/SecureContextBanner';
+import {
+  PqcKeyStatusBanner,
+  isServerDisconnectError,
+  usePqcKeyStatus,
+} from '../components/PqcKeyStatusBanner';
 import { ThemeSwitcher } from '../components/ThemeSwitcher';
 import { formatTimestamp } from '../lib/format';
 import { sealChallengedPassword } from '../lib/pqcChallenge';
-import { isWebCryptoAvailable } from '../lib/pqcCommon';
 import { useDocumentTitle } from '../lib/useDocumentTitle';
 
 export interface PasswordResetScreenProps {
@@ -27,7 +29,6 @@ export function PasswordResetScreen({ token, onBackToSignIn }: PasswordResetScre
   useDocumentTitle('Reset password');
   const resetQuery = useValidatePasswordReset(token);
   const confirmMutation = useConfirmPasswordReset();
-  const pqcKeysQuery = usePqcKeys({ retry: false });
 
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
@@ -38,10 +39,14 @@ export function PasswordResetScreen({ token, onBackToSignIn }: PasswordResetScre
   const [pending, setPending] = useState(false);
   const [completedUsername, setCompletedUsername] = useState<string | null>(null);
 
-  const webCryptoAvailable = isWebCryptoAvailable();
-  const kemKey = pqcKeysQuery.data?.credential_kem;
+  const pqcStatus = usePqcKeyStatus({ onRecovered: () => setSubmitError(null) });
   const resetInfo = resetQuery.data;
-  const canSubmit = webCryptoAvailable && Boolean(kemKey) && Boolean(resetInfo) && !pending;
+  const canSubmit =
+    pqcStatus.webCryptoAvailable &&
+    Boolean(pqcStatus.kemKey) &&
+    !pqcStatus.isOffline &&
+    Boolean(resetInfo) &&
+    !pending;
 
   const handleSubmit = async (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -79,9 +84,13 @@ export function PasswordResetScreen({ token, onBackToSignIn }: PasswordResetScre
       setCompletedUsername(result.username);
     } catch (err) {
       setSubmitError(errorMessage(err, 'Unable to reset password.'));
-    } finally {
       setPending(false);
+      if (isServerDisconnectError(err)) {
+        await pqcStatus.refetchAfterDisconnect(err);
+      }
+      return;
     }
+    setPending(false);
   };
 
   return (
@@ -102,7 +111,18 @@ export function PasswordResetScreen({ token, onBackToSignIn }: PasswordResetScre
           </div>
         </div>
 
-        {!webCryptoAvailable && <SecureContextBanner ariaLabel="Password reset security status" />}
+        {!completedUsername && (
+          <PqcKeyStatusBanner
+            ariaLabel="Password reset security status"
+            webCryptoAvailable={pqcStatus.webCryptoAvailable}
+            isOffline={pqcStatus.isOffline}
+            isRetrying={pqcStatus.isRetrying}
+            offlineError={pqcStatus.offlineError}
+            kemKey={pqcStatus.kemKey}
+            onRetry={() => void pqcStatus.handleRetry()}
+            detailsId="reset-security-details"
+          />
+        )}
 
         {completedUsername ? (
           <section
@@ -180,13 +200,6 @@ export function PasswordResetScreen({ token, onBackToSignIn }: PasswordResetScre
                 Link expires {formatTimestamp(resetInfo.expires_at)}.
               </p>
             </div>
-
-            {kemKey && (
-              <div className="flex items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-900">
-                <KeyRound className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                <span>New password encrypted with ML-KEM-768 before transmission.</span>
-              </div>
-            )}
 
             <FormField
               id="reset-password"

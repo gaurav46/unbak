@@ -505,4 +505,71 @@ describe('LoginScreen', () => {
     // 1 initial load + 1 login() key fetch + 1 disconnect refetch.
     expect(pqcKeyRequests).toBe(3);
   });
+
+  it('shows an error banner with Retry when password reset status lookup fails and recovers on Retry', async () => {
+    const user = userEvent.setup();
+    let statusOffline = true;
+
+    server.use(
+      http.get(`${API_BASE}/auth/password-reset/status`, () => {
+        if (statusOffline) {
+          return new HttpResponse('Service Unavailable', {
+            status: 503,
+            headers: { 'Content-Type': 'text/plain' },
+          });
+        }
+        return HttpResponse.json({ smtp_configured: true });
+      }),
+    );
+
+    render(<App />);
+    await screen.findByRole('button', { name: /^sign in$/i });
+    await user.click(screen.getByRole('button', { name: /forgot password/i }));
+
+    const resetSection = screen.getByRole('region', { name: /reset password/i });
+    const alert = await within(resetSection).findByRole('alert');
+    expect(alert).toHaveTextContent(/unable to check password reset availability/i);
+    expect(
+      within(resetSection).queryByRole('form', { name: /request password reset/i }),
+    ).not.toBeInTheDocument();
+
+    statusOffline = false;
+    await user.click(within(resetSection).getByRole('button', { name: /^retry$/i }));
+
+    expect(
+      await within(resetSection).findByRole('form', { name: /request password reset/i }),
+    ).toBeInTheDocument();
+  });
+
+  it('renders an amber warning banner instead of green confirmation when password reset returns accepted: false', async () => {
+    const user = userEvent.setup();
+
+    server.use(
+      http.get(`${API_BASE}/auth/password-reset/status`, () =>
+        HttpResponse.json({ smtp_configured: true }),
+      ),
+      http.post(`${API_BASE}/auth/password-reset/request`, () =>
+        HttpResponse.json({
+          accepted: false,
+          smtp_configured: false,
+          message:
+            'Workspace SMTP relay is not configured. Contact a workspace administrator to reset your password in Users & Access.',
+        }),
+      ),
+    );
+
+    render(<App />);
+    await screen.findByRole('button', { name: /^sign in$/i });
+    await user.click(screen.getByRole('button', { name: /forgot password/i }));
+
+    const resetForm = await screen.findByRole('form', { name: /request password reset/i });
+    await user.type(within(resetForm).getByLabelText(/username or email/i), 'casey.admin');
+    await user.click(within(resetForm).getByRole('button', { name: /send reset link/i }));
+
+    const warningBanner = await within(resetForm).findByRole('alert');
+    expect(warningBanner).toHaveClass('bg-amber-50');
+    expect(warningBanner).not.toHaveClass('bg-emerald-50');
+    expect(warningBanner).toHaveTextContent(/contact a workspace administrator/i);
+    expect(within(resetForm).queryByRole('status')).not.toBeInTheDocument();
+  });
 });
