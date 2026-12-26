@@ -9,11 +9,15 @@ import { emitSimulatedRemotePacket } from '../lib/realtime/mockRealtimeBus';
 import { CONN_CLAIMS, CONN_CLINICAL, SNAP_CLINICAL_FULL } from '../mocks/data';
 import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
+import * as catalogColumnPanel from './CatalogColumnPanel';
 import { CatalogColumnPanel } from './CatalogColumnPanel';
 import { FILTER_ANNOUNCE_DEBOUNCE_MS } from './CatalogExplorerScreen';
+import * as catalogSchemaSidebar from './CatalogSchemaSidebar';
 
 describe('CatalogExplorerScreen and SnapshotPicker', () => {
   afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
 
@@ -2451,5 +2455,109 @@ describe('CatalogExplorerScreen and SnapshotPicker', () => {
       expect(screen.getByLabelText(/^connection$/i)).toHaveValue(CONN_CLAIMS);
     });
     expect(screen.getByRole('heading', { name: 'public.claims' })).toBeInTheDocument();
+  });
+
+  it('restores focus to Refresh Source Schema on scan completion and updates completed timestamp every 30s without re-rendering panels', async () => {
+    const startMs = Date.parse('2026-12-26T12:10:00.000Z');
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] });
+    vi.setSystemTime(startMs);
+
+    const user = userEvent.setup();
+    const jobId = '00000000-0000-4000-8019-000000000950';
+    let currentJob: DiscoveryJob | null = null;
+
+    server.use(
+      http.get(`${API_BASE}/connections/${CONN_CLINICAL}/discovery-jobs`, () =>
+        HttpResponse.json(currentJob ? [currentJob] : []),
+      ),
+      http.post(`${API_BASE}/connections/${CONN_CLINICAL}/discover`, () => {
+        currentJob = {
+          id: jobId,
+          connection_id: CONN_CLINICAL,
+          status: 'leased',
+          trigger_source: 'manual',
+          requested_by: '00000000-0000-4000-8001-000000000002',
+          lease_owner: 'worker-01',
+          lease_expires_at: new Date(startMs + 60_000).toISOString(),
+          snapshot_id: null,
+          tables_discovered: 0,
+          suggestions_registered: 0,
+          error_detail: null,
+          created_at: new Date(startMs).toISOString(),
+          started_at: new Date(startMs).toISOString(),
+          finished_at: null,
+        };
+        return HttpResponse.json(currentJob, { status: 202 });
+      }),
+    );
+
+    const sidebarRenderSpy = vi.spyOn(catalogSchemaSidebar, 'CatalogSchemaSidebar');
+    const columnPanelRenderSpy = vi.spyOn(catalogColumnPanel, 'CatalogColumnPanel');
+
+    renderAppAs('riley.operator', 'catalog');
+    expect(await screen.findByRole('heading', { name: 'dbo.Patients' })).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /refresh source schema/i }));
+    const statusStrip = await screen.findByTestId('catalog-discovery-status-strip');
+    const cancelButton = within(statusStrip).getByRole('button', { name: /cancel scan/i });
+    cancelButton.focus();
+    expect(cancelButton).toHaveFocus();
+
+    // Complete the tracked scan while focus is on Cancel Scan inside the status strip.
+    currentJob = {
+      ...currentJob!,
+      status: 'completed',
+      snapshot_id: null,
+      tables_discovered: 2,
+      suggestions_registered: 3,
+      finished_at: new Date(startMs).toISOString(),
+    };
+    act(() => {
+      emitSimulatedRemotePacket({
+        event: {
+          id: '00000000-0000-4000-8fff-000000000951',
+          seq: 9951,
+          occurred_at: new Date(startMs).toISOString(),
+          kind: 'discovery_job_updated',
+          screen: 'connections',
+          actor_id: '00000000-0000-4000-8001-000000000002',
+          actor_username: 'riley.operator',
+          actor_role: 'operator',
+          resource_kind: 'discovery_job',
+          resource_id: jobId,
+          parent_id: CONN_CLINICAL,
+          summary: 'Discovery job completed',
+          affected_user_ids: null,
+          severity: 'success',
+        },
+      });
+    });
+
+    await waitFor(() => {
+      expect(within(statusStrip).getByRole('status')).toHaveTextContent(
+        /last scan completed by worker-01/i,
+      );
+    });
+
+    // Focus must restore to the extracted Refresh Source Schema button via forwarded refreshButtonRef.
+    const refreshButton = screen.getByRole('button', { name: /refresh source schema/i });
+    expect(refreshButton).toBeEnabled();
+    expect(refreshButton).toHaveFocus();
+
+    // Completed timestamp updates every 30s without re-rendering sidebar or column panel.
+    sidebarRenderSpy.mockClear();
+    columnPanelRenderSpy.mockClear();
+
+    act(() => {
+      vi.advanceTimersByTime(30_000);
+    });
+    expect(within(statusStrip).getByText('30s ago')).toBeInTheDocument();
+
+    act(() => {
+      vi.advanceTimersByTime(30_000);
+    });
+    expect(within(statusStrip).getByText('1m ago')).toBeInTheDocument();
+    expect(sidebarRenderSpy).toHaveBeenCalledTimes(0);
+    expect(columnPanelRenderSpy).toHaveBeenCalledTimes(0);
   });
 });
