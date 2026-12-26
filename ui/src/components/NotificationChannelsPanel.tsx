@@ -86,6 +86,7 @@ import { useSession } from '../context/SessionContext';
 import { sameStringSet, type RegisterDirtyGuard, type RequestNavigation } from '../lib/dirtyGuard';
 import { formatTimestamp } from '../lib/format';
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
+import { useFocusHandoff } from '../lib/useFocusHandoff';
 
 interface EventOption {
   kind: RealtimeEventKind;
@@ -355,63 +356,83 @@ function serializePayloadPropertiesForCompare(
   );
 }
 
+type CustomHeaderErrorField = 'name' | 'value' | 'secret' | 'prefix';
+
+interface CustomHeaderRowError {
+  field: CustomHeaderErrorField;
+  message: string;
+}
+
+function customHeaderFieldId(rowId: string, field: CustomHeaderErrorField): string {
+  return `notif-header-${field}-${rowId}`;
+}
+
 function validateCustomHeadersDraft(rows: readonly CustomHeaderDraft[]): {
-  rowErrors: Record<string, string>;
+  rowErrors: Record<string, CustomHeaderRowError>;
   firstError: string | null;
-  firstErrorRowId: string | null;
+  firstErrorFieldId: string | null;
   serialized: WebhookCustomHeader[];
 } {
-  const rowErrors: Record<string, string> = {};
+  const rowErrors: Record<string, CustomHeaderRowError> = {};
   let firstError: string | null = null;
-  let firstErrorRowId: string | null = null;
+  let firstErrorFieldId: string | null = null;
   const serialized: WebhookCustomHeader[] = [];
   const seen = new Set<string>();
 
-  const recordError = (rowId: string, msg: string) => {
+  const recordError = (rowId: string, field: CustomHeaderErrorField, message: string) => {
     if (!rowErrors[rowId]) {
-      rowErrors[rowId] = msg;
+      rowErrors[rowId] = { field, message };
     }
     if (!firstError) {
-      firstError = msg;
-      firstErrorRowId = rowId;
+      firstError = message;
+      firstErrorFieldId = customHeaderFieldId(rowId, field);
     }
   };
 
   for (const row of rows) {
     const trimmedName = row.name.trim();
     if (!trimmedName) {
-      recordError(row.id, 'Header name is required.');
+      recordError(row.id, 'name', 'Header name is required.');
       continue;
     }
     if (trimmedName.length > 128) {
-      recordError(row.id, 'Header name must be at most 128 characters.');
+      recordError(row.id, 'name', 'Header name must be at most 128 characters.');
       continue;
     }
     if (!HEADER_NAME_RE.test(trimmedName)) {
-      recordError(row.id, `Header name "${trimmedName}" contains invalid HTTP token characters.`);
+      recordError(
+        row.id,
+        'name',
+        `Header name "${trimmedName}" contains invalid HTTP token characters.`,
+      );
       continue;
     }
     if (isReservedHeaderName(trimmedName)) {
       recordError(
         row.id,
+        'name',
         `Header "${trimmedName}" is reserved (Host, Content-Length, Content-Type, and X-Unbak-* cannot be overridden).`,
       );
       continue;
     }
     const lower = trimmedName.toLowerCase();
     if (seen.has(lower)) {
-      recordError(row.id, `Duplicate header name "${trimmedName}".`);
+      recordError(row.id, 'name', `Duplicate header name "${trimmedName}".`);
       continue;
     }
     seen.add(lower);
 
     if (row.mode === 'plain') {
       if (!row.value.trim()) {
-        recordError(row.id, `Enter a value for header "${trimmedName}".`);
+        recordError(row.id, 'value', `Enter a value for header "${trimmedName}".`);
         continue;
       }
       if (hasControlChars(row.value)) {
-        recordError(row.id, `Header "${trimmedName}" value must not contain control characters.`);
+        recordError(
+          row.id,
+          'value',
+          `Header "${trimmedName}" value must not contain control characters.`,
+        );
         continue;
       }
       serialized.push({
@@ -423,11 +444,19 @@ function validateCustomHeadersDraft(rows: readonly CustomHeaderDraft[]): {
     } else {
       const trimmedSecret = row.secretId.trim();
       if (!trimmedSecret) {
-        recordError(row.id, `Select a webhook_signing secret for header "${trimmedName}".`);
+        recordError(
+          row.id,
+          'secret',
+          `Select a webhook_signing secret for header "${trimmedName}".`,
+        );
         continue;
       }
       if (hasControlChars(row.valuePrefix)) {
-        recordError(row.id, `Header "${trimmedName}" prefix must not contain control characters.`);
+        recordError(
+          row.id,
+          'prefix',
+          `Header "${trimmedName}" prefix must not contain control characters.`,
+        );
         continue;
       }
       serialized.push({
@@ -439,7 +468,7 @@ function validateCustomHeadersDraft(rows: readonly CustomHeaderDraft[]): {
     }
   }
 
-  return { rowErrors, firstError, firstErrorRowId, serialized };
+  return { rowErrors, firstError, firstErrorFieldId, serialized };
 }
 
 function validatePayloadPropertiesDraft(
@@ -649,12 +678,54 @@ export function NotificationChannelsPanel({
   const [payloadProperties, setPayloadProperties] = useState<PayloadPropertyDraft[]>([]);
   const [showMoreVariables, setShowMoreVariables] = useState(false);
   const [showLiveJsonPreview, setShowLiveJsonPreview] = useState(true);
-  const [headerRowErrors, setHeaderRowErrors] = useState<Record<string, string>>({});
+  const [headerRowErrors, setHeaderRowErrors] = useState<Record<string, CustomHeaderRowError>>({});
   const [propertyRowErrors, setPropertyRowErrors] = useState<Record<string, string>>({});
+  const [variableChipStatus, setVariableChipStatus] = useState('');
   const lastFocusedPropInputRef = useRef<{ rowId: string; input: HTMLInputElement | null }>({
     rowId: '',
     input: null,
   });
+  const pendingFocusFieldRef = useRef<{
+    fieldId: string;
+    tab: GenericWebhookEditorTab | null;
+  } | null>(null);
+  const [focusRequestSeq, setFocusRequestSeq] = useState(0);
+  const webhookRowFocusHandoff = useFocusHandoff([
+    customHeaders.length,
+    payloadProperties.length,
+    webhookEditorTab,
+  ]);
+
+  const requestFieldFocus = useCallback((fieldId: string, targetTab?: GenericWebhookEditorTab) => {
+    if (targetTab) {
+      setWebhookEditorTab(targetTab);
+    }
+    pendingFocusFieldRef.current = { fieldId, tab: targetTab ?? null };
+    setFocusRequestSeq((seq) => seq + 1);
+  }, []);
+
+  const cancelPendingFieldFocus = useCallback(() => {
+    pendingFocusFieldRef.current = null;
+  }, []);
+
+  const handleWebhookTabChange = useCallback(
+    (nextTab: GenericWebhookEditorTab) => {
+      cancelPendingFieldFocus();
+      webhookRowFocusHandoff.cancelFocus();
+      setWebhookEditorTab(nextTab);
+    },
+    [cancelPendingFieldFocus, webhookRowFocusHandoff],
+  );
+
+  useEffect(() => {
+    const pending = pendingFocusFieldRef.current;
+    if (!pending) return;
+    if (pending.tab && webhookEditorTab !== pending.tab) {
+      return;
+    }
+    focusFieldById(pending.fieldId);
+    pendingFocusFieldRef.current = null;
+  }, [focusRequestSeq, webhookEditorTab]);
 
   const [fieldErrors, setFieldErrors] = useState<{
     name?: string;
@@ -1040,6 +1111,9 @@ export function NotificationChannelsPanel({
   };
 
   const resetFormFields = useCallback(() => {
+    cancelPendingFieldFocus();
+    webhookRowFocusHandoff.cancelFocus();
+    lastFocusedPropInputRef.current = { rowId: '', input: null };
     setEditingId(null);
     setEditBaseline(null);
     setKind('slack_webhook');
@@ -1054,12 +1128,13 @@ export function NotificationChannelsPanel({
     setPayloadProperties([]);
     setHeaderRowErrors({});
     setPropertyRowErrors({});
+    setVariableChipStatus('');
     setEnabled(true);
     setSelectedEvents([...DEFAULT_CHANNEL_EVENTS]);
     setSelectedEnvironments([]);
     setSelectedPipelineIds([]);
     setFieldErrors({});
-  }, []);
+  }, [cancelPendingFieldFocus, webhookRowFocusHandoff]);
 
   const resetFormToNewRaw = useCallback(() => {
     resetFormFields();
@@ -1067,51 +1142,58 @@ export function NotificationChannelsPanel({
     nameInputRef.current?.focus();
   }, [resetFormFields]);
 
-  const loadChannelForEditRaw = useCallback((channel: NotificationChannel) => {
-    const loadedHeaders = toCustomHeaderDrafts(channel.custom_headers);
-    const loadedProps = toPayloadPropertyDrafts(channel.payload_properties);
-    const loadedPayloadMode: 'default' | 'custom' = loadedProps.length > 0 ? 'custom' : 'default';
-    const baseline: ChannelFormSnapshot = {
-      kind: channel.kind,
-      name: channel.name,
-      url: channel.url,
-      recipients: [...(channel.recipients ?? [])],
-      secretId: channel.secret_id ?? '',
-      customHeadersSerialized: serializeCustomHeadersForCompare(loadedHeaders),
-      payloadPropertiesSerialized: serializePayloadPropertiesForCompare(
-        loadedPayloadMode,
-        loadedProps,
-      ),
-      enabled: channel.enabled,
-      events: [...channel.events],
-      environments: [...(channel.environments ?? [])],
-      pipelineIds: [...(channel.pipeline_ids ?? [])],
-    };
-    setEditingId(channel.id);
-    setEditBaseline(baseline);
-    setKind(baseline.kind);
-    setName(baseline.name);
-    setUrl(baseline.url);
-    setRecipients([...baseline.recipients]);
-    setRecipientDraft('');
-    setSecretId(baseline.secretId);
-    setWebhookEditorTab('settings');
-    setCustomHeaders(loadedHeaders);
-    setPayloadMode(loadedPayloadMode);
-    setPayloadProperties(loadedProps);
-    setHeaderRowErrors({});
-    setPropertyRowErrors({});
-    setEnabled(baseline.enabled);
-    setSelectedEvents([...baseline.events]);
-    setSelectedEnvironments([...baseline.environments]);
-    setSelectedPipelineIds([...baseline.pipelineIds]);
-    if (channel.events.some((ev) => ADDITIONAL_EVENT_OPTIONS.some((opt) => opt.kind === ev))) {
-      setShowMoreEvents(true);
-    }
-    setFieldErrors({});
-    setFormFeedback(null);
-    nameInputRef.current?.focus();
-  }, []);
+  const loadChannelForEditRaw = useCallback(
+    (channel: NotificationChannel) => {
+      cancelPendingFieldFocus();
+      webhookRowFocusHandoff.cancelFocus();
+      lastFocusedPropInputRef.current = { rowId: '', input: null };
+      const loadedHeaders = toCustomHeaderDrafts(channel.custom_headers);
+      const loadedProps = toPayloadPropertyDrafts(channel.payload_properties);
+      const loadedPayloadMode: 'default' | 'custom' = loadedProps.length > 0 ? 'custom' : 'default';
+      const baseline: ChannelFormSnapshot = {
+        kind: channel.kind,
+        name: channel.name,
+        url: channel.url,
+        recipients: [...(channel.recipients ?? [])],
+        secretId: channel.secret_id ?? '',
+        customHeadersSerialized: serializeCustomHeadersForCompare(loadedHeaders),
+        payloadPropertiesSerialized: serializePayloadPropertiesForCompare(
+          loadedPayloadMode,
+          loadedProps,
+        ),
+        enabled: channel.enabled,
+        events: [...channel.events],
+        environments: [...(channel.environments ?? [])],
+        pipelineIds: [...(channel.pipeline_ids ?? [])],
+      };
+      setEditingId(channel.id);
+      setEditBaseline(baseline);
+      setKind(baseline.kind);
+      setName(baseline.name);
+      setUrl(baseline.url);
+      setRecipients([...baseline.recipients]);
+      setRecipientDraft('');
+      setSecretId(baseline.secretId);
+      setWebhookEditorTab('settings');
+      setCustomHeaders(loadedHeaders);
+      setPayloadMode(loadedPayloadMode);
+      setPayloadProperties(loadedProps);
+      setHeaderRowErrors({});
+      setPropertyRowErrors({});
+      setVariableChipStatus('');
+      setEnabled(baseline.enabled);
+      setSelectedEvents([...baseline.events]);
+      setSelectedEnvironments([...baseline.environments]);
+      setSelectedPipelineIds([...baseline.pipelineIds]);
+      if (channel.events.some((ev) => ADDITIONAL_EVENT_OPTIONS.some((opt) => opt.kind === ev))) {
+        setShowMoreEvents(true);
+      }
+      setFieldErrors({});
+      setFormFeedback(null);
+      nameInputRef.current?.focus();
+    },
+    [cancelPendingFieldFocus, webhookRowFocusHandoff],
+  );
 
   const guardAction = (action: () => void) => {
     if (onRequestNavigation) {
@@ -1253,7 +1335,7 @@ export function NotificationChannelsPanel({
     const headerValidation =
       kind === 'generic_webhook'
         ? validateCustomHeadersDraft(customHeaders)
-        : { rowErrors: {}, firstError: null, firstErrorRowId: null, serialized: [] };
+        : { rowErrors: {}, firstError: null, firstErrorFieldId: null, serialized: [] };
     const propValidation =
       kind === 'generic_webhook'
         ? validatePayloadPropertiesDraft(payloadMode, payloadProperties)
@@ -1271,6 +1353,7 @@ export function NotificationChannelsPanel({
       setHeaderRowErrors(headerValidation.rowErrors);
       setPropertyRowErrors(propValidation.rowErrors);
       if (nextFieldErrors.name) {
+        cancelPendingFieldFocus();
         focusFieldById('notif-channel-name');
         return {
           error: nextFieldErrors.name,
@@ -1280,8 +1363,12 @@ export function NotificationChannelsPanel({
         };
       }
       if (nextFieldErrors.url) {
-        if (kind === 'generic_webhook') setWebhookEditorTab('settings');
-        focusFieldById('notif-channel-url');
+        if (kind === 'generic_webhook') {
+          requestFieldFocus('notif-channel-url', 'settings');
+        } else {
+          cancelPendingFieldFocus();
+          focusFieldById('notif-channel-url');
+        }
         return {
           error: nextFieldErrors.url,
           effectiveRecipients,
@@ -1290,6 +1377,7 @@ export function NotificationChannelsPanel({
         };
       }
       if (nextFieldErrors.recipients) {
+        cancelPendingFieldFocus();
         focusFieldById('notif-channel-recipients');
         return {
           error: nextFieldErrors.recipients,
@@ -1299,9 +1387,10 @@ export function NotificationChannelsPanel({
         };
       }
       if (headerValidation.firstError) {
-        setWebhookEditorTab('settings');
-        if (headerValidation.firstErrorRowId) {
-          focusFieldById(`notif-header-name-${headerValidation.firstErrorRowId}`);
+        if (headerValidation.firstErrorFieldId) {
+          requestFieldFocus(headerValidation.firstErrorFieldId, 'settings');
+        } else {
+          setWebhookEditorTab('settings');
         }
         return {
           error: headerValidation.firstError,
@@ -1311,8 +1400,13 @@ export function NotificationChannelsPanel({
         };
       }
       if (nextFieldErrors.events) {
-        if (kind === 'generic_webhook') setWebhookEditorTab('settings');
-        focusFieldById(`notif-event-${PRIMARY_EVENT_OPTIONS[0]!.kind}`);
+        const firstEventId = `notif-event-${PRIMARY_EVENT_OPTIONS[0]!.kind}`;
+        if (kind === 'generic_webhook') {
+          requestFieldFocus(firstEventId, 'settings');
+        } else {
+          cancelPendingFieldFocus();
+          focusFieldById(firstEventId);
+        }
         return {
           error: nextFieldErrors.events,
           effectiveRecipients,
@@ -1320,9 +1414,10 @@ export function NotificationChannelsPanel({
           serializedProperties: [],
         };
       }
-      setWebhookEditorTab('body');
       if (propValidation.firstErrorRowId) {
-        focusFieldById(`notif-prop-key-${propValidation.firstErrorRowId}`);
+        requestFieldFocus(`notif-prop-key-${propValidation.firstErrorRowId}`, 'body');
+      } else {
+        setWebhookEditorTab('body');
       }
       return {
         error: propValidation.firstError!,
@@ -1351,6 +1446,8 @@ export function NotificationChannelsPanel({
     payloadMode,
     payloadProperties,
     selectedEvents.length,
+    requestFieldFocus,
+    cancelPendingFieldFocus,
   ]);
 
   const saveChannelAsync = useCallback(async () => {
@@ -1524,7 +1621,7 @@ export function NotificationChannelsPanel({
     const headerValidation =
       kind === 'generic_webhook'
         ? validateCustomHeadersDraft(customHeaders)
-        : { rowErrors: {}, firstError: null, firstErrorRowId: null, serialized: [] };
+        : { rowErrors: {}, firstError: null, firstErrorFieldId: null, serialized: [] };
     const propValidation =
       kind === 'generic_webhook'
         ? validatePayloadPropertiesDraft(payloadMode, payloadProperties)
@@ -1540,19 +1637,26 @@ export function NotificationChannelsPanel({
       setHeaderRowErrors(headerValidation.rowErrors);
       setPropertyRowErrors(propValidation.rowErrors);
       if (nextFieldErrors.url) {
-        if (kind === 'generic_webhook') setWebhookEditorTab('settings');
-        focusFieldById('notif-channel-url');
+        if (kind === 'generic_webhook') {
+          requestFieldFocus('notif-channel-url', 'settings');
+        } else {
+          cancelPendingFieldFocus();
+          focusFieldById('notif-channel-url');
+        }
       } else if (nextFieldErrors.recipients) {
+        cancelPendingFieldFocus();
         focusFieldById('notif-channel-recipients');
       } else if (headerValidation.firstError) {
-        setWebhookEditorTab('settings');
-        if (headerValidation.firstErrorRowId) {
-          focusFieldById(`notif-header-name-${headerValidation.firstErrorRowId}`);
+        if (headerValidation.firstErrorFieldId) {
+          requestFieldFocus(headerValidation.firstErrorFieldId, 'settings');
+        } else {
+          setWebhookEditorTab('settings');
         }
       } else if (propValidation.firstError) {
-        setWebhookEditorTab('body');
         if (propValidation.firstErrorRowId) {
-          focusFieldById(`notif-prop-key-${propValidation.firstErrorRowId}`);
+          requestFieldFocus(`notif-prop-key-${propValidation.firstErrorRowId}`, 'body');
+        } else {
+          setWebhookEditorTab('body');
         }
       }
       return;
@@ -1598,6 +1702,15 @@ export function NotificationChannelsPanel({
   };
 
   const removeCustomHeaderRow = (rowId: string) => {
+    const idx = customHeaders.findIndex((row) => row.id === rowId);
+    const nextRow = idx >= 0 ? customHeaders[idx + 1] : undefined;
+    const prevRow = idx > 0 ? customHeaders[idx - 1] : undefined;
+    const candidates: string[] = [];
+    if (nextRow) candidates.push(`hdr:${nextRow.id}`);
+    if (prevRow) candidates.push(`hdr:${prevRow.id}`);
+    candidates.push('hdr:add');
+    webhookRowFocusHandoff.requestFocus(candidates, { waitForRemoval: [`hdr:${rowId}`] });
+
     setCustomHeaders((prev) => prev.filter((row) => row.id !== rowId));
     setHeaderRowErrors((prev) => {
       if (!prev[rowId]) return prev;
@@ -1630,6 +1743,18 @@ export function NotificationChannelsPanel({
   };
 
   const removePayloadPropertyRow = (rowId: string) => {
+    const idx = payloadProperties.findIndex((row) => row.id === rowId);
+    const nextRow = idx >= 0 ? payloadProperties[idx + 1] : undefined;
+    const prevRow = idx > 0 ? payloadProperties[idx - 1] : undefined;
+    const candidates: string[] = [];
+    if (nextRow) candidates.push(`prop:${nextRow.id}`);
+    if (prevRow) candidates.push(`prop:${prevRow.id}`);
+    candidates.push('prop:add');
+    webhookRowFocusHandoff.requestFocus(candidates, { waitForRemoval: [`prop:${rowId}`] });
+
+    if (lastFocusedPropInputRef.current.rowId === rowId) {
+      lastFocusedPropInputRef.current = { rowId: '', input: null };
+    }
     setPayloadProperties((prev) => prev.filter((row) => row.id !== rowId));
     setPropertyRowErrors((prev) => {
       if (!prev[rowId]) return prev;
@@ -1642,12 +1767,19 @@ export function NotificationChannelsPanel({
   const handleInsertVariableChip = (variableName: string) => {
     const token = `{${variableName}}`;
     const target = lastFocusedPropInputRef.current;
-    const targetRow = payloadProperties.find((p) => p.id === target.rowId) ?? payloadProperties[0];
+    const targetRowIndex = payloadProperties.findIndex((p) => p.id === target.rowId);
+    const resolvedIndex = targetRowIndex >= 0 ? targetRowIndex : 0;
+    const targetRow = payloadProperties[resolvedIndex];
     if (!targetRow) {
-      addPayloadPropertyRow(variableName, token);
+      const createdId = addPayloadPropertyRow(variableName, token);
+      if (createdId) {
+        requestFieldFocus(`notif-prop-val-${createdId}`, 'body');
+        setVariableChipStatus(`Added property "${variableName}" with ${token}.`);
+      }
       return;
     }
-    const input = target.rowId === targetRow.id ? target.input : null;
+    const rowLabel = targetRow.key.trim() || `property ${resolvedIndex + 1}`;
+    const input = target.rowId === targetRow.id && target.input?.isConnected ? target.input : null;
     if (
       input &&
       typeof input.selectionStart === 'number' &&
@@ -1658,7 +1790,9 @@ export function NotificationChannelsPanel({
       const nextVal =
         targetRow.valueTemplate.slice(0, start) + token + targetRow.valueTemplate.slice(end);
       updatePayloadPropertyRow(targetRow.id, { valueTemplate: nextVal });
+      setVariableChipStatus(`Inserted ${token} into ${rowLabel}.`);
       requestAnimationFrame(() => {
+        if (!input.isConnected) return;
         input.focus();
         const cursor = start + token.length;
         input.setSelectionRange(cursor, cursor);
@@ -1667,6 +1801,8 @@ export function NotificationChannelsPanel({
       updatePayloadPropertyRow(targetRow.id, {
         valueTemplate: `${targetRow.valueTemplate}${token}`,
       });
+      requestFieldFocus(`notif-prop-val-${targetRow.id}`, 'body');
+      setVariableChipStatus(`Inserted ${token} into ${rowLabel}.`);
     }
   };
 
@@ -2284,7 +2420,7 @@ export function NotificationChannelsPanel({
                     —{' '}
                     <button
                       type="button"
-                      onClick={() => setWebhookEditorTab('settings')}
+                      onClick={() => handleWebhookTabChange('settings')}
                       className="font-semibold text-indigo-700 hover:underline focus-ring-visible rounded-xs"
                     >
                       Settings &amp; Headers
@@ -2296,7 +2432,7 @@ export function NotificationChannelsPanel({
                   variant="segmented"
                   tabs={GENERIC_WEBHOOK_TABS}
                   activeTab={webhookEditorTab}
-                  onTabChange={setWebhookEditorTab}
+                  onTabChange={handleWebhookTabChange}
                   ariaLabel="Generic HTTPS webhook configuration"
                   tabListClassName="grid w-full grid-cols-2 rounded-xl border border-slate-200 bg-slate-100/90 p-1"
                   panelClassName="space-y-4 pt-1"
@@ -2507,6 +2643,7 @@ export function NotificationChannelsPanel({
                             <div className="space-y-2">
                               {customHeaders.map((headerRow, idx) => {
                                 const rowErr = headerRowErrors[headerRow.id];
+                                const rowErrorId = `notif-header-error-${headerRow.id}`;
                                 const trimmedRowSecret = headerRow.secretId.trim();
                                 const rowSecretInList =
                                   trimmedRowSecret === '' ||
@@ -2522,8 +2659,13 @@ export function NotificationChannelsPanel({
                                   >
                                     <div className="flex items-center gap-2">
                                       <TextInput
-                                        id={`notif-header-name-${headerRow.id}`}
+                                        ref={webhookRowFocusHandoff.register(`hdr:${headerRow.id}`)}
+                                        id={customHeaderFieldId(headerRow.id, 'name')}
                                         aria-label={`Custom header ${idx + 1} name`}
+                                        invalid={rowErr?.field === 'name'}
+                                        aria-describedby={
+                                          rowErr?.field === 'name' ? rowErrorId : undefined
+                                        }
                                         value={headerRow.name}
                                         onChange={(ev) =>
                                           updateCustomHeaderRow(headerRow.id, {
@@ -2558,7 +2700,12 @@ export function NotificationChannelsPanel({
 
                                     {headerRow.mode === 'plain' ? (
                                       <TextInput
+                                        id={customHeaderFieldId(headerRow.id, 'value')}
                                         aria-label={`Custom header ${idx + 1} value`}
+                                        invalid={rowErr?.field === 'value'}
+                                        aria-describedby={
+                                          rowErr?.field === 'value' ? rowErrorId : undefined
+                                        }
                                         value={headerRow.value}
                                         onChange={(ev) =>
                                           updateCustomHeaderRow(headerRow.id, {
@@ -2572,7 +2719,12 @@ export function NotificationChannelsPanel({
                                       <div className="space-y-1.5">
                                         <div className="flex flex-wrap items-center gap-2">
                                           <TextInput
+                                            id={customHeaderFieldId(headerRow.id, 'prefix')}
                                             aria-label={`Custom header ${idx + 1} value prefix`}
+                                            invalid={rowErr?.field === 'prefix'}
+                                            aria-describedby={
+                                              rowErr?.field === 'prefix' ? rowErrorId : undefined
+                                            }
                                             value={headerRow.valuePrefix}
                                             onChange={(ev) =>
                                               updateCustomHeaderRow(headerRow.id, {
@@ -2584,7 +2736,12 @@ export function NotificationChannelsPanel({
                                           />
                                           {canReadKeys ? (
                                             <Select
+                                              id={customHeaderFieldId(headerRow.id, 'secret')}
                                               aria-label={`Custom header ${idx + 1} secret`}
+                                              invalid={rowErr?.field === 'secret'}
+                                              aria-describedby={
+                                                rowErr?.field === 'secret' ? rowErrorId : undefined
+                                              }
                                               value={headerRow.secretId}
                                               onChange={(ev) =>
                                                 updateCustomHeaderRow(headerRow.id, {
@@ -2609,7 +2766,12 @@ export function NotificationChannelsPanel({
                                             </Select>
                                           ) : (
                                             <TextInput
+                                              id={customHeaderFieldId(headerRow.id, 'secret')}
                                               aria-label={`Custom header ${idx + 1} secret ID`}
+                                              invalid={rowErr?.field === 'secret'}
+                                              aria-describedby={
+                                                rowErr?.field === 'secret' ? rowErrorId : undefined
+                                              }
                                               value={headerRow.secretId}
                                               onChange={(ev) =>
                                                 updateCustomHeaderRow(headerRow.id, {
@@ -2640,14 +2802,11 @@ export function NotificationChannelsPanel({
                                       </div>
                                     )}
 
-                                    {rowErr && (
-                                      <p
-                                        role="alert"
-                                        className="text-[11px] font-medium text-rose-700"
-                                      >
-                                        {rowErr}
-                                      </p>
-                                    )}
+                                    <FieldError
+                                      id={rowErrorId}
+                                      error={rowErr?.message}
+                                      className="mt-0 text-[11px]"
+                                    />
                                   </div>
                                 );
                               })}
@@ -2655,6 +2814,7 @@ export function NotificationChannelsPanel({
                           )}
 
                           <OutlinedButton
+                            ref={webhookRowFocusHandoff.register('hdr:add')}
                             onClick={addCustomHeaderRow}
                             disabled={customHeaders.length >= MAX_CUSTOM_HEADERS}
                             className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold disabled:cursor-not-allowed"
@@ -2745,12 +2905,16 @@ export function NotificationChannelsPanel({
                             <div className="space-y-2">
                               {payloadProperties.map((propRow, idx) => {
                                 const rowErr = propertyRowErrors[propRow.id];
+                                const rowErrorId = `notif-prop-error-${propRow.id}`;
                                 return (
                                   <div key={propRow.id} className="space-y-1">
                                     <div className="flex items-center gap-2">
                                       <TextInput
+                                        ref={webhookRowFocusHandoff.register(`prop:${propRow.id}`)}
                                         id={`notif-prop-key-${propRow.id}`}
                                         aria-label={`Property ${idx + 1} JSON key`}
+                                        invalid={Boolean(rowErr)}
+                                        aria-describedby={rowErr ? rowErrorId : undefined}
                                         value={propRow.key}
                                         onChange={(ev) =>
                                           updatePayloadPropertyRow(propRow.id, {
@@ -2787,20 +2951,18 @@ export function NotificationChannelsPanel({
                                         <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                                       </button>
                                     </div>
-                                    {rowErr && (
-                                      <p
-                                        role="alert"
-                                        className="text-[11px] font-medium text-rose-700"
-                                      >
-                                        {rowErr}
-                                      </p>
-                                    )}
+                                    <FieldError
+                                      id={rowErrorId}
+                                      error={rowErr}
+                                      className="mt-0 text-[11px]"
+                                    />
                                   </div>
                                 );
                               })}
                             </div>
 
                             <OutlinedButton
+                              ref={webhookRowFocusHandoff.register('prop:add')}
                               onClick={() => addPayloadPropertyRow()}
                               disabled={payloadProperties.length >= MAX_PAYLOAD_PROPERTIES}
                               className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold disabled:cursor-not-allowed"
@@ -2862,47 +3024,74 @@ export function NotificationChannelsPanel({
                                   </div>
                                 )}
                               </InlineDisclosure>
+                              <div
+                                role="status"
+                                aria-live="polite"
+                                aria-atomic="true"
+                                data-testid="webhook-variable-chip-status"
+                                className={
+                                  variableChipStatus
+                                    ? 'text-[11px] font-medium text-slate-700'
+                                    : 'sr-only'
+                                }
+                              >
+                                {variableChipStatus}
+                              </div>
                             </div>
                           </div>
                         )}
 
                         {/* Collapsible Live JSON preview */}
-                        <div className="rounded-xl border border-slate-200 bg-slate-50/70 overflow-hidden">
-                          <button
-                            type="button"
-                            aria-expanded={showLiveJsonPreview}
-                            onClick={() => setShowLiveJsonPreview((prev) => !prev)}
-                            className="flex w-full items-center justify-between gap-2 px-3 py-2.5 text-left text-xs font-semibold text-slate-800 hover:bg-slate-100/80 focus-ring-visible"
-                          >
-                            <span className="inline-flex items-center gap-1.5">
-                              <Code2 className="h-3.5 w-3.5 text-slate-600" aria-hidden="true" />
-                              Live JSON preview
-                            </span>
-                            {showLiveJsonPreview ? (
-                              <ChevronDown
-                                className="h-3.5 w-3.5 text-slate-500"
-                                aria-hidden="true"
-                              />
-                            ) : (
-                              <ChevronRight
-                                className="h-3.5 w-3.5 text-slate-500"
-                                aria-hidden="true"
-                              />
-                            )}
-                          </button>
-                          {showLiveJsonPreview && (
-                            <div className="border-t border-slate-200 bg-white">
-                              <ScrollableRegion axis="x" ariaLabel="Live JSON payload preview">
-                                <pre
-                                  data-testid="webhook-live-json-preview"
-                                  className="p-3 font-mono text-[11px] leading-relaxed text-slate-800"
+                        <InlineDisclosure
+                          open={showLiveJsonPreview}
+                          onOpenChange={setShowLiveJsonPreview}
+                          focusFirstOnOpen={false}
+                        >
+                          {(disclosure) => (
+                            <div className="rounded-xl border border-slate-200 bg-slate-50/70 overflow-hidden">
+                              <button
+                                {...disclosure.triggerProps}
+                                type="button"
+                                onClick={disclosure.toggle}
+                                className="flex w-full items-center justify-between gap-2 px-3 py-2.5 text-left text-xs font-semibold text-slate-800 hover:bg-slate-100/80 focus-ring-visible"
+                              >
+                                <span className="inline-flex items-center gap-1.5">
+                                  <Code2
+                                    className="h-3.5 w-3.5 text-slate-600"
+                                    aria-hidden="true"
+                                  />
+                                  Live JSON preview
+                                </span>
+                                {disclosure.open ? (
+                                  <ChevronDown
+                                    className="h-3.5 w-3.5 text-slate-500"
+                                    aria-hidden="true"
+                                  />
+                                ) : (
+                                  <ChevronRight
+                                    className="h-3.5 w-3.5 text-slate-500"
+                                    aria-hidden="true"
+                                  />
+                                )}
+                              </button>
+                              {disclosure.open && (
+                                <div
+                                  {...disclosure.panelProps}
+                                  className="border-t border-slate-200 bg-white"
                                 >
-                                  {liveJsonPreview}
-                                </pre>
-                              </ScrollableRegion>
+                                  <ScrollableRegion axis="x" ariaLabel="Live JSON payload preview">
+                                    <pre
+                                      data-testid="webhook-live-json-preview"
+                                      className="p-3 font-mono text-[11px] leading-relaxed text-slate-800"
+                                    >
+                                      {liveJsonPreview}
+                                    </pre>
+                                  </ScrollableRegion>
+                                </div>
+                              )}
                             </div>
                           )}
-                        </div>
+                        </InlineDisclosure>
                       </div>
                     )
                   }
