@@ -1457,10 +1457,13 @@ function CreateUserForm({
     highRisk?: string;
   }>({});
   const [error, setError] = useState<string | null>(null);
+  const [sealing, setSealing] = useState(false);
+  const submittingRef = useRef(false);
   const rolesFieldsetRef = useRef<HTMLFieldSetElement | null>(null);
   const submitButtonRef = useRef<HTMLButtonElement | null>(null);
   const webCryptoAvailable = isWebCryptoAvailable();
   const rolesUnavailable = Boolean(rolesError || rolesLoading);
+  const isPending = pending || sealing;
 
   const clearRoleError = useCallback(() => {
     setFieldErrors((prev) => (prev.roles ? { ...prev, roles: undefined } : prev));
@@ -1480,6 +1483,7 @@ function CreateUserForm({
   });
 
   const submitCreateUser = async (effectiveOverrides: PermissionOverride[]) => {
+    if (pending || submittingRef.current) return;
     setError(null);
     if (!webCryptoAvailable || rolesUnavailable) return;
     const nextGrantedHighRisk = rbac.evaluateHighRiskForOverrides(effectiveOverrides);
@@ -1530,6 +1534,8 @@ function CreateUserForm({
       );
       return;
     }
+    submittingRef.current = true;
+    setSealing(true);
     try {
       const trimmedUser = username.trim();
       const envelope = await sealChallengedPassword(
@@ -1549,11 +1555,15 @@ function CreateUserForm({
       });
     } catch (err) {
       setError(errorMessage(err, 'Failed to create user.'));
+    } finally {
+      submittingRef.current = false;
+      setSealing(false);
     }
   };
 
   const handleSubmit = (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (pending || submittingRef.current) return;
     setError(null);
     rbac.guardSubmitWithPendingOverride(submitCreateUser);
   };
@@ -1762,7 +1772,7 @@ function CreateUserForm({
         <PendingOverridePrompt
           draft={rbac.overrideDraft}
           canApply={rbac.canApplyDraft}
-          pending={pending}
+          pending={isPending}
           onApplyAndSave={() => void rbac.applyPendingOverrideAndSubmit(submitCreateUser)}
           onClearDraft={rbac.clearPendingOverride}
           restoreFocusTo={submitButtonRef}
@@ -1787,7 +1797,7 @@ function CreateUserForm({
           ref={submitButtonRef}
           type="submit"
           tone="primary"
-          pending={pending}
+          pending={isPending}
           pendingLabel="Creating user…"
           disabled={!webCryptoAvailable || rolesUnavailable}
           icon={<UserPlus className="h-4 w-4" aria-hidden="true" />}
@@ -2437,8 +2447,11 @@ function ResetPasswordPanel({
   const [newPassword, setNewPassword] = useState('');
   const [passwordError, setPasswordError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+  const submittingRef = useRef(false);
   const inputRef: RefObject<HTMLInputElement | null> = useRef(null);
   const webCryptoAvailable = isWebCryptoAvailable();
+  const isPending = pending || submitting;
 
   useEffect(() => {
     inputRef.current?.focus();
@@ -2446,6 +2459,7 @@ function ResetPasswordPanel({
 
   const handleSubmit = async (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (pending || submittingRef.current) return;
     setError(null);
     if (!webCryptoAvailable) return;
     if (newPassword.length < 8) {
@@ -2454,10 +2468,15 @@ function ResetPasswordPanel({
       return;
     }
     setPasswordError(null);
+    submittingRef.current = true;
+    setSubmitting(true);
     try {
       await onSubmit(newPassword);
     } catch (err) {
       setError(errorMessage(err, 'Password reset failed.'));
+    } finally {
+      submittingRef.current = false;
+      setSubmitting(false);
     }
   };
 
@@ -2527,7 +2546,7 @@ function ResetPasswordPanel({
         <ActionButton
           type="submit"
           tone="primary"
-          pending={pending}
+          pending={isPending}
           pendingLabel="Setting password…"
           disabled={!webCryptoAvailable || !pqcKeys}
         >
