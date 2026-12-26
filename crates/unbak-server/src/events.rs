@@ -992,8 +992,9 @@ impl EventHub {
         self.sender.subscribe()
     }
 
-    /// Current active broadcast subscriber count (useful for observability and tests).
-    pub fn subscriber_count(&self) -> usize {
+    /// Current active broadcast subscriber count.
+    #[cfg(test)]
+    fn subscriber_count(&self) -> usize {
         self.sender.receiver_count()
     }
 

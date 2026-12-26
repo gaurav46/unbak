@@ -113,12 +113,6 @@ impl AuthUser {
         }
     }
 
-    /// Returns `true` when authenticated via a personal API token rather than an interactive login
-    /// session.
-    pub fn is_personal_api_token(&self) -> bool {
-        self.personal_token_id.is_some()
-    }
-
     /// Enforce that the caller authenticated with an interactive login session rather than a
     /// personal API token.
     ///
