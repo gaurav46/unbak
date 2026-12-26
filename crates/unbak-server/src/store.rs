@@ -2504,9 +2504,11 @@ pub trait MetadataStore: Send + Sync {
         req: PropagateTransformPresetRequest,
     ) -> Result<PropagateTransformPresetResponse>;
 
-    /// Export custom workspace transform presets as a portable JSON bundle (no raw key material).
+    /// Export custom workspace transform presets as a portable JSON bundle (no raw key material)
+    /// and append a `transform_preset.export` audit event.
     async fn export_transform_presets(
         &self,
+        actor: &AuthUser,
         ids: Option<Vec<Uuid>>,
     ) -> Result<TransformPresetExportBundle>;
 
@@ -6256,6 +6258,12 @@ pub const BUILTIN_PRESET_FAKE_EMAIL_ID: Uuid = Uuid::from_u128(0x307);
 
 /// Maximum number of persisted custom workspace transform presets allowed per server instance.
 pub const MAX_CUSTOM_TRANSFORM_PRESETS: usize = 128;
+
+/// Maximum number of preset IDs accepted in `GET /api/transform-presets/export?ids=...`.
+pub const MAX_EXPORT_TRANSFORM_PRESET_IDS: usize = MAX_CUSTOM_TRANSFORM_PRESETS;
+
+/// Maximum number of policy IDs accepted in a single `POST /api/transform-presets/{id}/propagate` request.
+pub const MAX_PROPAGATE_POLICY_IDS: usize = 256;
 
 /// Maximum allowed byte length for a transform preset name.
 pub const MAX_TRANSFORM_PRESET_NAME_LEN: usize = 128;

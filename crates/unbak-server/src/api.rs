@@ -101,10 +101,10 @@ use crate::sample_dataset::{SAMPLE_CONNECTION_ID, SAMPLE_SINK_ID};
 use crate::scheduler::publish_worker_fleet_transition;
 use crate::store::{
     AuditListParams, AuditSortOrder, MAX_AUDIT_EXPORT_BYTES, MAX_AUDIT_EXPORT_LIMIT,
-    MAX_RUN_LOG_BYTES_PER_RUN, MetadataStore, PipelineListParams, PipelineTimelineParams,
-    RunListParams, RunLogListParams, SchemaChangeListParams, SessionClientMetadata,
-    extract_secret_target_binding, extract_tls_client_secret_id, parse_ssh_tunnel_config,
-    validate_password_strength,
+    MAX_EXPORT_TRANSFORM_PRESET_IDS, MAX_RUN_LOG_BYTES_PER_RUN, MetadataStore, PipelineListParams,
+    PipelineTimelineParams, RunListParams, RunLogListParams, SchemaChangeListParams,
+    SessionClientMetadata, extract_secret_target_binding, extract_tls_client_secret_id,
+    parse_ssh_tunnel_config, validate_password_strength,
 };
 
 const SESSION_TTL_HOURS: i64 = 12;
@@ -124,6 +124,12 @@ pub const PRIVACY_SUMMARY_MAX_BODY_BYTES: usize = 1024 * 1024;
 
 /// Maximum JSON request body size accepted by `POST /api/policies/{id}/subset-estimate` (1 MiB).
 pub const SUBSET_ESTIMATE_MAX_BODY_BYTES: usize = 1024 * 1024;
+
+/// Maximum JSON request body size accepted by `POST /api/transform-presets/import` (1 MiB).
+pub const TRANSFORM_PRESET_IMPORT_MAX_BODY_BYTES: usize = 1024 * 1024;
+
+/// Maximum JSON nesting depth accepted by `POST /api/transform-presets/import`.
+pub const TRANSFORM_PRESET_IMPORT_MAX_JSON_DEPTH: usize = 32;
 
 /// Maximum request body size accepted by `POST /api/crypto/pqc-challenge` (1 KiB).
 ///
@@ -532,6 +538,22 @@ pub fn build_router(mut state: AppState) -> Router {
             state.request_timeout,
         ));
 
+    let transform_preset_import_route = Router::new()
+        .route(
+            "/api/transform-presets/import",
+            post(import_transform_presets),
+        )
+        .layer(DefaultBodyLimit::max(
+            TRANSFORM_PRESET_IMPORT_MAX_BODY_BYTES,
+        ))
+        .layer(RequestBodyLimitLayer::new(
+            TRANSFORM_PRESET_IMPORT_MAX_BODY_BYTES,
+        ))
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            state.request_timeout,
+        ));
+
     let pqc_challenge_route = Router::new()
         .route("/api/crypto/pqc-challenge", post(issue_pqc_challenge))
         .layer(DefaultBodyLimit::max(PQC_CHALLENGE_MAX_BODY_BYTES))
@@ -661,10 +683,6 @@ pub fn build_router(mut state: AppState) -> Router {
         .route(
             "/api/transform-presets/export",
             get(export_transform_presets),
-        )
-        .route(
-            "/api/transform-presets/import",
-            post(import_transform_presets),
         )
         .route(
             "/api/transform-presets/{id}",
@@ -836,6 +854,7 @@ pub fn build_router(mut state: AppState) -> Router {
         .merge(preview_route)
         .merge(privacy_summary_route)
         .merge(subset_estimate_route)
+        .merge(transform_preset_import_route)
         .merge(pqc_challenge_route)
         .merge(http_routes)
         .merge(ws_routes)
@@ -3181,6 +3200,11 @@ async fn export_transform_presets(
                 if trimmed.is_empty() {
                     continue;
                 }
+                if ids.len() >= MAX_EXPORT_TRANSFORM_PRESET_IDS {
+                    return Err(ServerError::Validation(format!(
+                        "`ids` query parameter exceeds maximum of {MAX_EXPORT_TRANSFORM_PRESET_IDS} preset IDs"
+                    )));
+                }
                 let id = Uuid::parse_str(trimmed).map_err(|_| {
                     ServerError::Validation(format!(
                         "invalid preset UUID `{trimmed}` in `ids` query parameter"
@@ -3193,16 +3217,61 @@ async fn export_transform_presets(
         _ => None,
     };
     Ok(Json(
-        state.store.export_transform_presets(parsed_ids).await?,
+        state
+            .store
+            .export_transform_presets(&user, parsed_ids)
+            .await?,
     ))
+}
+
+/// Validates JSON container nesting depth in O(n) without recursion before invoking `serde_json`.
+fn validate_json_nesting_depth(bytes: &[u8], max_depth: usize) -> Result<()> {
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut depth = 0usize;
+    for &b in bytes {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' | b'[' => {
+                depth += 1;
+                if depth > max_depth {
+                    return Err(ServerError::Validation(format!(
+                        "JSON payload exceeds maximum nesting depth of {max_depth}"
+                    )));
+                }
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 async fn import_transform_presets(
     user: AuthUser,
     State(state): State<AppState>,
-    ApiJson(req): ApiJson<ImportTransformPresetsRequest>,
+    body: axum::body::Bytes,
 ) -> Result<Json<ImportTransformPresetsResponse>> {
     user.require_permission(Permission::PoliciesAuthor)?;
+    validate_json_nesting_depth(&body, TRANSFORM_PRESET_IMPORT_MAX_JSON_DEPTH)?;
+    let req: ImportTransformPresetsRequest = serde_json::from_slice(&body).map_err(|_| {
+        ServerError::Validation(
+            "invalid JSON payload for transform preset import (check schema fields and types)"
+                .to_owned(),
+        )
+    })?;
     let response = state.store.import_transform_presets(&user, req).await?;
     let total_imported = response.created_count + response.renamed_count;
     if total_imported > 0 {

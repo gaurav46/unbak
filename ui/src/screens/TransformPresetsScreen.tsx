@@ -550,6 +550,13 @@ export function TransformPresetsScreen({
   const handleFileUpload = (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     if (!file) return;
+    const maxImportFileBytes = 1024 * 1024;
+    if (file.size > maxImportFileBytes) {
+      setImportError('Selected file exceeds the 1 MiB import size limit.');
+      setImportResult(null);
+      event.target.value = '';
+      return;
+    }
     const reader = new FileReader();
     reader.onload = () => {
       setImportJsonText(typeof reader.result === 'string' ? reader.result : '');
@@ -1578,7 +1585,7 @@ export function TransformPresetsScreen({
                     setImportError(null);
                   }}
                   placeholder='{"schema_version": 1, "presets": [{"name": "Email Token", "action": "tokenize", "key_name": "pii-key"}]}'
-                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900 focus:border-indigo-600 focus:outline-none focus:ring-2 focus:ring-indigo-600/20"
+                  className="w-full rounded-lg border border-outline bg-white px-3 py-2 font-mono text-xs text-slate-900 focus:border-indigo-600 focus:outline-none focus:ring-2 focus:ring-indigo-600/20"
                 />
               )}
             </FormField>

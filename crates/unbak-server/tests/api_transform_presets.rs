@@ -1229,6 +1229,102 @@ async fn transform_presets_usage_audit_propagation_and_import_export() {
         audit
             .entries
             .iter()
+            .any(|e| e.action == "transform_preset.export")
+    );
+    assert!(
+        audit
+            .entries
+            .iter()
             .any(|e| e.action == "transform_preset.import")
+    );
+}
+
+#[tokio::test]
+async fn transform_presets_import_export_and_propagate_hardening_limits() {
+    use unbak_server::api::{
+        TRANSFORM_PRESET_IMPORT_MAX_BODY_BYTES, TRANSFORM_PRESET_IMPORT_MAX_JSON_DEPTH,
+    };
+    use unbak_server::store::{MAX_EXPORT_TRANSFORM_PRESET_IDS, MAX_PROPAGATE_POLICY_IDS};
+
+    let store = Arc::new(InMemoryStore::new());
+    let app = build_router(AppState::new(store.clone()));
+
+    let steward_pw = format!("pw-{}!Aa1", Uuid::new_v4());
+    let steward_tok = create_and_login(
+        &app,
+        &store,
+        "hardening.steward",
+        &steward_pw,
+        vec![Role::DataSteward],
+    )
+    .await;
+
+    // 1. Oversized import body (> 1 MiB) is rejected with 413 Payload Too Large.
+    let oversized_body = vec![b' '; TRANSFORM_PRESET_IMPORT_MAX_BODY_BYTES + 64];
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/transform-presets/import")
+        .header(header::AUTHORIZATION, format!("Bearer {steward_tok}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(oversized_body))
+        .expect("oversized request");
+    let resp = app.clone().oneshot(req).await.expect("oneshot");
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    // 2. Deeply nested JSON (> TRANSFORM_PRESET_IMPORT_MAX_JSON_DEPTH) is rejected with 400.
+    let depth = TRANSFORM_PRESET_IMPORT_MAX_JSON_DEPTH + 4;
+    let nested_json = format!("{}{}", "[".repeat(depth), "]".repeat(depth));
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/transform-presets/import")
+        .header(header::AUTHORIZATION, format!("Bearer {steward_tok}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(nested_json))
+        .expect("nested request");
+    let resp = app.clone().oneshot(req).await.expect("oneshot");
+    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let body_bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+        .await
+        .expect("read body");
+    let body_str = String::from_utf8_lossy(&body_bytes);
+    assert!(
+        body_str.contains("nesting depth"),
+        "expected nesting depth error, got: {body_str}"
+    );
+
+    // 3. Export query.ids exceeding MAX_EXPORT_TRANSFORM_PRESET_IDS is rejected with 422.
+    let too_many_ids: Vec<String> = (0..=MAX_EXPORT_TRANSFORM_PRESET_IDS)
+        .map(|_| Uuid::new_v4().to_string())
+        .collect();
+    let export_uri = format!(
+        "/api/transform-presets/export?ids={}",
+        too_many_ids.join(",")
+    );
+    let (status, body) = send_json(&app, Method::GET, &export_uri, Some(&steward_tok), None).await;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "expected 422: {body}"
+    );
+
+    // 4. Propagate policy_ids exceeding MAX_PROPAGATE_POLICY_IDS is rejected with 422.
+    let too_many_policy_ids: Vec<Uuid> = (0..=MAX_PROPAGATE_POLICY_IDS)
+        .map(|_| Uuid::new_v4())
+        .collect();
+    let (status, body) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/transform-presets/{BUILTIN_PRESET_HIPAA_DOB_SHIFT_ID}/propagate"),
+        Some(&steward_tok),
+        Some(json!({
+            "policy_ids": too_many_policy_ids,
+            "include_overrides": false
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "expected 422: {body}"
     );
 }

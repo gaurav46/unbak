@@ -134,11 +134,11 @@ use crate::store::{
     DEFAULT_PIPELINE_TIMELINE_LIMIT, DEFAULT_RUN_LOGS_PAGE_LIMIT, DEFAULT_RUNS_PAGE_LIMIT,
     DEFAULT_SCHEMA_CHANGES_PAGE_LIMIT, MAX_ACTIVE_API_TOKENS_PER_USER, MAX_AUDIT_EXPORT_LIMIT,
     MAX_AUDIT_PAGE_LIMIT, MAX_CUSTOM_RULE_PACKS, MAX_CUSTOM_TRANSFORM_PRESETS,
-    MAX_NOTIFICATION_CHANNELS, MAX_NOTIFICATION_DELIVERIES, MAX_NOTIFICATION_PAYLOAD_PREVIEW_BYTES,
-    MAX_NOTIFICATION_RESPONSE_SNIPPET_BYTES, MAX_PIPELINE_SYNC_SUMMARY_LIMIT,
-    MAX_PIPELINE_TIMELINE_LIMIT, MAX_RETAINED_INACTIVE_API_TOKENS_PER_USER,
-    MAX_RUN_LOG_BATCH_BYTES, MAX_RUN_LOG_BATCH_ENTRIES, MAX_RUN_LOG_BYTES_PER_RUN,
-    MAX_RUN_LOGS_PAGE_LIMIT, MAX_RUN_LOGS_PER_RUN, MAX_RUNS_PAGE_LIMIT,
+    MAX_EXPORT_TRANSFORM_PRESET_IDS, MAX_NOTIFICATION_CHANNELS, MAX_NOTIFICATION_DELIVERIES,
+    MAX_NOTIFICATION_PAYLOAD_PREVIEW_BYTES, MAX_NOTIFICATION_RESPONSE_SNIPPET_BYTES,
+    MAX_PIPELINE_SYNC_SUMMARY_LIMIT, MAX_PIPELINE_TIMELINE_LIMIT, MAX_PROPAGATE_POLICY_IDS,
+    MAX_RETAINED_INACTIVE_API_TOKENS_PER_USER, MAX_RUN_LOG_BATCH_BYTES, MAX_RUN_LOG_BATCH_ENTRIES,
+    MAX_RUN_LOG_BYTES_PER_RUN, MAX_RUN_LOGS_PAGE_LIMIT, MAX_RUN_LOGS_PER_RUN, MAX_RUNS_PAGE_LIMIT,
     MAX_SCHEMA_CHANGES_PAGE_LIMIT, MAX_TRACKED_WORKERS, MAX_TRANSFORM_PRESET_NAME_LEN,
     MetadataStore, NewUser, NotificationRoutingSnapshot, NotificationRoutingSubscription,
     PasswordChangeRevocations, PipelineListParams, PipelineTimelineParams, RunListParams,
@@ -12955,6 +12955,11 @@ impl MetadataStore for InMemoryStore {
                 "policy_ids must contain at least one policy ID".to_owned(),
             ));
         }
+        if req.policy_ids.len() > MAX_PROPAGATE_POLICY_IDS {
+            return Err(ServerError::Validation(format!(
+                "policy_ids exceeds maximum of {MAX_PROPAGATE_POLICY_IDS} policies per propagation"
+            )));
+        }
 
         let mut deduped_policy_ids = Vec::with_capacity(req.policy_ids.len());
         let mut seen_policy_ids = BTreeSet::new();
@@ -13267,40 +13272,64 @@ impl MetadataStore for InMemoryStore {
 
     async fn export_transform_presets(
         &self,
+        actor: &AuthUser,
         ids: Option<Vec<Uuid>>,
     ) -> Result<TransformPresetExportBundle> {
-        let guard = self.read()?;
-        let filter_set: Option<BTreeSet<Uuid>> = ids.map(|list| list.into_iter().collect());
-        let mut custom: Vec<&TransformPresetRecord> = guard
-            .custom_transform_presets
-            .values()
-            .filter(|preset| {
-                filter_set
-                    .as_ref()
-                    .is_none_or(|allowed| allowed.contains(&preset.id))
-            })
-            .collect();
-        custom.sort_by(|a, b| {
-            a.name
-                .to_ascii_lowercase()
-                .cmp(&b.name.to_ascii_lowercase())
-                .then_with(|| a.id.cmp(&b.id))
-        });
-        let presets = custom
-            .into_iter()
-            .map(|preset| ExportedTransformPreset {
-                name: preset.name.clone(),
-                description: preset.description.clone(),
-                action: preset.action,
-                key_name: preset.key_name.clone(),
-                transform_params: preset.transform_params.clone(),
-            })
-            .collect();
-        Ok(TransformPresetExportBundle {
-            schema_version: 1,
-            exported_at: Timestamp::now(),
-            presets,
+        if let Some(ref list) = ids
+            && list.len() > MAX_EXPORT_TRANSFORM_PRESET_IDS
+        {
+            return Err(ServerError::Validation(format!(
+                "export ids exceeds maximum of {MAX_EXPORT_TRANSFORM_PRESET_IDS} preset IDs"
+            )));
+        }
+        self.audited_write(|guard| {
+            let filter_set: Option<BTreeSet<Uuid>> = ids.map(|list| list.into_iter().collect());
+            let mut custom: Vec<&TransformPresetRecord> = guard
+                .custom_transform_presets
+                .values()
+                .filter(|preset| {
+                    filter_set
+                        .as_ref()
+                        .is_none_or(|allowed| allowed.contains(&preset.id))
+                })
+                .collect();
+            custom.sort_by(|a, b| {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            let presets: Vec<ExportedTransformPreset> = custom
+                .into_iter()
+                .map(|preset| ExportedTransformPreset {
+                    name: preset.name.clone(),
+                    description: preset.description.clone(),
+                    action: preset.action,
+                    key_name: preset.key_name.clone(),
+                    transform_params: preset.transform_params.clone(),
+                })
+                .collect();
+            let exported_count = presets.len();
+            let filtered = filter_set.is_some();
+            let bundle = TransformPresetExportBundle {
+                schema_version: 1,
+                exported_at: Timestamp::now(),
+                presets,
+            };
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "transform_preset.export".to_owned(),
+                resource_kind: "transform_preset".to_owned(),
+                resource_id: "bundle".to_owned(),
+                metadata: json!({
+                    "exported_count": exported_count,
+                    "filtered": filtered,
+                }),
+            };
+            Ok((bundle, audit_event))
         })
+        .await
     }
 
     async fn import_transform_presets(

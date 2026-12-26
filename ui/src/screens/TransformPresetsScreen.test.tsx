@@ -200,4 +200,24 @@ describe('TransformPresetsScreen', () => {
     ).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Member Email HMAC \(2\)/i })).toBeInTheDocument();
   });
+
+  it('rejects import files exceeding the 1 MiB client-side size limit', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'presets');
+
+    const importBtn = await screen.findByRole('button', { name: /import json/i });
+    await user.click(importBtn);
+    const importDialog = await screen.findByRole('dialog');
+    const fileInput = importDialog.querySelector('input[type="file"]') as HTMLInputElement;
+    expect(fileInput).toBeTruthy();
+
+    const oversized = new File(['x'.repeat(1024 * 1024 + 1)], 'huge.json', {
+      type: 'application/json',
+    });
+    fireEvent.change(fileInput, { target: { files: [oversized] } });
+
+    expect(
+      await within(importDialog).findByText(/exceeds the 1 MiB import size limit/i),
+    ).toBeInTheDocument();
+  });
 });
