@@ -54,7 +54,7 @@ export function ActiveSessionConflictDialog({
       describedBy={descriptionId}
       initialFocusRef={stayButtonRef}
       restoreFocusRef={shouldRestoreFocusRef}
-      className="relative w-full max-w-[460px] rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl"
+      className="relative w-full max-w-[460px] p-6"
     >
       <div className="flex items-start justify-between gap-3">
         <div className="flex items-center gap-3">

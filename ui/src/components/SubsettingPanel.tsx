@@ -44,7 +44,14 @@ import {
 import { filterDagNodes, layoutSubsetGraph } from '../lib/subsetGraphLayout';
 import { useDebouncedValue } from '../lib/useDebouncedValue';
 import { observeElementRectWithFallback } from '../lib/virtualizer';
-import { Checkbox, ClearableTextInput, FieldError, Select, TextInput } from './FormControls';
+import {
+  ActionButton,
+  Checkbox,
+  ClearableTextInput,
+  FieldError,
+  Select,
+  TextInput,
+} from './FormControls';
 import { LiveStatusRegion, LoadingStatus, restoreFocusOrFallback } from './LiveStatusRegion';
 import { QueryErrorBanner } from './QueryErrorBanner';
 import { ScrollableRegion } from './ScrollableRegion';
@@ -2300,16 +2307,17 @@ export const SubsettingPanel = memo(function SubsettingPanel({
                 )}
                 <span>Virtual foreign keys ({virtualForeignKeys.length})</span>
               </button>
-              <button
+              <ActionButton
                 ref={addVirtualFkBtnRef}
-                type="button"
+                tone="primary"
+                size="sm"
                 disabled={!editable || tables.length === 0}
+                icon={<Plus className="h-3.5 w-3.5" aria-hidden="true" />}
                 onClick={handleOpenAddVirtualFk}
-                className="inline-flex items-center gap-1 rounded-md bg-indigo-600 px-2.5 py-1.5 text-xs font-medium text-white shadow-xs hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50"
+                className="shadow-xs"
               >
-                <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>Add virtual FK</span>
-              </button>
+                Add virtual FK
+              </ActionButton>
             </div>
 
             {isVfkSectionOpen && virtualForeignKeys.length === 0 && !vfkDraft && (
@@ -2637,13 +2645,9 @@ export const SubsettingPanel = memo(function SubsettingPanel({
                     >
                       Cancel
                     </button>
-                    <button
-                      type="button"
-                      onClick={handleSaveVirtualFk}
-                      className="rounded-md bg-indigo-600 px-3 py-1 text-xs font-medium text-white hover:bg-indigo-700"
-                    >
+                    <ActionButton tone="primary" size="sm" onClick={handleSaveVirtualFk}>
                       Save
-                    </button>
+                    </ActionButton>
                   </div>
                 </div>
               </div>

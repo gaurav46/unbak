@@ -60,7 +60,7 @@ function DialogErrorFallback({
       describedBy={descriptionId}
       initialFocusRef={dismissButtonRef}
       returnFocusRef={returnFocusRef}
-      className="w-full max-w-md rounded-2xl border border-outline bg-white p-6 shadow-xl"
+      className="w-full max-w-md p-6"
     >
       <div role="alert" className="flex flex-col gap-4">
         <div className="flex items-center gap-3.5">

@@ -36,7 +36,7 @@ export function DeleteResourceDialog({
       describedBy={descriptionId}
       initialFocusRef={inputRef}
       preventClose={deleting}
-      className="w-full max-w-md rounded-xl border border-outline bg-white p-5 shadow-xl space-y-4"
+      className="w-full max-w-md p-5 space-y-4"
     >
       <DeleteResourceDialogBody
         titleId={titleId}

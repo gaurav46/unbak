@@ -297,7 +297,7 @@ export function PendingInvitationsCard({
                 setCopyFailedKey(null);
                 onDismissFreshLink();
               }}
-              className="focus-ring-visible rounded-md p-1 hover:bg-black/5 shrink-0"
+              className="focus-ring-visible rounded-md p-1 hover:bg-slate-900/10 shrink-0"
             >
               <X className="h-3.5 w-3.5" aria-hidden="true" />
             </button>

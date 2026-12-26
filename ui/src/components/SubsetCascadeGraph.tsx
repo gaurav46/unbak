@@ -27,6 +27,7 @@ import {
   type DagLayoutEdge,
   type DagLayoutNode,
 } from '../lib/subsetGraphLayout';
+import { ActionButton } from './FormControls';
 import { ScrollableRegion } from './ScrollableRegion';
 
 export interface SubsetCascadeGraphProps {
@@ -1073,14 +1074,15 @@ export function SubsetCascadeGraph({
                 {emptyDetailText && <p className="text-xs text-slate-600">{emptyDetailText}</p>}
               </div>
               {onClearFilters && (
-                <button
+                <ActionButton
                   ref={emptyClearFiltersBtnRef}
-                  type="button"
+                  tone="primary"
+                  size="sm"
                   onClick={onClearFilters}
-                  className="inline-flex min-h-8 items-center justify-center rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-indigo-700 transition-colors focus-ring-visible"
+                  className="focus-ring-visible"
                 >
                   Clear filters
-                </button>
+                </ActionButton>
               )}
             </div>
           </div>

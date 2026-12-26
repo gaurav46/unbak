@@ -140,7 +140,7 @@ export function RemoveSampleDatasetDialog({
       returnFocusRef={returnFocusRef}
       preventClose={deleting}
       dialogTestId="remove-sample-dataset-dialog"
-      className="w-full max-w-lg rounded-xl border border-outline bg-white p-6 shadow-2xl"
+      className="w-full max-w-lg p-6"
     >
       <div className="flex items-start gap-3.5">
         <span

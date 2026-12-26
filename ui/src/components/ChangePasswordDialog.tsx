@@ -155,7 +155,7 @@ function ChangePasswordDialogContent({
       initialFocusRef={currentInputRef}
       returnFocusRef={returnFocusRef}
       preventClose={pending}
-      className="w-full max-w-[440px] rounded-2xl border border-slate-200 bg-white shadow-2xl"
+      className="w-full max-w-[440px]"
       header={
         <div className="px-6 pt-5 pb-4 flex items-start justify-between gap-4 border-b border-slate-100">
           <div className="flex items-start gap-3 min-w-0">
