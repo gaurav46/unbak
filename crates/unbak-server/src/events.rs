@@ -1194,19 +1194,52 @@ pub(crate) fn parse_origin(raw: &str) -> Option<ParsedOrigin> {
         || rest.contains('?')
         || rest.contains('#')
         || rest.contains('@')
+        || rest.contains('"')
+        || rest.contains('\'')
         || rest.ends_with(':')
     {
         return None;
     }
+    let (host_part, explicit_port) = if rest.starts_with('[') {
+        let close = rest.find(']')?;
+        let host = &rest[..=close];
+        let tail = &rest[close + 1..];
+        let port = if tail.is_empty() {
+            None
+        } else {
+            let port_str = tail.strip_prefix(':')?;
+            if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let parsed = port_str.parse::<u16>().ok()?;
+            if parsed == 0 {
+                return None;
+            }
+            Some(parsed)
+        };
+        (host, port)
+    } else {
+        if rest.contains('[') || rest.contains(']') {
+            return None;
+        }
+        if let Some((host, port_str)) = rest.split_once(':') {
+            if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let parsed = port_str.parse::<u16>().ok()?;
+            if parsed == 0 {
+                return None;
+            }
+            (host, Some(parsed))
+        } else {
+            (rest, None)
+        }
+    };
+    if host_part.is_empty() {
+        return None;
+    }
     let authority = Authority::try_from(rest).ok()?;
-    if authority.host().is_empty() {
-        return None;
-    }
-    if authority.port().is_some() && authority.port_u16().is_none() {
-        return None;
-    }
-    let explicit_port = authority.port_u16();
-    if explicit_port == Some(0) {
+    if authority.host().is_empty() || authority.port_u16() != explicit_port {
         return None;
     }
     Some(ParsedOrigin {

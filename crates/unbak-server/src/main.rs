@@ -1846,7 +1846,10 @@ mod tests {
                 "https://console.example.com:8443",
                 "https://console.example.com:8443",
             ),
-            ("http://CONSOLE.EXAMPLE.COM:80", "http://console.example.com"),
+            (
+                "http://CONSOLE.EXAMPLE.COM:80",
+                "http://console.example.com",
+            ),
             ("http://[::1]:5173", "http://[::1]:5173"),
         ] {
             let ok_args = ServerArgs::try_parse_from([
