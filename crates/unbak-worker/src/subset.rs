@@ -66,6 +66,7 @@ const MAX_MERGE_FAN_IN: usize = 256;
 const KEPT_KEY_HMAC_DOMAIN: &[u8] = b"unbak-kept-key-v1\0";
 
 type KeyDigest = [u8; KEY_DIGEST_BYTES];
+type FenceIndex = Arc<Vec<KeyDigest>>;
 type HmacSha256 = Hmac<Sha256>;
 
 /// Safe, stateless positional read wrapper around a read-only [`File`].
@@ -175,7 +176,7 @@ fn retain_fence_index_from_permit(
     fence_keys: Vec<KeyDigest>,
     held_permit: &mut Option<BudgetPermit>,
     min_headroom: usize,
-) -> (Option<Vec<KeyDigest>>, Option<BudgetPermit>) {
+) -> (Option<FenceIndex>, Option<BudgetPermit>) {
     let Some(index_bytes) = fence_keys.len().checked_mul(KEY_DIGEST_BYTES) else {
         return (None, None);
     };
@@ -192,7 +193,7 @@ fn retain_fence_index_from_permit(
         return (None, None);
     }
     match permit.split(index_bytes) {
-        Ok(fence_permit) => (Some(fence_keys), Some(fence_permit)),
+        Ok(fence_permit) => (Some(Arc::new(fence_keys)), Some(fence_permit)),
         Err(_) => (None, None),
     }
 }
@@ -376,7 +377,7 @@ struct SpillChunk {
     count: u64,
     min_digest: Option<KeyDigest>,
     max_digest: Option<KeyDigest>,
-    fence_index: Option<Arc<Vec<KeyDigest>>>,
+    fence_index: Option<FenceIndex>,
     fence_permit: Option<BudgetPermit>,
     page_reads: Arc<AtomicU64>,
 }
@@ -387,7 +388,7 @@ struct SpillChunkSnapshot {
     count: u64,
     min_digest: Option<KeyDigest>,
     max_digest: Option<KeyDigest>,
-    fence_index: Option<Arc<Vec<KeyDigest>>>,
+    fence_index: Option<FenceIndex>,
     page_reads: Arc<AtomicU64>,
 }
 
@@ -459,7 +460,7 @@ struct SealedSpilledFile {
     path: PathBuf,
     file: Arc<PositionalFile>,
     count: u64,
-    fence_index: Option<Vec<KeyDigest>>,
+    fence_index: Option<FenceIndex>,
     page_reads: AtomicU64,
 }
 
@@ -485,7 +486,7 @@ impl SealedSpilledFile {
         let view = IndexedSpillView {
             file: &self.file,
             count: self.count,
-            fence_index: self.fence_index.as_deref(),
+            fence_index: self.fence_index.as_deref().map(Vec::as_slice),
             page_reads: &self.page_reads,
         };
         let _ = lookup_sorted_unique_digests(&view, &unique_digests, &mut unique_matched)?;
@@ -655,7 +656,7 @@ fn build_fence_index(
     budget: &ByteBudget,
     file: &PositionalFile,
     count: u64,
-) -> unbak_core::Result<(Option<Vec<KeyDigest>>, Option<BudgetPermit>)> {
+) -> unbak_core::Result<(Option<FenceIndex>, Option<BudgetPermit>)> {
     if count == 0 {
         return Ok((None, None));
     }
@@ -698,7 +699,7 @@ fn build_fence_index(
         fence_keys.push(buf);
     }
 
-    Ok((Some(fence_keys), Some(permit)))
+    Ok((Some(Arc::new(fence_keys)), Some(permit)))
 }
 
 struct KeptKeyStoreInner {
@@ -1084,7 +1085,7 @@ impl KeptKeyStore {
                         &mut remaining_permit,
                         unsealed_headroom,
                     );
-                    chunk.fence_index = fence_index.map(Arc::new);
+                    chunk.fence_index = fence_index;
                     chunk.fence_permit = fence_permit;
                     bucket.spilled.push(chunk);
                 }
@@ -1332,9 +1333,7 @@ impl KeptKeyStore {
             let count = chunk.count;
             let path = chunk.path;
             let file = chunk.file;
-            let existing_fence = chunk
-                .fence_index
-                .map(|arc| Arc::try_unwrap(arc).unwrap_or_else(|shared| (*shared).clone()));
+            let existing_fence = chunk.fence_index;
             let existing_permit = chunk.fence_permit;
 
             let sealed_state = if count == 0 {
@@ -3903,7 +3902,7 @@ mod tests {
         match guard.buckets.get(key_set) {
             Some(BucketState::Sealed { sealed, .. }) => match sealed.as_ref() {
                 SealedKeySet::Spilled(spilled) => Some((
-                    spilled.fence_index.as_ref().map(Vec::len),
+                    spilled.fence_index.as_deref().map(Vec::len),
                     spilled.page_reads.load(Ordering::Relaxed),
                 )),
                 _ => None,
@@ -4635,6 +4634,86 @@ mod tests {
                 .contains_batch(&ks_c, &[Some(b"TIGHT-C-0000".to_vec()), None])
                 .expect("contains tight c");
             assert_eq!(res_c, vec![true, false]);
+        }
+        assert_eq!(budget.stats().in_use, 0);
+    }
+
+    #[test]
+    fn seal_single_chunk_reuses_shared_fence_index_arc_without_cloning() {
+        let budget = Arc::new(ByteBudget::new(256).expect("256B budget"));
+        {
+            let store = KeptKeyStore::with_budget(Arc::clone(&budget), std::env::temp_dir())
+                .expect("store");
+            let ks_a = KeySetId {
+                source_table: TableId::new("dbo", "shared_fence_a"),
+                columns: vec!["id".to_owned()],
+            };
+            let ks_b = KeySetId {
+                source_table: TableId::new("dbo", "shared_fence_b"),
+                columns: vec!["id".to_owned()],
+            };
+
+            // Fill 256B with 8 keys in ks_a, then insert into ks_b to spill ks_a into a single
+            // indexed chunk with empty in_memory.
+            let keys_a: Vec<Vec<u8>> = (0..8)
+                .map(|i| format!("SHARED-A-{i:04}").into_bytes())
+                .collect();
+            store.insert_batch(&ks_a, keys_a).expect("insert shared a");
+            store
+                .insert_batch(&ks_b, vec![b"SHARED-B-0000".to_vec()])
+                .expect("insert shared b");
+
+            // Simulate a concurrent reader holding a SpillChunkSnapshot while ks_a is sealed.
+            let snapshot = {
+                let guard = store.inner.lock().expect("lock");
+                let Some(BucketState::Mutable(bucket)) = guard.buckets.get(&ks_a) else {
+                    panic!("expected mutable bucket for ks_a");
+                };
+                assert_eq!(bucket.spilled.len(), 1);
+                assert!(bucket.in_memory.is_empty());
+                bucket.spilled[0].snapshot()
+            };
+            let snapshot_arc = snapshot
+                .fence_index
+                .clone()
+                .expect("expected fence index on unsealed chunk");
+            let in_use_before = budget.stats().in_use;
+
+            store.seal_key_set(&ks_a).expect("seal ks_a");
+
+            assert_eq!(
+                budget.stats().in_use,
+                in_use_before,
+                "sealing a single chunk with a live reader snapshot must not duplicate or leak permits"
+            );
+            {
+                let guard = store.inner.lock().expect("lock");
+                let Some(BucketState::Sealed { sealed, .. }) = guard.buckets.get(&ks_a) else {
+                    panic!("expected sealed bucket for ks_a");
+                };
+                let SealedKeySet::Spilled(spilled) = sealed.as_ref() else {
+                    panic!("expected spilled sealed bucket for ks_a");
+                };
+                let sealed_arc = spilled
+                    .fence_index
+                    .as_ref()
+                    .expect("expected fence index on sealed bucket");
+                assert!(
+                    Arc::ptr_eq(&snapshot_arc, sealed_arc),
+                    "seal_key_set must reuse the shared Arc<Vec<KeyDigest>> without cloning the heap buffer"
+                );
+            }
+            drop(snapshot_arc);
+            drop(snapshot);
+
+            let lookups: Vec<Option<Vec<u8>>> = (0..10)
+                .map(|i| Some(format!("SHARED-A-{i:04}").into_bytes()))
+                .collect();
+            let res = store
+                .contains_batch(&ks_a, &lookups)
+                .expect("contains sealed ks_a");
+            assert!(res[..8].iter().all(|&b| b));
+            assert!(res[8..].iter().all(|&b| !b));
         }
         assert_eq!(budget.stats().in_use, 0);
     }
