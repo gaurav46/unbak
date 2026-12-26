@@ -21,12 +21,13 @@ use unbak_types::LogicalType;
 use zeroize::Zeroizing;
 
 use crate::categorical::{
-    CategoricalCsprngStream, CategoricalProfile, CategoricalProfiler, WeightedCategoryTable,
-    categorical_array_with_profile, custom_categorical_array_with_table,
+    CategoricalProfile, CategoricalProfiler, WeightedCategoryTable, categorical_array_with_profile,
+    custom_categorical_array_with_table,
 };
 use crate::character_scramble::character_scramble_array_with_ref;
 use crate::composite_string::CompositeStringExecCtx;
 use crate::constant::constant_array;
+use crate::csprng::CsprngStream;
 #[cfg(test)]
 use crate::date_shift::DateShiftLookupStats;
 use crate::date_shift::{
@@ -127,7 +128,7 @@ struct BatchDeidContext<'a> {
     entity_keys: BTreeMap<&'a str, EntityKeyColumn<'a>>,
     date_offsets: BTreeMap<DateOffsetCacheKey<'a>, Zeroizing<Vec<i32>>>,
     linked_fake_seeds: BTreeMap<LinkedFakeSeedCacheKey<'a>, LinkedFakeSeedCache>,
-    categorical_rng: CategoricalCsprngStream,
+    categorical_rng: CsprngStream,
     noise_rng: NoiseScratch,
     #[cfg(test)]
     stats: BatchDeidStats,
@@ -140,7 +141,7 @@ impl<'a> BatchDeidContext<'a> {
             entity_keys: BTreeMap::new(),
             date_offsets: BTreeMap::new(),
             linked_fake_seeds: BTreeMap::new(),
-            categorical_rng: CategoricalCsprngStream::default(),
+            categorical_rng: CsprngStream::default(),
             noise_rng: NoiseScratch::default(),
             #[cfg(test)]
             stats: BatchDeidStats::default(),

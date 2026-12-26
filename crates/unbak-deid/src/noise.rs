@@ -28,7 +28,7 @@ use unbak_core::{SecretBytes, Sensitive};
 use unbak_policy::{EntityType, FiniteF64, NoiseMode};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use crate::character_scramble::CsprngStream;
+use crate::csprng::CsprngStream;
 use crate::downcast;
 use crate::entity::{
     DOMAIN_NOISE, DOMAIN_NOISE_REF, ENTITY_KEY_ABSENT_TAG, ENTITY_KEY_PRESENT_TAG, EntityKeyColumn,
