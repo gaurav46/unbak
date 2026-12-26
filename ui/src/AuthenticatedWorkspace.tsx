@@ -20,6 +20,7 @@ import {
   type CatalogView,
   type ClassificationTab,
   type KeysTab,
+  type PublicAuthRoute,
 } from './lib/router';
 import { getScreenMeta, type ScreenId } from './lib/screenMeta';
 import type { WorkspaceDirtyGuard } from './lib/dirtyGuard';
@@ -91,6 +92,13 @@ const UnsavedChangesDialog = lazyWithRetry(
     })),
   { id: 'unsaved-changes-dialog' },
 );
+const ActiveSessionConflictDialog = lazyWithRetry(
+  () =>
+    import('./components/ActiveSessionConflictDialog').then((m) => ({
+      default: m.ActiveSessionConflictDialog,
+    })),
+  { id: 'active-session-conflict-dialog' },
+);
 
 const SCREEN_LOADERS: Record<ScreenId, ResettableLazyHandle> = {
   account: AccountScreen,
@@ -124,6 +132,9 @@ export interface AuthenticatedWorkspaceProps {
   user: UserProfile;
   onActiveScreenChange: (screen: ScreenId) => void;
   onActiveRouteChange?: (route: AppRoute) => void;
+  publicRoute: PublicAuthRoute;
+  onStaySignedIn: () => void;
+  onSignOutAndContinue: () => void;
 }
 
 export function AuthenticatedWorkspace({
@@ -132,6 +143,9 @@ export function AuthenticatedWorkspace({
   user,
   onActiveScreenChange,
   onActiveRouteChange,
+  publicRoute,
+  onStaySignedIn,
+  onSignOutAndContinue,
 }: AuthenticatedWorkspaceProps) {
   return (
     <RealtimeProvider>
@@ -141,6 +155,9 @@ export function AuthenticatedWorkspace({
         user={user}
         onActiveScreenChange={onActiveScreenChange}
         onActiveRouteChange={onActiveRouteChange}
+        publicRoute={publicRoute}
+        onStaySignedIn={onStaySignedIn}
+        onSignOutAndContinue={onSignOutAndContinue}
       />
     </RealtimeProvider>
   );
@@ -152,6 +169,9 @@ function AuthenticatedWorkspaceContent({
   user,
   onActiveScreenChange,
   onActiveRouteChange,
+  publicRoute,
+  onStaySignedIn,
+  onSignOutAndContinue,
 }: AuthenticatedWorkspaceProps) {
   const { logout } = useSession();
   const [route, setRoute] = useState<AppRoute>(() =>
@@ -222,6 +242,16 @@ function AuthenticatedWorkspaceContent({
       UnsavedChangesDialog.resetIfFailed();
     }
   }, [pendingNav]);
+
+  const publicRouteKind = publicRoute?.kind ?? null;
+  const publicRouteToken = publicRoute?.token ?? null;
+  useEffect(() => {
+    return () => {
+      if (publicRouteKind !== null) {
+        ActiveSessionConflictDialog.resetIfFailed();
+      }
+    };
+  }, [publicRouteKind, publicRouteToken, user.id]);
 
   // Reflect resolved default or redirected route in the browser URL on mount.
   useEffect(() => {
@@ -872,6 +902,30 @@ function AuthenticatedWorkspaceContent({
                     setGuardError(errorMessage(err));
                   });
               }}
+            />
+          </Suspense>
+        </DialogErrorBoundary>
+      )}
+
+      {publicRoute !== null && (
+        <DialogErrorBoundary
+          key={`active-session-conflict:${publicRoute.kind}:${publicRoute.token}`}
+          title="Unable to load session confirmation dialog"
+          chunkDescription="This dialog could not be loaded after a brief network interruption. Your current session is still active."
+          description="Something went wrong while opening this dialog. Your current session is still active."
+          dismissLabel="Stay signed in"
+          onDismiss={onStaySignedIn}
+          onReset={() => {
+            ActiveSessionConflictDialog.reset();
+          }}
+        >
+          <Suspense fallback={null}>
+            <ActiveSessionConflictDialog
+              open={true}
+              username={user.username}
+              routeKind={publicRoute.kind}
+              onStaySignedIn={onStaySignedIn}
+              onSignOutAndContinue={onSignOutAndContinue}
             />
           </Suspense>
         </DialogErrorBoundary>
