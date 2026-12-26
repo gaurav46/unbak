@@ -1,11 +1,11 @@
 import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
-  AlertTriangle,
   ArrowDownRight,
   ArrowUpRight,
-  FilterX,
+  FunnelX,
   GitBranch,
-  Link2,
+  LinkHorizontal,
+  TriangleExclamationPoint,
   X,
 } from 'lucide-react';
 import type { PolicyCycleBreakEdge, TableSubsetEstimate } from '../api/types';
@@ -756,7 +756,7 @@ export function SubsetCascadeGraph({
           >
             <div className="flex items-center justify-between gap-2 border-b border-slate-200 pb-2.5">
               <div className="flex items-center gap-1.5">
-                <AlertTriangle className="h-4 w-4 text-rose-700" aria-hidden="true" />
+                <TriangleExclamationPoint className="h-4 w-4 text-rose-700" aria-hidden="true" />
                 <span className="text-[11px] font-semibold uppercase tracking-wider text-rose-800">
                   Cycle Inspector
                 </span>
@@ -1064,7 +1064,7 @@ export function SubsetCascadeGraph({
           >
             <div className="pointer-events-auto w-full max-w-sm rounded-xl border border-slate-300 bg-white p-5 text-center shadow-md space-y-2.5">
               <div className="mx-auto flex h-9 w-9 items-center justify-center rounded-lg border border-slate-200 bg-slate-50 text-slate-600">
-                <FilterX className="h-4 w-4" aria-hidden="true" />
+                <FunnelX className="h-4 w-4" aria-hidden="true" />
               </div>
               <div className="space-y-1">
                 <p className="text-xs font-semibold text-slate-900">
@@ -1217,7 +1217,7 @@ export function SubsetCascadeGraph({
                             <div className="flex items-center justify-between gap-2">
                               <span className="inline-flex items-center gap-1.5 font-mono text-[11px] font-medium text-slate-900 truncate">
                                 {isVirtual ? (
-                                  <Link2
+                                  <LinkHorizontal
                                     className="h-3.5 w-3.5 shrink-0 text-violet-700"
                                     aria-hidden="true"
                                   />
@@ -1276,7 +1276,7 @@ export function SubsetCascadeGraph({
                             <div className="flex items-center justify-between gap-2">
                               <span className="inline-flex items-center gap-1.5 font-mono text-[11px] font-medium text-slate-900 truncate">
                                 {isVirtual ? (
-                                  <Link2
+                                  <LinkHorizontal
                                     className="h-3.5 w-3.5 shrink-0 text-violet-700"
                                     aria-hidden="true"
                                   />

@@ -18,7 +18,13 @@ import * as destinationNamingModule from '../lib/destinationNaming';
 import { publishMockRealtimePacket } from '../lib/realtime/mockRealtimeBus';
 import * as runMetricsModule from '../lib/runMetrics';
 import * as runPartitionsModule from '../lib/runPartitions';
-import { PIPELINE_CLAIMS, PIPELINE_CLINICAL, POLICY_CLINICAL, POLICY_PROD } from '../mocks/data';
+import {
+  createInitialMockState,
+  PIPELINE_CLAIMS,
+  PIPELINE_CLINICAL,
+  POLICY_CLINICAL,
+  POLICY_PROD,
+} from '../mocks/data';
 import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
 import { setJobLogRenderObserver } from './PipelinesRunsScreen';
@@ -12678,5 +12684,196 @@ describe('PipelinesRunsScreen', () => {
     expect(
       screen.queryByRole('button', { name: /resume schedule for analytics-manual-export/i }),
     ).not.toBeInTheDocument();
+  });
+
+  it('labels retired policy versions honestly in EditPipelineForm, warns inline, and blocks saving until an approved version is selected', async () => {
+    const user = userEvent.setup();
+    const clinicalPipeline = createInitialMockState().pipelines.find(
+      (p) => p.id === PIPELINE_CLINICAL,
+    )!;
+    const retiredPinnedPipeline: Pipeline = {
+      ...clinicalPipeline,
+      policy_version: 1,
+    };
+    let patchCount = 0;
+    let capturedPatchBody: Record<string, unknown> | null = null;
+    let failFirstPatch = true;
+
+    server.use(
+      http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([retiredPinnedPipeline])),
+      http.patch(`${API_BASE}/pipelines/${PIPELINE_CLINICAL}`, async ({ request }) => {
+        patchCount += 1;
+        capturedPatchBody = (await request.clone().json()) as Record<string, unknown>;
+        if (failFirstPatch) {
+          failFirstPatch = false;
+          return HttpResponse.json(
+            { error: { code: 'conflict', message: 'pipeline update conflict' } },
+            { status: 409 },
+          );
+        }
+        return HttpResponse.json({
+          ...retiredPinnedPipeline,
+          policy_version: Number(capturedPatchBody.policy_version ?? 2),
+        });
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+
+    const editBtn = await screen.findByRole('button', {
+      name: /edit clinical-lowerenv-to-clickhouse/i,
+    });
+    await user.click(editBtn);
+
+    const form = await screen.findByRole('form', {
+      name: /edit pipeline clinical-lowerenv-to-clickhouse/i,
+    });
+    const versionSelect = within(form).getByLabelText(/policy version/i);
+
+    await waitFor(() => {
+      expect(
+        within(versionSelect).getByRole('option', { name: 'v1 (Retired)' }),
+      ).toBeInTheDocument();
+    });
+    expect(
+      within(versionSelect).getByRole('option', { name: 'v2 (Approved)' }),
+    ).toBeInTheDocument();
+    expect(
+      within(versionSelect).queryByRole('option', { name: 'v1 (Approved)' }),
+    ).not.toBeInTheDocument();
+    expect(versionSelect).toHaveValue('1');
+
+    const warning = within(form).getByRole('alert');
+    expect(warning).toHaveTextContent(
+      'Policy version v1 is retired and cannot be saved. Select an approved version to save changes.',
+    );
+    expect(versionSelect).toHaveAttribute('aria-describedby', warning.id);
+
+    const saveBtn = within(form).getByRole('button', { name: /save changes/i });
+    expect(saveBtn).toBeDisabled();
+
+    // Programmatic submit stays blocked while retired version is selected.
+    fireEvent.submit(form);
+    expect(patchCount).toBe(0);
+
+    // Selecting the approved version removes the warning and enables Save Changes.
+    await user.selectOptions(versionSelect, '2');
+    expect(within(form).queryByText(/is retired and cannot be saved/i)).not.toBeInTheDocument();
+    expect(versionSelect).not.toHaveAttribute('aria-describedby');
+    await waitFor(() => expect(saveBtn).toBeEnabled());
+
+    // First save fails with 409; changing the policy version clears the stale form error.
+    await user.click(saveBtn);
+    expect(await within(form).findByText(/pipeline update conflict/i)).toBeInTheDocument();
+    await user.selectOptions(versionSelect, '1');
+    expect(within(form).queryByText(/pipeline update conflict/i)).not.toBeInTheDocument();
+    expect(saveBtn).toBeDisabled();
+
+    // Re-selecting v2 and saving succeeds with policy_version: 2.
+    await user.selectOptions(versionSelect, '2');
+    await waitFor(() => expect(saveBtn).toBeEnabled());
+    await user.click(saveBtn);
+
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('form', { name: /edit pipeline clinical-lowerenv-to-clickhouse/i }),
+      ).not.toBeInTheDocument();
+    });
+    expect(patchCount).toBe(2);
+    expect(capturedPatchBody).toHaveProperty('policy_version', 2);
+  });
+
+  it('shows a zero-approved-versions retired warning and keeps Save Changes disabled in EditPipelineForm', async () => {
+    const user = userEvent.setup();
+    let patchCount = 0;
+
+    server.use(
+      http.get(`${API_BASE}/policies/${POLICY_CLINICAL}/versions`, () => HttpResponse.json([])),
+      http.patch(`${API_BASE}/pipelines/${PIPELINE_CLINICAL}`, () => {
+        patchCount += 1;
+        return undefined;
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+
+    const editBtn = await screen.findByRole('button', {
+      name: /edit clinical-lowerenv-to-clickhouse/i,
+    });
+    await user.click(editBtn);
+
+    const form = await screen.findByRole('form', {
+      name: /edit pipeline clinical-lowerenv-to-clickhouse/i,
+    });
+    const versionSelect = within(form).getByLabelText(/policy version/i);
+
+    await waitFor(() => {
+      expect(
+        within(versionSelect).getByRole('option', { name: 'v2 (Retired)' }),
+      ).toBeInTheDocument();
+    });
+    const warning = within(form).getByRole('alert');
+    expect(warning).toHaveTextContent(
+      'Policy version v2 is retired and no approved policy version is available. Approve a policy version before saving changes.',
+    );
+    expect(versionSelect).toHaveAttribute('aria-describedby', warning.id);
+
+    const saveBtn = within(form).getByRole('button', { name: /save changes/i });
+    expect(saveBtn).toBeDisabled();
+
+    fireEvent.submit(form);
+    expect(patchCount).toBe(0);
+  });
+
+  it('does not show a false retired warning while approved policy versions are loading or errored in EditPipelineForm', async () => {
+    const user = userEvent.setup();
+    let resolveVersions: (() => void) | null = null;
+    const versionsGate = new Promise<void>((resolve) => {
+      resolveVersions = resolve;
+    });
+
+    server.use(
+      http.get(`${API_BASE}/policies/${POLICY_CLINICAL}/versions`, async () => {
+        await versionsGate;
+        return HttpResponse.json(
+          { error: { code: 'internal_error', message: 'versions service unavailable' } },
+          { status: 500 },
+        );
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+
+    const editBtn = await screen.findByRole('button', {
+      name: /edit clinical-lowerenv-to-clickhouse/i,
+    });
+    await user.click(editBtn);
+
+    const form = await screen.findByRole('form', {
+      name: /edit pipeline clinical-lowerenv-to-clickhouse/i,
+    });
+    const versionSelect = within(form).getByLabelText(/policy version/i);
+    const saveBtn = within(form).getByRole('button', { name: /save changes/i });
+
+    // Loading state: shows loading option, no retired warning, save disabled.
+    expect(
+      within(versionSelect).getByRole('option', { name: /loading approved versions/i }),
+    ).toBeInTheDocument();
+    expect(within(form).queryByText(/is retired/i)).not.toBeInTheDocument();
+    expect(versionSelect).not.toHaveAttribute('aria-describedby');
+    expect(saveBtn).toBeDisabled();
+
+    // Error state: shows QueryErrorBanner, no false (Retired) label or retired warning, save disabled.
+    act(() => {
+      resolveVersions?.();
+    });
+    expect(await within(form).findByText(/unable to load approved versions/i)).toBeInTheDocument();
+    expect(within(versionSelect).getByRole('option', { name: 'v2' })).toBeInTheDocument();
+    expect(
+      within(versionSelect).queryByRole('option', { name: /retired/i }),
+    ).not.toBeInTheDocument();
+    expect(within(form).queryByText(/is retired/i)).not.toBeInTheDocument();
+    expect(versionSelect).not.toHaveAttribute('aria-describedby');
+    expect(saveBtn).toBeDisabled();
   });
 });

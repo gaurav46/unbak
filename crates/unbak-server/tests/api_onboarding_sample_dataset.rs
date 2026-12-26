@@ -13,9 +13,8 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 use unbak_server::events::RealtimeEventKind;
 use unbak_server::models::{
-    AuditEntry, CatalogTableDto, ClassificationSuggestion, Connection, ConnectionTestResponse,
-    DeleteSampleDatasetResponse, LoginResponse, Role, SeedSampleDatasetResponse, SinkRecord,
-    SourceSnapshot,
+    AuditEntry, CatalogTableDto, Connection, ConnectionTestResponse, DeleteSampleDatasetResponse,
+    LoginResponse, Role, SeedSampleDatasetResponse, SinkRecord, SourceSnapshot,
 };
 use unbak_server::{
     AppState, InMemoryStore, MetadataStore, NewUser, build_router, hash_password_async,
@@ -189,8 +188,9 @@ async fn seed_creates_synthetic_dataset_is_idempotent_and_emits_audit_and_realti
     )
     .await;
     assert_eq!(sug_status, StatusCode::OK);
-    let suggestions: Vec<ClassificationSuggestion> =
+    let page: unbak_server::models::ClassificationListResponse =
         serde_json::from_value(sug_body).expect("parse suggestions");
+    let suggestions = page.items;
     assert_eq!(suggestions.len(), 5);
     for suggestion in &suggestions {
         assert!(

@@ -6172,6 +6172,60 @@ describe('PolicyEditorScreen', () => {
       screen.getByRole('button', { name: 'Open Clinical Saved V3 Branch' }),
     ).toBeInTheDocument();
   });
+
+  it('disables BulkColumnActionBar Apply and blocks bulk mutations in preserve_destination mode while preserving selection and staged inputs across mode switches', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+
+    const mrnSelectCheckbox = await screen.findByRole('checkbox', { name: /select column mrn/i });
+    const mrnAllowCheckbox = screen.getByRole('checkbox', { name: /allow column mrn/i });
+    const mrnActionSelect = screen.getByLabelText<HTMLSelectElement>('Action for mrn');
+    const initialMrnAction = mrnActionSelect.value;
+    expect(mrnAllowCheckbox).toBeChecked();
+
+    await user.click(mrnSelectCheckbox);
+    const bulkBar = screen.getByRole('region', { name: /bulk column actions/i });
+    const bulkClassificationSelect = within(bulkBar).getByLabelText(/bulk classification/i);
+    const bulkActionSelect = within(bulkBar).getByLabelText(/bulk action/i);
+    const bulkPresetSelect = within(bulkBar).getByLabelText(/apply preset to selected columns/i);
+    const allowBtn = within(bulkBar).getByRole('button', { name: /^allow$/i });
+    const denyBtn = within(bulkBar).getByRole('button', { name: /^deny$/i });
+    const applyBtn = within(bulkBar).getByRole('button', { name: /^apply$/i });
+
+    await user.selectOptions(bulkClassificationSelect, 'phi.direct');
+    await user.selectOptions(bulkActionSelect, 'redact');
+    expect(applyBtn).toBeEnabled();
+
+    // Switch table mode to preserve_destination: every BulkColumnActionBar control locks immediately.
+    const modeSelect = screen.getByRole('combobox', { name: /table mode for dbo\.patients/i });
+    await user.selectOptions(modeSelect, 'preserve_destination');
+
+    expect(allowBtn).toBeDisabled();
+    expect(denyBtn).toBeDisabled();
+    expect(bulkClassificationSelect).toBeDisabled();
+    expect(bulkActionSelect).toBeDisabled();
+    expect(bulkPresetSelect).toBeDisabled();
+    expect(applyBtn).toBeDisabled();
+
+    // Saved column rule stays unchanged even if bulk buttons receive click events.
+    fireEvent.click(applyBtn);
+    fireEvent.click(denyBtn);
+    fireEvent.click(allowBtn);
+    expect(mrnActionSelect).toHaveValue(initialMrnAction);
+    expect(mrnAllowCheckbox).toBeChecked();
+
+    // Switching back to de_identify restores Apply with prior selection and staged choices intact.
+    await user.selectOptions(modeSelect, 'de_identify');
+    expect(within(bulkBar).getByText('1 selected')).toBeInTheDocument();
+    expect(mrnSelectCheckbox).toBeChecked();
+    expect(bulkClassificationSelect).toHaveValue('phi.direct');
+    expect(bulkActionSelect).toHaveValue('redact');
+    expect(applyBtn).toBeEnabled();
+
+    await user.click(applyBtn);
+    expect(mrnActionSelect).toHaveValue('redact');
+  });
 });
 
 describe('BulkColumnActionBar', () => {
@@ -6296,5 +6350,42 @@ describe('BulkColumnActionBar', () => {
     ).not.toBeInTheDocument();
     expect(bulkActionSelect).toHaveAttribute('aria-invalid', 'true');
     expect(getResolvedDescribedByIds(bulkActionSelect)).toEqual([alert.id]);
+  });
+
+  it('disables Apply and all other controls when editable is false even if canApplyBulkAttributes is true', async () => {
+    const user = userEvent.setup();
+    const onBulkApply = vi.fn();
+    const onBulkAllow = vi.fn();
+    const onBulkDeny = vi.fn();
+    renderBulkBar({
+      editable: false,
+      canApplyBulkAttributes: true,
+      bulkAction: 'tokenize',
+      onBulkApply,
+      onBulkAllow,
+      onBulkDeny,
+    });
+
+    const bulkBar = screen.getByRole('region', { name: /bulk column actions/i });
+    const allowBtn = within(bulkBar).getByRole('button', { name: /^allow$/i });
+    const denyBtn = within(bulkBar).getByRole('button', { name: /^deny$/i });
+    const applyBtn = within(bulkBar).getByRole('button', { name: /^apply$/i });
+    const classificationSelect = within(bulkBar).getByLabelText(/bulk classification/i);
+    const actionSelect = within(bulkBar).getByLabelText(/bulk action/i);
+    const keyInput = within(bulkBar).getByLabelText(/bulk key name/i);
+
+    expect(allowBtn).toBeDisabled();
+    expect(denyBtn).toBeDisabled();
+    expect(classificationSelect).toBeDisabled();
+    expect(actionSelect).toBeDisabled();
+    expect(keyInput).toBeDisabled();
+    expect(applyBtn).toBeDisabled();
+
+    await user.click(applyBtn);
+    await user.click(allowBtn);
+    await user.click(denyBtn);
+    expect(onBulkApply).not.toHaveBeenCalled();
+    expect(onBulkAllow).not.toHaveBeenCalled();
+    expect(onBulkDeny).not.toHaveBeenCalled();
   });
 });

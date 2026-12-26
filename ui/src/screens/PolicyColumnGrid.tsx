@@ -10,7 +10,14 @@ import {
 } from 'react';
 import { createPortal } from 'react-dom';
 import { useVirtualizer, type Rect } from '@tanstack/react-virtual';
-import { KeyRound, Loader2, Lock, MessageSquare, MessageSquareText, Search } from 'lucide-react';
+import {
+  KeyRound,
+  LoaderCircle,
+  Lock,
+  MessageSquare,
+  MessageSquareText,
+  Search,
+} from 'lucide-react';
 import type {
   ClassificationLabel,
   ColumnAction,
@@ -632,7 +639,7 @@ export function PolicyColumnGrid({
           testId="policy-column-grid-keys-loading"
           className="border-b border-slate-200 bg-slate-50 px-4 py-2 text-xs text-slate-700 flex items-center gap-2"
         >
-          <Loader2
+          <LoaderCircle
             className="h-3.5 w-3.5 animate-spin shrink-0 text-slate-600"
             aria-hidden="true"
           />
