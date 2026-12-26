@@ -4909,6 +4909,14 @@ pub struct CreatePipelineRequest {
     /// Optional IANA timezone identifier for evaluating `schedule_cron` (defaults to `UTC` when `None`).
     #[serde(default)]
     pub schedule_timezone: Option<String>,
+    /// Optional list of schedule configurations (max 10).
+    ///
+    /// When provided, persists all schedule entries and projects legacy scalar fields
+    /// (`schedule_cron`, `schedule_timezone`, `schedule_enabled`, `next_run_at`) from the
+    /// earliest enabled entry. When omitted, falls back to scalar `schedule_cron` and
+    /// `schedule_timezone`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedules: Option<Vec<PipelineScheduleEntryInput>>,
     /// Optional ordered post-commit SQL scripts to attach to this pipeline.
     #[serde(default)]
     pub post_job_scripts: Vec<PostJobScriptInput>,

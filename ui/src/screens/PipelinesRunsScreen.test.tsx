@@ -1924,6 +1924,13 @@ describe('PipelinesRunsScreen', () => {
     await user.clear(inlineCronInput);
     expect(within(scheduleForm).getByRole('button', { name: /^save schedule$/i })).toBeDisabled();
     await user.click(within(scheduleForm).getByRole('tab', { name: /^manual$/i }));
+    const clearWarning = within(scheduleForm).getByTestId(
+      'inline-schedule-clear-schedules-warning',
+    );
+    expect(within(scheduleForm).getByRole('button', { name: /^save schedule$/i })).toBeDisabled();
+    await user.click(
+      within(clearWarning).getByRole('checkbox', { name: /confirm deleting 1 schedule/i }),
+    );
     expect(within(scheduleForm).getByRole('button', { name: /^save schedule$/i })).toBeEnabled();
     await user.click(within(scheduleForm).getByRole('button', { name: /^save schedule$/i }));
     await waitFor(() => expect(screen.queryByText('0 2 * * * (UTC)')).not.toBeInTheDocument());
@@ -2014,7 +2021,7 @@ describe('PipelinesRunsScreen', () => {
 
     await waitFor(() => expect(screen.getByText('*/15 * * * * (UTC)')).toBeInTheDocument());
 
-    // Edit and clear back to manual-only via the Manual tab.
+    // Edit and clear back to manual-only via the Manual tab (requires clear confirmation).
     await user.click(
       screen.getByRole('button', { name: /edit schedule for clinical-lowerenv-to-clickhouse/i }),
     );
@@ -2022,6 +2029,11 @@ describe('PipelinesRunsScreen', () => {
       name: /edit schedule for clinical-lowerenv-to-clickhouse/i,
     });
     await user.click(within(editForm).getByRole('tab', { name: /^manual$/i }));
+    const clearWarning = within(editForm).getByTestId('inline-schedule-clear-schedules-warning');
+    expect(within(editForm).getByRole('button', { name: /^save schedule$/i })).toBeDisabled();
+    await user.click(
+      within(clearWarning).getByRole('checkbox', { name: /confirm deleting 1 schedule/i }),
+    );
     await user.click(within(editForm).getByRole('button', { name: /^save schedule$/i }));
 
     await waitFor(() => expect(screen.queryByText('*/15 * * * * (UTC)')).not.toBeInTheDocument());
@@ -10483,7 +10495,12 @@ describe('PipelinesRunsScreen', () => {
       /removed daily refresh\. no recurring schedules configured\. saving will set this pipeline to manual only/i,
     );
 
-    // Saving announces completion before closing the editor.
+    // Saving zero schedules requires confirming the clear-schedules warning before closing.
+    const clearWarning = within(form).getByTestId('inline-schedule-clear-schedules-warning');
+    expect(within(form).getByRole('button', { name: /save schedule/i })).toBeDisabled();
+    await user.click(
+      within(clearWarning).getByRole('checkbox', { name: /confirm deleting 1 schedule/i }),
+    );
     await user.click(within(form).getByRole('button', { name: /save schedule/i }));
     await waitFor(() => {
       expect(
@@ -11590,5 +11607,248 @@ describe('PipelinesRunsScreen', () => {
       expect(retryBtn).not.toHaveAttribute('aria-busy');
       expect(document.activeElement).toBe(retryBtn);
     });
+  });
+
+  it('authors multiple labeled schedules with duplicate detection in CreatePipelineForm and submits schedules in one request', async () => {
+    const user = userEvent.setup();
+    const createPayloads: Array<Record<string, unknown>> = [];
+
+    server.use(
+      http.post(`${API_BASE}/pipelines`, async ({ request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        createPayloads.push(body);
+        const schedules = Array.isArray(body.schedules)
+          ? (body.schedules as Array<{
+              label?: string | null;
+              cron: string;
+              timezone?: string | null;
+              enabled?: boolean;
+            }>)
+          : [];
+        return HttpResponse.json(
+          {
+            id: '00000000-0000-4000-8099-000000000001',
+            name: body.name,
+            connection_id: body.connection_id,
+            policy_id: body.policy_id,
+            policy_version: body.policy_version,
+            sink_id: body.sink_id,
+            target_mode: body.target_mode,
+            drift_policy: body.drift_policy ?? 'warn',
+            destination_namespace_mode: body.destination_namespace_mode ?? 'destination_defined',
+            pre_run_freshness_check_enabled: Boolean(body.pre_run_freshness_check_enabled),
+            pre_run_freshness_limit_secs: body.pre_run_freshness_limit_secs ?? 900,
+            pending_freshness_discovery_job_id: null,
+            pending_freshness_scheduled_for: null,
+            pending_freshness_snapshot_at: null,
+            schedule_cron: schedules[0]?.cron ?? null,
+            schedule_timezone: schedules[0]?.timezone ?? null,
+            schedule_enabled: schedules.some((s) => s.enabled !== false),
+            next_run_at: schedules.length > 0 ? '2026-12-28T14:00:00Z' : null,
+            last_scheduled_at: null,
+            schedules: schedules.map((s, idx) => ({
+              id: `00000000-0000-4000-8099-00000000010${idx}`,
+              label: s.label ?? null,
+              cron: s.cron,
+              timezone: s.timezone ?? null,
+              enabled: s.enabled !== false,
+              next_run_at: s.enabled === false ? null : '2026-12-28T14:00:00Z',
+              last_scheduled_at: null,
+            })),
+            consecutive_failures: 0,
+            first_failure_at: null,
+            failure_warning_sent_at: null,
+            auto_disabled_at: null,
+            auto_disable_reason: null,
+            failure_warning_count: 20,
+            failure_warning_window_hours: 96,
+            failure_auto_disable_count: 30,
+            failure_auto_disable_window_hours: 168,
+            retry_max_attempts: 5,
+            retry_initial_delay_secs: 10,
+            retry_max_delay_secs: 300,
+            retry_backoff_multiplier: 2,
+            post_job_scripts: [],
+            tags: [],
+            created_by: '00000000-0000-4000-8001-000000000002',
+            created_at: '2026-12-26T10:00:00Z',
+          },
+          { status: 201 },
+        );
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+    await screen.findByRole('heading', { name: 'claims-to-iceberg-lake' });
+
+    await user.click(screen.getByRole('button', { name: /new pipeline/i }));
+    const form = await screen.findByRole('form', { name: /create pipeline/i });
+    await within(form).findByRole('option', { name: 'Lower-Env Clinical De-ID' });
+
+    // Defaults to Manual only (0 active schedule configurations).
+    expect(within(form).getByText('Schedule Configurations (0)')).toBeInTheDocument();
+
+    await user.type(within(form).getByLabelText(/pipeline name/i), 'orders-warehouse-sync');
+    await user.selectOptions(within(form).getByLabelText(/^policy$/i), POLICY_CLINICAL);
+
+    // Configure first schedule: Weekday Daytime in America/New_York.
+    await user.type(
+      within(form).getByLabelText(/configuration label for schedule 1/i),
+      'Weekday Daytime',
+    );
+    await user.click(within(form).getByRole('tab', { name: /^cron$/i }));
+    const cron1 = within(form).getByLabelText(/cron expression/i);
+    await user.clear(cron1);
+    await user.type(cron1, '0 9 * * 1-5');
+    await user.selectOptions(within(form).getByLabelText(/time zone/i), 'America/New_York');
+
+    // Add second schedule and verify duplicate (cron, timezone) detection blocks submit.
+    await user.click(within(form).getByRole('button', { name: /add configuration/i }));
+    const row2 = within(form).getByTestId('schedule-config-row-1');
+    await user.type(
+      within(row2).getByLabelText(/configuration label for schedule 2/i),
+      'Weekend Backfill',
+    );
+    await user.click(within(row2).getByRole('tab', { name: /^cron$/i }));
+    const cron2 = within(row2).getByLabelText(/cron expression/i);
+    await user.clear(cron2);
+    await user.type(cron2, '0 9 * * 1-5');
+    await user.selectOptions(within(row2).getByLabelText(/time zone/i), 'America/New_York');
+
+    expect(within(row2).getByRole('alert')).toHaveTextContent(/duplicate schedule/i);
+    expect(within(form).getByRole('button', { name: /create pipeline/i })).toBeDisabled();
+
+    // Fix second schedule to distinct cron and timezone (UTC).
+    await user.clear(cron2);
+    await user.type(cron2, '0 2 * * 6,0');
+    await user.selectOptions(within(row2).getByLabelText(/time zone/i), 'UTC');
+
+    expect(within(form).getByText('Schedule Configurations (2)')).toBeInTheDocument();
+    expect(within(form).getByRole('button', { name: /create pipeline/i })).toBeEnabled();
+
+    await user.click(within(form).getByRole('button', { name: /create pipeline/i }));
+    await waitFor(() => expect(createPayloads).toHaveLength(1));
+    expect(createPayloads[0]).toMatchObject({
+      name: 'orders-warehouse-sync',
+      schedules: [
+        {
+          label: 'Weekday Daytime',
+          cron: '0 9 * * 1-5',
+          timezone: 'America/New_York',
+          enabled: true,
+        },
+        {
+          label: 'Weekend Backfill',
+          cron: '0 2 * * 6,0',
+          timezone: null,
+          enabled: true,
+        },
+      ],
+    });
+  });
+
+  it('renders uniform action-bar Add Schedule pill on manual cards and computes multi-schedule Next run timezone and active/paused counts from pipe.schedules', async () => {
+    const multiPipe: Pipeline = {
+      id: '00000000-0000-4000-8099-000000000010',
+      name: 'billing-prod-sync',
+      connection_id: '00000000-0000-4000-8002-000000000002',
+      policy_id: POLICY_CLINICAL,
+      policy_version: 2,
+      sink_id: '00000000-0000-4000-8003-000000000002',
+      target_mode: 'lake',
+      drift_policy: 'block_breaking',
+      destination_namespace_mode: 'destination_defined',
+      pre_run_freshness_check_enabled: true,
+      pre_run_freshness_limit_secs: 900,
+      pending_freshness_discovery_job_id: null,
+      pending_freshness_scheduled_for: null,
+      pending_freshness_snapshot_at: null,
+      // Deliberately set stale scalar fields to verify card reads pipe.schedules first.
+      schedule_cron: '0 2 * * *',
+      schedule_timezone: 'UTC',
+      schedule_enabled: false,
+      next_run_at: '2026-12-29T02:00:00Z',
+      last_scheduled_at: null,
+      schedules: [
+        {
+          id: '00000000-0000-4000-8099-000000000011',
+          label: 'Weekend Paused',
+          cron: '0 2 * * 6,0',
+          timezone: 'UTC',
+          enabled: false,
+          next_run_at: null,
+          last_scheduled_at: null,
+        },
+        {
+          id: '00000000-0000-4000-8099-000000000012',
+          label: 'Tokyo Daytime',
+          cron: '0 9 * * 1-5',
+          timezone: 'Asia/Tokyo',
+          enabled: true,
+          next_run_at: '2026-12-28T00:00:00Z',
+          last_scheduled_at: null,
+        },
+      ],
+      consecutive_failures: 0,
+      first_failure_at: null,
+      failure_warning_sent_at: null,
+      auto_disabled_at: null,
+      auto_disable_reason: null,
+      failure_warning_count: 20,
+      failure_warning_window_hours: 96,
+      failure_auto_disable_count: 30,
+      failure_auto_disable_window_hours: 168,
+      retry_max_attempts: 5,
+      retry_initial_delay_secs: 10,
+      retry_max_delay_secs: 300,
+      retry_backoff_multiplier: 2,
+      post_job_scripts: [],
+      tags: [],
+      created_by: '00000000-0000-4000-8001-000000000002',
+      created_at: '2026-12-26T10:00:00Z',
+    };
+
+    const manualPipe: Pipeline = {
+      ...multiPipe,
+      id: '00000000-0000-4000-8099-000000000020',
+      name: 'analytics-manual-export',
+      schedule_cron: null,
+      schedule_timezone: null,
+      schedule_enabled: false,
+      next_run_at: null,
+      schedules: [],
+    };
+
+    server.use(http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([multiPipe, manualPipe])));
+
+    renderAppAs('riley.operator', 'pipelines');
+    await screen.findByRole('heading', { name: 'billing-prod-sync' });
+
+    // Multi-schedule card uses pipe.schedules: shows Active (1/2), earliest firing schedule cron/tz, and +1 more.
+    expect(screen.getByText('Active (1/2)')).toBeInTheDocument();
+    expect(screen.getByText('0 9 * * 1-5 (Asia/Tokyo)')).toBeInTheDocument();
+    expect(screen.getByTestId(`pipeline-extra-schedules-${multiPipe.id}`)).toHaveTextContent(
+      '+1 more',
+    );
+    expect(screen.getByText(/next run:/i)).toHaveTextContent(/GMT\+9|JST/i);
+    expect(
+      screen.getByRole('button', { name: /pause schedule for billing-prod-sync/i }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole('button', { name: /edit schedule for billing-prod-sync/i }),
+    ).toBeInTheDocument();
+
+    // Manual card has exactly one Add Schedule pill in the action bar (no duplicate metadata link) and no Pause/Resume.
+    const addButtons = screen.getAllByRole('button', {
+      name: /add schedule for analytics-manual-export/i,
+    });
+    expect(addButtons).toHaveLength(1);
+    expect(addButtons[0]).toHaveClass('rounded-full');
+    expect(
+      screen.queryByRole('button', { name: /pause schedule for analytics-manual-export/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: /resume schedule for analytics-manual-export/i }),
+    ).not.toBeInTheDocument();
   });
 });

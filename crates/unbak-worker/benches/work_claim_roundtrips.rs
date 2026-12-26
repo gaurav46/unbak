@@ -160,6 +160,7 @@ async fn setup_run(store: &InMemoryStore, partitions: u32) -> (Uuid, String) {
                 target_mode: TargetMode::Raw,
                 schedule_cron: None,
                 schedule_timezone: None,
+                schedules: None,
                 drift_policy: None,
                 pre_run_freshness_check_enabled: None,
                 pre_run_freshness_limit_secs: None,

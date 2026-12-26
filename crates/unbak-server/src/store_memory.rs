@@ -16529,16 +16529,35 @@ impl MetadataStore for InMemoryStore {
             None,
         )?;
         let now = Timestamp::now();
-        let parsed_incoming_tz = parse_incoming_schedule_timezone(req.schedule_timezone.map(Some))?;
-        let parsed_incoming_cron = parse_incoming_schedule_cron(req.schedule_cron.map(Some))?;
-        let resolved_schedule = resolve_pipeline_schedule(
-            None,
-            parsed_incoming_cron,
-            parsed_incoming_tz,
-            ScheduleEnablePolicy::InheritOrOverride(None),
-            false,
-            now,
-        )?;
+        let schedules = if let Some(ref inputs) = req.schedules {
+            validate_and_resolve_schedule_entries(inputs, &[], now)?
+        } else {
+            let parsed_incoming_tz =
+                parse_incoming_schedule_timezone(req.schedule_timezone.map(Some))?;
+            let parsed_incoming_cron = parse_incoming_schedule_cron(req.schedule_cron.map(Some))?;
+            let resolved_schedule = resolve_pipeline_schedule(
+                None,
+                parsed_incoming_cron,
+                parsed_incoming_tz,
+                ScheduleEnablePolicy::InheritOrOverride(None),
+                false,
+                now,
+            )?;
+            resolved_schedule
+                .cron
+                .as_ref()
+                .map_or_else(Vec::new, |cron| {
+                    vec![PipelineScheduleEntry {
+                        id: Uuid::new_v4(),
+                        label: None,
+                        cron: cron.clone(),
+                        timezone: resolved_schedule.timezone.clone(),
+                        enabled: resolved_schedule.enabled,
+                        next_run_at: resolved_schedule.next_run_at,
+                        last_scheduled_at: None,
+                    }]
+                })
+        };
         let pipeline = self
             .audited_write(|guard| {
                 let policy = guard.validate_pipeline_write_bindings(
@@ -16602,21 +16621,6 @@ impl MetadataStore for InMemoryStore {
                 let (assigned_tag_ids, resolved_tags) =
                     validate_and_resolve_pipeline_tags(guard, &req.tag_ids)?;
 
-                let schedules = resolved_schedule
-                    .cron
-                    .as_ref()
-                    .map_or_else(Vec::new, |cron| {
-                        vec![PipelineScheduleEntry {
-                            id: Uuid::new_v4(),
-                            label: None,
-                            cron: cron.clone(),
-                            timezone: resolved_schedule.timezone.clone(),
-                            enabled: resolved_schedule.enabled,
-                            next_run_at: resolved_schedule.next_run_at,
-                            last_scheduled_at: None,
-                        }]
-                    });
-
                 let mut pipeline = Pipeline {
                     id: Uuid::new_v4(),
                     name: req.name,
@@ -16631,10 +16635,10 @@ impl MetadataStore for InMemoryStore {
                     pending_freshness_discovery_job_id: None,
                     pending_freshness_scheduled_for: None,
                     pending_freshness_snapshot_at: None,
-                    schedule_cron: resolved_schedule.cron,
-                    schedule_timezone: resolved_schedule.timezone,
-                    schedule_enabled: resolved_schedule.enabled,
-                    next_run_at: resolved_schedule.next_run_at,
+                    schedule_cron: None,
+                    schedule_timezone: None,
+                    schedule_enabled: false,
+                    next_run_at: None,
                     last_scheduled_at: None,
                     schedules,
                     consecutive_failures: 0,
@@ -25787,6 +25791,7 @@ mod tests {
                     pre_run_freshness_limit_secs: None,
                     schedule_cron: None,
                     schedule_timezone: None,
+                    schedules: None,
                     post_job_scripts: Vec::new(),
                     retry_max_attempts: None,
                     retry_initial_delay_secs: None,
@@ -27577,6 +27582,7 @@ mod tests {
                     pre_run_freshness_limit_secs: None,
                     schedule_cron: None,
                     schedule_timezone: None,
+                    schedules: None,
                     post_job_scripts: Vec::new(),
                     retry_max_attempts: None,
                     retry_initial_delay_secs: None,
@@ -27655,6 +27661,7 @@ mod tests {
                     pre_run_freshness_limit_secs: None,
                     schedule_cron: None,
                     schedule_timezone: None,
+                    schedules: None,
                     post_job_scripts: Vec::new(),
                     retry_max_attempts: None,
                     retry_initial_delay_secs: None,
@@ -28808,6 +28815,7 @@ mod tests {
                     pre_run_freshness_limit_secs: None,
                     schedule_cron: None,
                     schedule_timezone: None,
+                    schedules: None,
                     post_job_scripts: Vec::new(),
                     retry_max_attempts: None,
                     retry_initial_delay_secs: None,
@@ -33869,6 +33877,7 @@ mod tests {
                     pre_run_freshness_limit_secs: None,
                     schedule_cron: None,
                     schedule_timezone: None,
+                    schedules: None,
                     post_job_scripts: Vec::new(),
                     retry_max_attempts: None,
                     retry_initial_delay_secs: None,
@@ -36334,6 +36343,7 @@ mod tests {
                     pre_run_freshness_limit_secs: None,
                     schedule_cron: None,
                     schedule_timezone: None,
+                    schedules: None,
                     post_job_scripts: Vec::new(),
                     retry_max_attempts: None,
                     retry_initial_delay_secs: None,
@@ -37554,6 +37564,7 @@ mod tests {
                     target_mode: TargetMode::Lake,
                     schedule_cron: None,
                     schedule_timezone: None,
+                    schedules: None,
                     drift_policy: Some(DriftPolicy::BlockBreaking),
                     pre_run_freshness_check_enabled: None,
                     pre_run_freshness_limit_secs: None,
@@ -42924,6 +42935,7 @@ mod tests {
                     pre_run_freshness_limit_secs: None,
                     schedule_cron: None,
                     schedule_timezone: None,
+                    schedules: None,
                     retry_max_attempts: None,
                     retry_initial_delay_secs: None,
                     retry_max_delay_secs: None,
@@ -43280,6 +43292,7 @@ mod tests {
                         pre_run_freshness_limit_secs: None,
                         schedule_cron: None,
                         schedule_timezone: None,
+                        schedules: None,
                         retry_max_attempts: None,
                         retry_initial_delay_secs: None,
                         retry_max_delay_secs: None,
@@ -43326,6 +43339,7 @@ mod tests {
                     pre_run_freshness_limit_secs: None,
                     schedule_cron: None,
                     schedule_timezone: None,
+                    schedules: None,
                     retry_max_attempts: None,
                     retry_initial_delay_secs: None,
                     retry_max_delay_secs: None,
@@ -44241,6 +44255,7 @@ mod tests {
                         target_mode: TargetMode::Lake,
                         schedule_cron: None,
                         schedule_timezone: None,
+                        schedules: None,
                         drift_policy: Some(drift_policy),
                         pre_run_freshness_check_enabled: None,
                         pre_run_freshness_limit_secs: None,
@@ -44365,6 +44380,7 @@ mod tests {
                     target_mode: TargetMode::Lake,
                     schedule_cron: None,
                     schedule_timezone: None,
+                    schedules: None,
                     drift_policy: Some(DriftPolicy::BlockBreaking),
                     pre_run_freshness_check_enabled: None,
                     pre_run_freshness_limit_secs: None,
@@ -44628,6 +44644,7 @@ mod tests {
                     target_mode: TargetMode::Lake,
                     schedule_cron: None,
                     schedule_timezone: None,
+                    schedules: None,
                     drift_policy: Some(DriftPolicy::BlockBreaking),
                     pre_run_freshness_check_enabled: None,
                     pre_run_freshness_limit_secs: None,
@@ -44656,6 +44673,7 @@ mod tests {
                     target_mode: TargetMode::Lake,
                     schedule_cron: None,
                     schedule_timezone: None,
+                    schedules: None,
                     drift_policy: Some(DriftPolicy::BlockBreaking),
                     pre_run_freshness_check_enabled: None,
                     pre_run_freshness_limit_secs: None,
@@ -46694,6 +46712,7 @@ mod tests {
                     pre_run_freshness_limit_secs: None,
                     schedule_cron: None,
                     schedule_timezone: None,
+                    schedules: None,
                     retry_max_attempts: None,
                     retry_initial_delay_secs: None,
                     retry_max_delay_secs: None,
@@ -47041,6 +47060,7 @@ mod tests {
                     pre_run_freshness_limit_secs: None,
                     schedule_cron: None,
                     schedule_timezone: None,
+                    schedules: None,
                     retry_max_attempts: None,
                     retry_initial_delay_secs: None,
                     retry_max_delay_secs: None,
@@ -48445,6 +48465,7 @@ mod tests {
                     pre_run_freshness_limit_secs: Some(60),
                     schedule_cron: Some("0 * * * *".to_owned()),
                     schedule_timezone: Some("UTC".to_owned()),
+                    schedules: None,
                     post_job_scripts: Vec::new(),
                     retry_max_attempts: Some(1),
                     retry_initial_delay_secs: None,
@@ -51097,6 +51118,7 @@ mod tests {
                     pre_run_freshness_limit_secs: None,
                     schedule_cron: None,
                     schedule_timezone: None,
+                    schedules: None,
                     post_job_scripts: Vec::new(),
                     retry_max_attempts: Some(4),
                     retry_initial_delay_secs: Some(1),
@@ -51852,6 +51874,7 @@ mod tests {
                     pre_run_freshness_limit_secs: None,
                     schedule_cron: None,
                     schedule_timezone: None,
+                    schedules: None,
                     post_job_scripts: Vec::new(),
                     retry_max_attempts: None,
                     retry_initial_delay_secs: None,
@@ -52964,6 +52987,153 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn create_pipeline_supports_multi_schedule_array_and_validation() {
+        let store = InMemoryStore::new();
+        let (op, base_pipeline) =
+            setup_lineage_test_pipeline(&store, simple_public_table_rules()).await;
+
+        let make_req = |name: &str, schedules: Option<Vec<PipelineScheduleEntryInput>>| {
+            CreatePipelineRequest {
+                name: name.to_owned(),
+                connection_id: base_pipeline.connection_id,
+                sink_id: base_pipeline.sink_id,
+                policy_id: base_pipeline.policy_id,
+                policy_version: base_pipeline.policy_version,
+                target_mode: TargetMode::Lake,
+                drift_policy: None,
+                pre_run_freshness_check_enabled: Some(false),
+                pre_run_freshness_limit_secs: None,
+                schedule_cron: None,
+                schedule_timezone: None,
+                schedules,
+                post_job_scripts: Vec::new(),
+                retry_max_attempts: None,
+                retry_initial_delay_secs: None,
+                retry_max_delay_secs: None,
+                retry_backoff_multiplier: None,
+                destination_namespace_mode: None,
+                destination_namespace_format: None,
+                destination_table_prefix: None,
+                tag_ids: Vec::new(),
+            }
+        };
+
+        // 1. Creating with multiple schedules persists labels, timezones, enabled flags, and earliest next_run_at.
+        let created = store
+            .create_pipeline(
+                &op,
+                make_req(
+                    "multi-create-pipe",
+                    Some(vec![
+                        PipelineScheduleEntryInput {
+                            id: None,
+                            label: Some("Weekday Daytime".to_owned()),
+                            cron: "*/15 * * * *".to_owned(),
+                            timezone: Some("America/New_York".to_owned()),
+                            enabled: true,
+                        },
+                        PipelineScheduleEntryInput {
+                            id: None,
+                            label: Some("Weekend Backfill".to_owned()),
+                            cron: "0 2 * * 6,0".to_owned(),
+                            timezone: Some("UTC".to_owned()),
+                            enabled: false,
+                        },
+                    ]),
+                ),
+            )
+            .await
+            .expect("create multi-schedule pipeline");
+        assert_eq!(created.schedules.len(), 2);
+        assert_eq!(
+            created.schedules[0].label.as_deref(),
+            Some("Weekday Daytime")
+        );
+        assert_eq!(created.schedules[0].cron, "*/15 * * * *");
+        assert_eq!(
+            created.schedules[0].timezone.as_deref(),
+            Some("America/New_York")
+        );
+        assert!(created.schedules[0].enabled);
+        assert!(created.schedules[0].next_run_at.is_some());
+        assert_eq!(
+            created.schedules[1].label.as_deref(),
+            Some("Weekend Backfill")
+        );
+        assert_eq!(created.schedules[1].cron, "0 2 * * 6,0");
+        assert_eq!(created.schedules[1].timezone.as_deref(), Some("UTC"));
+        assert!(!created.schedules[1].enabled);
+        assert!(created.schedules[1].next_run_at.is_none());
+        assert_eq!(created.schedule_cron.as_deref(), Some("*/15 * * * *"));
+        assert_eq!(
+            created.schedule_timezone.as_deref(),
+            Some("America/New_York")
+        );
+        assert!(created.schedule_enabled);
+        assert_eq!(created.next_run_at, created.schedules[0].next_run_at);
+
+        // 2. Explicit empty schedules array creates a manual-only pipeline.
+        let manual = store
+            .create_pipeline(&op, make_req("manual-empty-schedules", Some(Vec::new())))
+            .await
+            .expect("create manual pipeline with empty schedules");
+        assert!(manual.schedules.is_empty());
+        assert!(manual.schedule_cron.is_none());
+        assert!(!manual.schedule_enabled);
+        assert!(manual.next_run_at.is_none());
+
+        // 3. Duplicate (cron, timezone) pairs are rejected.
+        let dup_err = store
+            .create_pipeline(
+                &op,
+                make_req(
+                    "dup-schedules-pipe",
+                    Some(vec![
+                        PipelineScheduleEntryInput {
+                            id: None,
+                            label: Some("First".to_owned()),
+                            cron: "0 9 * * 1-5".to_owned(),
+                            timezone: Some("UTC".to_owned()),
+                            enabled: true,
+                        },
+                        PipelineScheduleEntryInput {
+                            id: None,
+                            label: Some("Second".to_owned()),
+                            cron: "0  9 * * 1-5".to_owned(),
+                            timezone: None,
+                            enabled: true,
+                        },
+                    ]),
+                ),
+            )
+            .await
+            .expect_err("duplicate schedule pair must be rejected");
+        assert!(
+            matches!(dup_err, ServerError::Validation(ref msg) if msg.contains("duplicate schedule")),
+            "expected duplicate validation error, got: {dup_err:?}"
+        );
+
+        // 4. More than 10 schedules are rejected.
+        let eleven: Vec<PipelineScheduleEntryInput> = (0..11)
+            .map(|i| PipelineScheduleEntryInput {
+                id: None,
+                label: Some(format!("S{i}")),
+                cron: format!("{i} * * * *"),
+                timezone: Some("UTC".to_owned()),
+                enabled: true,
+            })
+            .collect();
+        let cap_err = store
+            .create_pipeline(&op, make_req("too-many-schedules", Some(eleven)))
+            .await
+            .expect_err("more than 10 schedules must be rejected");
+        assert!(
+            matches!(cap_err, ServerError::Validation(ref msg) if msg.contains("at most 10")),
+            "expected max-schedules validation error, got: {cap_err:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn multi_schedule_crud_projections_and_validation() {
         let store = InMemoryStore::new();
         let (op, base_pipeline) =
@@ -52985,6 +53155,7 @@ mod tests {
                     pre_run_freshness_limit_secs: None,
                     schedule_cron: Some("0 2 * * *".to_owned()),
                     schedule_timezone: Some("UTC".to_owned()),
+                    schedules: None,
                     post_job_scripts: Vec::new(),
                     retry_max_attempts: None,
                     retry_initial_delay_secs: None,
@@ -54095,6 +54266,7 @@ mod tests {
                     pre_run_freshness_limit_secs: None,
                     schedule_cron: None,
                     schedule_timezone: None,
+                    schedules: None,
                     post_job_scripts: Vec::new(),
                     retry_max_attempts: None,
                     retry_initial_delay_secs: None,
@@ -54771,6 +54943,7 @@ mod tests {
                     pre_run_freshness_limit_secs: None,
                     schedule_cron: Some("0 0 * * 0".to_owned()),
                     schedule_timezone: Some("UTC".to_owned()),
+                    schedules: None,
                     post_job_scripts: Vec::new(),
                     retry_max_attempts: None,
                     retry_initial_delay_secs: None,
@@ -55730,6 +55903,7 @@ mod tests {
                     pre_run_freshness_limit_secs: None,
                     schedule_cron: None,
                     schedule_timezone: None,
+                    schedules: None,
                     post_job_scripts: Vec::new(),
                     retry_max_attempts: None,
                     retry_initial_delay_secs: None,

@@ -137,6 +137,7 @@ async fn run_benchmark() {
                 pre_run_freshness_limit_secs: None,
                 schedule_cron: None,
                 schedule_timezone: None,
+                schedules: None,
                 post_job_scripts: Vec::new(),
                 retry_max_attempts: None,
                 retry_initial_delay_secs: None,
