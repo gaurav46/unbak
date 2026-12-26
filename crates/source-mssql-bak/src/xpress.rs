@@ -248,8 +248,28 @@ impl XpressHuffmanDecoder {
     /// Returns [`BakError::DecompressionBomb`] if `expected_out_len` exceeds
     /// [`MAX_XPRESS_CHUNK_OUTPUT`] or a match overflows `expected_out_len`, or
     /// [`BakError::InvalidXpress`] / [`BakError::UnexpectedEof`] on malformed compressed data.
-    #[expect(clippy::too_many_lines)]
     pub fn decompress_into(
+        &mut self,
+        src: &[u8],
+        expected_out_len: usize,
+        out: &mut Vec<u8>,
+    ) -> BakResult<()> {
+        out.clear();
+        self.decompress_append_into(src, expected_out_len, out)
+    }
+
+    /// Decompress one `[MS-XCA]` LZ77+Huffman chunk `src` by appending directly to the end of
+    /// `out`, expecting exactly `expected_out_len` uncompressed bytes.
+    ///
+    /// Loop progress, LZ77 back-references (`offset <= chunk_written`), and `expected_out_len`
+    /// bounds are validated relative to `out.len()` at entry. On any error, `out` is truncated
+    /// back to its pre-chunk length so callers never observe partial corrupt bytes.
+    ///
+    /// # Errors
+    /// Returns [`BakError::DecompressionBomb`] if `expected_out_len` exceeds
+    /// [`MAX_XPRESS_CHUNK_OUTPUT`] or a match overflows `expected_out_len`, or
+    /// [`BakError::InvalidXpress`] / [`BakError::UnexpectedEof`] on malformed compressed data.
+    pub fn decompress_append_into(
         &mut self,
         src: &[u8],
         expected_out_len: usize,
@@ -263,15 +283,43 @@ impl XpressHuffmanDecoder {
             });
         }
 
-        out.clear();
         if expected_out_len == 0 {
             return Ok(());
         }
 
+        let base_len = out.len();
+        let target_len = base_len
+            .checked_add(expected_out_len)
+            .ok_or(BakError::Overflow {
+                context: "xpress_output_len",
+            })?;
+
+        let result = self.decompress_append_inner(src, base_len, expected_out_len, target_len, out);
+        if result.is_err() {
+            out.truncate(base_len);
+        }
+        result
+    }
+
+    #[expect(clippy::too_many_lines)]
+    fn decompress_append_inner(
+        &mut self,
+        src: &[u8],
+        base_len: usize,
+        expected_out_len: usize,
+        target_len: usize,
+        out: &mut Vec<u8>,
+    ) -> BakResult<()> {
         self.build_tables(src)?;
 
-        // Reserve up to expected_out_len (caller is expected to have budgeted `out`).
-        out.reserve(expected_out_len);
+        // Pre-size the destination window slice so the hot loop writes directly into `out`
+        // via a register-local `written` cursor with zero per-byte `Vec::push` capacity checks.
+        out.resize(target_len, 0);
+        let dst = out
+            .get_mut(base_len..target_len)
+            .ok_or(BakError::Overflow {
+                context: "xpress_output_slice",
+            })?;
 
         let mut pos = HUFFMAN_TABLE_BYTES;
         let w1 = read_u16_padded(src, &mut pos);
@@ -284,8 +332,9 @@ impl XpressHuffmanDecoder {
         // Loop cap guarantees termination even on hostile inputs.
         let max_steps = expected_out_len.saturating_add(1);
         let mut steps = 0usize;
+        let mut written = 0usize;
 
-        while out.len() < expected_out_len {
+        while written < expected_out_len {
             steps += 1;
             if steps > max_steps {
                 return Err(BakError::DecompressionBomb {
@@ -338,7 +387,10 @@ impl XpressHuffmanDecoder {
                 let literal = u8::try_from(sym).map_err(|_| BakError::Overflow {
                     context: "xpress_literal",
                 })?;
-                out.push(literal);
+                if let Some(slot) = dst.get_mut(written) {
+                    *slot = literal;
+                }
+                written += 1;
                 continue;
             }
 
@@ -418,55 +470,60 @@ impl XpressHuffmanDecoder {
                 1usize
             };
 
-            if offset == 0 || offset > out.len() {
+            if offset == 0 || offset > written {
                 return Err(BakError::InvalidXpress {
                     offset: pos,
                     detail: "match back-reference exceeds current output length",
                 });
             }
 
-            let new_len = out.len().checked_add(match_len).ok_or(BakError::Overflow {
+            let new_chunk_len = written.checked_add(match_len).ok_or(BakError::Overflow {
                 context: "xpress_output_len",
             })?;
-            if new_len > expected_out_len {
+            if new_chunk_len > expected_out_len {
                 return Err(BakError::DecompressionBomb {
                     context: "xpress_match_overflow",
-                    actual: new_len,
+                    actual: new_chunk_len,
                     limit: expected_out_len,
                 });
             }
 
-            copy_match(out, offset, match_len);
+            copy_match_slice(dst, written, offset, match_len);
+            written = new_chunk_len;
         }
 
         Ok(())
     }
 }
 
-/// Fast, 100% safe LZ77 match copy supporting RLE (`offset == 1`), non-overlapping
-/// (`offset >= match_len`), and overlapping (`1 < offset < match_len`) matches.
+/// Fast, 100% safe LZ77 match copy into a pre-sized slice supporting RLE (`offset == 1`),
+/// non-overlapping (`offset >= match_len`), and overlapping (`1 < offset < match_len`) matches.
 #[inline]
-fn copy_match(out: &mut Vec<u8>, offset: usize, match_len: usize) {
+fn copy_match_slice(dst: &mut [u8], written: usize, offset: usize, match_len: usize) {
     if offset == 1 {
-        if let Some(&byte) = out.last() {
-            out.resize(out.len() + match_len, byte);
+        if let Some(&byte) = dst.get(written - 1)
+            && let Some(target) = dst.get_mut(written..written + match_len)
+        {
+            target.fill(byte);
         }
         return;
     }
 
-    let start = out.len() - offset;
+    let start = written - offset;
     if offset >= match_len {
-        out.extend_from_within(start..start + match_len);
+        dst.copy_within(start..start + match_len, written);
         return;
     }
 
     // Overlapping match: copy exponentially growing spans (`offset`, `2*offset`, ...).
+    let mut cur = written;
     let mut remaining = match_len;
     let mut span = offset;
     while remaining > 0 {
         let take = remaining.min(span);
-        let cur_start = out.len() - span;
-        out.extend_from_within(cur_start..cur_start + take);
+        let cur_start = cur - span;
+        dst.copy_within(cur_start..cur_start + take, cur);
+        cur += take;
         remaining -= take;
         span = span.saturating_mul(2);
     }
@@ -630,8 +687,9 @@ mod tests {
 
     #[test]
     fn overlapping_copy_matches_byte_by_byte_reference() {
-        let mut buf = b"XYZ".to_vec();
-        copy_match(&mut buf, 3, 10);
+        let mut buf = vec![0u8; 13];
+        buf[0..3].copy_from_slice(b"XYZ");
+        copy_match_slice(&mut buf, 3, 3, 10);
         assert_eq!(buf, b"XYZXYZXYZXYZX");
     }
 
@@ -647,5 +705,61 @@ mod tests {
         assert_eq!(budget.stats().in_use, 5);
         drop(permit);
         assert_eq!(budget.stats().in_use, 0);
+    }
+
+    #[test]
+    fn decompress_append_into_appends_multiple_chunks_and_blocks_cross_chunk_backref() {
+        let mut dec = XpressHuffmanDecoder::new();
+        let rle = craft_rle_chunk();
+
+        // Append two valid chunks directly into the same output vector.
+        let mut out = b"PREFIX".to_vec();
+        dec.decompress_append_into(&rle, 5, &mut out)
+            .expect("chunk 0");
+        dec.decompress_append_into(&rle, 5, &mut out)
+            .expect("chunk 1");
+        assert_eq!(out, b"PREFIXAAAAAAAAAA");
+
+        // Chunk N > 0 with an immediate back-reference (offset=1) must fail with InvalidXpress
+        // even though `out.len() > 1` (previous chunk bytes exist), and must roll back `out`.
+        let mut bad_start = vec![0u8; HUFFMAN_TABLE_BYTES];
+        bad_start[128] |= 1; // sym 256 (match offset=1, len=3), code 0
+        bad_start.extend_from_slice(&[0u8; 4]);
+        let pre_len = out.len();
+        assert!(matches!(
+            dec.decompress_append_into(&bad_start, 4, &mut out),
+            Err(BakError::InvalidXpress { .. })
+        ));
+        assert_eq!(out.len(), pre_len);
+
+        // Chunk N > 0 that emits 1 literal ('A') then a back-reference with offset=2 (reaching
+        // into chunk N-1) must fail with InvalidXpress and truncate the partial literal.
+        let mut cross_chunk = vec![0u8; HUFFMAN_TABLE_BYTES];
+        cross_chunk[65 / 2] |= 1 << 4; // sym 65 ('A', odd): len 1 -> code 0
+        // sym 256 + (1 << 4) = 272 (even): offset_bits=1 (offset = 2 + extra), match_len=0 (+3=3)
+        cross_chunk[272 / 2] |= 1; // sym 272 (even): len 1 -> code 1
+        // Bits: '0' (literal 'A'), '1' (match token), '0' (extra=0 -> offset=2) -> 0x4000
+        cross_chunk.extend_from_slice(&0x4000u16.to_le_bytes());
+        cross_chunk.extend_from_slice(&0x0000u16.to_le_bytes());
+        assert!(matches!(
+            dec.decompress_append_into(&cross_chunk, 4, &mut out),
+            Err(BakError::InvalidXpress { .. })
+        ));
+        assert_eq!(
+            out, b"PREFIXAAAAAAAAAA",
+            "failed chunk must roll back partial literal"
+        );
+
+        // Chunk N > 0 that overflows expected_out_len (1 + 4 = 5 > 4) must fail with
+        // DecompressionBomb and roll back the partial literal.
+        assert!(matches!(
+            dec.decompress_append_into(&rle, 4, &mut out),
+            Err(BakError::DecompressionBomb {
+                context: "xpress_match_overflow",
+                actual: 5,
+                limit: 4,
+            })
+        ));
+        assert_eq!(out, b"PREFIXAAAAAAAAAA");
     }
 }
