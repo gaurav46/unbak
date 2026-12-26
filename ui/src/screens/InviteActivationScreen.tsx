@@ -1,16 +1,7 @@
-import { useState, type SubmitEvent } from 'react';
-import {
-  AlertTriangle,
-  ArrowLeft,
-  CheckCircle2,
-  KeyRound,
-  Loader2,
-  Mail,
-  Shield,
-} from 'lucide-react';
+import { useEffect, useRef, useState, type SubmitEvent } from 'react';
+import { AlertTriangle, ArrowLeft, CheckCircle2, Loader2, Mail, Shield } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import { useAcceptInvitation, useValidateInvitation } from '../api/hooks';
-import { usePqcKeys } from '../api/pqcKeys';
 import {
   ActionButton,
   FormErrorSummary,
@@ -19,12 +10,15 @@ import {
   TextInput,
   focusFieldById,
 } from '../components/FormControls';
-import { SecureContextBanner } from '../components/SecureContextBanner';
+import { LoadingStatus } from '../components/LiveStatusRegion';
+import {
+  PqcSecurityStatusBanner,
+  usePqcSecurityStatus,
+} from '../components/PqcSecurityStatusBanner';
 import { ThemeSwitcher } from '../components/ThemeSwitcher';
 import { formatRoleLabel, useSession } from '../context/SessionContext';
 import { formatTimestamp } from '../lib/format';
 import { sealChallengedPassword } from '../lib/pqcChallenge';
-import { isWebCryptoAvailable } from '../lib/pqcCommon';
 import { useDocumentTitle } from '../lib/useDocumentTitle';
 
 export interface InviteActivationScreenProps {
@@ -37,7 +31,7 @@ export function InviteActivationScreen({ token, onBackToSignIn }: InviteActivati
   const { activateSession } = useSession();
   const inviteQuery = useValidateInvitation(token);
   const acceptMutation = useAcceptInvitation();
-  const pqcKeysQuery = usePqcKeys({ retry: false });
+  const pqc = usePqcSecurityStatus({ retry: false });
 
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
@@ -46,11 +40,19 @@ export function InviteActivationScreen({ token, onBackToSignIn }: InviteActivati
   );
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
+  const invalidHeadingRef = useRef<HTMLHeadingElement | null>(null);
+  const wasValidatingRef = useRef(inviteQuery.isLoading);
 
-  const webCryptoAvailable = isWebCryptoAvailable();
-  const kemKey = pqcKeysQuery.data?.credential_kem;
   const invite = inviteQuery.data;
-  const canSubmit = webCryptoAvailable && Boolean(kemKey) && Boolean(invite) && !pending;
+  const isInvalidLink = !inviteQuery.isLoading && (inviteQuery.isError || !invite);
+  const canSubmit = pqc.canEncrypt && Boolean(invite) && !pending;
+
+  useEffect(() => {
+    if (wasValidatingRef.current && isInvalidLink) {
+      invalidHeadingRef.current?.focus();
+    }
+    wasValidatingRef.current = inviteQuery.isLoading;
+  }, [isInvalidLink, inviteQuery.isLoading]);
 
   const handleSubmit = async (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -113,25 +115,48 @@ export function InviteActivationScreen({ token, onBackToSignIn }: InviteActivati
           </div>
         </div>
 
-        {!webCryptoAvailable && <SecureContextBanner ariaLabel="Activation security status" />}
+        <PqcSecurityStatusBanner
+          ariaLabel="Activation security status"
+          activeLabel="Encrypted account activation active"
+          connectingDetail="Preparing encrypted account activation…"
+          detailsId="invite-security-details"
+          webCryptoAvailable={pqc.webCryptoAvailable}
+          kemKey={pqc.kemKey}
+          isOffline={pqc.isOffline}
+          isRetrying={pqc.isRetrying}
+          offlineError={pqc.offlineError}
+          onRetry={() => pqc.retry()}
+        />
 
         {inviteQuery.isLoading ? (
           <section
             aria-label="Validating invitation"
-            className="rounded-xl border border-outline bg-white p-6 flex items-center gap-3 text-sm text-slate-700"
+            className="rounded-xl border border-outline bg-white p-6"
           >
-            <Loader2 className="h-4 w-4 animate-spin text-indigo-600 shrink-0" aria-hidden="true" />
-            <span>Verifying invitation link…</span>
+            <LoadingStatus className="flex items-center gap-3 text-sm text-slate-700">
+              <Loader2
+                className="h-4 w-4 animate-spin text-indigo-600 shrink-0"
+                aria-hidden="true"
+              />
+              <span>Verifying invitation link…</span>
+            </LoadingStatus>
           </section>
         ) : inviteQuery.isError || !invite ? (
           <section
+            role="alert"
             aria-label="Invitation unavailable"
             className="rounded-xl border border-rose-200 bg-white p-6 space-y-4"
           >
             <div className="flex items-start gap-2.5 text-rose-900">
               <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-rose-700" aria-hidden="true" />
               <div className="space-y-1">
-                <h2 className="text-sm font-semibold">Invitation link is no longer valid</h2>
+                <h2
+                  ref={invalidHeadingRef}
+                  tabIndex={-1}
+                  className="focus-ring-visible text-sm font-semibold rounded-sm"
+                >
+                  Invitation link is no longer valid
+                </h2>
                 <p className="text-xs text-slate-600 leading-relaxed">
                   {errorMessage(
                     inviteQuery.error,
@@ -186,13 +211,6 @@ export function InviteActivationScreen({ token, onBackToSignIn }: InviteActivati
                 Invitation expires {formatTimestamp(invite.expires_at)}.
               </p>
             </div>
-
-            {kemKey && (
-              <div className="flex items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-900">
-                <KeyRound className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                <span>Password encrypted with ML-KEM-768 before leaving your browser.</span>
-              </div>
-            )}
 
             <FormField
               id="invite-password"

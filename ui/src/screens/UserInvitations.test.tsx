@@ -141,15 +141,194 @@ describe('Email invitations, activation, and password reset flows', () => {
     });
   });
 
-  it('shows an error card for an invalid or expired invitation token', async () => {
+  it('shows an error card with role="alert" and moves focus to its heading for an invalid invitation token', async () => {
     window.history.pushState({}, '', '/invite/unbak_inv_nonexistent_token');
 
     render(<App />);
 
-    expect(
-      await screen.findByRole('heading', { name: /invitation link is no longer valid/i }),
-    ).toBeInTheDocument();
+    const heading = await screen.findByRole('heading', {
+      name: /invitation link is no longer valid/i,
+    });
+    const alertCard = heading.closest('[role="alert"]');
+    expect(alertCard).not.toBeNull();
+    await waitFor(() => {
+      expect(heading).toHaveFocus();
+    });
     expect(screen.getByRole('button', { name: /return to sign in/i })).toBeInTheDocument();
+  });
+
+  it('shows an error card with role="alert" and moves focus to its heading for an invalid password reset token', async () => {
+    window.history.pushState({}, '', '/reset-password/unbak_rst_nonexistent_token');
+
+    render(<App />);
+
+    const heading = await screen.findByRole('heading', {
+      name: /reset link is no longer valid/i,
+    });
+    const alertCard = heading.closest('[role="alert"]');
+    expect(alertCard).not.toBeNull();
+    await waitFor(() => {
+      expect(heading).toHaveFocus();
+    });
+    expect(screen.getByRole('button', { name: /return to sign in/i })).toBeInTheDocument();
+  });
+
+  it('announces loading states with role="status" and recovers from PQC key fetch errors via Retry on PasswordResetScreen', async () => {
+    const user = userEvent.setup();
+    let releaseValidate!: () => void;
+    const validateGate = new Promise<void>((resolve) => {
+      releaseValidate = resolve;
+    });
+    let releaseKeys!: () => void;
+    const keysGate = new Promise<void>((resolve) => {
+      releaseKeys = resolve;
+    });
+    let offline = true;
+
+    server.use(
+      http.get(`${API_BASE}/auth/password-reset/unbak_rst_seed_casey_demo`, async () => {
+        await validateGate;
+        return HttpResponse.json({
+          reset_id: '00000000-0000-4000-8fff-000000000010',
+          username: 'casey.admin',
+          display_name: 'Casey Morales',
+          expires_at: '2026-12-30T00:00:00Z',
+        });
+      }),
+      http.get(`${API_BASE}/crypto/pqc-keys`, async () => {
+        await keysGate;
+        if (offline) {
+          return new HttpResponse('Bad Gateway', {
+            status: 502,
+            headers: { 'Content-Type': 'text/plain' },
+          });
+        }
+        return HttpResponse.json({
+          credential_kem: {
+            algorithm: 'ML-KEM-768',
+            key_id: 'kem-reset-recovered',
+            public_key_b64: 'AAAA',
+            fingerprint_sha256: '0123456789abcdef0123456789abcdef',
+          },
+          audit_signature: {
+            algorithm: 'ML-DSA-65',
+            key_id: 'dsa-reset-recovered',
+            public_key_b64: 'BBBB',
+            fingerprint_sha256: 'fedcba9876543210fedcba9876543210',
+          },
+        });
+      }),
+    );
+
+    window.history.pushState({}, '', '/reset-password/unbak_rst_seed_casey_demo');
+    render(<App />);
+
+    const securityRegion = screen.getByRole('region', { name: /password reset security status/i });
+    expect(within(securityRegion).getByRole('status')).toHaveTextContent(
+      /connecting to unbak-server/i,
+    );
+    const validatingRegion = screen.getByRole('region', {
+      name: /validating password reset link/i,
+    });
+    expect(within(validatingRegion).getByRole('status')).toHaveTextContent(/verifying reset link/i);
+
+    releaseValidate();
+    releaseKeys();
+
+    expect(
+      await screen.findByRole('form', { name: /confirm password reset/i }),
+    ).toBeInTheDocument();
+    await waitFor(() => {
+      expect(within(securityRegion).getByRole('alert')).toHaveTextContent(/server unreachable/i);
+    });
+    expect(screen.getByRole('button', { name: /update password/i })).toBeDisabled();
+
+    offline = false;
+    await user.click(within(securityRegion).getByRole('button', { name: /^retry$/i }));
+
+    await waitFor(() => {
+      expect(securityRegion).toHaveTextContent(/encrypted password reset active/i);
+    });
+    expect(screen.getByRole('button', { name: /update password/i })).toBeEnabled();
+  });
+
+  it('announces loading states with role="status" and recovers from PQC key fetch errors via Retry on InviteActivationScreen', async () => {
+    const user = userEvent.setup();
+    let releaseValidate!: () => void;
+    const validateGate = new Promise<void>((resolve) => {
+      releaseValidate = resolve;
+    });
+    let releaseKeys!: () => void;
+    const keysGate = new Promise<void>((resolve) => {
+      releaseKeys = resolve;
+    });
+    let offline = true;
+
+    server.use(
+      http.get(`${API_BASE}/auth/invitations/unbak_inv_seed_elena_demo`, async () => {
+        await validateGate;
+        return HttpResponse.json({
+          invitation_id: '00000000-0000-4000-8fff-000000000020',
+          email: 'elena.rostova@acme.io',
+          username: 'elena.rostova',
+          display_name: 'Elena Rostova',
+          roles: ['data_steward'],
+          expires_at: '2026-12-30T00:00:00Z',
+        });
+      }),
+      http.get(`${API_BASE}/crypto/pqc-keys`, async () => {
+        await keysGate;
+        if (offline) {
+          return new HttpResponse('Bad Gateway', {
+            status: 502,
+            headers: { 'Content-Type': 'text/plain' },
+          });
+        }
+        return HttpResponse.json({
+          credential_kem: {
+            algorithm: 'ML-KEM-768',
+            key_id: 'kem-invite-recovered',
+            public_key_b64: 'AAAA',
+            fingerprint_sha256: '0123456789abcdef0123456789abcdef',
+          },
+          audit_signature: {
+            algorithm: 'ML-DSA-65',
+            key_id: 'dsa-invite-recovered',
+            public_key_b64: 'BBBB',
+            fingerprint_sha256: 'fedcba9876543210fedcba9876543210',
+          },
+        });
+      }),
+    );
+
+    window.history.pushState({}, '', '/invite/unbak_inv_seed_elena_demo');
+    render(<App />);
+
+    const securityRegion = screen.getByRole('region', { name: /activation security status/i });
+    expect(within(securityRegion).getByRole('status')).toHaveTextContent(
+      /connecting to unbak-server/i,
+    );
+    const validatingRegion = screen.getByRole('region', { name: /validating invitation/i });
+    expect(within(validatingRegion).getByRole('status')).toHaveTextContent(
+      /verifying invitation link/i,
+    );
+
+    releaseValidate();
+    releaseKeys();
+
+    expect(await screen.findByRole('form', { name: /activate account/i })).toBeInTheDocument();
+    await waitFor(() => {
+      expect(within(securityRegion).getByRole('alert')).toHaveTextContent(/server unreachable/i);
+    });
+    expect(screen.getByRole('button', { name: /activate account/i })).toBeDisabled();
+
+    offline = false;
+    await user.click(within(securityRegion).getByRole('button', { name: /^retry$/i }));
+
+    await waitFor(() => {
+      expect(securityRegion).toHaveTextContent(/encrypted account activation active/i);
+    });
+    expect(screen.getByRole('button', { name: /activate account/i })).toBeEnabled();
   });
 
   it('supports Forgot password on LoginScreen with SMTP enabled and shows admin fallback when SMTP is disabled', async () => {
@@ -184,7 +363,7 @@ describe('Email invitations, activation, and password reset flows', () => {
     ).toBeInTheDocument();
   });
 
-  it('completes self-service password reset at /reset-password/:token via PQC', async () => {
+  it('completes self-service password reset at /reset-password/:token via PQC, exposes role="status", and focuses the completion heading', async () => {
     const user = userEvent.setup();
     window.history.pushState({}, '', '/reset-password/unbak_rst_seed_casey_demo');
 
@@ -198,11 +377,21 @@ describe('Email invitations, activation, and password reset flows', () => {
       expect(screen.getByRole('button', { name: /update password/i })).toBeEnabled();
     });
 
-    await user.type(screen.getByLabelText(/^new password$/i), 'CaseyResetPass!2026');
-    await user.type(screen.getByLabelText(/^confirm password$/i), 'CaseyResetPass!2026');
+    await user.click(screen.getByLabelText(/^new password$/i));
+    await user.paste('CaseyResetPass!2026');
+    await user.click(screen.getByLabelText(/^confirm password$/i));
+    await user.paste('CaseyResetPass!2026');
     await user.click(screen.getByRole('button', { name: /update password/i }));
 
-    expect(await screen.findByRole('heading', { name: /password updated/i })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /sign in with new password/i })).toBeInTheDocument();
+    const completedHeading = await screen.findByRole('heading', { name: /password updated/i });
+    const statusCard = completedHeading.closest('[role="status"]');
+    expect(statusCard).not.toBeNull();
+    expect(statusCard).toHaveAttribute('aria-live', 'polite');
+    await waitFor(() => {
+      expect(completedHeading).toHaveFocus();
+    });
+
+    await user.tab();
+    expect(screen.getByRole('button', { name: /sign in with new password/i })).toHaveFocus();
   });
 });

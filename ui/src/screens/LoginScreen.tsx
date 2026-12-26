@@ -6,60 +6,42 @@ import {
   useSyncExternalStore,
   type SubmitEvent,
 } from 'react';
-import {
-  AlertTriangle,
-  ArrowLeft,
-  CheckCircle2,
-  ChevronRight,
-  KeyRound,
-  Loader2,
-  LogIn,
-  Mail,
-  RefreshCw,
-  Shield,
-} from 'lucide-react';
+import { AlertTriangle, ArrowLeft, CheckCircle2, Loader2, LogIn, Mail, Shield } from 'lucide-react';
 import { ApiClientError, errorMessage } from '../api/client';
 import { usePasswordResetStatus, useRequestPasswordReset } from '../api/hooks';
-import { usePqcKeys } from '../api/pqcKeys';
 import {
   ActionButton,
   FormErrorSummary,
   FormField,
-  OutlinedButton,
   TextInput,
   focusFieldById,
 } from '../components/FormControls';
-import { SecureContextBanner } from '../components/SecureContextBanner';
+import {
+  PqcSecurityStatusBanner,
+  usePqcSecurityStatus,
+} from '../components/PqcSecurityStatusBanner';
 import { ThemeSwitcher } from '../components/ThemeSwitcher';
 import { useSession } from '../context/SessionContext';
 import { getUserPolicyDraftSummary, subscribePolicyDrafts } from '../lib/policyDraftStorage';
-import { isWebCryptoAvailable, shortFingerprint } from '../lib/pqcCommon';
 import { getScreenMeta, type ScreenId } from '../lib/screenMeta';
 import { useDocumentTitle } from '../lib/useDocumentTitle';
 import { MOCK_LOGIN_HINT } from '../mocks/loginHint';
 
-const OFFLINE_KEY_FETCH_MESSAGE = 'Cannot reach unbak-server to fetch the encryption key.';
-
-function offlineKeyErrorDetail(error: unknown): string {
-  if (
-    error instanceof ApiClientError &&
-    (error.code === 'SERVER_UNREACHABLE' || error.code === 'NETWORK_ERROR')
-  ) {
-    return OFFLINE_KEY_FETCH_MESSAGE;
-  }
-  return errorMessage(error, OFFLINE_KEY_FETCH_MESSAGE);
-}
-
 export interface LoginScreenProps {
   /** Preserved destination screen to return to when the expired user signs back in. */
   preservedScreen?: ScreenId | null;
+  /** Focus the heading on mount after a programmatic return from a public auth route. */
+  focusHeadingOnMount?: boolean;
 }
 
-export function LoginScreen({ preservedScreen = null }: LoginScreenProps) {
+export function LoginScreen({
+  preservedScreen = null,
+  focusHeadingOnMount = false,
+}: LoginScreenProps) {
   useDocumentTitle('Sign in');
   const { login, sessionEndedReason, sessionEndKind, lastSignedInUserId, lastSignedInUsername } =
     useSession();
-  const pqcKeysQuery = usePqcKeys({ refetchOnWindowFocus: true, retry: false });
+  const pqc = usePqcSecurityStatus({ refetchOnWindowFocus: true, retry: false });
   const isInvoluntaryExpiry = sessionEndKind === 'involuntary' && sessionEndedReason !== null;
   const expiredUsername = isInvoluntaryExpiry ? (lastSignedInUsername ?? '') : '';
   const [username, setUsername] = useState(expiredUsername);
@@ -67,13 +49,12 @@ export function LoginScreen({ preservedScreen = null }: LoginScreenProps) {
   const [pending, setPending] = useState(false);
   const [fieldErrors, setFieldErrors] = useState<{ username?: string; password?: string }>({});
   const [error, setError] = useState<string | null>(null);
-  const [retryingError, setRetryingError] = useState<unknown>(null);
-  const [securityDetailsOpen, setSecurityDetailsOpen] = useState(false);
   const [forgotPasswordOpen, setForgotPasswordOpen] = useState(false);
   const [resetIdentifier, setResetIdentifier] = useState('');
   const [resetFieldError, setResetFieldError] = useState<string | undefined>(undefined);
   const [resetSubmitError, setResetSubmitError] = useState<string | null>(null);
   const [resetConfirmation, setResetConfirmation] = useState<string | null>(null);
+  const headingRef = useRef<HTMLHeadingElement | null>(null);
   const passwordInputRef = useRef<HTMLInputElement | null>(null);
 
   const resetStatusQuery = usePasswordResetStatus(forgotPasswordOpen);
@@ -98,33 +79,29 @@ export function LoginScreen({ preservedScreen = null }: LoginScreenProps) {
   useEffect(() => {
     if (expiredUsername) {
       passwordInputRef.current?.focus();
+    } else if (focusHeadingOnMount) {
+      headingRef.current?.focus();
     }
-  }, [expiredUsername]);
+  }, [expiredUsername, focusHeadingOnMount]);
 
-  const webCryptoAvailable = isWebCryptoAvailable();
-  const kemKey = pqcKeysQuery.data?.credential_kem;
-  const isOffline = pqcKeysQuery.isError || retryingError !== null;
-  const isRetrying = pqcKeysQuery.isFetching || retryingError !== null;
-  const offlineError = pqcKeysQuery.isError ? pqcKeysQuery.error : retryingError;
-  const canSubmit = webCryptoAvailable && Boolean(kemKey) && !isOffline;
+  const canSubmit = pqc.canEncrypt;
 
-  const prevDataUpdatedAt = useRef(pqcKeysQuery.dataUpdatedAt);
+  const prevDataUpdatedAt = useRef(pqc.pqcKeysQuery.dataUpdatedAt);
   useEffect(() => {
-    if (pqcKeysQuery.dataUpdatedAt > prevDataUpdatedAt.current && !pqcKeysQuery.isError && kemKey) {
+    if (
+      pqc.pqcKeysQuery.dataUpdatedAt > prevDataUpdatedAt.current &&
+      !pqc.pqcKeysQuery.isError &&
+      pqc.kemKey
+    ) {
       setError(null);
     }
-    prevDataUpdatedAt.current = pqcKeysQuery.dataUpdatedAt;
-  }, [pqcKeysQuery.dataUpdatedAt, pqcKeysQuery.isError, kemKey]);
+    prevDataUpdatedAt.current = pqc.pqcKeysQuery.dataUpdatedAt;
+  }, [pqc.pqcKeysQuery.dataUpdatedAt, pqc.pqcKeysQuery.isError, pqc.kemKey]);
 
   const handleRetry = async () => {
-    setRetryingError(pqcKeysQuery.error ?? new Error(OFFLINE_KEY_FETCH_MESSAGE));
-    try {
-      const result = await pqcKeysQuery.refetch();
-      if (!result.isError && result.data?.credential_kem) {
-        setError(null);
-      }
-    } finally {
-      setRetryingError(null);
+    const recovered = await pqc.retry();
+    if (recovered) {
+      setError(null);
     }
   };
 
@@ -156,12 +133,7 @@ export function LoginScreen({ preservedScreen = null }: LoginScreenProps) {
         err instanceof ApiClientError &&
         (err.code === 'SERVER_UNREACHABLE' || err.code === 'NETWORK_ERROR')
       ) {
-        setRetryingError(err);
-        try {
-          await pqcKeysQuery.refetch();
-        } finally {
-          setRetryingError(null);
-        }
+        await pqc.retry(err);
       }
     }
   };
@@ -197,97 +169,29 @@ export function LoginScreen({ preservedScreen = null }: LoginScreenProps) {
             <Shield className="h-5 w-5" aria-hidden="true" />
           </div>
           <div>
-            <h1 className="text-[22px] leading-7 font-medium text-slate-900">Sign in to unbak</h1>
+            <h1
+              ref={headingRef}
+              tabIndex={-1}
+              className="focus-ring-visible text-[22px] leading-7 font-medium text-slate-900 rounded-sm"
+            >
+              Sign in to unbak
+            </h1>
             <p className="text-xs text-slate-500">Governance console</p>
           </div>
         </div>
 
-        {!webCryptoAvailable ? (
-          <SecureContextBanner ariaLabel="Sign-in security status" />
-        ) : isOffline ? (
-          <section
-            aria-label="Sign-in security status"
-            className="flex items-center justify-between gap-3 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-900"
-          >
-            <div role="alert" className="flex items-start gap-2.5 min-w-0">
-              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-700" aria-hidden="true" />
-              <div className="min-w-0">
-                <div className="font-semibold leading-snug text-rose-900">Server unreachable</div>
-                <div className="mt-0.5 text-[11px] leading-tight text-rose-700">
-                  {offlineKeyErrorDetail(offlineError)}
-                </div>
-              </div>
-            </div>
-            <OutlinedButton
-              tone="danger"
-              disabled={isRetrying}
-              onClick={() => void handleRetry()}
-              className="inline-flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition-colors"
-            >
-              <RefreshCw
-                className={`h-3 w-3 ${isRetrying ? 'animate-spin' : ''}`}
-                aria-hidden="true"
-              />
-              <span>{isRetrying ? 'Retrying…' : 'Retry'}</span>
-            </OutlinedButton>
-          </section>
-        ) : kemKey ? (
-          <section
-            aria-label="Sign-in security status"
-            className="rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-900 space-y-2"
-          >
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2 min-w-0">
-                <KeyRound className="h-4 w-4 shrink-0" aria-hidden="true" />
-                <div className="font-semibold">Encrypted sign-in active</div>
-              </div>
-              <button
-                type="button"
-                aria-expanded={securityDetailsOpen}
-                aria-controls={securityDetailsOpen ? 'login-security-details' : undefined}
-                onClick={() => setSecurityDetailsOpen((prev) => !prev)}
-                className="inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium text-emerald-900 hover:bg-emerald-100"
-              >
-                <ChevronRight
-                  className={`h-3 w-3 transition-transform ${securityDetailsOpen ? 'rotate-90' : ''}`}
-                  aria-hidden="true"
-                />
-                Security details
-              </button>
-            </div>
-            {securityDetailsOpen && (
-              <div
-                id="login-security-details"
-                className="rounded-lg border border-emerald-200/80 bg-white/75 px-2.5 py-1.5 text-[11px] text-emerald-950 space-y-0.5"
-              >
-                <div className="font-medium">
-                  Post-quantum key encapsulation (ML-KEM-768 + ML-DSA-65)
-                </div>
-                <div className="truncate font-mono opacity-85">
-                  {`${kemKey.key_id} · ${shortFingerprint(kemKey.fingerprint_sha256)}`}
-                </div>
-              </div>
-            )}
-          </section>
-        ) : (
-          <section
-            aria-label="Sign-in security status"
-            className="flex items-center gap-2.5 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-700"
-          >
-            <div role="status" className="flex items-center gap-2.5 min-w-0">
-              <Loader2
-                className="h-4 w-4 shrink-0 animate-spin text-slate-500"
-                aria-hidden="true"
-              />
-              <div className="min-w-0">
-                <div className="font-semibold text-slate-800">Connecting to unbak-server…</div>
-                <div className="truncate text-[11px] text-slate-500">
-                  Preparing encrypted sign-in…
-                </div>
-              </div>
-            </div>
-          </section>
-        )}
+        <PqcSecurityStatusBanner
+          ariaLabel="Sign-in security status"
+          activeLabel="Encrypted sign-in active"
+          connectingDetail="Preparing encrypted sign-in…"
+          detailsId="login-security-details"
+          webCryptoAvailable={pqc.webCryptoAvailable}
+          kemKey={pqc.kemKey}
+          isOffline={pqc.isOffline}
+          isRetrying={pqc.isRetrying}
+          offlineError={pqc.offlineError}
+          onRetry={handleRetry}
+        />
 
         {sessionEndedReason && (
           <section

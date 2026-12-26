@@ -1,8 +1,7 @@
-import { useState, type SubmitEvent } from 'react';
+import { useEffect, useRef, useState, type SubmitEvent } from 'react';
 import { AlertTriangle, ArrowLeft, CheckCircle2, KeyRound, Loader2, Shield } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import { useConfirmPasswordReset, useValidatePasswordReset } from '../api/hooks';
-import { usePqcKeys } from '../api/pqcKeys';
 import {
   ActionButton,
   FormErrorSummary,
@@ -11,11 +10,14 @@ import {
   TextInput,
   focusFieldById,
 } from '../components/FormControls';
-import { SecureContextBanner } from '../components/SecureContextBanner';
+import { LoadingStatus } from '../components/LiveStatusRegion';
+import {
+  PqcSecurityStatusBanner,
+  usePqcSecurityStatus,
+} from '../components/PqcSecurityStatusBanner';
 import { ThemeSwitcher } from '../components/ThemeSwitcher';
 import { formatTimestamp } from '../lib/format';
 import { sealChallengedPassword } from '../lib/pqcChallenge';
-import { isWebCryptoAvailable } from '../lib/pqcCommon';
 import { useDocumentTitle } from '../lib/useDocumentTitle';
 
 export interface PasswordResetScreenProps {
@@ -27,7 +29,7 @@ export function PasswordResetScreen({ token, onBackToSignIn }: PasswordResetScre
   useDocumentTitle('Reset password');
   const resetQuery = useValidatePasswordReset(token);
   const confirmMutation = useConfirmPasswordReset();
-  const pqcKeysQuery = usePqcKeys({ retry: false });
+  const pqc = usePqcSecurityStatus({ retry: false });
 
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
@@ -37,11 +39,27 @@ export function PasswordResetScreen({ token, onBackToSignIn }: PasswordResetScre
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
   const [completedUsername, setCompletedUsername] = useState<string | null>(null);
+  const completedHeadingRef = useRef<HTMLHeadingElement | null>(null);
+  const invalidHeadingRef = useRef<HTMLHeadingElement | null>(null);
+  const wasValidatingRef = useRef(resetQuery.isLoading);
 
-  const webCryptoAvailable = isWebCryptoAvailable();
-  const kemKey = pqcKeysQuery.data?.credential_kem;
   const resetInfo = resetQuery.data;
-  const canSubmit = webCryptoAvailable && Boolean(kemKey) && Boolean(resetInfo) && !pending;
+  const isInvalidLink =
+    !completedUsername && !resetQuery.isLoading && (resetQuery.isError || !resetInfo);
+  const canSubmit = pqc.canEncrypt && Boolean(resetInfo) && !pending;
+
+  useEffect(() => {
+    if (completedUsername) {
+      completedHeadingRef.current?.focus();
+    }
+  }, [completedUsername]);
+
+  useEffect(() => {
+    if (wasValidatingRef.current && isInvalidLink) {
+      invalidHeadingRef.current?.focus();
+    }
+    wasValidatingRef.current = resetQuery.isLoading;
+  }, [isInvalidLink, resetQuery.isLoading]);
 
   const handleSubmit = async (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -102,10 +120,23 @@ export function PasswordResetScreen({ token, onBackToSignIn }: PasswordResetScre
           </div>
         </div>
 
-        {!webCryptoAvailable && <SecureContextBanner ariaLabel="Password reset security status" />}
+        <PqcSecurityStatusBanner
+          ariaLabel="Password reset security status"
+          activeLabel="Encrypted password reset active"
+          connectingDetail="Preparing encrypted password reset…"
+          detailsId="reset-security-details"
+          webCryptoAvailable={pqc.webCryptoAvailable}
+          kemKey={pqc.kemKey}
+          isOffline={pqc.isOffline}
+          isRetrying={pqc.isRetrying}
+          offlineError={pqc.offlineError}
+          onRetry={() => pqc.retry()}
+        />
 
         {completedUsername ? (
           <section
+            role="status"
+            aria-live="polite"
             aria-label="Password reset complete"
             className="rounded-xl border border-emerald-200 bg-white p-6 space-y-4"
           >
@@ -115,7 +146,13 @@ export function PasswordResetScreen({ token, onBackToSignIn }: PasswordResetScre
                 aria-hidden="true"
               />
               <div className="space-y-1">
-                <h2 className="text-sm font-semibold">Password updated</h2>
+                <h2
+                  ref={completedHeadingRef}
+                  tabIndex={-1}
+                  className="focus-ring-visible text-sm font-semibold rounded-sm"
+                >
+                  Password updated
+                </h2>
                 <p className="text-xs text-slate-600 leading-relaxed">
                   Password reset succeeded for{' '}
                   <span className="font-mono">@{completedUsername}</span>. Existing sessions have
@@ -135,20 +172,32 @@ export function PasswordResetScreen({ token, onBackToSignIn }: PasswordResetScre
         ) : resetQuery.isLoading ? (
           <section
             aria-label="Validating password reset link"
-            className="rounded-xl border border-outline bg-white p-6 flex items-center gap-3 text-sm text-slate-700"
+            className="rounded-xl border border-outline bg-white p-6"
           >
-            <Loader2 className="h-4 w-4 animate-spin text-indigo-600 shrink-0" aria-hidden="true" />
-            <span>Verifying reset link…</span>
+            <LoadingStatus className="flex items-center gap-3 text-sm text-slate-700">
+              <Loader2
+                className="h-4 w-4 animate-spin text-indigo-600 shrink-0"
+                aria-hidden="true"
+              />
+              <span>Verifying reset link…</span>
+            </LoadingStatus>
           </section>
         ) : resetQuery.isError || !resetInfo ? (
           <section
+            role="alert"
             aria-label="Password reset unavailable"
             className="rounded-xl border border-rose-200 bg-white p-6 space-y-4"
           >
             <div className="flex items-start gap-2.5 text-rose-900">
               <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-rose-700" aria-hidden="true" />
               <div className="space-y-1">
-                <h2 className="text-sm font-semibold">Reset link is no longer valid</h2>
+                <h2
+                  ref={invalidHeadingRef}
+                  tabIndex={-1}
+                  className="focus-ring-visible text-sm font-semibold rounded-sm"
+                >
+                  Reset link is no longer valid
+                </h2>
                 <p className="text-xs text-slate-600 leading-relaxed">
                   {errorMessage(
                     resetQuery.error,
@@ -180,13 +229,6 @@ export function PasswordResetScreen({ token, onBackToSignIn }: PasswordResetScre
                 Link expires {formatTimestamp(resetInfo.expires_at)}.
               </p>
             </div>
-
-            {kemKey && (
-              <div className="flex items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-900">
-                <KeyRound className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                <span>New password encrypted with ML-KEM-768 before transmission.</span>
-              </div>
-            )}
 
             <FormField
               id="reset-password"
