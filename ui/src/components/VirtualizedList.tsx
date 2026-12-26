@@ -45,17 +45,8 @@ type VirtualizedListBaseProps<T> = {
    * or pass a custom measurement callback.
    */
   measureElement?: boolean | ((element: HTMLLIElement) => number);
-  /**
-   * Apply explicit `height: ${virtualItem.size}px` on each `<li>`.
-   * Defaults to `true` when `measureElement` is omitted/false, and `false` when dynamic
-   * measurement is enabled.
-   */
-  fixedItemHeight?: boolean;
   axis?: ScrollableRegionProps['axis'];
   className?: string;
-  style?: CSSProperties;
-  scrollPaddingTop?: ScrollableRegionProps['scrollPaddingTop'];
-  scrollPaddingLeft?: ScrollableRegionProps['scrollPaddingLeft'];
   listClassName?: string;
   itemClassName?: string | ((item: T, index: number) => string | undefined);
   'data-testid'?: string;
@@ -83,12 +74,8 @@ export function VirtualizedList<T>(props: VirtualizedListProps<T>) {
     gap,
     initialRect,
     measureElement,
-    fixedItemHeight,
     axis = 'y',
     className,
-    style,
-    scrollPaddingTop,
-    scrollPaddingLeft,
     listClassName,
     itemClassName,
     'data-testid': dataTestId,
@@ -97,7 +84,7 @@ export function VirtualizedList<T>(props: VirtualizedListProps<T>) {
 
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const dynamicMeasurement = Boolean(measureElement);
-  const useFixedItemHeight = fixedItemHeight ?? !dynamicMeasurement;
+  const useFixedItemHeight = !dynamicMeasurement;
 
   const estimateSizeFn = typeof estimateSize === 'function' ? estimateSize : () => estimateSize;
 
@@ -154,9 +141,6 @@ export function VirtualizedList<T>(props: VirtualizedListProps<T>) {
       ref={scrollContainerRef}
       axis={axis}
       className={className}
-      style={style}
-      scrollPaddingTop={scrollPaddingTop}
-      scrollPaddingLeft={scrollPaddingLeft}
       data-testid={dataTestId}
     >
       {/* eslint-disable-next-line jsx-a11y/no-redundant-roles -- Explicit role="list" preserves list semantics in Safari/VoiceOver under Tailwind's list-style: none reset. */}

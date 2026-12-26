@@ -560,7 +560,9 @@ export function KeysSecretsScreen({
               onRetry={() => void keysQuery.refetch()}
               isRetrying={keysQuery.isFetching}
               loadingLabel="Loading keys…"
-              loadingClassName="px-5 py-6"
+              loadingVariant="table"
+              loadingCount={5}
+              loadingClassName="p-4 sm:p-5"
               errorTitle="Unable to load envelope-encrypted keys."
               errorClassName="p-5"
               empty={

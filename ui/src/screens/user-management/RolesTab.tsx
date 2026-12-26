@@ -129,6 +129,8 @@ export function RolesTab({
       onRetry={() => void rolesQuery.refetch()}
       isRetrying={rolesQuery.isFetching}
       loadingLabel="Loading role definitions…"
+      loadingVariant="list"
+      loadingCount={4}
       errorTitle="Unable to load roles."
       errorFallback="Could not load roles."
     >
@@ -571,6 +573,10 @@ function RolePermissionEditor({
     displayName !== baseline.display_name ||
     description !== baseline.description ||
     !sameStringSet(selected, baseline.permissions);
+  const armDiscardEditsFocus = useDismissFocusRestore({
+    isVisible: isDirty && !deletedByOtherAdmin,
+    returnFocusRef: displayNameInputRef,
+  });
 
   const serverDiffersFromBaseline =
     !deletedByOtherAdmin &&
@@ -639,8 +645,9 @@ function RolePermissionEditor({
   }, [role]);
 
   const discardEdits = useCallback(() => {
+    armDiscardEditsFocus();
     reloadLatest();
-  }, [reloadLatest]);
+  }, [armDiscardEditsFocus, reloadLatest]);
 
   const saveRoleChanges = useCallback(async () => {
     if (deletedByOtherAdmin) {

@@ -379,7 +379,9 @@ describe('KeysSecretsScreen', () => {
     await user.click(within(pendingDialog).getByRole('button', { name: /confirm rotation/i }));
 
     await waitFor(() => {
-      expect(within(pendingDialog).getByRole('button', { name: /rotating/i })).toBeDisabled();
+      const rotatingBtn = within(pendingDialog).getByRole('button', { name: /rotating/i });
+      expect(rotatingBtn).toHaveAttribute('aria-disabled', 'true');
+      expect(rotatingBtn).toHaveAttribute('aria-busy', 'true');
     });
 
     await user.keyboard('{Escape}');
@@ -741,7 +743,7 @@ describe('KeysSecretsScreen', () => {
 
     // Clear filters from the filtered empty state
     const clearButtons = screen.getAllByRole('button', { name: /clear filters/i });
-    await user.click(clearButtons[clearButtons.length - 1]!);
+    await user.click(clearButtons.at(-1)!);
     expect(screen.getByTestId('keys-filter-count')).toHaveTextContent('Showing 3 of 3 secrets');
     expect(unusedToggle).toHaveAttribute('aria-pressed', 'false');
 
@@ -933,7 +935,7 @@ describe('KeysSecretsScreen', () => {
       // 3. EmptyState Clear filters button restores focus to search input.
       await user.type(searchInput, 'definitely-not-a-secret');
       const emptyClearBtns = screen.getAllByRole('button', { name: /^clear filters$/i });
-      const emptyStateClearBtn = emptyClearBtns[emptyClearBtns.length - 1]!;
+      const emptyStateClearBtn = emptyClearBtns.at(-1)!;
       emptyStateClearBtn.focus();
       await user.keyboard('{Enter}');
       expect(searchInput).toHaveFocus();

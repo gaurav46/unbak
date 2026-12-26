@@ -723,8 +723,11 @@ describe('DestinationNamingSection', () => {
     expect(headers[1]).toHaveTextContent('ClickHouse target');
     expect(headers[1]).toHaveAttribute('scope', 'col');
 
-    const overflowFooter = screen.getByText('+2 more tables');
-    expect(scrollRegion).not.toContainElement(overflowFooter);
+    const overflowToggle = screen.getByRole('button', { name: /Show all 8 tables \(2 more\)/i });
+    expect(overflowToggle).toHaveAttribute('aria-expanded', 'false');
+    expect(overflowToggle).not.toHaveAttribute('aria-controls');
+    expect(scrollRegion).toHaveAttribute('id', 'a11y-table-preview-table-region');
+    expect(scrollRegion).not.toContainElement(overflowToggle);
   });
 
   it('maintains a single persistent polite live status region across loading, clean, collision, and combined collision-plus-incomplete states', () => {
@@ -934,6 +937,338 @@ describe('DestinationNamingSection', () => {
       expect(indexSpy).toHaveBeenCalledTimes(1);
       expect(collisionSpy).toHaveBeenCalledTimes(1);
     } finally {
+      indexSpy.mockRestore();
+      collisionSpy.mockRestore();
+    }
+  });
+
+  it('prioritizes errored rows first and colliding rows second above the 6-row preview cap while preserving original order and allowing expand/collapse', () => {
+    const tenTables = [
+      { schema_name: 'crm', table_name: 'accounts' }, // 0: clean
+      { schema_name: 'crm', table_name: 'contacts' }, // 1: clean
+      { schema_name: 'crm', table_name: 'deals' }, // 2: clean
+      { schema_name: 'crm', table_name: 'events' }, // 3: clean
+      { schema_name: 'crm', table_name: 'notes' }, // 4: clean
+      { schema_name: 'crm', table_name: 'tasks' }, // 5: clean
+      { schema_name: 'public', table_name: 'orders' }, // 6: colliding (1st)
+      { schema_name: 'billing', table_name: '2026_invoices' }, // 7: error (1st)
+      { schema_name: 'public', table_name: 'customers' }, // 8: colliding (2nd)
+      { schema_name: 'ops', table_name: 'audit-log' }, // 9: error (2nd)
+    ];
+
+    const siblingPipe = {
+      id: 'pipe-other',
+      name: 'existing-orders-ch',
+      sink_id: 'sink-ch-1',
+      policy_id: 'pol-other',
+      policy_version: 2,
+      destination_namespace_mode: 'custom',
+      destination_namespace_format: 'staging_${SOURCE_NAMESPACE}',
+      destination_table_prefix: '',
+    } as Pipeline;
+
+    render(
+      <DestinationNamingSection
+        idPrefix="prio-test"
+        sink={CLICKHOUSE_SINK}
+        tables={tenTables}
+        draft={{
+          mode: 'custom',
+          format: 'staging_${SOURCE_NAMESPACE}',
+          tablePrefix: '',
+        }}
+        onChange={vi.fn()}
+        otherPipelines={[siblingPipe]}
+        policyTablesByKey={
+          new Map([
+            [
+              'pol-other:2',
+              [
+                { schema_name: 'public', table_name: 'orders' },
+                { schema_name: 'public', table_name: 'customers' },
+              ],
+            ],
+          ])
+        }
+      />,
+    );
+
+    // Initially shows 6 rows: 2 errors (in original order), 2 collisions (in original order), 2 clean rows.
+    const collapsedRows = screen.getAllByRole('row').slice(1);
+    expect(collapsedRows).toHaveLength(6);
+    expect(collapsedRows[0]).toHaveTextContent('billing.2026_invoices');
+    expect(collapsedRows[0]).toHaveClass('bg-rose-50/80', 'border-l-2', 'border-l-rose-600');
+    expect(collapsedRows[1]).toHaveTextContent('ops.audit-log');
+    expect(collapsedRows[1]).toHaveClass('bg-rose-50/80', 'border-l-2', 'border-l-rose-600');
+    expect(collapsedRows[2]).toHaveTextContent('public.orders');
+    expect(collapsedRows[2]).toHaveClass('bg-amber-50/70', 'border-l-2', 'border-l-amber-600');
+    expect(collapsedRows[3]).toHaveTextContent('public.customers');
+    expect(collapsedRows[3]).toHaveClass('bg-amber-50/70', 'border-l-2', 'border-l-amber-600');
+    expect(collapsedRows[4]).toHaveTextContent('crm.accounts');
+    expect(collapsedRows[5]).toHaveTextContent('crm.contacts');
+
+    const scrollRegion = screen.getByRole('region', { name: 'Resolved destination preview' });
+    expect(scrollRegion).not.toHaveClass('max-h-96');
+
+    // Expand to inspect all 10 tables inside a vertically bounded scroll container.
+    const toggleBtn = screen.getByRole('button', { name: /Show all 10 tables \(4 more\)/i });
+    expect(toggleBtn).toHaveAttribute('aria-expanded', 'false');
+    fireEvent.click(toggleBtn);
+
+    expect(toggleBtn).toHaveAttribute('aria-expanded', 'true');
+    expect(toggleBtn).toHaveTextContent('Show fewer tables');
+    expect(scrollRegion).toHaveClass('max-h-96', 'overflow-y-auto');
+
+    const expandedRows = screen.getAllByRole('row').slice(1);
+    expect(expandedRows).toHaveLength(10);
+    expect(expandedRows[9]).toHaveTextContent('crm.tasks');
+
+    // Collapse back to 6 rows.
+    fireEvent.click(toggleBtn);
+    expect(toggleBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.getAllByRole('row').slice(1)).toHaveLength(6);
+    expect(scrollRegion).not.toHaveClass('max-h-96');
+  });
+
+  it('lists all row validation errors in the alert banner with an inline toggle when more than three errors exist', () => {
+    const twoErrorTables = [
+      { schema_name: 'billing', table_name: '2026_invoices' },
+      { schema_name: 'ops', table_name: 'audit-log' },
+    ];
+
+    const { rerender } = render(
+      <DestinationNamingSection
+        idPrefix="err-test"
+        sink={CLICKHOUSE_SINK}
+        tables={twoErrorTables}
+        draft={{ mode: 'source_defined', format: '', tablePrefix: '' }}
+        onChange={vi.fn()}
+      />,
+    );
+
+    const alert = screen.getByRole('alert');
+    expect(alert).toHaveTextContent('2 table naming errors');
+    expect(alert).toHaveTextContent('billing.2026_invoices');
+    expect(alert).toHaveTextContent('ops.audit-log');
+    expect(screen.queryByRole('button', { name: /Show all/i })).not.toBeInTheDocument();
+
+    const fiveErrorTables = [
+      { schema_name: 'billing', table_name: '2026_invoices' },
+      { schema_name: 'ops', table_name: 'audit-log' },
+      { schema_name: 'ops', table_name: 'bad-table-3' },
+      { schema_name: 'ops', table_name: 'bad-table-4' },
+      { schema_name: 'ops', table_name: 'bad-table-5' },
+    ];
+
+    rerender(
+      <DestinationNamingSection
+        idPrefix="err-test"
+        sink={CLICKHOUSE_SINK}
+        tables={fiveErrorTables}
+        draft={{ mode: 'source_defined', format: '', tablePrefix: '' }}
+        onChange={vi.fn()}
+      />,
+    );
+
+    expect(alert).toHaveTextContent('5 table naming errors');
+    expect(alert).toHaveTextContent('billing.2026_invoices');
+    expect(alert).toHaveTextContent('ops.audit-log');
+    expect(alert).toHaveTextContent('ops.bad-table-3');
+    expect(alert).not.toHaveTextContent('ops.bad-table-4');
+    expect(alert).not.toHaveTextContent('ops.bad-table-5');
+
+    const errorToggle = screen.getByRole('button', { name: 'Show all 5 errors' });
+    expect(errorToggle).toHaveAttribute('aria-expanded', 'false');
+    expect(errorToggle).not.toHaveAttribute('aria-controls');
+
+    fireEvent.click(errorToggle);
+    expect(errorToggle).toHaveAttribute('aria-expanded', 'true');
+    expect(errorToggle).toHaveAttribute('aria-controls', 'err-test-row-errors-list');
+    expect(errorToggle).toHaveTextContent('Show fewer errors');
+    expect(alert).toHaveTextContent('ops.bad-table-4');
+    expect(alert).toHaveTextContent('ops.bad-table-5');
+
+    fireEvent.click(errorToggle);
+    expect(errorToggle).toHaveAttribute('aria-expanded', 'false');
+    expect(alert).not.toHaveTextContent('ops.bad-table-4');
+  });
+
+  it('provides accessible expand/collapse controls for cross-pipeline collisions and intra-pipeline duplicates inside the single live status region', () => {
+    const collidingTables = [
+      { schema_name: 'public', table_name: 't1' },
+      { schema_name: 'public', table_name: 't2' },
+      { schema_name: 'public', table_name: 't3' },
+      { schema_name: 'public', table_name: 't4' },
+      { schema_name: 'public', table_name: 't5' },
+      // Intra-pipeline duplicates: in ClickHouse destination_defined mode on database 'analytics',
+      // 'public.dup1' and 'analytics.public_dup1' both resolve to 'analytics.public_dup1'.
+      { schema_name: 'public', table_name: 'dup1' },
+      { schema_name: 'analytics', table_name: 'public_dup1' },
+      { schema_name: 'public', table_name: 'dup2' },
+      { schema_name: 'analytics', table_name: 'public_dup2' },
+      { schema_name: 'public', table_name: 'dup3' },
+      { schema_name: 'analytics', table_name: 'public_dup3' },
+      { schema_name: 'public', table_name: 'dup4' },
+      { schema_name: 'analytics', table_name: 'public_dup4' },
+    ];
+
+    const siblingPipe = {
+      id: 'pipe-sib',
+      name: 'existing-ch-pipe',
+      sink_id: 'sink-ch-1',
+      policy_id: 'pol-sib',
+      policy_version: 1,
+      destination_namespace_mode: 'destination_defined',
+      destination_namespace_format: null,
+      destination_table_prefix: '',
+    } as Pipeline;
+
+    render(
+      <DestinationNamingSection
+        idPrefix="coll-expand"
+        sink={CLICKHOUSE_SINK}
+        tables={collidingTables}
+        draft={{ mode: 'destination_defined', format: '', tablePrefix: '' }}
+        onChange={vi.fn()}
+        otherPipelines={[siblingPipe]}
+        policyTablesByKey={
+          new Map([
+            [
+              'pol-sib:1',
+              [
+                { schema_name: 'public', table_name: 't1' },
+                { schema_name: 'public', table_name: 't2' },
+                { schema_name: 'public', table_name: 't3' },
+                { schema_name: 'public', table_name: 't4' },
+                { schema_name: 'public', table_name: 't5' },
+              ],
+            ],
+          ])
+        }
+      />,
+    );
+
+    expect(screen.getAllByRole('status')).toHaveLength(1);
+    const liveStatus = screen.getByRole('status');
+
+    // Cross-pipeline collisions: 5 total, 3 shown initially.
+    expect(liveStatus).toHaveTextContent('analytics.public_t1');
+    expect(liveStatus).toHaveTextContent('analytics.public_t3');
+    expect(liveStatus).not.toHaveTextContent('analytics.public_t4');
+    expect(liveStatus).not.toHaveTextContent('analytics.public_t5');
+
+    const conflictsToggle = screen.getByRole('button', { name: 'Show all 5 conflicts' });
+    expect(conflictsToggle).toHaveAttribute('aria-expanded', 'false');
+    expect(conflictsToggle).not.toHaveAttribute('aria-controls');
+    fireEvent.click(conflictsToggle);
+
+    expect(conflictsToggle).toHaveAttribute('aria-expanded', 'true');
+    expect(conflictsToggle).toHaveAttribute('aria-controls', 'coll-expand-cross-collisions-list');
+    expect(conflictsToggle).toHaveTextContent('Show fewer conflicts');
+    expect(liveStatus).toHaveTextContent('analytics.public_t4');
+    expect(liveStatus).toHaveTextContent('analytics.public_t5');
+
+    // Intra-pipeline duplicates: 4 total, 3 shown initially.
+    expect(liveStatus).toHaveTextContent('analytics.public_dup1');
+    expect(liveStatus).toHaveTextContent('analytics.public_dup3');
+    expect(liveStatus).not.toHaveTextContent('analytics.public_dup4');
+
+    const duplicatesToggle = screen.getByRole('button', { name: 'Show all 4 duplicate targets' });
+    expect(duplicatesToggle).toHaveAttribute('aria-expanded', 'false');
+    expect(duplicatesToggle).not.toHaveAttribute('aria-controls');
+    fireEvent.click(duplicatesToggle);
+
+    expect(duplicatesToggle).toHaveAttribute('aria-expanded', 'true');
+    expect(duplicatesToggle).toHaveAttribute('aria-controls', 'coll-expand-intra-duplicates-list');
+    expect(duplicatesToggle).toHaveTextContent('Show fewer duplicate targets');
+    expect(liveStatus).toHaveTextContent('analytics.public_dup4');
+
+    // Still a single persistent live status region.
+    expect(screen.getAllByRole('status')).toHaveLength(1);
+  });
+
+  it('resets expanded state when switching policies and does not rerun memoized computations on expand/collapse', () => {
+    const policyATables = Array.from({ length: 8 }, (_, idx) => ({
+      schema_name: 'public',
+      table_name: `policy_a_table_${idx + 1}`,
+    }));
+    const policyBTables = Array.from({ length: 8 }, (_, idx) => ({
+      schema_name: 'billing',
+      table_name: `policy_b_table_${idx + 1}`,
+    }));
+    const smallPolicyTables = [
+      { schema_name: 'crm', table_name: 'accounts' },
+      { schema_name: 'crm', table_name: 'contacts' },
+    ];
+
+    const stableDraft: DestinationNamingDraft = {
+      mode: 'source_defined',
+      format: '',
+      tablePrefix: 'stg_',
+    };
+    const onChange = vi.fn();
+
+    const resolveSpy = vi.spyOn(destinationNamingLib, 'resolveDestinationTarget');
+    const indexSpy = vi.spyOn(destinationNamingLib, 'buildSiblingDestinationIndex');
+    const collisionSpy = vi.spyOn(destinationNamingLib, 'detectDestinationCollisions');
+
+    try {
+      const { rerender } = render(
+        <DestinationNamingSection
+          idPrefix="reset-test"
+          sink={CLICKHOUSE_SINK}
+          tables={policyATables}
+          draft={stableDraft}
+          onChange={onChange}
+        />,
+      );
+
+      resolveSpy.mockClear();
+      indexSpy.mockClear();
+      collisionSpy.mockClear();
+
+      // Expand preview table and verify memoized functions do not rerun.
+      const toggleBtn = screen.getByRole('button', { name: /Show all 8 tables \(2 more\)/i });
+      fireEvent.click(toggleBtn);
+      expect(toggleBtn).toHaveAttribute('aria-expanded', 'true');
+      expect(screen.getAllByRole('row').slice(1)).toHaveLength(8);
+      expect(resolveSpy).not.toHaveBeenCalled();
+      expect(indexSpy).not.toHaveBeenCalled();
+      expect(collisionSpy).not.toHaveBeenCalled();
+
+      // Switch to Policy B -> expanded state resets cleanly to collapsed.
+      rerender(
+        <DestinationNamingSection
+          idPrefix="reset-test"
+          sink={CLICKHOUSE_SINK}
+          tables={policyBTables}
+          draft={stableDraft}
+          onChange={onChange}
+        />,
+      );
+      const policyBToggle = screen.getByRole('button', { name: /Show all 8 tables \(2 more\)/i });
+      expect(policyBToggle).toHaveAttribute('aria-expanded', 'false');
+      expect(screen.getAllByRole('row').slice(1)).toHaveLength(6);
+
+      // Expand Policy B, then shrink to a 2-table policy -> toggle disappears cleanly.
+      fireEvent.click(policyBToggle);
+      expect(screen.getAllByRole('row').slice(1)).toHaveLength(8);
+
+      rerender(
+        <DestinationNamingSection
+          idPrefix="reset-test"
+          sink={CLICKHOUSE_SINK}
+          tables={smallPolicyTables}
+          draft={stableDraft}
+          onChange={onChange}
+        />,
+      );
+      expect(
+        screen.queryByRole('button', { name: /Show all|Show fewer/i }),
+      ).not.toBeInTheDocument();
+      expect(screen.getAllByRole('row').slice(1)).toHaveLength(2);
+    } finally {
+      resolveSpy.mockRestore();
       indexSpy.mockRestore();
       collisionSpy.mockRestore();
     }

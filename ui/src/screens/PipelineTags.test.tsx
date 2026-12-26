@@ -11,8 +11,8 @@ import {
   MAX_TAGS_PER_PIPELINE,
   PipelineTagPill,
   PipelineTagSelector,
-  PipelineTagsFilterPopover,
 } from '../components/PipelineTagControls';
+import { PipelineFiltersPopover } from '../components/PipelineFiltersPopover';
 import { PIPELINE_CLAIMS, PIPELINE_CLINICAL } from '../mocks/data';
 import { renderAppAs } from '../test/renderApp';
 
@@ -52,15 +52,15 @@ describe('Pipeline tags and multi-tag filtering', () => {
     expect(within(claimsTagsRow).getByText('claims')).toBeInTheDocument();
     expect(within(claimsTagsRow).getByText('production')).toBeInTheDocument();
 
-    // Open Tags filter popover and select `clinical`
-    const trigger = screen.getByTestId('pipeline-tags-filter-trigger');
-    expect(trigger).toHaveTextContent('Tags');
+    // Open Filters popover and select `clinical`
+    const trigger = screen.getByTestId('pipeline-filters-trigger');
+    expect(trigger).toHaveTextContent('Filters');
     await user.click(trigger);
 
-    const popover = screen.getByTestId('pipeline-tags-filter-popover');
+    const popover = screen.getByTestId('pipeline-filters-popover');
     await user.click(within(popover).getByLabelText(/clinical/i));
 
-    expect(trigger).toHaveTextContent('Tags (1)');
+    expect(trigger).toHaveTextContent('Filters (1)');
     await waitFor(() => {
       expect(
         screen.queryByRole('heading', { name: 'claims-to-iceberg-lake' }),
@@ -72,12 +72,12 @@ describe('Pipeline tags and multi-tag filtering', () => {
 
     // Also select `production` -> AND filter matches 0 pipelines
     await user.click(within(popover).getByLabelText(/production/i));
-    expect(trigger).toHaveTextContent('Tags (2)');
+    expect(trigger).toHaveTextContent('Filters (2)');
     expect(await screen.findByText(/no matching pipelines/i)).toBeInTheDocument();
 
-    // Clear filter restores both pipelines
-    await user.click(within(popover).getByRole('button', { name: /^clear$/i }));
-    expect(trigger).toHaveTextContent('Tags');
+    // Clear tags restores both pipelines
+    await user.click(within(popover).getByRole('button', { name: /^clear tags$/i }));
+    expect(trigger).toHaveTextContent('Filters');
     expect(
       await screen.findByRole('heading', { name: 'claims-to-iceberg-lake' }),
     ).toBeInTheDocument();
@@ -119,10 +119,10 @@ describe('Pipeline tags and multi-tag filtering', () => {
 
     await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
 
-    // Open Tag Manager from filter popover
-    await user.click(screen.getByTestId('pipeline-tags-filter-trigger'));
+    // Open Tag Manager from Filters popover
+    await user.click(screen.getByTestId('pipeline-filters-trigger'));
     await user.click(
-      within(screen.getByTestId('pipeline-tags-filter-popover')).getByRole('button', {
+      within(screen.getByTestId('pipeline-filters-popover')).getByRole('button', {
         name: /manage tags/i,
       }),
     );
@@ -168,8 +168,8 @@ describe('Pipeline tags and multi-tag filtering', () => {
     expect(addTagBtn).toHaveAttribute('title', expect.stringMatching(/operator or admin/i));
 
     // Filter popover still works for read-only users, while Manage tags is disabled
-    await user.click(screen.getByTestId('pipeline-tags-filter-trigger'));
-    const popover = screen.getByTestId('pipeline-tags-filter-popover');
+    await user.click(screen.getByTestId('pipeline-filters-trigger'));
+    const popover = screen.getByTestId('pipeline-filters-popover');
     const manageBtn = within(popover).getByRole('button', { name: /manage tags/i });
     expect(manageBtn).toBeDisabled();
     expect(manageBtn).toHaveAttribute('title', expect.stringMatching(/operator or admin/i));
@@ -183,14 +183,14 @@ describe('Pipeline tags and multi-tag filtering', () => {
     expect(screen.getByRole('heading', { name: 'claims-to-iceberg-lake' })).toBeInTheDocument();
   });
 
-  it('moves focus to the filter search input on Clear and exposes persistent live status regions in PipelineTagsFilterPopover', async () => {
+  it('moves focus to the tag search input on Clear tags and exposes persistent live status regions in PipelineFiltersPopover', async () => {
     const user = userEvent.setup();
     renderAppAs('casey.admin', 'pipelines');
 
     await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
 
-    await user.click(screen.getByTestId('pipeline-tags-filter-trigger'));
-    const popover = screen.getByTestId('pipeline-tags-filter-popover');
+    await user.click(screen.getByTestId('pipeline-filters-trigger'));
+    const popover = screen.getByTestId('pipeline-filters-popover');
     const searchInput = within(popover).getByRole('searchbox', { name: /search tags/i });
 
     // Persistent role="status" container is mounted before any empty/no-match message appears
@@ -199,11 +199,13 @@ describe('Pipeline tags and multi-tag filtering', () => {
     expect(statusRegion).toHaveAttribute('aria-atomic', 'true');
     expect(statusRegion).toHaveTextContent('');
 
-    // Selecting a tag and clicking Clear moves focus back to searchInput (not document.body)
+    // Selecting a tag and clicking Clear tags moves focus back to searchInput (not document.body)
     await user.click(within(popover).getByLabelText(/clinical/i));
-    const clearBtn = within(popover).getByRole('button', { name: /^clear$/i });
+    const clearBtn = within(popover).getByRole('button', { name: /^clear tags$/i });
     await user.click(clearBtn);
-    expect(clearBtn).toBeDisabled();
+    expect(
+      within(popover).queryByRole('button', { name: /^clear tags$/i }),
+    ).not.toBeInTheDocument();
     expect(document.activeElement).toBe(searchInput);
 
     // Typing a non-matching query populates the persistent status region
@@ -212,22 +214,31 @@ describe('Pipeline tags and multi-tag filtering', () => {
     expect(statusRegion).toHaveTextContent(/no tags match/i);
   });
 
-  it('announces empty workspace state inside a persistent status region in PipelineTagsFilterPopover', async () => {
+  it('announces empty workspace state inside a persistent status region in PipelineFiltersPopover', async () => {
     const user = userEvent.setup();
     render(
-      <PipelineTagsFilterPopover
+      <PipelineFiltersPopover
+        connections={[]}
+        sinks={[]}
+        connectionFilter=""
+        sinkFilter=""
+        scheduleFilter=""
         tags={[]}
         selectedTagIds={[]}
-        usageCounts={new Map()}
-        canManage={true}
+        tagUsageCounts={new Map()}
+        canManageTags={true}
+        onConnectionChange={vi.fn()}
+        onSinkChange={vi.fn()}
+        onScheduleChange={vi.fn()}
         onToggleTag={vi.fn()}
-        onClear={vi.fn()}
-        onOpenManage={vi.fn()}
+        onClearTags={vi.fn()}
+        onResetPopoverFilters={vi.fn()}
+        onOpenManageTags={vi.fn()}
       />,
     );
 
-    await user.click(screen.getByTestId('pipeline-tags-filter-trigger'));
-    const popover = screen.getByTestId('pipeline-tags-filter-popover');
+    await user.click(screen.getByTestId('pipeline-filters-trigger'));
+    const popover = screen.getByTestId('pipeline-filters-popover');
     const statusRegion = within(popover).getByRole('status');
     expect(statusRegion).toHaveAttribute('aria-live', 'polite');
     expect(statusRegion).toHaveAttribute('aria-atomic', 'true');
@@ -336,11 +347,11 @@ describe('Pipeline tags and multi-tag filtering', () => {
 
     await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
 
-    // 1. Open from PipelineTagsFilterPopover and close via Escape
-    const filterTrigger = screen.getByTestId('pipeline-tags-filter-trigger');
+    // 1. Open from PipelineFiltersPopover and close via Escape
+    const filterTrigger = screen.getByTestId('pipeline-filters-trigger');
     await user.click(filterTrigger);
     await user.click(
-      within(screen.getByTestId('pipeline-tags-filter-popover')).getByRole('button', {
+      within(screen.getByTestId('pipeline-filters-popover')).getByRole('button', {
         name: /manage tags/i,
       }),
     );
@@ -389,9 +400,9 @@ describe('Pipeline tags and multi-tag filtering', () => {
 
     await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
 
-    await user.click(screen.getByTestId('pipeline-tags-filter-trigger'));
+    await user.click(screen.getByTestId('pipeline-filters-trigger'));
     await user.click(
-      within(screen.getByTestId('pipeline-tags-filter-popover')).getByRole('button', {
+      within(screen.getByTestId('pipeline-filters-popover')).getByRole('button', {
         name: /manage tags/i,
       }),
     );
@@ -441,24 +452,24 @@ describe('Pipeline tags and multi-tag filtering', () => {
     await user.click(within(modal).getByRole('button', { name: /^delete$/i }));
     await waitFor(() => {
       expect(getEditButtons()).toHaveLength(initialCount - 1);
+      expect(document.activeElement).toBe(getEditButtons()[0]);
     });
-    expect(document.activeElement).toBe(getEditButtons()[0]);
 
     // Delete remaining tags from the end -> focuses previous tag, and on last tag focuses New tag name
     while (getEditButtons().length > 0) {
       const remaining = getEditButtons().length;
       const deleteBtns = within(modal).getAllByRole('button', { name: /^delete tag /i });
-      await user.click(deleteBtns[deleteBtns.length - 1]!);
+      await user.click(deleteBtns.at(-1)!);
       await user.click(within(modal).getByRole('button', { name: /^delete$/i }));
       await waitFor(() => {
         expect(getEditButtons()).toHaveLength(remaining - 1);
+        if (remaining - 1 > 0) {
+          const nextEdits = getEditButtons();
+          expect(document.activeElement).toBe(nextEdits.at(-1));
+        } else {
+          expect(document.activeElement).toBe(within(modal).getByLabelText(/new tag name/i));
+        }
       });
-      if (remaining - 1 > 0) {
-        const nextEdits = getEditButtons();
-        expect(document.activeElement).toBe(nextEdits[nextEdits.length - 1]);
-      } else {
-        expect(document.activeElement).toBe(within(modal).getByLabelText(/new tag name/i));
-      }
     }
   });
 
@@ -633,7 +644,7 @@ describe('Pipeline tags and multi-tag filtering', () => {
     ).toBeInTheDocument();
   });
 
-  it('focuses search on open and dismisses PipelineTagsFilterPopover on Escape, outside mousedown, and outside focusin', async () => {
+  it('focuses source filter on open and dismisses PipelineFiltersPopover on Escape, outside mousedown, and outside focusin', async () => {
     const user = userEvent.setup();
     renderAppAs('casey.admin', 'pipelines');
 
@@ -641,40 +652,40 @@ describe('Pipeline tags and multi-tag filtering', () => {
       name: 'clinical-lowerenv-to-clickhouse',
     });
 
-    const trigger = screen.getByTestId('pipeline-tags-filter-trigger');
+    const trigger = screen.getByTestId('pipeline-filters-trigger');
     await user.click(trigger);
 
-    const popover = screen.getByTestId('pipeline-tags-filter-popover');
-    expect(within(popover).getByRole('searchbox', { name: /search tags/i })).toHaveFocus();
+    const popover = screen.getByTestId('pipeline-filters-popover');
+    expect(within(popover).getByTestId('pipeline-connection-filter')).toHaveFocus();
 
     // Escape closes popover and restores focus to trigger
     await user.keyboard('{Escape}');
-    expect(screen.queryByTestId('pipeline-tags-filter-popover')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('pipeline-filters-popover')).not.toBeInTheDocument();
     expect(trigger).toHaveFocus();
 
     // Re-open: inside mousedown keeps popover open, outside mousedown dismisses
     await user.click(trigger);
-    const reopened = screen.getByTestId('pipeline-tags-filter-popover');
+    const reopened = screen.getByTestId('pipeline-filters-popover');
     fireEvent.mouseDown(within(reopened).getByRole('searchbox', { name: /search tags/i }));
-    expect(screen.getByTestId('pipeline-tags-filter-popover')).toBeInTheDocument();
+    expect(screen.getByTestId('pipeline-filters-popover')).toBeInTheDocument();
 
     fireEvent.mouseDown(heading);
-    expect(screen.queryByTestId('pipeline-tags-filter-popover')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('pipeline-filters-popover')).not.toBeInTheDocument();
 
     // Re-open: inside focusin keeps popover open, outside focusin dismisses
     await user.click(trigger);
-    const focusedPopover = screen.getByTestId('pipeline-tags-filter-popover');
+    const focusedPopover = screen.getByTestId('pipeline-filters-popover');
     act(() => {
       within(focusedPopover)
         .getByRole('button', { name: /manage tags/i })
         .focus();
     });
-    expect(screen.getByTestId('pipeline-tags-filter-popover')).toBeInTheDocument();
+    expect(screen.getByTestId('pipeline-filters-popover')).toBeInTheDocument();
 
     act(() => {
       screen.getByTestId(`pipeline-add-tag-${PIPELINE_CLINICAL}`).focus();
     });
-    expect(screen.queryByTestId('pipeline-tags-filter-popover')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('pipeline-filters-popover')).not.toBeInTheDocument();
   });
 
   it('focuses search on open and dismisses InlinePipelineTagPicker on Escape, outside mousedown, and outside focusin', async () => {
@@ -720,7 +731,7 @@ describe('Pipeline tags and multi-tag filtering', () => {
     expect(screen.getByTestId(`pipeline-tag-picker-${PIPELINE_CLINICAL}`)).toBeInTheDocument();
 
     act(() => {
-      screen.getByTestId('pipeline-tags-filter-trigger').focus();
+      screen.getByTestId('pipeline-filters-trigger').focus();
     });
     expect(
       screen.queryByTestId(`pipeline-tag-picker-${PIPELINE_CLINICAL}`),

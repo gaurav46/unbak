@@ -527,7 +527,9 @@ export function PolicyEditorScreen({
             onRetry={() => void policiesQuery.refetch()}
             isRetrying={policiesQuery.isFetching}
             loadingLabel="Loading policies…"
-            loadingClassName="p-4 text-xs"
+            loadingVariant="compact"
+            loadingCount={5}
+            loadingClassName="p-3"
             errorTitle="Unable to load policies."
             errorClassName="p-3"
             empty={
@@ -4113,7 +4115,9 @@ function PolicyVersionEditor({
             loadingLabel={
               snapshotsQuery.isLoading ? 'Loading snapshots…' : 'Loading catalog tables…'
             }
-            loadingClassName="p-4 text-xs"
+            loadingVariant="compact"
+            loadingCount={6}
+            loadingClassName="p-3"
             errorTitle={
               snapshotsQuery.error
                 ? 'Unable to load source snapshots.'
@@ -4458,7 +4462,7 @@ interface BulkColumnActionBarProps {
   extraControls?: ReactNode;
 }
 
-function BulkColumnActionBar({
+export function BulkColumnActionBar({
   editable,
   selectedCount,
   bulkClassification,
@@ -4477,9 +4481,13 @@ function BulkColumnActionBar({
   extraControls,
 }: BulkColumnActionBarProps) {
   const guardrailNoticeId = useId();
+  const bulkAlertId = useId();
   const forbiddenSet = new Set<ColumnAction>(forbiddenActions);
   const isSelectedBulkActionForbidden = bulkAction !== UNCHANGED && forbiddenSet.has(bulkAction);
   const blockedHint = formatLowerEnvBlockedHint(forbiddenActions);
+  const guardrailForbiddenReason =
+    isSelectedBulkActionForbidden && !bulkAlertMessage ? blockedHint : null;
+  const guardrailBlockedHint = isSelectedBulkActionForbidden ? null : blockedHint;
   return (
     <div
       role="region"
@@ -4528,9 +4536,10 @@ function BulkColumnActionBar({
         isCurrentActionForbidden={isSelectedBulkActionForbidden}
         disabled={!editable || selectedCount === 0}
         onChange={(nextValue) => onChangeBulkAction(nextValue as BulkActionValue)}
-        forbiddenReason={isSelectedBulkActionForbidden ? blockedHint : null}
-        blockedHint={isSelectedBulkActionForbidden ? null : blockedHint}
+        forbiddenReason={guardrailForbiddenReason}
+        blockedHint={guardrailBlockedHint}
         noticeId={guardrailNoticeId}
+        extraDescribedBy={bulkAlertMessage ? bulkAlertId : undefined}
         renderNotice={false}
         selectClassName="rounded-md px-2 py-1 text-xs"
       />
@@ -4555,14 +4564,14 @@ function BulkColumnActionBar({
       </button>
       {extraControls}
       {bulkAlertMessage && (
-        <p role="alert" className="w-full text-[11px] font-medium text-rose-800">
+        <p id={bulkAlertId} role="alert" className="w-full text-[11px] font-medium text-rose-800">
           {bulkAlertMessage}
         </p>
       )}
       <LowerEnvGuardrailNotice
         id={guardrailNoticeId}
-        forbiddenReason={isSelectedBulkActionForbidden && !bulkAlertMessage ? blockedHint : null}
-        blockedHint={isSelectedBulkActionForbidden ? null : blockedHint}
+        forbiddenReason={guardrailForbiddenReason}
+        blockedHint={guardrailBlockedHint}
         className="w-full"
       />
     </div>

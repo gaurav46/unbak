@@ -1618,14 +1618,20 @@ pub struct Connection {
     pub is_sample: bool,
 }
 
-/// Source connection paired with its discovered snapshots and discovery jobs.
+/// Source connection paired with its bounded recent snapshots and discovery jobs.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ConnectionOverview {
     /// Registered source connection descriptor.
     pub connection: Connection,
-    /// Snapshots discovered for this connection.
+    /// Most recent snapshots discovered for this connection, ordered by `(discovered_at, id)` ascending.
     pub snapshots: Vec<SourceSnapshot>,
-    /// Asynchronous discovery jobs for this connection, newest first.
+    /// Total number of snapshots stored for this connection.
+    #[serde(default)]
+    pub total_snapshot_count: usize,
+    /// `true` when additional older snapshots exist beyond the returned `snapshots` slice.
+    #[serde(default)]
+    pub has_more_snapshots: bool,
+    /// Most recent asynchronous discovery jobs for this connection, newest first.
     pub discovery_jobs: Vec<DiscoveryJob>,
 }
 

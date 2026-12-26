@@ -21,7 +21,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::error::Error as StdError;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
@@ -90,6 +90,15 @@ pub const DEFAULT_NOTIFICATION_BASE_BACKOFF: Duration = Duration::from_millis(25
 
 /// Default maximum number of concurrent outbound webhook/Slack deliveries in flight.
 pub const DEFAULT_NOTIFICATION_MAX_CONCURRENCY: usize = 8;
+
+/// Default bounded per-channel notification queue capacity.
+pub const DEFAULT_NOTIFICATION_CHANNEL_QUEUE_CAPACITY: usize = 1024;
+
+/// Default maximum number of concurrent outbound deliveries in flight per channel.
+pub const DEFAULT_NOTIFICATION_MAX_CONCURRENCY_PER_CHANNEL: usize = 2;
+
+/// Default duration an idle per-channel worker waits after draining its queue before exiting.
+pub const DEFAULT_NOTIFICATION_CHANNEL_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Maximum raw response body bytes read off the wire per attempt before sanitization/truncation.
 const MAX_RESPONSE_BODY_READ_BYTES: usize = 4096;
@@ -170,6 +179,12 @@ pub struct NotificationDispatcherConfig {
     pub max_retries: u32,
     /// Maximum number of concurrent outbound deliveries in flight.
     pub max_concurrency: usize,
+    /// Bounded queue capacity for each active notification channel worker.
+    pub channel_queue_capacity: usize,
+    /// Maximum number of concurrent outbound deliveries in flight for a single channel.
+    pub max_concurrency_per_channel: usize,
+    /// Duration an idle channel worker waits after draining its queue before exiting.
+    pub channel_idle_timeout: Duration,
     /// Per-attempt HTTP timeout cap (never exceeds [`NOTIFICATION_HTTP_TIMEOUT`] in production).
     pub request_timeout: Duration,
     /// Test-only escape hatch allowing `http://` URLs against ephemeral localhost mock servers.
@@ -197,6 +212,9 @@ impl NotificationDispatcherConfig {
             base_backoff: DEFAULT_NOTIFICATION_BASE_BACKOFF,
             max_retries: NOTIFICATION_MAX_RETRIES,
             max_concurrency: DEFAULT_NOTIFICATION_MAX_CONCURRENCY,
+            channel_queue_capacity: DEFAULT_NOTIFICATION_CHANNEL_QUEUE_CAPACITY,
+            max_concurrency_per_channel: DEFAULT_NOTIFICATION_MAX_CONCURRENCY_PER_CHANNEL,
+            channel_idle_timeout: DEFAULT_NOTIFICATION_CHANNEL_IDLE_TIMEOUT,
             request_timeout: NOTIFICATION_HTTP_TIMEOUT,
             allow_http_for_tests: false,
             allow_insecure_smtp_tls_for_tests: false,
@@ -1775,6 +1793,7 @@ pub async fn deliver_to_channel(
         None,
         max_attempts,
         None,
+        None,
     )
     .await
 }
@@ -1790,6 +1809,7 @@ async fn deliver_to_channel_inner(
     replayed_from_delivery_id: Option<Uuid>,
     max_attempts: u32,
     client_override: Option<&reqwest::Client>,
+    global_concurrency: Option<&Semaphore>,
 ) -> NotificationDelivery {
     let delivery_id = Uuid::new_v4();
     let (payload, request_payload_preview) =
@@ -1816,19 +1836,51 @@ async fn deliver_to_channel_inner(
             }
         }
 
+        // Acquire the global concurrency permit only around `send_single_attempt` so backoff
+        // sleeps never tie up global outbound slots needed by healthy channels.
+        let attempt_permit = if let Some(semaphore) = global_concurrency {
+            tokio::select! {
+                biased;
+                () = shutdown.cancelled() => {
+                    final_error = Some("delivery cancelled during server shutdown".to_owned());
+                    break;
+                }
+                acquired = semaphore.acquire() => {
+                    match acquired {
+                        Ok(permit) => Some(permit),
+                        Err(_) => {
+                            final_error = Some("delivery cancelled during server shutdown".to_owned());
+                            break;
+                        }
+                    }
+                }
+            }
+        } else {
+            None
+        };
+
         attempts = attempt_idx + 1;
-        match send_single_attempt(
-            store,
-            channel,
-            event,
-            &payload,
-            delivery_id,
-            is_test,
-            config,
-            client_override,
-        )
-        .await
-        {
+        let outcome = tokio::select! {
+            biased;
+            () = shutdown.cancelled() => {
+                drop(attempt_permit);
+                final_error = Some("delivery cancelled during server shutdown".to_owned());
+                break;
+            }
+            outcome = send_single_attempt(
+                store,
+                channel,
+                event,
+                &payload,
+                delivery_id,
+                is_test,
+                config,
+                client_override,
+            ) => outcome,
+        };
+        drop(attempt_permit);
+
+        match outcome {
             AttemptOutcome::Delivered {
                 http_status,
                 response_snippet,
@@ -1932,6 +1984,7 @@ pub async fn replay_notification_delivery(
         &noop_shutdown,
         Some(original.id),
         1,
+        None,
         None,
     )
     .await)
@@ -2562,31 +2615,323 @@ pub fn publish_delivery_recorded_event(
     });
 }
 
+struct QueuedChannelDelivery {
+    channel: NotificationChannel,
+    event: RealtimeEvent,
+}
+
+struct ChannelWorkerHandle {
+    generation: u64,
+    tx: mpsc::Sender<QueuedChannelDelivery>,
+    cancel: CancellationToken,
+    task: tokio::task::JoinHandle<()>,
+}
+
+#[derive(Clone)]
+struct ChannelWorkerContext {
+    store: Arc<dyn MetadataStore>,
+    events: EventHub,
+    global_semaphore: Arc<Semaphore>,
+    config: NotificationDispatcherConfig,
+    max_per_channel: usize,
+    idle_timeout: Duration,
+    exited_tx: mpsc::UnboundedSender<(Uuid, u64)>,
+}
+
+fn spawn_delivery_task(
+    in_flight: &mut tokio::task::JoinSet<()>,
+    item: QueuedChannelDelivery,
+    ctx: &ChannelWorkerContext,
+    cancel: &CancellationToken,
+) {
+    let store = Arc::clone(&ctx.store);
+    let events = ctx.events.clone();
+    let global_semaphore = Arc::clone(&ctx.global_semaphore);
+    let cancel = cancel.clone();
+    let config = ctx.config;
+    let max_attempts = config.max_retries.saturating_add(1);
+
+    in_flight.spawn(async move {
+        let delivery = deliver_to_channel_inner(
+            store.as_ref(),
+            &item.channel,
+            &item.event,
+            false,
+            config,
+            &cancel,
+            None,
+            max_attempts,
+            None,
+            Some(global_semaphore.as_ref()),
+        )
+        .await;
+        publish_delivery_recorded_event(
+            &events,
+            &delivery,
+            item.event.actor_id,
+            item.event.actor_username.clone(),
+            item.event.actor_role.clone(),
+        );
+        if delivery.status != NotificationDeliveryStatus::Delivered {
+            tracing::warn!(
+                channel_id = %item.channel.id,
+                delivery_id = %delivery.id,
+                status = ?delivery.status,
+                http_status = ?delivery.http_status,
+                attempts = delivery.attempts,
+                "outbound notification delivery did not succeed"
+            );
+        }
+    });
+}
+
+async fn run_channel_worker(
+    channel_id: Uuid,
+    generation: u64,
+    mut rx: mpsc::Receiver<QueuedChannelDelivery>,
+    ctx: ChannelWorkerContext,
+    cancel: CancellationToken,
+) {
+    let mut in_flight: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
+
+    loop {
+        if in_flight.len() >= ctx.max_per_channel {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => break,
+                Some(res) = in_flight.join_next() => {
+                    if let Err(err) = res {
+                        tracing::warn!(
+                            channel_id = %channel_id,
+                            error = %err,
+                            "notification delivery task failed"
+                        );
+                    }
+                }
+            }
+        } else if !in_flight.is_empty() {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => break,
+                Some(res) = in_flight.join_next() => {
+                    if let Err(err) = res {
+                        tracing::warn!(
+                            channel_id = %channel_id,
+                            error = %err,
+                            "notification delivery task failed"
+                        );
+                    }
+                }
+                maybe_item = rx.recv() => {
+                    match maybe_item {
+                        Some(item) => spawn_delivery_task(&mut in_flight, item, &ctx, &cancel),
+                        None => break,
+                    }
+                }
+            }
+        } else {
+            let idle_sleep = tokio::time::sleep(ctx.idle_timeout);
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => break,
+                maybe_item = rx.recv() => {
+                    match maybe_item {
+                        Some(item) => spawn_delivery_task(&mut in_flight, item, &ctx, &cancel),
+                        None => break,
+                    }
+                }
+                () = idle_sleep => {
+                    // Close the receiver before draining any item that raced with the timeout so
+                    // the dispatcher will respawn a fresh worker for subsequent events.
+                    rx.close();
+                    while let Some(item) = rx.recv().await {
+                        if in_flight.len() >= ctx.max_per_channel {
+                            tokio::select! {
+                                biased;
+                                () = cancel.cancelled() => break,
+                                Some(res) = in_flight.join_next() => {
+                                    if let Err(err) = res {
+                                        tracing::warn!(
+                                            channel_id = %channel_id,
+                                            error = %err,
+                                            "notification delivery task failed during idle drain"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        if cancel.is_cancelled() {
+                            break;
+                        }
+                        spawn_delivery_task(&mut in_flight, item, &ctx, &cancel);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    while let Some(res) = in_flight.join_next().await {
+        if let Err(err) = res {
+            tracing::warn!(
+                channel_id = %channel_id,
+                error = %err,
+                "notification delivery task failed during worker shutdown"
+            );
+        }
+    }
+
+    drop(rx);
+    let _ = ctx.exited_tx.send((channel_id, generation));
+}
+
+fn spawn_channel_worker(
+    channel_id: Uuid,
+    generation: u64,
+    queue_capacity: usize,
+    shutdown: &CancellationToken,
+    ctx: &ChannelWorkerContext,
+) -> ChannelWorkerHandle {
+    let (tx, rx) = mpsc::channel(queue_capacity);
+    let cancel = shutdown.child_token();
+    let task = tokio::spawn(run_channel_worker(
+        channel_id,
+        generation,
+        rx,
+        ctx.clone(),
+        cancel.clone(),
+    ));
+    ChannelWorkerHandle {
+        generation,
+        tx,
+        cancel,
+        task,
+    }
+}
+
+fn prune_workers_for_snapshot(
+    workers: &mut HashMap<Uuid, ChannelWorkerHandle>,
+    retired_workers: &mut Vec<tokio::task::JoinHandle<()>>,
+    snapshot: &crate::store::NotificationRoutingSnapshot,
+) {
+    let to_remove: Vec<Uuid> = workers
+        .iter()
+        .filter_map(|(&channel_id, handle)| {
+            if !snapshot.contains_channel(channel_id) || handle.tx.is_closed() {
+                Some(channel_id)
+            } else {
+                None
+            }
+        })
+        .collect();
+    for channel_id in to_remove {
+        if let Some(handle) = workers.remove(&channel_id) {
+            drop(handle.tx);
+            handle.cancel.cancel();
+            retired_workers.push(handle.task);
+        }
+    }
+    retired_workers.retain(|task| !task.is_finished());
+}
+
 /// Spawn the background Tokio notification dispatcher loop.
 ///
 /// Consumes every [`RealtimeEvent`] forwarded by [`crate::events::EventHub::publish`] (even when
 /// zero WebSocket browser clients are connected), fans out to matching enabled
-/// [`NotificationChannel`]s with bounded concurrency, publishes
+/// [`NotificationChannel`]s via isolated per-channel bounded queues and workers, enforces
+/// attempt-scoped global concurrency permits, publishes
 /// [`RealtimeEventKind::NotificationDeliveryRecorded`] after each delivery completes, and exits
 /// cleanly when `shutdown` cancels.
 pub fn spawn_notification_dispatcher(
     store: Arc<dyn MetadataStore>,
     events: EventHub,
-    mut rx: mpsc::Receiver<RealtimeEvent>,
+    rx: mpsc::Receiver<RealtimeEvent>,
     shutdown: CancellationToken,
     config: NotificationDispatcherConfig,
 ) -> tokio::task::JoinHandle<()> {
+    spawn_notification_dispatcher_inner(
+        store,
+        events,
+        rx,
+        shutdown,
+        config,
+        #[cfg(test)]
+        None,
+    )
+}
+
+fn spawn_notification_dispatcher_inner(
+    store: Arc<dyn MetadataStore>,
+    events: EventHub,
+    mut rx: mpsc::Receiver<RealtimeEvent>,
+    shutdown: CancellationToken,
+    config: NotificationDispatcherConfig,
+    #[cfg(test)] active_workers_gauge: Option<Arc<std::sync::atomic::AtomicUsize>>,
+) -> tokio::task::JoinHandle<()> {
     let max_concurrency = config.max_concurrency.max(1);
-    let semaphore = Arc::new(Semaphore::new(max_concurrency));
-    let routing = store.subscribe_notification_routing();
+    let max_per_channel = config
+        .max_concurrency_per_channel
+        .max(1)
+        .min(max_concurrency);
+    let queue_capacity = config.channel_queue_capacity.max(1);
+    let idle_timeout = config.channel_idle_timeout.max(Duration::from_millis(10));
+    let global_semaphore = Arc::new(Semaphore::new(max_concurrency));
+    let mut routing = store.subscribe_notification_routing();
+    let (exited_tx, mut exited_rx) = mpsc::unbounded_channel::<(Uuid, u64)>();
+
+    let worker_ctx = ChannelWorkerContext {
+        store: Arc::clone(&store),
+        events,
+        global_semaphore,
+        config,
+        max_per_channel,
+        idle_timeout,
+        exited_tx,
+    };
 
     tokio::spawn(async move {
+        let mut workers: HashMap<Uuid, ChannelWorkerHandle> = HashMap::new();
+        let mut retired_workers: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+        let mut next_generation: u64 = 1;
+        let mut routing_updates_open = true;
+
+        #[cfg(test)]
+        let update_gauge = |count: usize| {
+            if let Some(ref gauge) = active_workers_gauge {
+                gauge.store(count, std::sync::atomic::Ordering::SeqCst);
+            }
+        };
+
         loop {
             tokio::select! {
                 biased;
                 () = shutdown.cancelled() => {
                     tracing::info!("notification dispatcher stopping on shutdown");
                     break;
+                }
+                Some((channel_id, generation)) = exited_rx.recv() => {
+                    if workers
+                        .get(&channel_id)
+                        .is_some_and(|handle| handle.generation == generation)
+                        && let Some(handle) = workers.remove(&channel_id)
+                    {
+                        retired_workers.push(handle.task);
+                    }
+                    retired_workers.retain(|task| !task.is_finished());
+                    #[cfg(test)]
+                    update_gauge(workers.len());
+                }
+                routing_update = routing.changed(), if routing_updates_open => {
+                    match routing_update {
+                        Ok(snapshot) => {
+                            prune_workers_for_snapshot(&mut workers, &mut retired_workers, &snapshot);
+                            #[cfg(test)]
+                            update_gauge(workers.len());
+                        }
+                        Err(_) => {
+                            routing_updates_open = false;
+                        }
+                    }
                 }
                 maybe_event = rx.recv() => {
                     let Some(event) = maybe_event else {
@@ -2595,8 +2940,12 @@ pub fn spawn_notification_dispatcher(
                     };
 
                     let snapshot = routing.current_snapshot();
+                    prune_workers_for_snapshot(&mut workers, &mut retired_workers, &snapshot);
+
                     let candidates = snapshot.channels_for(event.kind);
                     if candidates.is_empty() {
+                        #[cfg(test)]
+                        update_gauge(workers.len());
                         continue;
                     }
 
@@ -2614,52 +2963,91 @@ pub fn spawn_notification_dispatcher(
                         {
                             continue;
                         }
-                        let permit = tokio::select! {
-                            biased;
-                            () = shutdown.cancelled() => break,
-                            acquired = Arc::clone(&semaphore).acquire_owned() => {
-                                match acquired {
-                                    Ok(p) => p,
-                                    Err(_) => break,
+
+                        if workers
+                            .get(&channel.id)
+                            .is_none_or(|handle| handle.tx.is_closed())
+                        {
+                            if let Some(old) = workers.remove(&channel.id) {
+                                retired_workers.push(old.task);
+                            }
+                            let generation = next_generation;
+                            next_generation = next_generation.saturating_add(1);
+                            let handle = spawn_channel_worker(
+                                channel.id,
+                                generation,
+                                queue_capacity,
+                                &shutdown,
+                                &worker_ctx,
+                            );
+                            workers.insert(channel.id, handle);
+                        }
+
+                        let item = QueuedChannelDelivery {
+                            channel: channel.clone(),
+                            event: event.clone(),
+                        };
+
+                        if let Some(handle) = workers.get(&channel.id) {
+                            match handle.tx.try_send(item) {
+                                Ok(()) => {}
+                                Err(mpsc::error::TrySendError::Full(_)) => {
+                                    tracing::warn!(
+                                        channel_id = %channel.id,
+                                        event_id = %event.id,
+                                        seq = event.seq,
+                                        kind = ?event.kind,
+                                        "per-channel notification queue is full; dropping outbound alert event for channel"
+                                    );
+                                }
+                                Err(mpsc::error::TrySendError::Closed(returned_item)) => {
+                                    if let Some(old) = workers.remove(&channel.id) {
+                                        retired_workers.push(old.task);
+                                    }
+                                    let generation = next_generation;
+                                    next_generation = next_generation.saturating_add(1);
+                                    let fresh = spawn_channel_worker(
+                                        channel.id,
+                                        generation,
+                                        queue_capacity,
+                                        &shutdown,
+                                        &worker_ctx,
+                                    );
+                                    if let Err(mpsc::error::TrySendError::Full(_)) =
+                                        fresh.tx.try_send(returned_item)
+                                    {
+                                        tracing::warn!(
+                                            channel_id = %channel.id,
+                                            event_id = %event.id,
+                                            seq = event.seq,
+                                            kind = ?event.kind,
+                                            "per-channel notification queue is full; dropping outbound alert event for channel"
+                                        );
+                                    }
+                                    workers.insert(channel.id, fresh);
                                 }
                             }
-                        };
-                        let store_clone = Arc::clone(&store);
-                        let events_clone = events.clone();
-                        let event_clone = event.clone();
-                        let shutdown_clone = shutdown.clone();
-                        let channel_clone = channel.clone();
-                        tokio::spawn(async move {
-                            let _permit = permit;
-                            let delivery = deliver_to_channel(
-                                store_clone.as_ref(),
-                                &channel_clone,
-                                &event_clone,
-                                false,
-                                config,
-                                &shutdown_clone,
-                            )
-                            .await;
-                            publish_delivery_recorded_event(
-                                &events_clone,
-                                &delivery,
-                                event_clone.actor_id,
-                                event_clone.actor_username.clone(),
-                                event_clone.actor_role.clone(),
-                            );
-                            if delivery.status != NotificationDeliveryStatus::Delivered {
-                                tracing::warn!(
-                                    channel_id = %channel_clone.id,
-                                    delivery_id = %delivery.id,
-                                    status = ?delivery.status,
-                                    http_status = ?delivery.http_status,
-                                    attempts = delivery.attempts,
-                                    "outbound notification delivery did not succeed"
-                                );
-                            }
-                        });
+                        }
                     }
+
+                    #[cfg(test)]
+                    update_gauge(workers.len());
                 }
+            }
+        }
+
+        // Drop all per-channel senders and wait for every worker (active and retired) to finish.
+        let mut active_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::with_capacity(workers.len());
+        for (_, handle) in workers.drain() {
+            drop(handle.tx);
+            active_tasks.push(handle.task);
+        }
+        #[cfg(test)]
+        update_gauge(0);
+
+        for task in active_tasks.into_iter().chain(retired_workers) {
+            if let Err(err) = task.await {
+                tracing::warn!(error = %err, "notification channel worker join failed");
             }
         }
     })
@@ -2742,6 +3130,9 @@ mod tests {
             base_backoff: Duration::from_millis(10),
             max_retries: NOTIFICATION_MAX_RETRIES,
             max_concurrency: 4,
+            channel_queue_capacity: DEFAULT_NOTIFICATION_CHANNEL_QUEUE_CAPACITY,
+            max_concurrency_per_channel: DEFAULT_NOTIFICATION_MAX_CONCURRENCY_PER_CHANNEL,
+            channel_idle_timeout: DEFAULT_NOTIFICATION_CHANNEL_IDLE_TIMEOUT,
             request_timeout: Duration::from_secs(2),
             allow_http_for_tests: true,
             allow_insecure_smtp_tls_for_tests: false,
@@ -4576,6 +4967,7 @@ mod tests {
             None,
             strict_cfg.max_retries + 1,
             Some(&blocked_client),
+            None,
         )
         .await;
         assert_eq!(blocked_delivery.status, NotificationDeliveryStatus::Blocked);
@@ -7017,5 +7409,827 @@ mod tests {
         }
 
         server_handle.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn dispatcher_isolates_healthy_channel_during_slow_channel_burst() {
+        use std::collections::HashMap as StdHashMap;
+        use std::sync::Mutex as SyncMutex;
+
+        use crate::events::NOTIFICATION_QUEUE_CAPACITY;
+
+        // Publish more events than both DEFAULT_NOTIFICATION_MAX_CONCURRENCY (8) and
+        // NOTIFICATION_QUEUE_CAPACITY (512).
+        const BURST_COUNT: usize = NOTIFICATION_QUEUE_CAPACITY + 88; // 600 events
+
+        let published_at: Arc<SyncMutex<StdHashMap<Uuid, Instant>>> =
+            Arc::new(SyncMutex::new(StdHashMap::new()));
+        let healthy_latencies: Arc<SyncMutex<Vec<Duration>>> =
+            Arc::new(SyncMutex::new(Vec::with_capacity(BURST_COUNT)));
+        let healthy_count = Arc::new(AtomicUsize::new(0));
+        let slow_requests = Arc::new(AtomicUsize::new(0));
+        let slow_release = Arc::new(tokio::sync::Notify::new());
+
+        // Fast healthy webhook endpoint: records delivery latency and responds 200 OK immediately.
+        let healthy_pub_map = Arc::clone(&published_at);
+        let healthy_lat_vec = Arc::clone(&healthy_latencies);
+        let healthy_cnt = Arc::clone(&healthy_count);
+        let healthy_router = Router::new().route(
+            "/healthy",
+            post(move |body: Bytes| {
+                let pub_map = Arc::clone(&healthy_pub_map);
+                let lat_vec = Arc::clone(&healthy_lat_vec);
+                let cnt = Arc::clone(&healthy_cnt);
+                async move {
+                    if let Ok(val) = serde_json::from_slice::<Value>(&body)
+                        && let Some(event_id_str) = val.get("event_id").and_then(Value::as_str)
+                        && let Ok(event_id) = Uuid::parse_str(event_id_str)
+                        && let Some(started) =
+                            pub_map.lock().expect("pub_map").get(&event_id).copied()
+                    {
+                        lat_vec.lock().expect("lat_vec").push(started.elapsed());
+                    }
+                    cnt.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::OK
+                }
+            }),
+        );
+        let healthy_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind healthy");
+        let healthy_addr = healthy_listener.local_addr().expect("healthy addr");
+        let healthy_server = tokio::spawn(async move {
+            let _ = axum::serve(healthy_listener, healthy_router).await;
+        });
+
+        // Slow/hanging webhook endpoint: holds connections open until client timeout (5s) or release.
+        let slow_cnt = Arc::clone(&slow_requests);
+        let slow_notify = Arc::clone(&slow_release);
+        let slow_router = Router::new().route(
+            "/slow",
+            post(move || {
+                let cnt = Arc::clone(&slow_cnt);
+                let notify = Arc::clone(&slow_notify);
+                async move {
+                    cnt.fetch_add(1, Ordering::SeqCst);
+                    notify.notified().await;
+                    StatusCode::SERVICE_UNAVAILABLE
+                }
+            }),
+        );
+        let slow_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind slow");
+        let slow_addr = slow_listener.local_addr().expect("slow addr");
+        let slow_server = tokio::spawn(async move {
+            let _ = axum::serve(slow_listener, slow_router).await;
+        });
+
+        let store = Arc::new(InMemoryStore::new());
+        // Register slow channel first (earlier created_at) so it is visited before the healthy
+        // channel in NotificationRoutingSnapshot's deterministic (created_at, id) order.
+        let mut slow_ch = test_channel(
+            NotificationChannelKind::GenericWebhook,
+            format!("http://{slow_addr}/slow"),
+            vec![RealtimeEventKind::RunFailed],
+            None,
+        );
+        slow_ch.name = "Degraded Webhook".to_owned();
+        store.insert_test_notification_channel(slow_ch.clone());
+
+        let mut healthy_ch = test_channel(
+            NotificationChannelKind::GenericWebhook,
+            format!("http://{healthy_addr}/healthy"),
+            vec![RealtimeEventKind::RunFailed],
+            None,
+        );
+        healthy_ch.name = "Healthy Webhook".to_owned();
+        store.insert_test_notification_channel(healthy_ch.clone());
+
+        let routing = store.subscribe_notification_routing();
+        let hub = EventHub::new().with_notification_filter(routing.filter());
+        let rx = hub.take_notification_receiver().expect("rx");
+        let shutdown = CancellationToken::new();
+
+        // Production timeout (5s), retries (3 -> 4 attempts), base backoff (250ms), and
+        // concurrency (8), with only loopback HTTP enabled for the local mock servers.
+        let mut cfg =
+            NotificationDispatcherConfig::production(ProbePolicy::allow_loopback_for_tests());
+        cfg.allow_http_for_tests = true;
+        let dispatcher = spawn_notification_dispatcher(
+            Arc::clone(&store) as Arc<dyn MetadataStore>,
+            hub.clone(),
+            rx,
+            shutdown.clone(),
+            cfg,
+        );
+
+        let burst_start = Instant::now();
+        for i in 0..BURST_COUNT {
+            let event = hub.publish(RealtimeEventDraft {
+                kind: RealtimeEventKind::RunFailed,
+                actor_id: None,
+                actor_username: "ops.user".to_owned(),
+                actor_role: "operator".to_owned(),
+                resource_kind: "run".to_owned(),
+                resource_id: format!("run-burst-{i}"),
+                parent_id: None,
+                route_context: None,
+                summary: format!("Burst alert #{i}"),
+                affected_user_ids: None,
+                severity: EventSeverity::Warning,
+            });
+            published_at
+                .lock()
+                .expect("pub_map")
+                .insert(event.id, Instant::now());
+            // Pace each 64-event micro-batch by 1ms so the dispatcher task is reliably scheduled
+            // to drain EventHub's 512-item channel even under heavy parallel CI load; a stalled
+            // dispatcher (blocked on 5s slow-channel retries) still overflows and drops alerts.
+            if i % 64 == 63 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+
+        // Wait up to 3 seconds for all healthy deliveries to complete.
+        let wait_deadline = Instant::now() + Duration::from_secs(3);
+        while healthy_count.load(Ordering::SeqCst) < BURST_COUNT && Instant::now() < wait_deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let burst_elapsed = burst_start.elapsed();
+
+        let delivered = healthy_count.load(Ordering::SeqCst);
+        let dropped = BURST_COUNT.saturating_sub(delivered);
+        let mut lats = healthy_latencies.lock().expect("lat_vec").clone();
+        lats.sort();
+        let p95_latency = if lats.is_empty() {
+            Duration::MAX
+        } else {
+            let idx = ((lats.len() - 1) * 95) / 100;
+            lats[idx]
+        };
+        let slow_seen = slow_requests.load(Ordering::SeqCst);
+
+        eprintln!(
+            "[burst-benchmark] burst={BURST_COUNT} healthy_delivered={delivered} healthy_dropped={dropped} healthy_p95_ms={:.2} total_elapsed_ms={:.2} slow_requests_started={slow_seen}",
+            p95_latency.as_secs_f64() * 1000.0,
+            burst_elapsed.as_secs_f64() * 1000.0,
+        );
+
+        // Shut down cleanly and verify prompt cancellation even while the slow channel is hanging.
+        let shutdown_start = Instant::now();
+        shutdown.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(2), dispatcher).await;
+        let shutdown_elapsed = shutdown_start.elapsed();
+        eprintln!(
+            "[burst-benchmark] shutdown_elapsed_ms={:.2}",
+            shutdown_elapsed.as_secs_f64() * 1000.0,
+        );
+
+        slow_release.notify_waiters();
+        healthy_server.abort();
+        slow_server.abort();
+
+        assert_eq!(
+            delivered, BURST_COUNT,
+            "healthy channel must receive 100% of burst events with 0 drops (got {delivered}/{BURST_COUNT})"
+        );
+        assert!(
+            p95_latency < Duration::from_secs(1),
+            "healthy channel p95 latency must stay sub-second (got {p95_latency:?})"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dispatcher_drops_only_full_channel_and_preserves_fifo_order() {
+        use std::sync::Mutex as SyncMutex;
+
+        const QUEUE_CAP: usize = 6;
+        const TOTAL_EVENTS: usize = 30;
+
+        let healthy_order: Arc<SyncMutex<Vec<String>>> = Arc::new(SyncMutex::new(Vec::new()));
+        let healthy_order_clone = Arc::clone(&healthy_order);
+        let healthy_router = Router::new().route(
+            "/healthy",
+            post(move |body: Bytes| {
+                let order = Arc::clone(&healthy_order_clone);
+                async move {
+                    if let Ok(val) = serde_json::from_slice::<Value>(&body)
+                        && let Some(rid) = val.get("resource_id").and_then(Value::as_str)
+                    {
+                        order.lock().expect("order").push(rid.to_owned());
+                    }
+                    StatusCode::OK
+                }
+            }),
+        );
+        let healthy_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let healthy_addr = healthy_listener.local_addr().expect("addr");
+        let healthy_server = tokio::spawn(async move {
+            let _ = axum::serve(healthy_listener, healthy_router).await;
+        });
+
+        let slow_seen = Arc::new(AtomicUsize::new(0));
+        let slow_in_flight = Arc::new(AtomicUsize::new(0));
+        let slow_max_in_flight = Arc::new(AtomicUsize::new(0));
+        let slow_release = Arc::new(tokio::sync::Notify::new());
+        let slow_first_entered = Arc::new(tokio::sync::Notify::new());
+
+        let s_seen = Arc::clone(&slow_seen);
+        let s_cur = Arc::clone(&slow_in_flight);
+        let s_max = Arc::clone(&slow_max_in_flight);
+        let s_rel = Arc::clone(&slow_release);
+        let s_entered = Arc::clone(&slow_first_entered);
+        let slow_router = Router::new().route(
+            "/slow",
+            post(move || {
+                let seen = Arc::clone(&s_seen);
+                let cur = Arc::clone(&s_cur);
+                let max = Arc::clone(&s_max);
+                let rel = Arc::clone(&s_rel);
+                let entered = Arc::clone(&s_entered);
+                async move {
+                    let count = seen.fetch_add(1, Ordering::SeqCst);
+                    let active = cur.fetch_add(1, Ordering::SeqCst) + 1;
+                    max.fetch_max(active, Ordering::SeqCst);
+                    if count == 0 {
+                        entered.notify_one();
+                        rel.notified().await;
+                    }
+                    cur.fetch_sub(1, Ordering::SeqCst);
+                    StatusCode::OK
+                }
+            }),
+        );
+        let slow_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let slow_addr = slow_listener.local_addr().expect("addr");
+        let slow_server = tokio::spawn(async move {
+            let _ = axum::serve(slow_listener, slow_router).await;
+        });
+
+        let store = Arc::new(InMemoryStore::new());
+        let mut slow_ch = test_channel(
+            NotificationChannelKind::GenericWebhook,
+            format!("http://{slow_addr}/slow"),
+            vec![RealtimeEventKind::RunFailed],
+            None,
+        );
+        slow_ch.name = "Slow Queue Channel".to_owned();
+        store.insert_test_notification_channel(slow_ch);
+
+        let mut healthy_ch = test_channel(
+            NotificationChannelKind::GenericWebhook,
+            format!("http://{healthy_addr}/healthy"),
+            vec![RealtimeEventKind::RunFailed],
+            None,
+        );
+        healthy_ch.name = "Healthy FIFO Channel".to_owned();
+        store.insert_test_notification_channel(healthy_ch);
+
+        let routing = store.subscribe_notification_routing();
+        let hub = EventHub::new().with_notification_filter(routing.filter());
+        let rx = hub.take_notification_receiver().expect("rx");
+        let shutdown = CancellationToken::new();
+
+        let mut cfg =
+            NotificationDispatcherConfig::production(ProbePolicy::allow_loopback_for_tests());
+        cfg.allow_http_for_tests = true;
+        cfg.max_retries = 0;
+        cfg.max_concurrency = 4;
+        cfg.max_concurrency_per_channel = 1;
+        cfg.channel_queue_capacity = QUEUE_CAP;
+
+        let dispatcher = spawn_notification_dispatcher(
+            Arc::clone(&store) as Arc<dyn MetadataStore>,
+            hub.clone(),
+            rx,
+            shutdown.clone(),
+            cfg,
+        );
+
+        // Publish first event and wait for slow channel to hold its single in-flight slot.
+        hub.publish(RealtimeEventDraft {
+            kind: RealtimeEventKind::RunFailed,
+            actor_id: None,
+            actor_username: "ops.user".to_owned(),
+            actor_role: "operator".to_owned(),
+            resource_kind: "run".to_owned(),
+            resource_id: "fifo-0".to_owned(),
+            parent_id: None,
+            route_context: None,
+            summary: "Event 0".to_owned(),
+            affected_user_ids: None,
+            severity: EventSeverity::Warning,
+        });
+        tokio::time::timeout(Duration::from_secs(2), slow_first_entered.notified())
+            .await
+            .expect("slow worker should start event 0");
+
+        // Publish remaining events while pacing slightly so the healthy channel drains without
+        // filling its own small queue, whereas the blocked slow channel overflows its 6-slot queue.
+        for i in 1..TOTAL_EVENTS {
+            hub.publish(RealtimeEventDraft {
+                kind: RealtimeEventKind::RunFailed,
+                actor_id: None,
+                actor_username: "ops.user".to_owned(),
+                actor_role: "operator".to_owned(),
+                resource_kind: "run".to_owned(),
+                resource_id: format!("fifo-{i}"),
+                parent_id: None,
+                route_context: None,
+                summary: format!("Event {i}"),
+                affected_user_ids: None,
+                severity: EventSeverity::Warning,
+            });
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // Wait for all healthy events to finish.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while healthy_order.lock().expect("order").len() < TOTAL_EVENTS && Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Release slow channel so any queued events (at most QUEUE_CAP) drain.
+        slow_release.notify_waiters();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(2), dispatcher)
+            .await
+            .expect("dispatcher exits cleanly")
+            .expect("join");
+
+        healthy_server.abort();
+        slow_server.abort();
+
+        let observed_order = healthy_order.lock().expect("order").clone();
+        let expected_order: Vec<String> = (0..TOTAL_EVENTS).map(|i| format!("fifo-{i}")).collect();
+        assert_eq!(
+            observed_order, expected_order,
+            "healthy channel must receive 100% of events in strict FIFO order with 0 drops"
+        );
+        assert_eq!(
+            slow_max_in_flight.load(Ordering::SeqCst),
+            1,
+            "slow channel must respect max_concurrency_per_channel = 1"
+        );
+        let slow_total = slow_seen.load(Ordering::SeqCst);
+        assert!(
+            slow_total <= 1 + QUEUE_CAP,
+            "slow channel must drop overflow beyond 1 in-flight + {QUEUE_CAP} queued (got {slow_total})"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn deliver_to_channel_retries_with_backoff_and_releases_global_permit_during_sleep() {
+        use std::sync::Mutex as SyncMutex;
+
+        let failing_timestamps: Arc<SyncMutex<Vec<Instant>>> = Arc::new(SyncMutex::new(Vec::new()));
+        let first_failure_done = Arc::new(tokio::sync::Notify::new());
+        let healthy_delivered = Arc::new(tokio::sync::Notify::new());
+        let healthy_delivered_at: Arc<SyncMutex<Option<Instant>>> = Arc::new(SyncMutex::new(None));
+
+        let ts_clone = Arc::clone(&failing_timestamps);
+        let first_done_clone = Arc::clone(&first_failure_done);
+        let failing_router = Router::new().route(
+            "/fail",
+            post(move || {
+                let ts = Arc::clone(&ts_clone);
+                let first_done = Arc::clone(&first_done_clone);
+                async move {
+                    let mut guard = ts.lock().expect("ts");
+                    guard.push(Instant::now());
+                    let count = guard.len();
+                    drop(guard);
+                    if count == 1 {
+                        first_done.notify_one();
+                    }
+                    StatusCode::SERVICE_UNAVAILABLE
+                }
+            }),
+        );
+        let failing_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let failing_addr = failing_listener.local_addr().expect("addr");
+        let failing_server = tokio::spawn(async move {
+            let _ = axum::serve(failing_listener, failing_router).await;
+        });
+
+        let h_done = Arc::clone(&healthy_delivered);
+        let h_at = Arc::clone(&healthy_delivered_at);
+        let healthy_router = Router::new().route(
+            "/ok",
+            post(move || {
+                let done = Arc::clone(&h_done);
+                let at = Arc::clone(&h_at);
+                async move {
+                    *at.lock().expect("at") = Some(Instant::now());
+                    done.notify_one();
+                    StatusCode::OK
+                }
+            }),
+        );
+        let healthy_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let healthy_addr = healthy_listener.local_addr().expect("addr");
+        let healthy_server = tokio::spawn(async move {
+            let _ = axum::serve(healthy_listener, healthy_router).await;
+        });
+
+        let store = Arc::new(InMemoryStore::new());
+        let mut failing_ch = test_channel(
+            NotificationChannelKind::GenericWebhook,
+            format!("http://{failing_addr}/fail"),
+            vec![RealtimeEventKind::RunFailed],
+            None,
+        );
+        failing_ch.name = "Always 503 Channel".to_owned();
+        store.insert_test_notification_channel(failing_ch.clone());
+
+        let mut healthy_ch = test_channel(
+            NotificationChannelKind::GenericWebhook,
+            format!("http://{healthy_addr}/ok"),
+            vec![RealtimeEventKind::RunCommitted],
+            None,
+        );
+        healthy_ch.name = "Healthy Second Channel".to_owned();
+        store.insert_test_notification_channel(healthy_ch.clone());
+
+        let routing = store.subscribe_notification_routing();
+        let hub = EventHub::new().with_notification_filter(routing.filter());
+        let mut ws_rx = hub.subscribe();
+        let rx = hub.take_notification_receiver().expect("rx");
+        let shutdown = CancellationToken::new();
+
+        // Single global permit (`max_concurrency = 1`) with production retry/backoff defaults
+        // (3 retries -> 4 attempts; 250ms, 500ms, 1000ms).
+        let mut cfg =
+            NotificationDispatcherConfig::production(ProbePolicy::allow_loopback_for_tests());
+        cfg.allow_http_for_tests = true;
+        cfg.max_concurrency = 1;
+        cfg.max_concurrency_per_channel = 1;
+
+        let dispatcher = spawn_notification_dispatcher(
+            Arc::clone(&store) as Arc<dyn MetadataStore>,
+            hub.clone(),
+            rx,
+            shutdown.clone(),
+            cfg,
+        );
+
+        let failing_event = hub.publish(RealtimeEventDraft {
+            kind: RealtimeEventKind::RunFailed,
+            actor_id: None,
+            actor_username: "ops.user".to_owned(),
+            actor_role: "operator".to_owned(),
+            resource_kind: "run".to_owned(),
+            resource_id: "run-retry-check".to_owned(),
+            parent_id: None,
+            route_context: None,
+            summary: "Retry semantics check".to_owned(),
+            affected_user_ids: None,
+            severity: EventSeverity::Warning,
+        });
+
+        // Wait until attempt 1 hits the failing server and enters its 250ms backoff sleep.
+        tokio::time::timeout(Duration::from_secs(2), first_failure_done.notified())
+            .await
+            .expect("attempt 1 should execute");
+
+        // Publish a healthy event while the failing channel is sleeping between retries.
+        // Because `max_concurrency == 1`, this can ONLY complete before attempt 4 finishes if the
+        // failing delivery released the single global permit before its backoff sleep.
+        let healthy_pub_time = Instant::now();
+        hub.publish(RealtimeEventDraft {
+            kind: RealtimeEventKind::RunCommitted,
+            actor_id: None,
+            actor_username: "ops.user".to_owned(),
+            actor_role: "operator".to_owned(),
+            resource_kind: "run".to_owned(),
+            resource_id: "run-healthy-during-backoff".to_owned(),
+            parent_id: None,
+            route_context: None,
+            summary: "Healthy alert during backoff".to_owned(),
+            affected_user_ids: None,
+            severity: EventSeverity::Success,
+        });
+
+        tokio::time::timeout(Duration::from_millis(500), healthy_delivered.notified())
+            .await
+            .expect("healthy channel must acquire the single global permit during failing channel's backoff sleep");
+        let healthy_time = healthy_delivered_at
+            .lock()
+            .expect("at")
+            .expect("recorded healthy time");
+        assert!(
+            healthy_time.duration_since(healthy_pub_time) < Duration::from_millis(500),
+            "healthy delivery must complete promptly while failing channel sleeps"
+        );
+
+        // Wait for the failing channel to complete all 4 attempts and record its delivery.
+        let mut failing_delivery = None;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let deliveries = store
+                .list_notification_deliveries(Some(failing_ch.id), Some(10))
+                .await
+                .expect("list deliveries");
+            if let Some(d) = deliveries
+                .into_iter()
+                .find(|d| d.event_id == failing_event.id)
+            {
+                failing_delivery = Some(d);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let recorded = failing_delivery.expect("final NotificationDelivery must be recorded");
+        assert_eq!(recorded.status, NotificationDeliveryStatus::Failed);
+        assert_eq!(recorded.attempts, NOTIFICATION_MAX_RETRIES + 1);
+        assert_eq!(recorded.http_status, Some(503));
+
+        // Verify exponential backoff delays (250ms, 500ms, 1000ms) across all 4 attempts.
+        let timestamps = failing_timestamps.lock().expect("ts").clone();
+        assert_eq!(
+            timestamps.len(),
+            4,
+            "must execute 1 initial + 3 retries = 4 attempts"
+        );
+        let gap1 = timestamps[1].duration_since(timestamps[0]);
+        let gap2 = timestamps[2].duration_since(timestamps[1]);
+        let gap3 = timestamps[3].duration_since(timestamps[2]);
+        assert!(
+            gap1 >= Duration::from_millis(200),
+            "retry 1 backoff should be ~250ms (got {gap1:?})"
+        );
+        assert!(
+            gap2 >= Duration::from_millis(450),
+            "retry 2 backoff should be ~500ms (got {gap2:?})"
+        );
+        assert!(
+            gap3 >= Duration::from_millis(900),
+            "retry 3 backoff should be ~1000ms (got {gap3:?})"
+        );
+        assert!(
+            healthy_time < timestamps[3],
+            "healthy delivery must have executed before the failing channel's final attempt"
+        );
+
+        // Verify NotificationDeliveryRecorded event was published for the failing delivery.
+        let mut saw_recorded_event = false;
+        while let Ok(msg) = ws_rx.try_recv() {
+            if msg.event.kind == RealtimeEventKind::NotificationDeliveryRecorded
+                && msg.event.resource_id == recorded.id.to_string()
+            {
+                saw_recorded_event = true;
+                break;
+            }
+        }
+        assert!(
+            saw_recorded_event,
+            "NotificationDeliveryRecorded event must be published for final delivery"
+        );
+
+        shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(2), dispatcher)
+            .await
+            .expect("dispatcher exits cleanly")
+            .expect("join");
+        failing_server.abort();
+        healthy_server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dispatcher_prunes_disabled_deleted_and_idle_workers_and_shuts_down_cleanly() {
+        let store = Arc::new(InMemoryStore::new());
+        let (admin, _, _) = create_admin_and_secret(&store).await;
+
+        let ok_count = Arc::new(AtomicUsize::new(0));
+        let ok_count_clone = Arc::clone(&ok_count);
+        let hang_entered = Arc::new(tokio::sync::Notify::new());
+        let hang_entered_clone = Arc::clone(&hang_entered);
+        let hang_release = Arc::new(tokio::sync::Notify::new());
+        let hang_release_clone = Arc::clone(&hang_release);
+
+        let router = Router::new()
+            .route(
+                "/ok",
+                post(move || {
+                    let cnt = Arc::clone(&ok_count_clone);
+                    async move {
+                        cnt.fetch_add(1, Ordering::SeqCst);
+                        StatusCode::OK
+                    }
+                }),
+            )
+            .route(
+                "/hang",
+                post(move || {
+                    let entered = Arc::clone(&hang_entered_clone);
+                    let release = Arc::clone(&hang_release_clone);
+                    async move {
+                        entered.notify_one();
+                        release.notified().await;
+                        StatusCode::SERVICE_UNAVAILABLE
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let active_workers = Arc::new(AtomicUsize::new(0));
+        let routing = store.subscribe_notification_routing();
+        let hub = EventHub::new().with_notification_filter(routing.filter());
+        let rx = hub.take_notification_receiver().expect("rx");
+        let shutdown = CancellationToken::new();
+
+        let mut cfg =
+            NotificationDispatcherConfig::production(ProbePolicy::allow_loopback_for_tests());
+        cfg.allow_http_for_tests = true;
+        cfg.channel_idle_timeout = Duration::from_millis(80);
+
+        let dispatcher = spawn_notification_dispatcher_inner(
+            Arc::clone(&store) as Arc<dyn MetadataStore>,
+            hub.clone(),
+            rx,
+            shutdown.clone(),
+            cfg,
+            Some(Arc::clone(&active_workers)),
+        );
+
+        let wait_for_workers = |target: usize| {
+            let gauge = Arc::clone(&active_workers);
+            async move {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while gauge.load(Ordering::SeqCst) != target && Instant::now() < deadline {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                assert_eq!(
+                    gauge.load(Ordering::SeqCst),
+                    target,
+                    "expected active worker count to reach {target}"
+                );
+            }
+        };
+
+        // 1. Disabling a channel while its worker is blocked on a hanging request evicts it cleanly.
+        let mut disable_ch = test_channel(
+            NotificationChannelKind::GenericWebhook,
+            format!("http://{addr}/hang"),
+            vec![RealtimeEventKind::RunFailed],
+            None,
+        );
+        disable_ch.name = "Disable Target".to_owned();
+        store.insert_test_notification_channel(disable_ch.clone());
+
+        hub.publish(RealtimeEventDraft {
+            kind: RealtimeEventKind::RunFailed,
+            actor_id: None,
+            actor_username: "ops.user".to_owned(),
+            actor_role: "operator".to_owned(),
+            resource_kind: "run".to_owned(),
+            resource_id: "disable-test".to_owned(),
+            parent_id: None,
+            route_context: None,
+            summary: "Trigger hang before disable".to_owned(),
+            affected_user_ids: None,
+            severity: EventSeverity::Warning,
+        });
+        tokio::time::timeout(Duration::from_secs(2), hang_entered.notified())
+            .await
+            .expect("disable target worker should enter request");
+        wait_for_workers(1).await;
+
+        store.set_test_notification_channel_enabled(disable_ch.id, false);
+        wait_for_workers(0).await;
+
+        // 2. Deleting a channel evicts its worker cleanly.
+        let mut delete_ch = test_channel(
+            NotificationChannelKind::GenericWebhook,
+            format!("http://{addr}/hang"),
+            vec![RealtimeEventKind::RunAborted],
+            None,
+        );
+        delete_ch.name = "Delete Target".to_owned();
+        store.insert_test_notification_channel(delete_ch.clone());
+
+        hub.publish(RealtimeEventDraft {
+            kind: RealtimeEventKind::RunAborted,
+            actor_id: None,
+            actor_username: "ops.user".to_owned(),
+            actor_role: "operator".to_owned(),
+            resource_kind: "run".to_owned(),
+            resource_id: "delete-test".to_owned(),
+            parent_id: None,
+            route_context: None,
+            summary: "Trigger hang before delete".to_owned(),
+            affected_user_ids: None,
+            severity: EventSeverity::Warning,
+        });
+        tokio::time::timeout(Duration::from_secs(2), hang_entered.notified())
+            .await
+            .expect("delete target worker should enter request");
+        wait_for_workers(1).await;
+
+        store
+            .delete_notification_channel(&admin, delete_ch.id)
+            .await
+            .expect("delete channel");
+        wait_for_workers(0).await;
+
+        // 3. Idle worker exits after draining its queue and respawns cleanly on a later event.
+        let mut idle_ch = test_channel(
+            NotificationChannelKind::GenericWebhook,
+            format!("http://{addr}/ok"),
+            vec![RealtimeEventKind::RunCommitted],
+            None,
+        );
+        idle_ch.name = "Idle Target".to_owned();
+        store.insert_test_notification_channel(idle_ch.clone());
+
+        hub.publish(RealtimeEventDraft {
+            kind: RealtimeEventKind::RunCommitted,
+            actor_id: None,
+            actor_username: "ops.user".to_owned(),
+            actor_role: "operator".to_owned(),
+            resource_kind: "run".to_owned(),
+            resource_id: "idle-1".to_owned(),
+            parent_id: None,
+            route_context: None,
+            summary: "First idle test event".to_owned(),
+            affected_user_ids: None,
+            severity: EventSeverity::Success,
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while ok_count.load(Ordering::SeqCst) < 1 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(ok_count.load(Ordering::SeqCst), 1);
+        // After channel_idle_timeout (80ms), the idle worker exits and is evicted.
+        wait_for_workers(0).await;
+
+        // Publishing another event respawns a fresh worker and delivers it.
+        hub.publish(RealtimeEventDraft {
+            kind: RealtimeEventKind::RunCommitted,
+            actor_id: None,
+            actor_username: "ops.user".to_owned(),
+            actor_role: "operator".to_owned(),
+            resource_kind: "run".to_owned(),
+            resource_id: "idle-2".to_owned(),
+            parent_id: None,
+            route_context: None,
+            summary: "Second idle test event".to_owned(),
+            affected_user_ids: None,
+            severity: EventSeverity::Success,
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while ok_count.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(ok_count.load(Ordering::SeqCst), 2);
+
+        // 4. Canceling CancellationToken terminates dispatcher and hanging workers promptly.
+        let mut shutdown_ch = test_channel(
+            NotificationChannelKind::GenericWebhook,
+            format!("http://{addr}/hang"),
+            vec![RealtimeEventKind::SchemaDriftDetected],
+            None,
+        );
+        shutdown_ch.name = "Shutdown Target".to_owned();
+        store.insert_test_notification_channel(shutdown_ch);
+
+        hub.publish(RealtimeEventDraft {
+            kind: RealtimeEventKind::SchemaDriftDetected,
+            actor_id: None,
+            actor_username: "ops.user".to_owned(),
+            actor_role: "operator".to_owned(),
+            resource_kind: "snapshot".to_owned(),
+            resource_id: "shutdown-test".to_owned(),
+            parent_id: None,
+            route_context: None,
+            summary: "Trigger hang before shutdown".to_owned(),
+            affected_user_ids: None,
+            severity: EventSeverity::Warning,
+        });
+        tokio::time::timeout(Duration::from_secs(2), hang_entered.notified())
+            .await
+            .expect("shutdown target worker should enter request");
+
+        let cancel_start = Instant::now();
+        shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(1), dispatcher)
+            .await
+            .expect("dispatcher and all channel workers must terminate promptly on shutdown")
+            .expect("join");
+        assert!(
+            cancel_start.elapsed() < Duration::from_secs(1),
+            "shutdown must interrupt hanging requests without waiting for 5s HTTP timeout"
+        );
+        assert_eq!(active_workers.load(Ordering::SeqCst), 0);
+
+        hang_release.notify_waiters();
+        server.abort();
     }
 }

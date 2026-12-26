@@ -15,11 +15,12 @@ import { AlertCircle, ListFilter, RefreshCw, Search, X } from 'lucide-react';
 import type { CatalogTable } from '../api/types';
 import { CountBadge } from '../components/CountBadge';
 import { Checkbox, OutlinedButton, TextInput } from '../components/FormControls';
-import { LoadingStatus } from '../components/LiveStatusRegion';
 import type { CatalogEmptyContext } from '../components/SchemaChangesPanel';
 import { ScrollableRegion } from '../components/ScrollableRegion';
+import { SkeletonTableRows } from '../components/Skeleton';
 import type { SnapshotSelection } from '../components/SnapshotPicker';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
+import { trapTabFocus } from '../lib/focusTrap';
 import { formatNumber } from '../lib/format';
 import { useDebouncedValue } from '../lib/useDebouncedValue';
 import { useDismissFocusRestore, useListRemovalFocus } from '../lib/useDismissFocusRestore';
@@ -49,35 +50,6 @@ import {
 
 const FILTERS_POPOVER_VIEWPORT_MARGIN = 8;
 const FILTERS_POPOVER_GAP = 8;
-
-const FOCUSABLE_SELECTOR =
-  'a[href], area[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), iframe, [contenteditable]:not([contenteditable="false"]), [tabindex]:not([tabindex="-1"])';
-
-function isElementFocusable(el: HTMLElement, boundary: HTMLElement): boolean {
-  if (el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true') {
-    return false;
-  }
-  if (el.hidden || el.closest('[hidden], [inert]')) {
-    return false;
-  }
-
-  let current: HTMLElement | null = el;
-  while (current && current !== boundary) {
-    const style = window.getComputedStyle(current);
-    if (style.display === 'none' || style.visibility === 'hidden') {
-      return false;
-    }
-    current = current.parentElement;
-  }
-
-  return true;
-}
-
-function getFocusableElements(container: HTMLElement): HTMLElement[] {
-  return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter((el) =>
-    isElementFocusable(el, container),
-  );
-}
 
 /** Track width of the sticky `name` column (`210px` in `grid-cols-[56px_210px_...]`). */
 const STICKY_NAME_COLUMN_WIDTH_PX = 210;
@@ -194,13 +166,8 @@ function CatalogVirtualizedGrid({
         {isLoading ? (
           <div role="rowgroup">
             <div role="row" aria-rowindex={2}>
-              <div
-                role="cell"
-                aria-colindex={1}
-                aria-colspan={columnCount}
-                className="px-5 py-8 text-sm text-slate-500"
-              >
-                <LoadingStatus>Loading columns…</LoadingStatus>
+              <div role="cell" aria-colindex={1} aria-colspan={columnCount} className="px-4 py-2">
+                <SkeletonTableRows rows={8} columns={columnCount} label="Loading columns…" />
               </div>
             </div>
           </div>
@@ -247,10 +214,12 @@ function CatalogVirtualizedGrid({
                 role="cell"
                 aria-colindex={1}
                 aria-colspan={columnCount}
-                className="px-5 py-8 text-sm text-slate-500"
+                className={
+                  emptyContext.kind === 'loading' ? 'px-4 py-2' : 'px-5 py-8 text-sm text-slate-500'
+                }
               >
                 {emptyContext.kind === 'loading' ? (
-                  <LoadingStatus>Loading columns…</LoadingStatus>
+                  <SkeletonTableRows rows={8} columns={columnCount} label="Loading columns…" />
                 ) : emptyContext.kind === 'error' ? (
                   'Catalog data is unavailable right now. Use Retry above to reload connections or snapshots.'
                 ) : emptyContext.kind === 'no-connections' ? (
@@ -651,55 +620,7 @@ export function CatalogColumnPanel({
       if (event.key === 'Tab') {
         const popoverEl = filtersPopoverRef.current;
         if (!popoverEl) return;
-
-        const focusable = getFocusableElements(popoverEl);
-        if (focusable.length === 0) {
-          event.preventDefault();
-          popoverEl.focus();
-          return;
-        }
-
-        const first = focusable[0]!;
-        const last = focusable[focusable.length - 1]!;
-        const active = document.activeElement;
-        const activeIndex = active instanceof HTMLElement ? focusable.indexOf(active) : -1;
-
-        if (
-          activeIndex === -1 &&
-          active instanceof HTMLElement &&
-          active !== popoverEl &&
-          popoverEl.contains(active)
-        ) {
-          event.preventDefault();
-          if (event.shiftKey) {
-            let prevTarget: HTMLElement | undefined;
-            for (let i = focusable.length - 1; i >= 0; i -= 1) {
-              if (
-                active.compareDocumentPosition(focusable[i]!) & Node.DOCUMENT_POSITION_PRECEDING
-              ) {
-                prevTarget = focusable[i];
-                break;
-              }
-            }
-            (prevTarget ?? last).focus();
-          } else {
-            const nextTarget = focusable.find((el) =>
-              Boolean(active.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING),
-            );
-            (nextTarget ?? first).focus();
-          }
-          return;
-        }
-
-        if (event.shiftKey) {
-          if (activeIndex <= 0) {
-            event.preventDefault();
-            last.focus();
-          }
-        } else if (activeIndex === -1 || activeIndex === focusable.length - 1) {
-          event.preventDefault();
-          first.focus();
-        }
+        trapTabFocus(event, popoverEl);
       }
     };
 

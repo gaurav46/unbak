@@ -119,21 +119,82 @@ pub enum ColumnstoreDictionary {
     Int64(Vec<i64>),
     /// 64-bit floating-point dictionary (`float` / `real`).
     Float64(Vec<f64>),
-    /// UTF-8 string dictionary (`varchar` / `nvarchar` / `char` / `nchar`).
-    Utf8(Vec<String>),
-    /// Raw binary dictionary (`varbinary` / `binary`).
-    Binary(Vec<Vec<u8>>),
+    /// UTF-8 string dictionary (`varchar` / `nvarchar` / `char` / `nchar`) stored in a single
+    /// contiguous buffer with `u32` byte offsets (`offsets.len() == entry_count + 1`).
+    Utf8 {
+        /// Concatenated UTF-8 bytes of all dictionary entries.
+        data: String,
+        /// Byte offset boundaries (`offsets[i]..offsets[i + 1]` is entry `i`).
+        offsets: Vec<u32>,
+    },
+    /// Raw binary dictionary (`varbinary` / `binary`) stored in a single contiguous buffer with
+    /// `u32` byte offsets (`offsets.len() == entry_count + 1`).
+    Binary {
+        /// Concatenated raw bytes of all dictionary entries.
+        data: Vec<u8>,
+        /// Byte offset boundaries (`offsets[i]..offsets[i + 1]` is entry `i`).
+        offsets: Vec<u32>,
+    },
 }
 
 impl ColumnstoreDictionary {
+    /// Build a flat UTF-8 dictionary from an iterator of string slices.
+    ///
+    /// # Errors
+    /// Returns [`BakError::Overflow`] if the total byte length exceeds `u32::MAX`.
+    pub fn from_utf8<I, S>(entries: I) -> BakResult<Self>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let iter = entries.into_iter();
+        let (lower, _) = iter.size_hint();
+        let mut data = String::new();
+        let mut offsets = Vec::with_capacity(lower.saturating_add(1));
+        offsets.push(0);
+        for entry in iter {
+            data.push_str(entry.as_ref());
+            let end = u32::try_from(data.len()).map_err(|_| BakError::Overflow {
+                context: "columnstore_utf8_dict_offset",
+            })?;
+            offsets.push(end);
+        }
+        Ok(Self::Utf8 { data, offsets })
+    }
+
+    /// Build a flat binary dictionary from an iterator of byte slices.
+    ///
+    /// # Errors
+    /// Returns [`BakError::Overflow`] if the total byte length exceeds `u32::MAX`.
+    pub fn from_binary<I, B>(entries: I) -> BakResult<Self>
+    where
+        I: IntoIterator<Item = B>,
+        B: AsRef<[u8]>,
+    {
+        let iter = entries.into_iter();
+        let (lower, _) = iter.size_hint();
+        let mut data = Vec::new();
+        let mut offsets = Vec::with_capacity(lower.saturating_add(1));
+        offsets.push(0);
+        for entry in iter {
+            data.extend_from_slice(entry.as_ref());
+            let end = u32::try_from(data.len()).map_err(|_| BakError::Overflow {
+                context: "columnstore_binary_dict_offset",
+            })?;
+            offsets.push(end);
+        }
+        Ok(Self::Binary { data, offsets })
+    }
+
     /// Number of entries in this dictionary.
     #[must_use]
     pub fn len(&self) -> usize {
         match self {
             Self::Int64(v) => v.len(),
             Self::Float64(v) => v.len(),
-            Self::Utf8(v) => v.len(),
-            Self::Binary(v) => v.len(),
+            Self::Utf8 { offsets, .. } | Self::Binary { offsets, .. } => {
+                offsets.len().saturating_sub(1)
+            }
         }
     }
 
@@ -141,6 +202,34 @@ impl ColumnstoreDictionary {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// Look up UTF-8 entry `idx` from a [`Self::Utf8`] dictionary.
+    ///
+    /// # Errors
+    /// Returns [`BakError::InvalidColumnstore`] if this dictionary is not `Utf8`, `idx` is out of
+    /// bounds, or offset boundaries are invalid.
+    pub fn get_utf8(&self, idx: usize) -> BakResult<&str> {
+        let Self::Utf8 { data, offsets } = self else {
+            return Err(BakError::InvalidColumnstore {
+                detail: "columnstore dictionary kind does not match projected LogicalType",
+            });
+        };
+        lookup_flat_utf8(data, offsets, idx)
+    }
+
+    /// Look up binary entry `idx` from a [`Self::Binary`] dictionary.
+    ///
+    /// # Errors
+    /// Returns [`BakError::InvalidColumnstore`] if this dictionary is not `Binary`, `idx` is out
+    /// of bounds, or offset boundaries are invalid.
+    pub fn get_binary(&self, idx: usize) -> BakResult<&[u8]> {
+        let Self::Binary { data, offsets } = self else {
+            return Err(BakError::InvalidColumnstore {
+                detail: "columnstore dictionary kind does not match projected LogicalType",
+            });
+        };
+        lookup_flat_binary(data, offsets, idx)
     }
 
     /// Parse a binary [`ColumnstoreDictionary`] payload while reserving memory from `budget`.
@@ -191,26 +280,28 @@ impl ColumnstoreDictionary {
                 detail: "dictionary body missing",
             })?;
 
-        let per_entry_overhead = match value_kind {
-            1 | 2 => 8usize,
-            3 => std::mem::size_of::<String>(),
-            4 => std::mem::size_of::<Vec<u8>>(),
+        let overhead_bytes = match value_kind {
+            1 | 2 => entry_count.checked_mul(8).ok_or(BakError::Overflow {
+                context: "columnstore_dict_reserve",
+            })?,
+            3 | 4 => entry_count
+                .checked_add(1)
+                .and_then(|n| n.checked_mul(std::mem::size_of::<u32>()))
+                .ok_or(BakError::Overflow {
+                    context: "columnstore_dict_reserve",
+                })?,
             _ => {
                 return Err(BakError::InvalidColumnstore {
                     detail: "unrecognized columnstore dictionary value_kind",
                 });
             }
         };
-        let reserve_bytes =
-            body.len()
-                .checked_add(entry_count.checked_mul(per_entry_overhead).ok_or(
-                    BakError::Overflow {
-                        context: "columnstore_dict_reserve",
-                    },
-                )?)
-                .ok_or(BakError::Overflow {
-                    context: "columnstore_dict_reserve_total",
-                })?;
+        let reserve_bytes = body
+            .len()
+            .checked_add(overhead_bytes)
+            .ok_or(BakError::Overflow {
+                context: "columnstore_dict_reserve_total",
+            })?;
         let permit = budget
             .try_acquire(reserve_bytes)?
             .ok_or(CoreError::BudgetExceeded {
@@ -246,8 +337,11 @@ impl ColumnstoreDictionary {
                 Self::Float64(vals)
             }
             3 => {
+                let data_cap = body.len().saturating_sub(entry_count.saturating_mul(4));
+                let mut data = String::with_capacity(data_cap);
+                let mut offsets = Vec::with_capacity(entry_count + 1);
+                offsets.push(0);
                 let mut off = 0usize;
-                let mut strings = Vec::with_capacity(entry_count);
                 for _ in 0..entry_count {
                     let (val_bytes, next_off) = read_var_dict_entry(body, off)?;
                     let s = std::str::from_utf8(val_bytes).map_err(|_| {
@@ -255,20 +349,31 @@ impl ColumnstoreDictionary {
                             detail: "UTF-8 dictionary entry contains invalid UTF-8",
                         }
                     })?;
-                    strings.push(s.to_owned());
+                    data.push_str(s);
+                    let end = u32::try_from(data.len()).map_err(|_| BakError::Overflow {
+                        context: "columnstore_utf8_dict_offset",
+                    })?;
+                    offsets.push(end);
                     off = next_off;
                 }
-                Self::Utf8(strings)
+                Self::Utf8 { data, offsets }
             }
             4 => {
+                let data_cap = body.len().saturating_sub(entry_count.saturating_mul(4));
+                let mut data = Vec::with_capacity(data_cap);
+                let mut offsets = Vec::with_capacity(entry_count + 1);
+                offsets.push(0);
                 let mut off = 0usize;
-                let mut bins = Vec::with_capacity(entry_count);
                 for _ in 0..entry_count {
                     let (val_bytes, next_off) = read_var_dict_entry(body, off)?;
-                    bins.push(val_bytes.to_vec());
+                    data.extend_from_slice(val_bytes);
+                    let end = u32::try_from(data.len()).map_err(|_| BakError::Overflow {
+                        context: "columnstore_binary_dict_offset",
+                    })?;
+                    offsets.push(end);
                     off = next_off;
                 }
-                Self::Binary(bins)
+                Self::Binary { data, offsets }
             }
             _ => {
                 return Err(BakError::InvalidColumnstore {
@@ -289,8 +394,8 @@ impl ColumnstoreDictionary {
         let value_kind: u8 = match self {
             Self::Int64(_) => 1,
             Self::Float64(_) => 2,
-            Self::Utf8(_) => 3,
-            Self::Binary(_) => 4,
+            Self::Utf8 { .. } => 3,
+            Self::Binary { .. } => 4,
         };
         let entry_count = u32::try_from(self.len()).map_err(|_| BakError::Overflow {
             context: "encode_dict_count",
@@ -313,8 +418,9 @@ impl ColumnstoreDictionary {
                     out.extend_from_slice(&v.to_le_bytes());
                 }
             }
-            Self::Utf8(vals) => {
-                for s in vals {
+            Self::Utf8 { data, offsets } => {
+                for i in 0..self.len() {
+                    let s = lookup_flat_utf8(data, offsets, i)?;
                     let len = u32::try_from(s.len()).map_err(|_| BakError::Overflow {
                         context: "encode_dict_str_len",
                     })?;
@@ -322,8 +428,9 @@ impl ColumnstoreDictionary {
                     out.extend_from_slice(s.as_bytes());
                 }
             }
-            Self::Binary(vals) => {
-                for b in vals {
+            Self::Binary { data, offsets } => {
+                for i in 0..self.len() {
+                    let b = lookup_flat_binary(data, offsets, i)?;
                     let len = u32::try_from(b.len()).map_err(|_| BakError::Overflow {
                         context: "encode_dict_bin_len",
                     })?;
@@ -578,6 +685,7 @@ impl<'a> ColumnstoreSegment<'a> {
                 dictionary,
                 max_var_len: compute_dict_max_var_len(logical_type, dictionary),
                 rle_cursor: None,
+                codes_scratch: None,
             },
         )
     }
@@ -606,19 +714,22 @@ impl<'a> ColumnstoreSegment<'a> {
         }
 
         // Unpack ONLY the codes for `[start_row..end_row)` into a bounded buffer accounted in ByteBudget.
-        let code_bytes = slice_rows.checked_mul(8).ok_or(BakError::Overflow {
-            context: "columnstore_codes_bytes",
-        })?;
         let est_array_bytes = estimate_arrow_slice_bytes_with_max_var_len(
             logical_type,
             slice_rows,
             options.max_var_len,
         )?;
-        let reserve_total = code_bytes
-            .checked_add(est_array_bytes)
-            .ok_or(BakError::Overflow {
+        let (code_bytes, reserve_total) = if options.codes_scratch.is_some() {
+            (0usize, est_array_bytes)
+        } else {
+            let cb = slice_rows.checked_mul(8).ok_or(BakError::Overflow {
+                context: "columnstore_codes_bytes",
+            })?;
+            let total = cb.checked_add(est_array_bytes).ok_or(BakError::Overflow {
                 context: "columnstore_reserve_total",
             })?;
+            (cb, total)
+        };
         let mut permit = budget
             .try_acquire(reserve_total)?
             .ok_or(CoreError::BudgetExceeded {
@@ -626,11 +737,17 @@ impl<'a> ColumnstoreSegment<'a> {
                 capacity: budget.capacity(),
             })?;
 
-        let mut codes = Vec::with_capacity(slice_rows);
+        let mut owned_codes: Option<Vec<u64>> = None;
+        let codes: &mut Vec<u64> = if let Some(scratch) = options.codes_scratch {
+            scratch.clear();
+            scratch
+        } else {
+            owned_codes.insert(Vec::with_capacity(slice_rows))
+        };
         match self.header.encoding {
             ColumnstoreEncoding::ValueBitPacked { bit_width, .. }
             | ColumnstoreEncoding::DictionaryBitPacked { bit_width } => {
-                unpack_bitpacked_slice(self.payload, bit_width, start_row, slice_rows, &mut codes)?;
+                unpack_bitpacked_slice(self.payload, bit_width, start_row, slice_rows, codes)?;
             }
             ColumnstoreEncoding::ValueRle { .. } | ColumnstoreEncoding::DictionaryRle => {
                 if let Some(cursor) = options.rle_cursor {
@@ -639,10 +756,10 @@ impl<'a> ColumnstoreSegment<'a> {
                         cursor,
                         start_row,
                         slice_rows,
-                        &mut codes,
+                        codes,
                     )?;
                 } else {
-                    unpack_rle_slice(self.payload, total_rows, start_row, slice_rows, &mut codes)?;
+                    unpack_rle_slice(self.payload, total_rows, start_row, slice_rows, codes)?;
                 }
             }
         }
@@ -650,19 +767,19 @@ impl<'a> ColumnstoreSegment<'a> {
         let array: ArrayRef = match self.header.encoding {
             ColumnstoreEncoding::ValueBitPacked { base_value, .. }
             | ColumnstoreEncoding::ValueRle { base_value } => {
-                build_value_arrow_array(logical_type, self, start_row, &codes, base_value)?
+                build_value_arrow_array(logical_type, self, start_row, codes, base_value)?
             }
             ColumnstoreEncoding::DictionaryBitPacked { .. }
             | ColumnstoreEncoding::DictionaryRle => {
                 let dict = options.dictionary.ok_or(BakError::InvalidColumnstore {
                     detail: "dictionary-encoded segment requires a ColumnstoreDictionary",
                 })?;
-                build_dict_arrow_array(logical_type, self, start_row, &codes, dict)?
+                build_dict_arrow_array(logical_type, self, start_row, codes, dict)?
             }
         };
 
-        // Release temporary `codes` scratch reservation; retain permit for the returned Arrow array.
-        drop(codes);
+        // Release standalone `codes` scratch reservation (if owned); retain permit for the returned Arrow array.
+        drop(owned_codes);
         if code_bytes > 0 {
             permit.release(code_bytes)?;
         }
@@ -700,6 +817,47 @@ struct SliceDecodeOptions<'a> {
     dictionary: Option<&'a ColumnstoreDictionary>,
     max_var_len: Option<usize>,
     rle_cursor: Option<&'a mut RleSliceCursor>,
+    codes_scratch: Option<&'a mut Vec<u64>>,
+}
+
+fn flat_entry_bounds(offsets: &[u32], idx: usize) -> BakResult<(usize, usize)> {
+    let next_idx = idx.checked_add(1).ok_or(BakError::InvalidColumnstore {
+        detail: "dictionary index out of bounds",
+    })?;
+    let (&start, &end) =
+        offsets
+            .get(idx)
+            .zip(offsets.get(next_idx))
+            .ok_or(BakError::InvalidColumnstore {
+                detail: "dictionary index out of bounds",
+            })?;
+    let start = usize::try_from(start).map_err(|_| BakError::Overflow {
+        context: "columnstore_dict_offset_start",
+    })?;
+    let end = usize::try_from(end).map_err(|_| BakError::Overflow {
+        context: "columnstore_dict_offset_end",
+    })?;
+    Ok((start, end))
+}
+
+fn lookup_flat_utf8<'a>(data: &'a str, offsets: &[u32], idx: usize) -> BakResult<&'a str> {
+    let (start, end) = flat_entry_bounds(offsets, idx)?;
+    data.get(start..end).ok_or(BakError::InvalidColumnstore {
+        detail: "UTF-8 dictionary offset out of bounds",
+    })
+}
+
+fn lookup_flat_binary<'a>(data: &'a [u8], offsets: &[u32], idx: usize) -> BakResult<&'a [u8]> {
+    let (start, end) = flat_entry_bounds(offsets, idx)?;
+    data.get(start..end).ok_or(BakError::InvalidColumnstore {
+        detail: "binary dictionary offset out of bounds",
+    })
+}
+
+fn dict_code_to_index(code: u64) -> BakResult<usize> {
+    usize::try_from(code).map_err(|_| BakError::InvalidColumnstore {
+        detail: "dictionary index exceeds usize",
+    })
 }
 
 fn read_var_dict_entry(body: &[u8], off: usize) -> BakResult<(&[u8], usize)> {
@@ -729,13 +887,14 @@ fn compute_dict_max_var_len(
     dictionary: Option<&ColumnstoreDictionary>,
 ) -> Option<usize> {
     match (logical_type, dictionary) {
-        (LogicalType::Utf8, Some(ColumnstoreDictionary::Utf8(entries))) if !entries.is_empty() => {
-            entries.iter().map(String::len).max()
-        }
-        (LogicalType::Binary, Some(ColumnstoreDictionary::Binary(entries)))
-            if !entries.is_empty() =>
+        (LogicalType::Utf8, Some(ColumnstoreDictionary::Utf8 { offsets, .. }))
+        | (LogicalType::Binary, Some(ColumnstoreDictionary::Binary { offsets, .. }))
+            if offsets.len() > 1 =>
         {
-            entries.iter().map(Vec::len).max()
+            offsets
+                .windows(2)
+                .map(|w| usize::try_from(w[1].saturating_sub(w[0])).unwrap_or(usize::MAX))
+                .max()
         }
         _ => None,
     }
@@ -1249,22 +1408,16 @@ fn build_value_arrow_array(
     }
 }
 
-fn sum_dict_var_bytes<T>(
-    seg: &ColumnstoreSegment<'_>,
-    start_row: usize,
-    codes: &[u64],
-    entries: &[T],
-    entry_len: fn(&T) -> usize,
-    overflow_context: &'static str,
-) -> BakResult<usize> {
-    let mut total_bytes = 0usize;
-    for_each_dict_row(seg, start_row, codes, entries, |entry| {
-        if let Some(v) = entry {
-            check_arrow_byte_offset(&mut total_bytes, entry_len(v), overflow_context)?;
-        }
-        Ok(())
-    })?;
-    Ok(total_bytes)
+fn estimate_var_builder_capacity(
+    row_count: usize,
+    dict_data_len: usize,
+    entry_count: usize,
+) -> usize {
+    if row_count == 0 || entry_count == 0 {
+        return 0;
+    }
+    let avg_len = dict_data_len.div_ceil(entry_count);
+    row_count.saturating_mul(avg_len).min(MAX_ARROW_BYTE_OFFSET)
 }
 
 fn build_dict_arrow_array(
@@ -1303,36 +1456,44 @@ fn build_dict_arrow_array(
             })?;
             Ok(Arc::new(b.finish()))
         }
-        (LogicalType::Utf8, ColumnstoreDictionary::Utf8(entries)) => {
-            let total_bytes = sum_dict_var_bytes(
-                seg,
-                start_row,
-                codes,
-                entries,
-                String::len,
-                "columnstore_utf8_offset_bytes",
-            )?;
-            let mut b = StringBuilder::with_capacity(codes.len(), total_bytes);
-            for_each_dict_row(seg, start_row, codes, entries, |entry| {
-                b.append_option(entry);
-                Ok(())
-            })?;
+        (LogicalType::Utf8, ColumnstoreDictionary::Utf8 { data, offsets }) => {
+            let data_cap = estimate_var_builder_capacity(codes.len(), data.len(), dict.len());
+            let mut b = StringBuilder::with_capacity(codes.len(), data_cap);
+            let mut total_bytes = 0usize;
+            for (i, &c) in codes.iter().enumerate() {
+                if seg.is_valid(start_row + i) {
+                    let idx = dict_code_to_index(c)?;
+                    let s = lookup_flat_utf8(data, offsets, idx)?;
+                    check_arrow_byte_offset(
+                        &mut total_bytes,
+                        s.len(),
+                        "columnstore_utf8_offset_bytes",
+                    )?;
+                    b.append_value(s);
+                } else {
+                    b.append_null();
+                }
+            }
             Ok(Arc::new(b.finish()))
         }
-        (LogicalType::Binary, ColumnstoreDictionary::Binary(entries)) => {
-            let total_bytes = sum_dict_var_bytes(
-                seg,
-                start_row,
-                codes,
-                entries,
-                Vec::len,
-                "columnstore_binary_offset_bytes",
-            )?;
-            let mut b = BinaryBuilder::with_capacity(codes.len(), total_bytes);
-            for_each_dict_row(seg, start_row, codes, entries, |entry| {
-                b.append_option(entry);
-                Ok(())
-            })?;
+        (LogicalType::Binary, ColumnstoreDictionary::Binary { data, offsets }) => {
+            let data_cap = estimate_var_builder_capacity(codes.len(), data.len(), dict.len());
+            let mut b = BinaryBuilder::with_capacity(codes.len(), data_cap);
+            let mut total_bytes = 0usize;
+            for (i, &c) in codes.iter().enumerate() {
+                if seg.is_valid(start_row + i) {
+                    let idx = dict_code_to_index(c)?;
+                    let bytes = lookup_flat_binary(data, offsets, idx)?;
+                    check_arrow_byte_offset(
+                        &mut total_bytes,
+                        bytes.len(),
+                        "columnstore_binary_offset_bytes",
+                    )?;
+                    b.append_value(bytes);
+                } else {
+                    b.append_null();
+                }
+            }
             Ok(Arc::new(b.finish()))
         }
         _ => Err(BakError::InvalidColumnstore {
@@ -1464,6 +1625,19 @@ impl ColumnstoreRowgroup {
 
         let mut parsed_cols = self.parse_projected_columns(projection, total_rows, budget)?;
 
+        let max_slice_rows = slice_rows.min(total_rows);
+        let scratch_bytes = max_slice_rows.checked_mul(8).ok_or(BakError::Overflow {
+            context: "columnstore_codes_bytes",
+        })?;
+        let _scratch_permit =
+            budget
+                .try_acquire(scratch_bytes)?
+                .ok_or(CoreError::BudgetExceeded {
+                    requested: scratch_bytes,
+                    capacity: budget.capacity(),
+                })?;
+        let mut codes_scratch = Vec::with_capacity(max_slice_rows);
+
         let mut emitted = 0usize;
         let mut start = 0usize;
         while start < total_rows {
@@ -1485,6 +1659,7 @@ impl ColumnstoreRowgroup {
                         dictionary: dict_ref,
                         max_var_len: col.max_var_len,
                         rle_cursor: col.rle_cursor.as_mut(),
+                        codes_scratch: Some(&mut codes_scratch),
                     },
                 )?;
                 arrays.push(arr);
@@ -1859,11 +2034,8 @@ mod tests {
         let id_seg =
             encode_bitpacked_segment(1, 1, 0, false, 7, 10_000, &id_codes, None).expect("id seg");
 
-        let dept_dict = ColumnstoreDictionary::Utf8(vec![
-            "CARDIOLOGY".to_owned(),
-            "ONCOLOGY".to_owned(),
-            "PEDIATRICS".to_owned(),
-        ]);
+        let dept_dict = ColumnstoreDictionary::from_utf8(["CARDIOLOGY", "ONCOLOGY", "PEDIATRICS"])
+            .expect("dept dict");
         let dept_seg = encode_rle_segment(2, 2, 0, true, 0, &[(0, 40), (1, 35), (2, 25)], None)
             .expect("dept seg");
 
@@ -2062,7 +2234,7 @@ mod tests {
         ));
 
         // 4. Arrow i32::MAX offset limit guard prevents StringBuilder/BinaryBuilder panic.
-        let huge_dict = ColumnstoreDictionary::Utf8(vec!["A".repeat(4096)]);
+        let huge_dict = ColumnstoreDictionary::from_utf8(["A".repeat(4096)]).expect("huge dict");
         assert!(matches!(
             estimate_arrow_slice_bytes_with_max_var_len(
                 &LogicalType::Utf8,
@@ -2085,7 +2257,8 @@ mod tests {
         let row_count = 100usize;
         let ids: Vec<u64> = (0..row_count as u64).collect();
         let label_str = "L".repeat(60);
-        let label_dict = ColumnstoreDictionary::Utf8(vec![label_str.clone()]);
+        let label_dict =
+            ColumnstoreDictionary::from_utf8([label_str.as_str()]).expect("label dict");
         let label_dict_bytes = label_dict.to_bytes().expect("dict bytes");
 
         let mut columns = BTreeMap::new();
@@ -2257,7 +2430,8 @@ mod tests {
         let budget = ByteBudget::new(16 * 1024).expect("budget");
 
         // Binary dictionary: null row carries out-of-bounds code (99) to verify lookup is skipped.
-        let bin_dict = ColumnstoreDictionary::Binary(vec![vec![0xDE, 0xAD], vec![0xBE, 0xEF]]);
+        let bin_dict =
+            ColumnstoreDictionary::from_binary([[0xDE, 0xAD], [0xBE, 0xEF]]).expect("bin dict");
         let bin_bytes =
             encode_bitpacked_segment(1, 1, 0, true, 8, 0, &[0, 99, 1], Some(&[true, false, true]))
                 .expect("bin seg");
@@ -2331,7 +2505,7 @@ mod tests {
         ));
 
         // Out-of-bounds dictionary index.
-        let small_dict = ColumnstoreDictionary::Binary(vec![vec![1, 2, 3]]);
+        let small_dict = ColumnstoreDictionary::from_binary([[1, 2, 3]]).expect("small dict");
         let oob_idx_bytes =
             encode_bitpacked_segment(3, 3, 0, true, 8, 0, &[5], None).expect("oob idx seg");
         let oob_idx_seg = ColumnstoreSegment::parse(&oob_idx_bytes).expect("parse oob idx");
@@ -2401,17 +2575,19 @@ mod tests {
         let utf8_valid: Vec<bool> = (0..total_rows).map(|i| i % 9 != 0).collect();
         let bin_valid: Vec<bool> = (0..total_rows).map(|i| i % 13 != 0).collect();
 
-        let utf8_dict = ColumnstoreDictionary::Utf8(vec![
+        let utf8_dict = ColumnstoreDictionary::from_utf8([
             String::new(),
             "A".to_owned(),
             "MEDIUM_DEPARTMENT_NAME".to_owned(),
             "L".repeat(96),
-        ]);
-        let bin_dict = ColumnstoreDictionary::Binary(vec![
+        ])
+        .expect("utf8 dict");
+        let bin_dict = ColumnstoreDictionary::from_binary([
             Vec::new(),
             vec![0xDE, 0xAD, 0xBE, 0xEF],
             vec![0x42; 48],
-        ]);
+        ])
+        .expect("bin dict");
 
         let mut columns = BTreeMap::new();
         columns.insert(
@@ -2851,5 +3027,70 @@ mod tests {
                 "upfront validation must fail before pushing any codes (bit_width={bit_width})"
             );
         }
+    }
+
+    #[test]
+    fn decode_slice_to_arrow_internal_reuses_codes_scratch_without_reallocation() {
+        let row_count = 256usize;
+        let slice_rows = 64usize;
+        let bp_codes: Vec<u64> = (0..row_count as u64).collect();
+        let bp_bytes =
+            encode_bitpacked_segment(1, 1, 0, false, 8, 100, &bp_codes, None).expect("bp seg");
+        let bp_seg = ColumnstoreSegment::parse(&bp_bytes).expect("parse bp");
+
+        let rle_runs: &[(u64, u32)] = &[(0, 100), (1, 156)];
+        let rle_bytes = encode_rle_segment(2, 2, 0, true, 0, rle_runs, None).expect("rle seg");
+        let rle_seg = ColumnstoreSegment::parse(&rle_bytes).expect("parse rle");
+        let dict = ColumnstoreDictionary::from_utf8(["alpha", "beta"]).expect("dict");
+        let max_var_len = compute_dict_max_var_len(&LogicalType::Utf8, Some(&dict));
+        let mut rle_cursor =
+            RleSliceCursor::new(validate_rle_payload(rle_seg.payload, row_count).expect("rle"));
+
+        let budget = ByteBudget::new(1024 * 1024).expect("budget");
+        let mut scratch = Vec::with_capacity(slice_rows);
+        let initial_ptr = scratch.as_ptr();
+        let initial_cap = scratch.capacity();
+
+        for start in (0..row_count).step_by(slice_rows) {
+            let (bp_arr, bp_permit) = bp_seg
+                .decode_slice_to_arrow_internal(
+                    &LogicalType::Int64,
+                    start,
+                    slice_rows,
+                    &budget,
+                    SliceDecodeOptions {
+                        dictionary: None,
+                        max_var_len: None,
+                        rle_cursor: None,
+                        codes_scratch: Some(&mut scratch),
+                    },
+                )
+                .expect("decode bp slice");
+            assert_eq!(bp_arr.len(), slice_rows);
+            assert_eq!(scratch.as_ptr(), initial_ptr);
+            assert_eq!(scratch.capacity(), initial_cap);
+
+            let (rle_arr, rle_permit) = rle_seg
+                .decode_slice_to_arrow_internal(
+                    &LogicalType::Utf8,
+                    start,
+                    slice_rows,
+                    &budget,
+                    SliceDecodeOptions {
+                        dictionary: Some(&dict),
+                        max_var_len,
+                        rle_cursor: Some(&mut rle_cursor),
+                        codes_scratch: Some(&mut scratch),
+                    },
+                )
+                .expect("decode rle slice");
+            assert_eq!(rle_arr.len(), slice_rows);
+            assert_eq!(scratch.as_ptr(), initial_ptr);
+            assert_eq!(scratch.capacity(), initial_cap);
+
+            drop(bp_permit);
+            drop(rle_permit);
+        }
+        assert_eq!(budget.stats().in_use, 0);
     }
 }

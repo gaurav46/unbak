@@ -1028,19 +1028,6 @@ impl ClickHouseSink {
         &self.config
     }
 
-    /// Resolve a [`TableId`] into its deterministic ClickHouse table name inside
-    /// `config.database`.
-    ///
-    /// When `table.schema` is empty or matches `config.database`, `table.name` is used directly.
-    /// Otherwise `"{schema}_{name}"` is used so tables from distinct source schemas never collide.
-    ///
-    /// # Errors
-    /// Returns [`Error::InvalidInput`] if either schema or table name fails strict SQL identifier
-    /// validation.
-    pub fn resolve_table_name(&self, table: &TableId) -> Result<String> {
-        Ok(self.resolve_database_and_table(table, None)?.table)
-    }
-
     /// Resolve a [`TableId`] and optional [`DestinationNamingConfig`] into validated ClickHouse
     /// `(database, table)` identifiers using the shared `unbak-core` naming resolver.
     ///
@@ -2025,18 +2012,21 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            sink.resolve_table_name(&TableId::new("dbo", "orders"))
-                .unwrap(),
+            sink.resolve_database_and_table(&TableId::new("dbo", "orders"), None)
+                .unwrap()
+                .table,
             "dbo_orders"
         );
         assert_eq!(
-            sink.resolve_table_name(&TableId::new("analytics", "orders"))
-                .unwrap(),
+            sink.resolve_database_and_table(&TableId::new("analytics", "orders"), None)
+                .unwrap()
+                .table,
             "orders"
         );
         assert_eq!(
-            sink.resolve_table_name(&TableId::new("", "orders"))
-                .unwrap(),
+            sink.resolve_database_and_table(&TableId::new("", "orders"), None)
+                .unwrap()
+                .table,
             "orders"
         );
 

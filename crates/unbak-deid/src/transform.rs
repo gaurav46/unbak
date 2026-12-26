@@ -12,6 +12,7 @@ use arrow_select::interleave::interleave;
 use arrow_select::take::take;
 #[cfg(test)]
 use arrow_select::zip::zip;
+use futures::stream::{self, StreamExt as _, TryStreamExt as _};
 use unbak_core::{KeyProvider, SecretBytes, Transform};
 use unbak_policy::{
     BoundPredicate, ColumnRule, CompiledColumnPlan, CompiledConditionalRule, CompiledTablePlan,
@@ -44,7 +45,7 @@ use crate::regex_mask::{CompiledRegexMaskPlan, regex_mask_array_compiled};
 use crate::semi_structured::{
     CompiledSemiStructuredPlan, SemiStructuredFormat, mask_semi_structured_array_compiled,
 };
-use crate::tokenize::tokenize_array;
+use crate::tokenize::{CompiledTokenizePlan, tokenize_array, tokenize_array_compiled};
 
 /// Test-only counters verifying per-batch offset caching and masked conditional execution.
 #[cfg(test)]
@@ -65,6 +66,7 @@ struct BatchDeidStats {
     schema_binds: usize,
     custom_categorical_runtime_compiles: usize,
     constant_runtime_parses: usize,
+    tokenize_runtime_compiles: usize,
     categorical_rng_seeds: usize,
 }
 
@@ -168,6 +170,8 @@ pub struct DeidTransform {
     conditional_custom_categorical: Vec<Option<WeightedCategoryTable>>,
     base_constant: Vec<Option<ParsedConstant>>,
     conditional_constant: Vec<Option<ParsedConstant>>,
+    base_tokenize: Vec<Option<CompiledTokenizePlan>>,
+    conditional_tokenize: Vec<Option<CompiledTokenizePlan>>,
     conditional_rules_by_column: Vec<Vec<usize>>,
     bound_schema: RwLock<Option<Arc<BoundSchemaCache>>>,
     bound_excludes: RwLock<Option<Arc<BoundPredicateCache>>>,
@@ -191,9 +195,12 @@ impl fmt::Debug for DeidTransform {
     }
 }
 
+const DEFAULT_KEY_FETCH_CONCURRENCY: usize = 16;
+
 impl DeidTransform {
     /// Build a [`DeidTransform`] from a [`CompiledTablePlan`], fetching every required key
-    /// referenced by the plan from `key_provider` into zeroizing [`SecretBytes`] buffers.
+    /// referenced by the plan from `key_provider` concurrently (up to a bounded concurrency cap)
+    /// into zeroizing [`SecretBytes`] buffers.
     ///
     /// # Errors
     /// Returns [`DeidError`] if schema generation or key retrieval fails.
@@ -202,11 +209,14 @@ impl DeidTransform {
         key_provider: &dyn KeyProvider,
     ) -> Result<Self> {
         let output_schema = plan.output_schema()?;
-        let mut keys = BTreeMap::new();
-        for key_ref in &plan.required_key_refs {
-            let secret = key_provider.get_key(key_ref).await?;
-            keys.insert(key_ref.clone(), secret);
-        }
+        let keys: BTreeMap<String, SecretBytes> = stream::iter(&plan.required_key_refs)
+            .map(|key_ref| async move {
+                let secret = key_provider.get_key(key_ref).await?;
+                Ok::<(String, SecretBytes), DeidError>((key_ref.clone(), secret))
+            })
+            .buffer_unordered(DEFAULT_KEY_FETCH_CONCURRENCY)
+            .try_collect()
+            .await?;
         let table_name = plan.table.to_string();
         let mut output_col_indices: HashMap<&str, usize> =
             HashMap::with_capacity(plan.output_columns.len());
@@ -214,6 +224,7 @@ impl DeidTransform {
         let mut base_regex_mask = Vec::with_capacity(plan.output_columns.len());
         let mut base_custom_categorical = Vec::with_capacity(plan.output_columns.len());
         let mut base_constant = Vec::with_capacity(plan.output_columns.len());
+        let mut base_tokenize = Vec::with_capacity(plan.output_columns.len());
         let mut categorical_profilers = BTreeMap::new();
         for (col_idx, col_plan) in plan.output_columns.iter().enumerate() {
             output_col_indices
@@ -246,6 +257,7 @@ impl DeidTransform {
                 &col_plan.source_type,
                 &col_plan.rule,
             )?);
+            base_tokenize.push(compile_tokenize_for_rule(&col_plan.rule, ent, &keys)?);
             register_categorical_profiler(
                 &mut categorical_profilers,
                 &col_plan.name,
@@ -259,6 +271,7 @@ impl DeidTransform {
             conditional_regex_mask,
             conditional_custom_categorical,
             conditional_constant,
+            conditional_tokenize,
         ) = compile_conditional_rules(
             &plan,
             &table_name,
@@ -279,6 +292,8 @@ impl DeidTransform {
             conditional_custom_categorical,
             base_constant,
             conditional_constant,
+            base_tokenize,
+            conditional_tokenize,
             conditional_rules_by_column,
             bound_schema: RwLock::new(None),
             bound_excludes: RwLock::new(None),
@@ -540,6 +555,9 @@ impl DeidTransform {
                 self.conditional_constant
                     .get(cond_idx)
                     .and_then(Option::as_ref),
+                self.conditional_tokenize
+                    .get(cond_idx)
+                    .and_then(Option::as_ref),
                 cond.entity_type.as_ref().or(col_plan.entity_type.as_ref()),
                 cond.entity_key_column
                     .as_deref()
@@ -561,6 +579,7 @@ impl DeidTransform {
                     .get(col_idx)
                     .and_then(Option::as_ref),
                 self.base_constant.get(col_idx).and_then(Option::as_ref),
+                self.base_tokenize.get(col_idx).and_then(Option::as_ref),
                 col_plan.entity_type.as_ref(),
                 col_plan.entity_key_column.as_deref(),
                 col_plan.consistency_key_column.as_deref(),
@@ -945,6 +964,7 @@ impl DeidTransform {
         compiled_regex: Option<&'a CompiledRegexMaskPlan>,
         compiled_custom_categorical: Option<&'a WeightedCategoryTable>,
         compiled_constant: Option<&'a ParsedConstant>,
+        compiled_tokenize: Option<&'a CompiledTokenizePlan>,
         entity_type: Option<&'a EntityType>,
         entity_key_column: Option<&'a str>,
         consistency_key_column: Option<&'a str>,
@@ -996,16 +1016,29 @@ impl DeidTransform {
                 key_ref,
                 format_preserving,
             } => {
-                let key = self.lookup_key(key_ref)?;
-                let ent = entity_type.unwrap_or(&EntityType::Patient);
-                tokenize_array(
-                    &col_plan.name,
-                    src_arr.as_ref(),
-                    &col_plan.source_type,
-                    ent,
-                    key,
-                    *format_preserving,
-                )
+                if let Some(compiled) = compiled_tokenize {
+                    tokenize_array_compiled(
+                        &col_plan.name,
+                        src_arr.as_ref(),
+                        &col_plan.source_type,
+                        compiled,
+                    )
+                } else {
+                    #[cfg(test)]
+                    {
+                        ctx.stats.tokenize_runtime_compiles += 1;
+                    }
+                    let key = self.lookup_key(key_ref)?;
+                    let ent = entity_type.unwrap_or(&EntityType::Patient);
+                    tokenize_array(
+                        &col_plan.name,
+                        src_arr.as_ref(),
+                        &col_plan.source_type,
+                        ent,
+                        key,
+                        *format_preserving,
+                    )
+                }
             }
             ColumnRule::Fake {
                 key_ref,
@@ -1233,55 +1266,36 @@ impl DeidTransform {
                 max_categories,
                 ..
             } => {
-                let key = if *consistent {
-                    let kr = key_ref.as_deref().unwrap_or("");
-                    Some(self.lookup_key(kr)?)
-                } else {
-                    None
-                };
-                let ent = entity_type.unwrap_or(&EntityType::Patient);
-                let use_ref_domain = consistency_key_column.is_some();
-                let effective_key_col = consistency_key_column.or(entity_key_column);
-                let entity_keys = if *consistent && let Some(key_col) = effective_key_col {
-                    let ek = match ctx.entity_keys.entry(key_col) {
-                        Entry::Occupied(entry) => entry.into_mut(),
-                        Entry::Vacant(entry) => {
-                            entry.insert(EntityKeyColumn::extract(ctx.batch, key_col)?)
-                        }
-                    };
-                    Some(&*ek)
-                } else {
-                    None
-                };
-                if let Some(profile) = self.categorical_profiles.get(&col_plan.name) {
-                    categorical_array_with_profile(
-                        &col_plan.name,
-                        src_arr.as_ref(),
-                        profile,
-                        ent,
-                        entity_keys,
-                        row_indices,
-                        key,
-                        &mut ctx.categorical_rng,
-                        use_ref_domain,
-                    )
+                let key_ctx = self.resolve_optional_consistent_key_context(
+                    *consistent,
+                    key_ref.as_deref(),
+                    entity_type,
+                    entity_key_column,
+                    consistency_key_column,
+                    ctx.batch,
+                    &mut ctx.entity_keys,
+                )?;
+                let owned_profile;
+                let profile = if let Some(profile) = self.categorical_profiles.get(&col_plan.name) {
+                    profile
                 } else {
                     let cap = max_categories.unwrap_or(DEFAULT_MAX_CATEGORICAL_DISTINCT);
                     let mut profiler = CategoricalProfiler::new(cap);
                     profiler.observe_array(&col_plan.name, src_arr.as_ref())?;
-                    let profile = profiler.finish();
-                    categorical_array_with_profile(
-                        &col_plan.name,
-                        src_arr.as_ref(),
-                        &profile,
-                        ent,
-                        entity_keys,
-                        row_indices,
-                        key,
-                        &mut ctx.categorical_rng,
-                        use_ref_domain,
-                    )
-                }
+                    owned_profile = profiler.finish();
+                    &owned_profile
+                };
+                categorical_array_with_profile(
+                    &col_plan.name,
+                    src_arr.as_ref(),
+                    profile,
+                    key_ctx.entity_type,
+                    key_ctx.entity_keys,
+                    row_indices,
+                    key_ctx.key,
+                    &mut ctx.categorical_rng,
+                    key_ctx.use_ref_domain,
+                )
             }
             ColumnRule::CustomCategorical {
                 values,
@@ -1289,60 +1303,41 @@ impl DeidTransform {
                 key_ref,
                 ..
             } => {
-                let key = if *consistent {
-                    let kr = key_ref.as_deref().unwrap_or("");
-                    Some(self.lookup_key(kr)?)
-                } else {
-                    None
-                };
-                let ent = entity_type.unwrap_or(&EntityType::Patient);
-                let use_ref_domain = consistency_key_column.is_some();
-                let effective_key_col = consistency_key_column.or(entity_key_column);
-                let entity_keys = if *consistent && let Some(key_col) = effective_key_col {
-                    let ek = match ctx.entity_keys.entry(key_col) {
-                        Entry::Occupied(entry) => entry.into_mut(),
-                        Entry::Vacant(entry) => {
-                            entry.insert(EntityKeyColumn::extract(ctx.batch, key_col)?)
-                        }
-                    };
-                    Some(&*ek)
-                } else {
-                    None
-                };
-                if let Some(table) = compiled_custom_categorical {
-                    custom_categorical_array_with_table(
-                        &col_plan.name,
-                        src_arr.as_ref(),
-                        table,
-                        ent,
-                        entity_keys,
-                        row_indices,
-                        key,
-                        &mut ctx.categorical_rng,
-                        use_ref_domain,
-                    )
+                let key_ctx = self.resolve_optional_consistent_key_context(
+                    *consistent,
+                    key_ref.as_deref(),
+                    entity_type,
+                    entity_key_column,
+                    consistency_key_column,
+                    ctx.batch,
+                    &mut ctx.entity_keys,
+                )?;
+                let owned_table;
+                let table = if let Some(table) = compiled_custom_categorical {
+                    table
                 } else {
                     #[cfg(test)]
                     {
                         ctx.stats.custom_categorical_runtime_compiles += 1;
                     }
-                    let table = WeightedCategoryTable::from_entries(
+                    owned_table = WeightedCategoryTable::from_entries(
                         &self.plan.table.to_string(),
                         &col_plan.name,
                         values,
                     )?;
-                    custom_categorical_array_with_table(
-                        &col_plan.name,
-                        src_arr.as_ref(),
-                        &table,
-                        ent,
-                        entity_keys,
-                        row_indices,
-                        key,
-                        &mut ctx.categorical_rng,
-                        use_ref_domain,
-                    )
-                }
+                    &owned_table
+                };
+                custom_categorical_array_with_table(
+                    &col_plan.name,
+                    src_arr.as_ref(),
+                    table,
+                    key_ctx.entity_type,
+                    key_ctx.entity_keys,
+                    row_indices,
+                    key_ctx.key,
+                    &mut ctx.categorical_rng,
+                    key_ctx.use_ref_domain,
+                )
             }
         }
     }
@@ -1409,6 +1404,43 @@ impl DeidTransform {
         execute(&compiled, exec_ctx)
     }
 
+    #[expect(clippy::too_many_arguments)]
+    fn resolve_optional_consistent_key_context<'a, 'b>(
+        &'a self,
+        consistent: bool,
+        key_ref: Option<&str>,
+        entity_type: Option<&'a EntityType>,
+        entity_key_column: Option<&'a str>,
+        consistency_key_column: Option<&'a str>,
+        batch: &'a RecordBatch,
+        entity_keys: &'b mut BTreeMap<&'a str, EntityKeyColumn<'a>>,
+    ) -> Result<OptionalConsistentKeyContext<'a, 'b>> {
+        let key = if consistent {
+            let kr = key_ref.unwrap_or("");
+            Some(self.lookup_key(kr)?)
+        } else {
+            None
+        };
+        let entity_type = entity_type.unwrap_or(&EntityType::Patient);
+        let use_ref_domain = consistency_key_column.is_some();
+        let effective_key_col = consistency_key_column.or(entity_key_column);
+        let entity_keys = if consistent && let Some(key_col) = effective_key_col {
+            let ek = match entity_keys.entry(key_col) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => entry.insert(EntityKeyColumn::extract(batch, key_col)?),
+            };
+            Some(&*ek)
+        } else {
+            None
+        };
+        Ok(OptionalConsistentKeyContext {
+            key,
+            entity_type,
+            use_ref_domain,
+            entity_keys,
+        })
+    }
+
     fn resolve_entity_key_context<'a, 'b>(
         &'a self,
         column_name: &str,
@@ -1440,6 +1472,13 @@ impl DeidTransform {
             key_ref: key_ref.to_owned(),
         })
     }
+}
+
+struct OptionalConsistentKeyContext<'a, 'b> {
+    key: Option<&'a SecretBytes>,
+    entity_type: &'a EntityType,
+    use_ref_domain: bool,
+    entity_keys: Option<&'b EntityKeyColumn<'a>>,
 }
 
 fn index_schema_fields(schema: &Schema) -> HashMap<&str, usize> {
@@ -1518,6 +1557,29 @@ fn compile_constant_for_rule(
     }
 }
 
+fn compile_tokenize_for_rule(
+    rule: &ColumnRule,
+    entity_type: &EntityType,
+    keys: &BTreeMap<String, SecretBytes>,
+) -> Result<Option<CompiledTokenizePlan>> {
+    match rule {
+        ColumnRule::Tokenize {
+            key_ref,
+            format_preserving,
+        } => {
+            let key = keys.get(key_ref).ok_or_else(|| DeidError::MissingKey {
+                key_ref: key_ref.clone(),
+            })?;
+            Ok(Some(CompiledTokenizePlan::compile(
+                entity_type,
+                key,
+                *format_preserving,
+            )))
+        }
+        _ => Ok(None),
+    }
+}
+
 fn register_categorical_profiler(
     profilers: &mut BTreeMap<String, CategoricalProfiler>,
     column: &str,
@@ -1537,6 +1599,7 @@ type CompiledConditionalPlans = (
     Vec<Option<CompiledRegexMaskPlan>>,
     Vec<Option<WeightedCategoryTable>>,
     Vec<Option<ParsedConstant>>,
+    Vec<Option<CompiledTokenizePlan>>,
 );
 
 fn compile_conditional_rules(
@@ -1552,6 +1615,7 @@ fn compile_conditional_rules(
     let mut conditional_regex_mask = Vec::with_capacity(plan.conditional_rules.len());
     let mut conditional_custom_categorical = Vec::with_capacity(plan.conditional_rules.len());
     let mut conditional_constant = Vec::with_capacity(plan.conditional_rules.len());
+    let mut conditional_tokenize = Vec::with_capacity(plan.conditional_rules.len());
 
     for (cond_idx, cond) in plan.conditional_rules.iter().enumerate() {
         let base_col = output_col_indices
@@ -1593,6 +1657,7 @@ fn compile_conditional_rules(
             .transpose()?
             .flatten();
         conditional_constant.push(compiled_const);
+        conditional_tokenize.push(compile_tokenize_for_rule(&cond.rule, ent, keys)?);
         register_categorical_profiler(categorical_profilers, &cond.column, &cond.rule);
     }
 
@@ -1602,6 +1667,7 @@ fn compile_conditional_rules(
         conditional_regex_mask,
         conditional_custom_categorical,
         conditional_constant,
+        conditional_tokenize,
     ))
 }
 
@@ -5204,5 +5270,258 @@ mod tests {
             DeidError::Policy(unbak_policy::PolicyError::InvalidRule { ref column, .. })
                 if column == "count"
         ));
+    }
+
+    fn build_tokenize_precompile_plan() -> CompiledTablePlan {
+        let table = TableId::new("dbo", "tok_precompile");
+        let meta = TableMeta {
+            id: table.clone(),
+            columns: vec![
+                col_meta(0, "flag", LogicalType::Utf8, false),
+                col_meta(1, "code_fpe", LogicalType::Utf8, true),
+                col_meta(2, "code_std", LogicalType::Utf8, true),
+            ],
+            primary_key: vec!["flag".to_owned()],
+            foreign_keys: vec![],
+            estimated_rows: None,
+            estimated_bytes: None,
+        };
+        let spec = PolicySpec {
+            subsetting: None,
+            id: "pol-tok-precompile".to_owned(),
+            version: 1,
+            state: PolicyState::Approved,
+            environment: EnvironmentTag::LowerEnv,
+            tables: vec![TablePolicy {
+                mode: TableMode::DeIdentify,
+                table,
+                columns: vec![
+                    ColumnPolicy::new("flag", ColumnRule::Keep),
+                    ColumnPolicy::new(
+                        "code_fpe",
+                        ColumnRule::Tokenize {
+                            key_ref: "k-shift".to_owned(),
+                            format_preserving: true,
+                        },
+                    )
+                    .with_entity(EntityType::Patient),
+                    ColumnPolicy::new(
+                        "code_std",
+                        ColumnRule::Tokenize {
+                            key_ref: "k-shift".to_owned(),
+                            format_preserving: false,
+                        },
+                    )
+                    .with_entity(EntityType::Patient),
+                ],
+                row_rules: vec![RowRule::ConditionalColumn {
+                    when: RowPredicate::parse("flag = 'VIP'").unwrap(),
+                    column: "code_fpe".to_owned(),
+                    rule: ColumnRule::Tokenize {
+                        key_ref: "k-fake".to_owned(),
+                        format_preserving: true,
+                    },
+                }],
+                entity_binding: None,
+                extra_entity_keys: BTreeMap::new(),
+            }],
+        };
+        let cls = BTreeMap::from([
+            ("flag".to_owned(), ClassificationLabel::Public),
+            ("code_fpe".to_owned(), ClassificationLabel::PhiDirect),
+            ("code_std".to_owned(), ClassificationLabel::PhiDirect),
+        ]);
+        PolicyCompiler::compile(&spec, &meta, &cls).unwrap()
+    }
+
+    #[tokio::test]
+    async fn tokenize_base_and_conditional_rules_precompile_without_runtime_compiles() {
+        use crate::tokenize::tokenize_str;
+
+        let compiled = build_tokenize_precompile_plan();
+        let keys = test_keys().await;
+        let tok_key = keys.get_key("k-shift").await.unwrap();
+        let alt_key = keys.get_key("k-fake").await.unwrap();
+        let transform = DeidTransform::from_plan(compiled, &keys).await.unwrap();
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("flag", DataType::Utf8, false),
+            Field::new("code_fpe", DataType::Utf8, true),
+            Field::new("code_std", DataType::Utf8, true),
+        ]));
+
+        for batch_idx in 0..3 {
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(StringArray::from(vec!["STD", "VIP", "STD"])),
+                    Arc::new(StringArray::from(vec![
+                        Some(format!("MRN-10000{batch_idx}")),
+                        Some(format!("MRN-20000{batch_idx}")),
+                        None,
+                    ])),
+                    Arc::new(StringArray::from(vec![
+                        Some(format!("ACC-{batch_idx}")),
+                        None,
+                        Some(format!("ACC-9{batch_idx}")),
+                    ])),
+                ],
+            )
+            .unwrap();
+
+            let (out, stats) = transform.apply_inner_with_stats(&batch).unwrap();
+            assert_eq!(stats.tokenize_runtime_compiles, 0);
+
+            let fpe_col = out
+                .column(1)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let std_col = out
+                .column(2)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+
+            assert_eq!(
+                fpe_col.value(0),
+                tokenize_str(
+                    &format!("MRN-10000{batch_idx}"),
+                    &EntityType::Patient,
+                    &tok_key,
+                    true,
+                )
+            );
+            assert_eq!(
+                fpe_col.value(1),
+                tokenize_str(
+                    &format!("MRN-20000{batch_idx}"),
+                    &EntityType::Patient,
+                    &alt_key,
+                    true,
+                )
+            );
+            assert!(fpe_col.is_null(2));
+
+            assert_eq!(
+                std_col.value(0),
+                tokenize_str(
+                    &format!("ACC-{batch_idx}"),
+                    &EntityType::Patient,
+                    &tok_key,
+                    false,
+                )
+            );
+            assert!(std_col.is_null(1));
+            assert_eq!(
+                std_col.value(2),
+                tokenize_str(
+                    &format!("ACC-9{batch_idx}"),
+                    &EntityType::Patient,
+                    &tok_key,
+                    false,
+                )
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn semi_structured_multi_fpe_leaf_rules_preserve_exact_parity() {
+        use unbak_policy::{ParseErrorFallback, PathMaskRule};
+
+        use crate::tokenize::tokenize_str;
+
+        let table = TableId::new("dbo", "semi_fpe_isolation");
+        let meta = TableMeta {
+            id: table.clone(),
+            columns: vec![col_meta(0, "payload", LogicalType::Utf8, false)],
+            primary_key: vec!["payload".to_owned()],
+            foreign_keys: vec![],
+            estimated_rows: None,
+            estimated_bytes: None,
+        };
+        let spec = PolicySpec {
+            subsetting: None,
+            id: "pol-semi-fpe".to_owned(),
+            version: 1,
+            state: PolicyState::Approved,
+            environment: EnvironmentTag::LowerEnv,
+            tables: vec![TablePolicy {
+                mode: TableMode::DeIdentify,
+                table,
+                columns: vec![
+                    ColumnPolicy::new(
+                        "payload",
+                        ColumnRule::JsonMask {
+                            path_rules: vec![
+                                PathMaskRule {
+                                    path: "$.primary".to_owned(),
+                                    rule: Box::new(ColumnRule::Tokenize {
+                                        key_ref: "k-shift".to_owned(),
+                                        format_preserving: true,
+                                    }),
+                                },
+                                PathMaskRule {
+                                    path: "$.secondary".to_owned(),
+                                    rule: Box::new(ColumnRule::Tokenize {
+                                        key_ref: "k-fake".to_owned(),
+                                        format_preserving: true,
+                                    }),
+                                },
+                            ],
+                            on_parse_error: ParseErrorFallback::FailRun,
+                        },
+                    )
+                    .with_entity(EntityType::Patient),
+                ],
+                row_rules: vec![],
+                entity_binding: None,
+                extra_entity_keys: BTreeMap::new(),
+            }],
+        };
+        let cls = BTreeMap::from([("payload".to_owned(), ClassificationLabel::PhiDirect)]);
+        let compiled = PolicyCompiler::compile(&spec, &meta, &cls).unwrap();
+        let keys = test_keys().await;
+        let key_primary = keys.get_key("k-shift").await.unwrap();
+        let key_secondary = keys.get_key("k-fake").await.unwrap();
+        let transform = DeidTransform::from_plan(compiled, &keys).await.unwrap();
+
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "payload",
+            DataType::Utf8,
+            false,
+        )]));
+        // Both fields share the exact same skeleton ("UUU-DDDDDD") across multiple rows.
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(StringArray::from(vec![
+                r#"{"primary":"MRN-123456","secondary":"ACC-123456"}"#,
+                r#"{"primary":"MRN-654321","secondary":"ACC-654321"}"#,
+            ]))],
+        )
+        .unwrap();
+
+        let out = transform.apply(batch).unwrap();
+        let col = out
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+
+        for (row_idx, (p_raw, s_raw)) in
+            [("MRN-123456", "ACC-123456"), ("MRN-654321", "ACC-654321")]
+                .into_iter()
+                .enumerate()
+        {
+            let doc: serde_json::Value = serde_json::from_str(col.value(row_idx)).unwrap();
+            assert_eq!(
+                doc["primary"].as_str().unwrap(),
+                tokenize_str(p_raw, &EntityType::Patient, &key_primary, true)
+            );
+            assert_eq!(
+                doc["secondary"].as_str().unwrap(),
+                tokenize_str(s_raw, &EntityType::Patient, &key_secondary, true)
+            );
+        }
     }
 }

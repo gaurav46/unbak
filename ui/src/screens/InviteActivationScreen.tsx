@@ -28,14 +28,13 @@ export function InviteActivationScreen({
   const acceptMutation = useAcceptInvitation();
 
   const invite = inviteQuery.data;
-  const isTransientError = inviteQuery.isError && isTransientQueryError(inviteQuery.error);
-  const isInvalid = !isTransientError && (inviteQuery.isError || !invite);
+  const hasTransientQueryError = inviteQuery.isError && isTransientQueryError(inviteQuery.error);
 
   const setup = useTokenPasswordSetup({
     passwordFieldId: 'invite-password',
     confirmPasswordFieldId: 'invite-confirm-password',
     isTokenReady: Boolean(invite),
-    hasTransientTokenError: isTransientError,
+    hasTransientTokenError: hasTransientQueryError,
     onRefetchToken: () => inviteQuery.refetch(),
     getAadPrefix: () => (invite ? `auth.invite.accept:${invite.invitation_id}` : null),
     onSubmitSealedPassword: async (pqcEncryptedPassword) => {
@@ -51,13 +50,16 @@ export function InviteActivationScreen({
     resetPendingOnSuccess: false,
   });
 
+  const isTransientError = hasTransientQueryError || setup.isRetryingToken;
+  const isInvalid = !isTransientError && (inviteQuery.isError || !invite);
+
   return (
     <TokenPasswordSetupScreen
       title="Activate your unbak account"
       subtitle="Set a password to finish accepting your invitation."
       securityBannerAriaLabel="Activation security status"
       webCryptoAvailable={setup.webCryptoAvailable}
-      isLoading={inviteQuery.isLoading}
+      isLoading={inviteQuery.isLoading && !setup.isRetryingToken}
       loadingAriaLabel="Validating invitation"
       loadingMessage="Verifying invitation link…"
       isTransientError={isTransientError}

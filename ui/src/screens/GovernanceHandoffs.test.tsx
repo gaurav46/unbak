@@ -133,9 +133,9 @@ describe('Governance stage handoffs', () => {
     );
 
     const { unmount } = renderAppAs('riley.operator', 'connections');
-    const onboarding = await screen.findByRole('region', { name: /getting started/i });
+    const onboarding = await screen.findByRole('region', { name: /next step/i });
     const jumpBtn = within(onboarding).getByRole('button', {
-      name: /jump to snapshot discovery/i,
+      name: /discover snapshots/i,
     });
     await user.click(jumpBtn);
     const scanBtn = screen.getByRole('button', {
@@ -152,7 +152,7 @@ describe('Governance stage handoffs', () => {
     window.history.replaceState(null, '', '/');
 
     renderAppAs('riley.operator', 'connections');
-    const onboardingAfter = await screen.findByRole('region', { name: /getting started/i });
+    const onboardingAfter = await screen.findByRole('region', { name: /next step/i });
     const step3CatalogBtn = within(onboardingAfter).getByRole('button', {
       name: /^open catalog$/i,
     });

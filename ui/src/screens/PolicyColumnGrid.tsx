@@ -27,6 +27,7 @@ import { ScrollableRegion } from '../components/ScrollableRegion';
 import { SimilarColumnsPopover } from '../components/SimilarColumnsPopover';
 import { ClassificationBadge } from '../components/StatusBadge';
 import type { RowSimilarityInfo } from '../lib/columnSimilarity';
+import { trapTabFocus } from '../lib/focusTrap';
 import {
   asLabel,
   DENIED_ACTION_FILTER,
@@ -271,14 +272,6 @@ interface ActiveCommentPopoverState {
 
 const COMMENT_POPOVER_VIEWPORT_MARGIN = 8;
 const COMMENT_POPOVER_GAP = 6;
-const POPOVER_FOCUSABLE_SELECTOR =
-  'a[href], area[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
-
-function getPopoverFocusableElements(container: HTMLElement): HTMLElement[] {
-  return Array.from(container.querySelectorAll<HTMLElement>(POPOVER_FOCUSABLE_SELECTOR)).filter(
-    (el) => !el.hidden && el.getAttribute('aria-disabled') !== 'true',
-  );
-}
 
 interface ColumnCommentPopoverProps {
   target: ActiveCommentPopoverState;
@@ -363,25 +356,7 @@ function ColumnCommentPopover({
       if (event.key !== 'Tab') return;
       const popoverEl = popoverRef.current;
       if (!popoverEl) return;
-      const focusable = getPopoverFocusableElements(popoverEl);
-      if (focusable.length === 0) {
-        event.preventDefault();
-        return;
-      }
-      const first = focusable[0]!;
-      const last = focusable[focusable.length - 1]!;
-      const active = document.activeElement;
-      const activeIndex = active instanceof HTMLElement ? focusable.indexOf(active) : -1;
-
-      if (event.shiftKey) {
-        if (activeIndex <= 0) {
-          event.preventDefault();
-          last.focus();
-        }
-      } else if (activeIndex === -1 || activeIndex === focusable.length - 1) {
-        event.preventDefault();
-        first.focus();
-      }
+      trapTabFocus(event, popoverEl);
     };
 
     const handleResize = () => onClose(false);
