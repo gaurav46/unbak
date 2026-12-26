@@ -399,7 +399,10 @@ class CiWorkflowRoutingTest(unittest.TestCase):
             "${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && 'type=gha,mode=max,scope=ci-containers-builder' || '' }}",
         )
         self.assertEqual(worker_step["with"]["target"], "unbak-worker")
-        self.assertNotIn("cache-from", worker_step["with"])
+        self.assertEqual(
+            worker_step["with"]["cache-from"],
+            "type=gha,scope=ci-containers-builder",
+        )
         self.assertNotIn("cache-to", worker_step["with"])
 
         for job_name in ("helm", "workflows"):
