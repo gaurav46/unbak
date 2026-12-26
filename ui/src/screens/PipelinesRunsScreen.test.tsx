@@ -10007,6 +10007,428 @@ describe('PipelinesRunsScreen', () => {
     );
   });
 
+  it('routes failed and aborted clear_only runs through ClearDestinationModal without invoking StartRunRequest and enforces role and deleted-pipeline guards', async () => {
+    const user = userEvent.setup();
+    const failedSubsetClearRunId = '00000000-0000-4000-8040-000000009911';
+    const abortedFullClearRunId = '00000000-0000-4000-8040-000000009912';
+    const deletedPipelineClearRunId = '00000000-0000-4000-8040-000000009913';
+    const failedNormalRunId = '00000000-0000-4000-8040-000000009914';
+
+    const makeClearRun = (overrides: Partial<Run>): Run => ({
+      id: failedSubsetClearRunId,
+      pipeline_id: PIPELINE_CLINICAL,
+      pipeline_name: 'clinical-lowerenv-to-clickhouse',
+      policy_version_id: '00000000-0000-4000-8009-000000000002',
+      snapshot_id: null,
+      status: 'failed',
+      read_mode: 'selective',
+      partitions_total: 1,
+      partitions_completed: 0,
+      data_committed: false,
+      post_job_results: [],
+      destination_targets: [],
+      selected_tables: ['dbo.Patients'],
+      policy_tables_total: 2,
+      clear_only: true,
+      partitions: [],
+      rows_in: 0,
+      rows_out: 0,
+      bytes_written: 0,
+      key_versions: {},
+      triggered_by: '00000000-0000-4000-8001-000000000005',
+      started_at: '2026-12-20T12:00:00Z',
+      finished_at: '2026-12-20T12:00:12Z',
+      commit_id: null,
+      stage_id: null,
+      ...overrides,
+    });
+
+    const runsById = new Map<string, Run>([
+      [failedSubsetClearRunId, makeClearRun({ id: failedSubsetClearRunId })],
+      [
+        abortedFullClearRunId,
+        makeClearRun({
+          id: abortedFullClearRunId,
+          status: 'aborted',
+          selected_tables: null,
+        }),
+      ],
+      [
+        deletedPipelineClearRunId,
+        makeClearRun({
+          id: deletedPipelineClearRunId,
+          pipeline_id: null,
+          selected_tables: null,
+        }),
+      ],
+      [
+        failedNormalRunId,
+        makeClearRun({
+          id: failedNormalRunId,
+          clear_only: false,
+          selected_tables: ['dbo.Patients'],
+        }),
+      ],
+    ]);
+
+    let startRunCalls = 0;
+    let capturedClearBody: Record<string, unknown> | null = null;
+
+    server.use(
+      http.get(`${API_BASE}/runs`, () =>
+        HttpResponse.json(runListPage(Array.from(runsById.values()))),
+      ),
+      http.get(`${API_BASE}/runs/:runId`, ({ params }) => {
+        const run = runsById.get(String(params.runId));
+        if (!run) return HttpResponse.json({ error: 'not found' }, { status: 404 });
+        return HttpResponse.json(run);
+      }),
+      http.post(`${API_BASE}/pipelines/${PIPELINE_CLINICAL}/runs`, () => {
+        startRunCalls += 1;
+        return HttpResponse.json(
+          makeClearRun({ id: '00000000-0000-4000-8040-000000009999', clear_only: false }),
+          { status: 201 },
+        );
+      }),
+      http.post(`${API_BASE}/pipelines/${PIPELINE_CLINICAL}/clear`, async ({ request }) => {
+        capturedClearBody = (await request.json()) as Record<string, unknown>;
+        return HttpResponse.json(
+          makeClearRun({
+            id: '00000000-0000-4000-8040-000000009920',
+            status: 'planned',
+            finished_at: null,
+          }),
+          { status: 201 },
+        );
+      }),
+    );
+
+    try {
+      // 1. Failed subset clear_only run -> Retry Clear Selected Tables (1) opens ClearDestinationModal
+      window.history.replaceState(null, '', `/pipelines?runId=${failedSubsetClearRunId}`);
+      const firstRender = renderAppAs('riley.operator');
+
+      const retrySubsetBtn = await screen.findByTestId('run-detail-retry-clear-btn');
+      expect(retrySubsetBtn).toHaveTextContent('Retry Clear Selected Tables (1)');
+      expect(screen.queryByRole('button', { name: /re-run/i })).not.toBeInTheDocument();
+
+      await user.click(retrySubsetBtn);
+      expect(startRunCalls).toBe(0);
+
+      const dialog = await screen.findByRole('dialog', { name: /clear destination/i });
+      const tableList = await within(dialog).findByTestId('clear-destination-table-list');
+      const patientsCheckbox = within(tableList).getByRole('checkbox', { name: /dbo\.Patients/i });
+      expect(patientsCheckbox).toBeChecked();
+
+      await user.click(within(dialog).getByTestId('clear-destination-confirm-checkbox'));
+      await user.click(within(dialog).getByTestId('clear-destination-submit'));
+      await waitFor(() =>
+        expect(
+          screen.queryByRole('dialog', { name: /clear destination/i }),
+        ).not.toBeInTheDocument(),
+      );
+      expect(startRunCalls).toBe(0);
+      expect(capturedClearBody).toEqual({ selected_tables: ['dbo.Patients'] });
+      firstRender.unmount();
+
+      // 2. Aborted full clear_only run -> Retry Clear Destination opens ClearDestinationModal with All policy tables
+      window.history.replaceState(null, '', `/pipelines?runId=${abortedFullClearRunId}`);
+      const secondRender = renderAppAs('riley.operator');
+      const retryFullBtn = await screen.findByTestId('run-detail-retry-clear-btn');
+      expect(retryFullBtn).toHaveTextContent('Retry Clear Destination');
+      await user.click(retryFullBtn);
+      expect(startRunCalls).toBe(0);
+
+      const fullDialog = await screen.findByRole('dialog', { name: /clear destination/i });
+      expect(within(fullDialog).getByRole('radio', { name: /all policy tables/i })).toBeChecked();
+      await user.click(within(fullDialog).getByRole('button', { name: /^cancel$/i }));
+      secondRender.unmount();
+
+      // 3. Deleted parent pipeline -> disabled with clear-specific reason
+      window.history.replaceState(null, '', `/pipelines?runId=${deletedPipelineClearRunId}`);
+      const thirdRender = renderAppAs('riley.operator');
+      const deletedRetryBtn = await screen.findByTestId('run-detail-retry-clear-btn');
+      expect(deletedRetryBtn).toBeDisabled();
+      expect(deletedRetryBtn).toHaveAttribute(
+        'title',
+        'Cannot retry clearing because the parent pipeline was deleted.',
+      );
+      thirdRender.unmount();
+
+      // 4. Viewer without runs:execute -> disabled with clear-specific RBAC reason
+      window.history.replaceState(null, '', `/pipelines?runId=${abortedFullClearRunId}`);
+      const fourthRender = renderAppAs('pat.viewer');
+      const viewerRetryBtn = await screen.findByTestId('run-detail-retry-clear-btn');
+      expect(viewerRetryBtn).toBeDisabled();
+      expect(viewerRetryBtn).toHaveAttribute(
+        'title',
+        'Clearing destination tables requires the Operator or Admin role.',
+      );
+      fourthRender.unmount();
+
+      // 5. Standard non-clear failed run preserves Re-run Selected Tables (1) and StartRunRequest
+      window.history.replaceState(null, '', `/pipelines?runId=${failedNormalRunId}`);
+      const fifthRender = renderAppAs('riley.operator');
+      const rerunBtn = await screen.findByRole('button', { name: /re-run selected tables \(1\)/i });
+      await user.click(rerunBtn);
+      await waitFor(() => expect(startRunCalls).toBe(1));
+      fifthRender.unmount();
+    } finally {
+      window.history.replaceState(null, '', '/');
+    }
+  });
+
+  it('recovers from policy version load errors in ClearDestinationModal and warns on missing preselected tables', async () => {
+    const user = userEvent.setup();
+    let failPolicyVersion = true;
+    let policyVersionRequests = 0;
+
+    server.use(
+      http.get(`${API_BASE}/policies/${POLICY_CLINICAL}/export`, () => {
+        policyVersionRequests += 1;
+        if (failPolicyVersion) {
+          return HttpResponse.json(
+            { error: { code: 'internal', message: 'policy catalog temporarily unavailable' } },
+            { status: 500 },
+          );
+        }
+        return undefined;
+      }),
+    );
+
+    const initialRender = renderAppAs('riley.operator', 'pipelines');
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+
+    await user.click(screen.getByTestId(`clear-destination-btn-${PIPELINE_CLINICAL}`));
+    const dialog = await screen.findByRole('dialog', { name: /clear destination/i });
+
+    await user.click(within(dialog).getByRole('radio', { name: /selected tables/i }));
+    const policyErrorBanner = await within(dialog).findByTestId('clear-destination-policy-error');
+    expect(policyErrorBanner).toHaveTextContent(/policy catalog temporarily unavailable/i);
+    expect(
+      within(dialog).queryByText(/no policy tables available for this pipeline/i),
+    ).not.toBeInTheDocument();
+
+    // Confirming checkbox does not enable submit while Selected tables cannot verify policy tables.
+    await user.click(within(dialog).getByTestId('clear-destination-confirm-checkbox'));
+    expect(within(dialog).getByTestId('clear-destination-submit')).toBeDisabled();
+
+    // Switching intentionally to All policy tables enables submission.
+    await user.click(within(dialog).getByRole('radio', { name: /all policy tables/i }));
+    expect(within(dialog).getByTestId('clear-destination-submit')).toBeEnabled();
+
+    // Switching back to Selected tables disables submit again until Retry succeeds.
+    await user.click(within(dialog).getByRole('radio', { name: /selected tables/i }));
+    expect(within(dialog).getByTestId('clear-destination-submit')).toBeDisabled();
+
+    failPolicyVersion = false;
+    const countBeforeRetry = policyVersionRequests;
+    const activePolicyErrorBanner = within(dialog).getByTestId('clear-destination-policy-error');
+    await user.click(within(activePolicyErrorBanner).getByRole('button', { name: /retry/i }));
+
+    const tableList = await within(dialog).findByTestId('clear-destination-table-list');
+    expect(policyVersionRequests).toBeGreaterThan(countBeforeRetry);
+    expect(within(tableList).getByText('dbo.Patients')).toBeInTheDocument();
+    expect(within(dialog).getByTestId('clear-destination-submit')).toBeEnabled();
+    await user.click(within(dialog).getByRole('button', { name: /^cancel$/i }));
+    initialRender.unmount();
+
+    // Verify missing preselected table warning when retrying a clear_only run whose table left the policy.
+    const staleClearRunId = '00000000-0000-4000-8040-000000009930';
+    server.use(
+      http.get(`${API_BASE}/runs/${staleClearRunId}`, () =>
+        HttpResponse.json({
+          id: staleClearRunId,
+          pipeline_id: PIPELINE_CLINICAL,
+          pipeline_name: 'clinical-lowerenv-to-clickhouse',
+          policy_version_id: '00000000-0000-4000-8009-000000000002',
+          snapshot_id: null,
+          status: 'failed',
+          read_mode: 'selective',
+          partitions_total: 1,
+          partitions_completed: 0,
+          data_committed: false,
+          post_job_results: [],
+          destination_targets: [],
+          selected_tables: ['dbo.Patients', 'dbo.RemovedTable'],
+          policy_tables_total: 3,
+          clear_only: true,
+          partitions: [],
+          rows_in: 0,
+          rows_out: 0,
+          bytes_written: 0,
+          key_versions: {},
+          triggered_by: '00000000-0000-4000-8001-000000000005',
+          started_at: '2026-12-20T12:00:00Z',
+          finished_at: '2026-12-20T12:00:12Z',
+          commit_id: null,
+          stage_id: null,
+        }),
+      ),
+    );
+
+    try {
+      window.history.replaceState(null, '', `/pipelines?runId=${staleClearRunId}`);
+      const staleRender = renderAppAs('riley.operator');
+      const retryStaleBtn = await screen.findByTestId('run-detail-retry-clear-btn');
+      await user.click(retryStaleBtn);
+
+      const staleDialog = await screen.findByRole('dialog', { name: /clear destination/i });
+      const missingWarning = await within(staleDialog).findByTestId(
+        'clear-destination-missing-tables-warning',
+      );
+      expect(missingWarning).toHaveTextContent(/dbo\.RemovedTable/i);
+      staleRender.unmount();
+    } finally {
+      window.history.replaceState(null, '', '/');
+    }
+  });
+
+  it('displays schemaless table row counts and aggregate estimated impact in ClearDestinationModal', async () => {
+    const user = userEvent.setup();
+    const schemalessClearRunId = '00000000-0000-4000-8040-000000009940';
+
+    server.use(
+      http.get(`${API_BASE}/policies/${POLICY_CLINICAL}/export`, () =>
+        HttpResponse.json({
+          policy: {
+            id: POLICY_CLINICAL,
+            name: 'Lower-Env Clinical De-ID',
+            description: 'Schemaless policy test',
+            target_mode: 'raw',
+            created_at: '2026-12-01T00:00:00Z',
+            updated_at: '2026-12-01T00:00:00Z',
+          },
+          version: {
+            id: '00000000-0000-4000-8009-000000000002',
+            policy_id: POLICY_CLINICAL,
+            version: 2,
+            status: 'approved',
+            yaml_hash: 'sha256:schemaless',
+            created_by: '00000000-0000-4000-8001-000000000005',
+            created_at: '2026-12-01T00:00:00Z',
+            definition: {
+              tables: [
+                { schema_name: '', table_name: 'users', columns: [] },
+                { schema_name: '', table_name: 'orders', columns: [] },
+                { schema_name: '', table_name: 'invoices', columns: [] },
+                { schema_name: '', table_name: 'audit_events', columns: [] },
+              ],
+            },
+          },
+          approvals: [],
+        }),
+      ),
+      http.get(`${API_BASE}/pipelines/${PIPELINE_CLINICAL}/sync-summary`, () =>
+        HttpResponse.json({
+          pipeline_id: PIPELINE_CLINICAL,
+          limit: 8,
+          runs: [],
+          tables: [
+            {
+              table_schema: '',
+              table_name: 'users',
+              latest_status: 'committed',
+              last_committed_at: '2026-12-20T10:00:30Z',
+              latest_run_id: '00000000-0000-4000-8040-000000000001',
+              rows_out: 142850,
+              bytes_written: 65536,
+              error_kind: null,
+            },
+            {
+              table_schema: '',
+              table_name: 'orders',
+              latest_status: 'committed',
+              last_committed_at: '2026-12-20T10:00:30Z',
+              latest_run_id: '00000000-0000-4000-8040-000000000001',
+              rows_out: 68410,
+              bytes_written: 32768,
+              error_kind: null,
+            },
+            {
+              table_schema: '',
+              table_name: 'invoices',
+              latest_status: 'committed',
+              last_committed_at: '2026-12-20T10:00:30Z',
+              latest_run_id: '00000000-0000-4000-8040-000000000001',
+              rows_out: 19320,
+              bytes_written: 16384,
+              error_kind: null,
+            },
+            {
+              table_schema: '',
+              table_name: 'audit_events',
+              latest_status: 'committed',
+              last_committed_at: '2026-12-20T10:00:30Z',
+              latest_run_id: '00000000-0000-4000-8040-000000000001',
+              rows_out: 8104,
+              bytes_written: 8192,
+              error_kind: null,
+            },
+          ],
+        }),
+      ),
+      http.get(`${API_BASE}/runs/${schemalessClearRunId}`, () =>
+        HttpResponse.json({
+          id: schemalessClearRunId,
+          pipeline_id: PIPELINE_CLINICAL,
+          pipeline_name: 'clinical-lowerenv-to-clickhouse',
+          policy_version_id: '00000000-0000-4000-8009-000000000002',
+          snapshot_id: null,
+          status: 'failed',
+          read_mode: 'selective',
+          partitions_total: 2,
+          partitions_completed: 0,
+          data_committed: false,
+          post_job_results: [],
+          destination_targets: [],
+          selected_tables: ['users', 'orders'],
+          policy_tables_total: 4,
+          clear_only: true,
+          partitions: [],
+          rows_in: 0,
+          rows_out: 0,
+          bytes_written: 0,
+          key_versions: {},
+          triggered_by: '00000000-0000-4000-8001-000000000005',
+          started_at: '2026-12-20T12:00:00Z',
+          finished_at: '2026-12-20T12:00:12Z',
+          commit_id: null,
+          stage_id: null,
+        }),
+      ),
+    );
+
+    try {
+      window.history.replaceState(null, '', `/pipelines?runId=${schemalessClearRunId}`);
+      renderAppAs('riley.operator');
+
+      const retryBtn = await screen.findByTestId('run-detail-retry-clear-btn');
+      expect(retryBtn).toHaveTextContent('Retry Clear Selected Tables (2)');
+      await user.click(retryBtn);
+
+      const dialog = await screen.findByRole('dialog', { name: /clear destination/i });
+      const tableList = await within(dialog).findByTestId('clear-destination-table-list');
+
+      expect(await within(tableList).findByText('142,850 rows')).toBeInTheDocument();
+      expect(within(tableList).getByText('68,410 rows')).toBeInTheDocument();
+      expect(within(tableList).getByText('19,320 rows')).toBeInTheDocument();
+      expect(within(tableList).getByText('8,104 rows')).toBeInTheDocument();
+
+      const warningNote = within(dialog).getByRole('note');
+      expect(warningNote).toHaveTextContent(
+        /estimated impact:\s*211,260 rows across 2 selected tables/i,
+      );
+
+      await user.click(within(dialog).getByRole('radio', { name: /all policy tables/i }));
+      expect(warningNote).toHaveTextContent(
+        /estimated impact:\s*238,684 rows across 4 policy tables/i,
+      );
+    } finally {
+      window.history.replaceState(null, '', '/');
+    }
+  });
+
   it('shows degraded unverified warning with Retry when GET /pipelines fails in Create, Edit, and Clone forms without blocking submission', async () => {
     const user = userEvent.setup();
     let failUnfilteredPipelines = true;
