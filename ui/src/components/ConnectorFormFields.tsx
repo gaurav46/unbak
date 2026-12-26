@@ -6,6 +6,7 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
+  Info,
   Loader2,
   ShieldCheck,
   X,
@@ -466,7 +467,7 @@ export function connectionToForm(conn: Connection): ConnectionFormState {
 function validateAndApplySshTunnelConfig(
   form: SshTunnelFormFields,
   config: Record<string, unknown>,
-  opts: { validateUuid: boolean },
+  opts: { validateUuid: boolean; keys?: readonly SecretRef[] },
   recordError: (field: SshTunnelFieldKey, message: string) => void,
 ): string | null {
   if (form.sshTunnelMethod === 'none') {
@@ -520,6 +521,15 @@ function validateAndApplySshTunnelConfig(
       'SSH Tunnel Secret ID must be a valid UUID (e.g. xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx).',
     );
     hasError = true;
+  } else if (opts.keys) {
+    const selectedSshKey = opts.keys.find((k) => k.id === sshSecretId);
+    if (selectedSshKey && selectedSshKey.purpose !== 'ssh_tunnel_credential') {
+      recordError(
+        'sshTunnelSecretId',
+        `Selected key ${selectedSshKey.name} has purpose ${selectedSshKey.purpose} and cannot be used for SSH tunneling. Select an ssh_tunnel_credential secret.`,
+      );
+      hasError = true;
+    }
   }
 
   if (!hasError) {
@@ -551,8 +561,14 @@ export type ConnectionFieldErrors = Partial<Record<ConnectionFieldKey, string>>;
 type CommonConnectorFieldKey = 'name' | 'secretId' | 'advancedJson';
 
 function validateCommonConnectorFields<K extends string>(
-  form: { name: string; secretId: string; advancedJson: string },
-  opts: { requireName: boolean; validateUuid: boolean; nameLabel: string },
+  form: { name: string; kind: string; secretId: string; advancedJson: string },
+  opts: {
+    requireName: boolean;
+    validateUuid: boolean;
+    nameLabel: string;
+    targetKind: 'connection' | 'sink';
+    keys?: readonly SecretRef[];
+  },
 ) {
   const fieldErrors: Partial<Record<K | CommonConnectorFieldKey, string>> = {};
   let firstInvalidField: (K | CommonConnectorFieldKey) | undefined;
@@ -569,11 +585,22 @@ function validateCommonConnectorFields<K extends string>(
   }
 
   const secretId = form.secretId.trim() || null;
-  if (secretId && opts.validateUuid && !UUID_RE.test(secretId)) {
-    recordError(
-      'secretId',
-      'Secret ID must be a valid UUID (e.g. xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx).',
-    );
+  if (secretId) {
+    if (opts.validateUuid && !UUID_RE.test(secretId)) {
+      recordError(
+        'secretId',
+        'Secret ID must be a valid UUID (e.g. xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx).',
+      );
+    } else if (opts.keys) {
+      const selectedKey = opts.keys.find((k) => k.id === secretId);
+      const allowedPurposes = allowedConnectorSecretPurposes(opts.targetKind, form.kind);
+      if (selectedKey && !allowedPurposes.includes(selectedKey.purpose)) {
+        recordError(
+          'secretId',
+          `Selected key ${selectedKey.name} has purpose ${selectedKey.purpose} and cannot be used as a ${opts.targetKind} credential. Allowed purposes: ${allowedPurposes.join(', ')}.`,
+        );
+      }
+    }
   }
 
   const advanced = parseAdvancedJson(form.advancedJson);
@@ -623,6 +650,7 @@ export function validateAndBuildConnectionPayload(
     validateCommonConnectorFields<ConnectionFieldKey>(form, {
       ...opts,
       nameLabel: 'Connection Name',
+      targetKind: 'connection',
     });
   if (form.kind === 'mssql-bak') {
     const uri = form.uri.trim();
@@ -878,7 +906,7 @@ export const SINK_FIELD_ID_SUFFIX: Record<SinkFieldKey, string> = {
 
 export function validateAndBuildSinkPayload(
   form: SinkFormState,
-  opts: { requireName: boolean; validateUuid: boolean },
+  opts: { requireName: boolean; validateUuid: boolean; keys?: readonly SecretRef[] },
 ): {
   error?: string;
   fieldErrors?: SinkFieldErrors;
@@ -894,6 +922,7 @@ export function validateAndBuildSinkPayload(
     validateCommonConnectorFields<SinkFieldKey>(form, {
       ...opts,
       nameLabel: 'Sink Name',
+      targetKind: 'sink',
     });
   let objectStoreUrl: string | null = null;
 
@@ -1058,6 +1087,7 @@ function SecretKeyField({
   value,
   onChange,
   error,
+  clearedSecretNotice,
   canReadKeys,
   canManageKeys,
   keys,
@@ -1073,6 +1103,7 @@ function SecretKeyField({
   value: string;
   onChange: (next: string) => void;
   error?: string;
+  clearedSecretNotice?: string | null;
   canReadKeys: boolean;
   canManageKeys: boolean;
   keys: readonly SecretRef[];
@@ -1169,6 +1200,15 @@ function SecretKeyField({
           )}
         </div>
         <FieldError id={errorId} error={error} />
+        {clearedSecretNotice && (
+          <div
+            role="status"
+            className="mt-1.5 flex items-start gap-2 rounded-md border border-amber-300 bg-amber-50 px-2.5 py-2 text-xs text-amber-900"
+          >
+            <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700" aria-hidden="true" />
+            <span>{clearedSecretNotice}</span>
+          </div>
+        )}
         {hasDisallowedSelectedKey && selectedKey ? (
           <p
             id={hintId}
@@ -1731,6 +1771,7 @@ function ConnectorTailFields(props: {
     patch: Partial<SshTunnelFormFields & { advancedJson: string; secretId: string }>,
   ) => void;
   fieldErrors: Partial<Record<'advancedJson' | 'secretId' | SshTunnelFieldKey, string>>;
+  clearedSecretNotice?: string | null;
   canReadKeys: boolean;
   canManageKeys: boolean;
   keys: readonly SecretRef[];
@@ -1746,6 +1787,7 @@ function ConnectorTailFields(props: {
     value,
     onPatch,
     fieldErrors,
+    clearedSecretNotice,
     onCreateSecret,
     onCreateSshTunnelSecret,
     ...keyAccess
@@ -1775,6 +1817,7 @@ function ConnectorTailFields(props: {
         value={value.secretId}
         onChange={(secretId) => onPatch({ secretId })}
         error={fieldErrors.secretId}
+        clearedSecretNotice={clearedSecretNotice}
         allowedPurposes={allowedConnectorSecretPurposes(targetKind, value.kind)}
         onCreateSecret={onCreateSecret}
       />
@@ -1855,6 +1898,29 @@ export function ConnectionStructuredFields({
   onCreateTlsSecret?: () => void;
 }) {
   const endpointUrlInputRef = useRef<HTMLInputElement>(null);
+  const [clearedSecretNotice, setClearedSecretNotice] = useState<string | null>(null);
+
+  const handleKindChange = (nextKind: string) => {
+    if (nextKind === value.kind) return;
+    const nextForm = emptyConnectionForm(nextKind);
+    nextForm.name = value.name;
+    const selectedKey =
+      value.secretId.trim() !== ''
+        ? tailKeyProps.keys.find((k) => k.id === value.secretId)
+        : undefined;
+    const allowed = allowedConnectorSecretPurposes('connection', nextKind);
+    if (selectedKey && !allowed.includes(selectedKey.purpose)) {
+      nextForm.secretId = '';
+      const nextKindLabel = SOURCE_KINDS.find((k) => k.value === nextKind)?.label ?? nextKind;
+      setClearedSecretNotice(
+        `Previous ${selectedKey.purpose} secret (${selectedKey.name}) was cleared because ${nextKindLabel} does not accept ${selectedKey.purpose}.`,
+      );
+    } else {
+      nextForm.secretId = value.secretId;
+      setClearedSecretNotice(null);
+    }
+    onChange(nextForm);
+  };
 
   return (
     <div className="space-y-3">
@@ -1877,7 +1943,7 @@ export function ConnectionStructuredFields({
             <Select
               {...controlProps}
               value={value.kind}
-              onChange={(e) => onChange({ ...value, kind: e.target.value })}
+              onChange={(e) => handleKindChange(e.target.value)}
               className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm"
             >
               {SOURCE_KINDS.map((k) => (
@@ -2171,8 +2237,14 @@ export function ConnectionStructuredFields({
         showSshTunnel={value.kind === 'postgres'}
         advancedJsonPlaceholder='{"connect_timeout_secs": 15}'
         value={value}
-        onPatch={(patch) => onChange({ ...value, ...patch })}
+        onPatch={(patch) => {
+          if ('secretId' in patch && patch.secretId) {
+            setClearedSecretNotice(null);
+          }
+          onChange({ ...value, ...patch });
+        }}
         fieldErrors={fieldErrors}
+        clearedSecretNotice={value.secretId === '' ? clearedSecretNotice : null}
       />
     </div>
   );
@@ -2199,6 +2271,29 @@ export function SinkStructuredFields({
   const clickhouseEndpointInputRef = useRef<HTMLInputElement>(null);
   const icebergCatalogUriInputRef = useRef<HTMLInputElement>(null);
   const icebergEndpointUrlInputRef = useRef<HTMLInputElement>(null);
+  const [clearedSecretNotice, setClearedSecretNotice] = useState<string | null>(null);
+
+  const handleKindChange = (nextKind: string) => {
+    if (nextKind === value.kind) return;
+    const nextForm = emptySinkForm(nextKind);
+    nextForm.name = value.name;
+    const selectedKey =
+      value.secretId.trim() !== ''
+        ? tailKeyProps.keys.find((k) => k.id === value.secretId)
+        : undefined;
+    const allowed = allowedConnectorSecretPurposes('sink', nextKind);
+    if (selectedKey && !allowed.includes(selectedKey.purpose)) {
+      nextForm.secretId = '';
+      const nextKindLabel = SINK_KINDS.find((k) => k.value === nextKind)?.label ?? nextKind;
+      setClearedSecretNotice(
+        `Previous ${selectedKey.purpose} secret (${selectedKey.name}) was cleared because ${nextKindLabel} does not accept ${selectedKey.purpose}.`,
+      );
+    } else {
+      nextForm.secretId = value.secretId;
+      setClearedSecretNotice(null);
+    }
+    onChange(nextForm);
+  };
 
   return (
     <div className="space-y-3">
@@ -2221,7 +2316,7 @@ export function SinkStructuredFields({
             <Select
               {...controlProps}
               value={value.kind}
-              onChange={(e) => onChange({ ...value, kind: e.target.value })}
+              onChange={(e) => handleKindChange(e.target.value)}
               className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm"
             >
               {SINK_KINDS.map((k) => (
@@ -2476,8 +2571,14 @@ export function SinkStructuredFields({
         showSshTunnel={value.kind === 'clickhouse'}
         advancedJsonPlaceholder='{"retries": 3}'
         value={value}
-        onPatch={(patch) => onChange({ ...value, ...patch })}
+        onPatch={(patch) => {
+          if ('secretId' in patch && patch.secretId) {
+            setClearedSecretNotice(null);
+          }
+          onChange({ ...value, ...patch });
+        }}
         fieldErrors={fieldErrors}
+        clearedSecretNotice={value.secretId === '' ? clearedSecretNotice : null}
       />
     </div>
   );

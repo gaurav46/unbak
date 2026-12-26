@@ -552,7 +552,10 @@ export function ConnectionsSnapshotsScreen({
     emptyForm: emptySinkForm,
     itemToForm: sinkToForm,
     validatePayload: (form, opts) => {
-      const built = validateAndBuildSinkPayload(form, opts);
+      const built = validateAndBuildSinkPayload(form, {
+        ...opts,
+        keys: connectorKeys,
+      });
       if (built.error) {
         return {
           error: built.error,
@@ -592,69 +595,188 @@ export function ConnectionsSnapshotsScreen({
 
   const connSaveRef = useRef(connCrud.saveEditAsync);
   const connDiscardRef = useRef(connCrud.discardEdit);
+  const connAddSaveRef = useRef(connCrud.saveAddAsync);
+  const connAddDiscardRef = useRef(connCrud.discardAdd);
   const sinkSaveRef = useRef(sinkCrud.saveEditAsync);
   const sinkDiscardRef = useRef(sinkCrud.discardEdit);
+  const sinkAddSaveRef = useRef(sinkCrud.saveAddAsync);
+  const sinkAddDiscardRef = useRef(sinkCrud.discardAdd);
 
   useEffect(() => {
     connSaveRef.current = connCrud.saveEditAsync;
     connDiscardRef.current = connCrud.discardEdit;
+    connAddSaveRef.current = connCrud.saveAddAsync;
+    connAddDiscardRef.current = connCrud.discardAdd;
     sinkSaveRef.current = sinkCrud.saveEditAsync;
     sinkDiscardRef.current = sinkCrud.discardEdit;
-  }, [connCrud.saveEditAsync, connCrud.discardEdit, sinkCrud.saveEditAsync, sinkCrud.discardEdit]);
+    sinkAddSaveRef.current = sinkCrud.saveAddAsync;
+    sinkAddDiscardRef.current = sinkCrud.discardAdd;
+  }, [
+    connCrud.saveEditAsync,
+    connCrud.discardEdit,
+    connCrud.saveAddAsync,
+    connCrud.discardAdd,
+    sinkCrud.saveEditAsync,
+    sinkCrud.discardEdit,
+    sinkCrud.saveAddAsync,
+    sinkCrud.discardAdd,
+  ]);
 
   const editingConnName =
     connections.find((c) => c.id === connCrud.editingId)?.name ??
     (connCrud.editForm.name.trim() || 'this connection');
+  const addingConnName = connCrud.addForm.name.trim() || 'New source connection';
   const editingSinkName =
     sinks.find((s) => s.id === sinkCrud.editingId)?.name ??
     (sinkCrud.editForm.name.trim() || 'this sink');
+  const addingSinkName = sinkCrud.addForm.name.trim() || 'New target sink';
 
   useEffect(() => {
     if (!onRegisterDirtyGuard) return;
+
+    type DirtyFormKey = 'edit-connection' | 'add-connection' | 'edit-sink' | 'add-sink';
+    interface DirtyFormEntry {
+      key: DirtyFormKey;
+      name: string;
+      roleLabel: string;
+      validationError: string | null;
+      discard: () => void;
+      save: () => Promise<void>;
+    }
+
+    const dirtyForms: DirtyFormEntry[] = [];
     if (connCrud.isEditDirty) {
-      onRegisterDirtyGuard({
-        title: 'Unsaved connection changes',
-        description: (
-          <>
-            You have unsaved edits on <strong>{editingConnName}</strong>. Save them, discard them,
-            or stay on this connection?
-          </>
-        ),
-        saveLabel: 'Save & continue',
-        canSave: connCrud.editValidationError === null,
-        saveDisabledReason: connCrud.editValidationError ?? undefined,
+      dirtyForms.push({
+        key: 'edit-connection',
+        name: editingConnName,
+        roleLabel: 'Edit source connection',
+        validationError: connCrud.editValidationError,
         discard: () => connDiscardRef.current(),
         save: () => connSaveRef.current(),
       });
-      return () => onRegisterDirtyGuard(null);
+    }
+    if (connCrud.isAddDirty) {
+      dirtyForms.push({
+        key: 'add-connection',
+        name: addingConnName,
+        roleLabel: 'New source connection',
+        validationError: connCrud.addValidationError,
+        discard: () => connAddDiscardRef.current(),
+        save: () => connAddSaveRef.current(),
+      });
     }
     if (sinkCrud.isEditDirty) {
-      onRegisterDirtyGuard({
-        title: 'Unsaved sink changes',
-        description: (
-          <>
-            You have unsaved edits on <strong>{editingSinkName}</strong>. Save them, discard them,
-            or stay on this sink?
-          </>
-        ),
-        saveLabel: 'Save & continue',
-        canSave: sinkCrud.editValidationError === null,
-        saveDisabledReason: sinkCrud.editValidationError ?? undefined,
+      dirtyForms.push({
+        key: 'edit-sink',
+        name: editingSinkName,
+        roleLabel: 'Edit target sink',
+        validationError: sinkCrud.editValidationError,
         discard: () => sinkDiscardRef.current(),
         save: () => sinkSaveRef.current(),
       });
+    }
+    if (sinkCrud.isAddDirty) {
+      dirtyForms.push({
+        key: 'add-sink',
+        name: addingSinkName,
+        roleLabel: 'New target sink',
+        validationError: sinkCrud.addValidationError,
+        discard: () => sinkAddDiscardRef.current(),
+        save: () => sinkAddSaveRef.current(),
+      });
+    }
+
+    if (dirtyForms.length === 0) {
+      onRegisterDirtyGuard(null);
+      return undefined;
+    }
+
+    const firstValidationError =
+      dirtyForms.find((entry) => entry.validationError !== null)?.validationError ?? null;
+
+    if (dirtyForms.length === 1) {
+      const single = dirtyForms[0]!;
+      const isConnection = single.key === 'edit-connection' || single.key === 'add-connection';
+      const isAdd = single.key === 'add-connection' || single.key === 'add-sink';
+      onRegisterDirtyGuard({
+        title: isConnection ? 'Unsaved connection changes' : 'Unsaved sink changes',
+        description: isAdd ? (
+          <>
+            You have unsaved draft inputs for <strong>{single.name}</strong>. Save them, discard
+            them, or stay on this form?
+          </>
+        ) : (
+          <>
+            You have unsaved edits on <strong>{single.name}</strong>. Save them, discard them, or
+            stay on this {isConnection ? 'connection' : 'sink'}?
+          </>
+        ),
+        saveLabel: 'Save & continue',
+        canSave: firstValidationError === null,
+        saveDisabledReason: firstValidationError ?? undefined,
+        discard: () => single.discard(),
+        save: () => single.save(),
+      });
       return () => onRegisterDirtyGuard(null);
     }
-    onRegisterDirtyGuard(null);
-    return undefined;
+
+    onRegisterDirtyGuard({
+      title: 'Unsaved connector changes',
+      description: (
+        <div className="space-y-2.5">
+          <p>You have unsaved changes in {dirtyForms.length} forms:</p>
+          <ul className="space-y-1.5 rounded-lg border border-outline bg-slate-50 p-3">
+            {dirtyForms.map((entry) => (
+              <li key={entry.key} className="flex items-start gap-2 text-xs text-slate-900">
+                <span
+                  className={`mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full ${
+                    entry.validationError ? 'bg-rose-600' : 'bg-indigo-600'
+                  }`}
+                  aria-hidden="true"
+                />
+                <span>
+                  <strong className="font-semibold">{entry.name}</strong> ({entry.roleLabel}) —{' '}
+                  {entry.validationError ? (
+                    <span className="font-medium text-rose-700">{entry.validationError}</span>
+                  ) : (
+                    <span className="font-medium text-indigo-700">Ready to save</span>
+                  )}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      ),
+      discardLabel: 'Discard all changes',
+      saveLabel: 'Save & continue',
+      canSave: firstValidationError === null,
+      saveDisabledReason: firstValidationError ?? undefined,
+      discard: () => {
+        for (const entry of dirtyForms) {
+          entry.discard();
+        }
+      },
+      save: async () => {
+        for (const entry of dirtyForms) {
+          await entry.save();
+        }
+      },
+    });
+    return () => onRegisterDirtyGuard(null);
   }, [
     onRegisterDirtyGuard,
     connCrud.isEditDirty,
     connCrud.editValidationError,
     editingConnName,
+    connCrud.isAddDirty,
+    connCrud.addValidationError,
+    addingConnName,
     sinkCrud.isEditDirty,
     sinkCrud.editValidationError,
     editingSinkName,
+    sinkCrud.isAddDirty,
+    sinkCrud.addValidationError,
+    addingSinkName,
   ]);
 
   // Delete confirmation dialog state
