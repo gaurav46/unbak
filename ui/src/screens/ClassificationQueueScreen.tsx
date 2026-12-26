@@ -1777,6 +1777,7 @@ export function ClassificationQueueScreen({
                   message={reviewMessage}
                   tone={reviewTone}
                   testId="classification-status-region"
+                  returnFocusRef={searchInputRef}
                   className="mt-4"
                   action={
                     failedReviewsById.size > 0
@@ -1847,7 +1848,8 @@ export function ClassificationQueueScreen({
                     onRetry={() => void suggestionsQuery.refetch()}
                     isRetrying={suggestionsQuery.isFetching}
                     loadingLabel="Loading classification suggestions…"
-                    loadingClassName="rounded-xl border border-slate-200 bg-white px-5 py-8"
+                    loadingVariant="cards"
+                    loadingCount={4}
                     errorTitle="Unable to load classification suggestions."
                     empty={
                       <EmptyState
@@ -2001,9 +2003,10 @@ function CustomRulePacksPanel({
     pendingDismissedPackErrorIdRef.current = null;
     const active = document.activeElement;
     if (active === null || active === document.body) {
-      restoreFocusOrFallback({
-        current: packSwitchRefs.current.get(dismissedPackId) ?? null,
-      });
+      const switchEl = packSwitchRefs.current.get(dismissedPackId) ?? null;
+      restoreFocusOrFallback(
+        switchEl && !switchEl.disabled ? { current: switchEl } : rulePacksHeadingRef,
+      );
     }
   }, [packErrorsById]);
 
@@ -2188,6 +2191,7 @@ function CustomRulePacksPanel({
   const handleRetryPackToggle = (packId: string) => {
     const failed = packErrorsByIdRef.current.get(packId);
     if (!failed) return;
+    pendingDismissedPackErrorIdRef.current = packId;
     togglePackEnabled(failed.packId, failed.packName, failed.nextEnabled);
   };
 
@@ -2341,7 +2345,8 @@ function CustomRulePacksPanel({
         onRetry={() => void packsQuery.refetch()}
         isRetrying={packsQuery.isFetching}
         loadingLabel="Loading classification rule packs…"
-        loadingClassName="rounded-xl border border-slate-200 bg-white px-5 py-8"
+        loadingVariant="list"
+        loadingCount={4}
         errorTitle="Unable to load classification rule packs."
       >
         <div className="space-y-5">
@@ -2539,9 +2544,16 @@ function CustomRulePacksPanel({
                           <div className="flex items-center gap-2 shrink-0">
                             <button
                               type="button"
-                              disabled={isToggling}
-                              onClick={() => handleRetryPackToggle(pack.id)}
-                              className="font-semibold underline hover:text-rose-950 disabled:cursor-not-allowed disabled:opacity-50"
+                              aria-disabled={isToggling || undefined}
+                              aria-busy={isToggling || undefined}
+                              onClick={(event) => {
+                                if (isToggling) {
+                                  event.preventDefault();
+                                  return;
+                                }
+                                handleRetryPackToggle(pack.id);
+                              }}
+                              className="font-semibold underline hover:text-rose-950 aria-disabled:cursor-not-allowed aria-disabled:opacity-50"
                             >
                               Retry
                             </button>
@@ -2708,7 +2720,7 @@ const VirtualizedSuggestionList = memo(function VirtualizedSuggestionList({
   const totalHeight = rowVirtualizer.getTotalSize();
   const virtualRangeKey =
     virtualItems.length > 0
-      ? `${virtualItems[0]?.index ?? -1}:${virtualItems[virtualItems.length - 1]?.index ?? -1}:${virtualItems.length}`
+      ? `${virtualItems[0]?.index ?? -1}:${virtualItems.at(-1)?.index ?? -1}:${virtualItems.length}`
       : 'empty';
 
   const scrollToCardIndex = useCallback(
@@ -2918,6 +2930,7 @@ const SuggestionCard = memo(function SuggestionCard({
   const remaskButtonRef = useRef<HTMLButtonElement | null>(null);
   const unmaskTriggerRef = useRef<HTMLButtonElement | null>(null);
   const acceptButtonRef = useRef<HTMLButtonElement | null>(null);
+  const cardHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const armRemaskFocusRestore = useDismissFocusRestore({
     isVisible: Boolean(unmasked),
     returnFocusRef: unmaskTriggerRef,
@@ -2925,6 +2938,7 @@ const SuggestionCard = memo(function SuggestionCard({
   const armReviewErrorFocusRestore = useDismissFocusRestore({
     isVisible: Boolean(reviewError),
     returnFocusRef: acceptButtonRef,
+    fallbackRef: cardHeadingRef,
   });
 
   const qualifiedName = `${sug.table_ref}.${sug.column_name}`;
@@ -2968,7 +2982,10 @@ const SuggestionCard = memo(function SuggestionCard({
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
               <h2
-                ref={headingRef}
+                ref={(node) => {
+                  cardHeadingRef.current = node;
+                  headingRef?.(node);
+                }}
                 tabIndex={-1}
                 className="rounded-sm font-mono text-sm font-bold text-slate-900 break-all sm:break-normal"
               >
@@ -3072,9 +3089,17 @@ const SuggestionCard = memo(function SuggestionCard({
               <div className="flex items-center gap-2 shrink-0">
                 <button
                   type="button"
-                  disabled={isCardPending}
-                  onClick={() => onRetryReview(sug.id)}
-                  className="font-semibold underline hover:text-rose-950 disabled:cursor-not-allowed disabled:opacity-50"
+                  aria-disabled={isCardPending || undefined}
+                  aria-busy={isCardPending || undefined}
+                  onClick={(event) => {
+                    if (isCardPending) {
+                      event.preventDefault();
+                      return;
+                    }
+                    armReviewErrorFocusRestore();
+                    onRetryReview(sug.id);
+                  }}
+                  className="font-semibold underline hover:text-rose-950 aria-disabled:cursor-not-allowed aria-disabled:opacity-50"
                 >
                   Retry
                 </button>

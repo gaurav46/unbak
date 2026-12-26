@@ -145,14 +145,14 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           command: check
-          arguments: --all-features
+          arguments: --all-features --locked
       - name: Check fuzz workspace
         if: needs.detect.outputs.fuzz == 'true'
         uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           manifest-path: fuzz/Cargo.toml
           command: check
-          arguments: --all-features --config deny.toml
+          arguments: --all-features --locked --config deny.toml
 
   fuzz-smoke-target:
     name: Fuzz smoke · ${{ matrix.target }}
@@ -220,7 +220,7 @@ jobs:
           exit 1
 
   ui-checks:
-    name: UI · lint, typecheck, test, build
+    name: UI · lint, typecheck, build
     needs: detect
     if: needs.detect.outputs.ui == 'true'
     runs-on: ubuntu-latest
@@ -247,8 +247,29 @@ jobs:
       - run: npm run lint
       - run: npm run check:unused
       - run: npm run typecheck
-      - run: npm test
       - run: npm run build
+
+  ui-unit:
+    name: UI · unit tests
+    needs: detect
+    if: needs.detect.outputs.ui == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: ui
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          # Keep in step with the `ui` service image (node:26-alpine) in deploy/docker-compose.yml.
+          node-version: 26
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - run: npm ci
+      - run: npm test
 
   ui-e2e:
     name: UI · Playwright E2E
@@ -298,7 +319,7 @@ jobs:
 
   ui:
     name: UI · lint, typecheck, test, build, e2e
-    needs: [detect, ui-checks, ui-e2e]
+    needs: [detect, ui-checks, ui-unit, ui-e2e]
     if: always() && !cancelled()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -308,6 +329,7 @@ jobs:
           DETECT_RESULT: ${{ needs.detect.result }}
           UI_ENABLED: ${{ needs.detect.outputs.ui }}
           UI_CHECKS_RESULT: ${{ needs.ui-checks.result }}
+          UI_UNIT_RESULT: ${{ needs.ui-unit.result }}
           UI_E2E_RESULT: ${{ needs.ui-e2e.result }}
         run: |
           if [ "$DETECT_RESULT" != "success" ]; then
@@ -318,11 +340,11 @@ jobs:
             echo "UI not enabled; skipping."
             exit 0
           fi
-          if [ "$UI_CHECKS_RESULT" = "success" ] && [ "$UI_E2E_RESULT" = "success" ]; then
-            echo "All UI checks and Playwright E2E tests passed."
+          if [ "$UI_CHECKS_RESULT" = "success" ] && [ "$UI_UNIT_RESULT" = "success" ] && [ "$UI_E2E_RESULT" = "success" ]; then
+            echo "All UI checks, unit tests, and Playwright E2E tests passed."
             exit 0
           fi
-          echo "::error::UI checks did not succeed (ui-checks: $UI_CHECKS_RESULT, ui-e2e: $UI_E2E_RESULT)"
+          echo "::error::UI checks did not succeed (ui-checks: $UI_CHECKS_RESULT, ui-unit: $UI_UNIT_RESULT, ui-e2e: $UI_E2E_RESULT)"
           exit 1
 
   docs:

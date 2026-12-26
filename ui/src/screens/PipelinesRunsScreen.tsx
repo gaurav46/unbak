@@ -52,9 +52,9 @@ import {
   ManagePipelineTagsModal,
   PipelineTagPill,
   PipelineTagSelector,
-  PipelineTagsFilterPopover,
   useReconciledPipelineTagIds,
 } from '../components/PipelineTagControls';
+import { PipelineFiltersPopover } from '../components/PipelineFiltersPopover';
 import {
   healthStatusDotClass,
   healthStatusLabel,
@@ -62,7 +62,11 @@ import {
 } from '../components/PipelineRunSparkline';
 import { PipelineSyncStatusPanel } from '../components/PipelineSyncStatusPanel';
 import { DetailPopover } from '../components/DetailPopover';
-import { type HealthQueryState, WorkspaceHealthStrip } from '../components/WorkspaceHealthStrip';
+import {
+  type HealthQueryState,
+  HealthStatusFilterChips,
+  WorkspaceHealthAlert,
+} from '../components/WorkspaceHealthStrip';
 import { RunTimelinePanel } from '../components/RunTimelinePanel';
 import { WorkerOfflineBanner } from '../components/WorkerFleetStatus';
 import { VirtualizedList } from '../components/VirtualizedList';
@@ -315,7 +319,7 @@ function capitalize(text: string): string {
 
 function joinActions(actions: readonly string[]): string {
   if (actions.length <= 1) return actions.join('');
-  return `${actions.slice(0, -1).join(', ')} and ${actions[actions.length - 1]}`;
+  return `${actions.slice(0, -1).join(', ')} and ${actions.at(-1)}`;
 }
 
 /**
@@ -1131,7 +1135,7 @@ export function PipelinesRunsScreen({
   }
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-4">
       <StageHandoffBar
         activeStage="pipelines"
         completedStages={governanceReadiness.completedStages}
@@ -1157,125 +1161,123 @@ export function PipelinesRunsScreen({
         <InlineDisclosure open={showCreate} onOpenChange={setShowCreate}>
           {({ open, triggerProps, panelProps, toggle }) => (
             <>
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <h2 id="pipelines-heading" className="text-base font-semibold text-slate-900">
-                  Pipelines
-                </h2>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <h2 id="pipelines-heading" className="text-base font-semibold text-slate-900">
+                    Pipelines
+                  </h2>
+                  <span
+                    data-testid="workspace-health-total"
+                    className="font-mono text-xs text-slate-600 tabular-nums"
+                  >
+                    (
+                    {healthQueryState === 'error' && !healthSummaryQuery.data?.counts
+                      ? '–'
+                      : healthQueryState === 'loading' || !healthSummaryQuery.data?.counts
+                        ? '…'
+                        : healthSummaryQuery.data.counts.total}
+                    )
+                  </span>
+                </div>
               </div>
 
-              <WorkspaceHealthStrip
-                counts={healthSummaryQuery.data?.counts}
-                queryState={healthQueryState}
-                error={healthSummaryQuery.error}
-                isFetching={healthSummaryQuery.isFetching}
-                onRetry={() => void healthSummaryQuery.refetch()}
-                activeStatus={healthStatusFilter}
-                onSelectStatus={setHealthStatusFilter}
-              />
+              <div
+                data-testid="pipelines-toolbar"
+                className="rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 shadow-xs space-y-2"
+              >
+                <WorkspaceHealthAlert
+                  counts={healthSummaryQuery.data?.counts}
+                  queryState={healthQueryState}
+                  error={healthSummaryQuery.error}
+                  isFetching={healthSummaryQuery.isFetching}
+                  onRetry={() => void healthSummaryQuery.refetch()}
+                />
 
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex flex-wrap items-center gap-2">
-                  <div className="relative">
-                    <Search
-                      className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500"
-                      aria-hidden="true"
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2 min-w-0">
+                    <div className="relative">
+                      <Search
+                        className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500"
+                        aria-hidden="true"
+                      />
+                      <TextInput
+                        ref={pipelineSearchRef}
+                        type="search"
+                        value={pipelineSearch}
+                        onChange={(e) => setPipelineSearch(e.target.value)}
+                        placeholder="Search pipelines…"
+                        aria-label="Search pipelines"
+                        className="w-44 sm:w-52 rounded-full pl-8 pr-3 py-1.5 text-xs"
+                      />
+                    </div>
+                    <HealthStatusFilterChips
+                      counts={healthSummaryQuery.data?.counts}
+                      queryState={healthQueryState}
+                      activeStatus={healthStatusFilter}
+                      onSelectStatus={setHealthStatusFilter}
                     />
-                    <TextInput
-                      ref={pipelineSearchRef}
-                      type="search"
-                      value={pipelineSearch}
-                      onChange={(e) => setPipelineSearch(e.target.value)}
-                      placeholder="Search pipelines…"
-                      aria-label="Search pipelines"
-                      className="w-48 sm:w-56 rounded-full pl-8 pr-3 py-1.5 text-xs"
-                    />
-                  </div>
-                  <Select
-                    aria-label="Filter pipelines by source connection"
-                    data-testid="pipeline-connection-filter"
-                    value={effectiveConnectionFilter}
-                    onChange={(e) => setConnectionFilter(e.target.value)}
-                    className="rounded-full px-3 py-1.5 text-xs"
-                  >
-                    <option value="">All sources</option>
-                    {connections.map((conn) => (
-                      <option key={conn.id} value={conn.id}>
-                        {conn.name}
-                      </option>
-                    ))}
-                  </Select>
-                  <Select
-                    aria-label="Filter pipelines by destination sink"
-                    data-testid="pipeline-sink-filter"
-                    value={effectiveSinkFilter}
-                    onChange={(e) => setSinkFilter(e.target.value)}
-                    className="rounded-full px-3 py-1.5 text-xs"
-                  >
-                    <option value="">All sinks</option>
-                    {sinks.map((sink) => (
-                      <option key={sink.id} value={sink.id}>
-                        {sink.name}
-                      </option>
-                    ))}
-                  </Select>
-                  <Select
-                    aria-label="Filter pipelines by schedule status"
-                    value={pipelineScheduleFilter}
-                    onChange={(e) =>
-                      setPipelineScheduleFilter(e.target.value as PipelineScheduleStatus | '')
-                    }
-                    className="rounded-full px-3 py-1.5 text-xs"
-                  >
-                    <option value="">All schedules</option>
-                    <option value="active">Active schedules</option>
-                    <option value="paused">Paused schedules</option>
-                    <option value="manual">Manual schedules</option>
-                  </Select>
-                  <PipelineTagsFilterPopover
-                    tags={workspaceTags}
-                    selectedTagIds={effectiveSelectedTagIds}
-                    usageCounts={tagUsageCounts}
-                    canManage={canCreate}
-                    onToggleTag={handleToggleTagFilter}
-                    onClear={() => setSelectedTagIds([])}
-                    onOpenManage={handleOpenManageTags}
-                  />
-                  {hasPipelineFilters && filteredPipelines.length > 0 && (
-                    <button
-                      type="button"
-                      data-testid="clear-pipeline-filters-btn"
-                      onClick={() => {
-                        armFilterClearFocus();
-                        handleClearPipelineFilters();
+                    <PipelineFiltersPopover
+                      connections={connections}
+                      sinks={sinks}
+                      connectionFilter={effectiveConnectionFilter}
+                      sinkFilter={effectiveSinkFilter}
+                      scheduleFilter={pipelineScheduleFilter}
+                      tags={workspaceTags}
+                      selectedTagIds={effectiveSelectedTagIds}
+                      tagUsageCounts={tagUsageCounts}
+                      canManageTags={canCreate}
+                      onConnectionChange={setConnectionFilter}
+                      onSinkChange={setSinkFilter}
+                      onScheduleChange={setPipelineScheduleFilter}
+                      onToggleTag={handleToggleTagFilter}
+                      onClearTags={() => setSelectedTagIds([])}
+                      onResetPopoverFilters={() => {
+                        setConnectionFilter('');
+                        setSinkFilter('');
+                        setPipelineScheduleFilter('');
+                        setSelectedTagIds([]);
                       }}
-                      className="px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 rounded-full transition-colors focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 cursor-pointer"
+                      onOpenManageTags={handleOpenManageTags}
+                    />
+                    {hasPipelineFilters && filteredPipelines.length > 0 && (
+                      <button
+                        type="button"
+                        data-testid="clear-pipeline-filters-btn"
+                        onClick={() => {
+                          armFilterClearFocus();
+                          handleClearPipelineFilters();
+                        }}
+                        className="px-2.5 py-1 text-xs font-medium text-slate-600 hover:text-slate-900 rounded-full transition-colors focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 cursor-pointer"
+                      >
+                        Clear filters
+                      </button>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 min-w-0">
+                    <OutlinedButton
+                      disabled={!canCreate}
+                      disabledReason="Importing pipelines requires the Operator or Admin role."
+                      onClick={() => {
+                        setActionError(null);
+                        setImportModalOpen(true);
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
                     >
-                      Clear filters
-                    </button>
-                  )}
-                  <OutlinedButton
-                    disabled={!canCreate}
-                    disabledReason="Importing pipelines requires the Operator or Admin role."
-                    onClick={() => {
-                      setActionError(null);
-                      setImportModalOpen(true);
-                    }}
-                    className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
-                  >
-                    <Upload className="h-3.5 w-3.5" aria-hidden="true" />
-                    Import JSON
-                  </OutlinedButton>
+                      <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+                      Import JSON
+                    </OutlinedButton>
+                    <ActionButton
+                      {...triggerProps}
+                      disabled={!canCreate}
+                      disabledReason="Creating pipelines requires the Operator or Admin role."
+                      onClick={toggle}
+                      icon={<Plus className="h-3.5 w-3.5" aria-hidden="true" />}
+                      className="rounded-full px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
+                    >
+                      New Pipeline
+                    </ActionButton>
+                  </div>
                 </div>
-                <ActionButton
-                  {...triggerProps}
-                  disabled={!canCreate}
-                  disabledReason="Creating pipelines requires the Operator or Admin role."
-                  onClick={toggle}
-                  icon={<Plus className="h-3.5 w-3.5" aria-hidden="true" />}
-                  className="rounded-full px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
-                >
-                  New Pipeline
-                </ActionButton>
               </div>
 
               {isBulkScheduleBarVisible && (
@@ -1443,6 +1445,8 @@ export function PipelinesRunsScreen({
           onRetry={() => void filteredPipelinesQuery.refetch()}
           isRetrying={filteredPipelinesQuery.isFetching}
           loadingLabel="Loading pipelines…"
+          loadingVariant="cards"
+          loadingCount={4}
           errorTitle="Unable to load pipelines."
           empty={
             hasPipelineFilters ? (
@@ -2305,6 +2309,8 @@ export function PipelinesRunsScreen({
             onRetry={() => void runsQuery.refetch()}
             isRetrying={runsQuery.isFetching}
             loadingLabel="Loading runs…"
+            loadingVariant="table"
+            loadingCount={5}
             errorTitle="Unable to load runs."
             empty={
               <EmptyState
@@ -2766,7 +2772,6 @@ function ClearDestinationModal({
   const submitDisabled =
     !confirmed ||
     noTablesSelected ||
-    isSubmitting ||
     (scope === 'selected' && policyVersionQuery.isLoading && !initialSelectedTables?.length);
 
   const toggleTable = (tableName: string) => {
@@ -2782,7 +2787,7 @@ function ClearDestinationModal({
 
   const handleSubmit = (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (submitDisabled) return;
+    if (submitDisabled || isSubmitting) return;
     setSubmitError(null);
 
     const body: ClearPipelineRequest = {};
@@ -2973,6 +2978,7 @@ function ClearDestinationModal({
             tone="danger"
             disabled={submitDisabled}
             pending={isSubmitting}
+            preserveFocusWhenPending
             pendingLabel="Clearing…"
             data-testid="clear-destination-submit"
             className="rounded-full px-4 py-1.5 text-xs font-semibold"
@@ -3019,6 +3025,11 @@ function RunOptionsModal({
         : null,
   );
   const [submitError, setSubmitError] = useState<string | null>(null);
+  const [retryingSnapshotsError, setRetryingSnapshotsError] = useState<unknown>(null);
+  const [retryingPolicyError, setRetryingPolicyError] = useState<unknown>(null);
+  const snapshotSelectRef = useRef<HTMLSelectElement | null>(null);
+  const selectAllButtonRef = useRef<HTMLButtonElement | null>(null);
+  const tableFilterInputRef = useRef<HTMLInputElement | null>(null);
   const submitButtonRef = useRef<HTMLButtonElement | null>(null);
   const cancelButtonRef = useRef<HTMLButtonElement | null>(null);
 
@@ -3077,9 +3088,14 @@ function RunOptionsModal({
     return policyTableNames.filter((name) => name.toLowerCase().includes(normalizedSearch));
   }, [policyTableNames, normalizedSearch]);
 
+  const snapshotsBannerError =
+    snapshotsQuery.error ?? (snapshotsQuery.isFetching ? retryingSnapshotsError : null);
+  const policyBannerError =
+    policyVersionQuery.error ?? (policyVersionQuery.isFetching ? retryingPolicyError : null);
+
   const partitionValidation = validatePartitionCountInput(partitionCount);
   const armUnlockFocusRestore = useDismissFocusRestore({
-    isVisible: Boolean(pipeline) && policyVersionQuery.isError && isLockedToRequestedTables,
+    isVisible: Boolean(pipeline) && Boolean(policyBannerError) && isLockedToRequestedTables,
     returnFocusRef: partitionValidation.valid ? submitButtonRef : cancelButtonRef,
   });
 
@@ -3128,6 +3144,11 @@ function RunOptionsModal({
   };
 
   const handleClearSelection = () => {
+    if (selectAllButtonRef.current && !selectAllButtonRef.current.disabled) {
+      selectAllButtonRef.current.focus();
+    } else if (tableFilterInputRef.current && !tableFilterInputRef.current.disabled) {
+      tableFilterInputRef.current.focus();
+    }
     setSelectedTablesOverride(new Set());
     setSubmitError(null);
   };
@@ -3190,6 +3211,7 @@ function RunOptionsModal({
               Source snapshot
             </label>
             <Select
+              ref={snapshotSelectRef}
               id="run-options-snapshot"
               value={hasSelectableSnapshot ? snapshotId : ''}
               disabled={snapshotSelectDisabled || isSubmitting}
@@ -3209,32 +3231,28 @@ function RunOptionsModal({
                 </option>
               ))}
             </Select>
-            {snapshotsQuery.isLoading && (
+            {snapshotsQuery.isLoading && !snapshotsBannerError && (
               <p className="text-[11px] text-slate-500">Loading snapshots…</p>
             )}
-            {!snapshotsQuery.isLoading && !snapshotsQuery.isError && !hasSnapshots && (
+            {!snapshotsQuery.isLoading && !snapshotsBannerError && !hasSnapshots && (
               <p className="text-[11px] text-slate-500">
                 No discovered snapshots yet. The run will use the latest available snapshot.
               </p>
             )}
-            {snapshotsQuery.isError && (
-              <div
-                role="alert"
-                className="flex items-center justify-between gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-[11px] text-amber-900"
-              >
-                <span>
-                  Unable to load snapshots: {errorMessage(snapshotsQuery.error)}. You can still
-                  start a run using the default latest snapshot.
-                </span>
-                <OutlinedButton
-                  type="button"
-                  disabled={snapshotsQuery.isFetching || isSubmitting}
-                  onClick={() => void snapshotsQuery.refetch()}
-                  className="shrink-0 rounded-full px-2.5 py-1 text-[11px] font-semibold"
-                >
-                  Retry
-                </OutlinedButton>
-              </div>
+            {Boolean(snapshotsBannerError) && (
+              <QueryErrorBanner
+                tone="warning"
+                compact
+                error={snapshotsBannerError}
+                title="Unable to load snapshots. You can still start a run using the default latest snapshot."
+                onRetry={() => {
+                  if (isSubmitting) return;
+                  setRetryingSnapshotsError(snapshotsBannerError);
+                  void snapshotsQuery.refetch();
+                }}
+                isRetrying={snapshotsQuery.isFetching}
+                returnFocusRef={snapshotSelectRef}
+              />
             )}
           </div>
 
@@ -3295,6 +3313,7 @@ function RunOptionsModal({
                     ·
                   </span>
                   <button
+                    ref={selectAllButtonRef}
                     type="button"
                     disabled={isSubmitting || filteredTables.length === 0}
                     onClick={handleSelectAll}
@@ -3323,30 +3342,26 @@ function RunOptionsModal({
               </p>
             )}
 
-            {policyVersionQuery.isLoading && (
+            {policyVersionQuery.isLoading && !policyBannerError && (
               <p className="text-[11px] text-slate-500">Loading policy tables…</p>
             )}
 
-            {policyVersionQuery.isError &&
+            {Boolean(policyBannerError) &&
               (isLockedToRequestedTables ? (
                 <div className="space-y-2">
-                  <div
-                    role="alert"
-                    className="flex items-start justify-between gap-2.5 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-[11px] text-amber-950"
-                  >
-                    <span>
-                      Unable to load policy tables: {errorMessage(policyVersionQuery.error)}.
-                      Selective run is paused to prevent an accidental full-pipeline run.
-                    </span>
-                    <OutlinedButton
-                      type="button"
-                      disabled={policyVersionQuery.isFetching || isSubmitting}
-                      onClick={() => void policyVersionQuery.refetch()}
-                      className="shrink-0 rounded-full px-2.5 py-1 text-[11px] font-semibold"
-                    >
-                      Retry
-                    </OutlinedButton>
-                  </div>
+                  <QueryErrorBanner
+                    tone="warning"
+                    compact
+                    error={policyBannerError}
+                    title="Unable to load policy tables. Selective run is paused to prevent an accidental full-pipeline run."
+                    onRetry={() => {
+                      if (isSubmitting) return;
+                      setRetryingPolicyError(policyBannerError);
+                      void policyVersionQuery.refetch();
+                    }}
+                    isRetrying={policyVersionQuery.isFetching}
+                    returnFocusRef={selectAllButtonRef}
+                  />
                   <div>
                     <button
                       type="button"
@@ -3364,23 +3379,19 @@ function RunOptionsModal({
                   </div>
                 </div>
               ) : (
-                <div
-                  role="alert"
-                  className="flex items-center justify-between gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-[11px] text-amber-900"
-                >
-                  <span>
-                    Unable to load policy tables: {errorMessage(policyVersionQuery.error)}. You can
-                    still start a full-pipeline run.
-                  </span>
-                  <OutlinedButton
-                    type="button"
-                    disabled={policyVersionQuery.isFetching || isSubmitting}
-                    onClick={() => void policyVersionQuery.refetch()}
-                    className="shrink-0 rounded-full px-2.5 py-1 text-[11px] font-semibold"
-                  >
-                    Retry
-                  </OutlinedButton>
-                </div>
+                <QueryErrorBanner
+                  tone="warning"
+                  compact
+                  error={policyBannerError}
+                  title="Unable to load policy tables. You can still start a full-pipeline run."
+                  onRetry={() => {
+                    if (isSubmitting) return;
+                    setRetryingPolicyError(policyBannerError);
+                    void policyVersionQuery.refetch();
+                  }}
+                  isRetrying={policyVersionQuery.isFetching}
+                  returnFocusRef={selectAllButtonRef}
+                />
               ))}
 
             <div role="status" aria-live="polite" aria-atomic="true" className="empty:m-0">
@@ -3413,6 +3424,7 @@ function RunOptionsModal({
                     aria-hidden="true"
                   />
                   <TextInput
+                    ref={tableFilterInputRef}
                     id="run-options-table-filter"
                     type="text"
                     aria-label="Filter tables by schema or name"
@@ -3514,6 +3526,7 @@ function RunOptionsModal({
               type="submit"
               disabled={submitDisabled}
               pending={isSubmitting}
+              preserveFocusWhenPending
               pendingLabel="Starting…"
               icon={<Play className="h-3.5 w-3.5" aria-hidden="true" />}
               className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
@@ -3946,7 +3959,7 @@ function ClonePipelineModal({
   );
   const [scheduleRows, setScheduleRows] = useState<ScheduleRowDraft[]>(() => initialScheduleRows);
   const [expandedScheduleKey, setExpandedScheduleKey] = useState<string | null>(
-    () => initialScheduleRows[initialScheduleRows.length - 1]?.key ?? null,
+    () => initialScheduleRows.at(-1)?.key ?? null,
   );
   const initialSerializedSchedules = useMemo(
     () => serializeScheduleRows(evaluateScheduleRows(initialScheduleRows).rowEvaluations),
@@ -4053,13 +4066,14 @@ function ClonePipelineModal({
     const next = scheduleRows.filter((row) => row.key !== key);
     setScheduleRows(next);
     if (expandedScheduleKey === key) {
-      setExpandedScheduleKey(next[next.length - 1]?.key ?? null);
+      setExpandedScheduleKey(next.at(-1)?.key ?? null);
     }
     setError(null);
   };
 
   const handleSubmit = (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (clonePipeline.isPending) return;
     if (isScheduleInvalid && firstInvalidRow && expandedScheduleKey !== firstInvalidRow.row.key) {
       flushSync(() => {
         setExpandedScheduleKey(firstInvalidRow.row.key);
@@ -4180,6 +4194,7 @@ function ClonePipelineModal({
               !namingValidation.isValid
             }
             pending={clonePipeline.isPending}
+            preserveFocusWhenPending
             pendingLabel="Cloning…"
             className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
           >
@@ -4452,7 +4467,7 @@ function EditPipelineForm({
   );
   const [scheduleRows, setScheduleRows] = useState<ScheduleRowDraft[]>(() => initialScheduleRows);
   const [expandedScheduleKey, setExpandedScheduleKey] = useState<string | null>(
-    () => initialScheduleRows[initialScheduleRows.length - 1]?.key ?? null,
+    () => initialScheduleRows.at(-1)?.key ?? null,
   );
   const [confirmClearSchedules, setConfirmClearSchedules] = useState(false);
   const initialSerializedSchedules = useMemo(
@@ -4565,7 +4580,7 @@ function EditPipelineForm({
     const next = scheduleRows.filter((row) => row.key !== key);
     setScheduleRows(next);
     if (expandedScheduleKey === key) {
-      setExpandedScheduleKey(next[next.length - 1]?.key ?? null);
+      setExpandedScheduleKey(next.at(-1)?.key ?? null);
     }
     if (evaluateScheduleRows(next).activeConfigurationCount > 0) {
       setConfirmClearSchedules(false);
@@ -4575,6 +4590,7 @@ function EditPipelineForm({
 
   const submit = (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (update.isPending) return;
     const idPrefix = `edit-pipeline-${pipeline.id}`;
     if (isScheduleInvalid && firstInvalidRow && expandedScheduleKey !== firstInvalidRow.row.key) {
       flushSync(() => {
@@ -4840,6 +4856,7 @@ function EditPipelineForm({
             !namingValidation.isValid
           }
           pending={update.isPending}
+          preserveFocusWhenPending
           pendingLabel="Saving…"
           className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
         >
@@ -5423,7 +5440,7 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
   const [rows, setRows] = useState<ScheduleRowDraft[]>(() => buildInitialScheduleRows(pipeline));
   const [expandedKey, setExpandedKey] = useState<string | null>(() => {
     const initial = buildInitialScheduleRows(pipeline);
-    return initial[initial.length - 1]?.key ?? null;
+    return initial.at(-1)?.key ?? null;
   });
   const [warnCountInput, setWarnCountInput] = useState(
     String(pipeline.failure_warning_count ?? 20),
@@ -5600,13 +5617,14 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
     const next = rows.filter((row) => row.key !== key);
     setRows(next);
     if (expandedKey === key) {
-      setExpandedKey(next[next.length - 1]?.key ?? null);
+      setExpandedKey(next.at(-1)?.key ?? null);
     }
     setError(null);
   };
 
   const handleSubmit = (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (updateSchedule.isPending) return;
     if (!canSave) {
       if (firstInvalidRow) {
         const targetFieldId =
@@ -5876,6 +5894,7 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
           type="submit"
           disabled={!canSave}
           pending={updateSchedule.isPending}
+          preserveFocusWhenPending
           pendingLabel="Saving…"
           className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
         >
@@ -7332,7 +7351,7 @@ function RunDetail({
   const rerunSelectedTables = getStrictSubsetSelectedTables(run);
 
   const handleRerun = () => {
-    if (!run.pipeline_id) return;
+    if (!canExecute || !run.pipeline_id || rerun.isPending) return;
     setRerunError(null);
     const body: StartRunRequest = {};
     if (run.snapshot_id) {
@@ -7368,6 +7387,7 @@ function RunDetail({
   };
 
   const handleRetryAllFailed = () => {
+    if (!canExecute || !hasActiveStage || isRetryFailedPending) return;
     setRetryError(null);
     setRetryingPartitionId(null);
     setRetryingTableKey(null);
@@ -7393,6 +7413,7 @@ function RunDetail({
   };
 
   const handleDownloadLogs = () => {
+    if (downloadLogs.isPending) return;
     setDownloadError(null);
     downloadLogs.mutate(
       { runId: run.id, format: 'text' },
@@ -7506,14 +7527,17 @@ function RunDetail({
                 </>
               )}
             </OutlinedButton>
-            <OutlinedButton
-              disabled={downloadLogs.isPending}
+            <ActionButton
+              tone="outlined"
+              pending={downloadLogs.isPending}
+              pendingLabel="Downloading…"
+              preserveFocusWhenPending
               onClick={handleDownloadLogs}
-              className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-semibold"
+              icon={<Download className="h-3 w-3 shrink-0" aria-hidden="true" />}
+              className="rounded-full px-2.5 py-1 text-xs font-semibold"
             >
-              <Download className="h-3 w-3 shrink-0" aria-hidden="true" />
-              {downloadLogs.isPending ? 'Downloading…' : 'Download Logs'}
-            </OutlinedButton>
+              Download Logs
+            </ActionButton>
           </div>
           <div className="flex flex-wrap items-center gap-3">
             <span className="text-xs text-slate-600 tabular-nums">
@@ -7553,6 +7577,7 @@ function RunDetail({
                       : undefined
                 }
                 pending={rerun.isPending}
+                preserveFocusWhenPending
                 pendingLabel="Starting…"
                 onClick={handleRerun}
                 icon={<RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />}
@@ -7566,11 +7591,17 @@ function RunDetail({
             {canRetryFailed && (
               <ActionButton
                 tone="primary"
-                disabled={!canExecute || !hasActiveStage || isRetryFailedPending}
+                disabled={
+                  !canExecute ||
+                  !hasActiveStage ||
+                  (isRetryFailedPending &&
+                    (retryingPartitionId !== null || retryingTableKey !== null))
+                }
                 disabledReason={retryDisabledReason}
                 pending={
                   isRetryFailedPending && retryingPartitionId === null && retryingTableKey === null
                 }
+                preserveFocusWhenPending
                 pendingLabel="Retrying…"
                 onClick={handleRetryAllFailed}
                 icon={<RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />}
@@ -8293,7 +8324,9 @@ function RunDetail({
             onRetry={() => void reportQuery.refetch()}
             isRetrying={reportQuery.isFetching}
             loadingLabel="Loading compliance report…"
-            loadingClassName="py-2 text-xs"
+            loadingVariant="compact"
+            loadingCount={3}
+            loadingClassName="py-2"
             errorTitle="Unable to load compliance report."
             empty={
               <EmptyState
@@ -8415,7 +8448,9 @@ function RunDetail({
             onRetry={() => void lineageQuery.refetch()}
             isRetrying={lineageQuery.isFetching}
             loadingLabel="Loading column lineage…"
-            loadingClassName="py-2 text-xs"
+            loadingVariant="compact"
+            loadingCount={3}
+            loadingClassName="py-2"
             errorTitle="Unable to load column lineage."
             empty={
               <EmptyState

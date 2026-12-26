@@ -22,7 +22,10 @@ use ruzstd::encoding::{CompressionLevel, compress_to_vec};
 use source_mssql_bak::{
     BakContainer, CD_FLAG_HAS_LONG_DATA, CD_TAG_PRIMARY, CdRecordScratch, MssqlBakSource,
     PAGE_SYM_ANCHOR_PREFIX, PageCompressionInfoRef, SliceReader, XpressHuffmanDecoder,
-    container::{CHUNK_HEADER_SIZE, CompressionAlgorithm, MSSQLBAK_HEADER_SIZE},
+    container::{
+        CHUNK_HEADER_SIZE, CompressionAlgorithm, DEFAULT_COALESCED_CHUNK_SPAN_BYTES,
+        MSSQLBAK_HEADER_SIZE,
+    },
     discover_catalog, extract_mqda_pages,
     page_compression::build_ci_bytes,
     parse_cd_record_into, parse_cd_record_page_into,
@@ -573,20 +576,19 @@ fn run_v2_multichunk_benchmarks() {
         let mut xpress = XpressHuffmanDecoder::new();
         let mut zstd = None;
         let mut comp_scratch = Vec::new();
-        let mut uncomp_scratch = Vec::new();
         let mut out = Vec::with_capacity(uncomp_bytes);
 
         // Warmup
         container
-            .decompress_chunk_range_from_reader(
+            .decompress_chunk_range_from_reader_with_cap(
                 &SliceReader(&raw),
                 0,
                 container.chunks.len(),
                 uncomp_bytes,
+                DEFAULT_COALESCED_CHUNK_SPAN_BYTES,
                 &mut xpress,
                 &mut zstd,
                 &mut comp_scratch,
-                &mut uncomp_scratch,
                 &mut out,
                 None,
             )
@@ -598,15 +600,15 @@ fn run_v2_multichunk_benchmarks() {
         while bench_start.elapsed() < Duration::from_secs(1) || samples_ms.len() < 11 {
             let t0 = Instant::now();
             container
-                .decompress_chunk_range_from_reader(
+                .decompress_chunk_range_from_reader_with_cap(
                     &SliceReader(black_box(&raw)),
                     0,
                     container.chunks.len(),
                     uncomp_bytes,
+                    DEFAULT_COALESCED_CHUNK_SPAN_BYTES,
                     &mut xpress,
                     &mut zstd,
                     &mut comp_scratch,
-                    &mut uncomp_scratch,
                     &mut out,
                     None,
                 )
@@ -656,18 +658,17 @@ fn main() {
     let mut decoder = XpressHuffmanDecoder::new();
     let mut zstd_decoder = None;
     let mut comp_scratch = Vec::new();
-    let mut uncomp_scratch = Vec::new();
     let mut mtf_buf = Vec::with_capacity(uncompressed_bytes);
     container
-        .decompress_chunk_range_from_reader(
+        .decompress_chunk_range_from_reader_with_cap(
             &SliceReader(&raw),
             0,
             container.chunks.len(),
             uncompressed_bytes,
+            DEFAULT_COALESCED_CHUNK_SPAN_BYTES,
             &mut decoder,
             &mut zstd_decoder,
             &mut comp_scratch,
-            &mut uncomp_scratch,
             &mut mtf_buf,
             None,
         )
@@ -702,15 +703,15 @@ fn main() {
     let start = Instant::now();
     while start.elapsed() < MIN_BENCH_DURATION {
         container
-            .decompress_chunk_range_from_reader(
+            .decompress_chunk_range_from_reader_with_cap(
                 &SliceReader(black_box(&raw)),
                 0,
                 container.chunks.len(),
                 uncompressed_bytes,
+                DEFAULT_COALESCED_CHUNK_SPAN_BYTES,
                 &mut decoder,
                 &mut zstd_decoder,
                 &mut comp_scratch,
-                &mut uncomp_scratch,
                 &mut mtf_buf,
                 None,
             )
@@ -748,15 +749,15 @@ fn main() {
     let start = Instant::now();
     while start.elapsed() < MIN_BENCH_DURATION {
         container
-            .decompress_chunk_range_from_reader(
+            .decompress_chunk_range_from_reader_with_cap(
                 &SliceReader(black_box(&raw)),
                 0,
                 container.chunks.len(),
                 uncompressed_bytes,
+                DEFAULT_COALESCED_CHUNK_SPAN_BYTES,
                 &mut decoder,
                 &mut zstd_decoder,
                 &mut comp_scratch,
-                &mut uncomp_scratch,
                 &mut mtf_buf,
                 None,
             )

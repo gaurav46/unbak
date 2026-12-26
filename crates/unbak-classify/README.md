@@ -9,9 +9,11 @@ masked sample previews.
 
 - **Labels & suggestions (`types.rs`):** `SensitivityLabel` (`phi.direct`, `phi.quasi`, `pii`,
   `secret`, `confidential`, `public`, `free_text_possible_phi`) and `ClassificationSuggestion`.
-- **Rule packs (`rules.rs`):** Serializable `RulePack` and `ColumnRule` with bounded-size regex
-  compilation (`RegexBuilder::size_limit` / `dfa_size_limit`). Ships with `RulePack::hipaa_18()`
-  (covering both `patient` and `member` first-class identifiers) and `RulePack::secrets()`.
+- **Rule packs (`rules.rs`):** Serializable `RulePack` and `ColumnRule` (including optional
+  `recommended_preset_id: Option<String>` to suggest a workspace transform preset when a rule
+  matches) with bounded-size regex compilation (`RegexBuilder::size_limit` / `dfa_size_limit`).
+  Ships with `RulePack::hipaa_18()` (covering both `patient` and `member` first-class identifiers)
+  and `RulePack::secrets()`.
 - **Value profilers (`profilers.rs`):** Operate directly on bounded Arrow `RecordBatch` samples:
   - SSN format & SSA area/group/serial validation (with optional synthetic `900-xx-xxxx` pattern
     detection)

@@ -374,4 +374,118 @@ describe('DiscoveryStatusStrip', () => {
     );
     expect(screen.getByRole('button', { name: 'Scan Trigger' })).toHaveFocus();
   });
+
+  it('keeps focus with aria-disabled and aria-busy on pending Cancel Scan, Scan Again, and Retry Scan and transfers focus on status change', async () => {
+    const user = userEvent.setup();
+    const onCancel = vi.fn();
+    const onRetry = vi.fn();
+
+    const { rerender } = render(
+      <DiscoveryStatusStripHarness
+        job={makeJob({ status: 'leased', lease_owner: 'worker-01' })}
+        onCancel={onCancel}
+        onRetry={onRetry}
+      />,
+    );
+
+    // 1. Cancel Scan stays focused while pending and blocks duplicate clicks.
+    const cancelBtn = screen.getByRole('button', { name: /cancel scan/i });
+    await user.click(cancelBtn);
+    expect(onCancel).toHaveBeenCalledTimes(1);
+    expect(cancelBtn).toHaveFocus();
+
+    rerender(
+      <DiscoveryStatusStripHarness
+        job={makeJob({ status: 'leased', lease_owner: 'worker-01' })}
+        isCancelling
+        onCancel={onCancel}
+        onRetry={onRetry}
+      />,
+    );
+    const cancellingBtn = screen.getByRole('button', { name: /cancelling…/i });
+    expect(cancellingBtn).toHaveFocus();
+    expect(cancellingBtn).not.toBeDisabled();
+    expect(cancellingBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(cancellingBtn).toHaveAttribute('aria-busy', 'true');
+    await user.click(cancellingBtn);
+    expect(onCancel).toHaveBeenCalledTimes(1);
+
+    // Status transitions leased -> cancelled: focus moves to Scan Again.
+    rerender(
+      <DiscoveryStatusStripHarness
+        job={makeJob({ status: 'cancelled', finished_at: BASE_ISO })}
+        isCancelling={false}
+        onCancel={onCancel}
+        onRetry={onRetry}
+      />,
+    );
+    const scanAgainBtn = screen.getByRole('button', { name: /scan again/i });
+    expect(scanAgainBtn).toHaveFocus();
+
+    // 2. Scan Again stays focused while pending, then transfers focus to Cancel Scan when pending job starts.
+    await user.click(scanAgainBtn);
+    expect(onRetry).toHaveBeenCalledTimes(1);
+    rerender(
+      <DiscoveryStatusStripHarness
+        job={makeJob({ status: 'cancelled', finished_at: BASE_ISO })}
+        isTriggering
+        onCancel={onCancel}
+        onRetry={onRetry}
+      />,
+    );
+    const startingBtn = screen.getByRole('button', { name: /starting…/i });
+    expect(startingBtn).toHaveFocus();
+    expect(startingBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(startingBtn).toHaveAttribute('aria-busy', 'true');
+    await user.click(startingBtn);
+    expect(onRetry).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <DiscoveryStatusStripHarness
+        job={makeJob({ status: 'pending' })}
+        isTriggering={false}
+        onCancel={onCancel}
+        onRetry={onRetry}
+      />,
+    );
+    expect(screen.getByRole('button', { name: /cancel scan/i })).toHaveFocus();
+
+    // 3. Retry Scan stays focused while pending, then transfers focus to primaryFocusRef on completion.
+    rerender(
+      <DiscoveryStatusStripHarness
+        job={makeJob({ status: 'failed', error_detail: 'timeout' })}
+        onCancel={onCancel}
+        onRetry={onRetry}
+      />,
+    );
+    const retryBtn = screen.getByRole('button', { name: /retry scan/i });
+    expect(retryBtn).toHaveFocus();
+    await user.click(retryBtn);
+    expect(onRetry).toHaveBeenCalledTimes(2);
+
+    rerender(
+      <DiscoveryStatusStripHarness
+        job={makeJob({ status: 'failed', error_detail: 'timeout' })}
+        isTriggering
+        onCancel={onCancel}
+        onRetry={onRetry}
+      />,
+    );
+    const retryingBtn = screen.getByRole('button', { name: /retrying…/i });
+    expect(retryingBtn).toHaveFocus();
+    expect(retryingBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(retryingBtn).toHaveAttribute('aria-busy', 'true');
+    await user.click(retryingBtn);
+    expect(onRetry).toHaveBeenCalledTimes(2);
+
+    rerender(
+      <DiscoveryStatusStripHarness
+        job={makeJob({ status: 'completed', finished_at: BASE_ISO })}
+        isTriggering={false}
+        onCancel={onCancel}
+        onRetry={onRetry}
+      />,
+    );
+    expect(screen.getByRole('button', { name: 'Scan Trigger' })).toHaveFocus();
+  });
 });

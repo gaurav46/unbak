@@ -11,7 +11,13 @@ import sys
 import tomllib
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from clap_flags import extract_clap_long_flags, parse_clap_long_flags_from_source  # noqa: E402
+
+REPO_ROOT = SCRIPT_DIR.parents[1]
 
 HELM_NOTES_REL_PATH = "deploy/helm/unbak/templates/NOTES.txt"
 
@@ -1300,58 +1306,6 @@ def check_deploy_toolchain_sync(repo_root: Path) -> tuple[int, list[str]]:
     return checked, errors
 
 
-def parse_clap_long_flags_from_source(
-    source: str, struct_name: str, source_label: str = "<source>"
-) -> set[str]:
-    """Parse clap --long flags from a Rust struct using the deploy/helm/verify_render.py pattern."""
-    match = re.search(
-        rf"struct\s+{re.escape(struct_name)}\s*\{{(?P<body>.*?)\n\}}",
-        source,
-        re.DOTALL,
-    )
-    if not match:
-        raise ValueError(f"could not locate struct {struct_name} in {source_label}")
-    body = match.group("body")
-
-    flags: set[str] = set()
-    pending_args: list[str] = []
-    collecting_arg: list[str] | None = None
-    for raw_line in body.splitlines():
-        line = raw_line.strip()
-        if collecting_arg is not None:
-            collecting_arg.append(line)
-            if ")]" in line:
-                pending_args.append(" ".join(collecting_arg))
-                collecting_arg = None
-            continue
-        if line.startswith("#[arg("):
-            if ")]" in line:
-                pending_args.append(line)
-            else:
-                collecting_arg = [line]
-            continue
-        if pending_args and not line.startswith("#[") and not line.startswith("//"):
-            field_match = re.match(r"(?:pub\s+)?(?P<name>[a-zA-Z0-9_]+)\s*:", line)
-            if field_match:
-                combined_arg = " ".join(pending_args)
-                explicit = re.search(r'long\s*=\s*"([^"]+)"', combined_arg)
-                if explicit:
-                    flags.add(f"--{explicit.group(1)}")
-                elif re.search(r"\blong\b", combined_arg):
-                    flags.add(f"--{field_match.group('name').replace('_', '-')}")
-                pending_args.clear()
-    if not flags:
-        raise ValueError(f"no clap --long flags parsed from {struct_name} in {source_label}")
-    return flags
-
-
-def extract_clap_long_flags(main_rs: Path, struct_name: str) -> set[str]:
-    """Read a Rust source file and extract all clap --long flags from struct_name."""
-    return parse_clap_long_flags_from_source(
-        main_rs.read_text(encoding="utf-8"), struct_name, str(main_rs)
-    )
-
-
 def _extract_flags_from_rest(rest: str) -> list[str]:
     return [m.group(1) for m in RAW_FLAG_RE.finditer(rest)]
 
@@ -2226,7 +2180,7 @@ def check_ui_ci_commands(repo_root: Path) -> tuple[int, list[str]]:
     commands: list[str] = []
     cmd_jobs: dict[str, list[str]] = {}
     job_errors: list[str] = []
-    for job_name in ("ui-checks", "ui-e2e"):
+    for job_name in ("ui-checks", "ui-unit", "ui-e2e"):
         job_block = _extract_workflow_job_block(ci_text, job_name)
         if job_block is None:
             job_errors.append(

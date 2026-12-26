@@ -406,7 +406,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** List configured source connections paired with their discovered snapshots and discovery jobs */
+        /** List configured source connections paired with bounded slices of their recent snapshots and discovery jobs */
         get: operations["listConnectionsOverview"];
         put?: never;
         post?: never;
@@ -2815,7 +2815,9 @@ export interface components {
         ConnectionOverview: {
             connection: components["schemas"]["Connection"];
             discovery_jobs: components["schemas"]["DiscoveryJob"][];
+            has_more_snapshots: boolean;
             snapshots: components["schemas"]["SourceSnapshot"][];
+            total_snapshot_count: number;
         };
         ConnectionTestResponse: {
             /** Format: uuid */
@@ -7135,7 +7137,12 @@ export interface operations {
     };
     listConnectionsOverview: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Maximum number of newest snapshots to return per connection (default 20, clamped to 1..=100; returned in (discovered_at, id) ascending order) */
+                snapshot_limit?: number;
+                /** @description Maximum number of newest discovery jobs to return per connection (default 5, clamped to 1..=100; returned newest first) */
+                discovery_job_limit?: number;
+            };
             header?: never;
             path?: never;
             cookie?: never;

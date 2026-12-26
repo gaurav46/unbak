@@ -468,7 +468,7 @@ describe('time axis ticks & formatters', () => {
     // 4m 18s = 258_000 ms (4:00 is at 93.02%, which should be dropped at 1x zoom)
     const ticks = generateTimeAxisTicks(258_000, 1);
     expect(ticks[0]?.label).toBe('0:00');
-    expect(ticks[ticks.length - 1]?.label).toBe('4:18');
+    expect(ticks.at(-1)?.label).toBe('4:18');
     expect(ticks.some((t) => t.label === '4:00')).toBe(false);
     expect(ticks.some((t) => t.label === '1:00')).toBe(true);
     expect(ticks.some((t) => t.label === '3:00')).toBe(true);

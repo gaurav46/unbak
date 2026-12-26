@@ -52,7 +52,7 @@ class PruneMainCachesTest(unittest.TestCase):
             datetime(2026, 12, 23, 22, 41, 5, 123456, tzinfo=timezone.utc),
         )
 
-    def test_retains_newest_two_rust_workspace_fuzz_and_codeql_entries(self) -> None:
+    def test_retains_newest_two_rust_workspace_integration_full_fuzz_and_codeql_entries(self) -> None:
         raw = [
             _make_cache(1, "v0-rust-rust-workspace-Linux-1", "2026-12-23T10:00:00Z"),
             _make_cache(2, "v0-rust-rust-workspace-Linux-2", "2026-12-23T12:00:00Z"),
@@ -71,14 +71,24 @@ class PruneMainCachesTest(unittest.TestCase):
             _make_cache(10, "codeql-overlay-base-database-js-1", "2026-12-23T11:00:00Z"),
             _make_cache(11, "codeql-overlay-base-database-js-2", "2026-12-23T13:00:00Z"),
             _make_cache(12, "codeql-overlay-base-database-js-3", "2026-12-23T15:00:00Z"),
+            _make_cache(13, "v0-rust-integration-full-Linux-x64-1111", "2026-12-22T03:30:00Z"),
+            _make_cache(14, "v0-rust-integration-full-Linux-x64-2222", "2026-12-23T03:30:00Z"),
+            _make_cache(15, "v0-rust-integration-full-Linux-x64-3333", "2026-12-24T03:30:00Z"),
+            _make_cache(16, "v0-rust-integration-full-Linux-x64-4444", "2026-12-25T03:30:00Z"),
+            _make_cache(
+                17,
+                "v0-rust-integration-full-Linux-x64-pr-entry",
+                "2026-12-20T03:30:00Z",
+                ref="refs/pull/42/merge",
+            ),
         ]
         entries = prune_main_caches.parse_cache_entries(raw)
         plan = prune_main_caches.plan_prune(entries)
 
         kept_ids = {e.id for e in plan.keep}
         deleted_ids = {e.id for e in plan.delete}
-        self.assertEqual(kept_ids, {3, 4, 7, 8, 9, 11, 12})
-        self.assertEqual(deleted_ids, {1, 2, 5, 6, 10})
+        self.assertEqual(kept_ids, {3, 4, 7, 8, 9, 11, 12, 15, 16, 17})
+        self.assertEqual(deleted_ids, {1, 2, 5, 6, 10, 13, 14})
 
     def test_buildkit_index_and_recent_blobs_preserved_while_stale_deleted(self) -> None:
         cutoff = prune_main_caches.parse_iso_timestamp("2026-12-23T20:00:00Z")
@@ -162,11 +172,17 @@ class PruneMainCachesTest(unittest.TestCase):
     def test_protects_nightly_playwright_node_testdata_unmanaged_and_other_refs(self) -> None:
         cutoff = prune_main_caches.parse_iso_timestamp("2026-12-23T20:00:00Z")
         raw = [
-            _make_cache(1, "v0-rust-integration-full-Linux-x86_64-aaa", "2026-12-22T03:30:00Z"),
+            _make_cache(
+                1,
+                "v0-rust-integration-full-Linux-x86_64-pr",
+                "2026-12-22T03:30:00Z",
+                ref="refs/pull/42/merge",
+            ),
             _make_cache(2, "v0-rust-nightly-Linux-bbb", "2026-12-22T04:00:00Z"),
             _make_cache(3, "Linux-playwright-chromium-1.52.0", "2026-12-20T01:00:00Z"),
             _make_cache(4, "node-cache-Linux-npm-abc123", "2026-12-20T01:00:00Z"),
-            # Unmanaged keys remain untouched even if they mention fuzz.
+            # Unmanaged keys remain untouched even if they mention fuzz or integration-full.
+            _make_cache(5, "rust-integration-full-target-xyz", "2026-12-20T01:00:00Z"),
             _make_cache(6, "rust-fuzz-target-xyz", "2026-12-20T01:00:00Z"),
             _make_cache(7, "Linux-unbak-testdata-p0-deadbeef", "2026-12-20T01:00:00Z"),
             # Even if a key looks like rust-workspace or rust-fuzz, a non-main ref is never deleted.
@@ -182,18 +198,76 @@ class PruneMainCachesTest(unittest.TestCase):
                 "2026-12-20T01:00:00Z",
                 ref="refs/pull/42/merge",
             ),
-            # Protected token overrides managed prefix if ever combined.
+            # Protected token overrides managed prefixes if ever combined.
             _make_cache(
                 9,
                 "v0-rust-rust-workspace-nightly-Linux",
                 "2026-12-20T01:00:00Z",
             ),
+            _make_cache(
+                11,
+                "v0-rust-integration-full-nightly-Linux-x64-1",
+                "2026-12-19T03:30:00Z",
+            ),
+            _make_cache(
+                12,
+                "v0-rust-integration-full-nightly-Linux-x64-2",
+                "2026-12-20T03:30:00Z",
+            ),
+            _make_cache(
+                13,
+                "v0-rust-integration-full-nightly-Linux-x64-3",
+                "2026-12-21T03:30:00Z",
+            ),
         ]
         entries = prune_main_caches.parse_cache_entries(raw)
         plan = prune_main_caches.plan_prune(entries, buildkit_cutoff=cutoff)
 
-        self.assertEqual({e.id for e in plan.keep}, {1, 2, 3, 4, 6, 7, 8, 9, 10})
+        self.assertEqual({e.id for e in plan.keep}, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13})
         self.assertEqual(plan.delete, [])
+
+    def test_integration_full_keep_validation_and_cli_override(self) -> None:
+        raw = [
+            _make_cache(1, "v0-rust-integration-full-Linux-x64-1", "2026-12-23T03:30:00Z"),
+            _make_cache(2, "v0-rust-integration-full-Linux-x64-2", "2026-12-24T03:30:00Z"),
+            _make_cache(3, "v0-rust-integration-full-Linux-x64-3", "2026-12-25T03:30:00Z"),
+        ]
+        entries = prune_main_caches.parse_cache_entries(raw)
+        with self.assertRaisesRegex(ValueError, "integration_full_keep must be >= 1"):
+            prune_main_caches.plan_prune(entries, integration_full_keep=0)
+
+        def fake_fetch(url: str, _token: str, _timeout: int) -> dict[str, Any]:
+            if "/actions/caches?" in url:
+                return {"total_count": len(raw), "actions_caches": raw}
+            raise AssertionError(f"unexpected GET {url}")
+
+        def fake_delete(_url: str, _token: str, _timeout: int) -> int:
+            return 204
+
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            rc_invalid = prune_main_caches.main(
+                ["--dry-run", "--integration-full-keep", "0"],
+                env={"GITHUB_REPOSITORY": "gaurav46/unbak", "GITHUB_TOKEN": "tok"},
+                fetcher=fake_fetch,
+                deleter=fake_delete,
+            )
+        self.assertEqual(rc_invalid, 1)
+        self.assertIn("integration_full_keep must be >= 1", stderr.getvalue())
+
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            rc_override = prune_main_caches.main(
+                ["--dry-run", "--integration-full-keep", "1"],
+                env={"GITHUB_REPOSITORY": "gaurav46/unbak", "GITHUB_TOKEN": "tok"},
+                fetcher=fake_fetch,
+                deleter=fake_delete,
+            )
+        output = stdout.getvalue()
+        self.assertEqual(rc_override, 0)
+        self.assertIn("would delete: id=1 key=v0-rust-integration-full-Linux-x64-1", output)
+        self.assertIn("would delete: id=2 key=v0-rust-integration-full-Linux-x64-2", output)
+        self.assertNotIn("would delete: id=3", output)
 
     def test_dry_run_issues_zero_delete_requests(self) -> None:
         delete_calls: list[str] = []
@@ -203,7 +277,7 @@ class PruneMainCachesTest(unittest.TestCase):
             self.assertEqual(timeout, prune_main_caches.REQUEST_TIMEOUT_SECONDS)
             if "/actions/caches?" in url:
                 return {
-                    "total_count": 7,
+                    "total_count": 10,
                     "actions_caches": [
                         _make_cache(1, "v0-rust-rust-workspace-1", "2026-12-23T10:00:00Z"),
                         _make_cache(2, "v0-rust-rust-workspace-2", "2026-12-23T11:00:00Z"),
@@ -212,6 +286,9 @@ class PruneMainCachesTest(unittest.TestCase):
                         _make_cache(5, "v0-rust-fuzz-Linux-x64-2", "2026-12-23T10:00:00Z"),
                         _make_cache(6, "v0-rust-fuzz-Linux-x64-3", "2026-12-24T10:00:00Z"),
                         _make_cache(7, "v0-rust-fuzz-Linux-x64-4", "2026-12-25T10:00:00Z"),
+                        _make_cache(8, "v0-rust-integration-full-Linux-x64-1", "2026-12-23T03:30:00Z"),
+                        _make_cache(9, "v0-rust-integration-full-Linux-x64-2", "2026-12-24T03:30:00Z"),
+                        _make_cache(10, "v0-rust-integration-full-Linux-x64-3", "2026-12-25T03:30:00Z"),
                     ],
                 }
             raise AssertionError(f"unexpected GET {url}")
@@ -237,8 +314,11 @@ class PruneMainCachesTest(unittest.TestCase):
         self.assertIn("would delete: id=1 key=v0-rust-rust-workspace-1", output)
         self.assertIn("would delete: id=4 key=v0-rust-fuzz-Linux-x64-1", output)
         self.assertIn("would delete: id=5 key=v0-rust-fuzz-Linux-x64-2", output)
+        self.assertIn("would delete: id=8 key=v0-rust-integration-full-Linux-x64-1", output)
         self.assertNotIn("would delete: id=6", output)
         self.assertNotIn("would delete: id=7", output)
+        self.assertNotIn("would delete: id=9", output)
+        self.assertNotIn("would delete: id=10", output)
 
     def test_end_to_end_resolves_buildkit_cutoff_and_deletes_superseded(self) -> None:
         delete_calls: list[str] = []

@@ -97,8 +97,8 @@ export function useListRemovalFocus({
     const active = document.activeElement;
     const activeDisabled =
       active instanceof HTMLElement &&
-      'disabled' in active &&
-      Boolean((active as HTMLButtonElement).disabled);
+      (('disabled' in active && Boolean((active as HTMLButtonElement).disabled)) ||
+        active.getAttribute('aria-disabled') === 'true');
     if (active !== null && active !== document.body && !activeDisabled) return;
 
     const candidates: (HTMLElement | null | undefined)[] = [

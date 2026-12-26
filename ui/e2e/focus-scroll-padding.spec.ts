@@ -39,6 +39,7 @@ const FOCUSABLE_SELECTOR =
 
 async function verifyReverseTabFocusNotObscured(page: Page, context: string) {
   // Wait for lazy-loaded screen chunks inside <Suspense> to finish mounting before querying #main-content.
+  await expect(page.getByTestId('screen-loading-skeleton')).toHaveCount(0);
   await expect(page.locator('#main-content')).not.toContainText('Loading screen…');
   await expect
     .poll(
@@ -69,7 +70,7 @@ async function verifyReverseTabFocusNotObscured(page: Page, context: string) {
       const rect = el.getBoundingClientRect();
       return rect.width > 0 && rect.height > 0 && getComputedStyle(el).visibility !== 'hidden';
     });
-    const last = focusables[focusables.length - 1];
+    const last = focusables.at(-1);
     if (!last) return false;
     last.focus();
     return true;
@@ -176,6 +177,9 @@ test.describe('sticky header scroll-padding-top & WCAG 2.4.11/2.4.12 focus visib
             .click();
         }
         await expect(page.getByRole('heading', { name: screen.heading, level: 1 })).toBeVisible();
+        if (screen.heading === 'Catalog Explorer') {
+          await expect(page.getByRole('heading', { name: 'dbo.Patients' })).toBeVisible();
+        }
         await page.waitForLoadState('networkidle');
 
         await verifyReverseTabFocusNotObscured(page, `${viewport.name} -> ${screen.heading}`);
@@ -294,7 +298,7 @@ test.describe('sticky header scroll-padding-top & WCAG 2.4.11/2.4.12 focus visib
             rect.width > 0 && rect.height > 0 && getComputedStyle(node).visibility !== 'hidden'
           );
         });
-        const last = focusables[focusables.length - 1];
+        const last = focusables.at(-1);
         if (!last) return false;
         last.focus();
         return true;
