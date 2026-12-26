@@ -105,7 +105,7 @@ as an opt-in.
 
 ## 3.6 UI surfaces (React)
 
-Before sign-in, `ui/src/App.tsx` renders 3 public auth screens outside `AppShell` and `RealtimeProvider`: **`LoginScreen`** (sign-in and self-service password reset requests), **`InviteActivationScreen`** (`/invite/:token`, self-service invitation link validation and PQC `ML-KEM-768` account activation), and **`PasswordResetScreen`** (`/reset-password/:token`, reset token validation and PQC `ML-KEM-768` confirmation). Once authenticated, `ui/src/AuthenticatedWorkspace.tsx` and `ui/src/components/AppShell.tsx` wire 11 authenticated screens:
+Before sign-in, `ui/src/App.tsx` renders 3 public auth screens outside `AppShell` and `RealtimeProvider`: **`LoginScreen`** (sign-in and self-service password reset requests), **`InviteActivationScreen`** (`/invite/:token`, self-service invitation link validation and PQC `ML-KEM-768` account activation), and **`PasswordResetScreen`** (`/reset-password/:token`, reset token validation and PQC `ML-KEM-768` confirmation). Once authenticated, `ui/src/AuthenticatedWorkspace.tsx` and `ui/src/components/AppShell.tsx` wire 13 authenticated screens grouped into **Workflow** and **Administration** sections:
 
 1. **Connections & Snapshots** (`ConnectionsSnapshotsScreen`): create, edit, delete, and probe backup locations (blob or file share) and sinks, and list backup sets (full + diff chains).
 2. **Catalog Explorer** (`CatalogExplorerScreen`): a tree of schemas and tables, and a virtualized column grid (TanStack Table + TanStack Virtual) with types, size, classification, docs, and "unsupported" flags.
@@ -114,7 +114,9 @@ Before sign-in, `ui/src/App.tsx` renders 3 public auth screens outside `AppShell
 5. **Transform Presets** (`TransformPresetsScreen`): built-in and custom masking presets, usage audit across active policies, draft-safe propagation, and portable JSON import/export.
 6. **Approvals (Four-Eyes)** (`ApprovalsScreen`): a diff between policy versions, an approve/reject decision with a comment, and four-eyes enforcement.
 7. **Pipelines & Runs** (`PipelinesRunsScreen`): dry-run plan (read mode, bytes to read, estimated time, warnings), run progress (byte budget, queue depth, rows/s), history, lineage, and the compliance report.
-8. **Keys & Secrets** (`KeysSecretsScreen`): envelope-encrypted tokenization keys (refs only) and connector credentials.
+8. **Keys & Secrets** (`KeysSecretsScreen`): envelope-encrypted tokenization keys (refs only), connector credentials, and active/retired FIPS 203 `ML-KEM-768` and FIPS 204 `ML-DSA-65` post-quantum keys with rotation (`keys:manage`).
 9. **Users & Access** (`UserManagementScreen`): users, custom roles, and granular permissions (including per-user overrides and scoped approver delegation).
-10. **Security & Audit** (`SecurityAuditScreen`): active and retired FIPS 203 `ML-KEM-768` and FIPS 204 `ML-DSA-65` keys, key rotation, audit log filtering and export, and independent client-side and server-side signature verification.
-11. **Account Settings** (`AccountScreen`): personal profile, effective permissions, and self-service `ML-DSA-65` personal API tokens for workers and automation.
+10. **Alerts & Webhooks** (`AlertsScreen`): outbound webhook and email alert channels, workspace SMTP relay settings, scoped event routing, delivery history, and manual retries (`notifications:manage`).
+11. **Audit Log** (`SecurityAuditScreen`): hash-chained audit log filtering and export, plus independent client-side and server-side `ML-DSA-65` signature verification (`audit:read`).
+12. **System Status** (`SystemStatusScreen`): control-plane storage mode, live `unbak-worker` fleet health, and offline worker command builder.
+13. **Account Settings** (`AccountScreen`): personal profile, effective permissions, and self-service `ML-DSA-65` personal API tokens for workers and automation.

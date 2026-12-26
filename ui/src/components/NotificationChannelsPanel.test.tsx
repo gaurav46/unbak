@@ -2601,8 +2601,7 @@ describe('AlertsScreen — Alert Channels & Webhooks', () => {
 
   it('focuses the first event checkbox and propagates aria-invalid and aria-describedby to primary and disclosed event checkboxes', async () => {
     const user = userEvent.setup();
-    renderAppAs('casey.admin', 'security');
-    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+    renderAppAs('casey.admin', 'alerts');
     const formRegion = await screen.findByRole('region', { name: /new alert channel/i });
 
     const nameInput = within(formRegion).getByLabelText(/^name$/i);
