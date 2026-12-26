@@ -56,8 +56,9 @@ unbak {{ .Chart.AppVersion }} has been deployed to namespace "{{ .Release.Namesp
      flags), authenticated GET /api/system/status (reporting storage_mode, ephemeral,
      ignored_database_url, active_workers_count, stale_workers_count, fleet_status, and
      last_worker_seen_at), /api/events/ws, and /api/* only.
-     Supported CLI flags (18): --bind (set to 0.0.0.0:{{ printf "%d" (int64 .Values.server.listenPort) }}),
-     optional repeatable --cors-origin (passed from `server.corsOrigins`), --bootstrap-admin-user,
+     Supported CLI flags (19): --bind (set to 0.0.0.0:{{ printf "%d" (int64 .Values.server.listenPort) }}),
+     optional repeatable --cors-origin (passed from `server.corsOrigins`), optional --public-url
+     (passed from `server.publicUrl`, falls back to UNBAK_PUBLIC_URL), --bootstrap-admin-user,
      --bootstrap-admin-password-file, --bootstrap-approver-user, --bootstrap-approver-password-file,
      --bootstrap-worker-user, and --bootstrap-worker-password-file (wired from `server.bootstrap.admin`
      and optional `server.bootstrap.worker` / `server.bootstrap.approver`), optional
@@ -77,9 +78,11 @@ unbak {{ .Chart.AppVersion }} has been deployed to namespace "{{ .Release.Namesp
      --allow-loopback-probes (intentionally not wired by the chart; local mssql-bak backup reads fail
      closed if --allowed-backup-dir is omitted).
    - Environment variables: unbak-server reads RUST_LOG (plain-text logs; defaults to
-     unbak_server=info,warn when unset) and UNBAK_KEK_FILE (loaded via
+     unbak_server=info,warn when unset), UNBAK_KEK_FILE (loaded via
      InMemoryStore::try_from_env() / FileKekProvider::from_env(); falls back to EphemeralKekProvider
-     only when unset, and fails closed at startup if configured and unreadable or invalid).
+     only when unset, and fails closed at startup if configured and unreadable or invalid), and
+     UNBAK_PUBLIC_URL (fallback public console origin for transactional email links when
+     --public-url is omitted; blank values are treated as unset and malformed values fail closed).
      On startup, unbak-server logs WARN messages for ephemeral InMemoryStore and whenever
      DATABASE_URL or UNBAK_DB_MAX_CONNECTIONS is set and ignored.
      unbak-worker reads RUST_LOG (defaults to unbak_worker=info,warn when unset) and UNBAK_KEK_FILE

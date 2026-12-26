@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, State};
 use axum::http::request::Parts;
+use axum::http::uri::Authority;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post, put};
@@ -164,6 +165,9 @@ pub struct AppState {
     pub store: Arc<dyn MetadataStore>,
     /// Explicit CORS origin allow-list (empty = same-origin only; never wildcard `*`).
     pub allowed_origins: Vec<HeaderValue>,
+    /// Explicit normalized public console origin (e.g. `https://console.example.com`) used to
+    /// build absolute links in transactional emails when configured.
+    pub public_url: Option<String>,
     /// Real-time control-plane broadcast hub backing `GET /api/events/ws`.
     pub events: EventHub,
     /// Maximum simultaneous in-flight `POST /api/auth/login` requests before load shedding.
@@ -209,6 +213,7 @@ impl AppState {
         Self {
             store,
             allowed_origins: Vec::new(),
+            public_url: None,
             events: EventHub::new().with_notification_filter(notification_filter),
             login_concurrency_limit,
             login_semaphore: Arc::new(Semaphore::new(login_concurrency_limit)),
@@ -359,6 +364,19 @@ impl AppState {
             })
             .filter_map(|o| HeaderValue::from_str(o.trim()).ok())
             .collect();
+        self
+    }
+
+    /// Configure an explicit public console origin (for example `https://console.example.com`)
+    /// used to build absolute links in invitation and password reset emails.
+    ///
+    /// The origin is normalized via [`normalize_console_origin`]; malformed values leave
+    /// `public_url` unset (the `unbak-server` binary validates CLI/env values eagerly at startup
+    /// and fails closed on invalid input).
+    #[must_use]
+    pub fn with_public_url(mut self, public_url: impl Into<String>) -> Self {
+        let raw = public_url.into();
+        self.public_url = normalize_console_origin(&raw);
         self
     }
 }
@@ -1334,19 +1352,51 @@ async fn create_user(
     Ok((StatusCode::CREATED, Json(created)))
 }
 
-fn extract_console_origin(headers: &HeaderMap) -> Option<String> {
-    let raw = headers.get(header::ORIGIN)?.to_str().ok()?.trim();
-    if raw.len() > 256 || raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+/// Validate and normalize a console origin (`http://` or `https://` scheme + `host[:port]`).
+///
+/// Strips trailing slashes and rejects empty values, values longer than 256 bytes, whitespace,
+/// control characters, embedded paths, queries, fragments, backslashes, userinfo (`@`), empty
+/// hosts, trailing colons, and invalid ports.
+#[must_use]
+pub fn normalize_console_origin(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.len() > 256 || raw.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
         return None;
     }
     let normalized = raw.trim_end_matches('/');
     let rest = normalized
         .strip_prefix("https://")
         .or_else(|| normalized.strip_prefix("http://"))?;
-    if rest.is_empty() || rest.contains('/') || rest.contains('?') || rest.contains('#') {
+    if rest.is_empty()
+        || rest.contains('/')
+        || rest.contains('\\')
+        || rest.contains('?')
+        || rest.contains('#')
+        || rest.contains('@')
+        || rest.ends_with(':')
+    {
+        return None;
+    }
+    let authority = Authority::try_from(rest).ok()?;
+    if authority.host().is_empty() {
+        return None;
+    }
+    if authority.port().is_some() && authority.port_u16().is_none() {
         return None;
     }
     Some(normalized.to_owned())
+}
+
+fn extract_console_origin(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get(header::ORIGIN)?.to_str().ok()?.trim();
+    normalize_console_origin(raw)
+}
+
+fn resolve_console_origin(state: &AppState, headers: &HeaderMap) -> Option<String> {
+    state
+        .public_url
+        .clone()
+        .or_else(|| extract_console_origin(headers))
 }
 
 async fn deliver_invitation_email(
@@ -1441,7 +1491,7 @@ async fn create_user_invitation(
 ) -> Result<(StatusCode, Json<CreateUserInvitationResponse>)> {
     user.require_permission(Permission::UsersManage)?;
     let created = state.store.create_user_invitation(&user, req).await?;
-    let origin = extract_console_origin(&headers);
+    let origin = resolve_console_origin(&state, &headers);
     let response = deliver_invitation_email(&state, created, origin.as_deref()).await?;
     emit_event(
         &state,
@@ -1471,7 +1521,7 @@ async fn resend_user_invitation(
         .store
         .resend_user_invitation(&user, invitation_id)
         .await?;
-    let origin = extract_console_origin(&headers);
+    let origin = resolve_console_origin(&state, &headers);
     let response = deliver_invitation_email(&state, created, origin.as_deref()).await?;
     emit_event(
         &state,
@@ -1609,7 +1659,7 @@ async fn request_password_reset(
         .create_password_reset_for_identifier(&req.identifier)
         .await?
     {
-        let origin = extract_console_origin(&headers);
+        let origin = resolve_console_origin(&state, &headers);
         let reset_path = format!(
             "/reset-password/{}",
             created.raw_token.expose_secret().as_str()
@@ -1830,19 +1880,13 @@ async fn update_role(
     let permissions_requested = req.permissions.is_some();
     let updated = state.store.update_role(&user, role_id, req).await?;
     let affected_user_ids = if permissions_requested {
-        match state.store.list_users().await {
-            Ok(users) => Some(
-                users
-                    .into_iter()
-                    .filter(|u| u.roles.iter().any(|r| r == &updated.name))
-                    .map(|u| u.id)
-                    .collect(),
-            ),
+        match state.store.list_user_ids_for_role(&updated.name).await {
+            Ok(user_ids) => Some(user_ids),
             Err(err) => {
                 tracing::warn!(
                     role_id = %updated.id,
                     error = %err,
-                    "failed to list users after role update; falling back to broadcast revalidation"
+                    "failed to list affected users after role update; falling back to broadcast revalidation"
                 );
                 None
             }

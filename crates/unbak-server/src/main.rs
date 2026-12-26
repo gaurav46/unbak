@@ -21,7 +21,7 @@ use unbak_server::notifications::{NotificationDispatcherConfig, spawn_notificati
 use unbak_server::{
     AppState, DEFAULT_SCHEDULER_TICK_INTERVAL, DEFAULT_WORKER_SWEEP_INTERVAL, EventHub,
     InMemoryStore, MetadataStore, NewUser, ProbePolicy, build_router, dummy_password_hash_async,
-    secret_string, spawn_scheduler, spawn_worker_fleet_sweeper,
+    normalize_console_origin, secret_string, spawn_scheduler, spawn_worker_fleet_sweeper,
 };
 
 /// Default timeout for reading HTTP/1 request headers before closing stalled connections.
@@ -59,6 +59,12 @@ struct ServerArgs {
     /// Explicit allowed CORS origins (repeatable; empty = same-origin only).
     #[arg(long = "cors-origin")]
     cors_origins: Vec<String>,
+
+    /// Explicit public console origin (e.g. `https://console.example.com`) used to build absolute
+    /// links in transactional emails (invitations and password resets). Falls back to
+    /// `UNBAK_PUBLIC_URL` when omitted.
+    #[arg(long)]
+    public_url: Option<String>,
 
     /// Optional local dev bootstrap admin username; requires `--bootstrap-admin-password-file`
     /// (both flags must be provided together; never use static dev credentials in prod).
@@ -182,12 +188,15 @@ struct BuiltApp {
     store: Arc<dyn MetadataStore>,
     events: EventHub,
     probe_policy: ProbePolicy,
+    #[cfg(test)]
+    public_url: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct StorageEnvPresence {
     database_url_set: bool,
     db_max_connections_set: bool,
+    public_url: Option<std::ffi::OsString>,
 }
 
 impl StorageEnvPresence {
@@ -195,15 +204,43 @@ impl StorageEnvPresence {
         Self {
             database_url_set: env_var_is_non_empty("DATABASE_URL"),
             db_max_connections_set: env_var_is_non_empty("UNBAK_DB_MAX_CONNECTIONS"),
+            public_url: std::env::var_os("UNBAK_PUBLIC_URL"),
         }
     }
+}
+
+fn resolve_startup_public_url(
+    cli_public_url: Option<&str>,
+    env_public_url: Option<&std::ffi::OsStr>,
+) -> anyhow::Result<Option<String>> {
+    if let Some(raw) = cli_public_url {
+        return normalize_console_origin(raw).map(Some).ok_or_else(|| {
+            anyhow::anyhow!(
+                "invalid --public-url: expected an http:// or https:// origin without path, query, fragment, userinfo, whitespace, or control characters (e.g. https://console.example.com)"
+            )
+        });
+    }
+    if let Some(raw_os) = env_public_url {
+        let raw = raw_os.to_str().ok_or_else(|| {
+            anyhow::anyhow!("invalid UNBAK_PUBLIC_URL: value must be valid UTF-8")
+        })?;
+        if raw.trim().is_empty() {
+            return Ok(None);
+        }
+        return normalize_console_origin(raw).map(Some).ok_or_else(|| {
+            anyhow::anyhow!(
+                "invalid UNBAK_PUBLIC_URL: expected an http:// or https:// origin without path, query, fragment, userinfo, whitespace, or control characters (e.g. https://console.example.com)"
+            )
+        });
+    }
+    Ok(None)
 }
 
 fn env_var_is_non_empty(name: &str) -> bool {
     std::env::var_os(name).is_some_and(|val| !val.to_string_lossy().trim().is_empty())
 }
 
-fn log_in_memory_storage_warnings(env_presence: StorageEnvPresence) {
+fn log_in_memory_storage_warnings(env_presence: &StorageEnvPresence) {
     tracing::warn!(
         storage_mode = unbak_server::models::STORAGE_MODE_IN_MEMORY,
         "unbak-server is running with ephemeral InMemoryStore; connections, sinks, keys, roles, policies, and audit state reset when unbak-server restarts"
@@ -258,12 +295,16 @@ async fn build_app_components_with_store_init_and_env<F>(
 where
     F: FnOnce() -> unbak_keys::Result<InMemoryStore>,
 {
+    let resolved_public_url = resolve_startup_public_url(
+        args.public_url.as_deref(),
+        env_presence.public_url.as_deref(),
+    )?;
     let mut store = init_store()
         .context("failed to initialize metadata store KEK provider from UNBAK_KEK_FILE")?;
     if let Some(ref dir) = args.allowed_backup_dir {
         store = store.with_allowed_backup_dir(dir.clone());
     }
-    log_in_memory_storage_warnings(env_presence);
+    log_in_memory_storage_warnings(&env_presence);
     let store = Arc::new(store);
     let argon2_limiter = store.argon2_limiter();
     // Pre-initialize the dummy Argon2id hash once at startup so concurrent first login requests
@@ -385,6 +426,11 @@ where
                 has_auth = settings.secret_id.is_some(),
                 "configured startup workspace SMTP relay"
             );
+            if resolved_public_url.is_none() {
+                tracing::warn!(
+                    "startup SMTP relay is configured without --public-url or UNBAK_PUBLIC_URL; transactional emails triggered without an HTTP Origin header will contain relative links without clickable HTML buttons"
+                );
+            }
         }
         (Some(_), None) | (None, Some(_)) => {
             anyhow::bail!("--smtp-host and --smtp-from must be provided together");
@@ -426,22 +472,26 @@ where
             "DEV-ONLY: --probe-allow-loopback is enabled; control-plane pre-flight checks and outbound notification webhooks may target loopback addresses (127.0.0.0/8, ::1, localhost). Never enable this flag in production."
         );
     }
-    let router = build_router(
-        AppState::new(Arc::clone(&store_dyn))
-            .with_argon2_limiter(argon2_limiter)
-            .with_events(events.clone())
-            .with_allowed_origins(args.cors_origins.clone())
-            .with_probe_policy(probe_policy)
-            .with_storage_status(SystemStatusResponse::in_memory(
-                env_presence.database_url_set,
-            )),
-    );
+    let mut app_state = AppState::new(Arc::clone(&store_dyn))
+        .with_argon2_limiter(argon2_limiter)
+        .with_events(events.clone())
+        .with_allowed_origins(args.cors_origins.clone())
+        .with_probe_policy(probe_policy)
+        .with_storage_status(SystemStatusResponse::in_memory(
+            env_presence.database_url_set,
+        ));
+    if let Some(ref public_url) = resolved_public_url {
+        app_state = app_state.with_public_url(public_url.clone());
+    }
+    let router = build_router(app_state);
 
     Ok(BuiltApp {
         router,
         store: store_dyn,
         events,
         probe_policy,
+        #[cfg(test)]
+        public_url: resolved_public_url,
     })
 }
 
@@ -762,6 +812,7 @@ mod tests {
         let make_base = || ServerArgs {
             bind: "127.0.0.1:0".parse().expect("addr"),
             cors_origins: Vec::new(),
+            public_url: None,
             bootstrap_admin_user: None,
             bootstrap_admin_password_file: None,
             bootstrap_approver_user: None,
@@ -1471,6 +1522,7 @@ mod tests {
             StorageEnvPresence {
                 database_url_set: true,
                 db_max_connections_set: true,
+                public_url: None,
             },
         )
         .with_subscriber(subscriber)
@@ -1709,5 +1761,294 @@ mod tests {
         assert_eq!(conns[0]["is_sample"], true);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn public_url_cli_and_env_resolution_normalizes_and_fails_closed_on_invalid_values() {
+        // 1. CLI --public-url strips trailing slashes and populates BuiltApp.public_url.
+        let cli_args = ServerArgs::try_parse_from([
+            "unbak-server",
+            "--bind",
+            "127.0.0.1:0",
+            "--public-url",
+            "https://console.example.com///",
+        ])
+        .expect("parse --public-url");
+        let built = build_app_components_with_store_init_and_env(
+            &cli_args,
+            CancellationToken::new(),
+            || Ok(InMemoryStore::new()),
+            StorageEnvPresence::default(),
+        )
+        .await
+        .expect("valid --public-url should succeed");
+        assert_eq!(
+            built.public_url.as_deref(),
+            Some("https://console.example.com")
+        );
+
+        // 2. UNBAK_PUBLIC_URL fallback works when --public-url is omitted.
+        let bare_args =
+            ServerArgs::try_parse_from(["unbak-server", "--bind", "127.0.0.1:0"]).expect("parse");
+        let env_built = build_app_components_with_store_init_and_env(
+            &bare_args,
+            CancellationToken::new(),
+            || Ok(InMemoryStore::new()),
+            StorageEnvPresence {
+                public_url: Some(std::ffi::OsString::from("http://localhost:5173/")),
+                ..StorageEnvPresence::default()
+            },
+        )
+        .await
+        .expect("valid UNBAK_PUBLIC_URL should succeed");
+        assert_eq!(
+            env_built.public_url.as_deref(),
+            Some("http://localhost:5173")
+        );
+
+        // 3. CLI --public-url takes precedence over UNBAK_PUBLIC_URL.
+        let override_built = build_app_components_with_store_init_and_env(
+            &cli_args,
+            CancellationToken::new(),
+            || Ok(InMemoryStore::new()),
+            StorageEnvPresence {
+                public_url: Some(std::ffi::OsString::from("https://env.example.com")),
+                ..StorageEnvPresence::default()
+            },
+        )
+        .await
+        .expect("cli --public-url should override UNBAK_PUBLIC_URL");
+        assert_eq!(
+            override_built.public_url.as_deref(),
+            Some("https://console.example.com")
+        );
+
+        // 4. Blank UNBAK_PUBLIC_URL strings are treated as unset.
+        for blank in ["", "   ", "\t\n"] {
+            let blank_built = build_app_components_with_store_init_and_env(
+                &bare_args,
+                CancellationToken::new(),
+                || Ok(InMemoryStore::new()),
+                StorageEnvPresence {
+                    public_url: Some(std::ffi::OsString::from(blank)),
+                    ..StorageEnvPresence::default()
+                },
+            )
+            .await
+            .expect("blank UNBAK_PUBLIC_URL should be treated as unset");
+            assert_eq!(blank_built.public_url, None);
+        }
+
+        // 4b. Valid host:port and IPv6 origins are accepted and normalized.
+        for (input, expected) in [
+            (
+                "https://console.example.com:8443/",
+                "https://console.example.com:8443",
+            ),
+            ("http://[::1]:5173///", "http://[::1]:5173"),
+        ] {
+            let ok_args = ServerArgs::try_parse_from([
+                "unbak-server",
+                "--bind",
+                "127.0.0.1:0",
+                "--public-url",
+                input,
+            ])
+            .expect("parse valid --public-url");
+            let ok_built = build_app_components_with_store_init_and_env(
+                &ok_args,
+                CancellationToken::new(),
+                || Ok(InMemoryStore::new()),
+                StorageEnvPresence::default(),
+            )
+            .await
+            .expect("valid --public-url should succeed");
+            assert_eq!(ok_built.public_url.as_deref(), Some(expected));
+        }
+
+        // 5. Invalid --public-url values fail closed at startup.
+        for bad in [
+            "",
+            "   ",
+            "ftp://console.example.com",
+            "javascript:alert(1)",
+            "https://",
+            "https://:8080",
+            "https://console.example.com:",
+            "https://console.example.com:notaport",
+            "https://console.example.com:99999",
+            "https://console.example.com\\evil",
+            "https://console.example.com\"x",
+            "https://console.example.com/app",
+            "https://console.example.com?foo=bar",
+            "https://console.example.com#section",
+            "https://user:pass@console.example.com",
+            "https://console example.com",
+            "https://console.example.com\n",
+        ] {
+            let bad_args = ServerArgs::try_parse_from([
+                "unbak-server",
+                "--bind",
+                "127.0.0.1:0",
+                "--public-url",
+                bad,
+            ])
+            .expect("parse bad --public-url");
+            let err = match build_app_components_with_store_init_and_env(
+                &bad_args,
+                CancellationToken::new(),
+                || Ok(InMemoryStore::new()),
+                StorageEnvPresence::default(),
+            )
+            .await
+            {
+                Ok(_) => panic!("expected invalid --public-url `{bad:?}` to fail startup"),
+                Err(err) => err,
+            };
+            assert!(
+                err.to_string().contains("--public-url"),
+                "error for `{bad:?}` should mention --public-url, got: {err}"
+            );
+        }
+
+        // 6. Invalid UNBAK_PUBLIC_URL values fail closed at startup.
+        for bad in [
+            "ftp://env.example.com",
+            "https://env.example.com/subpath",
+            "https://env.example.com?x=1",
+            "https://env.example.com#frag",
+            "https://env.example.com\r\n",
+        ] {
+            let err = match build_app_components_with_store_init_and_env(
+                &bare_args,
+                CancellationToken::new(),
+                || Ok(InMemoryStore::new()),
+                StorageEnvPresence {
+                    public_url: Some(std::ffi::OsString::from(bad)),
+                    ..StorageEnvPresence::default()
+                },
+            )
+            .await
+            {
+                Ok(_) => panic!("expected invalid UNBAK_PUBLIC_URL `{bad:?}` to fail startup"),
+                Err(err) => err,
+            };
+            assert!(
+                err.to_string().contains("UNBAK_PUBLIC_URL"),
+                "error for `{bad:?}` should mention UNBAK_PUBLIC_URL, got: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn startup_smtp_without_public_url_logs_warning_and_with_public_url_does_not() {
+        use std::io::Write;
+        use std::sync::Mutex;
+        use tracing::instrument::WithSubscriber as _;
+
+        #[derive(Clone, Default)]
+        struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+
+        struct BufWriter(Arc<Mutex<Vec<u8>>>);
+
+        impl Write for BufWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0
+                    .lock()
+                    .expect("lock log buffer")
+                    .extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SharedBuf {
+            type Writer = BufWriter;
+
+            fn make_writer(&'a self) -> Self::Writer {
+                BufWriter(Arc::clone(&self.0))
+            }
+        }
+
+        let _ = tracing::subscriber::set_global_default(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::WARN)
+                .with_writer(std::io::sink)
+                .finish(),
+        );
+
+        // 1. SMTP configured without --public-url / UNBAK_PUBLIC_URL -> logs warning.
+        let logs_without = SharedBuf::default();
+        let sub_without = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(logs_without.clone())
+            .finish();
+        let smtp_only_args = ServerArgs::try_parse_from([
+            "unbak-server",
+            "--bind",
+            "127.0.0.1:0",
+            "--smtp-host",
+            "smtp.example.org",
+            "--smtp-from",
+            "alerts@example.org",
+        ])
+        .expect("parse smtp args");
+        build_app_components_with_store_init_and_env(
+            &smtp_only_args,
+            CancellationToken::new(),
+            || Ok(InMemoryStore::new()),
+            StorageEnvPresence::default(),
+        )
+        .with_subscriber(sub_without)
+        .await
+        .expect("build app with startup smtp");
+
+        let logged_without =
+            String::from_utf8(logs_without.0.lock().expect("lock log buffer").clone())
+                .expect("valid utf-8 logs");
+        assert!(
+            logged_without.contains("--public-url") && logged_without.contains("UNBAK_PUBLIC_URL"),
+            "expected startup warning when SMTP is configured without public URL, got:\n{logged_without}"
+        );
+
+        // 2. SMTP configured with --public-url -> does not log missing public URL warning.
+        let logs_with = SharedBuf::default();
+        let sub_with = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(logs_with.clone())
+            .finish();
+        let smtp_and_public_args = ServerArgs::try_parse_from([
+            "unbak-server",
+            "--bind",
+            "127.0.0.1:0",
+            "--smtp-host",
+            "smtp.example.org",
+            "--smtp-from",
+            "alerts@example.org",
+            "--public-url",
+            "https://console.example.org",
+        ])
+        .expect("parse smtp + public-url args");
+        build_app_components_with_store_init_and_env(
+            &smtp_and_public_args,
+            CancellationToken::new(),
+            || Ok(InMemoryStore::new()),
+            StorageEnvPresence::default(),
+        )
+        .with_subscriber(sub_with)
+        .await
+        .expect("build app with startup smtp and public url");
+
+        let logged_with = String::from_utf8(logs_with.0.lock().expect("lock log buffer").clone())
+            .expect("valid utf-8 logs");
+        assert!(
+            !logged_with.contains("without --public-url or UNBAK_PUBLIC_URL"),
+            "unexpected missing public URL warning when --public-url is configured:\n{logged_with}"
+        );
     }
 }

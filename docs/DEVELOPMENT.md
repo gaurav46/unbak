@@ -183,7 +183,10 @@ from the file so it never appears in shell history):
 jq -n --arg p "$(cat .dev-secrets/admin-password)" '{username:"admin",password:$p}' | curl -fsS -H 'content-type: application/json' -d @- http://127.0.0.1:8080/api/auth/login
 ```
 
-Server flags (18): `--bind` (default `127.0.0.1:8080`), `--cors-origin` (repeatable),
+Server flags (19): `--bind` (default `127.0.0.1:8080`), `--cors-origin` (repeatable),
+`--public-url` (optional public console origin such as `https://console.example.com` used to build
+absolute links in invitation and password-reset emails; falls back to `UNBAK_PUBLIC_URL` when
+omitted, treats blank env values as unset, and fails closed on malformed origins),
 `--bootstrap-admin-user` + `--bootstrap-admin-password-file` (paired; provisions an `admin` +
 `operator` + `data_steward` account), `--bootstrap-approver-user` +
 `--bootstrap-approver-password-file` (paired; provisions an initial `approver` account with
