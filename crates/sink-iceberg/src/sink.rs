@@ -283,15 +283,6 @@ impl IcebergSink {
         &self.catalog
     }
 
-    /// Resolve a [`TableId`] into validated `(namespace, table)` identifiers using legacy Iceberg
-    /// naming (`source_defined` with no table prefix).
-    ///
-    /// # Errors
-    /// Returns [`Error::InvalidInput`] if either identifier fails strict validation.
-    pub fn resolve_namespace_and_table(&self, table: &TableId) -> Result<(String, String)> {
-        self.resolve_namespace_and_table_with_naming(table, None)
-    }
-
     /// Resolve a [`TableId`] and optional [`DestinationNamingConfig`] into validated Iceberg
     /// `(namespace, table)` identifiers.
     ///
@@ -1269,7 +1260,7 @@ mod tests {
 
         // Empty table.schema falls back to default_namespace.
         let (ns, tbl) = sink
-            .resolve_namespace_and_table(&TableId::new("", "events"))
+            .resolve_namespace_and_table_with_naming(&TableId::new("", "events"), None)
             .expect("fallback ns");
         assert_eq!(ns, "default_ns");
         assert_eq!(tbl, "events");
