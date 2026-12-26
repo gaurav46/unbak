@@ -1033,6 +1033,10 @@ export function PipelinesRunsScreen({
     isVisible: isBulkScheduleBarVisible,
     returnFocusRef: pipelineSearchRef,
   });
+  const armBulkSummaryFocusRestore = useDismissFocusRestore({
+    isVisible: Boolean(bulkScheduleResult),
+    returnFocusRef: pipelineSearchRef,
+  });
   const armFilterClearFocus = useDismissFocusRestore({
     isVisible: hasPipelineFilters,
     returnFocusRef: pipelineSearchRef,
@@ -1305,7 +1309,7 @@ export function PipelinesRunsScreen({
                       tone="outlined"
                       pending={bulkSchedule.isPending && pendingBulkAction === 'pause'}
                       pendingLabel="Pausing…"
-                      disabled={bulkSchedule.isPending}
+                      disabled={bulkSchedule.isPending && pendingBulkAction !== 'pause'}
                       onClick={() => handleBulkSchedule(false)}
                       icon={<Pause className="h-3.5 w-3.5" aria-hidden="true" />}
                       className="rounded-full px-3 py-1 text-xs font-semibold"
@@ -1315,7 +1319,7 @@ export function PipelinesRunsScreen({
                     <ActionButton
                       pending={bulkSchedule.isPending && pendingBulkAction === 'resume'}
                       pendingLabel="Resuming…"
-                      disabled={bulkSchedule.isPending}
+                      disabled={bulkSchedule.isPending && pendingBulkAction !== 'resume'}
                       onClick={() => handleBulkSchedule(true)}
                       icon={<Play className="h-3.5 w-3.5" aria-hidden="true" />}
                       className="rounded-full px-3 py-1 text-xs font-semibold"
@@ -1417,7 +1421,10 @@ export function PipelinesRunsScreen({
                 <button
                   type="button"
                   aria-label="Dismiss bulk schedule summary"
-                  onClick={() => setBulkScheduleResult(null)}
+                  onClick={() => {
+                    armBulkSummaryFocusRestore();
+                    setBulkScheduleResult(null);
+                  }}
                   className={`rounded p-1 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 ${
                     hasErrors
                       ? 'text-rose-700 hover:bg-rose-100 focus-visible:outline-rose-600'
