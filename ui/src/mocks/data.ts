@@ -44,6 +44,7 @@ import type {
   UserProfile,
   WorkspaceSmtpSettings,
 } from '../api/types';
+import { getLowerEnvForbiddenActions } from '../lib/lowerEnvGuardrails';
 import { PQC_KEM_ALGORITHM, PQC_SIG_ALGORITHM, sha256Hex } from '../lib/pqcCommon';
 import {
   generateMlDsa65Keypair,
@@ -1442,23 +1443,7 @@ function version(
 // Validation mirrored from the server (crates/unbak-server/src/store.rs validate_policy_definition)
 // ---------------------------------------------------------------------------------------------
 
-/**
- * Authoritative lower-env forbidden actions per classification label, mirroring
- * `is_lower_env_action_forbidden` in `crates/unbak-server/src/store.rs`.
- */
-export function getLowerEnvForbiddenActions(
-  environment: PolicyEnvironment,
-  label: ClassificationLabel | null | undefined,
-): ColumnAction[] {
-  if (environment !== 'lower-env' || !label) return [];
-  if (label === 'phi.direct' || label === 'free_text_possible_phi') {
-    return ['keep', 'generalize', 'cast'];
-  }
-  if (label === 'secret') {
-    return ['keep', 'redact', 'generalize', 'cast'];
-  }
-  return [];
-}
+export { getLowerEnvForbiddenActions };
 
 export function validateTransformParams(
   action: ColumnAction,

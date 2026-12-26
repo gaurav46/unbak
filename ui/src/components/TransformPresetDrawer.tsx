@@ -51,6 +51,12 @@ import type {
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useSession } from '../context/SessionContext';
 import { diffPathRules } from '../lib/policyDiff';
+import {
+  formatLowerEnvBlockedHint,
+  getLowerEnvForbiddenActionReason,
+  getLowerEnvForbiddenActions,
+  getLowerEnvRecommendedSafeAction,
+} from '../lib/lowerEnvGuardrails';
 import { POLICY_COLUMN_ACTIONS, POLICY_ROW_OVERRIDE_ACTIONS } from '../lib/policyJson';
 import { useDismissFocusRestore, useListRemovalFocus } from '../lib/useDismissFocusRestore';
 import {
@@ -346,6 +352,20 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
   };
 
   const availableActions = isOverrideMode ? POLICY_ROW_OVERRIDE_ACTIONS : POLICY_COLUMN_ACTIONS;
+  const lowerEnvForbiddenActions = useMemo(
+    () => getLowerEnvForbiddenActions(environment, effectiveRule.classification),
+    [environment, effectiveRule.classification],
+  );
+  const lowerEnvForbiddenSet = useMemo(
+    () => new Set<ColumnAction>(lowerEnvForbiddenActions),
+    [lowerEnvForbiddenActions],
+  );
+  const isCurrentActionForbidden = lowerEnvForbiddenSet.has(effectiveRule.action);
+  const safeReplacementAction = getLowerEnvRecommendedSafeAction(effectiveRule.classification);
+  const blockedActionsHint = formatLowerEnvBlockedHint(lowerEnvForbiddenActions);
+  const forbiddenActionReason = isCurrentActionForbidden
+    ? getLowerEnvForbiddenActionReason(effectiveRule.action, effectiveRule.classification)
+    : null;
   const availablePresets = useMemo(
     () => (isOverrideMode ? presets.filter((p) => p.action !== 'drop') : presets),
     [isOverrideMode, presets],
@@ -1987,19 +2007,45 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
         <label htmlFor={actionSelectId} className="block text-xs font-medium text-slate-700">
           Action
         </label>
-        <Select
-          id={actionSelectId}
-          disabled={!editable}
-          value={effectiveRule.action}
-          onChange={(e) => handleActionChange(e.target.value as ColumnAction)}
-          className="w-full rounded-md px-2.5 py-1.5 text-xs"
-        >
-          {availableActions.map((a) => (
-            <option key={a} value={a}>
-              {a}
-            </option>
-          ))}
-        </Select>
+        <div className="flex items-center gap-2">
+          <Select
+            id={actionSelectId}
+            aria-invalid={isCurrentActionForbidden || undefined}
+            disabled={!editable}
+            value={effectiveRule.action}
+            onChange={(e) => handleActionChange(e.target.value as ColumnAction)}
+            className={`min-w-0 flex-1 rounded-md px-2.5 py-1.5 text-xs ${
+              isCurrentActionForbidden
+                ? 'border-rose-500 text-rose-900 focus:border-rose-600 focus:ring-rose-500'
+                : ''
+            }`}
+          >
+            {availableActions.map((a) => {
+              const isOptionForbidden = lowerEnvForbiddenSet.has(a);
+              return (
+                <option key={a} value={a} disabled={isOptionForbidden}>
+                  {isOptionForbidden ? `${a} (Blocked in lower-env)` : a}
+                </option>
+              );
+            })}
+          </Select>
+          {isCurrentActionForbidden && editable && (
+            <button
+              type="button"
+              onClick={() => handleActionChange(safeReplacementAction)}
+              className="shrink-0 rounded-md border border-indigo-600 bg-white px-2.5 py-1.5 text-xs font-medium text-indigo-700 hover:bg-indigo-50 whitespace-nowrap"
+            >
+              Use {safeReplacementAction}
+            </button>
+          )}
+        </div>
+        {forbiddenActionReason ? (
+          <p role="alert" className="text-[11px] font-medium text-rose-800">
+            {forbiddenActionReason}
+          </p>
+        ) : blockedActionsHint ? (
+          <p className="text-[11px] text-slate-600">{blockedActionsHint}</p>
+        ) : null}
       </div>
 
       {/* Key name (tokenize, fake, date_shift, consistent character_scramble) */}

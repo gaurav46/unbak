@@ -2618,6 +2618,27 @@ pub enum ColumnAction {
 }
 
 impl ColumnAction {
+    /// Exhaustive, canonical ordering of all [`ColumnAction`] variants.
+    pub const ALL: [Self; 17] = [
+        Self::Keep,
+        Self::Drop,
+        Self::Null,
+        Self::Redact,
+        Self::Tokenize,
+        Self::Fake,
+        Self::DateShift,
+        Self::Generalize,
+        Self::Cast,
+        Self::JsonMask,
+        Self::XmlMask,
+        Self::CharacterScramble,
+        Self::RegexMask,
+        Self::Noise,
+        Self::Constant,
+        Self::Categorical,
+        Self::CustomCategorical,
+    ];
+
     /// Canonical snake_case wire representation.
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -7127,5 +7148,52 @@ mod tests {
         );
         let round_trip: Run = serde_json::from_value(serialized).expect("round-trip Run");
         assert_eq!(round_trip, instrumented);
+    }
+
+    #[test]
+    fn column_action_all_is_exhaustive_and_unique() {
+        // Exhaustive match without `_` so adding a new `ColumnAction` variant fails to compile
+        // until it is registered here and in `ColumnAction::ALL`.
+        const fn canonical_index(action: ColumnAction) -> usize {
+            match action {
+                ColumnAction::Keep => 0,
+                ColumnAction::Drop => 1,
+                ColumnAction::Null => 2,
+                ColumnAction::Redact => 3,
+                ColumnAction::Tokenize => 4,
+                ColumnAction::Fake => 5,
+                ColumnAction::DateShift => 6,
+                ColumnAction::Generalize => 7,
+                ColumnAction::Cast => 8,
+                ColumnAction::JsonMask => 9,
+                ColumnAction::XmlMask => 10,
+                ColumnAction::CharacterScramble => 11,
+                ColumnAction::RegexMask => 12,
+                ColumnAction::Noise => 13,
+                ColumnAction::Constant => 14,
+                ColumnAction::Categorical => 15,
+                ColumnAction::CustomCategorical => 16,
+            }
+        }
+
+        let mut seen = [false; ColumnAction::ALL.len()];
+        for (pos, &action) in ColumnAction::ALL.iter().enumerate() {
+            let idx = canonical_index(action);
+            assert_eq!(
+                pos, idx,
+                "ColumnAction::ALL position mismatch for {:?}",
+                action
+            );
+            assert!(
+                !seen[idx],
+                "duplicate variant {:?} in ColumnAction::ALL",
+                action
+            );
+            seen[idx] = true;
+        }
+        assert!(
+            seen.into_iter().all(|present| present),
+            "every ColumnAction variant must appear in ColumnAction::ALL"
+        );
     }
 }

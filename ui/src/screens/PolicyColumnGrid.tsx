@@ -34,6 +34,12 @@ import {
   type ClassificationFilterValue,
 } from '../lib/policyColumnRows';
 import {
+  formatLowerEnvBlockedHint,
+  getLowerEnvForbiddenActionReason,
+  getLowerEnvForbiddenActions,
+  getLowerEnvRecommendedSafeAction,
+} from '../lib/lowerEnvGuardrails';
+import {
   MAX_POLICY_COLUMN_COMMENT_LEN,
   normalizeColumnComment,
   POLICY_CLASSIFICATION_LABELS,
@@ -226,23 +232,23 @@ interface PolicyColumnGridProps {
 const GRID_LAYOUTS = {
   single: {
     preview: {
-      minWidthClass: 'min-w-[746px]',
-      gridColsClass: 'grid-cols-[36px_48px_minmax(130px,1fr)_48px_136px_112px_148px_64px]',
+      minWidthClass: 'min-w-[854px]',
+      gridColsClass: 'grid-cols-[36px_48px_minmax(130px,1fr)_48px_136px_220px_148px_64px]',
     },
     plain: {
-      minWidthClass: 'min-w-[682px]',
-      gridColsClass: 'grid-cols-[36px_48px_minmax(130px,1fr)_48px_136px_112px_148px]',
+      minWidthClass: 'min-w-[790px]',
+      gridColsClass: 'grid-cols-[36px_48px_minmax(130px,1fr)_48px_136px_220px_148px]',
     },
   },
   crossTable: {
     preview: {
-      minWidthClass: 'min-w-[964px]',
+      minWidthClass: 'min-w-[1064px]',
       gridColsClass:
-        'grid-cols-[36px_48px_148px_minmax(116px,1fr)_48px_128px_104px_128px_120px_64px]',
+        'grid-cols-[36px_48px_148px_minmax(116px,1fr)_48px_128px_204px_128px_120px_64px]',
     },
     plain: {
-      minWidthClass: 'min-w-[900px]',
-      gridColsClass: 'grid-cols-[36px_48px_148px_minmax(116px,1fr)_48px_128px_104px_128px_120px]',
+      minWidthClass: 'min-w-[1000px]',
+      gridColsClass: 'grid-cols-[36px_48px_148px_minmax(116px,1fr)_48px_128px_204px_128px_120px]',
     },
   },
 } as const;
@@ -505,15 +511,48 @@ export function PolicyColumnGrid({
     [onPatchColumn],
   );
 
+  const getRowHeight = useCallback(
+    (index: number): number => {
+      if (environment !== 'lower-env') return estimateRowHeight;
+      const row = getRow(index);
+      const col = row?.rule;
+      if (!col) return estimateRowHeight;
+      const forbidden = getLowerEnvForbiddenActions(environment, col.classification);
+      if (forbidden.length === 0) return estimateRowHeight;
+      return forbidden.includes(col.action)
+        ? Math.max(estimateRowHeight, 84)
+        : Math.max(estimateRowHeight, 68);
+    },
+    [environment, estimateRowHeight, getRow],
+  );
+
+  let rowHeightSignature = `${environment}:${rowCount}`;
+  if (environment === 'lower-env') {
+    const parts: string[] = [];
+    for (let i = 0; i < rowCount; i += 1) {
+      const col = getRow(i)?.rule;
+      if (!col) continue;
+      const forbidden = getLowerEnvForbiddenActions(environment, col.classification);
+      if (forbidden.length > 0) {
+        parts.push(`${i}:${forbidden.includes(col.action) ? '1' : '0'}`);
+      }
+    }
+    rowHeightSignature = `${rowHeightSignature}:${parts.join(',')}`;
+  }
+
   // eslint-disable-next-line react-hooks/incompatible-library -- TanStack Virtual returns imperative accessors; React Compiler is not enabled.
   const rowVirtualizer = useVirtualizer({
     count: rowCount,
     getScrollElement: () => scrollContainerRef.current,
-    estimateSize: () => estimateRowHeight,
+    estimateSize: getRowHeight,
     overscan,
     initialRect,
     observeElementRect: observeElementRectWithFallback,
   });
+
+  useEffect(() => {
+    rowVirtualizer.measure();
+  }, [rowVirtualizer, rowHeightSignature]);
 
   const virtualRows = rowVirtualizer.getVirtualItems();
   const totalHeight = rowVirtualizer.getTotalSize();
@@ -642,12 +681,26 @@ export function PolicyColumnGrid({
               const preservedControlTitle = isRowPreserved
                 ? `${tKey} is in Preserve destination mode. Saved column rules are read-only until you switch table mode.`
                 : undefined;
+              const forbiddenActions = col
+                ? getLowerEnvForbiddenActions(environment, col.classification)
+                : [];
+              const forbiddenSet = new Set<ColumnAction>(forbiddenActions);
+              const isCurrentActionForbidden = Boolean(col && forbiddenSet.has(col.action));
+              const safeReplacementAction = col
+                ? getLowerEnvRecommendedSafeAction(col.classification)
+                : 'tokenize';
+              const blockedHint = formatLowerEnvBlockedHint(forbiddenActions);
+              const forbiddenReason =
+                col && isCurrentActionForbidden
+                  ? getLowerEnvForbiddenActionReason(col.action, col.classification)
+                  : null;
               return (
                 <div
                   key={rowKey}
                   role="row"
                   aria-rowindex={virtualRow.index + 2}
                   data-index={virtualRow.index}
+                  data-lower-env-forbidden={isCurrentActionForbidden ? 'true' : undefined}
                   style={{
                     position: 'absolute',
                     top: 0,
@@ -657,11 +710,13 @@ export function PolicyColumnGrid({
                     transform: `translateY(${virtualRow.start}px)`,
                   }}
                   className={`grid ${gridColsClass} items-center border-b border-slate-100 px-3 ${
-                    selected || isPreviewing || isConfiguring
-                      ? 'bg-indigo-50/70'
-                      : isRowPreserved
-                        ? 'bg-slate-50/70 hover:bg-slate-100/70'
-                        : 'hover:bg-slate-50/90'
+                    isCurrentActionForbidden
+                      ? 'bg-rose-50/80 hover:bg-rose-50'
+                      : selected || isPreviewing || isConfiguring
+                        ? 'bg-indigo-50/70'
+                        : isRowPreserved
+                          ? 'bg-slate-50/70 hover:bg-slate-100/70'
+                          : 'hover:bg-slate-50/90'
                   }`}
                 >
                   <div role="cell" aria-colindex={1}>
@@ -838,30 +893,76 @@ export function PolicyColumnGrid({
                   </div>
                   <div role="cell" aria-colindex={actionColIndex} className="pr-2 min-w-0">
                     {col ? (
-                      <Select
-                        aria-label={`Action for ${ariaLabelName}`}
-                        disabled={!rowEditable}
-                        title={preservedControlTitle}
-                        value={col.action}
-                        onChange={(e) => {
-                          const nextAction = e.target.value as ColumnAction;
-                          onPatchColumn(
-                            tKey,
-                            name,
-                            applyRuleActionChange(col, nextAction, {
-                              environment,
-                              classification: col.classification,
-                            }),
-                          );
-                        }}
-                        className="w-full rounded-md px-2 py-1 text-xs"
-                      >
-                        {POLICY_COLUMN_ACTIONS.map((a) => (
-                          <option key={a} value={a}>
-                            {a}
-                          </option>
-                        ))}
-                      </Select>
+                      <div className="flex flex-col gap-1">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <Select
+                            aria-label={`Action for ${ariaLabelName}`}
+                            aria-invalid={isCurrentActionForbidden || undefined}
+                            disabled={!rowEditable}
+                            title={preservedControlTitle}
+                            value={col.action}
+                            onChange={(e) => {
+                              const nextAction = e.target.value as ColumnAction;
+                              onPatchColumn(
+                                tKey,
+                                name,
+                                applyRuleActionChange(col, nextAction, {
+                                  environment,
+                                  classification: col.classification,
+                                }),
+                              );
+                            }}
+                            className={`min-w-0 flex-1 rounded-md px-2 py-1 text-xs ${
+                              isCurrentActionForbidden
+                                ? 'border-rose-500 text-rose-900 focus:border-rose-600 focus:ring-rose-500'
+                                : ''
+                            }`}
+                          >
+                            {POLICY_COLUMN_ACTIONS.map((a) => {
+                              const isOptionForbidden = forbiddenSet.has(a);
+                              return (
+                                <option key={a} value={a} disabled={isOptionForbidden}>
+                                  {isOptionForbidden ? `${a} (Blocked in lower-env)` : a}
+                                </option>
+                              );
+                            })}
+                          </Select>
+                          {isCurrentActionForbidden && rowEditable && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onPatchColumn(
+                                  tKey,
+                                  name,
+                                  applyRuleActionChange(col, safeReplacementAction, {
+                                    environment,
+                                    classification: col.classification,
+                                  }),
+                                )
+                              }
+                              className="shrink-0 rounded-md border border-indigo-600 bg-white px-2 py-1 text-[11px] font-medium text-indigo-700 hover:bg-indigo-50 whitespace-nowrap"
+                            >
+                              Use {safeReplacementAction}
+                            </button>
+                          )}
+                        </div>
+                        {forbiddenReason ? (
+                          <p
+                            role="alert"
+                            title={forbiddenReason}
+                            className="text-[11px] leading-tight font-medium text-rose-800 truncate"
+                          >
+                            {forbiddenReason}
+                          </p>
+                        ) : blockedHint ? (
+                          <p
+                            title={blockedHint}
+                            className="text-[11px] leading-tight text-slate-600 truncate"
+                          >
+                            {blockedHint}
+                          </p>
+                        ) : null}
+                      </div>
                     ) : (
                       <span className="text-slate-500">
                         {tableIncluded ? 'denied' : 'table excluded'}

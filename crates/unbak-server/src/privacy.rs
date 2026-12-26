@@ -23,6 +23,7 @@ use crate::models::{
     PrivacyStatus, RecommendedColumnRule, SensitivityRecommendationGroup, SimilarColumnGroup,
     SimilarColumnMember, SuggestionStatus, TablePrivacySummary,
 };
+use crate::store::is_lower_env_action_forbidden;
 
 /// Default minimum pairwise similarity score in `[0.0, 1.0]` required to link two columns from
 /// different tables into a [`SimilarColumnGroup`].
@@ -338,7 +339,12 @@ pub fn compute_policy_privacy_summary(
                 continue;
             }
 
-            let is_at_risk = matches!(current_action, None | Some(ColumnAction::Keep));
+            let is_forbidden_in_lower_env =
+                matches!(input.environment, PolicyEnvironment::LowerEnv)
+                    && current_action
+                        .is_some_and(|action| is_lower_env_action_forbidden(label, action));
+            let is_at_risk = matches!(current_action, None | Some(ColumnAction::Keep))
+                || is_forbidden_in_lower_env;
 
             if is_at_risk {
                 tbl_at_risk = tbl_at_risk.saturating_add(1);
@@ -2255,5 +2261,151 @@ mod tests {
         );
         // Raising or lowering configurable threshold behaves predictably.
         assert_eq!(compute_similar_column_groups(&incompatible, 0.45).len(), 1);
+    }
+
+    #[test]
+    fn flags_lower_env_forbidden_categorical_columns_as_at_risk() {
+        let policy_id = Uuid::new_v4();
+        let snapshot_id = Uuid::new_v4();
+        let make_col =
+            |ordinal: u32, name: &str, native_type: &str, label: &str| CatalogColumnDto {
+                id: Uuid::new_v4(),
+                ordinal,
+                name: name.to_owned(),
+                native_type: native_type.to_owned(),
+                logical_type: "utf8".to_owned(),
+                nullable: true,
+                is_primary_key: false,
+                unsupported_reason: None,
+                classification_label: Some(label.to_owned()),
+                description: None,
+            };
+        let catalog_tables = vec![CatalogTableDto {
+            id: Uuid::new_v4(),
+            schema_name: "dbo".to_owned(),
+            table_name: "patients".to_owned(),
+            estimated_rows: Some(100),
+            estimated_bytes: None,
+            primary_key: vec![],
+            columns: vec![
+                make_col(0, "ssn", "varchar(11)", "phi.direct"),
+                make_col(
+                    1,
+                    "clinical_summary",
+                    "nvarchar(max)",
+                    "free_text_possible_phi",
+                ),
+                make_col(2, "api_secret", "varchar(64)", "secret"),
+                make_col(3, "department", "varchar(64)", "public"),
+            ],
+            foreign_keys: vec![],
+            description: None,
+        }];
+
+        let definition = PolicyDefinition {
+            tables: vec![PolicyTableRule {
+                schema_name: "dbo".to_owned(),
+                table_name: "patients".to_owned(),
+                mode: crate::models::TableMode::DeIdentify,
+                entity_type: None,
+                entity_key_column: None,
+                columns: vec![
+                    PolicyColumnRule {
+                        column: "ssn".to_owned(),
+                        classification: Some(ClassificationLabel::PhiDirect),
+                        action: ColumnAction::Categorical,
+                        entity_type: None,
+                        key_name: None,
+                        transform_params: None,
+                        preset_id: None,
+                        comment: None,
+                    },
+                    PolicyColumnRule {
+                        column: "clinical_summary".to_owned(),
+                        classification: Some(ClassificationLabel::FreeTextPossiblePhi),
+                        action: ColumnAction::Categorical,
+                        entity_type: None,
+                        key_name: None,
+                        transform_params: None,
+                        preset_id: None,
+                        comment: None,
+                    },
+                    PolicyColumnRule {
+                        column: "api_secret".to_owned(),
+                        classification: Some(ClassificationLabel::Secret),
+                        action: ColumnAction::Categorical,
+                        entity_type: None,
+                        key_name: None,
+                        transform_params: None,
+                        preset_id: None,
+                        comment: None,
+                    },
+                    PolicyColumnRule {
+                        column: "department".to_owned(),
+                        classification: Some(ClassificationLabel::Public),
+                        action: ColumnAction::Categorical,
+                        entity_type: None,
+                        key_name: None,
+                        transform_params: None,
+                        preset_id: None,
+                        comment: None,
+                    },
+                ],
+                rows: vec![],
+            }],
+            subsetting: None,
+        };
+
+        let lower_summary = compute_policy_privacy_summary(&PolicyPrivacySummaryInput {
+            policy_id,
+            environment: PolicyEnvironment::LowerEnv,
+            snapshot_id: Some(snapshot_id),
+            definition: &definition,
+            catalog_tables: &catalog_tables,
+            approved_labels: &BTreeMap::new(),
+            suggestions: &[],
+        });
+
+        assert_eq!(lower_summary.at_risk_columns, 3);
+        assert_eq!(lower_summary.protected_columns, 0);
+        assert_eq!(lower_summary.not_sensitive_columns, 1);
+
+        let ssn = lower_summary
+            .columns
+            .iter()
+            .find(|c| c.column_name == "ssn")
+            .expect("ssn column status");
+        assert_eq!(ssn.status, PrivacyStatus::AtRisk);
+        assert_eq!(ssn.recommended_action, Some(ColumnAction::Tokenize));
+
+        let summary_col = lower_summary
+            .columns
+            .iter()
+            .find(|c| c.column_name == "clinical_summary")
+            .expect("clinical_summary column status");
+        assert_eq!(summary_col.status, PrivacyStatus::AtRisk);
+        assert_eq!(summary_col.recommended_action, Some(ColumnAction::Drop));
+
+        let secret_col = lower_summary
+            .columns
+            .iter()
+            .find(|c| c.column_name == "api_secret")
+            .expect("api_secret column status");
+        assert_eq!(secret_col.status, PrivacyStatus::AtRisk);
+        assert_eq!(secret_col.recommended_action, Some(ColumnAction::Drop));
+
+        // Verify prod-analytics keeps categorical sensitive columns as Protected.
+        let prod_summary = compute_policy_privacy_summary(&PolicyPrivacySummaryInput {
+            policy_id,
+            environment: PolicyEnvironment::ProdAnalytics,
+            snapshot_id: Some(snapshot_id),
+            definition: &definition,
+            catalog_tables: &catalog_tables,
+            approved_labels: &BTreeMap::new(),
+            suggestions: &[],
+        });
+        assert_eq!(prod_summary.at_risk_columns, 0);
+        assert_eq!(prod_summary.protected_columns, 3);
+        assert_eq!(prod_summary.not_sensitive_columns, 1);
     }
 }

@@ -469,7 +469,7 @@ describe('PolicyEditorScreen', () => {
     await user.click(screen.getByRole('checkbox', { name: /select column mrn/i }));
     expect(within(bulkBar).getByText(/1 selected/i)).toBeInTheDocument();
 
-    await user.selectOptions(screen.getByLabelText('Action for mrn'), 'keep');
+    await user.selectOptions(screen.getByLabelText('Action for mrn'), 'redact');
     expect(within(bulkBar).getByText(/0 selected/i)).toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: /clear filters/i }));
@@ -867,10 +867,13 @@ describe('PolicyEditorScreen', () => {
       within(drawer).queryByRole('region', { name: /audited unmasked preview/i }),
     ).not.toBeInTheDocument();
 
-    // Close modal drawer before changing Action to `keep` on phi.direct in lower-env, then reopen to verify warnings.
+    // Close modal drawer, simulate a pre-existing forbidden `keep` action on phi.direct in lower-env
+    // (temporarily classifying as public to set `keep`, then restoring phi.direct), and reopen preview to verify warnings.
     await user.click(within(drawer).getByRole('button', { name: /close column preview/i }));
     expect(screen.queryByRole('dialog', { name: /column preview/i })).not.toBeInTheDocument();
+    await user.selectOptions(screen.getByLabelText('Classification for mrn'), 'public');
     await user.selectOptions(screen.getByLabelText('Action for mrn'), 'keep');
+    await user.selectOptions(screen.getByLabelText('Classification for mrn'), 'phi.direct');
     await user.click(previewMrnButton);
     const warningsDrawer = await screen.findByRole('dialog', { name: /column preview/i });
     const warningsBox = await within(warningsDrawer).findByTestId('column-preview-warnings');
@@ -3265,17 +3268,17 @@ describe('PolicyEditorScreen', () => {
     await user.paste("status = 'deleted'");
     await user.click(within(rowRulesSection).getByRole('button', { name: /^add rule$/i }));
 
-    // Rule 2: override rule with `keep` action (index 1).
+    // Rule 2: override rule with parameterless `null` action (index 1).
     await user.selectOptions(within(rowRulesSection).getByLabelText(/row rule kind/i), 'when');
     await user.click(within(rowRulesSection).getByLabelText(/row rule expression/i));
     await user.paste("region = 'EU'");
     await user.selectOptions(within(rowRulesSection).getByLabelText(/override column/i), 'mrn');
-    await user.selectOptions(within(rowRulesSection).getByLabelText(/override action/i), 'keep');
+    await user.selectOptions(within(rowRulesSection).getByLabelText(/override action/i), 'null');
     await user.click(within(rowRulesSection).getByRole('button', { name: /^add rule$/i }));
 
-    // No stray dash badge on `keep` override.
+    // No stray dash badge on `null` override.
     expect(within(rowRulesSection).getByText("when region = 'EU'")).toBeInTheDocument();
-    expect(within(rowRulesSection).getByText('mrn → keep')).toBeInTheDocument();
+    expect(within(rowRulesSection).getByText('mrn → null')).toBeInTheDocument();
     expect(within(rowRulesSection).queryByText('—')).not.toBeInTheDocument();
 
     // Open conditional override drawer on rule index 1 (`when region = 'EU'`).
@@ -4926,5 +4929,42 @@ describe('PolicyEditorScreen', () => {
     expect(screen.getByTestId('policy-all-columns-match-count')).not.toHaveTextContent(
       /showing 3 matching columns/i,
     );
+  });
+
+  it('disables forbidden lower-env actions in BulkColumnActionBar and row-override controls', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+
+    // Select `mrn` (phi.direct) -> Bulk action disables keep, generalize, cast, categorical and shows hint.
+    await user.click(await screen.findByRole('checkbox', { name: /select column mrn/i }));
+    const bulkBar = screen.getByRole('region', { name: /bulk column actions/i });
+    const bulkActionSelect = within(bulkBar).getByLabelText(/bulk action/i);
+    for (const action of ['keep', 'generalize', 'cast', 'categorical']) {
+      expect(
+        within(bulkActionSelect).getByRole('option', { name: new RegExp(`^${action}\\b`) }),
+      ).toBeDisabled();
+    }
+    expect(within(bulkActionSelect).getByRole('option', { name: 'tokenize' })).toBeEnabled();
+    expect(
+      within(bulkBar).getByText(/blocked in lower-env: keep, generalize, cast, categorical/i),
+    ).toBeInTheDocument();
+
+    // Row-override selector on `mrn` (phi.direct) disables forbidden lower-env actions and shows hint.
+    const rowRulesSection = screen.getByRole('region', { name: /row rules/i });
+    await user.selectOptions(within(rowRulesSection).getByLabelText(/row rule kind/i), 'when');
+    await user.selectOptions(within(rowRulesSection).getByLabelText(/override column/i), 'mrn');
+    const overrideActionSelect = within(rowRulesSection).getByLabelText(/override action/i);
+    for (const action of ['keep', 'generalize', 'cast', 'categorical']) {
+      expect(
+        within(overrideActionSelect).getByRole('option', { name: new RegExp(`^${action}\\b`) }),
+      ).toBeDisabled();
+    }
+    expect(within(overrideActionSelect).getByRole('option', { name: 'tokenize' })).toBeEnabled();
+    expect(
+      within(rowRulesSection).getByText(
+        /blocked in lower-env: keep, generalize, cast, categorical/i,
+      ),
+    ).toBeInTheDocument();
   });
 });

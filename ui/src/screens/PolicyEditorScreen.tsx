@@ -152,6 +152,11 @@ import {
   type ClassificationFilterValue,
   type ColumnRowView,
 } from '../lib/policyColumnRows';
+import {
+  formatLowerEnvBlockedHint,
+  getLowerEnvForbiddenActions,
+  getUnionLowerEnvForbiddenActions,
+} from '../lib/lowerEnvGuardrails';
 import { diffPolicyDefinitions } from '../lib/policyDiff';
 import { decodeSubsettingTablesKey, encodeSubsettingTablesKey } from '../lib/subsetGraph';
 import {
@@ -4338,6 +4343,7 @@ interface BulkColumnActionBarProps {
   bulkKeyName: string;
   onChangeBulkKeyName: (value: string) => void;
   canApplyBulkAttributes: boolean;
+  forbiddenActions?: readonly ColumnAction[];
   onBulkAllow: () => void;
   onBulkDeny: () => void;
   onBulkApply: () => void;
@@ -4355,12 +4361,16 @@ function BulkColumnActionBar({
   bulkKeyName,
   onChangeBulkKeyName,
   canApplyBulkAttributes,
+  forbiddenActions = [],
   onBulkAllow,
   onBulkDeny,
   onBulkApply,
   beforeApplyControls,
   extraControls,
 }: BulkColumnActionBarProps) {
+  const forbiddenSet = new Set<ColumnAction>(forbiddenActions);
+  const isSelectedBulkActionForbidden = bulkAction !== UNCHANGED && forbiddenSet.has(bulkAction);
+  const blockedHint = formatLowerEnvBlockedHint(forbiddenActions);
   return (
     <div
       role="region"
@@ -4402,17 +4412,25 @@ function BulkColumnActionBar({
       </Select>
       <Select
         aria-label="Bulk action"
+        aria-invalid={isSelectedBulkActionForbidden || undefined}
         disabled={!editable || selectedCount === 0}
         value={bulkAction}
         onChange={(e) => onChangeBulkAction(e.target.value as BulkActionValue)}
-        className="rounded-md px-2 py-1 text-xs"
+        className={`rounded-md px-2 py-1 text-xs ${
+          isSelectedBulkActionForbidden
+            ? 'border-rose-500 text-rose-900 focus:border-rose-600 focus:ring-rose-500'
+            : ''
+        }`}
       >
         <option value={UNCHANGED}>Keep action</option>
-        {COLUMN_ACTIONS.map((a) => (
-          <option key={a} value={a}>
-            {a}
-          </option>
-        ))}
+        {COLUMN_ACTIONS.map((a) => {
+          const isOptionForbidden = forbiddenSet.has(a);
+          return (
+            <option key={a} value={a} disabled={isOptionForbidden}>
+              {isOptionForbidden ? `${a} (Blocked in lower-env)` : a}
+            </option>
+          );
+        })}
       </Select>
       {bulkAction !== UNCHANGED && actionSupportsKeyName(bulkAction) && (
         <TextInput
@@ -4434,6 +4452,16 @@ function BulkColumnActionBar({
         Apply
       </button>
       {extraControls}
+      {blockedHint && (
+        <p
+          role={isSelectedBulkActionForbidden ? 'alert' : undefined}
+          className={`w-full text-[11px] ${
+            isSelectedBulkActionForbidden ? 'font-medium text-rose-800' : 'text-slate-600'
+          }`}
+        >
+          {blockedHint}
+        </p>
+      )}
     </div>
   );
 }
@@ -4727,9 +4755,34 @@ function TableRuleEditor({
     );
   };
 
+  const bulkForbiddenActions = useMemo(() => {
+    if (selectedCount === 0) return [];
+    if (bulkClassification !== UNCHANGED) {
+      return getLowerEnvForbiddenActions(environment, asLabel(bulkClassification));
+    }
+    const existingByName = new Map(rule.columns.map((c) => [c.column, c]));
+    return getUnionLowerEnvForbiddenActions(
+      environment,
+      visibleSelectedNames.map(
+        (name) => existingByName.get(name)?.classification ?? asLabel(catalogLabelByName.get(name)),
+      ),
+    );
+  }, [
+    selectedCount,
+    bulkClassification,
+    environment,
+    rule.columns,
+    visibleSelectedNames,
+    catalogLabelByName,
+  ]);
+
+  const isBulkActionForbidden =
+    bulkAction !== UNCHANGED && bulkForbiddenActions.includes(bulkAction);
+
   const canApplyBulkAttributes =
     editable &&
     selectedCount > 0 &&
+    !isBulkActionForbidden &&
     (bulkClassification !== UNCHANGED || bulkAction !== UNCHANGED || bulkPresetId !== UNCHANGED);
 
   const applyBulkAttributes = () => {
@@ -4836,6 +4889,17 @@ function TableRuleEditor({
 
   const allowedNames = rule.columns.filter((c) => c.action !== 'drop').map((c) => c.column);
   const effectiveRuleColumn = allowedNames.includes(ruleColumn) ? ruleColumn : '';
+  const rowOverrideClassification =
+    rule.columns.find((c) => c.column === effectiveRuleColumn)?.classification ?? null;
+  const rowOverrideForbiddenActions = useMemo(
+    () => getLowerEnvForbiddenActions(environment, rowOverrideClassification),
+    [environment, rowOverrideClassification],
+  );
+  const rowOverrideForbiddenSet = useMemo(
+    () => new Set<ColumnAction>(rowOverrideForbiddenActions),
+    [rowOverrideForbiddenActions],
+  );
+  const rowOverrideBlockedHint = formatLowerEnvBlockedHint(rowOverrideForbiddenActions);
 
   const addRowRule = () => {
     const expr = ruleExpr.trim();
@@ -4845,6 +4909,12 @@ function TableRuleEditor({
     }
     if (ruleKind === 'when' && !effectiveRuleColumn) {
       setRuleError('Select an allowed column to override.');
+      return;
+    }
+    if (ruleKind === 'when' && rowOverrideForbiddenSet.has(ruleAction)) {
+      setRuleError(
+        `\`${ruleAction}\` is blocked in lower-env for ${rowOverrideClassification ?? 'this'} column.`,
+      );
       return;
     }
     setRuleError(null);
@@ -5178,6 +5248,7 @@ function TableRuleEditor({
                   bulkKeyName={bulkKeyName}
                   onChangeBulkKeyName={setBulkKeyName}
                   canApplyBulkAttributes={canApplyBulkAttributes}
+                  forbiddenActions={bulkForbiddenActions}
                   onBulkAllow={applyBulkAllow}
                   onBulkDeny={applyBulkDeny}
                   onBulkApply={applyBulkAttributes}
@@ -5467,15 +5538,26 @@ function TableRuleEditor({
                         </Select>
                         <Select
                           aria-label="Override action"
+                          aria-invalid={rowOverrideForbiddenSet.has(ruleAction) || undefined}
                           value={ruleAction}
-                          onChange={(e) => setRuleAction(e.target.value as ColumnAction)}
-                          className="rounded-md px-2 py-1 text-xs"
+                          onChange={(e) => {
+                            setRuleAction(e.target.value as ColumnAction);
+                            setRuleError(null);
+                          }}
+                          className={`rounded-md px-2 py-1 text-xs ${
+                            rowOverrideForbiddenSet.has(ruleAction)
+                              ? 'border-rose-500 text-rose-900 focus:border-rose-600 focus:ring-rose-500'
+                              : ''
+                          }`}
                         >
-                          {ROW_OVERRIDE_ACTIONS.map((a) => (
-                            <option key={a} value={a}>
-                              {a}
-                            </option>
-                          ))}
+                          {ROW_OVERRIDE_ACTIONS.map((a) => {
+                            const isOptionForbidden = rowOverrideForbiddenSet.has(a);
+                            return (
+                              <option key={a} value={a} disabled={isOptionForbidden}>
+                                {isOptionForbidden ? `${a} (Blocked in lower-env)` : a}
+                              </option>
+                            );
+                          })}
                         </Select>
                       </>
                     )}
@@ -5487,6 +5569,9 @@ function TableRuleEditor({
                       Add Rule
                     </button>
                   </div>
+                  {ruleKind === 'when' && rowOverrideBlockedHint && (
+                    <p className="text-[11px] text-slate-600">{rowOverrideBlockedHint}</p>
+                  )}
                   {ruleError && (
                     <div
                       role="alert"
@@ -6070,8 +6155,25 @@ function AllColumnsRuleEditor({
     );
   };
 
+  const bulkForbiddenActions = useMemo(() => {
+    if (selectedCount === 0) return [];
+    if (bulkClassification !== UNCHANGED) {
+      return getLowerEnvForbiddenActions(environment, asLabel(bulkClassification));
+    }
+    return getUnionLowerEnvForbiddenActions(
+      environment,
+      visibleSelectedRows.map((row) => row.rule?.classification ?? asLabel(row.catalogLabel)),
+    );
+  }, [selectedCount, bulkClassification, environment, visibleSelectedRows]);
+
+  const isBulkActionForbidden =
+    bulkAction !== UNCHANGED && bulkForbiddenActions.includes(bulkAction);
+
   const canApplyBulkAttributes =
-    editable && selectedCount > 0 && (bulkClassification !== UNCHANGED || bulkAction !== UNCHANGED);
+    editable &&
+    selectedCount > 0 &&
+    !isBulkActionForbidden &&
+    (bulkClassification !== UNCHANGED || bulkAction !== UNCHANGED);
 
   const applyBulkAttributes = () => {
     if (!canApplyBulkAttributes) return;
@@ -6397,6 +6499,7 @@ function AllColumnsRuleEditor({
           bulkKeyName={bulkKeyName}
           onChangeBulkKeyName={setBulkKeyName}
           canApplyBulkAttributes={canApplyBulkAttributes}
+          forbiddenActions={bulkForbiddenActions}
           onBulkAllow={applyBulkAllow}
           onBulkDeny={applyBulkDeny}
           onBulkApply={applyBulkAttributes}

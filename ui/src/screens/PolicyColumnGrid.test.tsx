@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it } from 'vitest';
-import type { PolicyColumnRule } from '../api/types';
+import type { PolicyColumnRule, PolicyEnvironment } from '../api/types';
 import { filterColumnRows, type ColumnRowView } from '../lib/policyColumnRows';
 import {
   PolicyColumnFilterBar,
@@ -13,18 +13,21 @@ import {
 interface HarnessProps {
   editable?: boolean;
   tablePreserved?: boolean;
+  environment?: PolicyEnvironment;
+  catalogNames?: string[];
   initialRules: PolicyColumnRule[];
 }
 
 function ColumnGridHarness({
   editable = true,
   tablePreserved = false,
+  environment = 'lower-env',
+  catalogNames = ['patient_id', 'mrn', 'ssn'],
   initialRules,
 }: HarnessProps) {
   const [rules, setRules] = useState<PolicyColumnRule[]>(initialRules);
   const [hasCommentOnly, setHasCommentOnly] = useState(false);
 
-  const catalogNames = ['patient_id', 'mrn', 'ssn'];
   const allRows: ColumnRowView[] = catalogNames.map((name) => ({
     name,
     catalogLabel: name === 'patient_id' ? 'public' : 'phi.direct',
@@ -105,7 +108,7 @@ function ColumnGridHarness({
         someVisibleSelected={false}
         onToggleSelectAllVisible={() => {}}
         editable={editable}
-        environment="lower-env"
+        environment={environment}
         canPreview={false}
         presetsById={new Map()}
         onToggleSelectRow={() => {}}
@@ -197,5 +200,80 @@ describe('PolicyColumnGrid column comments and filter', () => {
 
     await user.click(within(popover).getByRole('button', { name: 'Close' }));
     expect(screen.queryByTestId('column-comment-popover')).toBeNull();
+  });
+
+  it('disables forbidden lower-env options, highlights pre-existing categorical rows, and applies safe replacement in one click', async () => {
+    const user = userEvent.setup();
+    render(
+      <ColumnGridHarness
+        environment="lower-env"
+        catalogNames={['ssn', 'summary', 'api_token', 'department']}
+        initialRules={[
+          { column: 'ssn', action: 'tokenize', classification: 'phi.direct' },
+          { column: 'summary', action: 'categorical', classification: 'free_text_possible_phi' },
+          { column: 'api_token', action: 'drop', classification: 'secret' },
+          { column: 'department', action: 'categorical', classification: 'public' },
+        ]}
+      />,
+    );
+
+    // phi.direct disables keep, generalize, cast, categorical; keeps tokenize & redact enabled.
+    const ssnSelect = screen.getByLabelText<HTMLSelectElement>('Action for dbo.Patients.ssn');
+    for (const action of ['keep', 'generalize', 'cast', 'categorical']) {
+      expect(
+        within(ssnSelect).getByRole('option', { name: new RegExp(`^${action}\\b`) }),
+      ).toBeDisabled();
+    }
+    expect(within(ssnSelect).getByRole('option', { name: 'redact' })).toBeEnabled();
+    expect(within(ssnSelect).getByRole('option', { name: 'tokenize' })).toBeEnabled();
+
+    // secret also disables redact.
+    const tokenSelect = screen.getByLabelText<HTMLSelectElement>(
+      'Action for dbo.Patients.api_token',
+    );
+    expect(within(tokenSelect).getByRole('option', { name: /^redact\b/ })).toBeDisabled();
+    expect(within(tokenSelect).getByRole('option', { name: /^categorical\b/ })).toBeDisabled();
+
+    // public keeps categorical and keep enabled.
+    const deptSelect = screen.getByLabelText<HTMLSelectElement>(
+      'Action for dbo.Patients.department',
+    );
+    expect(within(deptSelect).getByRole('option', { name: 'categorical' })).toBeEnabled();
+    expect(within(deptSelect).getByRole('option', { name: 'keep' })).toBeEnabled();
+
+    // Pre-existing forbidden categorical on free_text_possible_phi highlights row and offers one-click replacement.
+    const summarySelect = screen.getByLabelText<HTMLSelectElement>(
+      'Action for dbo.Patients.summary',
+    );
+    expect(summarySelect).toHaveValue('categorical');
+    expect(summarySelect).toHaveAttribute('aria-invalid', 'true');
+    const summaryRow = summarySelect.closest('[role="row"]') as HTMLElement;
+    expect(summaryRow).toHaveAttribute('data-lower-env-forbidden', 'true');
+    expect(within(summaryRow).getByRole('alert')).toHaveTextContent(
+      /blocked in lower-env: resampling can leak real phi/i,
+    );
+
+    await user.click(within(summaryRow).getByRole('button', { name: 'Use drop' }));
+    expect(summarySelect).toHaveValue('drop');
+    expect(summaryRow).not.toHaveAttribute('data-lower-env-forbidden');
+    expect(within(summaryRow).queryByRole('alert')).toBeNull();
+  });
+
+  it('keeps all actions enabled in prod-analytics', () => {
+    render(
+      <ColumnGridHarness
+        environment="prod-analytics"
+        catalogNames={['ssn', 'api_token']}
+        initialRules={[
+          { column: 'ssn', action: 'categorical', classification: 'phi.direct' },
+          { column: 'api_token', action: 'redact', classification: 'secret' },
+        ]}
+      />,
+    );
+
+    const ssnSelect = screen.getByLabelText<HTMLSelectElement>('Action for dbo.Patients.ssn');
+    expect(within(ssnSelect).getByRole('option', { name: 'categorical' })).toBeEnabled();
+    expect(within(ssnSelect).getByRole('option', { name: 'keep' })).toBeEnabled();
+    expect(screen.queryByRole('alert')).toBeNull();
   });
 });

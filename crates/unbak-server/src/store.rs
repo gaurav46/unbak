@@ -3438,8 +3438,8 @@ pub fn has_full_admin_permissions(permissions: &[Permission]) -> bool {
 /// Returns `true` when `action` is forbidden for `label` in `lower-env`.
 ///
 /// Mirrors `unbak_policy::PolicyCompiler`'s lower-env guardrails:
-/// - `phi.direct` and `free_text_possible_phi` forbid `keep`, `cast`, and `generalize`.
-/// - `secret` forbids `keep`, `cast`, `redact`, and `generalize`.
+/// - `phi.direct` and `free_text_possible_phi` forbid `keep`, `cast`, `generalize`, and `categorical`.
+/// - `secret` forbids `keep`, `cast`, `redact`, `generalize`, and `categorical`.
 pub(crate) const fn is_lower_env_action_forbidden(
     label: ClassificationLabel,
     action: ColumnAction,
@@ -3467,26 +3467,8 @@ pub(crate) const fn is_lower_env_action_forbidden(
     }
 }
 
-/// Canonical ordering of [`ColumnAction`] variants used when computing deterministic
-/// `forbidden_actions` lists for drift preview responses.
-const ALL_COLUMN_ACTIONS: [ColumnAction; 13] = [
-    ColumnAction::Keep,
-    ColumnAction::Drop,
-    ColumnAction::Null,
-    ColumnAction::Redact,
-    ColumnAction::Tokenize,
-    ColumnAction::Fake,
-    ColumnAction::DateShift,
-    ColumnAction::Generalize,
-    ColumnAction::Cast,
-    ColumnAction::JsonMask,
-    ColumnAction::XmlMask,
-    ColumnAction::CharacterScramble,
-    ColumnAction::RegexMask,
-];
-
 /// Return the authoritative list of [`ColumnAction`] values forbidden for a column with `label`
-/// in `environment`, derived directly from [`is_lower_env_action_forbidden`].
+/// in `environment`, derived directly from [`ColumnAction::ALL`] and [`is_lower_env_action_forbidden`].
 #[must_use]
 pub(crate) fn forbidden_actions_for_column(
     environment: PolicyEnvironment,
@@ -3498,7 +3480,7 @@ pub(crate) fn forbidden_actions_for_column(
     let Some(label) = label else {
         return Vec::new();
     };
-    ALL_COLUMN_ACTIONS
+    ColumnAction::ALL
         .into_iter()
         .filter(|&action| is_lower_env_action_forbidden(label, action))
         .collect()
@@ -3515,9 +3497,10 @@ pub(crate) fn forbidden_actions_for_column(
 ///   [`ColumnAction::Drop`], or uses [`ColumnAction::Drop`] as an override action.
 /// - `environment == PolicyEnvironment::LowerEnv` and any selected column lacks a classification,
 ///   any `phi.direct` or `free_text_possible_phi` column uses [`ColumnAction::Keep`],
-///   [`ColumnAction::Cast`], or [`ColumnAction::Generalize`], or any `secret` column uses
-///   [`ColumnAction::Keep`], [`ColumnAction::Cast`], [`ColumnAction::Redact`], or
-///   [`ColumnAction::Generalize`] (directly or via `column_overrides`).
+///   [`ColumnAction::Cast`], [`ColumnAction::Generalize`], or [`ColumnAction::Categorical`], or
+///   any `secret` column uses [`ColumnAction::Keep`], [`ColumnAction::Cast`],
+///   [`ColumnAction::Redact`], [`ColumnAction::Generalize`], or [`ColumnAction::Categorical`]
+///   (directly or via `column_overrides`).
 pub fn validate_policy_definition(
     environment: PolicyEnvironment,
     definition: &PolicyDefinition,
@@ -9613,5 +9596,84 @@ mod tests {
         assert!(err.to_string().contains(&format!(
             "at most {MAX_POLICY_COLUMN_COMMENT_LEN} characters"
         )));
+    }
+
+    #[test]
+    fn forbidden_actions_for_column_includes_categorical_and_covers_all_variants() {
+        assert_eq!(
+            forbidden_actions_for_column(
+                PolicyEnvironment::LowerEnv,
+                Some(ClassificationLabel::PhiDirect)
+            ),
+            vec![
+                ColumnAction::Keep,
+                ColumnAction::Generalize,
+                ColumnAction::Cast,
+                ColumnAction::Categorical,
+            ]
+        );
+        assert_eq!(
+            forbidden_actions_for_column(
+                PolicyEnvironment::LowerEnv,
+                Some(ClassificationLabel::FreeTextPossiblePhi)
+            ),
+            vec![
+                ColumnAction::Keep,
+                ColumnAction::Generalize,
+                ColumnAction::Cast,
+                ColumnAction::Categorical,
+            ]
+        );
+        assert_eq!(
+            forbidden_actions_for_column(
+                PolicyEnvironment::LowerEnv,
+                Some(ClassificationLabel::Secret)
+            ),
+            vec![
+                ColumnAction::Keep,
+                ColumnAction::Redact,
+                ColumnAction::Generalize,
+                ColumnAction::Cast,
+                ColumnAction::Categorical,
+            ]
+        );
+
+        for allowed_label in [
+            None,
+            Some(ClassificationLabel::PhiQuasi),
+            Some(ClassificationLabel::Pii),
+            Some(ClassificationLabel::Confidential),
+            Some(ClassificationLabel::Public),
+        ] {
+            assert!(
+                forbidden_actions_for_column(PolicyEnvironment::LowerEnv, allowed_label).is_empty(),
+                "expected no forbidden actions in lower-env for {allowed_label:?}"
+            );
+        }
+
+        for label in [
+            ClassificationLabel::PhiDirect,
+            ClassificationLabel::FreeTextPossiblePhi,
+            ClassificationLabel::Secret,
+            ClassificationLabel::PhiQuasi,
+            ClassificationLabel::Pii,
+            ClassificationLabel::Confidential,
+            ClassificationLabel::Public,
+        ] {
+            assert!(
+                forbidden_actions_for_column(PolicyEnvironment::ProdAnalytics, Some(label))
+                    .is_empty(),
+                "prod-analytics must not forbid actions for {label:?}"
+            );
+
+            let forbidden = forbidden_actions_for_column(PolicyEnvironment::LowerEnv, Some(label));
+            for action in ColumnAction::ALL {
+                assert_eq!(
+                    forbidden.contains(&action),
+                    is_lower_env_action_forbidden(label, action),
+                    "forbidden_actions_for_column and is_lower_env_action_forbidden disagree for ({label:?}, {action:?})"
+                );
+            }
+        }
     }
 }
