@@ -1,13 +1,26 @@
+import { AlertTriangle } from 'lucide-react';
 import type { PipelineHealthItem, PipelineHealthStatus, RunStatus } from '../api/types';
+import type { HealthQueryState } from './WorkspaceHealthStrip';
 
 export interface PipelineRunSparklineProps {
   pipelineId: string;
   pipelineName: string;
   healthItem: PipelineHealthItem | undefined;
+  queryState: HealthQueryState;
   onOpenHistory: () => void;
 }
 
 const SPARKLINE_SLOTS = 8;
+const ERROR_PLACEHOLDER_HEIGHTS = [
+  'h-2.5',
+  'h-3.5',
+  'h-2',
+  'h-3',
+  'h-2.5',
+  'h-4',
+  'h-2',
+  'h-3',
+] as const;
 
 export function healthStatusDotClass(status: PipelineHealthStatus): string {
   switch (status) {
@@ -134,8 +147,63 @@ export function PipelineRunSparkline({
   pipelineId,
   pipelineName,
   healthItem,
+  queryState,
   onOpenHistory,
 }: PipelineRunSparklineProps) {
+  if (queryState === 'loading') {
+    return (
+      <button
+        type="button"
+        onClick={onOpenHistory}
+        data-testid={`pipeline-sparkline-${pipelineId}`}
+        aria-label={`Loading run history for ${pipelineName}. Open Status & History.`}
+        title="Loading run history..."
+        className="inline-flex flex-wrap items-center gap-2.5 rounded-lg px-2 py-1 text-left transition-colors hover:bg-slate-100 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 cursor-pointer"
+      >
+        <span className="flex items-end gap-1 h-4" aria-hidden="true">
+          {Array.from({ length: SPARKLINE_SLOTS }, (_, idx) => (
+            <span key={idx} className="w-1.5 h-3.5 rounded-[2px] bg-slate-200 animate-pulse" />
+          ))}
+        </span>
+        <span
+          data-testid={`pipeline-sparkline-caption-${pipelineId}`}
+          className="font-mono text-xs text-slate-600 tabular-nums whitespace-nowrap"
+        >
+          Loading run history...
+        </span>
+      </button>
+    );
+  }
+
+  if (queryState === 'error') {
+    return (
+      <button
+        type="button"
+        onClick={onOpenHistory}
+        data-testid={`pipeline-sparkline-${pipelineId}`}
+        aria-label={`Health unavailable for ${pipelineName}. Open Status & History.`}
+        title="Health unavailable"
+        className="inline-flex flex-wrap items-center gap-2.5 rounded-lg px-2 py-1 text-left transition-colors hover:bg-slate-100 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 cursor-pointer"
+      >
+        <span className="flex items-end gap-1 h-4" aria-hidden="true">
+          {ERROR_PLACEHOLDER_HEIGHTS.map((heightClass, idx) => (
+            <span
+              key={idx}
+              className={`w-1.5 ${heightClass} rounded-[2px] border border-dashed border-outline bg-slate-100`}
+            />
+          ))}
+        </span>
+        <span
+          data-testid={`pipeline-sparkline-caption-${pipelineId}`}
+          className="inline-flex items-center gap-1 font-mono text-xs text-rose-700 whitespace-nowrap"
+        >
+          <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+          Health unavailable
+        </span>
+      </button>
+    );
+  }
+
   const runs = healthItem?.recent_runs ?? [];
   const { ariaLabel, caption } = buildSparklineSummary(healthItem);
 
