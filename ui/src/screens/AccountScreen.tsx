@@ -1433,6 +1433,7 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
             bannerTestId="session-revoke-confirmation-banner"
             onDismiss={() => setSessionConfirmation(null)}
             dismissLabel="Dismiss"
+            dismissAriaLabel="Dismiss session revocation confirmation"
             returnFocusRef={sessionsHeadingRef}
             className="text-xs"
           />

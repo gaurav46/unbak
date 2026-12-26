@@ -788,6 +788,7 @@ export function AppShell({
             tone="success"
             onDismiss={() => setPasswordNotice(null)}
             dismissLabel="Dismiss"
+            dismissAriaLabel="Dismiss notification"
             returnFocusRef={mainRef}
             className="mb-4 text-xs"
           />

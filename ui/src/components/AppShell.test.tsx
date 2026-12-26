@@ -764,8 +764,11 @@ describe('AppShell sticky header offset', () => {
       });
 
       // Focus the Dismiss button inside the passwordNotice banner (outside role="status").
-      const dismissButton = within(main).getByRole('button', { name: /^dismiss$/i });
-      expect(within(statusNode).queryByRole('button', { name: /^dismiss$/i })).toBeNull();
+      const dismissButton = within(main).getByRole('button', { name: /^dismiss notification$/i });
+      expect(dismissButton).toHaveTextContent('Dismiss');
+      expect(
+        within(statusNode).queryByRole('button', { name: /^dismiss notification$/i }),
+      ).toBeNull();
       act(() => {
         dismissButton.focus();
       });
@@ -777,7 +780,7 @@ describe('AppShell sticky header offset', () => {
       });
 
       expect(statusNode).toBeEmptyDOMElement();
-      expect(within(main).queryByRole('button', { name: /^dismiss$/i })).toBeNull();
+      expect(within(main).queryByRole('button', { name: /^dismiss notification$/i })).toBeNull();
       expect(document.getElementById('main-content')).toHaveFocus();
     } finally {
       vi.useRealTimers();

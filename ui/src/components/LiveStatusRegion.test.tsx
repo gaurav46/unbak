@@ -365,6 +365,52 @@ describe('LiveStatusRegion', () => {
     await user.click(screen.getByRole('button', { name: /^dismiss$/i }));
     expect(screen.getByRole('button', { name: /close drawer/i })).toHaveFocus();
   });
+
+  it('forwards actionRef and dismissAriaLabel across polite and error tones', () => {
+    const actionRef = createRef<HTMLButtonElement>();
+    const onAction = vi.fn();
+    const onDismiss = vi.fn();
+
+    const { rerender } = render(
+      <LiveStatusRegion
+        message="Draft changes discarded."
+        tone="warning"
+        action={{ label: 'Undo', onClick: onAction }}
+        actionRef={actionRef}
+        onDismiss={onDismiss}
+        dismissLabel="Dismiss"
+        dismissAriaLabel="Dismiss undo banner"
+      />,
+    );
+
+    const politeActionButton = screen.getByRole('button', { name: /^undo$/i });
+    expect(actionRef.current).toBe(politeActionButton);
+    actionRef.current?.focus();
+    expect(politeActionButton).toHaveFocus();
+
+    const politeDismissButton = screen.getByRole('button', { name: /^dismiss undo banner$/i });
+    expect(politeDismissButton).toHaveTextContent('Dismiss');
+
+    rerender(
+      <LiveStatusRegion
+        message="Failed to save draft."
+        tone="error"
+        action={{ label: 'Retry', onClick: onAction }}
+        actionRef={actionRef}
+        onDismiss={onDismiss}
+        dismissLabel="Dismiss"
+        dismissAriaLabel="Dismiss save error"
+      />,
+    );
+
+    const alertActionButton = screen.getByRole('button', { name: /^retry$/i });
+    expect(actionRef.current).toBe(alertActionButton);
+    actionRef.current?.focus();
+    expect(alertActionButton).toHaveFocus();
+
+    const alertDismissButton = screen.getByRole('button', { name: /^dismiss save error$/i });
+    expect(alertDismissButton).toHaveTextContent('Dismiss');
+  });
 });
 
 describe('LoadingStatus', () => {

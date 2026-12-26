@@ -26,8 +26,10 @@ export interface LiveStatusRegionProps {
   action?: LiveStatusAction;
   /** Optional callback to render a Dismiss button inside the inline banner. */
   onDismiss?: () => void;
-  /** Accessible label for the Dismiss button. Defaults to `"Dismiss"`. */
+  /** Visible label for the Dismiss button. Defaults to `"Dismiss"`. */
   dismissLabel?: string;
+  /** Optional specific `aria-label` for the Dismiss button (should start with `dismissLabel` for WCAG 2.5.3). */
+  dismissAriaLabel?: string;
   /** Optional element to focus after the dismiss button unmounts; falls back to `fallbackRef` or `#main-content`. */
   returnFocusRef?: RefObject<HTMLElement | null>;
   /** Optional secondary element to focus when `returnFocusRef` is unavailable or disabled. */
@@ -44,6 +46,8 @@ export interface LiveStatusRegionProps {
   alertTestId?: string;
   /** Optional ref forwarded to the persistent `role="status"` element for focus handoff. */
   statusRef?: Ref<HTMLDivElement>;
+  /** Optional ref forwarded to the inline action button (e.g. for focus handoff). */
+  actionRef?: Ref<HTMLButtonElement>;
 }
 
 const BANNER_STYLES: Record<
@@ -112,6 +116,7 @@ export function LiveStatusRegion({
   action,
   onDismiss,
   dismissLabel = 'Dismiss',
+  dismissAriaLabel,
   returnFocusRef,
   fallbackRef,
   fallbackToMainContent = true,
@@ -120,6 +125,7 @@ export function LiveStatusRegion({
   bannerTestId,
   alertTestId,
   statusRef,
+  actionRef,
 }: LiveStatusRegionProps) {
   const text = message?.trim() ? message : null;
   const isVisible = text !== null;
@@ -214,6 +220,7 @@ export function LiveStatusRegion({
           <div className="flex flex-wrap items-center gap-2 shrink-0">
             {action && (
               <button
+                ref={actionRef}
                 type="button"
                 onClick={handlePoliteAction}
                 className={`rounded-full border px-3 py-1 text-xs font-semibold transition-colors shrink-0 ${styles.actionButton}`}
@@ -224,6 +231,7 @@ export function LiveStatusRegion({
             {onDismiss && (
               <button
                 type="button"
+                aria-label={dismissAriaLabel}
                 onClick={handleDismiss}
                 className={`rounded-md border px-2.5 py-1 text-xs font-semibold transition-colors shrink-0 ${styles.button}`}
               >
@@ -248,6 +256,7 @@ export function LiveStatusRegion({
             <div className="flex flex-wrap items-center gap-2 shrink-0">
               {action && (
                 <button
+                  ref={actionRef}
                   type="button"
                   onClick={handleAlertAction}
                   className={`rounded-full border px-3 py-1 text-xs font-semibold transition-colors shrink-0 ${styles.actionButton}`}
@@ -258,6 +267,7 @@ export function LiveStatusRegion({
               {onDismiss && (
                 <button
                   type="button"
+                  aria-label={dismissAriaLabel}
                   onClick={handleDismiss}
                   className={`rounded-md border px-2.5 py-1 text-xs font-semibold transition-colors shrink-0 ${styles.button}`}
                 >

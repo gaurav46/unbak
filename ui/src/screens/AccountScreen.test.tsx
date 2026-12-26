@@ -1643,6 +1643,11 @@ describe('AccountScreen', () => {
 
     const confirmation = await screen.findByTestId('session-revoke-confirmation-banner');
     expect(confirmation).toHaveTextContent(/revoked session on safari on ios/i);
+    expect(
+      within(confirmation).getByRole('button', {
+        name: /^dismiss session revocation confirmation$/i,
+      }),
+    ).toHaveTextContent('Dismiss');
     await waitFor(() => {
       expect(within(sessionsTable).queryByText('Safari on iOS')).not.toBeInTheDocument();
     });
