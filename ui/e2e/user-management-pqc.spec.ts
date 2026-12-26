@@ -140,7 +140,7 @@ test.describe('Admin User, Role & Permission Management with End-to-End NIST PQC
       .getByRole('button', { name: /account menu$/i })
       .click();
     await expect(
-      page.getByRole('menu', { name: /^account menu$/i }).getByRole('list', { name: 'Roles' }),
+      page.getByRole('region', { name: /signed-in user/i }).getByRole('list', { name: 'Roles' }),
     ).toContainText('Compliance Auditor');
     await page.keyboard.press('Escape');
     await expect(
