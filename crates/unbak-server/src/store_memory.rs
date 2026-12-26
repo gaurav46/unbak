@@ -6224,6 +6224,100 @@ impl StoreInner {
             .and_then(|entries| entries.last().map(|(_, snap_id)| *snap_id))
     }
 
+    fn get_policy(&self, policy_id: Uuid) -> Result<&Policy> {
+        self.policies
+            .get(&policy_id)
+            .ok_or_else(|| ServerError::NotFound {
+                resource: "policy",
+                id: policy_id.to_string(),
+            })
+    }
+
+    fn validate_snapshot_for_connection(
+        &self,
+        snapshot_id: Uuid,
+        connection_id: Uuid,
+        owner_label: &str,
+    ) -> Result<()> {
+        let Some(snap) = self.snapshots.get(&snapshot_id) else {
+            return Err(ServerError::NotFound {
+                resource: "snapshot",
+                id: snapshot_id.to_string(),
+            });
+        };
+        if snap.connection_id != connection_id {
+            return Err(ServerError::Validation(format!(
+                "snapshot `{snapshot_id}` does not belong to {owner_label} `{connection_id}`"
+            )));
+        }
+        Ok(())
+    }
+
+    fn resolve_snapshot_id_for_connection(
+        &self,
+        requested_snapshot_id: Option<Uuid>,
+        connection_id: Uuid,
+        owner_label: &str,
+    ) -> Result<Option<Uuid>> {
+        match requested_snapshot_id {
+            Some(sid) => {
+                self.validate_snapshot_for_connection(sid, connection_id, owner_label)?;
+                Ok(Some(sid))
+            }
+            None => Ok(self.latest_snapshot_id_for_connection(connection_id)),
+        }
+    }
+
+    fn resolve_policy_definition(
+        &self,
+        policy: &Policy,
+        draft_definition: Option<&PolicyDefinition>,
+        requested_version: Option<u32>,
+    ) -> Result<(u32, PolicyDefinition)> {
+        if let Some(draft) = draft_definition {
+            return Ok((
+                requested_version.unwrap_or(policy.latest_version),
+                draft.clone(),
+            ));
+        }
+        if let Some(ver) = requested_version {
+            let def = self
+                .policy_versions
+                .get(&(policy.id, ver))
+                .map(|pv| pv.definition.clone())
+                .ok_or_else(|| ServerError::NotFound {
+                    resource: "policy_version",
+                    id: format!("{}:v{ver}", policy.id),
+                })?;
+            return Ok((ver, def));
+        }
+        if policy.latest_version > 0 {
+            let def = self
+                .policy_versions
+                .get(&(policy.id, policy.latest_version))
+                .map(|pv| pv.definition.clone())
+                .unwrap_or(PolicyDefinition {
+                    tables: Vec::new(),
+                    subsetting: None,
+                });
+            return Ok((policy.latest_version, def));
+        }
+        Ok((
+            0,
+            PolicyDefinition {
+                tables: Vec::new(),
+                subsetting: None,
+            },
+        ))
+    }
+
+    fn catalog_tables_for_snapshot(&self, snapshot_id: Option<Uuid>) -> Arc<Vec<CatalogTableDto>> {
+        snapshot_id
+            .and_then(|sid| self.catalog_tables.get(&sid))
+            .map(Arc::clone)
+            .unwrap_or_default()
+    }
+
     fn connection_with_latest_snapshot(&self, conn: &Connection) -> Connection {
         let mut hydrated = conn.clone();
         hydrated.latest_snapshot_id = self.latest_snapshot_id_for_connection(conn.id);
@@ -14905,32 +14999,12 @@ impl MetadataStore for InMemoryStore {
             unmasked_access_records,
         ) = {
             let guard = self.read()?;
-            let policy = guard
-                .policies
-                .get(&policy_id)
-                .ok_or(ServerError::NotFound {
-                    resource: "policy",
-                    id: policy_id.to_string(),
-                })?;
-
-            let snapshot_id = match req.snapshot_id {
-                Some(sid) => {
-                    let Some(snap) = guard.snapshots.get(&sid) else {
-                        return Err(ServerError::NotFound {
-                            resource: "snapshot",
-                            id: sid.to_string(),
-                        });
-                    };
-                    if snap.connection_id != policy.connection_id {
-                        return Err(ServerError::Validation(format!(
-                            "snapshot `{sid}` does not belong to policy connection `{}`",
-                            policy.connection_id
-                        )));
-                    }
-                    Some(sid)
-                }
-                None => guard.latest_snapshot_id_for_connection(policy.connection_id),
-            };
+            let policy = guard.get_policy(policy_id)?;
+            let snapshot_id = guard.resolve_snapshot_id_for_connection(
+                req.snapshot_id,
+                policy.connection_id,
+                "policy connection",
+            )?;
 
             let mut catalog_columns = BTreeMap::new();
             let mut catalog_classifications = BTreeMap::new();
@@ -15132,65 +15206,19 @@ impl MetadataStore for InMemoryStore {
         req: &crate::models::PolicyPrivacySummaryRequest,
     ) -> Result<crate::privacy::PolicyPrivacySummaryContext> {
         let guard = self.read()?;
-        let policy = guard
-            .policies
-            .get(&policy_id)
-            .ok_or(ServerError::NotFound {
-                resource: "policy",
-                id: policy_id.to_string(),
-            })?;
+        let policy = guard.get_policy(policy_id)?;
         let environment = policy.environment;
 
-        let snapshot_id = match req.snapshot_id {
-            Some(sid) => {
-                let Some(snap) = guard.snapshots.get(&sid) else {
-                    return Err(ServerError::NotFound {
-                        resource: "snapshot",
-                        id: sid.to_string(),
-                    });
-                };
-                if snap.connection_id != policy.connection_id {
-                    return Err(ServerError::Validation(format!(
-                        "snapshot `{sid}` does not belong to policy connection `{}`",
-                        policy.connection_id
-                    )));
-                }
-                Some(sid)
-            }
-            None => guard.latest_snapshot_id_for_connection(policy.connection_id),
-        };
+        let snapshot_id = guard.resolve_snapshot_id_for_connection(
+            req.snapshot_id,
+            policy.connection_id,
+            "policy connection",
+        )?;
 
-        let resolved_definition = if let Some(ref draft) = req.definition {
-            draft.clone()
-        } else if let Some(ver) = req.version {
-            guard
-                .policy_versions
-                .get(&(policy_id, ver))
-                .map(|pv| pv.definition.clone())
-                .ok_or(ServerError::NotFound {
-                    resource: "policy_version",
-                    id: format!("{policy_id}:v{ver}"),
-                })?
-        } else if policy.latest_version > 0 {
-            guard
-                .policy_versions
-                .get(&(policy_id, policy.latest_version))
-                .map(|pv| pv.definition.clone())
-                .unwrap_or(crate::models::PolicyDefinition {
-                    tables: Vec::new(),
-                    subsetting: None,
-                })
-        } else {
-            crate::models::PolicyDefinition {
-                tables: Vec::new(),
-                subsetting: None,
-            }
-        };
+        let (_, resolved_definition) =
+            guard.resolve_policy_definition(policy, req.definition.as_ref(), req.version)?;
 
-        let catalog_tables: Arc<Vec<CatalogTableDto>> = snapshot_id
-            .and_then(|sid| guard.catalog_tables.get(&sid))
-            .map(Arc::clone)
-            .unwrap_or_default();
+        let catalog_tables = guard.catalog_tables_for_snapshot(snapshot_id);
 
         let mut approved_labels: BTreeMap<Uuid, ClassificationLabel> = BTreeMap::new();
         for table in catalog_tables.iter() {
@@ -15264,74 +15292,24 @@ impl MetadataStore for InMemoryStore {
         req: &crate::models::PolicySubsetEstimateRequest,
     ) -> Result<crate::subset_estimate::PolicySubsetEstimateContext> {
         let guard = self.read()?;
-        let policy = guard
-            .policies
-            .get(&policy_id)
-            .ok_or(ServerError::NotFound {
-                resource: "policy",
-                id: policy_id.to_string(),
-            })?;
+        let policy = guard.get_policy(policy_id)?;
         let environment = policy.environment;
         let connection_id = policy.connection_id;
 
-        let snapshot_id = match req.snapshot_id {
-            Some(sid) => {
-                let Some(snap) = guard.snapshots.get(&sid) else {
-                    return Err(ServerError::NotFound {
-                        resource: "snapshot",
-                        id: sid.to_string(),
-                    });
-                };
-                if snap.connection_id != connection_id {
-                    return Err(ServerError::Validation(format!(
-                        "snapshot `{sid}` does not belong to policy connection `{connection_id}`"
-                    )));
-                }
-                Some(sid)
-            }
-            None => guard.latest_snapshot_id_for_connection(connection_id),
-        };
+        let snapshot_id = guard.resolve_snapshot_id_for_connection(
+            req.snapshot_id,
+            connection_id,
+            "policy connection",
+        )?;
 
-        let (policy_version, mut resolved_definition) = if let Some(ref draft) = req.definition {
-            (req.version.unwrap_or(policy.latest_version), draft.clone())
-        } else if let Some(ver) = req.version {
-            let def = guard
-                .policy_versions
-                .get(&(policy_id, ver))
-                .map(|pv| pv.definition.clone())
-                .ok_or(ServerError::NotFound {
-                    resource: "policy_version",
-                    id: format!("{policy_id}:v{ver}"),
-                })?;
-            (ver, def)
-        } else if policy.latest_version > 0 {
-            let def = guard
-                .policy_versions
-                .get(&(policy_id, policy.latest_version))
-                .map(|pv| pv.definition.clone())
-                .unwrap_or(crate::models::PolicyDefinition {
-                    tables: Vec::new(),
-                    subsetting: None,
-                });
-            (policy.latest_version, def)
-        } else {
-            (
-                0,
-                crate::models::PolicyDefinition {
-                    tables: Vec::new(),
-                    subsetting: None,
-                },
-            )
-        };
+        let (policy_version, mut resolved_definition) =
+            guard.resolve_policy_definition(policy, req.definition.as_ref(), req.version)?;
 
         if let Some(ref subsetting_override) = req.subsetting {
             resolved_definition.subsetting = Some(subsetting_override.clone());
         }
 
-        let catalog_tables: Arc<Vec<CatalogTableDto>> = snapshot_id
-            .and_then(|sid| guard.catalog_tables.get(&sid))
-            .map(Arc::clone)
-            .unwrap_or_default();
+        let catalog_tables = guard.catalog_tables_for_snapshot(snapshot_id);
 
         let run_calibration = latest_completed_run_calibration(&guard, policy_id, connection_id);
 
@@ -18961,18 +18939,11 @@ impl MetadataStore for InMemoryStore {
                 }
 
                 if let Some(sid) = req.snapshot_id {
-                    let Some(snap) = guard.snapshots.get(&sid) else {
-                        return Err(ServerError::NotFound {
-                            resource: "snapshot",
-                            id: sid.to_string(),
-                        });
-                    };
-                    if snap.connection_id != pipeline.connection_id {
-                        return Err(ServerError::Validation(format!(
-                            "snapshot `{sid}` does not belong to pipeline connection `{}`",
-                            pipeline.connection_id
-                        )));
-                    }
+                    guard.validate_snapshot_for_connection(
+                        sid,
+                        pipeline.connection_id,
+                        "pipeline connection",
+                    )?;
                 }
 
                 let validated_selection = validate_selected_tables(req.selected_tables, &pv)?;
@@ -51536,5 +51507,299 @@ mod tests {
                 .await
                 .is_ok()
         );
+    }
+
+    #[tokio::test]
+    async fn store_inner_policy_and_snapshot_helpers() {
+        let store = InMemoryStore::new();
+        let (_steward, _approver, policy) = setup_lake_policy(&store, "lake-helper-snap").await;
+        let op = mk_user(&store, "op-helper-snap", vec![Role::Operator]).await;
+
+        let missing_policy_id = Uuid::new_v4();
+        let missing_snapshot_id = Uuid::new_v4();
+
+        // Missing policy and no-snapshot fallback.
+        {
+            let guard = store.read().expect("read lock");
+            let found = guard.get_policy(policy.id).expect("existing policy");
+            assert_eq!(found.id, policy.id);
+
+            match guard.get_policy(missing_policy_id) {
+                Err(ServerError::NotFound { resource, id }) => {
+                    assert_eq!(resource, "policy");
+                    assert_eq!(id, missing_policy_id.to_string());
+                }
+                other => panic!("expected NotFound for missing policy, got {other:?}"),
+            }
+
+            assert_eq!(
+                guard
+                    .resolve_snapshot_id_for_connection(
+                        None,
+                        policy.connection_id,
+                        "policy connection",
+                    )
+                    .expect("no snapshots yet"),
+                None
+            );
+
+            match guard.validate_snapshot_for_connection(
+                missing_snapshot_id,
+                policy.connection_id,
+                "policy connection",
+            ) {
+                Err(ServerError::NotFound { resource, id }) => {
+                    assert_eq!(resource, "snapshot");
+                    assert_eq!(id, missing_snapshot_id.to_string());
+                }
+                other => panic!("expected NotFound for missing snapshot, got {other:?}"),
+            }
+        }
+
+        // Register two snapshots on the policy's connection and one on a different connection.
+        let older_snap = store
+            .register_snapshot(
+                policy.connection_id,
+                "snap_older.bak".to_owned(),
+                Some("SyntheticDB".to_owned()),
+                None,
+                vec![],
+            )
+            .await
+            .expect("register older snapshot");
+        let newer_snap = store
+            .register_snapshot(
+                policy.connection_id,
+                "snap_newer.bak".to_owned(),
+                Some("SyntheticDB".to_owned()),
+                None,
+                vec![CatalogTableDto {
+                    id: Uuid::new_v4(),
+                    schema_name: "dbo".to_owned(),
+                    table_name: "accounts".to_owned(),
+                    estimated_rows: Some(10),
+                    estimated_bytes: None,
+                    description: None,
+                    columns: vec![],
+                    primary_key: vec![],
+                    foreign_keys: vec![],
+                }],
+            )
+            .await
+            .expect("register newer snapshot");
+
+        let other_conn = store
+            .create_connection(
+                &op,
+                CreateConnectionRequest {
+                    name: "other-helper-conn".to_owned(),
+                    kind: "postgres".to_owned(),
+                    config: json!({}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                },
+            )
+            .await
+            .expect("create other connection");
+        let other_snap = store
+            .register_snapshot(
+                other_conn.id,
+                "other_snap".to_owned(),
+                Some("OtherDB".to_owned()),
+                None,
+                vec![],
+            )
+            .await
+            .expect("register other snapshot");
+
+        // Verify ownership validation (both owner labels), latest snapshot fallback, and catalog_tables_for_snapshot.
+        {
+            let guard = store.read().expect("read lock");
+
+            guard
+                .validate_snapshot_for_connection(
+                    older_snap.id,
+                    policy.connection_id,
+                    "policy connection",
+                )
+                .expect("valid snapshot accepted");
+
+            assert_eq!(
+                guard
+                    .resolve_snapshot_id_for_connection(
+                        Some(older_snap.id),
+                        policy.connection_id,
+                        "policy connection",
+                    )
+                    .expect("explicit valid snapshot"),
+                Some(older_snap.id)
+            );
+
+            assert_eq!(
+                guard
+                    .resolve_snapshot_id_for_connection(
+                        None,
+                        policy.connection_id,
+                        "policy connection",
+                    )
+                    .expect("latest snapshot fallback"),
+                Some(newer_snap.id)
+            );
+
+            match guard.resolve_snapshot_id_for_connection(
+                Some(other_snap.id),
+                policy.connection_id,
+                "policy connection",
+            ) {
+                Err(ServerError::Validation(msg)) => {
+                    assert_eq!(
+                        msg,
+                        format!(
+                            "snapshot `{}` does not belong to policy connection `{}`",
+                            other_snap.id, policy.connection_id
+                        )
+                    );
+                }
+                other => {
+                    panic!("expected Validation for policy connection mismatch, got {other:?}")
+                }
+            }
+
+            match guard.validate_snapshot_for_connection(
+                other_snap.id,
+                policy.connection_id,
+                "pipeline connection",
+            ) {
+                Err(ServerError::Validation(msg)) => {
+                    assert_eq!(
+                        msg,
+                        format!(
+                            "snapshot `{}` does not belong to pipeline connection `{}`",
+                            other_snap.id, policy.connection_id
+                        )
+                    );
+                }
+                other => {
+                    panic!("expected Validation for pipeline connection mismatch, got {other:?}")
+                }
+            }
+
+            assert!(guard.catalog_tables_for_snapshot(None).is_empty());
+            assert!(
+                guard
+                    .catalog_tables_for_snapshot(Some(missing_snapshot_id))
+                    .is_empty()
+            );
+            let tables_arc = guard.catalog_tables_for_snapshot(Some(newer_snap.id));
+            assert_eq!(tables_arc.len(), 1);
+            assert_eq!(tables_arc[0].table_name, "accounts");
+            let stored_arc = guard
+                .catalog_tables
+                .get(&newer_snap.id)
+                .expect("stored catalog tables");
+            assert!(Arc::ptr_eq(&tables_arc, stored_arc));
+        }
+    }
+
+    #[tokio::test]
+    async fn store_inner_resolve_policy_definition_all_four_branches() {
+        let store = InMemoryStore::new();
+        let (steward, _approver, policy) = setup_lake_policy(&store, "lake-helper-def").await;
+
+        let draft_def = mk_table_policy_def(&[("dbo", "draft_tbl")]);
+        let v1_def = mk_table_policy_def(&[("dbo", "v1_tbl")]);
+        let v2_def = mk_table_policy_def(&[("dbo", "v2_tbl")]);
+
+        // Branch 4: latest_version == 0 with no draft and no explicit version returns (0, empty).
+        {
+            let guard = store.read().expect("read lock");
+            let pol = guard.get_policy(policy.id).expect("policy");
+            assert_eq!(pol.latest_version, 0);
+            let (ver, def) = guard
+                .resolve_policy_definition(pol, None, None)
+                .expect("empty fallback");
+            assert_eq!(ver, 0);
+            assert!(def.tables.is_empty());
+            assert!(def.subsetting.is_none());
+        }
+
+        store
+            .create_policy_version(
+                &steward,
+                policy.id,
+                CreatePolicyVersionRequest {
+                    definition: v1_def.clone(),
+                },
+            )
+            .await
+            .expect("create v1");
+        store
+            .create_policy_version(
+                &steward,
+                policy.id,
+                CreatePolicyVersionRequest {
+                    definition: v2_def.clone(),
+                },
+            )
+            .await
+            .expect("create v2");
+
+        {
+            let guard = store.read().expect("read lock");
+            let pol = guard.get_policy(policy.id).expect("policy");
+            assert_eq!(pol.latest_version, 2);
+
+            // Branch 1: draft definition with and without explicit version.
+            let (ver, def) = guard
+                .resolve_policy_definition(pol, Some(&draft_def), None)
+                .expect("draft with latest version fallback");
+            assert_eq!(ver, 2);
+            assert_eq!(def.tables.len(), 1);
+            assert_eq!(def.tables[0].table_name, "draft_tbl");
+
+            let (ver, def) = guard
+                .resolve_policy_definition(pol, Some(&draft_def), Some(1))
+                .expect("draft with explicit version");
+            assert_eq!(ver, 1);
+            assert_eq!(def.tables.len(), 1);
+            assert_eq!(def.tables[0].table_name, "draft_tbl");
+
+            // Branch 2: explicit version (found and missing).
+            let (ver, def) = guard
+                .resolve_policy_definition(pol, None, Some(1))
+                .expect("explicit v1");
+            assert_eq!(ver, 1);
+            assert_eq!(def.tables.len(), 1);
+            assert_eq!(def.tables[0].table_name, "v1_tbl");
+
+            match guard.resolve_policy_definition(pol, None, Some(9)) {
+                Err(ServerError::NotFound { resource, id }) => {
+                    assert_eq!(resource, "policy_version");
+                    assert_eq!(id, format!("{}:v9", policy.id));
+                }
+                other => panic!("expected NotFound for missing policy_version, got {other:?}"),
+            }
+
+            // Branch 3: latest version when latest_version > 0.
+            let (ver, def) = guard
+                .resolve_policy_definition(pol, None, None)
+                .expect("latest version v2");
+            assert_eq!(ver, 2);
+            assert_eq!(def.tables.len(), 1);
+            assert_eq!(def.tables[0].table_name, "v2_tbl");
+        }
+
+        // Branch 3 fallback when latest_version > 0 but the version entry is absent.
+        {
+            let mut guard = store.write().expect("write lock");
+            guard.policy_versions.remove(&(policy.id, 2));
+            let pol = guard.get_policy(policy.id).expect("policy");
+            let (ver, def) = guard
+                .resolve_policy_definition(pol, None, None)
+                .expect("latest version missing entry fallback");
+            assert_eq!(ver, 2);
+            assert!(def.tables.is_empty());
+            assert!(def.subsetting.is_none());
+        }
     }
 }
