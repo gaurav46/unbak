@@ -1831,11 +1831,12 @@ export function validatePolicyDefinition(
     const seenTargets = new Set<string>();
     for (const target of sub.targets) {
       if (
-        !Number.isInteger(target.sample_percent) ||
-        target.sample_percent < 1 ||
+        typeof target.sample_percent !== 'number' ||
+        !Number.isFinite(target.sample_percent) ||
+        target.sample_percent < 0.01 ||
         target.sample_percent > 100
       ) {
-        return `subsetting sample_percent must be between 1 and 100 (got ${target.sample_percent})`;
+        return `subsetting sample_percent must be a finite number between 0.01 and 100 (got ${target.sample_percent})`;
       }
       const targetKey = `${target.target_schema}.${target.target_table}`;
       if (seenTargets.has(targetKey)) {

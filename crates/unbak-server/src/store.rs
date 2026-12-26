@@ -3843,9 +3843,11 @@ pub(crate) fn validate_policy_definition_with_lookup(
         }
         let mut seen_targets: BTreeSet<String> = BTreeSet::new();
         for target in &sub.targets {
-            if !(1..=100).contains(&target.sample_percent) {
+            if !target.sample_percent.is_finite()
+                || !(0.01..=100.0).contains(&target.sample_percent)
+            {
                 return Err(ServerError::Validation(format!(
-                    "subsetting sample_percent must be between 1 and 100 (got {})",
+                    "subsetting sample_percent must be a finite number between 0.01 and 100 (got {})",
                     target.sample_percent
                 )));
             }
@@ -7092,7 +7094,7 @@ mod tests {
                     targets: vec![crate::models::PolicySubsetTarget {
                         target_schema: "dbo".to_owned(),
                         target_table: "customers".to_owned(),
-                        sample_percent: 10,
+                        sample_percent: 10.0,
                         root_predicate: None,
                     }],
                     seed_ref: "staging-seed".to_owned(),
@@ -7103,11 +7105,29 @@ mod tests {
             };
             assert!(validate_policy_definition(PolicyEnvironment::LowerEnv, &sub_def).is_ok());
 
-            sub_def.subsetting.as_mut().unwrap().targets[0].sample_percent = 0;
-            assert!(validate_policy_definition(PolicyEnvironment::LowerEnv, &sub_def).is_err());
-            sub_def.subsetting.as_mut().unwrap().targets[0].sample_percent = 101;
-            assert!(validate_policy_definition(PolicyEnvironment::LowerEnv, &sub_def).is_err());
-            sub_def.subsetting.as_mut().unwrap().targets[0].sample_percent = 10;
+            for valid in [0.01, 0.25, 0.5, 33.33, 100.0] {
+                sub_def.subsetting.as_mut().unwrap().targets[0].sample_percent = valid;
+                assert!(
+                    validate_policy_definition(PolicyEnvironment::LowerEnv, &sub_def).is_ok(),
+                    "expected {valid} to be valid"
+                );
+            }
+            for invalid in [
+                0.0,
+                0.009,
+                -1.0,
+                100.1,
+                f64::NAN,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+            ] {
+                sub_def.subsetting.as_mut().unwrap().targets[0].sample_percent = invalid;
+                assert!(
+                    validate_policy_definition(PolicyEnvironment::LowerEnv, &sub_def).is_err(),
+                    "expected {invalid} to be rejected"
+                );
+            }
+            sub_def.subsetting.as_mut().unwrap().targets[0].sample_percent = 10.0;
 
             sub_def.subsetting.as_mut().unwrap().seed_ref = "   ".to_owned();
             assert!(validate_policy_definition(PolicyEnvironment::LowerEnv, &sub_def).is_err());
