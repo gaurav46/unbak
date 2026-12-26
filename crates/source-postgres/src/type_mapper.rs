@@ -22,8 +22,6 @@ pub const DEFAULT_NUMERIC_SCALE: i8 = 10;
 pub const MAX_PG_TEMPORAL_SCALE: i8 = 6;
 
 /// Canonical PostgreSQL native-to-logical type mapper (`kind() == "postgres"`).
-///
-/// Registers cleanly into [`unbak_types::TypeMapperRegistry`] without modifying `unbak-types`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct PostgresTypeMapper;
 
@@ -350,10 +348,6 @@ fn validate_temporal_scale(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
-    use unbak_types::TypeMapperRegistry;
-
     use super::*;
 
     #[test]
@@ -451,20 +445,6 @@ mod tests {
             let actual = m.to_logical(&native).expect("supported postgres type");
             assert_eq!(actual, expected, "mismatch for {native:?}");
         }
-    }
-
-    #[test]
-    fn registers_into_type_mapper_registry_without_core_changes() {
-        let mut reg = TypeMapperRegistry::with_builtins();
-        assert!(reg.register(Arc::new(PostgresTypeMapper)).is_none());
-        let mapper = reg.get("postgres").expect("postgres mapper registered");
-        assert_eq!(mapper.kind(), "postgres");
-        assert_eq!(
-            mapper
-                .to_logical(&NativeType::new("timestamptz"))
-                .expect("timestamptz"),
-            LogicalType::TimestampMicrosecond
-        );
     }
 
     #[test]

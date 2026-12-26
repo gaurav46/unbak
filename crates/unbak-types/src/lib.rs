@@ -16,5 +16,5 @@ pub use error::TypeError;
 pub use logical::{
     LOGICAL_TYPE_METADATA_KEY, LOGICAL_TYPE_UUID_TAG, LogicalType, MAX_DECIMAL_PRECISION,
 };
-pub use mapper::{NativeType, TypeMapper, TypeMapperRegistry};
+pub use mapper::{NativeType, TypeMapper};
 pub use mssql::MssqlTypeMapper;
