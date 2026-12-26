@@ -652,7 +652,7 @@ function AuthenticatedWorkspaceContent({
           SCREEN_LOADERS[activeScreen].reset();
         }}
       >
-        <Suspense fallback={<ScreenLoadingFallback />}>
+        <Suspense fallback={<ScreenLoadingFallback screen={activeScreen} />}>
           {activeScreen === 'connections' && (
             <ConnectionsSnapshotsScreen
               selectedConnectionId={route.params.connectionId ?? null}

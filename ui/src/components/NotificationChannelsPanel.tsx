@@ -2129,6 +2129,8 @@ export function NotificationChannelsPanel({
             onRetry={() => void channelsQuery.refetch()}
             isRetrying={channelsQuery.isFetching}
             loadingLabel="Loading alert channels…"
+            loadingVariant="list"
+            loadingCount={3}
             errorTitle="Could not load alert channels"
             empty={
               <EmptyState
@@ -3539,6 +3541,8 @@ export function NotificationChannelsPanel({
           onRetry={() => void deliveriesQuery.refetch()}
           isRetrying={deliveriesQuery.isFetching}
           loadingLabel="Loading recent deliveries…"
+          loadingVariant="table"
+          loadingCount={5}
           errorTitle="Could not load recent deliveries"
           empty={
             effectiveDeliveryChannelFilter ? (
