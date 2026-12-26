@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useEffect,
   useId,
   useMemo,
@@ -8,7 +9,19 @@ import {
   type RefObject,
   type SubmitEvent,
 } from 'react';
-import { Check, ChevronDown, Pencil, Plus, Search, Settings2, Tag, Trash2, X } from 'lucide-react';
+import {
+  AlertTriangle,
+  Check,
+  ChevronDown,
+  Info,
+  Pencil,
+  Plus,
+  Search,
+  Settings2,
+  Tag,
+  Trash2,
+  X,
+} from 'lucide-react';
 import { errorMessage } from '../api/client';
 import { useCreatePipelineTag, useDeletePipelineTag, useUpdatePipelineTag } from '../api/hooks';
 import type { Pipeline, PipelineTag, PipelineTagColor } from '../api/types';
@@ -87,6 +100,60 @@ export const PIPELINE_TAG_COLOR_STYLES: Record<PipelineTagColor, PipelineTagColo
 };
 
 const MANAGE_TAGS_DISABLED_REASON = 'Managing pipeline tags requires the Operator or Admin role.';
+
+export interface ReconciledPipelineTagSelection {
+  tagIds: string[];
+  setTagIds: (nextTagIds: string[]) => void;
+  removedDeletedTagCount: number;
+  dismissRemovedDeletedTagNotice: () => void;
+}
+
+/**
+ * Maintains a pipeline form's draft `tagIds` and automatically strips any tag IDs
+ * that no longer exist in `workspaceTags` once the workspace tags query has succeeded.
+ * Never prunes while `workspaceTagsReady` is false (loading or errored) so transient
+ * network failures cannot wipe valid selections.
+ */
+export function useReconciledPipelineTagIds({
+  initialTagIds,
+  workspaceTags,
+  workspaceTagsReady,
+}: {
+  initialTagIds: readonly string[];
+  workspaceTags: readonly PipelineTag[];
+  workspaceTagsReady: boolean;
+}): ReconciledPipelineTagSelection {
+  const [tagIds, setTagIdsState] = useState<string[]>(() => [...initialTagIds]);
+  const [removedDeletedTagCount, setRemovedDeletedTagCount] = useState(0);
+
+  const validTagIds = useMemo(() => {
+    if (!workspaceTagsReady) return null;
+    return new Set(workspaceTags.map((tag) => tag.id));
+  }, [workspaceTags, workspaceTagsReady]);
+
+  const reconciledTagIds = useMemo(() => {
+    if (!validTagIds || tagIds.length === 0) return tagIds;
+    const filtered = tagIds.filter((id) => validTagIds.has(id));
+    return filtered.length === tagIds.length ? tagIds : filtered;
+  }, [tagIds, validTagIds]);
+
+  if (reconciledTagIds.length !== tagIds.length) {
+    const removedCount = tagIds.length - reconciledTagIds.length;
+    setTagIdsState(reconciledTagIds);
+    setRemovedDeletedTagCount((prev) => prev + removedCount);
+  }
+
+  const dismissRemovedDeletedTagNotice = useCallback(() => {
+    setRemovedDeletedTagCount(0);
+  }, []);
+
+  return {
+    tagIds: reconciledTagIds,
+    setTagIds: setTagIdsState,
+    removedDeletedTagCount,
+    dismissRemovedDeletedTagNotice,
+  };
+}
 
 export function computePipelineTagUsageCounts(
   pipelines: readonly Pipeline[],
@@ -418,11 +485,12 @@ export function InlinePipelineTagPicker({
     return workspaceTags.some((tag) => tag.name.toLowerCase() === q);
   }, [workspaceTags, trimmedSearch]);
 
-  const canQuickCreate =
+  const wantsQuickCreate =
     canManage &&
     trimmedSearch.length > 0 &&
     trimmedSearch.length <= MAX_PIPELINE_TAG_NAME_LEN &&
     !exactMatchExists;
+  const canQuickCreate = wantsQuickCreate && !atLimit;
 
   useEffect(() => {
     if (!open) return;
@@ -466,7 +534,7 @@ export function InlinePipelineTagPicker({
   };
 
   const handleQuickCreate = async () => {
-    if (!canQuickCreate || createTag.isPending) return;
+    if (!canQuickCreate || atLimit || createTag.isPending) return;
     setPickerError(null);
     try {
       const created = await createTag.mutateAsync({
@@ -475,9 +543,7 @@ export function InlinePipelineTagPicker({
       });
       setSearch('');
       searchInputRef.current?.focus();
-      if (!atLimit) {
-        await onSaveTagIds([...assignedIds, created.id]);
-      }
+      await onSaveTagIds([...assignedIds, created.id]);
     } catch (err) {
       setPickerError(errorMessage(err));
     }
@@ -487,7 +553,9 @@ export function InlinePipelineTagPicker({
     filteredTags.length === 0 && !canQuickCreate
       ? trimmedSearch.length > MAX_PIPELINE_TAG_NAME_LEN
         ? `Tag names must be at most ${MAX_PIPELINE_TAG_NAME_LEN} characters.`
-        : 'No workspace tags yet.'
+        : workspaceTags.length === 0
+          ? 'No workspace tags yet.'
+          : 'No matching tags.'
       : null;
 
   return (
@@ -624,9 +692,20 @@ export function InlinePipelineTagPicker({
 
           <div role="status" aria-live="polite" aria-atomic="true">
             {atLimit && (
-              <p className="border-t border-slate-200 px-2.5 py-1.5 text-[11px] text-amber-800 bg-amber-50/70">
-                Maximum {MAX_TAGS_PER_PIPELINE} tags per pipeline reached.
-              </p>
+              <div
+                data-testid={`pipeline-tag-limit-notice-${pipelineId}`}
+                className="mx-2 my-1.5 flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50/80 px-2.5 py-2 text-[11px] text-amber-900"
+              >
+                <AlertTriangle
+                  className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700"
+                  aria-hidden="true"
+                />
+                <p>
+                  {wantsQuickCreate
+                    ? `Maximum ${MAX_TAGS_PER_PIPELINE} tags per pipeline reached. Remove a tag to create and assign a new one.`
+                    : `Maximum ${MAX_TAGS_PER_PIPELINE} tags per pipeline reached.`}
+                </p>
+              </div>
             )}
           </div>
 
@@ -1005,6 +1084,8 @@ export function PipelineTagSelector({
   onChange,
   onOpenManage,
   disabled = false,
+  removedDeletedTagCount = 0,
+  onDismissRemovedDeletedTagNotice,
 }: {
   idPrefix: string;
   tags: readonly PipelineTag[];
@@ -1012,16 +1093,19 @@ export function PipelineTagSelector({
   onChange: (nextTagIds: string[]) => void;
   onOpenManage?: (returnFocusTo?: HTMLElement | null) => void;
   disabled?: boolean;
+  removedDeletedTagCount?: number;
+  onDismissRemovedDeletedTagNotice?: () => void;
 }) {
   const manageButtonRef = useRef<HTMLButtonElement | null>(null);
   const firstTagToggleRef = useRef<HTMLButtonElement | null>(null);
   const fallbackRefs = useMemo(() => [manageButtonRef], []);
+  const validTagIdSet = useMemo(() => new Set(tags.map((tag) => tag.id)), [tags]);
   const selectedSet = useMemo(() => new Set(selectedTagIds), [selectedTagIds]);
   const selectedTags = useMemo(
     () => tags.filter((tag) => selectedSet.has(tag.id)),
     [tags, selectedSet],
   );
-  const atLimit = selectedTagIds.length >= MAX_TAGS_PER_PIPELINE;
+  const atLimit = selectedTags.length >= MAX_TAGS_PER_PIPELINE;
   const { armRemovalFocus, getItemRef } = useListRemovalFocus({
     itemCount: selectedTags.length,
     fallbackRef: firstTagToggleRef,
@@ -1029,10 +1113,11 @@ export function PipelineTagSelector({
   });
 
   const toggleTag = (tagId: string) => {
+    const knownSelectedIds = selectedTagIds.filter((id) => validTagIdSet.has(id));
     if (selectedSet.has(tagId)) {
-      onChange(selectedTagIds.filter((id) => id !== tagId));
-    } else if (!atLimit) {
-      onChange([...selectedTagIds, tagId]);
+      onChange(knownSelectedIds.filter((id) => id !== tagId));
+    } else if (!atLimit && validTagIdSet.has(tagId)) {
+      onChange([...knownSelectedIds, tagId]);
     }
   };
 
@@ -1058,6 +1143,33 @@ export function PipelineTagSelector({
           </button>
         )}
       </div>
+
+      {removedDeletedTagCount > 0 && (
+        <div
+          role="status"
+          data-testid={`${idPrefix}-deleted-tags-notice`}
+          className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] text-slate-700"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <Info className="h-3.5 w-3.5 shrink-0 text-slate-500" aria-hidden="true" />
+            <p>
+              {removedDeletedTagCount === 1
+                ? '1 deleted tag was automatically removed from this selection.'
+                : `${removedDeletedTagCount} deleted tags were automatically removed from this selection.`}
+            </p>
+          </div>
+          {onDismissRemovedDeletedTagNotice && (
+            <button
+              type="button"
+              onClick={onDismissRemovedDeletedTagNotice}
+              aria-label="Dismiss deleted tags notice"
+              className="shrink-0 rounded px-2 py-0.5 font-medium text-slate-600 transition-colors hover:bg-slate-200/70 hover:text-slate-900 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
+            >
+              Dismiss
+            </button>
+          )}
+        </div>
+      )}
 
       {selectedTags.length > 0 && (
         <div className="flex flex-wrap items-center gap-1.5">

@@ -513,4 +513,123 @@ describe('Pipeline tags and multi-tag filtering', () => {
     expect(removeBtn.className).toContain('min-h-6');
     expect(removeBtn.className).toContain('min-w-6');
   });
+
+  it('auto-reconciles deleted tags in EditPipelineForm, shows a dismissible notice, and saves without 404', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'pipelines');
+
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+
+    await user.click(screen.getByRole('button', { name: /edit clinical-lowerenv-to-clickhouse/i }));
+    const editForm = await screen.findByRole('form', {
+      name: /edit pipeline clinical-lowerenv-to-clickhouse/i,
+    });
+    const selector = within(editForm).getByTestId(
+      `edit-pipeline-${PIPELINE_CLINICAL}-tag-selector`,
+    );
+    expect(within(selector).getByText('Tags (2/10)')).toBeInTheDocument();
+
+    // Open Manage tags from inside EditPipelineForm and delete `lower-env`
+    await user.click(within(selector).getByRole('button', { name: /manage tags/i }));
+    const modal = await screen.findByTestId('manage-pipeline-tags-modal');
+    await user.click(within(modal).getByRole('button', { name: /delete tag lower-env/i }));
+    await user.click(within(modal).getByRole('button', { name: /^delete$/i }));
+    await waitFor(() => {
+      expect(within(modal).queryByText('lower-env')).not.toBeInTheDocument();
+    });
+    await user.click(within(modal).getByRole('button', { name: /close tag manager/i }));
+
+    // EditPipelineForm reconciled the deleted tag, updated the counter, and shows the inline notice
+    expect(await within(selector).findByText('Tags (1/10)')).toBeInTheDocument();
+    const notice = within(selector).getByTestId(
+      `edit-pipeline-${PIPELINE_CLINICAL}-deleted-tags-notice`,
+    );
+    expect(notice).toHaveTextContent(
+      '1 deleted tag was automatically removed from this selection.',
+    );
+
+    // Dismissing the notice hides it cleanly
+    await user.click(within(notice).getByRole('button', { name: /dismiss/i }));
+    expect(
+      within(selector).queryByTestId(`edit-pipeline-${PIPELINE_CLINICAL}-deleted-tags-notice`),
+    ).not.toBeInTheDocument();
+
+    // Saving succeeds without a 404 error
+    await user.click(within(editForm).getByRole('button', { name: /save changes/i }));
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('form', { name: /edit pipeline clinical-lowerenv-to-clickhouse/i }),
+      ).not.toBeInTheDocument();
+    });
+  });
+
+  it('auto-reconciles deleted tags in CreatePipelineForm and submits cleanly without 404', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'pipelines');
+
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+
+    await user.click(screen.getByRole('button', { name: /new pipeline/i }));
+    const createForm = await screen.findByRole('form', { name: /create pipeline/i });
+    const selector = within(createForm).getByTestId('create-pipeline-tag-selector');
+
+    await user.type(within(createForm).getByLabelText(/pipeline name/i), 'reconciled-new-pipeline');
+    await user.click(within(selector).getByRole('button', { name: 'clinical' }));
+    await user.click(within(selector).getByRole('button', { name: 'lower-env' }));
+    expect(within(selector).getByText('Tags (2/10)')).toBeInTheDocument();
+
+    // Delete `lower-env` via Manage tags mid-creation
+    await user.click(within(selector).getByRole('button', { name: /manage tags/i }));
+    const modal = await screen.findByTestId('manage-pipeline-tags-modal');
+    await user.click(within(modal).getByRole('button', { name: /delete tag lower-env/i }));
+    await user.click(within(modal).getByRole('button', { name: /^delete$/i }));
+    await waitFor(() => {
+      expect(within(modal).queryByText('lower-env')).not.toBeInTheDocument();
+    });
+    await user.click(within(modal).getByRole('button', { name: /close tag manager/i }));
+
+    expect(await within(selector).findByText('Tags (1/10)')).toBeInTheDocument();
+    expect(within(selector).getByTestId('create-pipeline-deleted-tags-notice')).toHaveTextContent(
+      '1 deleted tag was automatically removed from this selection.',
+    );
+
+    await user.click(within(createForm).getByRole('button', { name: /create pipeline/i }));
+    expect(
+      await screen.findByRole('heading', { name: 'reconciled-new-pipeline' }),
+    ).toBeInTheDocument();
+  });
+
+  it('auto-reconciles deleted tags in ClonePipelineModal and clones cleanly without 404', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'pipelines');
+
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+
+    await user.click(
+      screen.getByRole('button', { name: /clone clinical-lowerenv-to-clickhouse/i }),
+    );
+    const cloneDialog = await screen.findByRole('dialog', { name: /clone pipeline/i });
+    const selector = within(cloneDialog).getByTestId('clone-pipeline-tag-selector');
+    expect(within(selector).getByText('Tags (2/10)')).toBeInTheDocument();
+
+    // Delete `lower-env` via Manage tags while ClonePipelineModal is open
+    await user.click(within(selector).getByRole('button', { name: /manage tags/i }));
+    const modal = await screen.findByTestId('manage-pipeline-tags-modal');
+    await user.click(within(modal).getByRole('button', { name: /delete tag lower-env/i }));
+    await user.click(within(modal).getByRole('button', { name: /^delete$/i }));
+    await waitFor(() => {
+      expect(within(modal).queryByText('lower-env')).not.toBeInTheDocument();
+    });
+    await user.click(within(modal).getByRole('button', { name: /close tag manager/i }));
+
+    expect(await within(selector).findByText('Tags (1/10)')).toBeInTheDocument();
+    expect(within(selector).getByTestId('clone-pipeline-deleted-tags-notice')).toHaveTextContent(
+      '1 deleted tag was automatically removed from this selection.',
+    );
+
+    await user.click(within(cloneDialog).getByRole('button', { name: /^clone pipeline$/i }));
+    expect(
+      await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse (Copy)' }),
+    ).toBeInTheDocument();
+  });
 });
