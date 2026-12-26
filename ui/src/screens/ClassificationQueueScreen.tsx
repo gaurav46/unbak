@@ -29,6 +29,7 @@ import {
 } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import {
+  useCancelDiscovery,
   useClassificationRulePacks,
   useClassifications,
   useConnections,
@@ -52,6 +53,10 @@ import type {
 import type { ScreenId } from '../components/AppShell';
 import { AsyncSection } from '../components/AsyncSection';
 import { DeleteResourceDialog } from '../components/DeleteResourceDialog';
+import {
+  DiscoveryStatusStrip,
+  WORKER_PENDING_TIMEOUT_MS,
+} from '../components/DiscoveryStatusStrip';
 import { EmptyState } from '../components/EmptyState';
 import {
   ActionButton,
@@ -89,6 +94,7 @@ import { formatRbacRequirement } from '../lib/rbacGuidance';
 import type { AppRoute, ClassificationTab } from '../lib/router';
 import { useFocusHandoff } from '../lib/useFocusHandoff';
 import { restoreFocusOrFallback, useDismissFocusRestore } from '../lib/useDismissFocusRestore';
+import { useLiveClock } from '../lib/useLiveClock';
 import { observeElementRectWithFallback } from '../lib/virtualizer';
 import {
   filterSuggestions,
@@ -317,6 +323,13 @@ interface ActiveReviewRequest {
   scope: 'bulk' | 'single';
 }
 
+interface TrackedQueueScan {
+  connectionId: string;
+  jobId: string | null;
+  previousJobId: string | null;
+  action: 'rescan' | 'cancel';
+}
+
 const EMPTY_FAILED_REVIEWS: ReadonlyMap<string, FailedReviewItem> = new Map();
 
 function formatFailureBanner(
@@ -397,12 +410,14 @@ export function ClassificationQueueScreen({
     return connections[0] ?? null;
   }, [connections, selection.connectionId]);
 
-  const discoveryJobsQuery = useDiscoveryJobs(
-    canReadCatalog ? (activeConnection?.id ?? null) : null,
-  );
-  const triggerDiscovery = useTriggerDiscovery(activeConnection?.id ?? '');
+  const activeConnectionId = activeConnection?.id ?? null;
+  const discoveryJobsQuery = useDiscoveryJobs(canReadCatalog ? activeConnectionId : null);
+  const triggerDiscovery = useTriggerDiscovery(activeConnectionId ?? '');
   const { mutateAsync: triggerDiscoveryMutateAsync } = triggerDiscovery;
+  const cancelDiscovery = useCancelDiscovery(activeConnectionId ?? '');
+  const { mutate: cancelDiscoveryMutate, isPending: isCancelDiscoveryPending } = cancelDiscovery;
   const latestDiscoveryJob = discoveryJobsQuery.data?.[0];
+  const latestDiscoveryJobId = latestDiscoveryJob?.id ?? null;
   const isDiscoveryActive =
     Boolean(activeConnection) &&
     !discoveryJobsQuery.error &&
@@ -425,6 +440,66 @@ export function ClassificationQueueScreen({
     message: string;
     tone: LiveStatusTone;
   } | null>(null);
+  const [trackedScan, setTrackedScan] = useState<TrackedQueueScan | null>(null);
+  const pendingAutoLoadRef = useRef<{
+    connectionId: string;
+    jobId: string | null;
+    previousJobId: string | null;
+  } | null>(null);
+  const loadedJobIdsRef = useRef<Set<string>>(new Set());
+  const activeConnectionIdRef = useRef<string | null>(activeConnectionId);
+  const rescanButtonRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    activeConnectionIdRef.current = activeConnectionId;
+    if (
+      pendingAutoLoadRef.current &&
+      pendingAutoLoadRef.current.connectionId !== activeConnectionId
+    ) {
+      pendingAutoLoadRef.current = null;
+    }
+  }, [activeConnectionId]);
+
+  const isTrackedLatestJob = Boolean(
+    latestDiscoveryJob &&
+    trackedScan &&
+    activeConnectionId &&
+    trackedScan.connectionId === activeConnectionId &&
+    latestDiscoveryJob.connection_id === activeConnectionId &&
+    (trackedScan.jobId !== null
+      ? latestDiscoveryJob.id === trackedScan.jobId
+      : latestDiscoveryJob.id !== trackedScan.previousJobId),
+  );
+
+  const shouldShowStatusStrip = Boolean(
+    activeConnectionId &&
+    !discoveryJobsQuery.error &&
+    latestDiscoveryJob &&
+    (latestDiscoveryJob.status === 'pending' ||
+      latestDiscoveryJob.status === 'leased' ||
+      latestDiscoveryJob.status === 'failed' ||
+      (isTrackedLatestJob &&
+        (latestDiscoveryJob.status === 'completed' || latestDiscoveryJob.status === 'cancelled'))),
+  );
+
+  const liveNowMs = useLiveClock(
+    isDiscoveryActive || (shouldShowStatusStrip && latestDiscoveryJob?.status === 'completed'),
+    isDiscoveryActive ? 1_000 : 30_000,
+  );
+
+  const pendingTimedOut = Boolean(
+    isDiscoveryActive &&
+    latestDiscoveryJob?.status === 'pending' &&
+    !Number.isNaN(Date.parse(latestDiscoveryJob.created_at)) &&
+    liveNowMs !== null &&
+    liveNowMs - Date.parse(latestDiscoveryJob.created_at) >= WORKER_PENDING_TIMEOUT_MS,
+  );
+
+  const showCancelError =
+    Boolean(cancelDiscovery.error) &&
+    trackedScan?.connectionId === activeConnectionId &&
+    trackedScan?.action === 'cancel';
+  const showDiscoveryQueryError = Boolean(activeConnectionId) && Boolean(discoveryJobsQuery.error);
 
   const suggestionsQuery = useClassifications(canReadCatalog ? selection.snapshotId : null);
   // `mutateAsync` settles once per call; per-call `mutate(vars, { onSuccess, onSettled })`
@@ -438,63 +513,47 @@ export function ClassificationQueueScreen({
     status: string | null;
   } | null>(null);
 
-  useEffect(() => {
-    if (!activeConnection || !discoveryJobsQuery.isSuccess) return;
-    const prev = lastObservedJobRef.current;
-    const nextJobId = latestDiscoveryJob?.id ?? null;
-    const nextStatus = latestDiscoveryJob?.status ?? null;
-
-    if (!prev || prev.connectionId !== activeConnection.id) {
-      lastObservedJobRef.current = {
-        connectionId: activeConnection.id,
-        jobId: nextJobId,
-        status: nextStatus,
-      };
-      return;
-    }
-
-    const newlyCompleted =
-      nextStatus === 'completed' && (prev.jobId !== nextJobId || prev.status !== 'completed');
-    lastObservedJobRef.current = {
-      connectionId: activeConnection.id,
-      jobId: nextJobId,
-      status: nextStatus,
+  const triggerRescan = useCallback(async () => {
+    if (!activeConnection || rescanDisabled || isScanPending) return;
+    const targetConnectionId = activeConnection.id;
+    const previousJobId = latestDiscoveryJobId;
+    pendingAutoLoadRef.current = {
+      connectionId: targetConnectionId,
+      jobId: null,
+      previousJobId,
     };
-
-    if (newlyCompleted) {
-      void queryClient.invalidateQueries({
-        queryKey: ['connections', activeConnection.id, 'snapshots'],
-      });
-      void queryClient.invalidateQueries({
-        queryKey: ['connections'],
-      });
-      if (latestDiscoveryJob?.snapshot_id) {
-        void queryClient.invalidateQueries({
-          queryKey: ['snapshots', latestDiscoveryJob.snapshot_id],
-        });
+    setTrackedScan({
+      connectionId: targetConnectionId,
+      jobId: null,
+      previousJobId,
+      action: 'rescan',
+    });
+    try {
+      const createdJob = await triggerDiscoveryMutateAsync();
+      if (pendingAutoLoadRef.current?.connectionId === createdJob.connection_id) {
+        pendingAutoLoadRef.current = {
+          ...pendingAutoLoadRef.current,
+          jobId: createdJob.id,
+        };
       }
-      if (selection.snapshotId) {
-        void queryClient.invalidateQueries({
-          queryKey: ['snapshots', selection.snapshotId, 'classifications'],
-        });
+      setTrackedScan((prev) =>
+        prev && prev.connectionId === createdJob.connection_id
+          ? { ...prev, jobId: createdJob.id }
+          : prev,
+      );
+    } catch (err: unknown) {
+      if (pendingAutoLoadRef.current?.connectionId === targetConnectionId) {
+        pendingAutoLoadRef.current = null;
       }
-      announce(`Sensitivity re-scan completed for ${activeConnection.name}.`);
+      throw err;
     }
   }, [
     activeConnection,
-    announce,
-    discoveryJobsQuery.isSuccess,
-    latestDiscoveryJob?.id,
-    latestDiscoveryJob?.snapshot_id,
-    latestDiscoveryJob?.status,
-    queryClient,
-    selection.snapshotId,
+    isScanPending,
+    latestDiscoveryJobId,
+    rescanDisabled,
+    triggerDiscoveryMutateAsync,
   ]);
-
-  const triggerRescan = useCallback(async () => {
-    if (!activeConnection || rescanDisabled || isScanPending) return;
-    await triggerDiscoveryMutateAsync();
-  }, [activeConnection, isScanPending, rescanDisabled, triggerDiscoveryMutateAsync]);
 
   const handleQueueRescan = useCallback(() => {
     if (!activeConnection || rescanDisabled || isScanPending) return;
@@ -502,7 +561,7 @@ export function ClassificationQueueScreen({
     setQueueRescanNotice(null);
     void (async () => {
       try {
-        await triggerDiscoveryMutateAsync();
+        await triggerRescan();
         const msg = `Sensitivity re-scan queued for ${targetConnection.name}.`;
         setQueueRescanNotice({
           connectionId: targetConnection.id,
@@ -520,10 +579,49 @@ export function ClassificationQueueScreen({
         announce(msg);
       }
     })();
-  }, [activeConnection, announce, isScanPending, rescanDisabled, triggerDiscoveryMutateAsync]);
+  }, [activeConnection, announce, isScanPending, rescanDisabled, triggerRescan]);
+
+  const handleCancelScan = useCallback(() => {
+    if (
+      !activeConnectionId ||
+      !latestDiscoveryJobId ||
+      rescanDisabled ||
+      isCancelDiscoveryPending
+    ) {
+      return;
+    }
+    if (pendingAutoLoadRef.current?.connectionId === activeConnectionId) {
+      pendingAutoLoadRef.current = null;
+    }
+    setQueueRescanNotice((prev) => (prev?.connectionId === activeConnectionId ? null : prev));
+    setTrackedScan({
+      connectionId: activeConnectionId,
+      jobId: latestDiscoveryJobId,
+      previousJobId: null,
+      action: 'cancel',
+    });
+    cancelDiscoveryMutate(latestDiscoveryJobId);
+  }, [
+    activeConnectionId,
+    cancelDiscoveryMutate,
+    isCancelDiscoveryPending,
+    latestDiscoveryJobId,
+    rescanDisabled,
+  ]);
+
+  const isTrackedJobTerminal =
+    isTrackedLatestJob &&
+    (latestDiscoveryJob?.status === 'completed' ||
+      latestDiscoveryJob?.status === 'failed' ||
+      latestDiscoveryJob?.status === 'cancelled');
 
   const visibleQueueRescanNotice =
-    queueRescanNotice && queueRescanNotice.connectionId === activeConnection?.id
+    queueRescanNotice &&
+    queueRescanNotice.connectionId === activeConnectionId &&
+    !(
+      queueRescanNotice.tone === 'info' &&
+      (isTrackedJobTerminal || latestDiscoveryJob?.status === 'failed')
+    )
       ? queueRescanNotice
       : null;
   const unmaskState = useSuggestionUnmaskState();
@@ -666,6 +764,110 @@ export function ClassificationQueueScreen({
     suggestionListRef.current?.cancelPendingScrollFocus();
     cancelFocus();
   }, [cancelFocus]);
+
+  const { resetUnmaskState } = unmaskState;
+
+  useEffect(() => {
+    if (!activeConnection || !discoveryJobsQuery.isSuccess) return;
+    const connId = activeConnection.id;
+    const connName = activeConnection.name;
+    const prev = lastObservedJobRef.current;
+    const nextJobId = latestDiscoveryJob?.id ?? null;
+    const nextStatus = latestDiscoveryJob?.status ?? null;
+
+    const pending = pendingAutoLoadRef.current;
+    const matchesPending = Boolean(
+      pending &&
+      pending.connectionId === connId &&
+      latestDiscoveryJob &&
+      latestDiscoveryJob.connection_id === connId &&
+      nextStatus === 'completed' &&
+      (pending.jobId !== null
+        ? latestDiscoveryJob.id === pending.jobId
+        : latestDiscoveryJob.id !== pending.previousJobId),
+    );
+
+    const newlyCompleted =
+      prev !== null &&
+      prev.connectionId === connId &&
+      nextStatus === 'completed' &&
+      (prev.jobId !== nextJobId || prev.status !== 'completed');
+
+    lastObservedJobRef.current = {
+      connectionId: connId,
+      jobId: nextJobId,
+      status: nextStatus,
+    };
+
+    if (!latestDiscoveryJob || (!matchesPending && !newlyCompleted)) return;
+    if (latestDiscoveryJob.connection_id !== connId) return;
+    if (loadedJobIdsRef.current.has(latestDiscoveryJob.id)) return;
+
+    loadedJobIdsRef.current.add(latestDiscoveryJob.id);
+    if (pendingAutoLoadRef.current?.connectionId === connId) {
+      pendingAutoLoadRef.current = null;
+    }
+
+    const completedSnapshotId = latestDiscoveryJob.snapshot_id ?? null;
+    const currentSnapshotId = selection.snapshotId;
+    announce(`Sensitivity re-scan completed for ${connName}.`);
+
+    void (async () => {
+      const invalidations: Promise<unknown>[] = [
+        queryClient.invalidateQueries({
+          queryKey: ['connections', connId, 'snapshots'],
+          exact: true,
+        }),
+        queryClient.invalidateQueries({
+          queryKey: ['connections'],
+          exact: true,
+        }),
+      ];
+      if (completedSnapshotId) {
+        invalidations.push(
+          queryClient.invalidateQueries({
+            queryKey: ['snapshots', completedSnapshotId],
+          }),
+          queryClient.invalidateQueries({
+            queryKey: ['snapshots', completedSnapshotId, 'classifications'],
+          }),
+        );
+      } else if (currentSnapshotId) {
+        invalidations.push(
+          queryClient.invalidateQueries({
+            queryKey: ['snapshots', currentSnapshotId, 'classifications'],
+          }),
+        );
+      }
+      await Promise.all(invalidations);
+      if (activeConnectionIdRef.current !== connId) return;
+      setQueueRescanNotice((prevNotice) =>
+        prevNotice?.connectionId === connId ? null : prevNotice,
+      );
+      if (completedSnapshotId) {
+        resetUnmaskState();
+        setQueueState({
+          snapshotId: completedSnapshotId,
+          selectedIds: EMPTY_SELECTED_IDS,
+          reviewMessage: null,
+          reviewTone: 'success',
+          failedReviewsById: EMPTY_FAILED_REVIEWS,
+        });
+        cancelQueueFocus();
+        onChangeSelection({ connectionId: connId, snapshotId: completedSnapshotId });
+      }
+    })();
+  }, [
+    activeConnection,
+    announce,
+    cancelQueueFocus,
+    discoveryJobsQuery.isSuccess,
+    latestDiscoveryJob,
+    onChangeSelection,
+    queryClient,
+    resetUnmaskState,
+    selection.snapshotId,
+  ]);
 
   const requestQueueFocus = useCallback(
     (candidates: readonly string[], options?: { waitForRemoval?: readonly string[] }) => {
@@ -1296,6 +1498,7 @@ export function ClassificationQueueScreen({
                       }}
                     />
                     <ActionButton
+                      ref={rescanButtonRef}
                       tone="outlined-primary"
                       disabled={rescanDisabled}
                       disabledReason={rescanDisabledReason}
@@ -1312,8 +1515,57 @@ export function ClassificationQueueScreen({
                     message={visibleQueueRescanNotice?.message ?? null}
                     tone={visibleQueueRescanNotice?.tone ?? 'info'}
                     testId="queue-rescan-status-region"
+                    returnFocusRef={rescanButtonRef}
                     onDismiss={() => setQueueRescanNotice(null)}
                   />
+                  {showCancelError && cancelDiscovery.error && (
+                    <div
+                      role="alert"
+                      className="rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2 text-xs text-rose-800"
+                    >
+                      {errorMessage(cancelDiscovery.error)}
+                    </div>
+                  )}
+                  {showDiscoveryQueryError && discoveryJobsQuery.error ? (
+                    <div
+                      role="alert"
+                      data-testid="queue-discovery-error-alert"
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2 text-xs text-rose-800"
+                    >
+                      <span className="min-w-0 wrap-break-word">
+                        <strong className="font-semibold">
+                          Unable to check discovery scan status:
+                        </strong>{' '}
+                        {errorMessage(discoveryJobsQuery.error)}
+                      </span>
+                      <ActionButton
+                        tone="outlined-danger"
+                        pending={discoveryJobsQuery.isFetching}
+                        pendingLabel="Retrying…"
+                        onClick={() => void discoveryJobsQuery.refetch()}
+                        icon={<RefreshCw className="h-3 w-3" aria-hidden="true" />}
+                        className="rounded-full px-2.5 py-1 text-xs font-semibold whitespace-nowrap shrink-0"
+                      >
+                        Retry
+                      </ActionButton>
+                    </div>
+                  ) : (
+                    shouldShowStatusStrip &&
+                    latestDiscoveryJob && (
+                      <DiscoveryStatusStrip
+                        testId="queue-discovery-status-strip"
+                        job={latestDiscoveryJob}
+                        nowMs={liveNowMs}
+                        pendingTimedOut={pendingTimedOut}
+                        canManageConnections={!rescanDisabled}
+                        isTriggering={triggerDiscovery.isPending}
+                        isCancelling={isCancelDiscoveryPending}
+                        onRetry={handleQueueRescan}
+                        onCancel={handleCancelScan}
+                        returnFocusRef={rescanButtonRef}
+                      />
+                    )
+                  )}
                   <div className="flex flex-wrap items-center justify-between gap-4">
                     <div
                       ref={registerFocusTarget('filter-group')}
@@ -1717,19 +1969,18 @@ function CustomRulePacksPanel({
   const [deleteTarget, setDeleteTarget] = useState<ClassificationRulePackRecord | null>(null);
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const [togglingPackIds, setTogglingPackIds] = useState<ReadonlySet<string>>(() => new Set());
-  const [packStatus, setPackStatus] = useState<{
+  const [packNotice, setPackNotice] = useState<{
     message: string | null;
     tone: LiveStatusTone;
     offerRescan: boolean;
-    errorsById: ReadonlyMap<string, FailedPackToggle>;
   }>({
     message: null,
     tone: 'success',
     offerRescan: false,
-    errorsById: EMPTY_PACK_ERRORS,
   });
+  const [packErrorsById, setPackErrorsById] =
+    useState<ReadonlyMap<string, FailedPackToggle>>(EMPTY_PACK_ERRORS);
 
-  const packErrorsById = packStatus.errorsById;
   const packErrorsByIdRef = useRef(packErrorsById);
   const togglingPackIdsRef = useRef(togglingPackIds);
   const packSwitchRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
@@ -1797,20 +2048,11 @@ function CustomRulePacksPanel({
       try {
         await onRescan();
         const msg = `Sensitivity re-scan queued for ${connectionName}.`;
-        setPackStatus((prev) =>
-          prev.errorsById.size > 0
-            ? prev
-            : { ...prev, message: msg, tone: 'info', offerRescan: false },
-        );
+        setPackNotice({ message: msg, tone: 'info', offerRescan: false });
         announce(msg);
       } catch (err: unknown) {
         const msg = `Failed to start sensitivity re-scan: ${errorMessage(err)}`;
-        setPackStatus((prev) => ({
-          ...prev,
-          message: msg,
-          tone: 'error',
-          offerRescan: false,
-        }));
+        setPackNotice({ message: msg, tone: 'error', offerRescan: false });
         announce(msg);
       }
     })();
@@ -1836,29 +2078,16 @@ function CustomRulePacksPanel({
               const msg = targetConnectionName
                 ? `Created custom rule pack ${created.name} and queued sensitivity re-scan for ${targetConnectionName}.`
                 : `Created custom rule pack ${created.name} and queued sensitivity re-scan.`;
-              setPackStatus((prev) =>
-                prev.errorsById.size > 0
-                  ? prev
-                  : { ...prev, message: msg, tone: 'success', offerRescan: false },
-              );
+              setPackNotice({ message: msg, tone: 'success', offerRescan: false });
               announce(msg);
             } catch (scanErr: unknown) {
               const msg = `Created custom rule pack ${created.name}, but failed to start sensitivity re-scan: ${errorMessage(scanErr)}`;
-              setPackStatus((prev) => ({
-                ...prev,
-                message: msg,
-                tone: 'error',
-                offerRescan: false,
-              }));
+              setPackNotice({ message: msg, tone: 'error', offerRescan: false });
               announce(msg);
             }
           } else {
             const msg = `Created custom rule pack ${created.name}. Run a sensitivity scan to apply updated rules.`;
-            setPackStatus((prev) =>
-              prev.errorsById.size > 0
-                ? prev
-                : { ...prev, message: msg, tone: 'success', offerRescan: true },
-            );
+            setPackNotice({ message: msg, tone: 'success', offerRescan: true });
             announce(msg);
           }
         } catch (err: unknown) {
@@ -1880,29 +2109,16 @@ function CustomRulePacksPanel({
               const msg = targetConnectionName
                 ? `Saved custom rule pack ${updated.name} and queued sensitivity re-scan for ${targetConnectionName}.`
                 : `Saved custom rule pack ${updated.name} and queued sensitivity re-scan.`;
-              setPackStatus((prev) =>
-                prev.errorsById.size > 0
-                  ? prev
-                  : { ...prev, message: msg, tone: 'success', offerRescan: false },
-              );
+              setPackNotice({ message: msg, tone: 'success', offerRescan: false });
               announce(msg);
             } catch (scanErr: unknown) {
               const msg = `Saved custom rule pack ${updated.name}, but failed to start sensitivity re-scan: ${errorMessage(scanErr)}`;
-              setPackStatus((prev) => ({
-                ...prev,
-                message: msg,
-                tone: 'error',
-                offerRescan: false,
-              }));
+              setPackNotice({ message: msg, tone: 'error', offerRescan: false });
               announce(msg);
             }
           } else {
             const msg = `Saved custom rule pack ${updated.name}. Run a sensitivity scan to apply updated rules.`;
-            setPackStatus((prev) =>
-              prev.errorsById.size > 0
-                ? prev
-                : { ...prev, message: msg, tone: 'success', offerRescan: true },
-            );
+            setPackNotice({ message: msg, tone: 'success', offerRescan: true });
             announce(msg);
           }
         } catch (err: unknown) {
@@ -1922,16 +2138,11 @@ function CustomRulePacksPanel({
         next.add(packId);
         return next;
       });
-      setPackStatus((prev) => {
-        if (!prev.errorsById.has(packId)) return prev;
-        const nextErrors = new Map(prev.errorsById);
+      setPackErrorsById((prev) => {
+        if (!prev.has(packId)) return prev;
+        const nextErrors = new Map(prev);
         nextErrors.delete(packId);
-        return {
-          message: formatPackErrorBanner(nextErrors),
-          tone: nextErrors.size > 0 ? 'error' : 'success',
-          offerRescan: false,
-          errorsById: nextErrors,
-        };
+        return nextErrors;
       });
 
       void (async () => {
@@ -1941,23 +2152,14 @@ function CustomRulePacksPanel({
             body: { enabled: nextEnabled },
           });
           const msg = `${updated.name} ${updated.enabled ? 'enabled' : 'disabled'} for discovery workers. Run a sensitivity scan to apply updated rules.`;
-          setPackStatus((prev) =>
-            prev.errorsById.size > 0
-              ? prev
-              : { ...prev, message: msg, tone: 'success', offerRescan: true },
-          );
+          setPackNotice({ message: msg, tone: 'success', offerRescan: true });
           announce(msg);
         } catch (err: unknown) {
           const errText = errorMessage(err);
-          setPackStatus((prev) => {
-            const nextErrors = new Map(prev.errorsById);
+          setPackErrorsById((prev) => {
+            const nextErrors = new Map(prev);
             nextErrors.set(packId, { packId, packName, nextEnabled, error: errText });
-            return {
-              message: formatPackErrorBanner(nextErrors),
-              tone: 'error',
-              offerRescan: false,
-              errorsById: nextErrors,
-            };
+            return nextErrors;
           });
           announce(`Failed to update ${packName}: ${errText}`);
         } finally {
@@ -1987,16 +2189,11 @@ function CustomRulePacksPanel({
   const handleDismissPackError = (packId: string) => {
     if (!packErrorsByIdRef.current.has(packId)) return;
     pendingDismissedPackErrorIdRef.current = packId;
-    setPackStatus((prev) => {
-      if (!prev.errorsById.has(packId)) return prev;
-      const nextErrors = new Map(prev.errorsById);
+    setPackErrorsById((prev) => {
+      if (!prev.has(packId)) return prev;
+      const nextErrors = new Map(prev);
       nextErrors.delete(packId);
-      return {
-        message: formatPackErrorBanner(nextErrors),
-        tone: nextErrors.size > 0 ? 'error' : 'success',
-        offerRescan: false,
-        errorsById: nextErrors,
-      };
+      return nextErrors;
     });
   };
 
@@ -2016,24 +2213,13 @@ function CustomRulePacksPanel({
       onSuccess: () => {
         setDeleteTarget(null);
         const msg = `Deleted custom rule pack ${targetName}.`;
-        setPackStatus((prev) => {
-          const nextErrors = new Map(prev.errorsById);
+        setPackErrorsById((prev) => {
+          if (!prev.has(targetId)) return prev;
+          const nextErrors = new Map(prev);
           nextErrors.delete(targetId);
-          if (nextErrors.size > 0) {
-            return {
-              message: formatPackErrorBanner(nextErrors),
-              tone: 'error',
-              offerRescan: false,
-              errorsById: nextErrors,
-            };
-          }
-          return {
-            message: msg,
-            tone: 'success',
-            offerRescan: false,
-            errorsById: EMPTY_PACK_ERRORS,
-          };
+          return nextErrors;
         });
+        setPackNotice({ message: msg, tone: 'success', offerRescan: false });
         announce(msg);
       },
       onError: (err) => {
@@ -2104,9 +2290,9 @@ function CustomRulePacksPanel({
       )}
 
       <LiveStatusRegion
-        message={packStatus.message}
-        tone={packStatus.tone}
-        testId="rule-packs-status-region"
+        message={formatPackErrorBanner(packErrorsById)}
+        tone="error"
+        alertTestId="rule-packs-error-region"
         returnFocusRef={rulePacksHeadingRef}
         action={
           packErrorsById.size > 0
@@ -2114,19 +2300,31 @@ function CustomRulePacksPanel({
                 label: `Retry Failed (${packErrorsById.size})`,
                 onClick: handleRetryAllFailedPacks,
               }
-            : packStatus.offerRescan && canTriggerRescanNow
-              ? {
-                  label: 'Re-scan Now',
-                  onClick: handlePanelRescan,
-                }
-              : undefined
+            : undefined
         }
         onDismiss={() => {
-          setPackStatus({
+          setPackErrorsById(EMPTY_PACK_ERRORS);
+        }}
+      />
+
+      <LiveStatusRegion
+        message={packNotice.message}
+        tone={packNotice.tone}
+        testId="rule-packs-status-region"
+        returnFocusRef={rulePacksHeadingRef}
+        action={
+          packNotice.offerRescan && canTriggerRescanNow
+            ? {
+                label: 'Re-scan Now',
+                onClick: handlePanelRescan,
+              }
+            : undefined
+        }
+        onDismiss={() => {
+          setPackNotice({
             message: null,
             tone: 'success',
             offerRescan: false,
-            errorsById: EMPTY_PACK_ERRORS,
           });
         }}
       />
