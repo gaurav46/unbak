@@ -33,3 +33,7 @@ arrow-ipc.workspace = true
 proptest.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
+
+[[bench]]
+name = "projection_lookup"
+harness = false
