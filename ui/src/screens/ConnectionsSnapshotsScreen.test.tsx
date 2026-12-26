@@ -2352,7 +2352,7 @@ describe('ConnectionsSnapshotsScreen', () => {
     ).toBeInTheDocument();
   });
 
-  it('offers Open Catalog in the Next step strip once snapshots are discovered and makes zero GET /api/users requests for non-admins', async () => {
+  it('offers Review Classifications in the Next step strip at 2/6 complete, preserves snapshot params, and makes zero GET /api/users requests for non-admins', async () => {
     const user = userEvent.setup();
     let usersCalls = 0;
     server.use(
@@ -2371,27 +2371,41 @@ describe('ConnectionsSnapshotsScreen', () => {
       }),
     );
 
-    // Non-admin Data Steward sees Open Catalog in the Next step strip and zero GET /api/users requests.
+    // Non-admin Data Steward sees Review Classifications in Next step, at most one Open Catalog button (in StageHandoffBar), and zero GET /api/users requests.
     const stewardView = renderAppAs('alex.steward', 'connections');
     const stewardOnboarding = await screen.findByRole('region', { name: /next step/i });
     expect(screen.getByText('2 of 6 complete')).toBeInTheDocument();
     expect(
-      within(stewardOnboarding).getByRole('button', { name: /open catalog/i }),
+      within(stewardOnboarding).getByRole('button', { name: /review classifications/i }),
     ).toBeInTheDocument();
+    expect(
+      within(stewardOnboarding).queryByRole('button', { name: /open catalog/i }),
+    ).not.toBeInTheDocument();
+    expect(screen.getAllByRole('button', { name: /^open catalog$/i })).toHaveLength(1);
     expect(usersCalls).toBe(0);
     stewardView.unmount();
 
-    // Admin clicks Open Catalog and navigates directly to Catalog Explorer.
+    // Admin clicks Review Classifications and navigates directly to Classification Queue with discovered snapshot context.
+    window.history.replaceState(null, '', '/');
     renderAppAs('casey.admin', 'connections');
     const adminOnboarding = await screen.findByRole('region', { name: /next step/i });
-    await user.click(within(adminOnboarding).getByRole('button', { name: /open catalog/i }));
+    await user.click(
+      within(adminOnboarding).getByRole('button', { name: /review classifications/i }),
+    );
     expect(
-      await screen.findByRole('heading', { level: 1, name: /catalog explorer/i }),
+      await screen.findByRole('heading', { level: 1, name: /classification queue/i }),
     ).toBeInTheDocument();
+    expect(window.location.pathname).toBe('/classifications');
+    const params = new URLSearchParams(window.location.search);
+    expect(params.get('connectionId')).toBeTruthy();
+    expect(params.get('snapshotId')).toBeTruthy();
   });
 
-  it('keeps the Next step strip visible while downstream governance stages are incomplete and hides it once all 6 stages are complete', async () => {
-    // Case 1: Sources, sinks, and snapshots exist, but 0 policies and 0 pipelines.
+  it('keeps the Next step strip stage-aware across 2/6 through 5/6 without duplicating Open Catalog and hides it at 6/6', async () => {
+    const user = userEvent.setup();
+
+    // Case 1 (2/6): Sources, sinks, and snapshots exist, 0 policies and 0 pipelines.
+    // Operator lacks classifications:review -> sees RBAC note and only 1 Open Catalog button (in StageHandoffBar).
     server.use(
       http.get(`${API_BASE}/policies`, () => HttpResponse.json([])),
       http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])),
@@ -2401,24 +2415,237 @@ describe('ConnectionsSnapshotsScreen', () => {
     const incompleteStrip = await screen.findByRole('region', { name: /next step/i });
     expect(screen.getByText('2 of 6 complete')).toBeInTheDocument();
     expect(
-      within(incompleteStrip).getByRole('button', { name: /open catalog/i }),
-    ).toBeInTheDocument();
+      within(incompleteStrip).queryByRole('button', { name: /open catalog/i }),
+    ).not.toBeInTheDocument();
+    expect(within(incompleteStrip).getByRole('note')).toHaveTextContent(
+      /requires data steward or admin role to review classification suggestions/i,
+    );
+    expect(screen.getAllByRole('button', { name: /^open catalog$/i })).toHaveLength(1);
     incompleteView.unmount();
 
-    // Case 2: Policies exist, but 0 pipelines -> StageHandoffBar is still incomplete so Next step remains visible.
+    // Case 2 (5/6): Approved policies exist, 0 pipelines -> Operator sees Open Pipelines and navigates directly to Pipelines.
     server.resetHandlers();
     server.use(http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])));
+    window.history.replaceState(null, '', '/');
 
     const noPipelinesView = renderAppAs('riley.operator', 'connections');
-    expect(await screen.findByRole('region', { name: /next step/i })).toBeInTheDocument();
+    const pipelinesStrip = await screen.findByRole('region', { name: /next step/i });
     expect(screen.getByText('5 of 6 complete')).toBeInTheDocument();
+    expect(screen.getAllByRole('button', { name: /^open catalog$/i })).toHaveLength(1);
+    await user.click(within(pipelinesStrip).getByRole('button', { name: /^open pipelines$/i }));
+    expect(
+      await screen.findByRole('heading', { level: 1, name: /pipelines & runs/i }),
+    ).toBeInTheDocument();
+    expect(window.location.pathname).toBe('/pipelines');
     noPipelinesView.unmount();
 
-    // Case 3: Default seeded workspace has all 6 stages complete -> Next step strip is hidden.
+    // Case 3 (6/6): Default seeded workspace has all 6 stages complete -> Next step strip is hidden.
     server.resetHandlers();
+    window.history.replaceState(null, '', '/');
     renderAppAs('riley.operator', 'connections');
     await screen.findByText('6 of 6 complete');
     expect(screen.queryByRole('region', { name: /next step/i })).not.toBeInTheDocument();
+  });
+
+  it('shows stage-aware actions at 3/6 and 4/6 and accurate RBAC role notes for Viewer and Approver', async () => {
+    const user = userEvent.setup();
+    const unapprovedPolicy = {
+      id: '00000000-0000-4000-8008-000000000099',
+      name: 'Pending Clinical De-ID',
+      description: 'Draft awaiting peer approval',
+      environment: 'lower-env' as const,
+      target_mode: 'lake' as const,
+      connection_id: '00000000-0000-4000-8002-000000000001',
+      sink_id: '00000000-0000-4000-8004-000000000001',
+      latest_version: 1,
+      latest_version_state: 'in_review' as const,
+      latest_approved_version: null,
+      created_by: '00000000-0000-4000-8001-000000000002',
+      created_at: '2026-12-05T09:00:00Z',
+    };
+
+    // 1. 3/6 complete (classifications reviewed in cache, no policies yet):
+    // Data Steward sees Open Policy Editor; clicking opens Policy Editor.
+    server.use(
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])),
+    );
+    const qc3of6 = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: Infinity } },
+    });
+    qc3of6.setQueryData(
+      ['snapshots', '00000000-0000-4000-8003-000000000001', 'classifications'],
+      [
+        {
+          id: '00000000-0000-4000-8007-000000000001',
+          snapshot_id: '00000000-0000-4000-8003-000000000001',
+          table_name: 'dbo.patients',
+          column_name: 'ssn',
+          category: 'phi.direct',
+          detector: 'hipaa_ssn',
+          confidence: 0.99,
+          status: 'accepted',
+        },
+      ],
+    );
+    const stewardSession = issueMockSession('alex.steward');
+    const view3of6 = render(
+      <QueryClientProvider client={qc3of6}>
+        <SessionProvider initialSession={stewardSession}>
+          <RealtimeProvider>
+            <ConnectionsSnapshotsScreen
+              onInspectSnapshot={() => {}}
+              onNavigate={(route) => {
+                window.history.pushState(null, '', `/${route.screen}`);
+                return true;
+              }}
+            />
+          </RealtimeProvider>
+        </SessionProvider>
+      </QueryClientProvider>,
+    );
+    const strip3of6 = await screen.findByRole('region', { name: /next step/i });
+    expect(screen.getByText('3 of 6 complete')).toBeInTheDocument();
+    expect(screen.getAllByRole('button', { name: /^open catalog$/i })).toHaveLength(1);
+    await user.click(within(strip3of6).getByRole('button', { name: /^open policy editor$/i }));
+    expect(window.location.pathname).toBe('/policies');
+    view3of6.unmount();
+
+    // 2. 4/6 complete with has_approver: false -> Admin sees Open Users & Access; Viewer sees Admin role note.
+    server.resetHandlers();
+    server.use(
+      http.get(`${API_BASE}/governance/readiness`, () =>
+        HttpResponse.json({
+          has_connections: true,
+          has_snapshots: true,
+          has_approver: false,
+        }),
+      ),
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json([unapprovedPolicy])),
+      http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])),
+    );
+    window.history.replaceState(null, '', '/');
+
+    const admin4of6NoApprover = renderAppAs('casey.admin', 'connections');
+    const strip4of6Admin = await screen.findByRole('region', { name: /next step/i });
+    expect(screen.getByText('4 of 6 complete')).toBeInTheDocument();
+    expect(screen.getAllByRole('button', { name: /^open catalog$/i })).toHaveLength(1);
+    await user.click(
+      within(strip4of6Admin).getByRole('button', { name: /^open users & access$/i }),
+    );
+    expect(
+      await screen.findByRole('heading', { level: 1, name: /users & access/i }),
+    ).toBeInTheDocument();
+    expect(window.location.pathname).toBe('/users');
+    admin4of6NoApprover.unmount();
+
+    window.history.replaceState(null, '', '/');
+    const viewer4of6NoApprover = renderAppAs('pat.viewer', 'connections');
+    const strip4of6Viewer = await screen.findByRole('region', { name: /next step/i });
+    expect(
+      within(strip4of6Viewer).queryByRole('button', { name: /open users/i }),
+    ).not.toBeInTheDocument();
+    expect(within(strip4of6Viewer).getByRole('note')).toHaveTextContent(
+      /requires admin role to provision an approver account/i,
+    );
+    viewer4of6NoApprover.unmount();
+
+    // 3. 4/6 complete with has_approver: true -> Approver sees Open Approvals; Viewer sees Approver role note.
+    server.resetHandlers();
+    server.use(
+      http.get(`${API_BASE}/governance/readiness`, () =>
+        HttpResponse.json({
+          has_connections: true,
+          has_snapshots: true,
+          has_approver: true,
+        }),
+      ),
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json([unapprovedPolicy])),
+      http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])),
+    );
+    window.history.replaceState(null, '', '/');
+
+    const approver4of6 = renderAppAs('morgan.approver', 'connections');
+    const strip4of6Approver = await screen.findByRole('region', { name: /next step/i });
+    expect(screen.getByText('4 of 6 complete')).toBeInTheDocument();
+    expect(screen.getAllByRole('button', { name: /^open catalog$/i })).toHaveLength(1);
+    await user.click(within(strip4of6Approver).getByRole('button', { name: /^open approvals$/i }));
+    expect(
+      await screen.findByRole('heading', { level: 1, name: /approvals/i }),
+    ).toBeInTheDocument();
+    expect(window.location.pathname).toBe('/approvals');
+    approver4of6.unmount();
+
+    window.history.replaceState(null, '', '/');
+    const viewer4of6Approvals = renderAppAs('pat.viewer', 'connections');
+    const strip4of6ViewerApprovals = await screen.findByRole('region', { name: /next step/i });
+    expect(
+      within(strip4of6ViewerApprovals).queryByRole('button', { name: /open approvals/i }),
+    ).not.toBeInTheDocument();
+    expect(within(strip4of6ViewerApprovals).getByRole('note')).toHaveTextContent(
+      /requires approver or admin role to approve policy versions/i,
+    );
+    viewer4of6Approvals.unmount();
+
+    // 4. 5/6 complete -> Approver and Viewer both lack pipelines:manage and see Operator/Admin role note.
+    server.resetHandlers();
+    server.use(http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])));
+    window.history.replaceState(null, '', '/');
+
+    const approver5of6 = renderAppAs('morgan.approver', 'connections');
+    const strip5of6Approver = await screen.findByRole('region', { name: /next step/i });
+    expect(
+      within(strip5of6Approver).queryByRole('button', { name: /open pipelines/i }),
+    ).not.toBeInTheDocument();
+    expect(within(strip5of6Approver).getByRole('note')).toHaveTextContent(
+      /requires operator or admin role to create pipelines/i,
+    );
+    approver5of6.unmount();
+  });
+
+  it('waits for governanceReadiness.isReady before rendering downstream Next step prompts', async () => {
+    let resolveReadiness!: () => void;
+    const readinessPromise = new Promise<void>((resolve) => {
+      resolveReadiness = resolve;
+    });
+    const unapprovedPolicy = {
+      id: '00000000-0000-4000-8008-000000000099',
+      name: 'Pending Clinical De-ID',
+      description: 'Draft awaiting peer approval',
+      environment: 'lower-env' as const,
+      target_mode: 'lake' as const,
+      connection_id: '00000000-0000-4000-8002-000000000001',
+      sink_id: '00000000-0000-4000-8004-000000000001',
+      latest_version: 1,
+      latest_version_state: 'in_review' as const,
+      latest_approved_version: null,
+      created_by: '00000000-0000-4000-8001-000000000002',
+      created_at: '2026-12-05T09:00:00Z',
+    };
+
+    server.use(
+      http.get(`${API_BASE}/governance/readiness`, async () => {
+        await readinessPromise;
+        return HttpResponse.json({
+          has_connections: true,
+          has_snapshots: true,
+          has_approver: false,
+        });
+      }),
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json([unapprovedPolicy])),
+      http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])),
+    );
+
+    renderAppAs('casey.admin', 'connections');
+    await screen.findByText('clickhouse-lower-env');
+    // Readiness query is still pending -> Next step strip must not flash Open Approvals before has_approver resolves.
+    expect(screen.queryByRole('region', { name: /next step/i })).not.toBeInTheDocument();
+
+    resolveReadiness();
+    const strip = await screen.findByRole('region', { name: /next step/i });
+    expect(
+      within(strip).getByRole('button', { name: /^open users & access$/i }),
+    ).toBeInTheDocument();
   });
 
   it('persists Next step dismissal per user in localStorage across reloads', async () => {

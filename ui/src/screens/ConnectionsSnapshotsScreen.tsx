@@ -133,7 +133,10 @@ export function ConnectionsSnapshotsScreen({
   const canReadCredentialKeys = canRegister || canReadKeys;
   const canManageKeys = hasPermission('keys:manage');
   const canReadCatalog = hasPermission('catalog:read');
+  const canReviewClassifications = hasPermission('classifications:review');
   const canAuthorPolicies = hasPermission('policies:author');
+  const canApprovePolicies = hasPermission('policies:approve');
+  const canManageUsers = hasPermission('users:manage');
   const canManagePipelines = hasPermission('pipelines:manage');
 
   const overviewQuery = useConnectionsOverview({ enabled: canReadCatalog });
@@ -374,27 +377,45 @@ export function ConnectionsSnapshotsScreen({
   });
   const handleSelectStage = resolveStageSelectHandler(onSelectScreen, onNavigate);
 
-  const isGovernanceComplete =
-    governanceReadiness.completedCount === governanceReadiness.totalCount;
-
   const nextStep = useMemo(
     () =>
       computeNextSetupStep({
         hasConnections,
         hasSinks,
         hasSnapshots,
-        isGovernanceComplete,
+        completedStages: governanceReadiness.completedStages,
+        hasApprover: governanceReadiness.hasApprover,
         canManageConnections: canRegister,
+        canReviewClassifications,
+        canAuthorPolicies,
+        canApprovePolicies,
+        canManageUsers,
+        canManagePipelines,
       }),
-    [canRegister, hasConnections, hasSinks, hasSnapshots, isGovernanceComplete],
+    [
+      canApprovePolicies,
+      canAuthorPolicies,
+      canManagePipelines,
+      canManageUsers,
+      canRegister,
+      canReviewClassifications,
+      governanceReadiness.completedStages,
+      governanceReadiness.hasApprover,
+      hasConnections,
+      hasSinks,
+      hasSnapshots,
+    ],
   );
+
+  const needsGovernanceReadiness = hasConnections && hasSinks && hasSnapshots;
 
   const onboardingQueriesLoading =
     overviewQuery.isLoading ||
     sinksQuery.isLoading ||
     policiesQuery.isLoading ||
     pipelinesQuery.isLoading ||
-    !snapshotsSettled;
+    !snapshotsSettled ||
+    (needsGovernanceReadiness && !governanceReadiness.isReady);
 
   const showOnboarding =
     !dismissedOnboarding &&
@@ -403,6 +424,7 @@ export function ConnectionsSnapshotsScreen({
     policiesQuery.isSuccess &&
     pipelinesQuery.isSuccess &&
     snapshotsSettled &&
+    (!needsGovernanceReadiness || governanceReadiness.isReady) &&
     !nextStep.isSetupComplete;
 
   const showPersistentSampleBar =
@@ -889,6 +911,21 @@ export function ConnectionsSnapshotsScreen({
     }
   };
 
+  const openScreen = (screen: ScreenId) => {
+    if (onNavigate) {
+      onNavigate({ screen, params: {} });
+    } else {
+      onSelectScreen?.(screen);
+    }
+  };
+
+  const isNavigationSetupAction = (kind: NextSetupAction['kind']): boolean =>
+    kind === 'open-classifications' ||
+    kind === 'open-policy-editor' ||
+    kind === 'open-users' ||
+    kind === 'open-approvals' ||
+    kind === 'open-pipelines';
+
   const handleNextSetupAction = (action: NextSetupAction) => {
     switch (action.kind) {
       case 'add-source':
@@ -900,8 +937,24 @@ export function ConnectionsSnapshotsScreen({
       case 'jump-to-snapshots':
         handleJumpToSnapshotDiscovery();
         break;
-      case 'open-catalog':
-        openCatalog();
+      case 'open-classifications':
+        if (firstDiscoveredSnapshot) {
+          handleReviewSnapshotClassifications(firstDiscoveredSnapshot);
+        } else {
+          openScreen('classifications');
+        }
+        break;
+      case 'open-policy-editor':
+        openScreen('policies');
+        break;
+      case 'open-users':
+        openScreen('users');
+        break;
+      case 'open-approvals':
+        openScreen('approvals');
+        break;
+      case 'open-pipelines':
+        openScreen('pipelines');
         break;
     }
   };
@@ -983,7 +1036,7 @@ export function ConnectionsSnapshotsScreen({
           </div>
           <div className="flex flex-wrap items-center gap-2 shrink-0">
             {nextStep.action &&
-              (nextStep.action.kind !== 'open-catalog' ||
+              (!isNavigationSetupAction(nextStep.action.kind) ||
                 Boolean(onNavigate || onSelectScreen)) && (
                 <ActionButton
                   tone="primary"
