@@ -831,7 +831,7 @@ function ImportPipelineModalBody({
   );
 }
 
-export interface ImportPipelineModalProps {
+interface ImportPipelineModalProps {
   open: boolean;
   pipelines: readonly Pipeline[];
   workspaceTags: readonly PipelineTag[];
