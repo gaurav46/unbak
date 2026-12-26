@@ -2658,7 +2658,9 @@ fn sync_pipelines_for_tag(guard: &mut StoreInner, tag_id: Uuid) {
 
 struct StoreInner {
     roles: BTreeMap<Uuid, StoredRole>,
+    role_ids_by_name: HashMap<String, Uuid>,
     users: BTreeMap<Uuid, StoredUser>,
+    users_by_role: HashMap<String, HashSet<Uuid>>,
     user_invitations: BTreeMap<Uuid, StoredUserInvitation>,
     password_resets: BTreeMap<Uuid, StoredPasswordReset>,
     tokens_by_hash: HashMap<TokenHashKey, StoredToken>,
@@ -2969,13 +2971,16 @@ impl StoreInner {
     fn new() -> Self {
         let now = Timestamp::now();
         let mut roles = BTreeMap::new();
+        let mut role_ids_by_name = HashMap::new();
         for role in Role::ALL {
             let id = role.built_in_id();
+            let name = role.as_str().to_owned();
+            role_ids_by_name.insert(name.clone(), id);
             roles.insert(
                 id,
                 StoredRole {
                     id,
-                    name: role.as_str().to_owned(),
+                    name,
                     display_name: role.display_name().to_owned(),
                     description: role.description().to_owned(),
                     built_in: true,
@@ -3003,7 +3008,9 @@ impl StoreInner {
 
         Self {
             roles,
+            role_ids_by_name,
             users: BTreeMap::new(),
+            users_by_role: HashMap::new(),
             user_invitations: BTreeMap::new(),
             password_resets: BTreeMap::new(),
             tokens_by_hash: HashMap::new(),
@@ -3191,6 +3198,60 @@ impl StoreInner {
         Ok((stored.roles.clone(), perms))
     }
 
+    fn index_user_roles(&mut self, user_id: Uuid, role_names: &[String]) {
+        for role_name in role_names {
+            self.users_by_role
+                .entry(role_name.clone())
+                .or_default()
+                .insert(user_id);
+        }
+    }
+
+    fn unindex_user_roles(&mut self, user_id: Uuid, role_names: &[String]) {
+        for role_name in role_names {
+            if let Some(users) = self.users_by_role.get_mut(role_name) {
+                users.remove(&user_id);
+                if users.is_empty() {
+                    self.users_by_role.remove(role_name);
+                }
+            }
+        }
+    }
+
+    fn insert_user(&mut self, user: StoredUser) {
+        self.index_user_roles(user.id, &user.roles);
+        self.users.insert(user.id, user);
+    }
+
+    fn remove_user(&mut self, user_id: Uuid) -> Option<StoredUser> {
+        let removed = self.users.remove(&user_id)?;
+        self.unindex_user_roles(user_id, &removed.roles);
+        Some(removed)
+    }
+
+    fn reindex_user_roles(&mut self, user_id: Uuid, old_roles: &[String]) {
+        self.unindex_user_roles(user_id, old_roles);
+        if let Some(user) = self.users.get(&user_id) {
+            for role_name in &user.roles {
+                self.users_by_role
+                    .entry(role_name.clone())
+                    .or_default()
+                    .insert(user_id);
+            }
+        }
+    }
+
+    fn insert_role(&mut self, role: StoredRole) {
+        self.role_ids_by_name.insert(role.name.clone(), role.id);
+        self.roles.insert(role.id, role);
+    }
+
+    fn remove_role(&mut self, role_id: Uuid) -> Option<StoredRole> {
+        let removed = self.roles.remove(&role_id)?;
+        self.role_ids_by_name.remove(&removed.name);
+        Some(removed)
+    }
+
     fn effective_permissions_for(
         &self,
         role_names: &[String],
@@ -3199,7 +3260,11 @@ impl StoreInner {
     ) -> Vec<Permission> {
         let mut role_perms = Vec::new();
         for role_name in role_names {
-            if let Some(role) = self.roles.values().find(|r| r.name == *role_name) {
+            if let Some(role) = self
+                .role_ids_by_name
+                .get(role_name)
+                .and_then(|id| self.roles.get(id))
+            {
                 if let Some((target_id, replacement)) = override_role_perms
                     && role.id == target_id
                 {
@@ -3213,7 +3278,10 @@ impl StoreInner {
     }
 
     fn user_profile(&self, user: &StoredUser) -> UserProfile {
-        let now = Timestamp::now();
+        self.user_profile_at(user, Timestamp::now())
+    }
+
+    fn user_profile_at(&self, user: &StoredUser, now: Timestamp) -> UserProfile {
         let active_sessions = self.user_tokens.get(&user.id).map_or(0, |hashes| {
             u32::try_from(
                 hashes
@@ -3314,13 +3382,8 @@ impl StoreInner {
     }
 
     fn role_record(&self, role: &StoredRole) -> RoleRecord {
-        let user_count = u32::try_from(
-            self.users
-                .values()
-                .filter(|u| u.roles.iter().any(|rn| rn == &role.name))
-                .count(),
-        )
-        .unwrap_or(u32::MAX);
+        let user_count = u32::try_from(self.users_by_role.get(&role.name).map_or(0, HashSet::len))
+            .unwrap_or(u32::MAX);
 
         RoleRecord {
             id: role.id,
@@ -3344,7 +3407,7 @@ impl StoreInner {
         let mut deduped = Vec::new();
         let mut seen = BTreeSet::new();
         for name in role_names {
-            if !self.roles.values().any(|r| r.name == *name) {
+            if !self.role_ids_by_name.contains_key(name) {
                 return Err(ServerError::Validation(format!("unknown role `{name}`")));
             }
             if seen.insert(name.clone()) {
@@ -8626,7 +8689,7 @@ impl MetadataStore for InMemoryStore {
             password_hash: secret_string(user.password_hash),
         };
         let profile = guard.user_profile(&stored);
-        guard.users.insert(stored.id, stored);
+        guard.insert_user(stored);
         Ok(profile)
     }
 
@@ -19494,10 +19557,11 @@ impl MetadataStore for InMemoryStore {
 
     async fn list_users(&self) -> Result<Vec<UserProfile>> {
         let guard = self.read()?;
+        let now = Timestamp::now();
         let mut users: Vec<UserProfile> = guard
             .users
             .values()
-            .map(|u| guard.user_profile(u))
+            .map(|u| guard.user_profile_at(u, now))
             .collect();
         users.sort_by(|a, b| a.username.cmp(&b.username));
         Ok(users)
@@ -19581,7 +19645,7 @@ impl MetadataStore for InMemoryStore {
             };
             let profile = guard.user_profile(&stored);
             let high_risk = profile.permissions.iter().any(|p| p.is_high_risk());
-            guard.users.insert(stored.id, stored);
+            guard.insert_user(stored);
             let audit_event = AuditEvent {
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
@@ -20033,7 +20097,7 @@ impl MetadataStore for InMemoryStore {
                 };
                 let profile = guard.user_profile(&stored);
                 let high_risk = profile.permissions.iter().any(|p| p.is_high_risk());
-                guard.users.insert(user_id, stored);
+                guard.insert_user(stored);
 
                 if let Some(inv_mut) = guard.user_invitations.get_mut(&invitation_id) {
                     inv_mut.redeemed_at = Some(now);
@@ -20481,7 +20545,7 @@ impl MetadataStore for InMemoryStore {
                     None => None,
                 };
 
-                if let Some(u) = guard.users.get_mut(&user_id) {
+                let old_roles = if let Some(u) = guard.users.get_mut(&user_id) {
                     if let Some(dn) = req.display_name {
                         u.display_name = dn.trim().to_owned();
                     }
@@ -20489,8 +20553,18 @@ impl MetadataStore for InMemoryStore {
                         u.email = next_email;
                     }
                     u.active = next_active;
-                    u.roles = next_roles;
+                    let replaced_roles = if req.roles.is_some() {
+                        Some(std::mem::replace(&mut u.roles, next_roles))
+                    } else {
+                        None
+                    };
                     u.permission_overrides = next_overrides;
+                    replaced_roles
+                } else {
+                    None
+                };
+                if let Some(old_roles) = old_roles {
+                    guard.reindex_user_roles(user_id, &old_roles);
                 }
 
                 let revoked_sessions = if downgraded {
@@ -20803,7 +20877,7 @@ impl MetadataStore for InMemoryStore {
                 .revoked_sessions
                 .saturating_add(revoked_tokens.revoked_api_tokens);
             guard.remove_user_personal_tokens_locked(user_id);
-            guard.users.remove(&user_id);
+            guard.remove_user(user_id);
             let audit_event = AuditEvent {
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
@@ -20839,6 +20913,15 @@ impl MetadataStore for InMemoryStore {
         Ok(roles)
     }
 
+    async fn list_user_ids_for_role(&self, role_name: &str) -> Result<Vec<Uuid>> {
+        let guard = self.read()?;
+        Ok(guard
+            .users_by_role
+            .get(role_name)
+            .map(|ids| ids.iter().copied().collect())
+            .unwrap_or_default())
+    }
+
     async fn create_role(&self, actor: &AuthUser, req: CreateRoleRequest) -> Result<RoleRecord> {
         let slug = req.name.trim();
         validate_role_slug(slug)?;
@@ -20863,7 +20946,7 @@ impl MetadataStore for InMemoryStore {
                     &perms,
                     "privilege escalation blocked: cannot create a role with permissions you do not hold",
                 )?;
-                if guard.roles.values().any(|r| r.name == slug) {
+                if guard.role_ids_by_name.contains_key(slug) {
                     return Err(ServerError::Conflict(format!(
                         "role `{slug}` already exists"
                     )));
@@ -20882,7 +20965,7 @@ impl MetadataStore for InMemoryStore {
                     updated_at: now,
                 };
                 let record = guard.role_record(&stored);
-                guard.roles.insert(stored.id, stored);
+                guard.insert_role(stored);
                 let audit_event = AuditEvent {
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
@@ -20988,11 +21071,10 @@ impl MetadataStore for InMemoryStore {
 
                     if shrunk {
                         let affected_users: Vec<Uuid> = guard
-                            .users
-                            .values()
-                            .filter(|u| u.roles.iter().any(|r| r == &role_name))
-                            .map(|u| u.id)
-                            .collect();
+                            .users_by_role
+                            .get(&role_name)
+                            .map(|ids| ids.iter().copied().collect())
+                            .unwrap_or_default();
                         for uid in affected_users {
                             let revoked = guard.revoke_user_tokens_locked(uid, true);
                             revoked_sessions_total = revoked_sessions_total.saturating_add(
@@ -21064,17 +21146,16 @@ impl MetadataStore for InMemoryStore {
                 }
 
                 let assigned_count = guard
-                    .users
-                    .values()
-                    .filter(|u| u.roles.iter().any(|r| r == &role_name))
-                    .count();
+                    .users_by_role
+                    .get(&role_name)
+                    .map_or(0, HashSet::len);
                 if assigned_count > 0 {
                     return Err(ServerError::Conflict(format!(
                         "role `{role_name}` is still assigned to {assigned_count} user(s); reassign them before deleting"
                     )));
                 }
 
-                guard.roles.remove(&role_id);
+                guard.remove_role(role_id);
                 let audit_event = AuditEvent {
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
@@ -47312,5 +47393,355 @@ mod tests {
         }
         assert_eq!(planned_keys, expected);
         assert_eq!(run.key_versions, expected);
+    }
+
+    #[tokio::test]
+    async fn rbac_secondary_indexes_stay_accurate_across_user_and_role_lifecycle() {
+        let store = InMemoryStore::new();
+        let admin = mk_fast_user(&store, "idx-admin", vec![Role::Admin]).await;
+
+        // 1. Create two custom roles and verify role_ids_by_name and zero user_count.
+        let role_a = store
+            .create_role(
+                &admin,
+                CreateRoleRequest {
+                    name: "idx_role_a".to_owned(),
+                    display_name: "Index Role A".to_owned(),
+                    description: "Custom role A".to_owned(),
+                    permissions: vec![Permission::CatalogRead],
+                },
+            )
+            .await
+            .expect("create role_a");
+        let role_b = store
+            .create_role(
+                &admin,
+                CreateRoleRequest {
+                    name: "idx_role_b".to_owned(),
+                    display_name: "Index Role B".to_owned(),
+                    description: "Custom role B".to_owned(),
+                    permissions: vec![Permission::ConnectionsManage],
+                },
+            )
+            .await
+            .expect("create role_b");
+
+        assert_eq!(role_a.user_count, 0);
+        assert_eq!(role_b.user_count, 0);
+        assert!(
+            store
+                .list_user_ids_for_role(&role_a.name)
+                .await
+                .expect("ids for role_a")
+                .is_empty()
+        );
+
+        // Duplicate role creation must fail via role_ids_by_name index.
+        assert!(
+            store
+                .create_role(
+                    &admin,
+                    CreateRoleRequest {
+                        name: role_a.name.clone(),
+                        display_name: "Dup".to_owned(),
+                        description: "Dup".to_owned(),
+                        permissions: vec![Permission::CatalogRead],
+                    },
+                )
+                .await
+                .is_err()
+        );
+
+        // 2. Create users via create_user (with duplicate built-in role) and create_user_admin.
+        let dup_viewer = store
+            .create_user(NewUser {
+                username: "idx-dup-viewer".to_owned(),
+                display_name: "Dup Viewer".to_owned(),
+                roles: vec![Role::Viewer, Role::Viewer],
+                password_hash: "$argon2id$synthetic-placeholder".to_owned(),
+            })
+            .await
+            .expect("create_user with duplicate role");
+
+        let u1 = store
+            .create_user_admin(
+                &admin,
+                "idx-user-1".to_owned(),
+                "Index User 1".to_owned(),
+                None,
+                "$argon2id$synthetic-placeholder".to_owned(),
+                vec![role_a.name.clone()],
+                vec![],
+                "direct",
+            )
+            .await
+            .expect("create u1");
+        let u2 = store
+            .create_user_admin(
+                &admin,
+                "idx-user-2".to_owned(),
+                "Index User 2".to_owned(),
+                None,
+                "$argon2id$synthetic-placeholder".to_owned(),
+                vec![role_a.name.clone(), role_b.name.clone()],
+                vec![],
+                "direct",
+            )
+            .await
+            .expect("create u2");
+
+        // Verify counts, permissions, and list_user_ids_for_role.
+        let roles = store.list_roles().await.expect("list_roles");
+        let count_for = |name: &str| {
+            roles
+                .iter()
+                .find(|r| r.name == name)
+                .expect("role present")
+                .user_count
+        };
+        assert_eq!(count_for("viewer"), 1);
+        assert_eq!(count_for(&role_a.name), 2);
+        assert_eq!(count_for(&role_b.name), 1);
+
+        let a_ids: HashSet<Uuid> = store
+            .list_user_ids_for_role(&role_a.name)
+            .await
+            .expect("ids for role_a")
+            .into_iter()
+            .collect();
+        assert_eq!(a_ids, HashSet::from([u1.id, u2.id]));
+
+        let viewer_ids: HashSet<Uuid> = store
+            .list_user_ids_for_role("viewer")
+            .await
+            .expect("ids for viewer")
+            .into_iter()
+            .collect();
+        assert_eq!(viewer_ids, HashSet::from([dup_viewer.id]));
+
+        // Effective permissions reflect assigned roles.
+        let listed_users = store.list_users().await.expect("list_users");
+        let u2_profile = listed_users
+            .iter()
+            .find(|u| u.id == u2.id)
+            .expect("u2 in list_users");
+        assert!(u2_profile.permissions.contains(&Permission::CatalogRead));
+        assert!(
+            u2_profile
+                .permissions
+                .contains(&Permission::ConnectionsManage)
+        );
+
+        // Deleting an assigned role must be rejected.
+        assert!(store.delete_role(&admin, role_a.id).await.is_err());
+
+        // 3. Reassign u1 from role_a -> role_b, and do a metadata-only update on u2.
+        let u1_updated = store
+            .update_user(
+                &admin,
+                u1.id,
+                UpdateUserRequest {
+                    display_name: None,
+                    email: None,
+                    active: None,
+                    roles: Some(vec![role_b.name.clone()]),
+                    permission_overrides: None,
+                },
+            )
+            .await
+            .expect("reassign u1");
+        assert_eq!(u1_updated.roles, vec![role_b.name.clone()]);
+        assert_eq!(u1_updated.permissions, vec![Permission::ConnectionsManage]);
+
+        store
+            .update_user(
+                &admin,
+                u2.id,
+                UpdateUserRequest {
+                    display_name: Some("Index User 2 Renamed".to_owned()),
+                    email: None,
+                    active: None,
+                    roles: None,
+                    permission_overrides: None,
+                },
+            )
+            .await
+            .expect("metadata-only update u2");
+
+        assert_eq!(
+            store
+                .list_user_ids_for_role(&role_a.name)
+                .await
+                .expect("ids for role_a after reassign"),
+            vec![u2.id]
+        );
+        let b_ids: HashSet<Uuid> = store
+            .list_user_ids_for_role(&role_b.name)
+            .await
+            .expect("ids for role_b after reassign")
+            .into_iter()
+            .collect();
+        assert_eq!(b_ids, HashSet::from([u1.id, u2.id]));
+
+        // 4. Delete u2 (last user on role_a) and verify empty HashSet is pruned from users_by_role.
+        store.delete_user(&admin, u2.id).await.expect("delete u2");
+        assert!(
+            store
+                .list_user_ids_for_role(&role_a.name)
+                .await
+                .expect("ids for role_a after delete")
+                .is_empty()
+        );
+        {
+            let guard = store.read().expect("read");
+            assert!(
+                !guard.users_by_role.contains_key(&role_a.name),
+                "empty role entry must be pruned from users_by_role"
+            );
+        }
+
+        // 5. Now delete role_a and verify role_ids_by_name is cleaned up.
+        store
+            .delete_role(&admin, role_a.id)
+            .await
+            .expect("delete unassigned role_a");
+        {
+            let guard = store.read().expect("read");
+            assert!(!guard.role_ids_by_name.contains_key(&role_a.name));
+            assert!(!guard.users_by_role.contains_key(&role_a.name));
+        }
+
+        // Reassigning a user to the deleted role must now fail validation.
+        assert!(
+            store
+                .update_user(
+                    &admin,
+                    u1.id,
+                    UpdateUserRequest {
+                        display_name: None,
+                        email: None,
+                        active: None,
+                        roles: Some(vec![role_a.name.clone()]),
+                        permission_overrides: None,
+                    },
+                )
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn rbac_scaling_500_users_200_roles_benchmark() {
+        use std::time::Instant;
+
+        let store = InMemoryStore::new();
+        let admin = mk_fast_user(&store, "rbac-bench-admin", vec![Role::Admin]).await;
+
+        let mut role_names = Vec::with_capacity(200);
+        for r in 0..200u32 {
+            let name = format!("custom_role_{r:03}");
+            store
+                .create_role(
+                    &admin,
+                    CreateRoleRequest {
+                        name: name.clone(),
+                        display_name: format!("Custom Role {r:03}"),
+                        description: format!("Benchmark role {r:03}"),
+                        permissions: vec![Permission::CatalogRead, Permission::ConnectionsManage],
+                    },
+                )
+                .await
+                .expect("create custom role");
+            role_names.push(name);
+        }
+
+        let mut expected_by_role: HashMap<String, HashSet<Uuid>> = HashMap::new();
+        for u in 0..500usize {
+            let assigned = vec![
+                role_names[u % 200].clone(),
+                role_names[(u + 1) % 200].clone(),
+                role_names[(u + 2) % 200].clone(),
+            ];
+            let created = store
+                .create_user_admin(
+                    &admin,
+                    format!("rbac-user-{u:04}"),
+                    format!("RBAC User {u:04}"),
+                    None,
+                    "$argon2id$synthetic-placeholder".to_owned(),
+                    assigned.clone(),
+                    vec![],
+                    "direct",
+                )
+                .await
+                .expect("create bench user");
+            for role_name in assigned {
+                expected_by_role
+                    .entry(role_name)
+                    .or_default()
+                    .insert(created.id);
+            }
+        }
+
+        const ITERS: u32 = 20;
+
+        let t_roles = Instant::now();
+        let mut last_roles = Vec::new();
+        for _ in 0..ITERS {
+            last_roles = store.list_roles().await.expect("list_roles");
+            assert_eq!(last_roles.len(), Role::ALL.len() + 200);
+        }
+        let roles_elapsed = t_roles.elapsed();
+
+        for role in &last_roles {
+            if let Some(expected_ids) = expected_by_role.get(&role.name) {
+                assert_eq!(
+                    usize::try_from(role.user_count).expect("user_count"),
+                    expected_ids.len()
+                );
+            }
+        }
+
+        let t_users = Instant::now();
+        let mut last_users = Vec::new();
+        for _ in 0..ITERS {
+            last_users = store.list_users().await.expect("list_users");
+            assert_eq!(last_users.len(), 501);
+        }
+        let users_elapsed = t_users.elapsed();
+
+        for user in &last_users {
+            if user.id != admin.id() {
+                assert!(user.permissions.contains(&Permission::CatalogRead));
+                assert!(user.permissions.contains(&Permission::ConnectionsManage));
+            }
+        }
+
+        let target_role = &role_names[42];
+        let expected_target = expected_by_role
+            .get(target_role)
+            .expect("target role populated");
+        let t_affected = Instant::now();
+        for _ in 0..ITERS {
+            let affected: HashSet<Uuid> = store
+                .list_user_ids_for_role(target_role)
+                .await
+                .expect("list_user_ids_for_role")
+                .into_iter()
+                .collect();
+            assert_eq!(&affected, expected_target);
+        }
+        let affected_elapsed = t_affected.elapsed();
+
+        eprintln!(
+            "RBAC_BENCH_INDEXED: iters={ITERS} list_roles={roles_elapsed:?} list_users={users_elapsed:?} affected_lookup={affected_elapsed:?}"
+        );
+
+        assert!(
+            roles_elapsed.as_secs() < 5
+                && users_elapsed.as_secs() < 5
+                && affected_elapsed.as_secs() < 5,
+            "indexed RBAC operations exceeded 5s regression guard: roles={roles_elapsed:?}, users={users_elapsed:?}, affected={affected_elapsed:?}"
+        );
     }
 }
