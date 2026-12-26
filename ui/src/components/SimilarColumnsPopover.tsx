@@ -10,6 +10,7 @@ import {
 import { createPortal } from 'react-dom';
 import type { SimilarColumnMember } from '../api/types';
 import type { RowSimilarityInfo } from '../lib/columnSimilarity';
+import { ScrollableRegion } from './ScrollableRegion';
 
 export interface SimilarColumnsPopoverProps {
   /** Pre-indexed similarity info for this row. */
@@ -74,6 +75,7 @@ export function SimilarColumnsPopover({
   const reasonId = useId();
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
+  const primaryActionRef = useRef<HTMLButtonElement | null>(null);
   const [isOpen, setIsOpen] = useState(false);
 
   const count = similarity.similarColumns.length;
@@ -165,17 +167,41 @@ export function SimilarColumnsPopover({
       close(false);
     };
 
+    const handleWindowScroll = (event: Event) => {
+      const target = event.target;
+      if (target instanceof Node && popoverRef.current?.contains(target)) {
+        return;
+      }
+      if (
+        scrollEl &&
+        target === scrollEl &&
+        scrollEl.scrollTop === initialScrollTop &&
+        scrollEl.scrollLeft === initialScrollLeft
+      ) {
+        return;
+      }
+      close(false);
+    };
+
     document.addEventListener('keydown', handleKeyDown);
     document.addEventListener('pointerdown', handlePointerDown);
     document.addEventListener('focusin', handleFocusIn);
     window.addEventListener('resize', handleResize, { passive: true });
+    window.addEventListener('scroll', handleWindowScroll, { capture: true, passive: true });
     scrollEl?.addEventListener('scroll', handleContainerScroll, { passive: true });
+
+    if (primaryActionRef.current) {
+      primaryActionRef.current.focus();
+    } else {
+      popoverRef.current?.focus();
+    }
 
     return () => {
       document.removeEventListener('keydown', handleKeyDown);
       document.removeEventListener('pointerdown', handlePointerDown);
       document.removeEventListener('focusin', handleFocusIn);
       window.removeEventListener('resize', handleResize);
+      window.removeEventListener('scroll', handleWindowScroll, true);
       scrollEl?.removeEventListener('scroll', handleContainerScroll);
     };
   }, [isOpen, close, scrollContainerRef]);
@@ -204,11 +230,12 @@ export function SimilarColumnsPopover({
             ref={popoverRef}
             id={popoverId}
             role="dialog"
+            tabIndex={-1}
             aria-labelledby={headingId}
             aria-describedby={reasonId}
             data-testid="similar-columns-popover"
             style={{ position: 'fixed', top: VIEWPORT_MARGIN, left: VIEWPORT_MARGIN }}
-            className="z-50 w-96 max-w-[calc(100vw-16px)] rounded-xl border border-slate-200 bg-white p-4 text-left shadow-lg space-y-3"
+            className="z-50 w-96 max-w-[calc(100vw-16px)] rounded-xl border border-slate-200 bg-white p-4 text-left shadow-lg space-y-3 focus-ring-visible"
           >
             <div className="space-y-0.5">
               <h4 id={headingId} className="text-sm font-semibold text-slate-900">
@@ -220,7 +247,11 @@ export function SimilarColumnsPopover({
               </p>
             </div>
 
-            <div className="max-h-56 overflow-y-auto divide-y divide-slate-100 rounded-lg border border-slate-200">
+            <ScrollableRegion
+              axis="y"
+              ariaLabelledBy={headingId}
+              className="max-h-56 divide-y divide-slate-100 rounded-lg border border-slate-200 focus-visible:outline-2 focus-visible:outline-sky-600"
+            >
               {similarity.similarColumns.map((member) => {
                 const actionBadge = formatMemberAction(member);
                 const fullName = `${member.table_ref}.${member.column_name}`;
@@ -257,11 +288,12 @@ export function SimilarColumnsPopover({
                   </div>
                 );
               })}
-            </div>
+            </ScrollableRegion>
 
             <div className="flex items-center gap-2 pt-0.5">
               {onFilterSimilarColumns && (
                 <button
+                  ref={primaryActionRef}
                   type="button"
                   onClick={() => {
                     close(false);
