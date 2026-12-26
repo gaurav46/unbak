@@ -3819,23 +3819,19 @@ function PolicyVersionEditor({
                   </label>
                 </div>
               </div>
-              {!dirty && cloneSavedSourceVersion !== null && !cloneSubmitting && (
-                <div
-                  role="status"
-                  data-testid="clone-saved-version-note"
-                  className="mt-3 flex items-start gap-2 rounded-lg border border-emerald-200 bg-emerald-50/80 px-3 py-2 text-xs text-emerald-900"
-                >
-                  <CircleCheck
-                    className="mt-0.5 h-4 w-4 shrink-0 text-emerald-700"
-                    aria-hidden="true"
-                  />
-                  <span>
-                    {cloneCopyRules
+              <LiveStatusRegion
+                message={
+                  !dirty && cloneSavedSourceVersion !== null && !cloneSubmitting
+                    ? cloneCopyRules
                       ? `Draft v${cloneSavedSourceVersion} was saved on "${policy.name}" and will be copied when you retry.`
-                      : `Draft v${cloneSavedSourceVersion} was saved on "${policy.name}". Creating the clone without copying rules will start it at v0.`}
-                  </span>
-                </div>
-              )}
+                      : `Draft v${cloneSavedSourceVersion} was saved on "${policy.name}". Creating the clone without copying rules will start it at v0.`
+                    : null
+                }
+                tone="success"
+                variant="compact"
+                bannerTestId="clone-saved-version-note"
+                className="mt-3 w-full"
+              />
               <FormErrorSummary error={cloneError} className="mt-3" />
               <div
                 className={`mt-3.5 flex flex-wrap items-center gap-3 border-t border-slate-200/80 pt-3 ${
