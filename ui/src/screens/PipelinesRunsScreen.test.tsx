@@ -2696,7 +2696,8 @@ describe('PipelinesRunsScreen', () => {
     expect(screen.getByRole('heading', { name: 'claims-to-iceberg-lake' })).toBeInTheDocument();
 
     await user.clear(searchInput);
-    const statusSelect = screen.getByLabelText(/filter pipelines by schedule status/i);
+    await user.click(screen.getByTestId('pipeline-filters-trigger'));
+    const statusSelect = await screen.findByLabelText(/filter pipelines by schedule status/i);
     await user.selectOptions(statusSelect, 'manual');
 
     await waitFor(() => {
@@ -2748,8 +2749,9 @@ describe('PipelinesRunsScreen', () => {
     ).toBeInTheDocument();
 
     // Filtering by paused shows the newly cloned pipeline.
+    await user.click(screen.getByTestId('pipeline-filters-trigger'));
     await user.selectOptions(
-      screen.getByLabelText(/filter pipelines by schedule status/i),
+      await screen.findByLabelText(/filter pipelines by schedule status/i),
       'paused',
     );
     await waitFor(() => {
@@ -2849,8 +2851,9 @@ describe('PipelinesRunsScreen', () => {
     expect(within(toolbar).getByText(/scoped to visible pipelines/i)).toBeInTheDocument();
 
     // Filtering to active schedules hides the manual-only clinical pipeline and prunes it once settled.
+    await user.click(within(main).getByTestId('pipeline-filters-trigger'));
     await user.selectOptions(
-      within(main).getByLabelText(/filter pipelines by schedule status/i),
+      await within(main).findByLabelText(/filter pipelines by schedule status/i),
       'active',
     );
     await waitFor(() => {

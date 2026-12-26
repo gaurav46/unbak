@@ -41,15 +41,12 @@ describe('sign-in', () => {
 
     const userPanel = await screen.findByRole('region', { name: /signed-in user/i });
     expect(within(userPanel).getByText('alex.steward')).toBeInTheDocument();
-    expect(within(userPanel).getByText('Data Steward')).toBeInTheDocument();
     expect(await findConnection('clinical-backups-s3')).toBeInTheDocument();
 
     await user.click(within(userPanel).getByRole('button', { name: /account menu$/i }));
-    await user.click(
-      within(screen.getByRole('menu', { name: /^account menu$/i })).getByRole('menuitem', {
-        name: /sign out/i,
-      }),
-    );
+    const accountMenu = screen.getByRole('menu', { name: /^account menu$/i });
+    expect(within(accountMenu).getByText('Data Steward')).toBeInTheDocument();
+    await user.click(within(accountMenu).getByRole('menuitem', { name: /sign out/i }));
     expect(await screen.findByRole('heading', { name: /sign in to unbak/i })).toBeInTheDocument();
     expect(document.title).toBe('Sign in - unbak');
     expect(screen.getByTestId('live-announcer')).toHaveTextContent(/signed out/i);

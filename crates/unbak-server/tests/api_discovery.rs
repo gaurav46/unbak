@@ -798,19 +798,21 @@ async fn connections_overview_endpoint_respects_default_and_explicit_limits() {
     let store = Arc::new(InMemoryStore::new());
     let app = build_router(AppState::new(store.clone()));
 
+    let operator_password = format!("pw-{}", Uuid::new_v4());
     let operator_tok = create_and_login(
         &app,
         &store,
         "operator.overview.limits",
-        "SyntheticPass!1234",
+        &operator_password,
         vec![Role::Operator],
     )
     .await;
+    let viewer_password = format!("pw-{}", Uuid::new_v4());
     let viewer_tok = create_and_login(
         &app,
         &store,
         "viewer.overview.limits",
-        "SyntheticPass!1234",
+        &viewer_password,
         vec![Role::Viewer],
     )
     .await;

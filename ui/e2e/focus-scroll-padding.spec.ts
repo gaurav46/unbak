@@ -166,6 +166,9 @@ test.describe('sticky header scroll-padding-top & WCAG 2.4.11/2.4.12 focus visib
       for (const screen of REVERSE_TAB_SCREENS) {
         await page.getByRole('link', { name: screen.navLabel }).click();
         await expect(page.getByRole('heading', { name: screen.heading, level: 1 })).toBeVisible();
+        if (screen.heading === 'Catalog Explorer') {
+          await expect(page.getByRole('heading', { name: 'dbo.Patients' })).toBeVisible();
+        }
         await page.waitForLoadState('networkidle');
 
         await verifyReverseTabFocusNotObscured(page, `${viewport.name} -> ${screen.heading}`);
