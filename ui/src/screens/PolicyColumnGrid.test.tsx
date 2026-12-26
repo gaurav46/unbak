@@ -249,14 +249,85 @@ describe('PolicyColumnGrid column comments and filter', () => {
     expect(summarySelect).toHaveAttribute('aria-invalid', 'true');
     const summaryRow = summarySelect.closest('[role="row"]') as HTMLElement;
     expect(summaryRow).toHaveAttribute('data-lower-env-forbidden', 'true');
-    expect(within(summaryRow).getByRole('alert')).toHaveTextContent(
-      /blocked in lower-env: resampling can leak real phi/i,
-    );
+    const summaryAlert = within(summaryRow).getByRole('alert');
+    expect(summaryAlert).toHaveTextContent(/blocked in lower-env: resampling can leak real phi/i);
+    expect(summarySelect).toHaveAttribute('aria-describedby', summaryAlert.id);
 
+    // Non-forbidden sensitive column links its action select to the blockedHint via aria-describedby.
+    const ssnRow = ssnSelect.closest('[role="row"]') as HTMLElement;
+    const ssnHint = within(ssnRow).getByText(
+      /blocked in lower-env: keep, generalize, cast, noise, categorical/i,
+    );
+    expect(ssnSelect).toHaveAttribute('aria-describedby', ssnHint.id);
+
+    // Activating quick-fix updates the action and moves focus to the action Select.
     await user.click(within(summaryRow).getByRole('button', { name: 'Use drop' }));
     expect(summarySelect).toHaveValue('drop');
+    expect(summarySelect).toHaveFocus();
     expect(summaryRow).not.toHaveAttribute('data-lower-env-forbidden');
     expect(within(summaryRow).queryByRole('alert')).toBeNull();
+  });
+
+  it('traps Tab and Shift+Tab inside ColumnCommentPopover and restores focus to trigger or #main-content', async () => {
+    const user = userEvent.setup();
+    render(
+      <main id="main-content" tabIndex={-1}>
+        <ColumnGridHarness
+          initialRules={[
+            {
+              column: 'mrn',
+              action: 'tokenize',
+              classification: 'phi.direct',
+              comment: 'Existing note',
+            },
+          ]}
+        />
+      </main>,
+    );
+
+    const editBtn = screen.getByRole('button', { name: /edit comment for dbo\.Patients\.mrn/i });
+    await user.click(editBtn);
+
+    const popover = screen.getByTestId('column-comment-popover');
+    const textarea = within(popover).getByRole('textbox', {
+      name: /comment for dbo\.Patients\.mrn/i,
+    });
+    const clearBtn = within(popover).getByRole('button', { name: 'Clear' });
+    const saveBtn = within(popover).getByRole('button', { name: 'Save' });
+
+    expect(textarea).toHaveFocus();
+    await user.tab();
+    expect(clearBtn).toHaveFocus();
+    await user.tab();
+    expect(saveBtn).toHaveFocus();
+    // Wrapping forward from last element returns to textarea rather than document.body.
+    await user.tab();
+    expect(textarea).toHaveFocus();
+    // Wrapping backward from first element moves to Save button rather than document.body.
+    await user.tab({ shift: true });
+    expect(saveBtn).toHaveFocus();
+
+    // Closing via Escape restores focus to trigger button when connected.
+    await user.keyboard('{Escape}');
+    expect(screen.queryByTestId('column-comment-popover')).toBeNull();
+    expect(editBtn).toHaveFocus();
+
+    // Closing via Save restores focus to trigger button when connected.
+    await user.click(editBtn);
+    await user.click(
+      within(screen.getByTestId('column-comment-popover')).getByRole('button', { name: 'Save' }),
+    );
+    expect(screen.queryByTestId('column-comment-popover')).toBeNull();
+    expect(editBtn).toHaveFocus();
+
+    // Enable "Has comment" filter, then Clear comment -> row unmounts and focus falls back to #main-content.
+    await user.click(screen.getByRole('checkbox', { name: /has comment/i }));
+    await user.click(screen.getByRole('button', { name: /edit comment for dbo\.Patients\.mrn/i }));
+    await user.click(
+      within(screen.getByTestId('column-comment-popover')).getByRole('button', { name: 'Clear' }),
+    );
+    expect(screen.queryByTestId('column-comment-popover')).toBeNull();
+    expect(document.getElementById('main-content')).toHaveFocus();
   });
 
   it('keeps all actions enabled in prod-analytics', () => {
