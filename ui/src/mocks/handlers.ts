@@ -7591,7 +7591,7 @@ export const handlers: HttpHandler[] = [
       throw validation('include_occurrences must be a boolean');
     }
     const includeOccurrences = rawIncludeOccurrences !== 'false';
-    const filterPresetId = url.searchParams.get('preset_id')?.trim() || null;
+    const filterPresetId = parseMockOptionalUuid(url.searchParams.get('preset_id'), 'preset_id');
 
     const normalizeKey = (value: string | null | undefined) => value?.trim() || null;
     const paramsEqual = (
