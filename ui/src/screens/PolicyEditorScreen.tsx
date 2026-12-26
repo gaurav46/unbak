@@ -171,6 +171,7 @@ import {
   clearPolicyDraft,
   loadPolicyDraft,
   savePolicyDraft,
+  transferPolicyDraft,
   type PolicyDraftState,
 } from '../lib/policyDraftStorage';
 import {
@@ -1625,10 +1626,17 @@ function PolicyVersionEditor({
   const [cloneEnvironment, setCloneEnvironment] = useState<PolicyEnvironment>(policy.environment);
   const [cloneSinkId, setCloneSinkId] = useState(policy.sink_id);
   const [cloneCopyRules, setCloneCopyRules] = useState(policy.latest_version > 0);
+  const [cloneDraftMode, setCloneDraftMode] = useState<'carry' | 'save_first' | 'clone_saved'>(
+    'carry',
+  );
+  const [cloneSubmitting, setCloneSubmitting] = useState(false);
   const [cloneNameError, setCloneNameError] = useState<string | null>(null);
   const [cloneError, setCloneError] = useState<string | null>(null);
 
   const [archiveError, setArchiveError] = useState<string | null>(null);
+  const [archiveModePending, setArchiveModePending] = useState<'clean' | 'discard' | 'save' | null>(
+    null,
+  );
 
   // Columns come from the newest snapshot of the policy's source connection.
   const snapshotsQuery = useSnapshots(policy.connection_id);
@@ -1661,8 +1669,15 @@ function PolicyVersionEditor({
   }, [unresolvedDriftByTable]);
 
   const [editState, setEditState] = useState<PolicyDraftState | null>(() =>
-    loadPolicyDraft(user.id, policy.id),
+    policy.archived_at ? null : loadPolicyDraft(user.id, policy.id),
   );
+  const [prevArchived, setPrevArchived] = useState(isArchived);
+  if (prevArchived !== isArchived) {
+    setPrevArchived(isArchived);
+    if (isArchived) {
+      setEditState(null);
+    }
+  }
   const lastPersistedDraftRef = useRef<PolicyDraftState | null>(editState);
   const pendingDraftSaveRef = useRef<{ userId: string; state: PolicyDraftState } | null>(null);
   const draftSaveTimerRef = useRef<number | null>(null);
@@ -1746,7 +1761,7 @@ function PolicyVersionEditor({
   );
   const transformPresets = useMemo(() => presetsQuery.data ?? [], [presetsQuery.data]);
 
-  const dirty = editState !== null && editState.policyId === policy.id;
+  const dirty = !isArchived && editState !== null && editState.policyId === policy.id;
   const draft: PolicyDefinition = useMemo(
     () => (dirty ? editState.draft : (latest?.definition ?? { tables: [] })),
     [dirty, editState, latest],
@@ -1792,10 +1807,19 @@ function PolicyVersionEditor({
 
   const baselineDiffPanelId = `policy-baseline-diff-${policy.id}`;
 
+  // Purge any stale or in-flight local draft in sessionStorage whenever a policy is archived
+  // (including reopening an archived policy via "Show archived" or concurrent archival).
+  useEffect(() => {
+    if (!isArchived) return;
+    cancelPendingDraftSave();
+    lastPersistedDraftRef.current = null;
+    clearPolicyDraft(user.id, policy.id);
+  }, [isArchived, user.id, policy.id, cancelPendingDraftSave]);
+
   // Persist active unsaved draft in sessionStorage scoped to (user.id, policy.id),
   // debounced so rapid edits batch instead of serializing synchronously on every keystroke.
   useEffect(() => {
-    if (!dirty || !editState) {
+    if (!dirty || !editState || isArchived) {
       cancelPendingDraftSave();
       return;
     }
@@ -1816,7 +1840,7 @@ function PolicyVersionEditor({
         savePolicyDraft(pending.userId, pending.state);
       }
     }, POLICY_DRAFT_SAVE_DEBOUNCE_MS);
-  }, [dirty, editState, user.id, cancelPendingDraftSave]);
+  }, [dirty, editState, isArchived, user.id, cancelPendingDraftSave]);
 
   // Flush any pending debounced draft write synchronously before tab unload, pagehide, or unmount.
   useEffect(() => {
@@ -1847,17 +1871,18 @@ function PolicyVersionEditor({
     return () => window.clearTimeout(timer);
   }, [pendingUndo]);
 
-  // Warn before closing or reloading the browser tab while edits are unsaved.
+  const editable = canAuthor && !isViewingHistory && !isArchived;
+
+  // Warn before closing or reloading the browser tab while edits are unsaved on an editable policy.
   useEffect(() => {
-    if (!dirty) return;
+    if (!editable || !dirty) return;
     const handleBeforeUnload = (event: BeforeUnloadEvent) => {
       event.preventDefault();
     };
     window.addEventListener('beforeunload', handleBeforeUnload);
     return () => window.removeEventListener('beforeunload', handleBeforeUnload);
-  }, [dirty]);
+  }, [editable, dirty]);
 
-  const editable = canAuthor && !isViewingHistory && !isArchived;
   const [atRiskOnly, setAtRiskOnly] = useState(false);
   const [recommendationsOpen, setRecommendationsOpen] = useState(false);
   const [recommendationsOpenKey, setRecommendationsOpenKey] = useState(0);
@@ -2642,28 +2667,34 @@ function PolicyVersionEditor({
     cancelPendingDraftSave,
   ]);
 
-  const saveVersionAsync = useCallback(async (): Promise<void> => {
-    const normalizedDraft = draft.subsetting
-      ? {
-          ...draft,
-          subsetting: {
-            ...draft.subsetting,
-            targets: draft.subsetting.targets.map((target) => ({
-              ...target,
-              root_predicate: target.root_predicate?.trim() || null,
-            })),
-          },
-        }
-      : draft;
-    const created = await createVersion.mutateAsync(normalizedDraft);
-    cancelPendingDraftSave();
-    lastPersistedDraftRef.current = null;
-    clearPolicyDraft(user.id, policy.id);
-    setEditState(null);
-    setPendingUndo(null);
-    setShowConflictDiff(false);
-    setMessage({ tone: 'ok', text: `Saved as draft v${created.version}.` });
-  }, [createVersion, draft, user.id, policy.id, setMessage, cancelPendingDraftSave]);
+  const saveVersionAsync = useCallback(
+    async (options?: { silent?: boolean }): Promise<PolicyVersion> => {
+      const normalizedDraft = draft.subsetting
+        ? {
+            ...draft,
+            subsetting: {
+              ...draft.subsetting,
+              targets: draft.subsetting.targets.map((target) => ({
+                ...target,
+                root_predicate: target.root_predicate?.trim() || null,
+              })),
+            },
+          }
+        : draft;
+      const created = await createVersion.mutateAsync(normalizedDraft);
+      cancelPendingDraftSave();
+      lastPersistedDraftRef.current = null;
+      clearPolicyDraft(user.id, policy.id);
+      setEditState(null);
+      setPendingUndo(null);
+      setShowConflictDiff(false);
+      if (!options?.silent) {
+        setMessage({ tone: 'ok', text: `Saved as draft v${created.version}.` });
+      }
+      return created;
+    },
+    [createVersion, draft, user.id, policy.id, setMessage, cancelPendingDraftSave],
+  );
 
   const saveVersion = () => {
     void saveVersionAsync().catch((err: unknown) => {
@@ -2680,7 +2711,7 @@ function PolicyVersionEditor({
 
   useEffect(() => {
     if (!onRegisterDirtyGuard) return;
-    if (!dirty) {
+    if (!editable || !dirty) {
       onRegisterDirtyGuard(null);
       return;
     }
@@ -2696,10 +2727,12 @@ function PolicyVersionEditor({
       saveLabel: `Save as v${nextVersion} & continue`,
       canSave: true,
       discard: () => discardDraftRef.current(),
-      save: () => saveVersionRef.current(),
+      save: async () => {
+        await saveVersionRef.current();
+      },
     });
     return () => onRegisterDirtyGuard(null);
-  }, [dirty, onRegisterDirtyGuard, policy.name, policy.latest_version]);
+  }, [editable, dirty, onRegisterDirtyGuard, policy.name, policy.latest_version]);
 
   const openPreSubmitDialog = () => {
     if (!latest) return;
@@ -2987,6 +3020,7 @@ function PolicyVersionEditor({
     setCloneEnvironment(policy.environment);
     setCloneSinkId(policy.sink_id);
     setCloneCopyRules(policy.latest_version > 0);
+    setCloneDraftMode('carry');
     setCloneNameError(null);
     setCloneError(null);
     setActivePanel((prev) => (prev === 'clone' ? 'none' : 'clone'));
@@ -3041,12 +3075,90 @@ function PolicyVersionEditor({
     }
     setCloneNameError(null);
     setCloneError(null);
+    setCloneSubmitting(true);
     try {
+      const trimmedName = cloneName.trim();
+      const trimmedDescription = cloneDescription.trim();
+      if (dirty && cloneDraftMode === 'carry') {
+        const cloned = await clonePolicy.mutateAsync({
+          sourcePolicyId: policy.id,
+          body: {
+            name: trimmedName,
+            description: trimmedDescription,
+            environment: cloneEnvironment,
+            sink_id: cloneSinkId || undefined,
+            copy_rules: false,
+          },
+        });
+        cancelPendingDraftSave();
+        lastPersistedDraftRef.current = null;
+        transferPolicyDraft(user.id, policy.id, cloned.id, cloned.name, draft);
+        setEditState(null);
+        setPendingUndo(null);
+        setShowConflictDiff(false);
+        onRegisterDirtyGuard?.(null);
+        setActivePanel('none');
+        onScreenMessage?.({
+          tone: 'ok',
+          text: `Cloned policy "${cloned.name}" with your unsaved edits ready as a local draft.`,
+        });
+        onSelectPolicy?.(cloned.id);
+        return;
+      }
+
+      if (dirty && cloneDraftMode === 'save_first') {
+        const saved = await saveVersionAsync({ silent: true });
+        onRegisterDirtyGuard?.(null);
+        const cloned = await clonePolicy.mutateAsync({
+          sourcePolicyId: policy.id,
+          body: {
+            name: trimmedName,
+            description: trimmedDescription,
+            environment: cloneEnvironment,
+            sink_id: cloneSinkId || undefined,
+            copy_rules: true,
+            source_version: saved.version,
+          },
+        });
+        setActivePanel('none');
+        onScreenMessage?.({
+          tone: 'ok',
+          text: `Saved v${saved.version} and cloned policy "${cloned.name}" with draft v1 rules.`,
+        });
+        onSelectPolicy?.(cloned.id);
+        return;
+      }
+
+      if (dirty && cloneDraftMode === 'clone_saved') {
+        const cloned = await clonePolicy.mutateAsync({
+          sourcePolicyId: policy.id,
+          body: {
+            name: trimmedName,
+            description: trimmedDescription,
+            environment: cloneEnvironment,
+            sink_id: cloneSinkId || undefined,
+            copy_rules: policy.latest_version > 0,
+          },
+        });
+        setActivePanel('none');
+        onScreenMessage?.({
+          tone: 'ok',
+          text: `Cloned policy "${cloned.name}"${cloned.latest_version > 0 ? ' with draft v1 rules' : ''}. Your unsaved edits remain on "${policy.name}".`,
+          action: onSelectPolicy
+            ? {
+                label: `Open ${cloned.name}`,
+                onClick: () => onSelectPolicy(cloned.id),
+              }
+            : undefined,
+        });
+        return;
+      }
+
       const cloned = await clonePolicy.mutateAsync({
         sourcePolicyId: policy.id,
         body: {
-          name: cloneName.trim(),
-          description: cloneDescription.trim(),
+          name: trimmedName,
+          description: trimmedDescription,
           environment: cloneEnvironment,
           sink_id: cloneSinkId || undefined,
           copy_rules: policy.latest_version > 0 ? cloneCopyRules : false,
@@ -3060,17 +3172,48 @@ function PolicyVersionEditor({
       onSelectPolicy?.(cloned.id);
     } catch (err) {
       setCloneError(errorMessage(err));
+    } finally {
+      setCloneSubmitting(false);
     }
   };
 
-  const handleConfirmArchive = async () => {
+  const handleConfirmArchive = async (mode: 'clean' | 'discard' | 'save' = 'clean') => {
     setArchiveError(null);
+    setArchiveModePending(mode);
+    const draftSnapshot = mode !== 'save' && dirty && editState ? structuredClone(editState) : null;
     try {
+      let savedVersionNumber: number | null = null;
+      if (mode === 'save' && dirty) {
+        const saved = await saveVersionAsync({ silent: true });
+        savedVersionNumber = saved.version;
+        onRegisterDirtyGuard?.(null);
+      } else {
+        cancelPendingDraftSave();
+        lastPersistedDraftRef.current = null;
+        clearPolicyDraft(user.id, policy.id);
+        setEditState(null);
+        setPendingUndo(null);
+        setShowConflictDiff(false);
+        onRegisterDirtyGuard?.(null);
+      }
       const archived = await archivePolicy.mutateAsync(policy.id);
       setActivePanel('none');
-      onScreenMessage?.({ tone: 'ok', text: `Archived policy "${archived.name}".` });
+      onScreenMessage?.({
+        tone: 'ok',
+        text:
+          savedVersionNumber !== null
+            ? `Saved v${savedVersionNumber} and archived policy "${archived.name}".`
+            : `Archived policy "${archived.name}".`,
+      });
     } catch (err) {
+      if (draftSnapshot) {
+        lastPersistedDraftRef.current = draftSnapshot;
+        savePolicyDraft(user.id, draftSnapshot);
+        setEditState(draftSnapshot);
+      }
       setArchiveError(errorMessage(err));
+    } finally {
+      setArchiveModePending(null);
     }
   };
 
@@ -3103,7 +3246,7 @@ function PolicyVersionEditor({
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2 text-xs">
-            {dirty && (
+            {editable && dirty && (
               <span
                 data-testid="unsaved-changes-badge"
                 className="inline-flex items-center gap-1 rounded-full border border-amber-600 bg-amber-50 px-2.5 py-0.5 text-xs font-semibold text-amber-900"
@@ -3281,7 +3424,7 @@ function PolicyVersionEditor({
                   </ActionButton>
                   {dirty && (
                     <OutlinedButton
-                      disabled={!editable || createVersion.isPending}
+                      disabled={!canAuthor || createVersion.isPending}
                       onClick={discardDraft}
                       className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold"
                     >
@@ -3517,6 +3660,92 @@ function PolicyVersionEditor({
               <h3 className="mb-3 text-xs font-semibold text-slate-800">
                 Clone policy from {policy.name}
               </h3>
+              {dirty && (
+                <fieldset
+                  data-testid="clone-draft-disposition"
+                  className="mb-3.5 rounded-lg border border-amber-300 bg-amber-50/80 p-3.5"
+                >
+                  <legend className="sr-only">How to handle unsaved draft edits</legend>
+                  <div className="mb-2.5 flex items-start gap-2 text-xs font-semibold text-amber-950">
+                    <AlertTriangle
+                      className="mt-0.5 h-4 w-4 shrink-0 text-amber-700"
+                      aria-hidden="true"
+                    />
+                    <span>You have unsaved draft edits</span>
+                  </div>
+                  <div className="space-y-2 pl-6">
+                    <div className="flex items-start gap-2.5">
+                      <input
+                        id={`clone-draft-mode-carry-${policy.id}`}
+                        type="radio"
+                        name="clone-draft-mode"
+                        value="carry"
+                        checked={cloneDraftMode === 'carry'}
+                        onChange={() => setCloneDraftMode('carry')}
+                        className="mt-0.5 h-3.5 w-3.5 border-amber-400 text-indigo-600 focus:ring-indigo-500"
+                      />
+                      <label
+                        htmlFor={`clone-draft-mode-carry-${policy.id}`}
+                        className="cursor-pointer text-xs"
+                      >
+                        <span className="block font-medium text-slate-900">
+                          Carry unsaved edits to clone as draft
+                        </span>
+                        <span className="block text-[11px] text-amber-900/90">
+                          Creates the new policy with your local edits ready to review and save.
+                        </span>
+                      </label>
+                    </div>
+                    <div className="flex items-start gap-2.5">
+                      <input
+                        id={`clone-draft-mode-save-${policy.id}`}
+                        type="radio"
+                        name="clone-draft-mode"
+                        value="save_first"
+                        checked={cloneDraftMode === 'save_first'}
+                        onChange={() => setCloneDraftMode('save_first')}
+                        className="mt-0.5 h-3.5 w-3.5 border-amber-400 text-indigo-600 focus:ring-indigo-500"
+                      />
+                      <label
+                        htmlFor={`clone-draft-mode-save-${policy.id}`}
+                        className="cursor-pointer text-xs"
+                      >
+                        <span className="block font-medium text-slate-900">
+                          Save as v{policy.latest_version + 1} first, then clone v
+                          {policy.latest_version + 1}
+                        </span>
+                        <span className="block text-[11px] text-amber-900/90">
+                          Saves draft v{policy.latest_version + 1} on this policy, then clones v
+                          {policy.latest_version + 1} into the new policy.
+                        </span>
+                      </label>
+                    </div>
+                    <div className="flex items-start gap-2.5">
+                      <input
+                        id={`clone-draft-mode-saved-${policy.id}`}
+                        type="radio"
+                        name="clone-draft-mode"
+                        value="clone_saved"
+                        checked={cloneDraftMode === 'clone_saved'}
+                        onChange={() => setCloneDraftMode('clone_saved')}
+                        className="mt-0.5 h-3.5 w-3.5 border-amber-400 text-indigo-600 focus:ring-indigo-500"
+                      />
+                      <label
+                        htmlFor={`clone-draft-mode-saved-${policy.id}`}
+                        className="cursor-pointer text-xs"
+                      >
+                        <span className="block font-medium text-slate-900">
+                          Clone saved v{policy.latest_version} and keep edits here
+                        </span>
+                        <span className="block text-[11px] text-amber-900/90">
+                          Clones the last saved version and leaves your local edits untouched on
+                          this policy.
+                        </span>
+                      </label>
+                    </div>
+                  </div>
+                </fieldset>
+              )}
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
                 <div className="space-y-3">
                   <FormField
@@ -3576,24 +3805,30 @@ function PolicyVersionEditor({
                 </div>
               </div>
               <FormErrorSummary error={cloneError} className="mt-3" />
-              <div className="mt-3.5 flex flex-wrap items-center justify-between gap-3 border-t border-slate-200/80 pt-3">
-                {policy.latest_version > 0 ? (
-                  <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-slate-700">
-                    <Checkbox
-                      checked={cloneCopyRules}
-                      onChange={(e) => setCloneCopyRules(e.target.checked)}
-                    />
-                    <span>
-                      Copy v{policy.latest_version} allow-list and column rules as draft v1
+              <div
+                className={`mt-3.5 flex flex-wrap items-center gap-3 border-t border-slate-200/80 pt-3 ${
+                  dirty ? 'justify-end' : 'justify-between'
+                }`}
+              >
+                {!dirty &&
+                  (policy.latest_version > 0 ? (
+                    <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-slate-700">
+                      <Checkbox
+                        checked={cloneCopyRules}
+                        onChange={(e) => setCloneCopyRules(e.target.checked)}
+                      />
+                      <span>
+                        Copy v{policy.latest_version} allow-list and column rules as draft v1
+                      </span>
+                    </label>
+                  ) : (
+                    <span className="text-xs text-slate-500">
+                      Source policy has no versions yet; clone will start at v0.
                     </span>
-                  </label>
-                ) : (
-                  <span className="text-xs text-slate-500">
-                    Source policy has no versions yet; clone will start at v0.
-                  </span>
-                )}
+                  ))}
                 <div className="flex items-center gap-2">
                   <OutlinedButton
+                    disabled={cloneSubmitting || clonePolicy.isPending}
                     onClick={() => setActivePanel('none')}
                     className="rounded-full px-3.5 py-1.5 text-xs font-medium"
                   >
@@ -3601,8 +3836,8 @@ function PolicyVersionEditor({
                   </OutlinedButton>
                   <ActionButton
                     type="submit"
-                    pending={clonePolicy.isPending}
-                    pendingLabel="Cloning…"
+                    pending={cloneSubmitting || clonePolicy.isPending}
+                    pendingLabel={createVersion.isPending ? 'Saving & cloning…' : 'Cloning…'}
                     className="rounded-full px-4 py-1.5 text-xs font-medium"
                   >
                     Create Clone
@@ -3629,26 +3864,69 @@ function PolicyVersionEditor({
                   </p>
                 </div>
               </div>
+              {dirty && (
+                <div
+                  data-testid="archive-dirty-warning"
+                  className="flex items-start gap-2 rounded-lg border border-amber-400/80 bg-amber-100/70 px-3 py-2 text-xs text-amber-950"
+                >
+                  <AlertTriangle
+                    className="mt-0.5 h-4 w-4 shrink-0 text-amber-800"
+                    aria-hidden="true"
+                  />
+                  <div>
+                    <p className="font-semibold">You have unsaved draft edits</p>
+                    <p className="mt-0.5 text-amber-900">
+                      Save your local edits as draft v{policy.latest_version + 1} before archiving,
+                      or discard them to archive with the last saved rules.
+                    </p>
+                  </div>
+                </div>
+              )}
               {archiveError && (
                 <p role="alert" className="text-xs font-medium text-rose-700">
                   {archiveError}
                 </p>
               )}
-              <div className="flex items-center justify-end gap-2">
+              <div className="flex flex-wrap items-center justify-end gap-2">
                 <OutlinedButton
+                  disabled={archiveModePending !== null}
                   onClick={() => setActivePanel('none')}
                   className="rounded-full px-3.5 py-1.5 text-xs font-medium"
                 >
                   Cancel
                 </OutlinedButton>
-                <ActionButton
-                  pending={archivePolicy.isPending}
-                  pendingLabel="Archiving…"
-                  onClick={() => void handleConfirmArchive()}
-                  className="rounded-full px-4 py-1.5 text-xs font-medium"
-                >
-                  Confirm Archive
-                </ActionButton>
+                {dirty ? (
+                  <>
+                    <ActionButton
+                      tone="outlined"
+                      disabled={archiveModePending !== null && archiveModePending !== 'discard'}
+                      pending={archiveModePending === 'discard'}
+                      pendingLabel="Archiving…"
+                      onClick={() => void handleConfirmArchive('discard')}
+                      className="rounded-full px-3.5 py-1.5 text-xs font-medium"
+                    >
+                      Discard draft &amp; archive
+                    </ActionButton>
+                    <ActionButton
+                      disabled={archiveModePending !== null && archiveModePending !== 'save'}
+                      pending={archiveModePending === 'save'}
+                      pendingLabel={createVersion.isPending ? 'Saving & archiving…' : 'Archiving…'}
+                      onClick={() => void handleConfirmArchive('save')}
+                      className="rounded-full px-4 py-1.5 text-xs font-medium"
+                    >
+                      Save as v{policy.latest_version + 1} &amp; archive
+                    </ActionButton>
+                  </>
+                ) : (
+                  <ActionButton
+                    pending={archiveModePending === 'clean' || archivePolicy.isPending}
+                    pendingLabel="Archiving…"
+                    onClick={() => void handleConfirmArchive('clean')}
+                    className="rounded-full px-4 py-1.5 text-xs font-medium"
+                  >
+                    Confirm Archive
+                  </ActionButton>
+                )}
               </div>
             </div>
           )}
