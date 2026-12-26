@@ -350,6 +350,17 @@ describe('FormControls', () => {
     const disabledBtn = screen.getByRole('button', { name: 'Refreshing…' });
     expect(disabledBtn).toBeDisabled();
     expect(disabledBtn).not.toHaveAttribute('aria-disabled');
+
+    // Caller-supplied aria-busy is preserved when pending is omitted/false.
+    rerender(
+      <ActionButton tone="outlined-primary" aria-busy={true} onClick={onClick}>
+        Refresh
+      </ActionButton>,
+    );
+
+    const callerBusyBtn = screen.getByRole('button', { name: 'Refresh' });
+    expect(callerBusyBtn).toBeEnabled();
+    expect(callerBusyBtn).toHaveAttribute('aria-busy', 'true');
   });
 
   it('blocks duplicate form submissions on pending type="submit" ActionButton while keeping focus', async () => {
@@ -525,6 +536,21 @@ describe('FormControls', () => {
     expect(disabledToggle).toBeDisabled();
     expect(disabledToggle).not.toHaveAttribute('aria-disabled');
     expect(disabledToggle).toHaveAttribute('aria-busy', 'true');
+
+    // Caller-supplied aria-busy is preserved when pending is omitted/false.
+    rerender(
+      <Switch
+        checked={false}
+        disabled
+        aria-busy={true}
+        aria-label="Enable Slack channel"
+        onClick={onClick}
+      />,
+    );
+
+    const callerBusyToggle = screen.getByRole('switch', { name: 'Enable Slack channel' });
+    expect(callerBusyToggle).toBeDisabled();
+    expect(callerBusyToggle).toHaveAttribute('aria-busy', 'true');
   });
 
   it('sets aria-invalid and rose error border classes on TextInput, Select, and TextArea when invalid', () => {
