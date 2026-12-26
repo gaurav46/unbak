@@ -47,6 +47,7 @@ import {
   usePolicyVersion,
   usePolicyVersionSummaries,
   useProbeJob,
+  usePropagateTransformPreset,
   useRetryFailedPartitions,
   useReviewClassifications,
   useRotateKey,
@@ -1577,6 +1578,323 @@ describe('scoped policy mutation invalidations', () => {
         qc.getQueryState(['policies', otherPolicyId, 'subset-estimate', 'hash-1'])?.isInvalidated,
       ).toBe(false);
     }
+  });
+
+  it('usePropagateTransformPreset invalidates only transform presets, exact policy lists, queue, and modified draft queries', async () => {
+    const presetId = '00000000-0000-4000-8011-000000000101';
+    const createdPolicyId = '00000000-0000-4000-8008-000000000921';
+    const updatedPolicyId = '00000000-0000-4000-8008-000000000922';
+    const skippedPolicyId = '00000000-0000-4000-8008-000000000923';
+    const untouchedPolicyIds = [
+      '00000000-0000-4000-8008-000000000924',
+      '00000000-0000-4000-8008-000000000925',
+    ];
+    const allPolicyIds = [createdPolicyId, updatedPolicyId, skippedPolicyId, ...untouchedPolicyIds];
+    const versionsPerPolicy = 4;
+
+    server.use(
+      http.post(`${API_BASE}/transform-presets/${presetId}/propagate`, () =>
+        HttpResponse.json({
+          preset_id: presetId,
+          preset_name: 'email-mask',
+          include_overrides: false,
+          drafts_created: 1,
+          drafts_updated: 1,
+          total_columns_updated: 3,
+          policies: [
+            {
+              policy_id: createdPolicyId,
+              policy_name: 'created-policy',
+              outcome: 'created_draft',
+              version: 4,
+              version_id: '00000000-0000-4000-8009-000000000921',
+              updated_columns: 2,
+            },
+            {
+              policy_id: updatedPolicyId,
+              policy_name: 'updated-policy',
+              outcome: 'updated_draft',
+              version: 3,
+              version_id: '00000000-0000-4000-8009-000000000922',
+              updated_columns: 1,
+            },
+            {
+              policy_id: skippedPolicyId,
+              policy_name: 'skipped-policy',
+              outcome: 'skipped',
+              version: null,
+              version_id: null,
+              updated_columns: 0,
+            },
+          ],
+        }),
+      ),
+    );
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+
+    const queueKey = [
+      'approvals',
+      'queue',
+      { showAll: false, includePolicyIds: [], versionId: null },
+    ] as const;
+    const presetUsageKey = [
+      'transform-presets',
+      'usage',
+      { include_occurrences: true, preset_id: null },
+    ] as const;
+
+    qc.setQueryData(['transform-presets'], []);
+    qc.setQueryData(presetUsageKey, { presets: [] });
+    qc.setQueryData(['policies'], []);
+    qc.setQueryData(['policies', 'include-archived'], []);
+    qc.setQueryData(queueKey, []);
+
+    for (const policyId of allPolicyIds) {
+      qc.setQueryData(['policies', policyId, 'versions-list', 'all', 'summary'], []);
+      for (let v = 1; v <= versionsPerPolicy; v += 1) {
+        qc.setQueryData(['policies', policyId, 'versions', v], { export_version: String(v) });
+      }
+      qc.setQueryData(['policies', policyId, 'privacy-summary', 'hash-1'], { coverage: 100 });
+      qc.setQueryData(['policies', policyId, 'subset-estimate', 'hash-1'], { rows: 1000 });
+    }
+
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={qc}>{children}</QueryClientProvider>
+    );
+    const { result } = renderHook(() => usePropagateTransformPreset(), { wrapper });
+
+    await result.current.mutateAsync({
+      id: presetId,
+      body: {
+        policy_ids: [createdPolicyId, updatedPolicyId, skippedPolicyId],
+        include_overrides: false,
+      },
+    });
+
+    const invalidatedKeys = qc
+      .getQueryCache()
+      .getAll()
+      .filter((q) => q.state.isInvalidated)
+      .map((q) => q.queryKey);
+
+    expect(invalidatedKeys).toHaveLength(9);
+    expect(qc.getQueryState(['transform-presets'])?.isInvalidated).toBe(true);
+    expect(qc.getQueryState(presetUsageKey)?.isInvalidated).toBe(true);
+    expect(qc.getQueryState(['policies'])?.isInvalidated).toBe(true);
+    expect(qc.getQueryState(['policies', 'include-archived'])?.isInvalidated).toBe(true);
+    expect(qc.getQueryState(queueKey)?.isInvalidated).toBe(true);
+
+    // Modified policies invalidate their versions-list and exact draft version only.
+    expect(
+      qc.getQueryState(['policies', createdPolicyId, 'versions-list', 'all', 'summary'])
+        ?.isInvalidated,
+    ).toBe(true);
+    expect(qc.getQueryState(['policies', createdPolicyId, 'versions', 4])?.isInvalidated).toBe(
+      true,
+    );
+    expect(
+      qc.getQueryState(['policies', updatedPolicyId, 'versions-list', 'all', 'summary'])
+        ?.isInvalidated,
+    ).toBe(true);
+    expect(qc.getQueryState(['policies', updatedPolicyId, 'versions', 3])?.isInvalidated).toBe(
+      true,
+    );
+
+    // Older/other versions, privacy-summary, and subset-estimate on modified policies stay fresh.
+    for (const v of [1, 2, 3]) {
+      expect(qc.getQueryState(['policies', createdPolicyId, 'versions', v])?.isInvalidated).toBe(
+        false,
+      );
+    }
+    for (const v of [1, 2, 4]) {
+      expect(qc.getQueryState(['policies', updatedPolicyId, 'versions', v])?.isInvalidated).toBe(
+        false,
+      );
+    }
+    for (const modifiedId of [createdPolicyId, updatedPolicyId]) {
+      expect(
+        qc.getQueryState(['policies', modifiedId, 'privacy-summary', 'hash-1'])?.isInvalidated,
+      ).toBe(false);
+      expect(
+        qc.getQueryState(['policies', modifiedId, 'subset-estimate', 'hash-1'])?.isInvalidated,
+      ).toBe(false);
+    }
+
+    // Skipped and untouched policies stay completely fresh.
+    for (const untouchedId of [skippedPolicyId, ...untouchedPolicyIds]) {
+      expect(
+        qc.getQueryState(['policies', untouchedId, 'versions-list', 'all', 'summary'])
+          ?.isInvalidated,
+      ).toBe(false);
+      for (let v = 1; v <= versionsPerPolicy; v += 1) {
+        expect(qc.getQueryState(['policies', untouchedId, 'versions', v])?.isInvalidated).toBe(
+          false,
+        );
+      }
+      expect(
+        qc.getQueryState(['policies', untouchedId, 'privacy-summary', 'hash-1'])?.isInvalidated,
+      ).toBe(false);
+      expect(
+        qc.getQueryState(['policies', untouchedId, 'subset-estimate', 'hash-1'])?.isInvalidated,
+      ).toBe(false);
+    }
+  });
+
+  it('usePropagateTransformPreset skips policy and queue invalidation when all policies are skipped', async () => {
+    const presetId = '00000000-0000-4000-8011-000000000102';
+    const policyId = '00000000-0000-4000-8008-000000000931';
+
+    server.use(
+      http.post(`${API_BASE}/transform-presets/${presetId}/propagate`, () =>
+        HttpResponse.json({
+          preset_id: presetId,
+          preset_name: 'email-mask',
+          include_overrides: false,
+          drafts_created: 0,
+          drafts_updated: 0,
+          total_columns_updated: 0,
+          policies: [
+            {
+              policy_id: policyId,
+              policy_name: 'skipped-policy',
+              outcome: 'skipped',
+              version: null,
+              version_id: null,
+              updated_columns: 0,
+            },
+          ],
+        }),
+      ),
+    );
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    const queueKey = [
+      'approvals',
+      'queue',
+      { showAll: false, includePolicyIds: [], versionId: null },
+    ] as const;
+    const presetUsageKey = [
+      'transform-presets',
+      'usage',
+      { include_occurrences: true, preset_id: null },
+    ] as const;
+
+    qc.setQueryData(['transform-presets'], []);
+    qc.setQueryData(presetUsageKey, { presets: [] });
+    qc.setQueryData(['policies'], []);
+    qc.setQueryData(['policies', 'include-archived'], []);
+    qc.setQueryData(queueKey, []);
+    qc.setQueryData(['policies', policyId, 'versions-list', 'all', 'summary'], []);
+    qc.setQueryData(['policies', policyId, 'versions', 1], { export_version: '1' });
+
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={qc}>{children}</QueryClientProvider>
+    );
+    const { result } = renderHook(() => usePropagateTransformPreset(), { wrapper });
+
+    await result.current.mutateAsync({
+      id: presetId,
+      body: { policy_ids: [policyId], include_overrides: false },
+    });
+
+    const invalidatedKeys = qc
+      .getQueryCache()
+      .getAll()
+      .filter((q) => q.state.isInvalidated)
+      .map((q) => q.queryKey);
+
+    expect(invalidatedKeys).toHaveLength(2);
+    expect(qc.getQueryState(['transform-presets'])?.isInvalidated).toBe(true);
+    expect(qc.getQueryState(presetUsageKey)?.isInvalidated).toBe(true);
+    expect(qc.getQueryState(['policies'])?.isInvalidated).toBe(false);
+    expect(qc.getQueryState(['policies', 'include-archived'])?.isInvalidated).toBe(false);
+    expect(qc.getQueryState(queueKey)?.isInvalidated).toBe(false);
+    expect(
+      qc.getQueryState(['policies', policyId, 'versions-list', 'all', 'summary'])?.isInvalidated,
+    ).toBe(false);
+    expect(qc.getQueryState(['policies', policyId, 'versions', 1])?.isInvalidated).toBe(false);
+  });
+
+  it('usePropagateTransformPreset refreshes versions-list safely when modified policy version is null', async () => {
+    const presetId = '00000000-0000-4000-8011-000000000103';
+    const policyId = '00000000-0000-4000-8008-000000000941';
+
+    server.use(
+      http.post(`${API_BASE}/transform-presets/${presetId}/propagate`, () =>
+        HttpResponse.json({
+          preset_id: presetId,
+          preset_name: 'email-mask',
+          include_overrides: false,
+          drafts_created: 0,
+          drafts_updated: 1,
+          total_columns_updated: 1,
+          policies: [
+            {
+              policy_id: policyId,
+              policy_name: 'null-version-policy',
+              outcome: 'updated_draft',
+              version: null,
+              version_id: null,
+              updated_columns: 1,
+            },
+          ],
+        }),
+      ),
+    );
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    const queueKey = [
+      'approvals',
+      'queue',
+      { showAll: false, includePolicyIds: [], versionId: null },
+    ] as const;
+    const presetUsageKey = [
+      'transform-presets',
+      'usage',
+      { include_occurrences: true, preset_id: null },
+    ] as const;
+
+    qc.setQueryData(['transform-presets'], []);
+    qc.setQueryData(presetUsageKey, { presets: [] });
+    qc.setQueryData(['policies'], []);
+    qc.setQueryData(['policies', 'include-archived'], []);
+    qc.setQueryData(queueKey, []);
+    qc.setQueryData(['policies', policyId, 'versions-list', 'all', 'summary'], []);
+    qc.setQueryData(['policies', policyId, 'versions', 1], { export_version: '1' });
+
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={qc}>{children}</QueryClientProvider>
+    );
+    const { result } = renderHook(() => usePropagateTransformPreset(), { wrapper });
+
+    await result.current.mutateAsync({
+      id: presetId,
+      body: { policy_ids: [policyId], include_overrides: false },
+    });
+
+    const invalidatedKeys = qc
+      .getQueryCache()
+      .getAll()
+      .filter((q) => q.state.isInvalidated)
+      .map((q) => q.queryKey);
+
+    expect(invalidatedKeys).toHaveLength(6);
+    expect(qc.getQueryState(['transform-presets'])?.isInvalidated).toBe(true);
+    expect(qc.getQueryState(presetUsageKey)?.isInvalidated).toBe(true);
+    expect(qc.getQueryState(['policies'])?.isInvalidated).toBe(true);
+    expect(qc.getQueryState(['policies', 'include-archived'])?.isInvalidated).toBe(true);
+    expect(qc.getQueryState(queueKey)?.isInvalidated).toBe(true);
+    expect(
+      qc.getQueryState(['policies', policyId, 'versions-list', 'all', 'summary'])?.isInvalidated,
+    ).toBe(true);
+    expect(qc.getQueryState(['policies', policyId, 'versions', 1])?.isInvalidated).toBe(false);
   });
 
   it('MSW GET /runs honors include_partitions=false and default hydration with accurate counts', async () => {
