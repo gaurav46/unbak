@@ -1,8 +1,10 @@
-import { fireEvent, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { describe, expect, it, vi } from 'vitest';
+import { App } from '../App';
 import { API_BASE } from '../api/client';
+import { issueMockSession } from '../mocks/handlers';
 import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
 
@@ -1027,5 +1029,166 @@ describe('KeysSecretsScreen', () => {
     expect(badge.className).toContain('text-amber-800');
     expect(badge.className).toContain('border-amber-200');
     unmount();
+  });
+
+  it('returns to Secrets & Tokenization on sidebar click, browser back, and /keys?secretId deep-links after visiting Post-Quantum Keys', async () => {
+    const user = userEvent.setup();
+    const scrollIntoViewMock = vi.fn();
+    const originalScrollIntoView = Object.getOwnPropertyDescriptor(
+      Element.prototype,
+      'scrollIntoView',
+    );
+    Object.defineProperty(Element.prototype, 'scrollIntoView', {
+      value: scrollIntoViewMock,
+      configurable: true,
+      writable: true,
+    });
+
+    try {
+      window.history.replaceState(null, '', '/keys');
+      renderAppAs('casey.admin', 'keys');
+
+      expect(await screen.findByText('patient-token-key')).toBeInTheDocument();
+      const secretsTab = screen.getByRole('tab', { name: /secrets & tokenization/i });
+      const pqcTab = screen.getByRole('tab', { name: /post-quantum keys/i });
+      expect(secretsTab).toHaveAttribute('aria-selected', 'true');
+
+      // 1. Switch to Post-Quantum Keys -> pushes /keys?tab=pqc history entry.
+      const pushStateSpy = vi.spyOn(window.history, 'pushState');
+      await user.click(pqcTab);
+      expect(pqcTab).toHaveAttribute('aria-selected', 'true');
+      expect(window.location.pathname + window.location.search).toBe('/keys?tab=pqc');
+      expect(pushStateSpy).toHaveBeenCalledWith(null, '', '/keys?tab=pqc');
+      pushStateSpy.mockRestore();
+      expect(
+        await screen.findByRole('region', { name: /active post-quantum keys/i }),
+      ).toBeInTheDocument();
+
+      // 2. Clicking Keys in the sidebar navigates to /keys and returns to Secrets & Tokenization.
+      const nav = screen.getByRole('navigation', { name: /primary navigation/i });
+      await user.click(within(nav).getByRole('link', { name: /keys & secrets/i }));
+      await waitFor(() => {
+        expect(window.location.pathname + window.location.search).toBe('/keys');
+        expect(screen.getByRole('tab', { name: /secrets & tokenization/i })).toHaveAttribute(
+          'aria-selected',
+          'true',
+        );
+      });
+      expect(await screen.findByText('patient-token-key')).toBeInTheDocument();
+
+      // 3. Switch to Post-Quantum Keys again, then simulate browser Back (popstate to /keys).
+      await user.click(screen.getByRole('tab', { name: /post-quantum keys/i }));
+      expect(window.location.pathname + window.location.search).toBe('/keys?tab=pqc');
+      expect(screen.getByRole('tab', { name: /post-quantum keys/i })).toHaveAttribute(
+        'aria-selected',
+        'true',
+      );
+
+      act(() => {
+        window.history.replaceState(null, '', '/keys');
+        window.dispatchEvent(new PopStateEvent('popstate'));
+      });
+      await waitFor(() => {
+        expect(screen.getByRole('tab', { name: /secrets & tokenization/i })).toHaveAttribute(
+          'aria-selected',
+          'true',
+        );
+      });
+
+      // 4. Visit Post-Quantum Keys, then navigate via /keys?secretId=<id> deep-link ->
+      //    returns to Secrets & Tokenization, highlights row, and scrolls it into view.
+      await user.click(screen.getByRole('tab', { name: /post-quantum keys/i }));
+      expect(window.location.pathname + window.location.search).toBe('/keys?tab=pqc');
+      scrollIntoViewMock.mockClear();
+
+      act(() => {
+        window.history.pushState(null, '', '/keys?secretId=00000000-0000-4000-8014-000000000001');
+        window.dispatchEvent(new PopStateEvent('popstate'));
+      });
+
+      await waitFor(() => {
+        expect(screen.getByRole('tab', { name: /secrets & tokenization/i })).toHaveAttribute(
+          'aria-selected',
+          'true',
+        );
+      });
+      const row = (await screen.findByText('patient-token-key')).closest('tr');
+      expect(row).toHaveAttribute('data-selected', 'true');
+      expect(scrollIntoViewMock).toHaveBeenCalled();
+
+      // 5. Switching from /keys?secretId=<id> to Post-Quantum Keys clears stale secretId param.
+      await user.click(screen.getByRole('tab', { name: /post-quantum keys/i }));
+      expect(window.location.pathname + window.location.search).toBe('/keys?tab=pqc');
+    } finally {
+      if (originalScrollIntoView) {
+        Object.defineProperty(Element.prototype, 'scrollIntoView', originalScrollIntoView);
+      } else {
+        delete (Element.prototype as { scrollIntoView?: unknown }).scrollIntoView;
+      }
+      window.history.replaceState(null, '', '/');
+    }
+  });
+
+  it('renders Post-Quantum Keys directly with a read-only keys:read scope notice and no Secrets tab for auditors', async () => {
+    const user = userEvent.setup();
+    let keysFetched = false;
+    server.use(
+      http.get(`${API_BASE}/keys`, () => {
+        keysFetched = true;
+        return HttpResponse.json([]);
+      }),
+    );
+
+    window.history.replaceState(null, '', '/');
+    const baseSession = issueMockSession('pat.viewer');
+    const auditorSession = {
+      ...baseSession,
+      user: {
+        ...baseSession.user,
+        id: '00000000-0000-4000-8001-000000000099',
+        username: 'ava.auditor',
+        display_name: 'Ava Auditor',
+        roles: ['auditor'],
+        permissions: ['audit:read' as const],
+      },
+    };
+
+    try {
+      render(<App initialSession={auditorSession} />);
+
+      // Auditor lands on Audit Log by default.
+      expect(await screen.findByRole('heading', { name: 'Audit Log', level: 1 })).toBeVisible();
+
+      // Click Keys in the sidebar (unlocked for audit:read).
+      const nav = screen.getByRole('navigation', { name: /primary navigation/i });
+      await user.click(within(nav).getByRole('link', { name: /keys & secrets/i }));
+
+      expect(
+        await screen.findByRole('heading', { name: 'Keys & Secrets', level: 1 }),
+      ).toBeVisible();
+      expect(
+        await screen.findByRole('region', { name: /active post-quantum keys/i }),
+      ).toBeInTheDocument();
+
+      // Only the Post-Quantum Keys tab is rendered; Secrets & Tokenization is omitted.
+      expect(screen.getByRole('tab', { name: /^post-quantum keys$/i })).toHaveAttribute(
+        'aria-selected',
+        'true',
+      );
+      expect(
+        screen.queryByRole('tab', { name: /secrets & tokenization/i }),
+      ).not.toBeInTheDocument();
+
+      // Concise read-only scope notice explains keys:read requirement, and /keys is never fetched.
+      const notice = screen.getByRole('note');
+      expect(notice).toHaveTextContent(/viewing post-quantum keys only/i);
+      expect(notice).toHaveTextContent(/keys:read/i);
+      expect(
+        screen.queryByRole('form', { name: /rotate post-quantum keys/i }),
+      ).not.toBeInTheDocument();
+      expect(keysFetched).toBe(false);
+    } finally {
+      window.history.replaceState(null, '', '/');
+    }
   });
 });

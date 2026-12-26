@@ -198,24 +198,31 @@ export function KeysSecretsScreen({
   const canViewPqcKeys = canReadKeys || canManageKeys || hasPermission('audit:read');
 
   const availableTabs = useMemo<TabItem<KeysTab>[]>(() => {
-    const tabs: TabItem<KeysTab>[] = [{ id: 'secrets', label: 'Secrets & Tokenization' }];
+    const tabs: TabItem<KeysTab>[] = [];
+    if (canReadKeys) {
+      tabs.push({ id: 'secrets', label: 'Secrets & Tokenization' });
+    }
     if (canViewPqcKeys) {
       tabs.push({ id: 'pqc', label: 'Post-Quantum Keys' });
     }
     return tabs;
-  }, [canViewPqcKeys]);
+  }, [canReadKeys, canViewPqcKeys]);
 
   const defaultTab: KeysTab = !canReadKeys && canViewPqcKeys ? 'pqc' : 'secrets';
   const [localTab, setLocalTab] = useState<KeysTab | null>(routeTab);
-  const requestedTab = onSelectTab ? (routeTab ?? localTab) : localTab;
+  const inferredTab: KeysTab | null = selectedSecretId ? 'secrets' : null;
+  const requestedTab = onSelectTab ? (routeTab ?? inferredTab) : (localTab ?? inferredTab);
   const activeTab: KeysTab =
     requestedTab && availableTabs.some((t) => t.id === requestedTab) ? requestedTab : defaultTab;
 
   const handleSelectTab = (nextTab: KeysTab) => {
     if (nextTab === activeTab) return;
     const apply = () => {
-      setLocalTab(nextTab);
-      onSelectTab?.(nextTab);
+      if (onSelectTab) {
+        onSelectTab(nextTab);
+      } else {
+        setLocalTab(nextTab);
+      }
     };
     if (onRequestNavigation) {
       onRequestNavigation(apply);
@@ -495,6 +502,7 @@ export function KeysSecretsScreen({
       lastScrolledSecretIdRef.current = null;
       return;
     }
+    if (activeTab !== 'secrets') return;
     if (lastScrolledSecretIdRef.current === selectedSecretId) return;
     const rowEl = rowRefs.current.get(selectedSecretId);
     if (rowEl) {
@@ -503,7 +511,7 @@ export function KeysSecretsScreen({
         rowEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
       }
     }
-  }, [selectedSecretId, filteredSecrets]);
+  }, [activeTab, selectedSecretId, filteredSecrets]);
 
   const secretsPanel = (
     <div className="space-y-6">
@@ -1221,9 +1229,11 @@ export function KeysSecretsScreen({
     </div>
   );
 
-  if (availableTabs.length <= 1) {
+  if (availableTabs.length === 0) {
     return secretsPanel;
   }
+
+  const showPqcOnlyNotice = !canReadKeys && canViewPqcKeys;
 
   return (
     <Tabs
@@ -1232,6 +1242,29 @@ export function KeysSecretsScreen({
       onTabChange={handleSelectTab}
       ariaLabel="Keys and secrets sections"
       className="space-y-4"
+      tabListClassName={showPqcOnlyNotice ? 'flex flex-wrap items-center gap-2' : undefined}
+      renderHeader={
+        showPqcOnlyNotice
+          ? (tabList) => (
+              <div className="flex flex-wrap items-center gap-3 border-b border-slate-200 pb-2">
+                {tabList}
+                <div
+                  role="note"
+                  className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs text-slate-600"
+                >
+                  <Info className="h-3.5 w-3.5 shrink-0 text-slate-500" aria-hidden="true" />
+                  <span>
+                    Viewing Post-Quantum Keys only. Envelope-encrypted secrets require{' '}
+                    <code className="rounded bg-slate-200/70 px-1 py-0.5 font-mono text-[11px] text-slate-800">
+                      keys:read
+                    </code>{' '}
+                    permission.
+                  </span>
+                </div>
+              </div>
+            )
+          : undefined
+      }
       renderPanel={(tabId) => {
         if (tabId === 'pqc') {
           return <PqcKeyManagementPanel onRegisterDirtyGuard={onRegisterDirtyGuard} />;
