@@ -1310,10 +1310,13 @@ export function ConnectionsSnapshotsScreen({
             value,
             onChange,
             fieldErrors,
+            baselineSecrets,
             onCreateSecret,
             onCreateSshTunnelSecret,
           }) => (
             <ConnectionStructuredFields
+              mode={mode}
+              baselineSecrets={baselineSecrets}
               idPrefix={idPrefix}
               value={value}
               onChange={onChange}
@@ -1411,14 +1414,18 @@ export function ConnectionsSnapshotsScreen({
           crud={sinkCrud}
           selectedItemId={selectedSinkId}
           renderFields={({
+            mode,
             idPrefix,
             value,
             onChange,
             fieldErrors,
+            baselineSecrets,
             onCreateSecret,
             onCreateSshTunnelSecret,
           }) => (
             <SinkStructuredFields
+              mode={mode}
+              baselineSecrets={baselineSecrets}
               idPrefix={idPrefix}
               value={value}
               onChange={onChange}
