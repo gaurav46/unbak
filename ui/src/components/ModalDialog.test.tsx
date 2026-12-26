@@ -742,4 +742,25 @@ describe('ModalDialog', () => {
     await user.click(screen.getByRole('button', { name: 'Only Busy' }));
     expect(document.activeElement).toBe(dialog);
   });
+
+  it('forwards optional dialogId onto the role="dialog" container', () => {
+    const { rerender } = render(
+      <ModalDialog open onClose={() => {}} labelledBy="dialog-id-title" dialogId="custom-dialog-id">
+        <h2 id="dialog-id-title">Custom ID Modal</h2>
+        <button type="button">Close</button>
+      </ModalDialog>,
+    );
+
+    const dialog = screen.getByRole('dialog', { name: 'Custom ID Modal' });
+    expect(dialog).toHaveAttribute('id', 'custom-dialog-id');
+
+    rerender(
+      <ModalDialog open onClose={() => {}} labelledBy="dialog-id-title">
+        <h2 id="dialog-id-title">Custom ID Modal</h2>
+        <button type="button">Close</button>
+      </ModalDialog>,
+    );
+
+    expect(screen.getByRole('dialog', { name: 'Custom ID Modal' })).not.toHaveAttribute('id');
+  });
 });
