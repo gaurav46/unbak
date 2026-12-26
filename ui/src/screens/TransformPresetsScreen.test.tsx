@@ -1,7 +1,7 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { LiveAnnouncerProvider } from '../context/LiveAnnouncerContext';
 import { SessionProvider } from '../context/SessionContext';
 import { issueMockSession } from '../mocks/handlers';
@@ -199,5 +199,162 @@ describe('TransformPresetsScreen', () => {
       await screen.findByRole('button', { name: /Imported Zip Generalizer/i }),
     ).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Member Email HMAC \(2\)/i })).toBeInTheDocument();
+  });
+
+  it('uses opaque slotted ModalDialog surfaces, ScrollableRegion bodies, and accessible contrast', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'presets');
+
+    await screen.findByRole('button', { name: /Clinical Patient Token/i });
+
+    // Zero-override cells use text-slate-600 instead of low-contrast text-slate-400
+    const zeroCells = screen.getAllByText('0');
+    expect(zeroCells.length).toBeGreaterThan(0);
+    for (const cell of zeroCells) {
+      if (cell.tagName === 'SPAN') {
+        expect(cell).toHaveClass('text-slate-600');
+        expect(cell).not.toHaveClass('text-slate-400');
+      }
+    }
+
+    // Create modal: opaque bg-white surface, ScrollableRegion body, slate-600 close icon
+    await user.click(screen.getByRole('button', { name: /new preset/i }));
+    const createDialog = await screen.findByRole('dialog');
+    expect(createDialog).toHaveClass('bg-white');
+    const createRegion = within(createDialog).getByRole('region');
+    expect(createRegion).toHaveAttribute('tabindex', '0');
+    const closeEditorBtn = within(createDialog).getByRole('button', {
+      name: /close preset editor/i,
+    });
+    expect(closeEditorBtn).toHaveClass('text-slate-600');
+    expect(closeEditorBtn).not.toHaveClass('text-slate-400');
+
+    // Empty submit binds aria-invalid, aria-describedby, and focuses Preset name
+    await user.click(within(createDialog).getByRole('button', { name: /create preset/i }));
+    const nameInput = within(createDialog).getByLabelText(/preset name/i);
+    expect(nameInput).toHaveAttribute('aria-invalid', 'true');
+    const nameDescribedBy = nameInput.getAttribute('aria-describedby');
+    expect(nameDescribedBy).toBeTruthy();
+    expect(document.getElementById(nameDescribedBy!)).toHaveTextContent(/preset name is required/i);
+    expect(nameInput).toHaveFocus();
+
+    await user.click(closeEditorBtn);
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+
+    // Import modal: opaque bg-white surface, ScrollableRegion body, hidden non-tabbable file input,
+    // FieldError binding, focus on invalid submit, and polite status preview
+    await user.click(screen.getByRole('button', { name: /import json/i }));
+    const importDialog = await screen.findByRole('dialog');
+    expect(importDialog).toHaveClass('bg-white');
+    const importRegion = within(importDialog).getByRole('region');
+    expect(importRegion).toHaveAttribute('tabindex', '0');
+    const closeImportBtn = within(importDialog).getByRole('button', {
+      name: /close import dialog/i,
+    });
+    expect(closeImportBtn).toHaveClass('text-slate-600');
+    expect(closeImportBtn).not.toHaveClass('text-slate-400');
+
+    const fileInput = importDialog.querySelector('input[type="file"]');
+    expect(fileInput).not.toBeNull();
+    expect(fileInput).toHaveAttribute('tabindex', '-1');
+    expect(fileInput).toHaveAttribute('aria-hidden', 'true');
+
+    const textarea = within(importDialog).getByLabelText(/preset bundle json/i);
+    fireEvent.change(textarea, { target: { value: '{not valid json' } });
+    expect(textarea).toHaveAttribute('aria-invalid', 'true');
+    const textareaDescribedBy = textarea.getAttribute('aria-describedby');
+    expect(textareaDescribedBy).toBeTruthy();
+    expect(document.getElementById(textareaDescribedBy!)).toHaveTextContent(/invalid json/i);
+
+    // Programmatic form submit on invalid JSON focuses the textarea
+    const importForm = importDialog.querySelector('form');
+    expect(importForm).not.toBeNull();
+    fireEvent.submit(importForm!);
+    expect(textarea).toHaveFocus();
+
+    // Valid JSON shows preview summary with role="status" and aria-live="polite"
+    fireEvent.change(textarea, {
+      target: {
+        value: JSON.stringify({
+          schema_version: 1,
+          presets: [{ name: 'Preview Test Preset', action: 'redact' }],
+        }),
+      },
+    });
+    expect(textarea).not.toHaveAttribute('aria-invalid', 'true');
+    const previewStatus = within(importDialog)
+      .getByText(/detected/i)
+      .closest('[role="status"]');
+    expect(previewStatus).not.toBeNull();
+    expect(previewStatus).toHaveAttribute('aria-live', 'polite');
+
+    await user.click(closeImportBtn);
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+  });
+
+  it('restores focus on export dismiss, clear filters, and delete, and announces filtered counts', async () => {
+    const user = userEvent.setup();
+    const createObjectUrlSpy = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:mock-export');
+    const revokeObjectUrlSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+
+    try {
+      renderAppAs('alex.steward', 'presets');
+      await screen.findByRole('button', { name: /Clinical Patient Token/i });
+
+      // 1. Export JSON -> dismiss banner restores focus to Export JSON button
+      const exportBtn = screen.getByRole('button', { name: /export json/i });
+      await user.click(exportBtn);
+      const dismissBtn = await screen.findByRole('button', { name: /dismiss export notice/i });
+      dismissBtn.focus();
+      await user.click(dismissBtn);
+      await waitFor(() => {
+        expect(
+          screen.queryByRole('button', { name: /dismiss export notice/i }),
+        ).not.toBeInTheDocument();
+      });
+      expect(exportBtn).toHaveFocus();
+
+      // 2. Search filter -> announces filtered count and Clear filters restores focus to search input
+      const searchInput = screen.getByLabelText(/search presets/i);
+      await user.click(searchInput);
+      await user.paste('zzzz-no-match');
+
+      const clearFiltersBtn = await screen.findByRole('button', { name: /clear filters/i });
+      await waitFor(() => {
+        expect(screen.getByTestId('live-announcer').textContent).toMatch(
+          /showing 0 of \d+ presets\./i,
+        );
+      });
+
+      clearFiltersBtn.focus();
+      await user.click(clearFiltersBtn);
+      await waitFor(() => {
+        expect(screen.queryByRole('button', { name: /clear filters/i })).not.toBeInTheDocument();
+      });
+      expect(searchInput).toHaveFocus();
+
+      // 3. Delete custom preset -> opaque delete dialog & focus restored to search input when Delete unmounts
+      await user.click(screen.getByRole('button', { name: /Clinical Patient Token/i }));
+      const inspector = screen.getByRole('complementary', {
+        name: /preset details and usage audit/i,
+      });
+      const deleteBtn = within(inspector).getByRole('button', { name: /^delete$/i });
+      await user.click(deleteBtn);
+      const deleteDialog = await screen.findByRole('dialog');
+      expect(deleteDialog).toHaveClass('bg-white');
+
+      await user.click(within(deleteDialog).getByRole('button', { name: /delete preset/i }));
+      await waitFor(() => {
+        expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      });
+      expect(searchInput).toHaveFocus();
+    } finally {
+      createObjectUrlSpy.mockRestore();
+      revokeObjectUrlSpy.mockRestore();
+    }
   });
 });

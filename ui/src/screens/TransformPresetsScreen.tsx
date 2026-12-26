@@ -17,12 +17,13 @@ import {
 } from 'lucide-react';
 import {
   useCallback,
+  useEffect,
   useId,
   useMemo,
   useRef,
   useState,
   type ChangeEvent,
-  type FormEvent,
+  type SubmitEvent,
 } from 'react';
 import { errorMessage } from '../api/client';
 import {
@@ -52,16 +53,19 @@ import { EmptyState } from '../components/EmptyState';
 import {
   ActionButton,
   Checkbox,
+  FormErrorSummary,
   FormField,
   OutlinedButton,
   Select,
+  TextArea,
   TextInput,
+  focusFieldById,
 } from '../components/FormControls';
 import {
   KeyReferenceField,
   LeafTransformParamsEditor,
 } from '../components/LeafTransformParamsEditor';
-import { LoadingStatus } from '../components/LiveStatusRegion';
+import { LiveStatusRegion, LoadingStatus } from '../components/LiveStatusRegion';
 import { ModalDialog } from '../components/ModalDialog';
 import { PermissionGateNotice } from '../components/PermissionGateNotice';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
@@ -73,6 +77,7 @@ import { POLICY_COLUMN_ACTIONS } from '../lib/policyJson';
 import { isModifiedClick, serializeRoute, type AppRoute } from '../lib/router';
 import { buildDefaultScreenAction } from '../lib/screenAccess';
 import { actionSupportsKeyName, sanitizeTransformParamsForAction } from '../lib/transformParams';
+import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 
 export interface TransformPresetsScreenProps {
   selectedPresetId?: string | null;
@@ -308,8 +313,11 @@ export function TransformPresetsScreen({
   const [draftParams, setDraftParams] = useState<TransformParams | null>({
     format_preserving: false,
   });
-  const [editorError, setEditorError] = useState<string | null>(null);
+  const [editorNameError, setEditorNameError] = useState<string | null>(null);
+  const [editorSubmitError, setEditorSubmitError] = useState<string | null>(null);
   const flushParamsRef = useRef<(() => TransformParams | null) | null>(null);
+  const exportButtonRef = useRef<HTMLButtonElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
 
   // Delete confirmation modal state
   const [deleteTarget, setDeleteTarget] = useState<TransformPresetRecord | null>(null);
@@ -480,6 +488,38 @@ export function TransformPresetsScreen({
     [parsedImport.presets, existingNameSet],
   );
 
+  const hasActiveFilters = Boolean(searchText) || sourceFilter !== 'all' || actionFilter !== 'all';
+  const isClearFiltersVisible =
+    !presetsQuery.isLoading && filteredPresets.length === 0 && hasActiveFilters;
+  const armClearFiltersFocusRestore = useDismissFocusRestore({
+    isVisible: isClearFiltersVisible,
+    returnFocusRef: searchInputRef,
+  });
+
+  const hasFilteredRef = useRef(false);
+  const prevFilterKeyRef = useRef(`${searchText}\0${sourceFilter}\0${actionFilter}`);
+
+  useEffect(() => {
+    const nextFilterKey = `${searchText}\0${sourceFilter}\0${actionFilter}`;
+    if (prevFilterKeyRef.current !== nextFilterKey) {
+      hasFilteredRef.current = true;
+      prevFilterKeyRef.current = nextFilterKey;
+    }
+    if (!hasFilteredRef.current || presetsQuery.isLoading) return;
+    const timer = window.setTimeout(() => {
+      announce(`Showing ${filteredPresets.length} of ${presets.length} presets.`);
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [
+    actionFilter,
+    announce,
+    filteredPresets.length,
+    presets.length,
+    presetsQuery.isLoading,
+    searchText,
+    sourceFilter,
+  ]);
+
   const openCreateModal = () => {
     setEditorMode('create');
     setEditingPresetId(null);
@@ -488,7 +528,8 @@ export function TransformPresetsScreen({
     setDraftAction('tokenize');
     setDraftKeyName(null);
     setDraftParams({ format_preserving: false });
-    setEditorError(null);
+    setEditorNameError(null);
+    setEditorSubmitError(null);
   };
 
   const openEditModal = (preset: TransformPresetRecord) => {
@@ -499,7 +540,8 @@ export function TransformPresetsScreen({
     setDraftAction(preset.action);
     setDraftKeyName(preset.key_name ?? null);
     setDraftParams(preset.transform_params ? { ...preset.transform_params } : null);
-    setEditorError(null);
+    setEditorNameError(null);
+    setEditorSubmitError(null);
   };
 
   const handleActionChange = (nextAction: ColumnAction) => {
@@ -510,12 +552,14 @@ export function TransformPresetsScreen({
     setDraftParams(sanitizeTransformParamsForAction(nextAction, draftParams));
   };
 
-  const handleSubmitEditor = async (event: FormEvent<HTMLFormElement>) => {
+  const handleSubmitEditor = async (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
-    setEditorError(null);
+    setEditorNameError(null);
+    setEditorSubmitError(null);
     const trimmedName = draftName.trim();
     if (!trimmedName) {
-      setEditorError('Preset name is required.');
+      setEditorNameError('Preset name is required.');
+      focusFieldById(nameFieldId);
       return;
     }
     const flushedParams = flushParamsRef.current ? flushParamsRef.current() : draftParams;
@@ -550,7 +594,7 @@ export function TransformPresetsScreen({
         announce(`Updated transform preset ${updated.name}.`);
       }
     } catch (err) {
-      setEditorError(errorMessage(err));
+      setEditorSubmitError(errorMessage(err));
     }
   };
 
@@ -611,12 +655,15 @@ export function TransformPresetsScreen({
     event.target.value = '';
   };
 
-  const handleRunImport = async (event: FormEvent<HTMLFormElement>) => {
+  const handleRunImport = async (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
     setImportError(null);
     setImportResult(null);
     if (parsedImport.error || parsedImport.presets.length === 0) {
-      setImportError(parsedImport.error ?? 'Provide at least one preset to import.');
+      if (!parsedImport.error) {
+        setImportError('Provide at least one preset to import.');
+      }
+      focusFieldById(importTextareaId);
       return;
     }
     try {
@@ -729,90 +776,77 @@ export function TransformPresetsScreen({
   const deleteUsage = deleteTarget ? usageByPresetId.get(deleteTarget.id) : null;
   const deleteOccurrenceCount = deleteUsage?.occurrences.length ?? 0;
   const deletePolicyCount = deleteUsage?.affected_policy_count ?? 0;
+  const editorPending = createPreset.isPending || updatePreset.isPending;
 
   return (
     <div className="flex flex-col gap-5 p-6">
       {/* Screen Header */}
-      <div className="flex flex-wrap items-start justify-between gap-4">
-        <div className="space-y-1">
-          <div className="flex items-center gap-2.5">
-            <h2 className="text-xl font-semibold tracking-tight text-slate-900">
-              Transform Presets
-            </h2>
-            <span className="inline-flex items-center rounded-full border border-slate-200 bg-slate-50 px-2.5 py-0.5 text-xs font-medium text-slate-600">
-              {presets.length} presets
-            </span>
+      <div className="flex flex-col">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2.5">
+              <h2 className="text-xl font-semibold tracking-tight text-slate-900">
+                Transform Presets
+              </h2>
+              <span className="inline-flex items-center rounded-full border border-slate-200 bg-slate-50 px-2.5 py-0.5 text-xs font-medium text-slate-600">
+                {presets.length} presets
+              </span>
+            </div>
+            <p className="text-sm text-slate-600">
+              Manage reusable masking presets, audit policy usage, and propagate updates safely
+            </p>
           </div>
-          <p className="text-sm text-slate-600">
-            Manage reusable masking presets, audit policy usage, and propagate updates safely
-          </p>
-        </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          {canAuthor && (
+          <div className="flex flex-wrap items-center gap-2">
+            {canAuthor && (
+              <OutlinedButton
+                type="button"
+                onClick={() => {
+                  setImportOpen(true);
+                  setImportResult(null);
+                  setImportError(null);
+                }}
+                className="inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-medium transition-colors"
+              >
+                <Upload className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                Import JSON
+              </OutlinedButton>
+            )}
             <OutlinedButton
+              ref={exportButtonRef}
               type="button"
-              onClick={() => {
-                setImportOpen(true);
-                setImportResult(null);
-                setImportError(null);
-              }}
+              disabled={exportPresets.isPending}
+              onClick={() => void handleExportJson()}
               className="inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-medium transition-colors"
             >
-              <Upload className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-              Import JSON
+              <Download className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              {exportPresets.isPending ? 'Exporting…' : 'Export JSON'}
             </OutlinedButton>
-          )}
-          <OutlinedButton
-            type="button"
-            disabled={exportPresets.isPending}
-            onClick={() => void handleExportJson()}
-            className="inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-medium transition-colors"
-          >
-            <Download className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-            {exportPresets.isPending ? 'Exporting…' : 'Export JSON'}
-          </OutlinedButton>
-          {canAuthor && (
-            <ActionButton
-              type="button"
-              onClick={openCreateModal}
-              icon={<Plus className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />}
-              className="rounded-lg px-3.5 py-2 text-xs font-semibold"
-            >
-              New preset
-            </ActionButton>
-          )}
+            {canAuthor && (
+              <ActionButton
+                type="button"
+                onClick={openCreateModal}
+                icon={<Plus className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />}
+                className="rounded-lg px-3.5 py-2 text-xs font-semibold"
+              >
+                New preset
+              </ActionButton>
+            )}
+          </div>
         </div>
+
+        <LiveStatusRegion
+          message={exportError ?? exportStatus}
+          tone={exportError ? 'error' : 'success'}
+          onDismiss={() => {
+            setExportStatus(null);
+            setExportError(null);
+          }}
+          dismissLabel="Dismiss export notice"
+          returnFocusRef={exportButtonRef}
+          className="mt-4"
+        />
       </div>
-
-      {exportStatus && (
-        <div
-          role="status"
-          className="flex items-center justify-between gap-3 rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-sm text-emerald-900"
-        >
-          <span className="inline-flex items-center gap-2">
-            <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" aria-hidden="true" />
-            {exportStatus}
-          </span>
-          <button
-            type="button"
-            aria-label="Dismiss export notice"
-            onClick={() => setExportStatus(null)}
-            className="rounded p-1 text-emerald-700 hover:bg-emerald-100"
-          >
-            <X className="h-4 w-4" aria-hidden="true" />
-          </button>
-        </div>
-      )}
-
-      {exportError && (
-        <div
-          role="alert"
-          className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-2.5 text-sm text-rose-800"
-        >
-          {exportError}
-        </div>
-      )}
 
       {(presetsQuery.isError || usageQuery.isError) && (
         <QueryErrorBanner
@@ -843,6 +877,7 @@ export function TransformPresetsScreen({
                 aria-hidden="true"
               />
               <TextInput
+                ref={searchInputRef}
                 id={searchInputId}
                 type="search"
                 value={searchText}
@@ -898,15 +933,16 @@ export function TransformPresetsScreen({
                 icon={<Settings2 className="h-5 w-5" />}
                 title="No matching transform presets"
                 description={
-                  searchText || sourceFilter !== 'all' || actionFilter !== 'all'
+                  hasActiveFilters
                     ? 'Try clearing your search or filter criteria.'
                     : 'Create a custom preset or import a JSON bundle to standardize masking rules across policies.'
                 }
                 action={
-                  searchText || sourceFilter !== 'all' || actionFilter !== 'all' ? (
+                  hasActiveFilters ? (
                     <OutlinedButton
                       type="button"
                       onClick={() => {
+                        armClearFiltersFocusRestore();
                         setSearchText('');
                         setSourceFilter('all');
                         setActionFilter('all');
@@ -998,7 +1034,7 @@ export function TransformPresetsScreen({
                               {overrides}
                             </span>
                           ) : (
-                            <span className="text-slate-400">0</span>
+                            <span className="text-slate-600">0</span>
                           )}
                         </td>
                       </tr>
@@ -1378,107 +1414,34 @@ export function TransformPresetsScreen({
         open={editorMode !== null}
         onClose={() => setEditorMode(null)}
         labelledBy={editorTitleId}
-        className="max-w-xl"
-      >
-        <form onSubmit={(e) => void handleSubmitEditor(e)} className="flex flex-col">
+        preventClose={editorPending}
+        className="w-full max-w-xl rounded-xl border border-slate-200 bg-white shadow-xl"
+        header={
           <div className="flex items-center justify-between border-b border-slate-200 px-5 py-4">
             <h3 id={editorTitleId} className="text-base font-semibold text-slate-900">
               {editorMode === 'create' ? 'New Transform Preset' : 'Edit Transform Preset'}
             </h3>
             <button
               type="button"
+              disabled={editorPending}
               aria-label="Close preset editor"
               onClick={() => setEditorMode(null)}
-              className="rounded-md p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-600"
+              className="rounded-md p-1 text-slate-600 hover:bg-slate-100 hover:text-slate-900 disabled:opacity-50"
             >
               <X className="h-4 w-4" aria-hidden="true" />
             </button>
           </div>
-
-          <div className="space-y-4 p-5 max-h-[70vh] overflow-y-auto">
-            {editorError && (
-              <div
-                role="alert"
-                className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800"
-              >
-                {editorError}
-              </div>
-            )}
-
-            <FormField id={nameFieldId} label="Preset name">
-              {(controlProps) => (
-                <TextInput
-                  {...controlProps}
-                  value={draftName}
-                  onChange={(e) => setDraftName(e.target.value)}
-                  placeholder="e.g. Email Deterministic Token"
-                  maxLength={128}
-                  required
-                  className="w-full rounded-lg px-3 py-2 text-sm"
-                />
-              )}
-            </FormField>
-
-            <FormField id={descFieldId} label="Description">
-              {(controlProps) => (
-                <TextInput
-                  {...controlProps}
-                  value={draftDescription}
-                  onChange={(e) => setDraftDescription(e.target.value)}
-                  placeholder="Short governance note describing intended use"
-                  maxLength={512}
-                  className="w-full rounded-lg px-3 py-2 text-sm"
-                />
-              )}
-            </FormField>
-
-            <FormField id={actionFieldId} label="Transform action">
-              {(controlProps) => (
-                <Select
-                  {...controlProps}
-                  value={draftAction}
-                  onChange={(e) => handleActionChange(e.target.value as ColumnAction)}
-                  className="w-full rounded-lg px-3 py-2 text-sm"
-                >
-                  {POLICY_COLUMN_ACTIONS.map((action) => (
-                    <option key={action} value={action}>
-                      {action} ({formatActionLabel(action)})
-                    </option>
-                  ))}
-                </Select>
-              )}
-            </FormField>
-
-            {actionSupportsKeyName(draftAction) && (
-              <KeyReferenceField
-                label="Logical key name (optional)"
-                emptyOptionLabel="No default key (use policy/column key)"
-                placeholder="e.g. patient-token-key"
-                value={draftKeyName}
-                tokenizationKeys={tokenizationKeys}
-                canReadKeys={canReadKeys}
-                editable={true}
-                onChange={setDraftKeyName}
-              />
-            )}
-
-            <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3.5">
-              <div className="text-xs font-semibold text-slate-700 mb-2">Transform parameters</div>
-              <LeafTransformParamsEditor
-                action={draftAction}
-                params={draftParams}
-                editable={true}
-                maxKeepLast={64}
-                draftSourceKey={`${editorMode ?? 'closed'}:${editingPresetId ?? 'new'}:${draftAction}`}
-                onChange={setDraftParams}
-                flushRef={flushParamsRef}
-              />
-            </div>
-          </div>
-
+        }
+        formProps={{
+          noValidate: true,
+          onSubmit: (e) => void handleSubmitEditor(e),
+        }}
+        bodyClassName="space-y-4 p-5"
+        footer={
           <div className="flex items-center justify-end gap-2 border-t border-slate-200 bg-slate-50 px-5 py-3">
             <OutlinedButton
               type="button"
+              disabled={editorPending}
               onClick={() => setEditorMode(null)}
               className="rounded-lg px-3 py-1.5 text-xs font-medium"
             >
@@ -1486,17 +1449,89 @@ export function TransformPresetsScreen({
             </OutlinedButton>
             <ActionButton
               type="submit"
-              disabled={createPreset.isPending || updatePreset.isPending}
+              pending={editorPending}
+              pendingLabel="Saving…"
               className="rounded-lg px-3.5 py-1.5 text-xs font-semibold"
             >
-              {createPreset.isPending || updatePreset.isPending
-                ? 'Saving…'
-                : editorMode === 'create'
-                  ? 'Create preset'
-                  : 'Save changes'}
+              {editorMode === 'create' ? 'Create preset' : 'Save changes'}
             </ActionButton>
           </div>
-        </form>
+        }
+      >
+        <FormErrorSummary error={editorSubmitError} />
+
+        <FormField id={nameFieldId} label="Preset name" error={editorNameError}>
+          {(controlProps) => (
+            <TextInput
+              {...controlProps}
+              value={draftName}
+              onChange={(e) => {
+                setDraftName(e.target.value);
+                if (editorNameError) setEditorNameError(null);
+              }}
+              placeholder="e.g. Email Deterministic Token"
+              maxLength={128}
+              required
+              className="w-full rounded-lg px-3 py-2 text-sm"
+            />
+          )}
+        </FormField>
+
+        <FormField id={descFieldId} label="Description">
+          {(controlProps) => (
+            <TextInput
+              {...controlProps}
+              value={draftDescription}
+              onChange={(e) => setDraftDescription(e.target.value)}
+              placeholder="Short governance note describing intended use"
+              maxLength={512}
+              className="w-full rounded-lg px-3 py-2 text-sm"
+            />
+          )}
+        </FormField>
+
+        <FormField id={actionFieldId} label="Transform action">
+          {(controlProps) => (
+            <Select
+              {...controlProps}
+              value={draftAction}
+              onChange={(e) => handleActionChange(e.target.value as ColumnAction)}
+              className="w-full rounded-lg px-3 py-2 text-sm"
+            >
+              {POLICY_COLUMN_ACTIONS.map((action) => (
+                <option key={action} value={action}>
+                  {action} ({formatActionLabel(action)})
+                </option>
+              ))}
+            </Select>
+          )}
+        </FormField>
+
+        {actionSupportsKeyName(draftAction) && (
+          <KeyReferenceField
+            label="Logical key name (optional)"
+            emptyOptionLabel="No default key (use policy/column key)"
+            placeholder="e.g. patient-token-key"
+            value={draftKeyName}
+            tokenizationKeys={tokenizationKeys}
+            canReadKeys={canReadKeys}
+            editable={true}
+            onChange={setDraftKeyName}
+          />
+        )}
+
+        <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3.5">
+          <div className="text-xs font-semibold text-slate-700 mb-2">Transform parameters</div>
+          <LeafTransformParamsEditor
+            action={draftAction}
+            params={draftParams}
+            editable={true}
+            maxKeepLast={64}
+            draftSourceKey={`${editorMode ?? 'closed'}:${editingPresetId ?? 'new'}:${draftAction}`}
+            onChange={setDraftParams}
+            flushRef={flushParamsRef}
+          />
+        </div>
       </ModalDialog>
 
       {/* Delete Confirmation Modal */}
@@ -1504,7 +1539,9 @@ export function TransformPresetsScreen({
         open={deleteTarget !== null}
         onClose={() => setDeleteTarget(null)}
         labelledBy={deleteTitleId}
-        className="max-w-md"
+        returnFocusRef={searchInputRef}
+        preventClose={deletePreset.isPending}
+        className="w-full max-w-md rounded-xl border border-slate-200 bg-white shadow-xl"
       >
         <div className="p-5 space-y-4">
           <div className="flex items-start gap-3">
@@ -1536,18 +1573,12 @@ export function TransformPresetsScreen({
             </div>
           </div>
 
-          {deleteError && (
-            <div
-              role="alert"
-              className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800"
-            >
-              {deleteError}
-            </div>
-          )}
+          <FormErrorSummary error={deleteError} />
 
           <div className="flex items-center justify-end gap-2 pt-2">
             <OutlinedButton
               type="button"
+              disabled={deletePreset.isPending}
               onClick={() => setDeleteTarget(null)}
               className="rounded-lg px-3 py-2 text-xs font-medium"
             >
@@ -1570,9 +1601,9 @@ export function TransformPresetsScreen({
         open={importOpen}
         onClose={() => setImportOpen(false)}
         labelledBy={importTitleId}
-        className="max-w-xl"
-      >
-        <form onSubmit={(e) => void handleRunImport(e)} className="flex flex-col">
+        preventClose={importPresets.isPending}
+        className="w-full max-w-xl rounded-xl border border-slate-200 bg-white shadow-xl"
+        header={
           <div className="flex items-center justify-between border-b border-slate-200 px-5 py-4">
             <div className="flex items-center gap-2">
               <FileJson className="h-5 w-5 text-indigo-700" aria-hidden="true" />
@@ -1582,152 +1613,25 @@ export function TransformPresetsScreen({
             </div>
             <button
               type="button"
+              disabled={importPresets.isPending}
               aria-label="Close import dialog"
               onClick={() => setImportOpen(false)}
-              className="rounded-md p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-600"
+              className="rounded-md p-1 text-slate-600 hover:bg-slate-100 hover:text-slate-900 disabled:opacity-50"
             >
               <X className="h-4 w-4" aria-hidden="true" />
             </button>
           </div>
-
-          <div className="space-y-4 p-5 max-h-[70vh] overflow-y-auto">
-            <p className="text-xs text-slate-600">
-              Upload or paste a JSON bundle exported from Unbak. Raw key material is never exported
-              or accepted; only logical <code className="font-mono">key_name</code> references are
-              imported.
-            </p>
-
-            <div className="flex items-center gap-2">
-              <input
-                ref={fileInputRef}
-                type="file"
-                accept=".json,application/json"
-                onChange={handleFileUpload}
-                className="sr-only"
-                aria-label="Upload JSON file"
-              />
-              <OutlinedButton
-                type="button"
-                onClick={() => fileInputRef.current?.click()}
-                className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium"
-              >
-                <Upload className="h-3.5 w-3.5" aria-hidden="true" />
-                Choose JSON file
-              </OutlinedButton>
-            </div>
-
-            <FormField id={importTextareaId} label="Preset bundle JSON">
-              {({ invalid: isInvalid, ...textareaProps }) => (
-                <textarea
-                  {...textareaProps}
-                  aria-invalid={isInvalid || undefined}
-                  rows={7}
-                  value={importJsonText}
-                  onChange={(e) => {
-                    setImportJsonText(e.target.value);
-                    setImportResult(null);
-                    setImportError(null);
-                  }}
-                  placeholder='{"schema_version": 1, "presets": [{"name": "Email Token", "action": "tokenize", "key_name": "pii-key"}]}'
-                  className="w-full rounded-lg border border-outline bg-white px-3 py-2 font-mono text-xs text-slate-900 focus:border-indigo-600 focus:outline-none focus:ring-2 focus:ring-indigo-600/20"
-                />
-              )}
-            </FormField>
-
-            {parsedImport.error && (
-              <div
-                role="alert"
-                className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800"
-              >
-                {parsedImport.error}
-              </div>
-            )}
-
-            {!parsedImport.error && parsedImport.presets.length > 0 && (
-              <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-700">
-                Detected <strong>{parsedImport.presets.length}</strong> preset
-                {parsedImport.presets.length === 1 ? '' : 's'}
-                {importCollisions > 0 ? (
-                  <>
-                    {' '}
-                    ·{' '}
-                    <span className="font-medium text-amber-800">
-                      {importCollisions} name collision{importCollisions === 1 ? '' : 's'} with
-                      existing presets
-                    </span>
-                  </>
-                ) : (
-                  ' · no name collisions'
-                )}
-              </div>
-            )}
-
-            <FormField id={conflictModeId} label="On name collision">
-              {(controlProps) => (
-                <Select
-                  {...controlProps}
-                  value={importConflictMode}
-                  onChange={(e) =>
-                    setImportConflictMode(e.target.value as PresetImportConflictMode)
-                  }
-                  className="w-full rounded-lg px-3 py-2 text-sm"
-                >
-                  <option value="skip">Skip colliding presets</option>
-                  <option value="rename">Auto-rename colliding presets (e.g. Name (2))</option>
-                </Select>
-              )}
-            </FormField>
-
-            {importError && (
-              <div
-                role="alert"
-                className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800"
-              >
-                {importError}
-              </div>
-            )}
-
-            {importResult && (
-              <div
-                role="status"
-                className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs space-y-2"
-              >
-                <div className="font-semibold text-slate-900">
-                  Import summary: {importResult.created_count} created ·{' '}
-                  {importResult.renamed_count} renamed · {importResult.skipped_count} skipped ·{' '}
-                  {importResult.error_count} failed
-                </div>
-                <ul className="space-y-1">
-                  {importResult.results.map((item) => (
-                    <li
-                      key={`${item.index}-${item.original_name}`}
-                      className="flex items-start justify-between gap-2"
-                    >
-                      <span className="font-medium text-slate-800">
-                        {item.final_name ?? (item.original_name || `Item #${item.index + 1}`)}
-                      </span>
-                      <span
-                        className={
-                          item.status === 'error'
-                            ? 'text-rose-700'
-                            : item.status === 'skipped'
-                              ? 'text-amber-800'
-                              : 'text-emerald-700'
-                        }
-                      >
-                        {item.status}
-                        {item.error ? ` — ${item.error}` : ''}
-                      </span>
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            )}
-          </div>
-
+        }
+        formProps={{
+          noValidate: true,
+          onSubmit: (e) => void handleRunImport(e),
+        }}
+        bodyClassName="space-y-4 p-5"
+        footer={
           <div className="flex items-center justify-end gap-2 border-t border-slate-200 bg-slate-50 px-5 py-3">
             <OutlinedButton
               type="button"
+              disabled={importPresets.isPending}
               onClick={() => setImportOpen(false)}
               className="rounded-lg px-3 py-1.5 text-xs font-medium"
             >
@@ -1735,17 +1639,139 @@ export function TransformPresetsScreen({
             </OutlinedButton>
             <ActionButton
               type="submit"
-              disabled={
-                importPresets.isPending ||
-                Boolean(parsedImport.error) ||
-                parsedImport.presets.length === 0
-              }
+              disabled={Boolean(parsedImport.error) || parsedImport.presets.length === 0}
+              pending={importPresets.isPending}
+              pendingLabel="Importing…"
               className="rounded-lg px-3.5 py-1.5 text-xs font-semibold"
             >
-              {importPresets.isPending ? 'Importing…' : 'Import presets'}
+              Import presets
             </ActionButton>
           </div>
-        </form>
+        }
+      >
+        <p className="text-xs text-slate-600">
+          Upload or paste a JSON bundle exported from Unbak. Raw key material is never exported or
+          accepted; only logical <code className="font-mono">key_name</code> references are
+          imported.
+        </p>
+
+        <div className="flex items-center gap-2">
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".json,application/json"
+            tabIndex={-1}
+            aria-hidden="true"
+            onChange={handleFileUpload}
+            className="sr-only"
+          />
+          <OutlinedButton
+            type="button"
+            onClick={() => fileInputRef.current?.click()}
+            className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium"
+          >
+            <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+            Choose JSON file
+          </OutlinedButton>
+        </div>
+
+        <FormField
+          id={importTextareaId}
+          label="Preset bundle JSON"
+          error={parsedImport.error}
+          errorLive="polite"
+        >
+          {(controlProps) => (
+            <TextArea
+              {...controlProps}
+              rows={7}
+              value={importJsonText}
+              onChange={(e) => {
+                setImportJsonText(e.target.value);
+                setImportResult(null);
+                setImportError(null);
+              }}
+              placeholder='{"schema_version": 1, "presets": [{"name": "Email Token", "action": "tokenize", "key_name": "pii-key"}]}'
+              className="w-full rounded-lg px-3 py-2 font-mono text-xs"
+            />
+          )}
+        </FormField>
+
+        {!parsedImport.error && parsedImport.presets.length > 0 && (
+          <div
+            role="status"
+            aria-live="polite"
+            aria-atomic="true"
+            className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-700"
+          >
+            Detected <strong>{parsedImport.presets.length}</strong> preset
+            {parsedImport.presets.length === 1 ? '' : 's'}
+            {importCollisions > 0 ? (
+              <>
+                {' '}
+                ·{' '}
+                <span className="font-medium text-amber-800">
+                  {importCollisions} name collision{importCollisions === 1 ? '' : 's'} with existing
+                  presets
+                </span>
+              </>
+            ) : (
+              ' · no name collisions'
+            )}
+          </div>
+        )}
+
+        <FormField id={conflictModeId} label="On name collision">
+          {(controlProps) => (
+            <Select
+              {...controlProps}
+              value={importConflictMode}
+              onChange={(e) => setImportConflictMode(e.target.value as PresetImportConflictMode)}
+              className="w-full rounded-lg px-3 py-2 text-sm"
+            >
+              <option value="skip">Skip colliding presets</option>
+              <option value="rename">Auto-rename colliding presets (e.g. Name (2))</option>
+            </Select>
+          )}
+        </FormField>
+
+        <FormErrorSummary error={importError} />
+
+        {importResult && (
+          <div
+            role="status"
+            className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs space-y-2"
+          >
+            <div className="font-semibold text-slate-900">
+              Import summary: {importResult.created_count} created · {importResult.renamed_count}{' '}
+              renamed · {importResult.skipped_count} skipped · {importResult.error_count} failed
+            </div>
+            <ul className="space-y-1">
+              {importResult.results.map((item) => (
+                <li
+                  key={`${item.index}-${item.original_name}`}
+                  className="flex items-start justify-between gap-2"
+                >
+                  <span className="font-medium text-slate-800">
+                    {item.final_name ?? (item.original_name || `Item #${item.index + 1}`)}
+                  </span>
+                  <span
+                    className={
+                      item.status === 'error'
+                        ? 'text-rose-700'
+                        : item.status === 'skipped'
+                          ? 'text-amber-800'
+                          : 'text-emerald-700'
+                    }
+                  >
+                    {item.status}
+                    {item.error ? ` — ${item.error}` : ''}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
       </ModalDialog>
     </div>
   );
