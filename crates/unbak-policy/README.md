@@ -38,7 +38,8 @@ for unbak ([ADR 0006](../../docs/adr/0006-deny-by-default.md),
 - Implements single-table compilation (`PolicyCompiler::compile` producing a `CompiledTablePlan`
   with the minimal `unbak_core::Selection` required from the source) and multi-table FK-graph
   subsetting compilation (`subset.rs`: `PolicyCompiler::compile_policy` for `PolicyState::Approved`
-  policies and `PolicyCompiler::compile_policy_preview` for preview/validation regardless of state),
+  policies and `PolicyCompiler::compile_policy_preview` for preview/validation regardless of state,
+  validating finite decimal `sample_percent` targets in `0.01..=100.0`),
   producing a `CompiledPolicyPlan` with ordered topological `ExecutionWave`s derived by merging
   policy-scoped `virtual_foreign_keys` with discovered catalog foreign keys.
 
