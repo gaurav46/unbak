@@ -30,7 +30,13 @@ import { ScrollableRegion } from './ScrollableRegion';
 const COLLAPSE_THRESHOLD_PARTITIONS = 100;
 const VIRTUALIZE_THRESHOLD_ROWS = 24;
 const ROW_HEIGHT_PX = 40;
+const PARTITION_ROW_HEIGHT_PX = 36;
 const HEADER_ROW_HEIGHT_PX = 34;
+const TIME_AXIS_HEIGHT_PX = 36;
+const POPOVER_WIDTH_PX = 288;
+const POPOVER_EST_HEIGHT_PX = 216;
+const POPOVER_GAP_PX = 8;
+const POPOVER_MARGIN_PX = 8;
 
 export interface RunTimelinePanelProps {
   run: Run;
@@ -91,6 +97,30 @@ function dotToneClass(tone: TimelineBarTone): string {
   }
 }
 
+const ERROR_KIND_LABELS: Readonly<Record<string, string>> = {
+  transient_connection_reset: 'Transient connection reset',
+  connection_reset: 'Connection reset',
+  transient_io: 'Transient I/O error',
+  transient: 'Transient error',
+  permanent: 'Permanent error',
+  timeout: 'Operation timed out',
+  lease_expired: 'Worker lease expired',
+  corrupt_page: 'Corrupt source page',
+  sink_rejected: 'Sink rejected batch',
+  script_error: 'Post-job script error',
+};
+
+function formatErrorSummary(errorKind: string): string {
+  const trimmed = errorKind.trim();
+  const known = ERROR_KIND_LABELS[trimmed.toLowerCase()];
+  if (known) return known;
+  if (/^[a-z0-9]+(?:_[a-z0-9]+)+$/i.test(trimmed)) {
+    const words = trimmed.replaceAll('_', ' ');
+    return words.charAt(0).toUpperCase() + words.slice(1).toLowerCase();
+  }
+  return trimmed;
+}
+
 function formatStatusLabel(status: string): string {
   switch (status) {
     case 'lease_expired':
@@ -106,7 +136,9 @@ function formatStatusLabel(status: string): string {
 
 interface ActiveTooltipState {
   segment: TimelineBarSegment;
-  anchorLeftPct: number;
+  leftPx: number;
+  verticalStyle: { top: number } | { bottom: number };
+  placement: 'above' | 'below';
   pinnedByFocus: boolean;
 }
 
@@ -123,7 +155,7 @@ export function RunTimelinePanel({ run, onInspectPartition }: RunTimelinePanelPr
     run.status === 'committing' ||
     run.status === 'post_job';
   const liveClockMs = useLiveClock(runActive, 1_000);
-  const nowMs = liveClockMs ?? Date.now();
+  const nowMs = runActive ? liveClockMs : null;
 
   const model = useMemo(() => buildRunTimeline(run, nowMs), [run, nowMs]);
   const ticks = useMemo(
@@ -168,33 +200,140 @@ export function RunTimelinePanel({ run, onInspectPartition }: RunTimelinePanelPr
     [model, stageFilter, effectiveExpandedTables],
   );
 
+  const chartWrapperRef = useRef<HTMLDivElement | null>(null);
+  const tooltipScrollPosRef = useRef<{ left: number; top: number } | null>(null);
+  const hoverCloseTimerRef = useRef<number | null>(null);
+  const cancelHoverClose = useCallback(() => {
+    if (hoverCloseTimerRef.current !== null) {
+      window.clearTimeout(hoverCloseTimerRef.current);
+      hoverCloseTimerRef.current = null;
+    }
+  }, []);
+  useEffect(() => () => cancelHoverClose(), [cancelHoverClose]);
+
+  const handleStageFilterChange = useCallback((nextFilter: TimelineStageFilter) => {
+    setStageFilter(nextFilter);
+    setActiveTooltip(null);
+  }, []);
+
+  const handleZoomChange = useCallback((nextZoom: TimelineZoom) => {
+    setZoom(nextZoom);
+    setActiveTooltip(null);
+  }, []);
+
   const handleToggleTable = useCallback(
     (tableKey: string) => {
       setToggledTables((prev) => {
         const current = tableKey in prev ? prev[tableKey] : tableKey === defaultExpandedTableKey;
         return { ...prev, [tableKey]: !current };
       });
+      setActiveTooltip(null);
     },
     [defaultExpandedTableKey],
   );
 
-  const showTooltip = useCallback((segment: TimelineBarSegment, pinnedByFocus: boolean) => {
-    const centerPct = Math.min(82, Math.max(12, segment.leftPct + segment.widthPct / 2));
-    setActiveTooltip({
-      segment,
-      anchorLeftPct: centerPct,
-      pinnedByFocus,
-    });
+  const handleChartScroll = useCallback(() => {
+    const el = scrollContainerRef.current;
+    const openedAt = tooltipScrollPosRef.current;
+    if (
+      el &&
+      openedAt &&
+      (el.clientWidth > 0 || el.clientHeight > 0) &&
+      el.scrollLeft === openedAt.left &&
+      el.scrollTop === openedAt.top
+    ) {
+      return;
+    }
+    setActiveTooltip((prev) => (prev ? null : prev));
   }, []);
 
-  const clearHoverTooltip = useCallback((segmentId: string) => {
-    setActiveTooltip((prev) => {
-      if (!prev || prev.segment.id !== segmentId || prev.pinnedByFocus) {
-        return prev;
+  const showTooltip = useCallback(
+    (segment: TimelineBarSegment, pinnedByFocus: boolean, anchorEl: HTMLElement | null) => {
+      cancelHoverClose();
+      const scrollEl = scrollContainerRef.current;
+      tooltipScrollPosRef.current = scrollEl
+        ? { left: scrollEl.scrollLeft, top: scrollEl.scrollTop }
+        : null;
+      const wrapperRect = chartWrapperRef.current?.getBoundingClientRect();
+      const anchorRect = anchorEl?.getBoundingClientRect();
+
+      if (wrapperRect && anchorRect && wrapperRect.width > 0 && anchorRect.width > 0) {
+        const effectivePopoverWidth = Math.min(
+          POPOVER_WIDTH_PX,
+          Math.max(160, wrapperRect.width - POPOVER_MARGIN_PX * 2),
+        );
+        const barCenterX = anchorRect.left - wrapperRect.left + anchorRect.width / 2;
+        const maxLeft = Math.max(
+          POPOVER_MARGIN_PX,
+          wrapperRect.width - effectivePopoverWidth - POPOVER_MARGIN_PX,
+        );
+        const leftPx = Math.round(
+          Math.min(maxLeft, Math.max(POPOVER_MARGIN_PX, barCenterX - effectivePopoverWidth / 2)),
+        );
+
+        const barTop = anchorRect.top - wrapperRect.top;
+        const barBottom = anchorRect.bottom - wrapperRect.top;
+        const chartSpaceBelow = wrapperRect.height - barBottom;
+        const chartSpaceAbove = barTop;
+        const viewportSpaceBelow = window.innerHeight - anchorRect.bottom;
+        const viewportSpaceAbove = anchorRect.top;
+
+        const fitsBelow =
+          chartSpaceBelow >= POPOVER_EST_HEIGHT_PX + POPOVER_GAP_PX &&
+          viewportSpaceBelow >= POPOVER_EST_HEIGHT_PX + POPOVER_GAP_PX;
+        const fitsAbove =
+          chartSpaceAbove >= POPOVER_EST_HEIGHT_PX + POPOVER_GAP_PX &&
+          viewportSpaceAbove >= POPOVER_EST_HEIGHT_PX + POPOVER_GAP_PX;
+
+        const placement: 'above' | 'below' = fitsBelow
+          ? 'below'
+          : fitsAbove
+            ? 'above'
+            : chartSpaceAbove > chartSpaceBelow && viewportSpaceAbove >= viewportSpaceBelow
+              ? 'above'
+              : 'below';
+
+        const verticalStyle =
+          placement === 'above'
+            ? { bottom: Math.round(wrapperRect.height - barTop + POPOVER_GAP_PX) }
+            : { top: Math.round(barBottom + POPOVER_GAP_PX) };
+
+        setActiveTooltip({
+          segment,
+          leftPx,
+          verticalStyle,
+          placement,
+          pinnedByFocus,
+        });
+        return;
       }
-      return null;
-    });
-  }, []);
+
+      setActiveTooltip({
+        segment,
+        leftPx: POPOVER_MARGIN_PX,
+        verticalStyle: { top: TIME_AXIS_HEIGHT_PX + POPOVER_GAP_PX },
+        placement: 'below',
+        pinnedByFocus,
+      });
+    },
+    [cancelHoverClose],
+  );
+
+  const clearHoverTooltip = useCallback(
+    (segmentId: string) => {
+      cancelHoverClose();
+      hoverCloseTimerRef.current = window.setTimeout(() => {
+        hoverCloseTimerRef.current = null;
+        setActiveTooltip((prev) => {
+          if (!prev || prev.segment.id !== segmentId || prev.pinnedByFocus) {
+            return prev;
+          }
+          return null;
+        });
+      }, 150);
+    },
+    [cancelHoverClose],
+  );
 
   const clearFocusTooltip = useCallback((segmentId: string) => {
     setActiveTooltip((prev) => {
@@ -223,19 +362,30 @@ export function RunTimelinePanel({ run, onInspectPartition }: RunTimelinePanelPr
   const rowVirtualizer = useVirtualizer({
     count: shouldVirtualize ? flatRows.length : 0,
     getScrollElement: () => scrollContainerRef.current,
+    getItemKey: (index) => flatRows[index]?.id ?? index,
     estimateSize: (index) => {
       const row = flatRows[index];
       if (!row) return ROW_HEIGHT_PX;
-      return row.kind === 'wave_header' || row.kind === 'post_job_header'
-        ? HEADER_ROW_HEIGHT_PX
-        : ROW_HEIGHT_PX;
+      if (row.kind === 'wave_header' || row.kind === 'post_job_header') {
+        return HEADER_ROW_HEIGHT_PX;
+      }
+      if (row.kind === 'partition') {
+        return PARTITION_ROW_HEIGHT_PX;
+      }
+      return ROW_HEIGHT_PX;
     },
     overscan: 8,
     observeElementRect: observeElementRectWithFallback,
     initialRect: { width: 900, height: 520 },
   });
 
-  const trackMinWidthStyle = zoom === 1 ? undefined : { minWidth: `${zoom * 100}%` };
+  const scrollCanvasStyle = useMemo(
+    () => ({
+      width: zoom === 1 ? '100%' : `${zoom * 100}%`,
+      minWidth: zoom === 1 ? '640px' : undefined,
+    }),
+    [zoom],
+  );
 
   const renderGridlines = () => (
     <>
@@ -267,11 +417,11 @@ export function RunTimelinePanel({ run, onInspectPartition }: RunTimelinePanelPr
           aria-label={segment.ariaLabel}
           aria-describedby={isSelected ? tooltipId : undefined}
           data-testid={`timeline-bar-${segment.id}`}
-          onMouseEnter={() => showTooltip(segment, false)}
+          onMouseEnter={(e) => showTooltip(segment, false, e.currentTarget)}
           onMouseLeave={() => clearHoverTooltip(segment.id)}
-          onFocus={() => showTooltip(segment, true)}
+          onFocus={(e) => showTooltip(segment, true, e.currentTarget)}
           onBlur={() => clearFocusTooltip(segment.id)}
-          className="absolute top-1/2 -translate-y-1/2 h-4 flex items-center cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-primary"
+          className="absolute top-1/2 -translate-y-1/2 min-h-6 min-w-6 flex items-center cursor-pointer hover:z-20 focus-visible:z-20 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-primary"
           style={{
             left: `${segment.leftPct}%`,
             width: `${segment.widthPct}%`,
@@ -289,24 +439,28 @@ export function RunTimelinePanel({ run, onInspectPartition }: RunTimelinePanelPr
         aria-label={segment.ariaLabel}
         aria-describedby={isSelected ? tooltipId : undefined}
         data-testid={`timeline-bar-${segment.id}`}
-        onMouseEnter={() => showTooltip(segment, false)}
+        onMouseEnter={(e) => showTooltip(segment, false, e.currentTarget)}
         onMouseLeave={() => clearHoverTooltip(segment.id)}
-        onFocus={() => showTooltip(segment, true)}
+        onFocus={(e) => showTooltip(segment, true, e.currentTarget)}
         onBlur={() => clearFocusTooltip(segment.id)}
-        className={`absolute top-1/2 -translate-y-1/2 ${heightClass} rounded flex items-center overflow-hidden px-1.5 text-left transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary cursor-pointer ${barToneClasses(segment.tone, segment.inferred)}`}
+        className="group absolute top-1/2 -translate-y-1/2 min-h-6 min-w-6 flex items-center rounded text-left cursor-pointer hover:z-20 focus-visible:z-20 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-primary"
         style={{
           left: `${segment.leftPct}%`,
           width: `${segment.widthPct}%`,
         }}
       >
-        {segment.tone === 'error' && segment.widthPct >= 3 && (
-          <AlertCircle className="h-3 w-3 shrink-0 mr-1" aria-hidden="true" />
-        )}
-        {showInlineDuration && segment.widthPct >= 12 && (
-          <span className="font-mono text-[11px] font-medium tabular-nums truncate">
-            {formatCompactDuration(segment.durationMs)}
-          </span>
-        )}
+        <span
+          className={`w-full ${heightClass} rounded flex items-center overflow-hidden px-1.5 transition-opacity group-hover:opacity-90 ${barToneClasses(segment.tone, segment.inferred)}`}
+        >
+          {segment.tone === 'error' && segment.widthPct >= 3 && (
+            <AlertCircle className="h-3 w-3 shrink-0 mr-1" aria-hidden="true" />
+          )}
+          {showInlineDuration && segment.widthPct >= 12 && (
+            <span className="font-mono text-[11px] font-medium tabular-nums truncate">
+              {formatCompactDuration(segment.durationMs)}
+            </span>
+          )}
+        </span>
       </button>
     );
   };
@@ -318,15 +472,13 @@ export function RunTimelinePanel({ run, onInspectPartition }: RunTimelinePanelPr
           key={row.id}
           data-testid={`timeline-wave-${row.id}`}
           className="flex bg-surface-container-low border-b border-outline-variant/80"
-          style={{ minHeight: HEADER_ROW_HEIGHT_PX }}
+          style={{ height: HEADER_ROW_HEIGHT_PX }}
         >
-          <div className="sticky left-0 z-10 w-64 sm:w-72 shrink-0 bg-surface-container-low px-3.5 py-1.5 border-r border-outline-variant flex items-center gap-2 text-xs font-medium text-on-surface">
+          <div className="sticky left-0 z-10 w-64 sm:w-72 shrink-0 h-full bg-surface-container-low px-3.5 py-1.5 border-r border-outline-variant flex items-center gap-2 text-xs font-medium text-on-surface">
             <Layers className="h-3.5 w-3.5 text-on-surface-variant shrink-0" aria-hidden="true" />
             <span className="truncate">{row.label}</span>
           </div>
-          <div className="flex-1 relative" style={trackMinWidthStyle}>
-            {renderGridlines()}
-          </div>
+          <div className="flex-1 relative h-full">{renderGridlines()}</div>
         </div>
       );
     }
@@ -337,15 +489,13 @@ export function RunTimelinePanel({ run, onInspectPartition }: RunTimelinePanelPr
           key={row.id}
           data-testid="timeline-post-job-header"
           className="flex bg-surface-container-low border-b border-outline-variant/80"
-          style={{ minHeight: HEADER_ROW_HEIGHT_PX }}
+          style={{ height: HEADER_ROW_HEIGHT_PX }}
         >
-          <div className="sticky left-0 z-10 w-64 sm:w-72 shrink-0 bg-surface-container-low px-3.5 py-1.5 border-r border-outline-variant flex items-center gap-2 text-xs font-medium text-on-surface">
+          <div className="sticky left-0 z-10 w-64 sm:w-72 shrink-0 h-full bg-surface-container-low px-3.5 py-1.5 border-r border-outline-variant flex items-center gap-2 text-xs font-medium text-on-surface">
             <Terminal className="h-3.5 w-3.5 text-on-surface-variant shrink-0" aria-hidden="true" />
             <span className="truncate">{row.label}</span>
           </div>
-          <div className="flex-1 relative" style={trackMinWidthStyle}>
-            {renderGridlines()}
-          </div>
+          <div className="flex-1 relative h-full">{renderGridlines()}</div>
         </div>
       );
     }
@@ -359,9 +509,9 @@ export function RunTimelinePanel({ run, onInspectPartition }: RunTimelinePanelPr
           className={`flex items-center border-b border-outline-variant/70 transition-colors ${
             isExpanded ? 'bg-surface-container-low/40' : 'hover:bg-surface-container-low/50'
           }`}
-          style={{ minHeight: ROW_HEIGHT_PX }}
+          style={{ height: ROW_HEIGHT_PX }}
         >
-          <div className="sticky left-0 z-10 w-64 sm:w-72 shrink-0 bg-white px-3.5 py-2 border-r border-outline-variant flex items-center justify-between gap-2">
+          <div className="sticky left-0 z-10 w-64 sm:w-72 shrink-0 h-full bg-white px-3.5 py-2 border-r border-outline-variant flex items-center justify-between gap-2">
             <button
               type="button"
               aria-expanded={isExpanded}
@@ -398,7 +548,7 @@ export function RunTimelinePanel({ run, onInspectPartition }: RunTimelinePanelPr
               </span>
             )}
           </div>
-          <div className="flex-1 relative h-10" style={trackMinWidthStyle}>
+          <div className="flex-1 relative isolate h-full">
             {renderGridlines()}
             {row.bar && renderBarButton(row.bar, 'h-5', row.isBottleneck)}
           </div>
@@ -413,9 +563,9 @@ export function RunTimelinePanel({ run, onInspectPartition }: RunTimelinePanelPr
           key={row.id}
           data-testid={`timeline-partition-row-${row.partitionId}`}
           className="flex items-center border-b border-outline-variant/60 hover:bg-surface-container-low/50 transition-colors"
-          style={{ minHeight: ROW_HEIGHT_PX - 4 }}
+          style={{ height: PARTITION_ROW_HEIGHT_PX }}
         >
-          <div className="sticky left-0 z-10 w-64 sm:w-72 shrink-0 bg-white pl-9 pr-3.5 py-1.5 border-r border-outline-variant flex items-center justify-between gap-2">
+          <div className="sticky left-0 z-10 w-64 sm:w-72 shrink-0 h-full bg-white pl-9 pr-3.5 py-1.5 border-r border-outline-variant flex items-center justify-between gap-2">
             {canInspect ? (
               <button
                 type="button"
@@ -441,7 +591,11 @@ export function RunTimelinePanel({ run, onInspectPartition }: RunTimelinePanelPr
               <span className="shrink-0 font-mono text-[11px] font-medium text-rose-700 tabular-nums">
                 retried
               </span>
-            ) : row.status === 'leased' || row.status === 'running' ? (
+            ) : row.status === 'stopped' ? (
+              <span className="shrink-0 font-mono text-[11px] font-medium text-on-surface-variant tabular-nums">
+                stopped
+              </span>
+            ) : (row.status === 'leased' || row.status === 'running') && model.isActive ? (
               <span className="shrink-0 font-mono text-[11px] font-medium text-sky-700 tabular-nums">
                 running
               </span>
@@ -451,7 +605,7 @@ export function RunTimelinePanel({ run, onInspectPartition }: RunTimelinePanelPr
               </span>
             )}
           </div>
-          <div className="flex-1 relative h-9" style={trackMinWidthStyle}>
+          <div className="flex-1 relative isolate h-full">
             {renderGridlines()}
             {row.segments.map((segment) => renderBarButton(segment, 'h-4', false))}
           </div>
@@ -464,12 +618,20 @@ export function RunTimelinePanel({ run, onInspectPartition }: RunTimelinePanelPr
         <div
           key={row.id}
           data-testid="timeline-commit-row"
-          className="flex items-center border-b border-outline-variant/70 hover:bg-surface-container-low/50 transition-colors"
-          style={{ minHeight: ROW_HEIGHT_PX }}
+          className={`flex items-center border-b border-outline-variant/70 transition-colors ${
+            row.hasFailure
+              ? 'bg-rose-50/40 hover:bg-rose-50/70'
+              : 'hover:bg-surface-container-low/50'
+          }`}
+          style={{ height: ROW_HEIGHT_PX }}
         >
-          <div className="sticky left-0 z-10 w-64 sm:w-72 shrink-0 bg-white px-3.5 py-2 border-r border-outline-variant flex items-center justify-between gap-2">
+          <div className="sticky left-0 z-10 w-64 sm:w-72 shrink-0 h-full bg-white px-3.5 py-2 border-r border-outline-variant flex items-center justify-between gap-2">
             <div className="flex items-center gap-2 min-w-0">
-              <GitCommitHorizontal className="h-4 w-4 text-sky-600 shrink-0" aria-hidden="true" />
+              {row.hasFailure ? (
+                <AlertCircle className="h-4 w-4 text-rose-600 shrink-0" aria-hidden="true" />
+              ) : (
+                <GitCommitHorizontal className="h-4 w-4 text-sky-600 shrink-0" aria-hidden="true" />
+              )}
               <span className="text-xs font-medium text-on-surface truncate">{row.label}</span>
               {row.inferred && (
                 <span className="shrink-0 rounded-full border border-outline-variant bg-surface-container-low px-1.5 py-0.5 text-[10px] font-medium text-on-surface-variant">
@@ -477,9 +639,17 @@ export function RunTimelinePanel({ run, onInspectPartition }: RunTimelinePanelPr
                 </span>
               )}
             </div>
-            {row.isBottleneck ? (
+            {row.hasFailure ? (
+              <span className="shrink-0 font-mono text-[11px] font-semibold text-rose-700 tabular-nums">
+                failed
+              </span>
+            ) : row.isBottleneck ? (
               <span className="shrink-0 inline-flex items-center rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-medium text-amber-900">
                 Bottleneck
+              </span>
+            ) : row.status === 'stopped' ? (
+              <span className="shrink-0 font-mono text-[11px] font-medium text-on-surface-variant tabular-nums">
+                stopped
               </span>
             ) : (
               <span className="shrink-0 font-mono text-xs text-on-surface-variant tabular-nums">
@@ -487,9 +657,9 @@ export function RunTimelinePanel({ run, onInspectPartition }: RunTimelinePanelPr
               </span>
             )}
           </div>
-          <div className="flex-1 relative h-10" style={trackMinWidthStyle}>
+          <div className="flex-1 relative isolate h-full">
             {renderGridlines()}
-            {renderBarButton(row.bar, 'h-5', row.isBottleneck)}
+            {renderBarButton(row.bar, 'h-5', row.isBottleneck || row.hasFailure)}
           </div>
         </div>
       );
@@ -501,13 +671,21 @@ export function RunTimelinePanel({ run, onInspectPartition }: RunTimelinePanelPr
         key={row.id}
         data-testid={`timeline-post-job-row-${row.scriptId}`}
         className="flex items-center border-b border-outline-variant/70 hover:bg-surface-container-low/50 transition-colors"
-        style={{ minHeight: ROW_HEIGHT_PX }}
+        style={{ height: ROW_HEIGHT_PX }}
       >
-        <div className="sticky left-0 z-10 w-64 sm:w-72 shrink-0 bg-white px-3.5 py-2 border-r border-outline-variant flex items-center justify-between gap-2">
+        <div className="sticky left-0 z-10 w-64 sm:w-72 shrink-0 h-full bg-white px-3.5 py-2 border-r border-outline-variant flex items-center justify-between gap-2">
           <span className="font-mono text-xs text-on-surface truncate" title={row.scriptName}>
             {row.scriptName}
           </span>
-          {row.isBottleneck ? (
+          {row.status === 'failed' ? (
+            <span className="shrink-0 font-mono text-[11px] font-semibold text-rose-700 tabular-nums">
+              failed
+            </span>
+          ) : row.status === 'stopped' ? (
+            <span className="shrink-0 font-mono text-[11px] font-medium text-on-surface-variant tabular-nums">
+              stopped
+            </span>
+          ) : row.isBottleneck ? (
             <span className="shrink-0 inline-flex items-center rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-medium text-amber-900">
               Bottleneck
             </span>
@@ -517,7 +695,7 @@ export function RunTimelinePanel({ run, onInspectPartition }: RunTimelinePanelPr
             </span>
           )}
         </div>
-        <div className="flex-1 relative h-10" style={trackMinWidthStyle}>
+        <div className="flex-1 relative isolate h-full">
           {renderGridlines()}
           {renderBarButton(row.bar, 'h-5', row.isBottleneck)}
         </div>
@@ -542,11 +720,11 @@ export function RunTimelinePanel({ run, onInspectPartition }: RunTimelinePanelPr
                 key={option.id}
                 type="button"
                 aria-pressed={active}
-                onClick={() => setStageFilter(option.id)}
+                onClick={() => handleStageFilterChange(option.id)}
                 className={`px-3 py-1.5 rounded-full text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary ${
                   active
                     ? 'bg-primary text-on-primary border border-transparent'
-                    : 'bg-white border border-outline-variant text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface'
+                    : 'bg-white border border-outline text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface'
                 }`}
               >
                 {option.label}
@@ -567,7 +745,7 @@ export function RunTimelinePanel({ run, onInspectPartition }: RunTimelinePanelPr
         <div
           role="group"
           aria-label="Timeline zoom"
-          className="inline-flex items-center p-0.5 rounded-lg bg-surface-container-low border border-outline-variant"
+          className="inline-flex items-center p-0.5 rounded-lg bg-surface-container-low border border-outline"
         >
           {ZOOM_OPTIONS.map((option) => {
             const active = zoom === option.value;
@@ -576,10 +754,10 @@ export function RunTimelinePanel({ run, onInspectPartition }: RunTimelinePanelPr
                 key={option.value}
                 type="button"
                 aria-pressed={active}
-                onClick={() => setZoom(option.value)}
+                onClick={() => handleZoomChange(option.value)}
                 className={`px-3 py-1 rounded-md text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary ${
                   active
-                    ? 'bg-white text-on-surface border border-outline-variant shadow-2xs'
+                    ? 'bg-white text-on-surface border border-outline shadow-2xs'
                     : 'text-on-surface-variant hover:text-on-surface border border-transparent'
                 }`}
               >
@@ -606,15 +784,19 @@ export function RunTimelinePanel({ run, onInspectPartition }: RunTimelinePanelPr
       )}
 
       {/* Active Tooltip Card (hover or keyboard focus) */}
-      <div className="relative">
+      <div ref={chartWrapperRef} className="relative">
         {activeTooltip && (
           <div
             id={tooltipId}
             role="tooltip"
             data-testid="timeline-tooltip"
-            className="pointer-events-none absolute top-2 z-50 w-72 rounded-lg border border-outline-variant bg-white p-3 shadow-lg"
+            data-placement={activeTooltip.placement}
+            onMouseEnter={cancelHoverClose}
+            onMouseLeave={() => clearHoverTooltip(activeTooltip.segment.id)}
+            className="absolute z-50 w-72 max-w-[calc(100%-1rem)] rounded-lg border border-outline-variant bg-white p-3 shadow-lg"
             style={{
-              left: `clamp(18rem, calc(18rem + (${activeTooltip.anchorLeftPct}% * 0.65) - 9rem), calc(100% - 19rem))`,
+              left: `${activeTooltip.leftPx}px`,
+              ...activeTooltip.verticalStyle,
             }}
           >
             <div className="flex items-center justify-between gap-2 pb-2 mb-2 border-b border-outline-variant">
@@ -697,9 +879,9 @@ export function RunTimelinePanel({ run, onInspectPartition }: RunTimelinePanelPr
               )}
               {activeTooltip.segment.tooltip.errorKind && (
                 <div className="flex justify-between gap-3">
-                  <dt className="text-on-surface-variant">Error kind:</dt>
-                  <dd className="font-mono text-rose-700 truncate">
-                    {activeTooltip.segment.tooltip.errorKind}
+                  <dt className="text-on-surface-variant shrink-0">Error:</dt>
+                  <dd className="text-rose-700 font-medium text-right wrap-break-word">
+                    {formatErrorSummary(activeTooltip.segment.tooltip.errorKind)}
                   </dd>
                 </div>
               )}
@@ -707,53 +889,59 @@ export function RunTimelinePanel({ run, onInspectPartition }: RunTimelinePanelPr
           </div>
         )}
 
-        {/* Synchronized Horizontal Gantt Chart */}
+        {/* Unified Two-Dimensional Gantt Chart */}
         <ScrollableRegion
-          axis="x"
+          ref={scrollContainerRef}
+          axis="both"
           ariaLabel="Run stage timeline"
-          className="border border-outline-variant rounded-lg bg-white"
+          scrollPaddingTop={TIME_AXIS_HEIGHT_PX + 1}
+          scrollPaddingLeft="18rem"
+          onScroll={handleChartScroll}
+          className={`border border-outline-variant rounded-lg bg-white${
+            shouldVirtualize ? ' max-h-[520px]' : ''
+          }`}
         >
-          {/* Time-Axis Header */}
-          <div className="flex border-b border-outline-variant bg-surface-container-low min-w-full">
-            <div className="sticky left-0 z-10 w-64 sm:w-72 shrink-0 bg-surface-container-low px-3.5 py-2 border-r border-outline-variant text-xs font-medium text-on-surface-variant">
-              Stage / Table / Partition
-            </div>
+          <div data-testid="timeline-scroll-canvas" style={scrollCanvasStyle}>
+            {/* Sticky Top Time-Axis Header */}
             <div
-              className="flex-1 relative h-9 font-mono text-xs text-on-surface-variant tabular-nums"
-              style={trackMinWidthStyle}
+              data-testid="timeline-time-axis"
+              className="sticky top-0 z-20 flex border-b border-outline-variant bg-surface-container-low"
             >
-              {ticks.map((tick) => (
-                <span
-                  key={tick.offsetMs}
-                  className={
-                    tick.isStart
-                      ? 'absolute left-0 top-1/2 -translate-y-1/2 pl-2'
-                      : tick.isEnd
-                        ? 'absolute right-0 top-1/2 -translate-y-1/2 pr-2'
-                        : 'absolute top-1/2 -translate-y-1/2 -translate-x-1/2'
-                  }
-                  style={!tick.isStart && !tick.isEnd ? { left: `${tick.leftPct}%` } : undefined}
-                >
-                  {tick.label}
-                </span>
-              ))}
-            </div>
-          </div>
-
-          {/* Gantt Body */}
-          {flatRows.length === 0 ? (
-            <div className="px-4 py-8 text-center text-xs text-on-surface-variant">
-              {stageFilter === 'failed_retried'
-                ? 'No failed or retried stages recorded for this run.'
-                : 'No timeline stages match the selected filter.'}
-            </div>
-          ) : shouldVirtualize ? (
-            <div
-              ref={scrollContainerRef}
-              data-testid="timeline-virtual-body"
-              className="max-h-[520px] overflow-y-auto"
-            >
+              <div className="sticky left-0 z-30 w-64 sm:w-72 shrink-0 bg-surface-container-low px-3.5 py-2 border-r border-outline-variant text-xs font-medium text-on-surface-variant flex items-center">
+                Stage / Table / Partition
+              </div>
               <div
+                className="flex-1 relative font-mono text-xs text-on-surface-variant tabular-nums"
+                style={{ height: TIME_AXIS_HEIGHT_PX }}
+              >
+                {ticks.map((tick) => (
+                  <span
+                    key={tick.offsetMs}
+                    className={
+                      tick.isStart
+                        ? 'absolute left-0 top-1/2 -translate-y-1/2 pl-2'
+                        : tick.isEnd
+                          ? 'absolute right-0 top-1/2 -translate-y-1/2 pr-2'
+                          : 'absolute top-1/2 -translate-y-1/2 -translate-x-1/2'
+                    }
+                    style={!tick.isStart && !tick.isEnd ? { left: `${tick.leftPct}%` } : undefined}
+                  >
+                    {tick.label}
+                  </span>
+                ))}
+              </div>
+            </div>
+
+            {/* Gantt Body */}
+            {flatRows.length === 0 ? (
+              <div className="px-4 py-8 text-center text-xs text-on-surface-variant">
+                {stageFilter === 'failed_retried'
+                  ? 'No failed or retried stages recorded for this run.'
+                  : 'No timeline stages match the selected filter.'}
+              </div>
+            ) : shouldVirtualize ? (
+              <div
+                data-testid="timeline-virtual-body"
                 style={{
                   height: `${rowVirtualizer.getTotalSize()}px`,
                   position: 'relative',
@@ -771,6 +959,7 @@ export function RunTimelinePanel({ run, onInspectPartition }: RunTimelinePanelPr
                         top: 0,
                         left: 0,
                         width: '100%',
+                        height: `${virtualRow.size}px`,
                         transform: `translateY(${virtualRow.start}px)`,
                       }}
                     >
@@ -779,10 +968,10 @@ export function RunTimelinePanel({ run, onInspectPartition }: RunTimelinePanelPr
                   );
                 })}
               </div>
-            </div>
-          ) : (
-            <div data-testid="timeline-body">{flatRows.map((row) => renderRow(row))}</div>
-          )}
+            ) : (
+              <div data-testid="timeline-body">{flatRows.map((row) => renderRow(row))}</div>
+            )}
+          </div>
         </ScrollableRegion>
       </div>
 
@@ -810,6 +999,10 @@ export function RunTimelinePanel({ run, onInspectPartition }: RunTimelinePanelPr
         <span className="inline-flex items-center gap-1.5">
           <span className="h-2.5 w-3.5 rounded-xs bg-sky-600" aria-hidden="true" />
           Commit / Post-Job
+        </span>
+        <span className="inline-flex items-center gap-1.5">
+          <span className="h-2.5 w-3.5 rounded-xs bg-slate-400" aria-hidden="true" />
+          Stopped
         </span>
       </div>
     </div>

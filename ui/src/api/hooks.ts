@@ -16,7 +16,6 @@ import { queryRetryDelay, shouldRetryQuery } from '../lib/queryRetry';
 import { recordClassificationReviewEcho } from '../lib/realtime/classificationReviewEchoRegistry';
 import { apiCall, apiDownload } from './client';
 import type {
-  AcceptInvitationRequest,
   AbortRunRequest,
   ApprovalDecisionRequest,
   ApprovalQueueEntry,
@@ -25,8 +24,8 @@ import type {
   ClassificationLabel,
   ClassificationRecord,
   ClonePipelineRequest,
+  ImportPipelineRequest,
   ClonePolicyRequest,
-  ConfirmPasswordResetRequest,
   CreateApiTokenRequest,
   CreateClassificationRulePackRequest,
   CreateConnectionRequest,
@@ -51,7 +50,6 @@ import type {
   PolicySubsetEstimateRequest,
   PolicyVersionState,
   PreviewSchemaChangesForDraftResponse,
-  RequestPasswordResetRequest,
   ResetPasswordRequest,
   ApplySchemaChangesToDraftRequest,
   ResolveSchemaChangeRequest,
@@ -910,7 +908,6 @@ export function useCreatePolicy() {
 }
 
 const IMMUTABLE_POLICY_VERSION_STATES: ReadonlySet<PolicyVersionState> = new Set([
-  'approved',
   'rejected',
   'retired',
 ]);
@@ -1286,10 +1283,23 @@ export function usePolicyDecision() {
         queryKey: ['policies', 'include-archived'],
         exact: true,
       });
-      void queryClient.invalidateQueries({
-        queryKey: ['policies', variables.policyId, 'versions', variables.version],
-        exact: true,
-      });
+      if (variables.decision === 'approve') {
+        void queryClient.invalidateQueries({
+          queryKey: ['policies', variables.policyId, 'versions'],
+          predicate: (query) => {
+            if (query.queryKey.length === 4 && query.queryKey[3] === variables.version) {
+              return true;
+            }
+            const cached = query.state.data as PolicyExport | undefined;
+            return cached?.version?.state === 'approved';
+          },
+        });
+      } else {
+        void queryClient.invalidateQueries({
+          queryKey: ['policies', variables.policyId, 'versions', variables.version],
+          exact: true,
+        });
+      }
       void queryClient.invalidateQueries({
         queryKey: ['policies', variables.policyId, 'versions-list'],
       });
@@ -1421,6 +1431,27 @@ export function useClonePipeline() {
       void queryClient.invalidateQueries({ queryKey: ['pipelines'] });
       void queryClient.invalidateQueries({
         queryKey: ['sinks', cloned.sink_id, 'policy-tables'],
+      });
+    },
+  });
+}
+
+export function useExportPipeline() {
+  return useMutation({
+    mutationFn: (pipelineId: string) =>
+      apiCall('get', '/pipelines/{id}/export', { path: { id: pipelineId } }),
+  });
+}
+
+export function useImportPipeline() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (body: ImportPipelineRequest) => apiCall('post', '/pipelines/import', { body }),
+    onSuccess: (imported) => {
+      void queryClient.invalidateQueries({ queryKey: ['pipelines'] });
+      void queryClient.invalidateQueries({ queryKey: ['pipeline-timeline', imported.id] });
+      void queryClient.invalidateQueries({
+        queryKey: ['sinks', imported.sink_id, 'policy-tables'],
       });
     },
   });
@@ -1982,79 +2013,6 @@ export function useRevokeUserInvitation() {
       void queryClient.invalidateQueries({ queryKey: ['users', 'invitations'] });
       void queryClient.invalidateQueries({ queryKey: ['audit'] });
     },
-  });
-}
-
-export function useValidateInvitation(token: string) {
-  return useQuery({
-    queryKey: ['invitations', 'validate', token],
-    enabled: token.length > 0,
-    retry: false,
-    queryFn: ({ signal }) =>
-      apiCall('get', '/invitations/{token}', {
-        path: { token },
-        signal,
-        skipUnauthorizedHandler: true,
-      }),
-  });
-}
-
-export function useAcceptInvitation() {
-  return useMutation({
-    mutationFn: ({ token, body }: { token: string; body: AcceptInvitationRequest }) =>
-      apiCall('post', '/invitations/{token}/accept', {
-        path: { token },
-        body,
-        skipUnauthorizedHandler: true,
-      }),
-  });
-}
-
-export function usePasswordResetStatus(enabled = true) {
-  return useQuery({
-    queryKey: ['auth', 'password-reset', 'status'],
-    enabled,
-    retry: false,
-    queryFn: ({ signal }) =>
-      apiCall('get', '/auth/password-reset/status', {
-        signal,
-        skipUnauthorizedHandler: true,
-      }),
-  });
-}
-
-export function useRequestPasswordReset() {
-  return useMutation({
-    mutationFn: (body: RequestPasswordResetRequest) =>
-      apiCall('post', '/auth/password-reset/request', {
-        body,
-        skipUnauthorizedHandler: true,
-      }),
-  });
-}
-
-export function useValidatePasswordReset(token: string) {
-  return useQuery({
-    queryKey: ['auth', 'password-reset', 'validate', token],
-    enabled: token.length > 0,
-    retry: false,
-    queryFn: ({ signal }) =>
-      apiCall('get', '/auth/password-reset/{token}', {
-        path: { token },
-        signal,
-        skipUnauthorizedHandler: true,
-      }),
-  });
-}
-
-export function useConfirmPasswordReset() {
-  return useMutation({
-    mutationFn: ({ token, body }: { token: string; body: ConfirmPasswordResetRequest }) =>
-      apiCall('post', '/auth/password-reset/{token}/confirm', {
-        path: { token },
-        body,
-        skipUnauthorizedHandler: true,
-      }),
   });
 }
 

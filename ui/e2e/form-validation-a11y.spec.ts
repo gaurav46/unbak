@@ -193,14 +193,45 @@ test.describe('Form validation accessibility (WCAG 2.2)', () => {
     page,
   }) => {
     await page.setViewportSize({ width: 1280, height: 800 });
+    // Strip `keys:read` client-side while keeping `keys:manage` and `notifications:manage`
+    // so NotificationChannelsPanel renders the editable ClearableTextInput UUID field.
+    await page.addInitScript(() => {
+      const origFetch = window.fetch.bind(window);
+      window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+        const response = await origFetch(input, init);
+        const url =
+          typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        if (/\/api\/auth\/(login|me)(\?|$)/.test(url) && response.ok) {
+          const body = (await response.json()) as {
+            permissions?: string[];
+            user?: { permissions?: string[] };
+          };
+          if (Array.isArray(body.permissions)) {
+            body.permissions = body.permissions.filter((perm) => perm !== 'keys:read');
+          }
+          if (body.user && Array.isArray(body.user.permissions)) {
+            body.user.permissions = body.user.permissions.filter((perm) => perm !== 'keys:read');
+          }
+          const headers = new Headers(response.headers);
+          headers.delete('content-length');
+          return new Response(JSON.stringify(body), {
+            status: response.status,
+            statusText: response.statusText,
+            headers,
+          });
+        }
+        return response;
+      };
+    });
     await page.goto('/');
-    await signIn(page, 'riley.operator');
+    await signIn(page, 'casey.admin');
 
     await page
       .getByRole('navigation', { name: 'Primary navigation' })
       .getByRole('link', { name: /security/i })
       .click();
     await expect(page).toHaveURL(/\/security$/);
+    await page.getByRole('tab', { name: /alert channels/i }).click();
 
     const formRegion = page.getByRole('region', { name: /new alert channel/i });
     await formRegion.getByRole('button', { name: /generic https/i }).click();

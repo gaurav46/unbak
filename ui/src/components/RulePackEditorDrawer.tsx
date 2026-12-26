@@ -9,7 +9,7 @@ import {
   type SubmitEvent,
 } from 'react';
 import { QueryClientContext } from '@tanstack/react-query';
-import { AlertTriangle, Plus, Sparkles, Trash2, X } from 'lucide-react';
+import { AlertTriangle, Plus, RefreshCw, Sparkles, Trash2, X } from 'lucide-react';
 import { useCreateTransformPreset, useTransformPresets } from '../api/hooks';
 import type {
   ClassificationLabel,
@@ -118,6 +118,8 @@ export interface RulePackEditorDrawerProps {
   onClearServerError?: () => void;
   onClose: () => void;
   onSubmit: (payload: RulePackFormSubmission) => void;
+  canRescan?: boolean;
+  onSubmitAndRescan?: (payload: RulePackFormSubmission) => void;
 }
 
 let draftKeySeq = 1;
@@ -222,6 +224,8 @@ export function RulePackEditorDrawer({
   onClearServerError,
   onClose,
   onSubmit,
+  canRescan = false,
+  onSubmitAndRescan,
 }: RulePackEditorDrawerProps) {
   const queryClient = useContext(QueryClientContext);
   if (!open) return null;
@@ -239,6 +243,8 @@ export function RulePackEditorDrawer({
         onClearServerError={onClearServerError}
         onClose={onClose}
         onSubmit={onSubmit}
+        canRescan={canRescan}
+        onSubmitAndRescan={onSubmitAndRescan}
       />
     );
   }
@@ -253,6 +259,8 @@ export function RulePackEditorDrawer({
       onClearServerError={onClearServerError}
       onClose={onClose}
       onSubmit={onSubmit}
+      canRescan={canRescan}
+      onSubmitAndRescan={onSubmitAndRescan}
       presets={[]}
       presetsLoading={false}
       creatingPreset={false}
@@ -295,6 +303,8 @@ function RulePackEditorDrawerContent({
   presetsLoading,
   creatingPreset,
   onCreatePreset,
+  canRescan = false,
+  onSubmitAndRescan,
 }: RulePackEditorDrawerContentProps) {
   const titleId = useId();
   const baseId = useId();
@@ -327,6 +337,7 @@ function RulePackEditorDrawerContent({
   const [dismissedStaleToken, setDismissedStaleToken] = useState<string | null>(null);
   const [dismissedServerError, setDismissedServerError] = useState<string | null>(null);
   const [isConfirmingDiscard, setIsConfirmingDiscard] = useState(false);
+  const [submitIntent, setSubmitIntent] = useState<'save' | 'rescan'>('save');
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [localError, setLocalError] = useState<string | null>(null);
   const [localCreatedPresets, setLocalCreatedPresets] = useState<TransformPresetRecord[]>([]);
@@ -578,8 +589,7 @@ function RulePackEditorDrawerContent({
     clearBannerErrors();
   };
 
-  const handleSubmit = (event: SubmitEvent<HTMLFormElement>) => {
-    event.preventDefault();
+  const validateAndBuildSubmission = (): RulePackFormSubmission | null => {
     const nextFieldErrors: Record<string, string> = {};
     let firstInvalidId: string | null = null;
     const recordFieldError = (fieldId: string, message: string) => {
@@ -602,7 +612,7 @@ function RulePackEditorDrawerContent({
       if (firstInvalidId) {
         focusFieldById(firstInvalidId);
       }
-      return;
+      return null;
     }
 
     const seenRuleIds = new Set<string>();
@@ -688,20 +698,38 @@ function RulePackEditorDrawerContent({
       setFieldErrors(nextFieldErrors);
       setLocalError(null);
       focusFieldById(firstInvalidId);
-      return;
+      return null;
     }
 
     setFieldErrors({});
     setLocalError(null);
     setDismissedServerError(null);
-    onSubmit({
+    return {
       name: trimmedName,
       version: trimmedVersion,
       description: description.trim(),
       enabled,
       rules: parsedRules,
-    });
+    };
   };
+
+  const handleSubmit = (event: SubmitEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const submission = validateAndBuildSubmission();
+    if (!submission) return;
+    setSubmitIntent('save');
+    onSubmit(submission);
+  };
+
+  const handleSubmitAndRescan = () => {
+    if (!canRescan || !onSubmitAndRescan) return;
+    const submission = validateAndBuildSubmission();
+    if (!submission) return;
+    setSubmitIntent('rescan');
+    onSubmitAndRescan(submission);
+  };
+
+  const showSaveAndRescan = Boolean(canRescan && onSubmitAndRescan);
 
   const activeServerError =
     serverError && serverError !== dismissedServerError ? serverError : null;
@@ -773,25 +801,40 @@ function RulePackEditorDrawerContent({
               </div>
             </div>
           ) : (
-            <div className="flex items-center justify-end gap-2">
+            <div className="flex flex-wrap items-center justify-end gap-2">
               <OutlinedButton
                 ref={cancelButtonRef}
                 type="button"
                 onClick={handleRequestClose}
                 disabled={saving}
-                className="rounded-lg px-4 py-2 text-sm font-semibold"
+                className="rounded-lg px-3.5 py-2 text-sm font-semibold"
               >
                 Cancel
               </OutlinedButton>
               <ActionButton
                 type="submit"
-                tone="primary"
-                pending={saving}
+                tone={showSaveAndRescan ? 'outlined-primary' : 'primary'}
+                disabled={saving}
+                pending={saving && submitIntent === 'save'}
                 pendingLabel="Saving…"
-                className="rounded-lg px-4 py-2 text-sm font-semibold shadow-xs"
+                className="rounded-lg px-3.5 py-2 text-sm font-semibold shadow-xs"
               >
                 {mode === 'create' ? 'Create Rule Pack' : 'Save Rule Pack'}
               </ActionButton>
+              {showSaveAndRescan && (
+                <ActionButton
+                  type="button"
+                  tone="primary"
+                  disabled={saving}
+                  pending={saving && submitIntent === 'rescan'}
+                  pendingLabel="Saving…"
+                  onClick={handleSubmitAndRescan}
+                  icon={<RefreshCw className="h-4 w-4" aria-hidden="true" />}
+                  className="rounded-lg px-3.5 py-2 text-sm font-semibold shadow-xs"
+                >
+                  Save &amp; Re-scan
+                </ActionButton>
+              )}
             </div>
           )}
         </div>

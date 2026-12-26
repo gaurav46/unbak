@@ -10,6 +10,7 @@ import {
 import { createPortal } from 'react-dom';
 import type { SimilarColumnMember } from '../api/types';
 import type { RowSimilarityInfo } from '../lib/columnSimilarity';
+import { ScrollableRegion } from './ScrollableRegion';
 
 export interface SimilarColumnsPopoverProps {
   /** Pre-indexed similarity info for this row. */
@@ -24,6 +25,34 @@ export interface SimilarColumnsPopoverProps {
 
 const VIEWPORT_MARGIN = 8;
 const POPOVER_GAP = 8;
+const FOCUSABLE_SELECTOR =
+  'a[href], area[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), iframe, [contenteditable]:not([contenteditable="false"]), [tabindex]:not([tabindex="-1"])';
+
+function isElementFocusable(el: HTMLElement, boundary: HTMLElement): boolean {
+  if (el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true') {
+    return false;
+  }
+  if (el.hidden || el.closest('[hidden], [inert]')) {
+    return false;
+  }
+
+  let current: HTMLElement | null = el;
+  while (current && current !== boundary) {
+    const style = window.getComputedStyle(current);
+    if (style.display === 'none' || style.visibility === 'hidden') {
+      return false;
+    }
+    current = current.parentElement;
+  }
+
+  return true;
+}
+
+function getFocusableElements(container: HTMLElement): HTMLElement[] {
+  return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter((el) =>
+    isElementFocusable(el, container),
+  );
+}
 
 function formatMemberAction(member: SimilarColumnMember): {
   label: string;
@@ -120,12 +149,46 @@ export function SimilarColumnsPopover({
 
   useEffect(() => {
     if (!isOpen) return;
+    const popoverEl = popoverRef.current;
+    if (!popoverEl) return;
+    const focusable = getFocusableElements(popoverEl);
+    (focusable[0] ?? popoverEl).focus();
+  }, [isOpen]);
+
+  useEffect(() => {
+    if (!isOpen) return;
 
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         event.preventDefault();
         event.stopPropagation();
         close(true);
+        return;
+      }
+
+      if (event.key === 'Tab') {
+        const popoverEl = popoverRef.current;
+        if (!popoverEl) return;
+        const focusable = getFocusableElements(popoverEl);
+        if (focusable.length === 0) {
+          event.preventDefault();
+          popoverEl.focus();
+          return;
+        }
+        const first = focusable[0]!;
+        const last = focusable[focusable.length - 1]!;
+        const active = document.activeElement;
+        const activeIndex = active instanceof HTMLElement ? focusable.indexOf(active) : -1;
+
+        if (event.shiftKey) {
+          if (activeIndex <= 0) {
+            event.preventDefault();
+            last.focus();
+          }
+        } else if (activeIndex === -1 || activeIndex === focusable.length - 1) {
+          event.preventDefault();
+          first.focus();
+        }
       }
     };
 
@@ -165,10 +228,27 @@ export function SimilarColumnsPopover({
       close(false);
     };
 
+    const handleWindowScroll = (event: Event) => {
+      const target = event.target;
+      if (target instanceof Node && popoverRef.current?.contains(target)) {
+        return;
+      }
+      if (
+        scrollEl &&
+        target === scrollEl &&
+        scrollEl.scrollTop === initialScrollTop &&
+        scrollEl.scrollLeft === initialScrollLeft
+      ) {
+        return;
+      }
+      close(false);
+    };
+
     document.addEventListener('keydown', handleKeyDown);
     document.addEventListener('pointerdown', handlePointerDown);
     document.addEventListener('focusin', handleFocusIn);
     window.addEventListener('resize', handleResize, { passive: true });
+    window.addEventListener('scroll', handleWindowScroll, { capture: true, passive: true });
     scrollEl?.addEventListener('scroll', handleContainerScroll, { passive: true });
 
     return () => {
@@ -176,6 +256,7 @@ export function SimilarColumnsPopover({
       document.removeEventListener('pointerdown', handlePointerDown);
       document.removeEventListener('focusin', handleFocusIn);
       window.removeEventListener('resize', handleResize);
+      window.removeEventListener('scroll', handleWindowScroll, true);
       scrollEl?.removeEventListener('scroll', handleContainerScroll);
     };
   }, [isOpen, close, scrollContainerRef]);
@@ -203,12 +284,13 @@ export function SimilarColumnsPopover({
           <div
             ref={popoverRef}
             id={popoverId}
+            tabIndex={-1}
             role="dialog"
             aria-labelledby={headingId}
             aria-describedby={reasonId}
             data-testid="similar-columns-popover"
             style={{ position: 'fixed', top: VIEWPORT_MARGIN, left: VIEWPORT_MARGIN }}
-            className="z-50 w-96 max-w-[calc(100vw-16px)] rounded-xl border border-slate-200 bg-white p-4 text-left shadow-lg space-y-3"
+            className="z-50 w-96 max-w-[calc(100vw-16px)] rounded-xl border border-slate-200 bg-white p-4 text-left shadow-lg space-y-3 focus-ring-visible"
           >
             <div className="space-y-0.5">
               <h4 id={headingId} className="text-sm font-semibold text-slate-900">
@@ -220,7 +302,11 @@ export function SimilarColumnsPopover({
               </p>
             </div>
 
-            <div className="max-h-56 overflow-y-auto divide-y divide-slate-100 rounded-lg border border-slate-200">
+            <ScrollableRegion
+              axis="y"
+              ariaLabelledBy={headingId}
+              className="max-h-56 divide-y divide-slate-100 rounded-lg border border-slate-200 focus-visible:outline-2 focus-visible:outline-sky-600"
+            >
               {similarity.similarColumns.map((member) => {
                 const actionBadge = formatMemberAction(member);
                 const fullName = `${member.table_ref}.${member.column_name}`;
@@ -257,7 +343,7 @@ export function SimilarColumnsPopover({
                   </div>
                 );
               })}
-            </div>
+            </ScrollableRegion>
 
             <div className="flex items-center gap-2 pt-0.5">
               {onFilterSimilarColumns && (
