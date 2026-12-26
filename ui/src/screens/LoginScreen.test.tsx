@@ -506,39 +506,79 @@ describe('LoginScreen', () => {
     expect(pqcKeyRequests).toBe(3);
   });
 
-  it('shows an error banner with Retry when password reset status lookup fails and recovers on Retry', async () => {
+  it('shows an error banner with Retry when password reset status returns 503 and recovers on retry', async () => {
     const user = userEvent.setup();
-    let statusOffline = true;
+    let statusCalls = 0;
+    let statusResponse: 'error' | 'smtp_disabled' | 'smtp_enabled' = 'error';
 
     server.use(
       http.get(`${API_BASE}/auth/password-reset/status`, () => {
-        if (statusOffline) {
+        statusCalls += 1;
+        if (statusResponse === 'error') {
           return new HttpResponse('Service Unavailable', {
             status: 503,
             headers: { 'Content-Type': 'text/plain' },
           });
         }
-        return HttpResponse.json({ smtp_configured: true });
+        return HttpResponse.json({
+          smtp_configured: statusResponse === 'smtp_enabled',
+          available: statusResponse === 'smtp_enabled',
+        });
       }),
     );
 
     render(<App />);
-    await screen.findByRole('button', { name: /^sign in$/i });
+    await screen.findByRole('button', { name: /forgot password/i });
     await user.click(screen.getByRole('button', { name: /forgot password/i }));
 
     const resetSection = screen.getByRole('region', { name: /reset password/i });
-    const alert = await within(resetSection).findByRole('alert');
-    expect(alert).toHaveTextContent(/unable to check password reset availability/i);
+    await waitFor(() => {
+      expect(within(resetSection).getByRole('alert')).toHaveTextContent(
+        /unable to check password reset availability/i,
+      );
+    });
     expect(
       within(resetSection).queryByRole('form', { name: /request password reset/i }),
     ).not.toBeInTheDocument();
+    expect(
+      within(resetSection).queryByRole('button', { name: /send reset link/i }),
+    ).not.toBeInTheDocument();
+    expect(statusCalls).toBe(1);
 
-    statusOffline = false;
+    // Retry recovers to the email reset form when SMTP is configured.
+    statusResponse = 'smtp_enabled';
     await user.click(within(resetSection).getByRole('button', { name: /^retry$/i }));
 
-    expect(
-      await within(resetSection).findByRole('form', { name: /request password reset/i }),
-    ).toBeInTheDocument();
+    await waitFor(() => {
+      expect(
+        within(resetSection).getByRole('form', { name: /request password reset/i }),
+      ).toBeInTheDocument();
+    });
+    expect(within(resetSection).queryByRole('alert')).not.toBeInTheDocument();
+    expect(within(resetSection).getByRole('button', { name: /send reset link/i })).toBeEnabled();
+    expect(statusCalls).toBe(2);
+
+    // Close and reopen while failing, then recover to the SMTP-disabled notice.
+    statusResponse = 'error';
+    await user.click(within(resetSection).getByRole('button', { name: /back to sign in/i }));
+    await user.click(screen.getByRole('button', { name: /forgot password/i }));
+
+    const reopenedSection = screen.getByRole('region', { name: /reset password/i });
+    await waitFor(() => {
+      expect(within(reopenedSection).getByRole('alert')).toHaveTextContent(
+        /unable to check password reset availability/i,
+      );
+    });
+
+    statusResponse = 'smtp_disabled';
+    await user.click(within(reopenedSection).getByRole('button', { name: /^retry$/i }));
+
+    await waitFor(() => {
+      expect(
+        within(reopenedSection).getByText(/self-service email reset is not enabled/i),
+      ).toBeInTheDocument();
+    });
+    expect(within(reopenedSection).queryByRole('alert')).not.toBeInTheDocument();
   });
 
   it('renders an amber warning banner instead of green confirmation when password reset returns accepted: false', async () => {

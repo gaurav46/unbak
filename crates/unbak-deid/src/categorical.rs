@@ -9,18 +9,21 @@
 //!   optional positive integer weights into a cumulative-weight lookup table for O(log K) sampling.
 //! - When `consistent == true`, sampling derives unbiased draws from domain-separated HMAC-SHA256
 //!   entity seeds ([`DOMAIN_CATEGORICAL`] / [`DOMAIN_CUSTOM_CATEGORICAL`]). When `consistent == false`,
-//!   sampling draws unbiased values from the OS CSPRNG (`getrandom::fill`).
+//!   sampling lazily seeds a zeroized counter-mode HMAC-SHA256 CSPRNG stream from OS entropy
+//!   (`getrandom::fill`) and draws unbiased values via rejection sampling.
 
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
 use arrow_array::builder::GenericStringBuilder;
 use arrow_array::{Array, ArrayRef, GenericStringArray, OffsetSizeTrait};
 use arrow_schema::DataType;
+use hmac::{Hmac, KeyInit, Mac};
+use sha2::Sha256;
 use unbak_core::SecretBytes;
 use unbak_policy::{CustomCategoryValue, EntityType, validate_custom_categories};
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::downcast;
 use crate::entity::{
@@ -37,7 +40,7 @@ use crate::error::{DeidError, Result};
 #[derive(Clone)]
 pub struct CategoricalProfiler {
     max_categories: usize,
-    counts: BTreeMap<String, u64>,
+    counts: HashMap<String, u64>,
     null_count: u64,
     total_rows: u64,
 }
@@ -56,10 +59,10 @@ impl fmt::Debug for CategoricalProfiler {
 impl CategoricalProfiler {
     /// Create a new profiler enforcing a maximum of `max_categories` distinct non-null values.
     #[must_use]
-    pub const fn new(max_categories: usize) -> Self {
+    pub fn new(max_categories: usize) -> Self {
         Self {
             max_categories,
-            counts: BTreeMap::new(),
+            counts: HashMap::new(),
             null_count: 0,
             total_rows: 0,
         }
@@ -155,13 +158,16 @@ impl CategoricalProfiler {
     /// Finalize accumulated counts into an immutable [`CategoricalProfile`] for Pass 2 resampling.
     #[must_use]
     pub fn finish(self) -> CategoricalProfile {
-        let mut values = Vec::with_capacity(self.counts.len());
-        let mut cumulative_weights = Vec::with_capacity(self.counts.len());
+        let mut entries: Vec<(String, u64)> = self
+            .counts
+            .into_iter()
+            .filter(|&(_, count)| count > 0)
+            .collect();
+        entries.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+        let mut values = Vec::with_capacity(entries.len());
+        let mut cumulative_weights = Vec::with_capacity(entries.len());
         let mut running: u64 = 0;
-        for (val, count) in self.counts {
-            if count == 0 {
-                continue;
-            }
+        for (val, count) in entries {
             running = running.saturating_add(count);
             values.push(val);
             cumulative_weights.push(running);
@@ -306,43 +312,110 @@ impl WeightedCategoryTable {
     }
 }
 
-/// Zeroized CSPRNG byte buffer for unkeyed categorical sampling.
-#[derive(Zeroize, ZeroizeOnDrop)]
-struct RngBuf {
-    buf: [u8; 64],
-    pos: usize,
-    len: usize,
+/// Lazily seeded, automatically zeroized counter-mode `HMAC-SHA256` CSPRNG stream for unkeyed
+/// categorical sampling.
+pub(crate) struct CategoricalCsprngStream {
+    mac: Option<Hmac<Sha256>>,
+    counter: u64,
+    rng_buf: [u8; 32],
+    rng_pos: usize,
+    #[cfg(test)]
+    seed_count: usize,
 }
 
-impl RngBuf {
-    const fn new() -> Self {
+impl Default for CategoricalCsprngStream {
+    fn default() -> Self {
         Self {
-            buf: [0_u8; 64],
-            pos: 0,
-            len: 0,
+            mac: None,
+            counter: 0,
+            rng_buf: [0_u8; 32],
+            rng_pos: 32,
+            #[cfg(test)]
+            seed_count: 0,
         }
+    }
+}
+
+impl fmt::Debug for CategoricalCsprngStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("CategoricalCsprngStream(<redacted>)")
+    }
+}
+
+impl Zeroize for CategoricalCsprngStream {
+    fn zeroize(&mut self) {
+        self.mac = None;
+        self.counter.zeroize();
+        self.rng_buf.zeroize();
+        self.rng_pos = self.rng_buf.len();
+    }
+}
+
+impl Drop for CategoricalCsprngStream {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for CategoricalCsprngStream {}
+
+impl CategoricalCsprngStream {
+    #[cfg(test)]
+    pub(crate) const fn seed_count(&self) -> usize {
+        self.seed_count
+    }
+
+    fn seed_mac(column: &str, operation: &'static str) -> Result<Hmac<Sha256>> {
+        let mut seed = Zeroizing::new([0_u8; 32]);
+        getrandom::fill(&mut seed[..]).map_err(|_| DeidError::RngFailed {
+            column: column.to_owned(),
+            operation,
+        })?;
+        // HMAC-SHA256 accepts keys of any length (RFC 2104); `new_from_slice` is infallible for HMAC.
+        #[expect(clippy::expect_used)]
+        Ok(Hmac::<Sha256>::new_from_slice(&seed[..]).expect("HMAC-SHA256 accepts any key size"))
+    }
+
+    fn refill(&mut self, column: &str, operation: &'static str) -> Result<()> {
+        if self.counter == u64::MAX {
+            self.mac = None;
+            self.counter = 0;
+        }
+        let base_mac = if let Some(mac) = self.mac.as_ref() {
+            mac
+        } else {
+            let mac = Self::seed_mac(column, operation)?;
+            #[cfg(test)]
+            {
+                self.seed_count += 1;
+            }
+            self.counter = 0;
+            self.mac.insert(mac)
+        };
+        let mut block_mac = base_mac.clone();
+        block_mac.update(&self.counter.to_be_bytes());
+        let digest = block_mac.finalize().into_bytes();
+        self.rng_buf.copy_from_slice(&digest);
+        self.counter += 1;
+        self.rng_pos = 0;
+        Ok(())
     }
 
     fn next_u64(&mut self, column: &str, operation: &'static str) -> Result<u64> {
-        if self.pos + 8 > self.len {
-            getrandom::fill(&mut self.buf).map_err(|_| DeidError::RngFailed {
-                column: column.to_owned(),
-                operation,
-            })?;
-            self.pos = 0;
-            self.len = self.buf.len();
+        if self.rng_pos + 8 > self.rng_buf.len() {
+            self.refill(column, operation)?;
         }
         let chunk: [u8; 8] = [
-            self.buf[self.pos],
-            self.buf[self.pos + 1],
-            self.buf[self.pos + 2],
-            self.buf[self.pos + 3],
-            self.buf[self.pos + 4],
-            self.buf[self.pos + 5],
-            self.buf[self.pos + 6],
-            self.buf[self.pos + 7],
+            self.rng_buf[self.rng_pos],
+            self.rng_buf[self.rng_pos + 1],
+            self.rng_buf[self.rng_pos + 2],
+            self.rng_buf[self.rng_pos + 3],
+            self.rng_buf[self.rng_pos + 4],
+            self.rng_buf[self.rng_pos + 5],
+            self.rng_buf[self.rng_pos + 6],
+            self.rng_buf[self.rng_pos + 7],
         ];
-        self.pos += 8;
+        self.rng_pos += 8;
         Ok(u64::from_be_bytes(chunk))
     }
 
@@ -391,6 +464,7 @@ fn uniform_u64_from_seed(seed: &[u8; 32], total_weight: u64) -> u64 {
 /// Returns [`DeidError::UnsupportedType`] for non-UTF-8 columns, [`DeidError::LengthMismatch`] if
 /// `entity_keys` length mismatches `array.len()`, or [`DeidError::RngFailed`] if the OS CSPRNG
 /// fails in unkeyed mode.
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn categorical_array_with_profile(
     column: &str,
     array: &dyn Array,
@@ -399,6 +473,7 @@ pub(crate) fn categorical_array_with_profile(
     entity_keys: Option<&EntityKeyColumn<'_>>,
     row_indices: Option<&[usize]>,
     key: Option<&SecretBytes>,
+    rng: &mut CategoricalCsprngStream,
 ) -> Result<ArrayRef> {
     if let Some(keys) = entity_keys {
         let expected_len = row_indices.map_or(array.len(), <[usize]>::len);
@@ -424,6 +499,7 @@ pub(crate) fn categorical_array_with_profile(
                 entity_keys,
                 row_indices,
                 key,
+                rng,
             )?;
             Ok(Arc::new(out))
         }
@@ -440,6 +516,7 @@ pub(crate) fn categorical_array_with_profile(
                 entity_keys,
                 row_indices,
                 key,
+                rng,
             )?;
             Ok(Arc::new(out))
         }
@@ -458,6 +535,7 @@ pub(crate) fn categorical_array_with_profile(
 /// Returns [`DeidError::UnsupportedType`] for non-UTF-8 columns, [`DeidError::LengthMismatch`] if
 /// `entity_keys` length mismatches `array.len()`, or [`DeidError::RngFailed`] if the OS CSPRNG
 /// fails in unkeyed mode.
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn custom_categorical_array_with_table(
     column: &str,
     array: &dyn Array,
@@ -466,6 +544,7 @@ pub(crate) fn custom_categorical_array_with_table(
     entity_keys: Option<&EntityKeyColumn<'_>>,
     row_indices: Option<&[usize]>,
     key: Option<&SecretBytes>,
+    rng: &mut CategoricalCsprngStream,
 ) -> Result<ArrayRef> {
     if let Some(keys) = entity_keys {
         let expected_len = row_indices.map_or(array.len(), <[usize]>::len);
@@ -491,6 +570,7 @@ pub(crate) fn custom_categorical_array_with_table(
                 entity_keys,
                 row_indices,
                 key,
+                rng,
             )?;
             Ok(Arc::new(out))
         }
@@ -507,6 +587,7 @@ pub(crate) fn custom_categorical_array_with_table(
                 entity_keys,
                 row_indices,
                 key,
+                rng,
             )?;
             Ok(Arc::new(out))
         }
@@ -531,6 +612,7 @@ pub fn categorical_array(
     key: Option<&SecretBytes>,
 ) -> Result<ArrayRef> {
     let ek_col = entity_keys.map(EntityKeyColumn::from_slice);
+    let mut rng = CategoricalCsprngStream::default();
     categorical_array_with_profile(
         column,
         array,
@@ -539,6 +621,7 @@ pub fn categorical_array(
         ek_col.as_ref(),
         None,
         key,
+        &mut rng,
     )
 }
 
@@ -557,6 +640,7 @@ pub fn custom_categorical_array(
 ) -> Result<ArrayRef> {
     let table = WeightedCategoryTable::from_entries("<standalone>", column, entries)?;
     let ek_col = entity_keys.map(EntityKeyColumn::from_slice);
+    let mut rng = CategoricalCsprngStream::default();
     custom_categorical_array_with_table(
         column,
         array,
@@ -565,6 +649,7 @@ pub fn custom_categorical_array(
         ek_col.as_ref(),
         None,
         key,
+        &mut rng,
     )
 }
 
@@ -580,6 +665,7 @@ fn resample_string_array<'a, O, F>(
     entity_keys: Option<&EntityKeyColumn<'_>>,
     row_indices: Option<&[usize]>,
     key: Option<&SecretBytes>,
+    rng: &mut CategoricalCsprngStream,
 ) -> Result<GenericStringArray<O>>
 where
     O: OffsetSizeTrait,
@@ -620,7 +706,6 @@ where
             builder.append_value(pick_fn(draw));
         }
     } else {
-        let mut rng = RngBuf::new();
         for i in 0..len {
             if arr.is_null(i) {
                 builder.append_null();
@@ -646,6 +731,7 @@ pub(crate) fn sample_custom_categorical_leaf<'a>(
     consistent_prefix: Option<&FramedHmacPrefix>,
     entity_key: Option<&str>,
     scope_bytes: &[u8],
+    rng: &mut CategoricalCsprngStream,
 ) -> Result<&'a str> {
     let draw = if let Some(prefix) = consistent_prefix {
         let seed = match entity_key {
@@ -658,7 +744,6 @@ pub(crate) fn sample_custom_categorical_leaf<'a>(
         };
         uniform_u64_from_seed(&seed, table.total_weight())
     } else {
-        let mut rng = RngBuf::new();
         rng.sample_uniform_u64(table.total_weight(), column, "custom_categorical")?
     };
     Ok(table.pick(draw))
@@ -910,6 +995,7 @@ mod tests {
             .map(|i| Some(Sensitive::new(format!("E{}", i % 250))))
             .collect();
 
+        let mut rng = CategoricalCsprngStream::default();
         let out = custom_categorical_array_with_table(
             "plan_tier",
             &arr,
@@ -918,6 +1004,7 @@ mod tests {
             Some(&EntityKeyColumn::from_slice(&ekeys)),
             None,
             Some(&key),
+            &mut rng,
         )
         .expect("custom categorical");
 
@@ -944,5 +1031,174 @@ mod tests {
 
         // Entity E1 appears at row 1 and row 251 -> must produce identical output.
         assert_eq!(out_arr.value(1), out_arr.value(251));
+    }
+
+    #[test]
+    fn categorical_profiler_finish_canonical_utf8_order_regardless_of_arrival_or_merge_order() {
+        let mut p1 = CategoricalProfiler::new(16);
+        p1.observe_array(
+            "tier",
+            &StringArray::from(vec![
+                Some("Zulu"),
+                Some("Alpha"),
+                None,
+                Some("Mike"),
+                Some("Alpha"),
+                Some("Bravo"),
+                Some("Zulu"),
+                Some("Zulu"),
+            ]),
+        )
+        .expect("observe p1");
+
+        let mut p2a = CategoricalProfiler::new(16);
+        p2a.observe_array(
+            "tier",
+            &StringArray::from(vec![Some("Bravo"), Some("Zulu"), None, Some("Alpha")]),
+        )
+        .expect("observe p2a");
+        let mut p2b = CategoricalProfiler::new(16);
+        p2b.observe_array(
+            "tier",
+            &StringArray::from(vec![
+                Some("Zulu"),
+                Some("Mike"),
+                Some("Alpha"),
+                Some("Zulu"),
+            ]),
+        )
+        .expect("observe p2b");
+        p2a.merge(p2b, "tier").expect("merge");
+
+        let prof1 = p1.finish();
+        let prof2 = p2a.finish();
+        assert_eq!(prof1, prof2);
+        assert_eq!(prof1.values, vec!["Alpha", "Bravo", "Mike", "Zulu"]);
+        assert_eq!(prof1.cumulative_weights, vec![2, 3, 4, 7]);
+        assert_eq!(prof1.total_weight(), 7);
+        assert_eq!(prof1.null_count(), 1);
+        assert_eq!(prof1.total_rows(), 8);
+    }
+
+    #[test]
+    fn categorical_csprng_stream_lazy_seeding_single_seed_reseed_and_zeroize() {
+        let mut stream = CategoricalCsprngStream::default();
+        assert!(stream.mac.is_none());
+        assert_eq!(stream.seed_count(), 0);
+
+        // `total_weight <= 1` skips OS RNG seeding.
+        assert_eq!(
+            stream
+                .sample_uniform_u64(0, "tier", "categorical")
+                .expect("weight 0"),
+            0
+        );
+        assert_eq!(
+            stream
+                .sample_uniform_u64(1, "tier", "categorical")
+                .expect("weight 1"),
+            0
+        );
+        assert!(stream.mac.is_none());
+        assert_eq!(stream.seed_count(), 0);
+
+        // 500 draws should seed once and advance counter across many 32-byte blocks.
+        for _ in 0..500 {
+            let draw = stream
+                .sample_uniform_u64(100, "tier", "categorical")
+                .expect("draw");
+            assert!(draw < 100);
+        }
+        assert!(stream.mac.is_some());
+        assert_eq!(stream.seed_count(), 1);
+        assert!(stream.counter >= 125);
+
+        // Force counter to u64::MAX and exhaust current block; next draw must reseed and reset counter.
+        stream.counter = u64::MAX;
+        stream.rng_pos = stream.rng_buf.len();
+        let _ = stream
+            .sample_uniform_u64(100, "tier", "categorical")
+            .expect("reseed at u64::MAX");
+        assert!(stream.mac.is_some());
+        assert_eq!(stream.seed_count(), 2);
+        assert_eq!(stream.counter, 1);
+
+        // Zeroize clears HMAC state and buffer; subsequent draw lazily reseeds.
+        stream.zeroize();
+        assert!(stream.mac.is_none());
+        assert_eq!(stream.counter, 0);
+        assert_eq!(stream.rng_buf, [0_u8; 32]);
+        assert_eq!(stream.rng_pos, 32);
+
+        let _ = stream
+            .sample_uniform_u64(10, "tier", "categorical")
+            .expect("reseed after zeroize");
+        assert!(stream.mac.is_some());
+        assert_eq!(stream.seed_count(), 3);
+        assert_eq!(stream.counter, 1);
+    }
+
+    #[test]
+    fn unkeyed_columnar_categorical_and_custom_categorical_reuse_single_seed() {
+        let input: Vec<Option<&str>> = (0..256)
+            .map(|i| if i % 16 == 0 { None } else { Some("orig") })
+            .collect();
+        let arr: ArrayRef = Arc::new(StringArray::from(input));
+
+        let mut profiler = CategoricalProfiler::new(8);
+        profiler
+            .observe_array(
+                "tier",
+                &StringArray::from(vec![Some("Gold"), Some("Silver"), Some("Bronze")]),
+            )
+            .expect("observe");
+        let profile = profiler.finish();
+
+        let table = WeightedCategoryTable::from_entries(
+            "dbo.Patients",
+            "tier",
+            &[
+                CustomCategoryValue {
+                    value: "A".into(),
+                    weight: Some(3),
+                },
+                CustomCategoryValue {
+                    value: "B".into(),
+                    weight: Some(7),
+                },
+            ],
+        )
+        .expect("table");
+
+        let mut rng = CategoricalCsprngStream::default();
+        let _ = categorical_array_with_profile(
+            "tier",
+            &arr,
+            &profile,
+            &EntityType::Patient,
+            None,
+            None,
+            None,
+            &mut rng,
+        )
+        .expect("unkeyed categorical");
+        assert_eq!(rng.seed_count(), 1);
+
+        let _ = custom_categorical_array_with_table(
+            "tier",
+            &arr,
+            &table,
+            &EntityType::Patient,
+            None,
+            None,
+            None,
+            &mut rng,
+        )
+        .expect("unkeyed custom_categorical");
+        assert_eq!(
+            rng.seed_count(),
+            1,
+            "reusing one stream across both columns must only seed once"
+        );
     }
 }
