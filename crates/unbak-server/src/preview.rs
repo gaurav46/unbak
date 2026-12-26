@@ -828,9 +828,12 @@ fn execute_row_aligned_preview(
         let mut cell_dropped: Vec<bool> = vec![false; matched_rows];
 
         // Partition non-null rows into base-rule rows vs overridden rows.
+        let base_ref_col_idx = rule_consistent_with(&resolved.rule)
+            .and_then(|name| source_col_index.get(name).copied());
         let mut base_row_positions: Vec<usize> = Vec::new();
         let mut base_inputs: Vec<String> = Vec::new();
         let mut base_entity_keys: Vec<Option<Sensitive<String>>> = Vec::new();
+        let mut base_ref_keys: Vec<Option<Sensitive<String>>> = Vec::new();
 
         for r in 0..matched_rows {
             if let Some(ov) = per_row_overrides[r].get(&col_rule.column) {
@@ -857,6 +860,14 @@ fn execute_row_aligned_preview(
                     let one_ek = [row_entity_keys[r]
                         .as_ref()
                         .map(|s| Sensitive::new(s.expose_secret().clone()))];
+                    let one_ref_keys = rule_consistent_with(&ov_rule)
+                        .and_then(|name| source_col_index.get(name).copied())
+                        .map(|ref_ci| {
+                            [filtered_rows[r]
+                                .get(ref_ci)
+                                .and_then(|v| v.as_deref())
+                                .map(|s| Sensitive::new(s.to_owned()))]
+                        });
                     let pairs = apply_preview_transform_with_entity_keys(
                         ctx.policy_id,
                         table_ref,
@@ -867,6 +878,7 @@ fn execute_row_aligned_preview(
                         ov_key_name.as_deref(),
                         &one_input,
                         &one_ek,
+                        one_ref_keys.as_ref().map(<[_; 1]>::as_slice),
                         &mut resolved.warnings,
                     )?;
                     if let Some(pair) = pairs.into_iter().next() {
@@ -883,6 +895,14 @@ fn execute_row_aligned_preview(
                         .as_ref()
                         .map(|s| Sensitive::new(s.expose_secret().clone())),
                 );
+                if let Some(ref_ci) = base_ref_col_idx {
+                    base_ref_keys.push(
+                        filtered_rows[r]
+                            .get(ref_ci)
+                            .and_then(|v| v.as_deref())
+                            .map(|s| Sensitive::new(s.to_owned())),
+                    );
+                }
             }
         }
 
@@ -897,6 +917,7 @@ fn execute_row_aligned_preview(
                 resolved.key_name.as_deref(),
                 &base_inputs,
                 &base_entity_keys,
+                base_ref_col_idx.map(|_| base_ref_keys.as_slice()),
                 &mut resolved.warnings,
             )?;
             for (pos, pair) in base_row_positions.into_iter().zip(pairs) {
@@ -2281,6 +2302,41 @@ impl PreparedTableCompilerInput {
     }
 }
 
+fn rule_consistent_with(rule: &ColumnRule) -> Option<&str> {
+    match rule {
+        ColumnRule::CharacterScramble {
+            consistent: true,
+            consistent_with,
+            ..
+        }
+        | ColumnRule::Noise {
+            consistent: true,
+            consistent_with,
+            ..
+        }
+        | ColumnRule::Categorical {
+            consistent: true,
+            consistent_with,
+            ..
+        }
+        | ColumnRule::CustomCategorical {
+            consistent: true,
+            consistent_with,
+            ..
+        }
+        | ColumnRule::DateShift {
+            consistent_with, ..
+        }
+        | ColumnRule::Fake {
+            consistent_with, ..
+        } => consistent_with
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+        _ => None,
+    }
+}
+
 #[expect(clippy::too_many_arguments)]
 fn apply_preview_transform(
     policy_id: Uuid,
@@ -2304,6 +2360,7 @@ fn apply_preview_transform(
         effective_key_name,
         inputs,
         &entity_keys,
+        None,
         warnings,
     )
 }
@@ -2319,6 +2376,7 @@ fn apply_preview_transform_with_entity_keys(
     effective_key_name: Option<&str>,
     inputs: &[String],
     entity_keys: &[Option<Sensitive<String>>],
+    ref_keys: Option<&[Option<Sensitive<String>>]>,
     warnings: &mut Vec<String>,
 ) -> Result<Vec<PreviewSamplePair>> {
     if inputs.is_empty() {
@@ -2398,7 +2456,7 @@ fn apply_preview_transform_with_entity_keys(
                 arr.as_ref(),
                 *kind,
                 entity_type,
-                entity_keys,
+                ref_keys.unwrap_or(entity_keys),
                 link_group.as_deref(),
                 &key,
             )
@@ -2420,7 +2478,7 @@ fn apply_preview_transform_with_entity_keys(
                         column,
                         arr.as_ref(),
                         entity_type,
-                        entity_keys,
+                        ref_keys.unwrap_or(entity_keys),
                         &key,
                         *max_days,
                         *generalize_over_89,
@@ -2591,7 +2649,7 @@ fn apply_preview_transform_with_entity_keys(
                 *preserve_case,
                 entity_type,
                 key.as_ref(),
-                None,
+                ref_keys,
             ) {
                 Ok(out) => Ok(pair_inputs_and_outputs(inputs, out.as_ref())),
                 Err(err) => {
@@ -2707,7 +2765,7 @@ fn apply_preview_transform_with_entity_keys(
                 *preserve_nulls,
                 entity_type,
                 key.as_ref(),
-                None,
+                ref_keys,
             ) {
                 Ok(out) => Ok(pair_inputs_and_outputs(inputs, out.as_ref())),
                 Err(err) => {
@@ -2773,7 +2831,7 @@ fn apply_preview_transform_with_entity_keys(
                 arr.as_ref(),
                 &profile,
                 entity_type,
-                Some(entity_keys),
+                ref_keys.or(Some(entity_keys)),
                 key.as_ref(),
             ) {
                 Ok(out) => Ok(pair_inputs_and_outputs(inputs, out.as_ref())),
@@ -2807,7 +2865,7 @@ fn apply_preview_transform_with_entity_keys(
                 arr.as_ref(),
                 values,
                 entity_type,
-                Some(entity_keys),
+                ref_keys.or(Some(entity_keys)),
                 key.as_ref(),
             ) {
                 Ok(out) => Ok(pair_inputs_and_outputs(inputs, out.as_ref())),
@@ -6228,5 +6286,168 @@ mod tests {
             "rows slice must point directly into the shared Arc buffer"
         );
         assert_eq!(Arc::strong_count(&shared), 2);
+    }
+
+    #[test]
+    fn preview_wires_consistent_with_reference_keys_for_scramble_and_noise() {
+        let mut ctx = sample_context(PolicyEnvironment::LowerEnv);
+        for (ordinal, name, native_type, logical_type) in [
+            (20, "account_id", "nvarchar(32)", "utf8"),
+            (21, "member_code", "nvarchar(32)", "utf8"),
+            (22, "balance", "float", "float64"),
+        ] {
+            ctx.catalog_columns.insert(
+                name.to_owned(),
+                CatalogColumnDto {
+                    id: Uuid::new_v4(),
+                    ordinal,
+                    name: name.to_owned(),
+                    native_type: native_type.to_owned(),
+                    logical_type: logical_type.to_owned(),
+                    nullable: true,
+                    is_primary_key: false,
+                    unsupported_reason: None,
+                    classification_label: Some("phi.quasi".to_owned()),
+                    description: None,
+                },
+            );
+        }
+
+        // `account_id` is intentionally omitted from `table_rule.columns` to verify hidden
+        // reference columns still drive cross-column consistency in table preview.
+        // Rows 0 and 1 share `account_id = "acct-A"` with different target values;
+        // Row 2 has the SAME target values as Row 0 but a different `account_id = "acct-B"`.
+        let shared = Arc::new(StoredTableSampleRows {
+            columns: vec![
+                "account_id".to_owned(),
+                "member_code".to_owned(),
+                "balance".to_owned(),
+            ],
+            rows: Sensitive::new(Zeroizing::new(vec![
+                vec![
+                    Some("acct-A".to_owned()),
+                    Some("AB12".to_owned()),
+                    Some("1000.0".to_owned()),
+                ],
+                vec![
+                    Some("acct-A".to_owned()),
+                    Some("CD34".to_owned()),
+                    Some("2000.0".to_owned()),
+                ],
+                vec![
+                    Some("acct-B".to_owned()),
+                    Some("AB12".to_owned()),
+                    Some("1000.0".to_owned()),
+                ],
+            ])),
+        });
+        ctx.table_rows = Some(TableCachedRows::from_shared(
+            PreviewSampleSource::CatalogUnmasked,
+            shared,
+        ));
+
+        let req = PolicyPreviewRequest {
+            snapshot_id: ctx.snapshot_id,
+            table_rule: PolicyTableRule {
+                mode: crate::models::TableMode::DeIdentify,
+                schema_name: "dbo".to_owned(),
+                table_name: "Patients".to_owned(),
+                entity_type: Some("patient".to_owned()),
+                entity_key_column: None,
+                columns: vec![
+                    PolicyColumnRule {
+                        column: "member_code".to_owned(),
+                        classification: Some(ClassificationLabel::PhiQuasi),
+                        action: ColumnAction::CharacterScramble,
+                        entity_type: None,
+                        key_name: Some("k-scramble".to_owned()),
+                        transform_params: Some(TransformParams {
+                            consistent: Some(true),
+                            preserve_case: Some(true),
+                            consistent_with: Some("account_id".to_owned()),
+                            ..TransformParams::default()
+                        }),
+                        preset_id: None,
+                        comment: None,
+                    },
+                    PolicyColumnRule {
+                        column: "balance".to_owned(),
+                        classification: Some(ClassificationLabel::PhiQuasi),
+                        action: ColumnAction::Noise,
+                        entity_type: None,
+                        key_name: Some("k-noise".to_owned()),
+                        transform_params: Some(TransformParams {
+                            noise_mode: Some(unbak_policy::NoiseMode::Additive),
+                            scale: Some(unbak_policy::FiniteF64::new(50.0).expect("finite")),
+                            consistent: Some(true),
+                            consistent_with: Some("account_id".to_owned()),
+                            ..TransformParams::default()
+                        }),
+                        preset_id: None,
+                        comment: None,
+                    },
+                ],
+                rows: Vec::new(),
+            },
+            column: None,
+            row_rule_index: None,
+            row_filter: None,
+            use_unmasked: true,
+            reason: Some("verify consistent_with preview".to_owned()),
+        };
+
+        let resp = execute_policy_preview(&req, &ctx)
+            .expect("table preview with consistent_with succeeds");
+        assert_eq!(resp.columns.len(), 2);
+
+        // CharacterScramble: rows 0 & 1 share account_id and character pattern (2 upper + 2 digits)
+        // so they produce identical scrambled output, whereas row 2 (same input "AB12", different
+        // account_id) produces a different output.
+        let scramble_samples = &resp.columns[0].samples;
+        assert_eq!(scramble_samples.len(), 3);
+        let s0 = scramble_samples[0].output.as_deref().expect("row 0 output");
+        let s1 = scramble_samples[1].output.as_deref().expect("row 1 output");
+        let s2 = scramble_samples[2].output.as_deref().expect("row 2 output");
+        assert_eq!(
+            s0, s1,
+            "rows sharing consistent_with reference key must scramble identically for same shape"
+        );
+        assert_ne!(
+            s0, s2,
+            "rows with identical input but different consistent_with reference keys must diverge"
+        );
+
+        // Noise (additive): rows 0 & 1 share account_id so they receive the exact same additive
+        // delta, whereas row 2 (same input 1000.0, different account_id) receives a different output.
+        let noise_samples = &resp.columns[1].samples;
+        assert_eq!(noise_samples.len(), 3);
+        let n0: f64 = noise_samples[0]
+            .output
+            .as_deref()
+            .expect("row 0 noise")
+            .parse()
+            .expect("f64");
+        let n1: f64 = noise_samples[1]
+            .output
+            .as_deref()
+            .expect("row 1 noise")
+            .parse()
+            .expect("f64");
+        let n2: f64 = noise_samples[2]
+            .output
+            .as_deref()
+            .expect("row 2 noise")
+            .parse()
+            .expect("f64");
+        let delta0 = n0 - 1000.0;
+        let delta1 = n1 - 2000.0;
+        assert!(
+            (delta0 - delta1).abs() < 1e-9,
+            "rows sharing consistent_with reference key must receive identical additive noise delta (delta0={delta0}, delta1={delta1})"
+        );
+        assert!(
+            (n0 - n2).abs() > 1e-9,
+            "rows with identical input but different consistent_with reference keys must diverge (n0={n0}, n2={n2})"
+        );
     }
 }
