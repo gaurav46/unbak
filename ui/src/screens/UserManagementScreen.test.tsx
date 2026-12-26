@@ -2915,4 +2915,191 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
       expect(cb).not.toHaveAttribute('aria-describedby');
     }
   });
+
+  it('shows immediate pending state, blocks duplicate submits during PQC sealing, and recovers on sealing failure in CreateUserForm', async () => {
+    const user = userEvent.setup();
+    let challengeCalls = 0;
+    let createUserCalls = 0;
+    let mode: 'fail' | 'succeed' = 'fail';
+    const deferred: { resolve: (() => void) | null } = { resolve: null };
+    const releaseChallenge = () => {
+      const resolve = deferred.resolve;
+      deferred.resolve = null;
+      resolve?.();
+    };
+
+    server.use(
+      http.post(`${API_BASE}/crypto/pqc-challenge`, async () => {
+        challengeCalls += 1;
+        await new Promise<void>((resolve) => {
+          deferred.resolve = resolve;
+        });
+        if (mode === 'fail') {
+          return HttpResponse.json(
+            { error: { code: 'internal', message: 'Challenge service unavailable' } },
+            { status: 500 },
+          );
+        }
+        return undefined;
+      }),
+      http.post(`${API_BASE}/users`, () => {
+        createUserCalls += 1;
+        return undefined;
+      }),
+    );
+
+    renderAppAs('casey.admin', 'users');
+    await screen.findByText('Casey Morales');
+
+    await user.click(screen.getByRole('button', { name: /create manually/i }));
+    const createForm = screen.getByRole('form', { name: /create user/i });
+    const usernameInput = within(createForm).getByLabelText(/^username$/i);
+    const displayNameInput = within(createForm).getByLabelText(/display name/i);
+    const passwordInput = within(createForm).getByLabelText(/initial password/i);
+
+    await user.click(usernameInput);
+    await user.paste('jordan.sealed');
+    await user.click(displayNameInput);
+    await user.paste('Jordan Sealed');
+    await user.click(passwordInput);
+    await user.paste('synthetic-pqc-pass-1');
+
+    // 1. First submit: deferred challenge fails -> pending feedback immediately, duplicate submits blocked, then recovers.
+    await user.click(within(createForm).getByRole('button', { name: /^create user$/i }));
+
+    const pendingBtn = await within(createForm).findByRole('button', { name: /creating user…/i });
+    expect(pendingBtn).toHaveAttribute('aria-busy', 'true');
+    expect(pendingBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(challengeCalls).toBe(1);
+
+    // Rapid clicks and Enter inside an input must not trigger duplicate challenge requests.
+    await user.click(pendingBtn);
+    await user.click(passwordInput);
+    await user.keyboard('{Enter}');
+    expect(challengeCalls).toBe(1);
+    expect(createUserCalls).toBe(0);
+
+    releaseChallenge();
+
+    expect(await within(createForm).findByRole('alert')).toHaveTextContent(
+      /challenge service unavailable/i,
+    );
+    const recoveredBtn = within(createForm).getByRole('button', { name: /^create user$/i });
+    expect(recoveredBtn).not.toHaveAttribute('aria-busy');
+    expect(recoveredBtn).not.toHaveAttribute('aria-disabled');
+
+    // 2. Retry succeeds: pending feedback immediately, duplicate submits blocked, single POST /users.
+    mode = 'succeed';
+    await user.click(recoveredBtn);
+
+    const retryPendingBtn = await within(createForm).findByRole('button', {
+      name: /creating user…/i,
+    });
+    expect(retryPendingBtn).toHaveAttribute('aria-busy', 'true');
+    expect(retryPendingBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(challengeCalls).toBe(2);
+
+    await user.click(retryPendingBtn);
+    await user.click(usernameInput);
+    await user.keyboard('{Enter}');
+    expect(challengeCalls).toBe(2);
+
+    releaseChallenge();
+
+    expect(await screen.findByText(/created user jordan\.sealed\./i)).toBeInTheDocument();
+    expect(challengeCalls).toBe(2);
+    expect(createUserCalls).toBe(1);
+  });
+
+  it('shows immediate pending state, blocks duplicate submits during PQC sealing, and recovers on sealing failure in ResetPasswordPanel', async () => {
+    const user = userEvent.setup();
+    let challengeCalls = 0;
+    let resetCalls = 0;
+    let mode: 'fail' | 'succeed' = 'fail';
+    const deferred: { resolve: (() => void) | null } = { resolve: null };
+    const releaseChallenge = () => {
+      const resolve = deferred.resolve;
+      deferred.resolve = null;
+      resolve?.();
+    };
+
+    server.use(
+      http.post(`${API_BASE}/crypto/pqc-challenge`, async () => {
+        challengeCalls += 1;
+        await new Promise<void>((resolve) => {
+          deferred.resolve = resolve;
+        });
+        if (mode === 'fail') {
+          return HttpResponse.json(
+            { error: { code: 'internal', message: 'Challenge service unavailable' } },
+            { status: 500 },
+          );
+        }
+        return undefined;
+      }),
+      http.post(`${API_BASE}/users/:userId/reset-password`, () => {
+        resetCalls += 1;
+        return undefined;
+      }),
+    );
+
+    renderAppAs('casey.admin', 'users');
+    const alexCard = await screen.findByRole('article', { name: /user alex\.steward/i });
+    const alexMenu = await openMoreMenu(user, alexCard);
+    await user.click(within(alexMenu).getByRole('menuitem', { name: /reset password/i }));
+
+    const resetForm = within(alexCard).getByRole('form', {
+      name: /reset password for alex\.steward/i,
+    });
+    const passwordInput = within(resetForm).getByLabelText(/new password for alex\.steward/i);
+    await user.click(passwordInput);
+    await user.paste('synthetic-rotated-42');
+
+    // 1. First submit: deferred challenge fails -> pending feedback immediately, duplicate submits blocked, then recovers.
+    await user.click(within(resetForm).getByRole('button', { name: /^set password$/i }));
+
+    const pendingBtn = await within(resetForm).findByRole('button', { name: /setting password…/i });
+    expect(pendingBtn).toHaveAttribute('aria-busy', 'true');
+    expect(pendingBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(challengeCalls).toBe(1);
+
+    await user.click(pendingBtn);
+    await user.click(passwordInput);
+    await user.keyboard('{Enter}');
+    expect(challengeCalls).toBe(1);
+    expect(resetCalls).toBe(0);
+
+    releaseChallenge();
+
+    expect(await within(resetForm).findByRole('alert')).toHaveTextContent(
+      /challenge service unavailable/i,
+    );
+    const recoveredBtn = within(resetForm).getByRole('button', { name: /^set password$/i });
+    expect(recoveredBtn).not.toHaveAttribute('aria-busy');
+    expect(recoveredBtn).not.toHaveAttribute('aria-disabled');
+
+    // 2. Retry succeeds: pending feedback immediately, duplicate submits blocked, single reset-password call.
+    mode = 'succeed';
+    await user.click(recoveredBtn);
+
+    const retryPendingBtn = await within(resetForm).findByRole('button', {
+      name: /setting password…/i,
+    });
+    expect(retryPendingBtn).toHaveAttribute('aria-busy', 'true');
+    expect(retryPendingBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(challengeCalls).toBe(2);
+
+    await user.click(retryPendingBtn);
+    await user.click(passwordInput);
+    await user.keyboard('{Enter}');
+    expect(challengeCalls).toBe(2);
+
+    releaseChallenge();
+
+    expect(
+      await screen.findByText(/reset password for alex\.steward and revoked/i),
+    ).toBeInTheDocument();
+    expect(challengeCalls).toBe(2);
+    expect(resetCalls).toBe(1);
+  });
 });

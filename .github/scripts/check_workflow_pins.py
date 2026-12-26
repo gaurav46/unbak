@@ -30,32 +30,24 @@ def default_targets() -> list[Path]:
     return targets
 
 
-def _is_actions_dir(path: Path) -> bool:
-    """Return True if path points to a .github/actions directory."""
-    resolved = path.resolve()
-    return resolved.name == "actions" and resolved.parent.name == ".github"
-
-
 def collect_workflow_files(paths: list[Path]) -> tuple[list[Path], list[str]]:
-    """Expand directories into sorted workflow/action YAML files and validate paths."""
+    """Expand directories into sorted workflow (*.yml/*.yaml) and composite action (*/action.yml|yaml) files."""
     files: list[Path] = []
     errors: list[str] = []
     for path in paths:
         if path.is_dir():
-            if _is_actions_dir(path):
-                matched = sorted(
-                    p
-                    for p in path.rglob("*")
-                    if p.is_file() and p.name in ACTION_FILENAMES
-                )
-                if not matched:
-                    errors.append(f"{path}: no action.yml or action.yaml files found")
-            else:
-                matched = sorted(
-                    p for p in path.iterdir() if p.is_file() and p.suffix in {".yml", ".yaml"}
-                )
-                if not matched:
-                    errors.append(f"{path}: no .yml or .yaml workflow files found")
+            direct = {
+                p for p in path.iterdir() if p.is_file() and p.suffix in {".yml", ".yaml"}
+            }
+            nested_actions = {
+                p
+                for pattern in ACTION_FILENAMES
+                for p in path.rglob(pattern)
+                if p.is_file()
+            }
+            matched = sorted(direct | nested_actions)
+            if not matched:
+                errors.append(f"{path}: no .yml or .yaml workflow or action files found")
             files.extend(matched)
         elif path.is_file():
             files.append(path)
@@ -83,6 +75,29 @@ def validate_uses_ref(ref: str) -> str | None:
     return None
 
 
+def _check_steps_uses(path: Path, scope: str, steps: list[Any]) -> tuple[int, list[str]]:
+    """Validate all step `uses:` entries in a job or composite action step list."""
+    errors: list[str] = []
+    uses_count = 0
+    for idx, step in enumerate(steps, start=1):
+        if not isinstance(step, dict):
+            errors.append(f"{path}: {scope} step {idx} must be a YAML mapping")
+            continue
+        if "uses" not in step:
+            continue
+        uses_count += 1
+        step_uses: Any = step["uses"]
+        if not isinstance(step_uses, str):
+            errors.append(
+                f"{path}: {scope} step {idx} has non-string 'uses': {step_uses!r}"
+            )
+            continue
+        err = validate_uses_ref(step_uses)
+        if err:
+            errors.append(f"{path}: {scope} step {idx}: {err}")
+    return uses_count, errors
+
+
 def _check_action_runs(path: Path, runs: Any) -> tuple[int, list[str]]:
     """Validate an action definition's `runs` mapping. Returns (uses_count, errors)."""
     if not isinstance(runs, dict):
@@ -99,22 +114,9 @@ def _check_action_runs(path: Path, runs: Any) -> tuple[int, list[str]]:
         steps = runs.get("steps")
         if not isinstance(steps, list):
             return 0, [f"{path}: composite action 'runs.steps' must be a YAML list"]
-        for idx, step in enumerate(steps, start=1):
-            if not isinstance(step, dict):
-                errors.append(f"{path}: composite action step {idx} must be a YAML mapping")
-                continue
-            if "uses" not in step:
-                continue
-            uses_count += 1
-            step_uses: Any = step["uses"]
-            if not isinstance(step_uses, str):
-                errors.append(
-                    f"{path}: composite action step {idx} has non-string 'uses': {step_uses!r}"
-                )
-                continue
-            err = validate_uses_ref(step_uses)
-            if err:
-                errors.append(f"{path}: composite action step {idx}: {err}")
+        step_uses_count, step_errors = _check_steps_uses(path, "composite action", steps)
+        uses_count += step_uses_count
+        errors.extend(step_errors)
     elif using == "docker":
         image = runs.get("image")
         if not isinstance(image, str) or not image.strip():
@@ -179,19 +181,9 @@ def check_workflow_file(path: Path) -> tuple[int, list[str]]:
             steps = job_cfg.get("steps")
             if not isinstance(steps, list):
                 continue
-            for idx, step in enumerate(steps, start=1):
-                if not isinstance(step, dict) or "uses" not in step:
-                    continue
-                uses_count += 1
-                step_uses: Any = step["uses"]
-                if not isinstance(step_uses, str):
-                    errors.append(
-                        f"{path}: job '{job_id}' step {idx} has non-string 'uses': {step_uses!r}"
-                    )
-                    continue
-                err = validate_uses_ref(step_uses)
-                if err:
-                    errors.append(f"{path}: job '{job_id}' step {idx}: {err}")
+            step_uses_count, step_errors = _check_steps_uses(path, f"job '{job_id}'", steps)
+            uses_count += step_uses_count
+            errors.extend(step_errors)
 
     # Verify trailing version comments on raw lines so Dependabot can track updates.
     for lineno, line in enumerate(raw.splitlines(), start=1):

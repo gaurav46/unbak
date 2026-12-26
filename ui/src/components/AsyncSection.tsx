@@ -124,7 +124,7 @@ export function AsyncSection({
           error={error}
           title={errorTitle}
           fallback={errorFallback}
-          onRetry={onRetry ?? (() => {})}
+          onRetry={onRetry}
           isRetrying={isRetrying}
         />
       </div>

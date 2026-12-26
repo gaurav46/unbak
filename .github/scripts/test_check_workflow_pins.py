@@ -212,7 +212,71 @@ class CheckWorkflowPinsTest(unittest.TestCase):
             actions_dir = Path(tmpdir) / ".github" / "actions"
             actions_dir.mkdir(parents=True, exist_ok=True)
             _, errors = check_workflow_pins.collect_workflow_files([actions_dir])
-            self.assertTrue(any("no action.yml or action.yaml files found" in e for e in errors))
+            self.assertTrue(
+                any("no .yml or .yaml workflow or action files found" in e for e in errors)
+            )
+
+    def test_composite_action_valid_pins_pass(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            action_dir = Path(tmpdir) / "my-action"
+            action_dir.mkdir()
+            action_file = action_dir / "action.yml"
+            action_file.write_text(
+                "name: Demo\n"
+                "description: Demo composite action\n"
+                "runs:\n"
+                "  using: composite\n"
+                "  steps:\n"
+                f"    - uses: actions/checkout@{VALID_SHA} # v7.0.1\n"
+                "    - uses: ./nested/local\n"
+                "    - shell: bash\n"
+                "      run: echo ok\n",
+                encoding="utf-8",
+            )
+            file_count, uses_count, errors = check_workflow_pins.check_paths([Path(tmpdir)])
+            self.assertEqual(file_count, 1)
+            self.assertEqual(uses_count, 2)
+            self.assertEqual(errors, [])
+
+    def test_composite_action_unpinned_tag_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            action_dir = Path(tmpdir) / "bad-action"
+            action_dir.mkdir()
+            action_file = action_dir / "action.yml"
+            action_file.write_text(
+                "name: BadAction\n"
+                "runs:\n"
+                "  using: composite\n"
+                "  steps:\n"
+                "    - uses: actions/checkout@v7\n",
+                encoding="utf-8",
+            )
+            file_count, _, errors = check_workflow_pins.check_paths([Path(tmpdir)])
+            self.assertEqual(file_count, 1)
+            self.assertTrue(
+                any("not pinned to a 40-character lowercase hex commit SHA" in e for e in errors),
+                msg=f"unexpected errors: {errors}",
+            )
+
+    def test_composite_action_yaml_dir_missing_version_comment_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            action_dir = Path(tmpdir) / "no-comment"
+            action_dir.mkdir()
+            action_file = action_dir / "action.yaml"
+            action_file.write_text(
+                "name: NoCommentAction\n"
+                "runs:\n"
+                "  using: composite\n"
+                "  steps:\n"
+                f"    - uses: actions/checkout@{VALID_SHA}\n",
+                encoding="utf-8",
+            )
+            file_count, _, errors = check_workflow_pins.check_paths([Path(tmpdir)])
+            self.assertEqual(file_count, 1)
+            self.assertTrue(
+                any("missing a trailing version comment" in e for e in errors),
+                msg=f"unexpected errors: {errors}",
+            )
 
     def test_composite_action_valid_pinned_local_and_docker_steps_pass(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -499,7 +563,6 @@ class PrePushHookActionsTriggerTest(unittest.TestCase):
                         "python3 -m unittest discover -s .github/scripts -p test_*.py -v",
                         invocations,
                     )
-
 
 if __name__ == "__main__":
     unittest.main()

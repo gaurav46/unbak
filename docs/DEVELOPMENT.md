@@ -66,7 +66,7 @@ rustc --version   # rustc 1.100.1
 | Path | What it is |
 |---|---|
 | `crates/unbak-core`, `crates/unbak-types` | Trait contracts (`Source`, `Sink`, `Transform`, `TypeMapper`, `KeyProvider`), `ByteBudget`, `Sensitive<T>`, logical types |
-| `crates/unbak-keys` | KEK loading (`UNBAK_KEK_FILE`), v1/v2 hybrid envelope encryption, and NIST FIPS 203/204 (`ML-KEM-768`, `ML-DSA-65`) primitives |
+| `crates/unbak-keys` | KEK loading (`UNBAK_KEK_FILE`), v1 `AES-256-GCM` envelope encryption, and NIST FIPS 203/204 (`ML-KEM-768`, `ML-DSA-65`) primitives |
 | `crates/unbak-policy`, `crates/unbak-deid`, `crates/unbak-classify` | Policy compiler, de-identification transforms, classification |
 | `crates/source-mssql-bak`, `crates/source-postgres` | Source connectors (`.bak` decoder, Postgres COPY binary) |
 | `crates/sink-clickhouse`, `crates/sink-iceberg` | Sink connectors |

@@ -15,6 +15,7 @@ export interface UserManagementScreenProps {
   selectedUserId?: string | null;
   selectedRoleId?: string | null;
   onSelectTab?: (tab: AccessTab) => void;
+  onSelectUser?: (userId: string | null) => void;
   onSelectRole?: (roleId: string | null) => void;
   onRegisterDirtyGuard?: RegisterDirtyGuard;
   onRequestNavigation?: RequestNavigation;
@@ -25,6 +26,7 @@ export function UserManagementScreen({
   selectedUserId = null,
   selectedRoleId = null,
   onSelectTab,
+  onSelectUser,
   onSelectRole,
   onRegisterDirtyGuard,
   onRequestNavigation,
@@ -110,6 +112,7 @@ export function UserManagementScreen({
                       callerPermissions={currentUser.permissions}
                       permissions={permissions}
                       selectedUserId={selectedUserId}
+                      onSelectUser={onSelectUser}
                       onRegisterDirtyGuard={onRegisterDirtyGuard}
                       onRequestNavigation={onRequestNavigation}
                     />

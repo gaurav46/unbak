@@ -1,5 +1,5 @@
 import { memo } from 'react';
-import { AlertTriangle, Link2, Pencil } from 'lucide-react';
+import { LinkHorizontal, Pencil, TriangleExclamationPoint } from 'lucide-react';
 import type { ColumnAction, ColumnPreviewResult, PolicyColumnRule, PreviewRow } from '../api/types';
 import { ScrollableRegion } from './ScrollableRegion';
 
@@ -220,7 +220,7 @@ export const TablePreviewGrid = memo(function TablePreviewGrid({
                       </span>
                       <span className="inline-flex shrink-0 items-center gap-1">
                         {hasWarnings && (
-                          <AlertTriangle
+                          <TriangleExclamationPoint
                             className="h-3 w-3 text-amber-600"
                             aria-label="Has warnings"
                           />
@@ -241,7 +241,7 @@ export const TablePreviewGrid = memo(function TablePreviewGrid({
                       </span>
                       {linkGroup && (
                         <span className="inline-flex items-center gap-0.5 rounded bg-violet-100 px-1.5 py-0.25 font-mono text-[10px] font-medium text-violet-800">
-                          <Link2 className="h-2.5 w-2.5" aria-hidden="true" />
+                          <LinkHorizontal className="h-2.5 w-2.5" aria-hidden="true" />
                           {linkGroup}
                         </span>
                       )}
