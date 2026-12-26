@@ -52,10 +52,13 @@ schema verification against `ui/src/api/generated/schema.ts` when `ui/src/api/op
 `(cd ui && npm run gen:api)` — and `cd ui && npm run check:unused && npm run typecheck`; `python3 .github/scripts/check_release_version.py` on `Cargo.toml`, `deploy/helm/unbak/Chart.yaml`,
 `ui/package.json`, `ui/package-lock.json`, `.github/scripts/check_release_version.py`, or workflow
 changes; `python3 .github/scripts/check_toolchain_sync.py` on `rust-toolchain.toml`, `Cargo.toml`,
-`Dockerfile`, `deploy/docker-compose.yml`, `migrations/*`, or workflow/script changes;
+`Dockerfile`, `deploy/docker-compose.yml`, `migrations/*`, or workflow/script changes (verifying
+both stable Rust `1.100.1` parity and a single shared dated `nightly-YYYY-MM-DD` pin across fuzz
+workflows and `cargo +nightly-YYYY-MM-DD` invocations);
 `docker compose -f deploy/docker-compose.yml --profile app --profile ui config --quiet` on
 `deploy/docker-compose.yml` changes; `.github/scripts/` workflow/container policy checks and unit
-tests; and `python3 deploy/helm/verify_render.py`).
+tests (including `prune_main_caches.py` retention of the newest two `v0-rust-fuzz-*` entries on
+`refs/heads/main`); and `python3 deploy/helm/verify_render.py`).
 
 Before pushing or opening a PR, run the active checks enforced by [`.github/workflows/ci.yml`](.github/workflows/ci.yml)
 (also listed in [docs/ci.md#pre-pr-verification-commands](docs/ci.md#pre-pr-verification-commands)):
@@ -105,6 +108,10 @@ python3 deploy/helm/verify_render.py
 ```
 
 ### Workflows (`workflows` job, requires PyYAML)
+
+`check_toolchain_sync.py` rejects bare `nightly` and enforces one shared dated `nightly-YYYY-MM-DD`
+pin across `.github/workflows/ci.yml` and `.github/workflows/nightly.yml` (do not add
+`fuzz/rust-toolchain.toml`, because `fuzz/` `fmt` and `clippy` run on stable `1.100.1`).
 
 ```bash
 python3 .github/scripts/check_workflow_timeouts.py
