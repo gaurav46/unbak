@@ -3341,6 +3341,7 @@ export interface components {
         /** @enum {string} */
         NoiseMode: "additive" | "multiplicative";
         NotificationChannel: {
+            auto_paused_reason?: string | null;
             /** Format: date-time */
             created_at: string;
             custom_headers?: components["schemas"]["WebhookCustomHeader"][];

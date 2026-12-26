@@ -4034,6 +4034,12 @@
       },
       "NotificationChannel": {
         "properties": {
+          "auto_paused_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "created_at": {
             "format": "date-time",
             "type": "string"
