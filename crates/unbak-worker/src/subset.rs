@@ -3374,79 +3374,6 @@ impl WorkerRunner {
         write_mode: WriteMode,
         table_transforms: &BTreeMap<TableId, Vec<Arc<dyn Transform>>>,
     ) -> Result<MultiTableExecutionReport> {
-        Self::run_policy_plan_with_post_job_scripts(
-            ctx,
-            worker_count,
-            per_worker_budget_bytes,
-            kept_key_memory_budget_bytes,
-            source,
-            sink,
-            plan,
-            write_mode,
-            table_transforms,
-            &[],
-        )
-        .await
-    }
-
-    /// Execute a compiled multi-table [`CompiledPolicyPlan`] in topological wave order and
-    /// immediately run enabled `post_job_scripts` in order after all wave commits succeed.
-    ///
-    /// A failing post-job script never rolls back already-committed tables.
-    ///
-    /// # Errors
-    /// Returns [`WorkerError`] on configuration, source, transform, spill, cancellation, or sink
-    /// commit failure.
-    #[expect(clippy::too_many_arguments)]
-    pub async fn run_policy_plan_with_post_job_scripts(
-        ctx: &Ctx,
-        worker_count: usize,
-        per_worker_budget_bytes: usize,
-        kept_key_memory_budget_bytes: usize,
-        source: Arc<dyn Source>,
-        sink: Arc<dyn Sink>,
-        plan: &CompiledPolicyPlan,
-        write_mode: WriteMode,
-        table_transforms: &BTreeMap<TableId, Vec<Arc<dyn Transform>>>,
-        post_job_scripts: &[PostJobScriptSpec],
-    ) -> Result<MultiTableExecutionReport> {
-        Self::run_policy_plan_with_naming(
-            ctx,
-            worker_count,
-            per_worker_budget_bytes,
-            kept_key_memory_budget_bytes,
-            source,
-            sink,
-            plan,
-            write_mode,
-            table_transforms,
-            post_job_scripts,
-            None,
-        )
-        .await
-    }
-
-    /// Execute a compiled multi-table [`CompiledPolicyPlan`] in topological wave order, applying
-    /// an optional per-pipeline [`DestinationNamingConfig`] to every [`TargetSchema`] before
-    /// `sink.prepare`, and running enabled `post_job_scripts` after all wave commits succeed.
-    ///
-    /// # Errors
-    /// Returns [`WorkerError`] on configuration, naming validation, source, transform, spill,
-    /// cancellation, or sink commit failure.
-    #[expect(clippy::too_many_arguments)]
-    pub async fn run_policy_plan_with_naming(
-        ctx: &Ctx,
-        worker_count: usize,
-        per_worker_budget_bytes: usize,
-        kept_key_memory_budget_bytes: usize,
-        source: Arc<dyn Source>,
-        sink: Arc<dyn Sink>,
-        plan: &CompiledPolicyPlan,
-        write_mode: WriteMode,
-        table_transforms: &BTreeMap<TableId, Vec<Arc<dyn Transform>>>,
-        post_job_scripts: &[PostJobScriptSpec],
-        destination_naming: Option<&DestinationNamingConfig>,
-    ) -> Result<MultiTableExecutionReport> {
         Self::run_policy_plan_inner(
             ctx,
             worker_count,
@@ -3457,8 +3384,8 @@ impl WorkerRunner {
             plan,
             write_mode,
             table_transforms,
-            post_job_scripts,
-            destination_naming,
+            &[],
+            None,
             false,
             None,
         )
