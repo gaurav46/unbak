@@ -1,17 +1,17 @@
 import { useEffect, useRef, useState } from 'react';
 import {
-  AlertCircle,
-  AlertTriangle,
   ArrowUpRight,
   Bell,
   Check,
   CheckCheck,
-  CheckCircle2,
+  CircleCheck,
+  CircleExclamationPoint,
   Info,
   Radio,
   RefreshCw,
   Settings2,
-  Trash2,
+  Trash,
+  TriangleExclamationPoint,
   WifiOff,
   X,
 } from 'lucide-react';
@@ -29,7 +29,8 @@ import { routeFromRealtimeEvent, type AppRoute } from '../lib/router';
 import { useDismissFocusRestore, useListRemovalFocus } from '../lib/useDismissFocusRestore';
 import { useDismissiblePopover } from '../lib/useDismissiblePopover';
 import type { NavigateOptions, ScreenId } from './AppShell';
-import { ActionButton, OutlinedButton } from './FormControls';
+import { ActionButton } from './FormControls';
+import { LiveStatusRegion, type LiveStatusTone } from './LiveStatusRegion';
 import { ScrollableRegion } from './ScrollableRegion';
 
 const SCREEN_LABELS: Record<ScreenId, string> = {
@@ -102,6 +103,37 @@ function connectionStatusLabel(state: RealtimeConnectionState): string {
   }
 }
 
+interface SyncStatusAnnouncement {
+  message: string;
+  tone: Exclude<LiveStatusTone, 'error'>;
+}
+
+function syncStatusAnnouncementForTransition(
+  prev: RealtimeConnectionState,
+  next: RealtimeConnectionState,
+): SyncStatusAnnouncement | null {
+  if (next === 'syncing') {
+    return {
+      tone: 'info',
+      message: 'Refreshing active views and permissions…',
+    };
+  }
+  if (next === 'sync_failed') {
+    return {
+      tone: 'warning',
+      message:
+        'Sync incomplete. Live updates are connected, but some views or permissions failed to refresh.',
+    };
+  }
+  if (next === 'connected' && (prev === 'syncing' || prev === 'sync_failed')) {
+    return {
+      tone: 'success',
+      message: 'Live sync restored. Active views and permissions are up to date.',
+    };
+  }
+  return null;
+}
+
 function emptyStateContent(state: RealtimeConnectionState): {
   title: string;
   description: string;
@@ -125,11 +157,11 @@ function emptyStateContent(state: RealtimeConnectionState): {
       };
     case 'sync_failed':
       return {
-        title: 'Sync incomplete',
+        title: 'No recent live activity',
         description:
-          'Live updates are connected, but some views or permissions failed to refresh. Refresh now without signing out.',
+          'Use Refresh now above to retry loading active views and permissions without signing out.',
         iconWrapperClass: 'border-amber-200 bg-amber-50 text-amber-600',
-        Icon: AlertTriangle,
+        Icon: TriangleExclamationPoint,
       };
     case 'connecting':
     case 'reconnecting':
@@ -145,7 +177,7 @@ function emptyStateContent(state: RealtimeConnectionState): {
         description:
           'REST actions still work, but real-time updates were rejected. Check your server allowed origins or reverse-proxy Host header.',
         iconWrapperClass: 'border-rose-200 bg-rose-50 text-rose-600',
-        Icon: AlertCircle,
+        Icon: CircleExclamationPoint,
       };
     case 'disconnected':
       return {
@@ -170,14 +202,14 @@ function severityStyles(severity: EventSeverity): {
         border: 'border-emerald-200',
         bg: 'bg-emerald-50',
         text: 'text-emerald-900',
-        Icon: CheckCircle2,
+        Icon: CircleCheck,
       };
     case 'warning':
       return {
         border: 'border-amber-300',
         bg: 'bg-amber-50',
         text: 'text-amber-900',
-        Icon: AlertTriangle,
+        Icon: TriangleExclamationPoint,
       };
     default:
       return {
@@ -209,6 +241,13 @@ export function RealtimeHeaderControls({
   const refreshWorkspace = useRealtimeRefresh();
   const [open, setOpen] = useState(false);
   const [alignLeft, setAlignLeft] = useState(false);
+  const [prevConnectionState, setPrevConnectionState] =
+    useState<RealtimeConnectionState>(connectionState);
+  const [syncAnnouncement, setSyncAnnouncement] = useState<SyncStatusAnnouncement | null>(null);
+  if (prevConnectionState !== connectionState) {
+    setPrevConnectionState(connectionState);
+    setSyncAnnouncement(syncStatusAnnouncementForTransition(prevConnectionState, connectionState));
+  }
   const containerRef = useRef<HTMLDivElement | null>(null);
   const bellButtonRef = useRef<HTMLButtonElement | null>(null);
   const dialogRef = useRef<HTMLDivElement | null>(null);
@@ -351,6 +390,15 @@ export function RealtimeHeaderControls({
 
   return (
     <div ref={containerRef} className="relative flex items-center gap-1.5">
+      <div className="sr-only">
+        <LiveStatusRegion
+          message={syncAnnouncement?.message ?? null}
+          tone={syncAnnouncement?.tone ?? 'info'}
+          variant="inline"
+          icon={null}
+          className="sr-only"
+        />
+      </div>
       <span
         role="group"
         aria-label={`Live sync status: ${connectionState}`}
@@ -372,7 +420,7 @@ export function RealtimeHeaderControls({
         ) : isSyncing ? (
           <RefreshCw className="h-3.5 w-3.5 animate-spin text-indigo-600" aria-hidden="true" />
         ) : isSyncFailed ? (
-          <AlertTriangle className="h-3.5 w-3.5 text-amber-600" aria-hidden="true" />
+          <TriangleExclamationPoint className="h-3.5 w-3.5 text-amber-600" aria-hidden="true" />
         ) : (
           <WifiOff
             className={`h-3.5 w-3.5 ${isBlocked ? 'text-rose-600' : ''}`}
@@ -483,7 +531,7 @@ export function RealtimeHeaderControls({
                     aria-label="Clear live activity"
                     className="inline-flex h-8 w-8 items-center justify-center rounded-full text-slate-600 hover:bg-slate-100"
                   >
-                    <Trash2 className="h-4 w-4" aria-hidden="true" />
+                    <Trash className="h-4 w-4" aria-hidden="true" />
                   </button>
                 </>
               )}
@@ -499,23 +547,47 @@ export function RealtimeHeaderControls({
             </div>
           </div>
 
-          {isSyncing && (
-            <div className="flex items-center justify-between gap-2 border-b border-indigo-100 bg-indigo-50/70 px-4 py-2.5 text-xs">
-              <div className="flex items-center gap-2 font-medium text-indigo-800">
-                <RefreshCw
-                  className="h-3.5 w-3.5 shrink-0 animate-spin text-indigo-600"
-                  aria-hidden="true"
-                />
-                <span>Refreshing active views and permissions…</span>
-              </div>
-              <OutlinedButton
-                tone="primary"
+          {(isSyncing || isSyncFailed) && (
+            <div
+              className={`flex gap-3 border-b px-4 text-xs ${
+                isSyncing
+                  ? 'items-center justify-between border-indigo-100 bg-indigo-50/70 py-2.5'
+                  : 'items-start justify-between border-amber-200/80 bg-amber-50/80 py-3'
+              }`}
+            >
+              {isSyncing ? (
+                <div className="flex items-center gap-2 min-w-0 font-medium text-indigo-800">
+                  <RefreshCw
+                    className="h-3.5 w-3.5 shrink-0 animate-spin text-indigo-600"
+                    aria-hidden="true"
+                  />
+                  <span>Refreshing active views and permissions…</span>
+                </div>
+              ) : (
+                <div className="flex items-start gap-2 min-w-0">
+                  <TriangleExclamationPoint
+                    className="mt-0.5 h-4 w-4 shrink-0 text-amber-600"
+                    aria-hidden="true"
+                  />
+                  <div className="min-w-0 space-y-0.5">
+                    <p className="font-semibold text-slate-900">Sync incomplete</p>
+                    <p className="text-slate-600 leading-relaxed">
+                      Live updates are connected, but some views or permissions failed to refresh.
+                      Refresh now without signing out.
+                    </p>
+                  </div>
+                </div>
+              )}
+              <ActionButton
                 size="sm"
+                tone={isSyncing ? 'outlined-primary' : 'primary'}
+                pending={isSyncing}
+                icon={<RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />}
                 onClick={handleRefreshWorkspace}
-                className="shrink-0"
+                className="shrink-0 whitespace-nowrap"
               >
                 Refresh now
-              </OutlinedButton>
+              </ActionButton>
             </div>
           )}
 
@@ -544,17 +616,6 @@ export function RealtimeHeaderControls({
                     <span>REST API reachable</span>
                   </p>
                 )}
-                {isSyncFailed && (
-                  <ActionButton
-                    tone="primary"
-                    size="md"
-                    icon={<RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />}
-                    onClick={handleRefreshWorkspace}
-                    className="mt-4"
-                  >
-                    Refresh now
-                  </ActionButton>
-                )}
                 {(isBlocked || isDisconnected) && (
                   <ActionButton
                     tone="primary"
@@ -568,36 +629,10 @@ export function RealtimeHeaderControls({
               </div>
             ) : (
               <>
-                {isSyncFailed && (
-                  <div className="flex items-start justify-between gap-3 bg-amber-50/80 px-4 py-3 text-xs">
-                    <div className="flex items-start gap-2 min-w-0">
-                      <AlertTriangle
-                        className="mt-0.5 h-4 w-4 shrink-0 text-amber-600"
-                        aria-hidden="true"
-                      />
-                      <div className="min-w-0 space-y-0.5">
-                        <p className="font-semibold text-slate-900">Sync incomplete</p>
-                        <p className="text-slate-600 leading-relaxed">
-                          Live updates are connected, but some views or permissions failed to
-                          refresh. Refresh now without signing out.
-                        </p>
-                      </div>
-                    </div>
-                    <ActionButton
-                      tone="primary"
-                      size="sm"
-                      icon={<RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />}
-                      onClick={handleRefreshWorkspace}
-                      className="shrink-0"
-                    >
-                      Refresh now
-                    </ActionButton>
-                  </div>
-                )}
                 {isBlocked && (
                   <div className="flex items-start justify-between gap-3 bg-rose-50/70 px-4 py-3 text-xs">
                     <div className="flex items-start gap-2 min-w-0">
-                      <AlertCircle
+                      <CircleExclamationPoint
                         className="mt-0.5 h-4 w-4 shrink-0 text-rose-600"
                         aria-hidden="true"
                       />

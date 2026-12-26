@@ -144,6 +144,18 @@ const GATEWAY_UNREACHABLE_STATUSES = new Set([502, 503, 504]);
 export const SERVER_UNREACHABLE_MESSAGE =
   'Cannot reach unbak-server. Verify that the server is running and try again.';
 
+export const INVALID_RESPONSE_MESSAGE =
+  'Received an unexpected response from unbak-server. Verify that the server is running and try again.';
+
+function isJsonMediaType(contentType: string): boolean {
+  const mediaType = contentType.split(';', 1)[0]?.trim().toLowerCase() ?? '';
+  if (mediaType === 'application/json') {
+    return true;
+  }
+  const slashIndex = mediaType.indexOf('/');
+  return slashIndex > 0 && mediaType.endsWith('+json') && mediaType.length > slashIndex + 6;
+}
+
 function isHtmlBody(text: string, contentType: string | null): boolean {
   if (contentType && contentType.toLowerCase().includes('text/html')) {
     return true;
@@ -245,7 +257,30 @@ export async function apiCall<R extends ApiRoute, M extends MethodOf<R>>(
     throw await toClientError(response);
   }
 
-  return (await response.json()) as SuccessBody<Operation<R, M>>;
+  if (response.status === 204 || response.status === 205) {
+    return undefined as unknown as SuccessBody<Operation<R, M>>;
+  }
+
+  const contentType = response.headers.get('Content-Type');
+  if (contentType && contentType.trim() && !isJsonMediaType(contentType)) {
+    throw new ApiClientError(response.status, 'INVALID_RESPONSE', INVALID_RESPONSE_MESSAGE);
+  }
+
+  let rawText: string;
+  try {
+    rawText = await response.text();
+  } catch (err) {
+    if (isAbortError(err)) {
+      throw err;
+    }
+    throw new ApiClientError(response.status, 'INVALID_RESPONSE', INVALID_RESPONSE_MESSAGE);
+  }
+
+  try {
+    return JSON.parse(rawText) as SuccessBody<Operation<R, M>>;
+  } catch {
+    throw new ApiClientError(response.status, 'INVALID_RESPONSE', INVALID_RESPONSE_MESSAGE);
+  }
 }
 
 export interface ApiDownloadResult {
@@ -272,9 +307,10 @@ export async function apiDownload<R extends ApiRoute, M extends MethodOf<R>>(
 ): Promise<ApiDownloadResult> {
   const url = buildApiUrl(route, options.path, options.query);
 
+  const activeToken = options.bearerTokenOverride ?? bearerToken;
   const headers = new Headers();
   if (options.accept) headers.set('Accept', options.accept);
-  if (bearerToken) headers.set('Authorization', `Bearer ${bearerToken}`);
+  if (activeToken) headers.set('Authorization', `Bearer ${activeToken}`);
 
   const response = await fetchOrNetworkError(url, {
     method: method.toUpperCase(),
@@ -284,7 +320,7 @@ export async function apiDownload<R extends ApiRoute, M extends MethodOf<R>>(
   });
 
   if (!response.ok) {
-    if (response.status === 401 && bearerToken) {
+    if (response.status === 401 && activeToken && !options.skipUnauthorizedHandler) {
       unauthorizedListener?.();
     }
     throw await toClientError(response);

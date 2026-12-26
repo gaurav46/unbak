@@ -1,4 +1,4 @@
-import { AlertCircle, RefreshCw } from 'lucide-react';
+import { CircleExclamationPoint, RefreshCw } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import { OutlinedButton } from './FormControls';
 
@@ -42,7 +42,10 @@ function KekErrorAlert({
       className="flex flex-wrap items-center justify-between gap-2.5 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800"
     >
       <div className="flex min-w-0 flex-1 items-start gap-2">
-        <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-700" aria-hidden="true" />
+        <CircleExclamationPoint
+          className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-700"
+          aria-hidden="true"
+        />
         <p className="min-w-0 leading-relaxed">
           Could not load server active KEK metadata
           {detail ? ` (${detail})` : ''}. {guidance}

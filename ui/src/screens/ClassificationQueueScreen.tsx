@@ -11,21 +11,21 @@ import {
 import { useQueryClient } from '@tanstack/react-query';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
-  AlertCircle,
-  CheckCircle2,
-  CheckSquare,
+  CircleCheck,
+  CircleExclamationPoint,
+  CircleX,
   Eye,
   EyeOff,
-  Loader2,
+  LoaderCircle,
   Lock,
   Pencil,
   Plus,
   RefreshCw,
-  ShieldAlert,
   ShieldCheck,
-  Trash2,
+  ShieldExclamationPoint,
+  SquareCheckBig,
+  Trash,
   X,
-  XCircle,
 } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import {
@@ -1468,14 +1468,32 @@ export function ClassificationQueueScreen({
         ariaLabel="Classification sections"
         renderPanel={(tabId) =>
           tabId === 'rules' ? (
-            <CustomRulePacksPanel
-              canManageRules={canManageRules}
-              activeConnection={activeConnection}
-              isScanPending={isScanPending}
-              rescanDisabled={rescanDisabled}
-              rescanDisabledReason={rescanDisabledReason}
-              onRescan={triggerRescan}
-            />
+            <div className="space-y-4">
+              {(selectedTable || selectedColumn) && onClearDeepLinkFilter && (
+                <div
+                  data-testid="classification-deeplink-banner"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-indigo-200 bg-indigo-50 px-4 py-2.5 text-xs text-indigo-950"
+                >
+                  <span>
+                    Filtered by deep link:{' '}
+                    <strong className="font-mono">
+                      {[selectedTable, selectedColumn].filter(Boolean).join('.')}
+                    </strong>
+                  </span>
+                  <OutlinedButton tone="primary" size="sm" onClick={onClearDeepLinkFilter}>
+                    Clear deep link
+                  </OutlinedButton>
+                </div>
+              )}
+              <CustomRulePacksPanel
+                canManageRules={canManageRules}
+                activeConnection={activeConnection}
+                isScanPending={isScanPending}
+                rescanDisabled={rescanDisabled}
+                rescanDisabledReason={rescanDisabledReason}
+                onRescan={triggerRescan}
+              />
+            </div>
           ) : (
             <div className="space-y-5">
               <div>
@@ -1636,7 +1654,7 @@ export function ClassificationQueueScreen({
                           pending={pendingBulkDecision === 'accept'}
                           pendingLabel="Accepting…"
                           onClick={() => runReviews([...selectedIds], 'accept', undefined, 'bulk')}
-                          icon={<CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />}
+                          icon={<CircleCheck className="h-3.5 w-3.5" aria-hidden="true" />}
                         >
                           Accept Selected ({selectedIds.size})
                         </ActionButton>
@@ -1654,7 +1672,7 @@ export function ClassificationQueueScreen({
                           pending={pendingBulkDecision === 'reject'}
                           pendingLabel="Rejecting…"
                           onClick={() => runReviews([...selectedIds], 'reject', undefined, 'bulk')}
-                          icon={<XCircle className="h-3.5 w-3.5" aria-hidden="true" />}
+                          icon={<CircleX className="h-3.5 w-3.5" aria-hidden="true" />}
                         >
                           Reject Selected ({selectedIds.size})
                         </ActionButton>
@@ -1825,7 +1843,7 @@ export function ClassificationQueueScreen({
               <div className="space-y-3">
                 {!selection.snapshotId && !connectionsQuery.isLoading ? (
                   <EmptyState
-                    icon={CheckSquare}
+                    icon={SquareCheckBig}
                     headingLevel="h2"
                     title="No snapshot selected"
                     description={
@@ -1931,7 +1949,10 @@ export function ClassificationQueueScreen({
                         >
                           {suggestionsQuery.isFetchingNextPage ? (
                             <>
-                              <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                              <LoaderCircle
+                                className="h-3.5 w-3.5 animate-spin"
+                                aria-hidden="true"
+                              />
                               Loading more suggestions…
                             </>
                           ) : (
@@ -2526,7 +2547,7 @@ function CustomRulePacksPanel({
                             <span className="inline-flex w-20 items-center gap-1.5 text-xs font-medium text-slate-700">
                               {isToggling ? (
                                 <>
-                                  <Loader2
+                                  <LoaderCircle
                                     className="h-3.5 w-3.5 animate-spin text-slate-500 shrink-0"
                                     aria-hidden="true"
                                   />
@@ -2560,7 +2581,7 @@ function CustomRulePacksPanel({
                                 className="text-rose-700 hover:bg-rose-50 hover:text-rose-800"
                                 aria-label={`Delete ${pack.name}`}
                               >
-                                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                                <Trash className="h-3.5 w-3.5" aria-hidden="true" />
                                 Delete
                               </OutlinedButton>
                             </div>
@@ -2571,7 +2592,7 @@ function CustomRulePacksPanel({
                       {packError && (
                         <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs text-rose-800">
                           <span className="inline-flex items-center gap-1.5 min-w-0 wrap-break-word">
-                            <AlertCircle
+                            <CircleExclamationPoint
                               className="h-3.5 w-3.5 shrink-0 text-rose-600"
                               aria-hidden="true"
                             />
@@ -3137,7 +3158,10 @@ const SuggestionCard = memo(function SuggestionCard({
               className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs text-rose-800"
             >
               <span className="inline-flex items-center gap-1.5 min-w-0 wrap-break-word">
-                <AlertCircle className="h-3.5 w-3.5 shrink-0 text-rose-600" aria-hidden="true" />
+                <CircleExclamationPoint
+                  className="h-3.5 w-3.5 shrink-0 text-rose-600"
+                  aria-hidden="true"
+                />
                 <span>Review failed: {reviewError.error}</span>
               </span>
               <div className="flex items-center gap-2 shrink-0">
@@ -3186,7 +3210,7 @@ const SuggestionCard = memo(function SuggestionCard({
                 <div className="text-xs font-semibold text-slate-700">
                   {unmasked ? (
                     <span className="inline-flex items-center gap-1.5 text-rose-700">
-                      <ShieldAlert className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                      <ShieldExclamationPoint className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                       Unmasked samples (audit entry {unmasked.audit_entry_id})
                     </span>
                   ) : (

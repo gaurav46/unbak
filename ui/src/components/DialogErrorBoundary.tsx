@@ -1,5 +1,5 @@
 import { Component, useId, useRef, type ErrorInfo, type ReactNode, type RefObject } from 'react';
-import { AlertCircle, RefreshCw } from 'lucide-react';
+import { CircleExclamationPoint, RefreshCw } from 'lucide-react';
 import { isChunkLoadError } from './ErrorBoundary';
 import { OutlinedButton, Heading } from './FormControls';
 import { ModalDialog } from './ModalDialog';
@@ -65,7 +65,7 @@ function DialogErrorFallback({
       <div role="alert" className="flex flex-col gap-4">
         <div className="flex items-center gap-3.5">
           <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-rose-100 text-rose-600">
-            <AlertCircle className="h-5 w-5" aria-hidden="true" />
+            <CircleExclamationPoint className="h-5 w-5" aria-hidden="true" />
           </span>
           <Heading level="dialog" id={titleId}>
             {title}

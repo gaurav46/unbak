@@ -3028,6 +3028,7 @@ dependencies = [
  "async-trait",
  "futures",
  "proptest",
+ "source-postgres",
  "thiserror",
  "tokio",
  "tokio-util",

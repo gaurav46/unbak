@@ -9,14 +9,14 @@ import {
   type SubmitEvent,
 } from 'react';
 import {
-  AlertTriangle,
   Check,
   Pencil,
   Plus,
   Search,
   Settings2,
   Tag,
-  Trash2,
+  Trash,
+  TriangleExclamationPoint,
   X,
 } from 'lucide-react';
 import { errorMessage } from '../api/client';
@@ -482,7 +482,7 @@ export function InlinePipelineTagPicker({
                 data-testid={`pipeline-tag-limit-notice-${pipelineId}`}
                 className="mx-2 my-1.5 flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50/80 px-2.5 py-2 text-[11px] text-amber-900"
               >
-                <AlertTriangle
+                <TriangleExclamationPoint
                   className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700"
                   aria-hidden="true"
                 />
@@ -841,7 +841,7 @@ export function ManagePipelineTagsModal({
                             }}
                             iconOnly
                           >
-                            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                            <Trash className="h-3.5 w-3.5" aria-hidden="true" />
                           </OutlinedButton>
                         </div>
                       )}

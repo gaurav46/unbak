@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState, type SubmitEvent } from 'react';
-import { AlertTriangle, Eye, Info, Lock, X } from 'lucide-react';
+import { Eye, Info, Lock, TriangleExclamationPoint, X } from 'lucide-react';
 import type { PolicyColumnRule, PolicyTableRule } from '../api/types';
 import {
   ActionButton,
@@ -193,7 +193,10 @@ export function ColumnPreviewDrawer({
             className="space-y-1.5 rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900"
           >
             <div className="flex items-center gap-1.5 font-semibold text-amber-900">
-              <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-700" aria-hidden="true" />
+              <TriangleExclamationPoint
+                className="h-3.5 w-3.5 shrink-0 text-amber-700"
+                aria-hidden="true"
+              />
               <span>Policy validation warnings</span>
             </div>
             <ul className="list-disc space-y-1 pl-4 leading-relaxed">

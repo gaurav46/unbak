@@ -26,6 +26,11 @@ export function useModalFocusContext(): ModalFocusContextValue | null {
 
 const openDialogStack: symbol[] = [];
 
+/** Returns true when at least one blocking `ModalDialog` is currently open. */
+export function hasOpenModalDialog(): boolean {
+  return openDialogStack.length > 0;
+}
+
 function isTopmostDialog(id: symbol): boolean {
   return openDialogStack.length > 0 && openDialogStack.at(-1) === id;
 }

@@ -1,7 +1,6 @@
 import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
-  AlertTriangle,
   ArrowDown,
   ArrowRight,
   ArrowUp,
@@ -14,7 +13,8 @@ import {
   Pencil,
   Plus,
   Search,
-  Trash2,
+  Trash,
+  TriangleExclamationPoint,
   X,
   ZoomIn,
   ZoomOut,
@@ -1054,7 +1054,10 @@ function CascadePreviewBody({
         <>
           <div className="rounded-md border border-rose-300 bg-rose-50 px-3 py-2 text-xs text-rose-900 space-y-2">
             <div role="alert" className="flex items-start gap-2">
-              <AlertTriangle className="h-4 w-4 shrink-0 text-rose-700 mt-0.5" aria-hidden="true" />
+              <TriangleExclamationPoint
+                className="h-4 w-4 shrink-0 text-rose-700 mt-0.5"
+                aria-hidden="true"
+              />
               <span>{preview.error}</span>
             </div>
             {editable && preview.orphanedVirtualFks.length > 0 && (
@@ -1231,7 +1234,7 @@ function CascadePreviewBody({
             >
               {estimate.caveats.map((caveat) => (
                 <div key={caveat} className="flex items-start gap-2">
-                  <AlertTriangle
+                  <TriangleExclamationPoint
                     className="h-3.5 w-3.5 shrink-0 text-amber-700 mt-0.5"
                     aria-hidden="true"
                   />
@@ -2223,7 +2226,7 @@ export const SubsettingPanel = memo(function SubsettingPanel({
                           onClick={() => handleRemoveTarget(idx)}
                           className="rounded-md p-1.5 text-slate-500 hover:bg-rose-50 hover:text-rose-700 disabled:cursor-not-allowed disabled:opacity-40"
                         >
-                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                          <Trash className="h-3.5 w-3.5" aria-hidden="true" />
                         </button>
                       </div>
                     </div>
@@ -2392,7 +2395,7 @@ export const SubsettingPanel = memo(function SubsettingPanel({
                           onClick={() => handleRemoveVirtualFk(idx)}
                           className="rounded-md p-1 text-slate-500 hover:bg-rose-50 hover:text-rose-700 disabled:cursor-not-allowed disabled:opacity-40"
                         >
-                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                          <Trash className="h-3.5 w-3.5" aria-hidden="true" />
                         </button>
                       </div>
                     </li>

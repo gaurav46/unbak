@@ -163,3 +163,40 @@ describe('ESLint button primitive guardrails', () => {
     expect(allowedInFormControls).toEqual([]);
   });
 });
+
+describe('ESLint legacy Lucide icon alias guardrails', () => {
+  const eslint = new ESLint({ cwd: UI_ROOT });
+
+  async function lintLucideImports(code: string) {
+    const results = await eslint.lintText(code, {
+      filePath: resolve(UI_ROOT, 'src/components/FormControls.tsx'),
+    });
+    return results.flatMap((result) =>
+      result.messages.filter((msg) => msg.ruleId === 'no-restricted-imports'),
+    );
+  }
+
+  it('rejects deprecated lucide-react icon aliases and names the canonical replacements', async () => {
+    const violations = await lintLucideImports(`
+      import { AlertTriangle, CheckCircle2, Loader2 } from 'lucide-react';
+
+      export const icons = [AlertTriangle, CheckCircle2, Loader2];
+    `);
+
+    const messages = violations.map((v) => v.message);
+    expect(violations).toHaveLength(3);
+    expect(messages.some((m) => m.includes('TriangleExclamationPoint'))).toBe(true);
+    expect(messages.some((m) => m.includes('CircleCheck'))).toBe(true);
+    expect(messages.some((m) => m.includes('LoaderCircle'))).toBe(true);
+  });
+
+  it('allows canonical lucide-react icon imports', async () => {
+    const violations = await lintLucideImports(`
+      import { CircleCheck, LoaderCircle, TriangleExclamationPoint } from 'lucide-react';
+
+      export const icons = [CircleCheck, LoaderCircle, TriangleExclamationPoint];
+    `);
+
+    expect(violations).toEqual([]);
+  });
+});

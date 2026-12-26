@@ -1,5 +1,5 @@
 import { useId, useRef, useState, type ReactNode, type RefObject } from 'react';
-import { Trash2 } from 'lucide-react';
+import { Trash } from 'lucide-react';
 import { ActionButton, OutlinedButton, TextInput, Heading } from './FormControls';
 import { ModalDialog } from './ModalDialog';
 
@@ -8,6 +8,7 @@ export interface DeleteResourceDialogProps {
   resourceLabel: string;
   resourceName: string;
   description?: ReactNode;
+  impactNotice?: ReactNode;
   deleting: boolean;
   error: string | null;
   onCancel: () => void;
@@ -19,6 +20,7 @@ export function DeleteResourceDialog({
   resourceLabel,
   resourceName,
   description,
+  impactNotice,
   deleting,
   error,
   onCancel,
@@ -36,7 +38,7 @@ export function DeleteResourceDialog({
       describedBy={descriptionId}
       initialFocusRef={inputRef}
       preventClose={deleting}
-      className="w-full max-w-md p-5 space-y-4"
+      className={`w-full ${impactNotice ? 'max-w-lg' : 'max-w-md'} p-5 space-y-4`}
     >
       <DeleteResourceDialogBody
         titleId={titleId}
@@ -45,6 +47,7 @@ export function DeleteResourceDialog({
         resourceLabel={resourceLabel}
         resourceName={resourceName}
         description={description}
+        impactNotice={impactNotice}
         deleting={deleting}
         error={error}
         onCancel={onCancel}
@@ -61,6 +64,7 @@ interface DeleteResourceDialogBodyProps {
   resourceLabel: string;
   resourceName: string;
   description?: ReactNode;
+  impactNotice?: ReactNode;
   deleting: boolean;
   error: string | null;
   onCancel: () => void;
@@ -74,6 +78,7 @@ function DeleteResourceDialogBody({
   resourceLabel,
   resourceName,
   description,
+  impactNotice,
   deleting,
   error,
   onCancel,
@@ -87,7 +92,7 @@ function DeleteResourceDialogBody({
     <>
       <div className="flex items-start gap-3">
         <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-rose-100 text-rose-700">
-          <Trash2 className="h-4 w-4" aria-hidden="true" />
+          <Trash className="h-4 w-4" aria-hidden="true" />
         </span>
         <div className="min-w-0 space-y-1">
           <Heading level="dialog" id={titleId}>
@@ -105,6 +110,8 @@ function DeleteResourceDialogBody({
           </p>
         </div>
       </div>
+
+      {impactNotice}
 
       <div>
         <label htmlFor={inputId} className="block text-xs font-medium text-slate-700">
@@ -142,7 +149,7 @@ function DeleteResourceDialogBody({
           pending={deleting}
           pendingLabel="Deleting…"
           disabled={!matchesName}
-          icon={<Trash2 className="h-3.5 w-3.5" aria-hidden="true" />}
+          icon={<Trash className="h-3.5 w-3.5" aria-hidden="true" />}
           onClick={onConfirm}
         >
           Delete {resourceLabel}

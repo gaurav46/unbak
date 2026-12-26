@@ -1,6 +1,6 @@
 import { createContext, useContext, type RefObject } from 'react';
 import { columnSizingFeature, tableFeatures, type ColumnDef } from '@tanstack/react-table';
-import { AlertTriangle } from 'lucide-react';
+import { TriangleExclamationPoint } from 'lucide-react';
 import type { CatalogColumn, CatalogTable } from '../api/types';
 import { DetailPopover, type DetailPopoverProps } from '../components/DetailPopover';
 import { ClassificationBadge } from '../components/StatusBadge';
@@ -187,7 +187,7 @@ export function buildCatalogTableColumns({
             ariaLabel={`Unsupported type details for ${row.original.name}`}
             triggerClassName="inline-flex items-center gap-1 rounded-full border border-amber-600 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-900 hover:bg-amber-100 cursor-pointer"
           >
-            <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden="true" />
+            <TriangleExclamationPoint className="h-3 w-3 shrink-0" aria-hidden="true" />
             Unsupported
           </CatalogDetailPopover>
         ) : (

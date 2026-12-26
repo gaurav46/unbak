@@ -216,6 +216,40 @@ const NO_RAW_PRIMARY_BUTTON_RULES = [
   },
 ];
 
+const LEGACY_LUCIDE_ICON_ALIASES = [
+  ['AlertCircle', 'CircleExclamationPoint'],
+  ['AlertTriangle', 'TriangleExclamationPoint'],
+  ['ArchiveRestore', 'ArchiveArrowUp'],
+  ['BarChart3', 'ChartColumn'],
+  ['CheckCircle2', 'CircleCheck'],
+  ['CheckSquare', 'SquareCheckBig'],
+  ['Code2', 'CodeXml'],
+  ['Edit3', 'PenLine'],
+  ['FileCheck2', 'FileCheckCorner'],
+  ['FileJson', 'FileBraces'],
+  ['FilePlus2', 'FilePlusCorner'],
+  ['FileWarning', 'FileExclamationPoint'],
+  ['Filter', 'Funnel'],
+  ['FilterX', 'FunnelX'],
+  ['History', 'RotateCcwClock'],
+  ['Link2', 'LinkHorizontal'],
+  ['Loader2', 'LoaderCircle'],
+  ['MinusCircle', 'CircleMinus'],
+  ['MoreVertical', 'EllipsisVertical'],
+  ['PauseCircle', 'CirclePause'],
+  ['PlayCircle', 'CirclePlay'],
+  ['PlusCircle', 'CirclePlus'],
+  ['ShieldAlert', 'ShieldExclamationPoint'],
+  ['Trash2', 'Trash'],
+  ['XCircle', 'CircleX'],
+];
+
+const NO_LEGACY_LUCIDE_ICON_ALIAS_PATHS = LEGACY_LUCIDE_ICON_ALIASES.map(([alias, canonical]) => ({
+  name: 'lucide-react',
+  importNames: [alias],
+  message: `Use canonical \`${canonical}\` from \`lucide-react\` instead of deprecated alias \`${alias}\`.`,
+}));
+
 export default defineConfig(
   globalIgnores([
     'dist',
@@ -255,6 +289,12 @@ export default defineConfig(
       'jsx-a11y/label-has-associated-control': [
         'error',
         { controlComponents: ['TextInput', 'Select', 'TextArea', 'Checkbox'] },
+      ],
+      'no-restricted-imports': [
+        'error',
+        {
+          paths: NO_LEGACY_LUCIDE_ICON_ALIAS_PATHS,
+        },
       ],
     },
   },
