@@ -541,9 +541,24 @@ fn build_paths() -> Value {
             "get": op(
                 "listConnectionsOverview",
                 "connections",
-                "List configured source connections paired with their discovered snapshots and discovery jobs",
+                "List configured source connections paired with bounded slices of their recent snapshots and discovery jobs",
                 true,
-                json!([]),
+                json!([
+                    {
+                        "name": "snapshot_limit",
+                        "in": "query",
+                        "required": false,
+                        "description": "Maximum number of newest snapshots to return per connection (default 20, clamped to 1..=100; returned in (discovered_at, id) ascending order)",
+                        "schema": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20 }
+                    },
+                    {
+                        "name": "discovery_job_limit",
+                        "in": "query",
+                        "required": false,
+                        "description": "Maximum number of newest discovery jobs to return per connection (default 5, clamped to 1..=100; returned newest first)",
+                        "schema": { "type": "integer", "minimum": 1, "maximum": 100, "default": 5 }
+                    }
+                ]),
                 None,
                 "200",
                 json!({ "type": "array", "items": ref_schema("ConnectionOverview") })
@@ -3242,10 +3257,18 @@ fn build_schemas() -> Value {
         "ConnectionOverview",
         json!({
             "type": "object",
-            "required": ["connection", "snapshots", "discovery_jobs"],
+            "required": [
+                "connection",
+                "snapshots",
+                "total_snapshot_count",
+                "has_more_snapshots",
+                "discovery_jobs"
+            ],
             "properties": {
                 "connection": ref_schema("Connection"),
                 "snapshots": { "type": "array", "items": ref_schema("SourceSnapshot") },
+                "total_snapshot_count": { "type": "integer", "minimum": 0 },
+                "has_more_snapshots": { "type": "boolean" },
                 "discovery_jobs": { "type": "array", "items": ref_schema("DiscoveryJob") }
             }
         }),

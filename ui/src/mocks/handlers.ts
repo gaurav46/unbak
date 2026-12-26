@@ -650,6 +650,10 @@ export function setMockWorkers(workers: WorkerStatus[]): void {
   mockWorkers = workers.map((w) => ({ ...w }));
 }
 
+/**
+ * Reset all in-memory mock state, timers, workers, and event counters between unit tests.
+ * @testOnly
+ */
 export function resetMockState(): void {
   for (const timer of pendingMockTimers) {
     clearTimeout(timer);
@@ -688,7 +692,10 @@ function registerMockInteractiveSession(
   });
 }
 
-/** Issue a mock bearer token without going through the login form (tests only). */
+/**
+ * Issue a mock bearer token without going through the login form (tests only).
+ * @testOnly
+ */
 export function issueMockSession(
   username: string,
   options?: {
@@ -4534,22 +4541,36 @@ export const handlers: HttpHandler[] = [
       };
     });
   }),
-  route('get', '/connections/overview', ({ caller }) => {
+  route('get', '/connections/overview', ({ request, caller }) => {
     requirePermission(caller, 'catalog:read');
+    const url = new URL(request.url);
+    const parseLimit = (raw: string | null, fallback: number, max: number) => {
+      if (raw === null) return fallback;
+      const parsed = Number.parseInt(raw, 10);
+      if (!Number.isFinite(parsed)) return fallback;
+      return Math.min(Math.max(parsed, 1), max);
+    };
+    const snapshotLimit = parseLimit(url.searchParams.get('snapshot_limit'), 20, 100);
+    const discoveryJobLimit = parseLimit(url.searchParams.get('discovery_job_limit'), 5, 100);
     return state.connections.map((connection) => {
-      const snapshots = state.snapshots.filter((s) => s.connection_id === connection.id);
-      const latest = [...snapshots].sort((a, b) =>
-        b.discovered_at.localeCompare(a.discovered_at),
-      )[0];
+      const allSnapshots = state.snapshots
+        .filter((s) => s.connection_id === connection.id)
+        .sort((a, b) => a.discovered_at.localeCompare(b.discovered_at) || a.id.localeCompare(b.id));
+      const snapshots = allSnapshots.slice(-snapshotLimit);
+      const latest = allSnapshots.at(-1);
+      const discoveryJobs = state.discoveryJobs
+        .filter((j) => j.connection_id === connection.id)
+        .sort((a, b) => b.created_at.localeCompare(a.created_at) || b.id.localeCompare(a.id))
+        .slice(0, discoveryJobLimit);
       return {
         connection: {
           ...connection,
           latest_snapshot_id: latest?.id ?? null,
         },
         snapshots,
-        discovery_jobs: state.discoveryJobs
-          .filter((j) => j.connection_id === connection.id)
-          .sort((a, b) => b.created_at.localeCompare(a.created_at) || b.id.localeCompare(a.id)),
+        total_snapshot_count: allSnapshots.length,
+        has_more_snapshots: allSnapshots.length > snapshots.length,
+        discovery_jobs: discoveryJobs,
       };
     });
   }),
@@ -9124,7 +9145,7 @@ export const handlers: HttpHandler[] = [
           started_at: r.started_at,
           finished_at: r.finished_at ?? null,
         }));
-      const latest = recentRuns[recentRuns.length - 1];
+      const latest = recentRuns.at(-1);
       items.push({
         pipeline_id: p.id,
         health_status: healthStatus,
@@ -11779,7 +11800,7 @@ export const handlers: HttpHandler[] = [
         : matching;
     const page = afterCursor.slice(0, limit).map((e) => ({ ...e }));
     const hasMore = afterCursor.length > limit;
-    const nextCursor = hasMore && page.length > 0 ? page[page.length - 1]!.seq : null;
+    const nextCursor = hasMore && page.length > 0 ? page.at(-1)!.seq : null;
 
     const resp: RunLogsResponse = {
       run_id: run.id,

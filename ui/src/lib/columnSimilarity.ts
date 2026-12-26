@@ -474,7 +474,7 @@ export function computeMockSimilarColumnGroups(
           ? `Matched by ${parts[0]}`
           : parts.length === 2
             ? `Matched by ${parts[0]} and ${parts[1]}`
-            : `Matched by ${parts.slice(0, -1).join(', ')}, and ${parts[parts.length - 1]}`;
+            : `Matched by ${parts.slice(0, -1).join(', ')}, and ${parts.at(-1)}`;
 
     // Deterministic FNV-1a group id for mock mode.
     let hash = 0x811c9dc5;

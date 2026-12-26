@@ -226,7 +226,7 @@ describe('Email invitations, activation, and password reset flows', () => {
     expect(screen.getByRole('button', { name: /sign in with new password/i })).toBeInTheDocument();
   });
 
-  it('binds aria-invalid and aria-describedby on Assign roles fieldset and enabled checkboxes', async () => {
+  it('omits aria-invalid on Assign roles fieldset while binding aria-invalid and aria-describedby on enabled checkboxes', async () => {
     const user = userEvent.setup();
     renderAppAs('casey.admin', 'users');
 
@@ -253,15 +253,20 @@ describe('Email invitations, activation, and password reset flows', () => {
       'id',
       'invite-user-roles-error',
     );
-    expect(rolesFieldset).toHaveAttribute('aria-invalid', 'true');
+    expect(rolesFieldset).not.toHaveAttribute('aria-invalid');
     expect(rolesFieldset).toHaveAttribute('aria-describedby', 'invite-user-roles-error');
 
     const checkboxes = within(rolesFieldset).getAllByRole('checkbox');
     const enabledCheckboxes = checkboxes.filter((cb) => !cb.hasAttribute('disabled'));
+    const disabledCheckboxes = checkboxes.filter((cb) => cb.hasAttribute('disabled'));
     expect(enabledCheckboxes.length).toBeGreaterThan(0);
     for (const cb of enabledCheckboxes) {
       expect(cb).toHaveAttribute('aria-invalid', 'true');
       expect(cb).toHaveAttribute('aria-describedby', 'invite-user-roles-error');
+    }
+    for (const cb of disabledCheckboxes) {
+      expect(cb).not.toHaveAttribute('aria-invalid');
+      expect(cb).not.toHaveAttribute('aria-describedby');
     }
     expect(enabledCheckboxes[0]).toHaveFocus();
 

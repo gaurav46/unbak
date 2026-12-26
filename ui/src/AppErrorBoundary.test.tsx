@@ -1,4 +1,6 @@
-import { act, render, screen } from '@testing-library/react';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { act, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from './App';
@@ -273,5 +275,338 @@ describe('App screen-level ErrorBoundary and retryable lazy loaders', () => {
     expect(
       await screen.findByRole('heading', { name: /reset your password/i }),
     ).toBeInTheDocument();
+  });
+
+  it('isolates UnsavedChangesDialog chunk failures in a recovery modal, preserves dirty edits, and supports Stay on page and Try again', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const user = userEvent.setup();
+
+    let shouldFailChunk = true;
+    let attempts = 0;
+    setLazyImportInterceptor((id, importer) => {
+      if (id === 'unsaved-changes-dialog') {
+        attempts += 1;
+        if (shouldFailChunk) {
+          return Promise.reject(
+            new TypeError(
+              'Failed to fetch dynamically imported module: UnsavedChangesDialog-abc123.js',
+            ),
+          );
+        }
+      }
+      return importer();
+    });
+
+    renderAppAs('alex.steward', 'policies');
+    const initialToken = getBearerToken();
+    expect(initialToken).not.toBeNull();
+
+    // Make a local draft edit in Policy Editor so navigation triggers UnsavedChangesDialog.
+    await screen.findByText('v3');
+    const rowRulesSection = screen.getByRole('region', { name: /row rules/i });
+    await user.type(
+      within(rowRulesSection).getByLabelText(/row rule expression/i),
+      "facility_code = 'DRAFT01'",
+    );
+    await user.click(within(rowRulesSection).getByRole('button', { name: /^add rule$/i }));
+    expect(screen.getByTestId('unsaved-changes-badge')).toHaveTextContent(/unsaved changes/i);
+
+    // Triggering navigation fails all automatic retries and opens the local recovery modal.
+    await user.click(screen.getByRole('link', { name: /approvals/i }));
+
+    const recoveryDialog = await screen.findByRole('dialog', {
+      name: /unable to open confirmation dialog/i,
+    });
+    const alert = within(recoveryDialog).getByRole('alert');
+    expect(attempts).toBe(MAX_LAZY_RETRIES + 1);
+    expect(alert).toHaveTextContent(
+      'This dialog could not be loaded after a brief network interruption. Your unsaved edits in Policy Editor are still intact.',
+    );
+    expect(alert).not.toHaveTextContent('UnsavedChangesDialog-abc123.js');
+    expect(screen.queryByText('Unable to load workspace.')).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: /reload & sign in again/i }),
+    ).not.toBeInTheDocument();
+
+    // Policy Editor and the dirty draft remain mounted behind the modal.
+    expect(screen.getByText(/exclude when facility_code = 'DRAFT01'/i)).toBeInTheDocument();
+    expect(screen.getByTestId('unsaved-changes-badge')).toBeInTheDocument();
+    expect(getBearerToken()).toBe(initialToken);
+
+    // Stay on page closes the recovery dialog, clears pendingNav, and resets the failed loader.
+    await user.click(within(recoveryDialog).getByRole('button', { name: 'Stay on page' }));
+    expect(
+      screen.queryByRole('dialog', { name: /unable to open confirmation dialog/i }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByText(/exclude when facility_code = 'DRAFT01'/i)).toBeInTheDocument();
+    expect(screen.getByTestId('unsaved-changes-badge')).toBeInTheDocument();
+
+    // Triggering navigation again retries fresh; once connectivity returns, Try again opens UnsavedChangesDialog.
+    await user.click(screen.getByRole('link', { name: /approvals/i }));
+    const retryDialog = await screen.findByRole('dialog', {
+      name: /unable to open confirmation dialog/i,
+    });
+    expect(attempts).toBe((MAX_LAZY_RETRIES + 1) * 2);
+
+    shouldFailChunk = false;
+    await user.click(within(retryDialog).getByRole('button', { name: 'Try again' }));
+
+    expect(
+      await screen.findByRole('dialog', { name: /unsaved policy changes/i }),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/exclude when facility_code = 'DRAFT01'/i)).toBeInTheDocument();
+    expect(getBearerToken()).toBe(initialToken);
+    expect(hasBearerToken()).toBe(true);
+  });
+
+  it('isolates ChangePasswordDialog chunk failures in a recovery modal, restores menu focus on dismiss, and retries cleanly', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const user = userEvent.setup();
+
+    let shouldFailChunk = true;
+    let attempts = 0;
+    setLazyImportInterceptor((id, importer) => {
+      if (id === 'change-password-dialog') {
+        attempts += 1;
+        if (shouldFailChunk) {
+          return Promise.reject(
+            new TypeError(
+              'Failed to fetch dynamically imported module: ChangePasswordDialog-xyz789.js',
+            ),
+          );
+        }
+      }
+      return importer();
+    });
+
+    renderAppAs('casey.admin', 'connections');
+    const initialToken = getBearerToken();
+    expect(initialToken).not.toBeNull();
+    expect(await screen.findByText('Source Connections')).toBeInTheDocument();
+
+    const desktopMenuButton = screen.getByRole('button', {
+      name: /casey\.admin account menu/i,
+    });
+    await user.click(desktopMenuButton);
+    await user.click(screen.getByRole('menuitem', { name: /change password/i }));
+
+    const recoveryDialog = await screen.findByRole('dialog', {
+      name: /unable to open change password/i,
+    });
+    const alert = within(recoveryDialog).getByRole('alert');
+    expect(attempts).toBe(MAX_LAZY_RETRIES + 1);
+    expect(alert).toHaveTextContent(
+      'This dialog could not be loaded after a brief network interruption. Your current screen and session are still intact.',
+    );
+    expect(alert).not.toHaveTextContent('ChangePasswordDialog-xyz789.js');
+    expect(screen.queryByText('Unable to load workspace.')).not.toBeInTheDocument();
+    expect(screen.getByText('Source Connections')).toBeInTheDocument();
+    expect(getBearerToken()).toBe(initialToken);
+
+    // Close dismisses the recovery modal, resets the failed loader, and restores focus to the header menu button.
+    await user.click(within(recoveryDialog).getByRole('button', { name: 'Close' }));
+    expect(
+      screen.queryByRole('dialog', { name: /unable to open change password/i }),
+    ).not.toBeInTheDocument();
+    expect(desktopMenuButton).toHaveFocus();
+    expect(screen.getByText('Source Connections')).toBeInTheDocument();
+
+    // Reopening starts a fresh load attempt; Escape dismissal also restores focus to the menu button.
+    await user.click(desktopMenuButton);
+    await user.click(screen.getByRole('menuitem', { name: /change password/i }));
+    await screen.findByRole('dialog', { name: /unable to open change password/i });
+    expect(attempts).toBe((MAX_LAZY_RETRIES + 1) * 2);
+
+    await user.keyboard('{Escape}');
+    expect(
+      screen.queryByRole('dialog', { name: /unable to open change password/i }),
+    ).not.toBeInTheDocument();
+    expect(desktopMenuButton).toHaveFocus();
+
+    // Once connectivity returns, Try again loads and opens ChangePasswordDialog in place.
+    await user.click(desktopMenuButton);
+    await user.click(screen.getByRole('menuitem', { name: /change password/i }));
+    const retryDialog = await screen.findByRole('dialog', {
+      name: /unable to open change password/i,
+    });
+
+    shouldFailChunk = false;
+    await user.click(within(retryDialog).getByRole('button', { name: 'Try again' }));
+
+    expect(await screen.findByRole('dialog', { name: /change password/i })).toBeInTheDocument();
+    expect(screen.getByText('Source Connections')).toBeInTheDocument();
+    expect(getBearerToken()).toBe(initialToken);
+    expect(hasBearerToken()).toBe(true);
+  });
+
+  it('automatically retries transient rejected LoginScreen lazy imports before surfacing an error', async () => {
+    let attempts = 0;
+    setLazyImportInterceptor((id, importer) => {
+      if (id === 'login') {
+        attempts += 1;
+        if (attempts <= MAX_LAZY_RETRIES) {
+          return Promise.reject(
+            new TypeError(
+              `Failed to fetch dynamically imported module: LoginScreen-blip-${attempts}.js`,
+            ),
+          );
+        }
+      }
+      return importer();
+    });
+
+    render(<App />);
+
+    expect(await screen.findByRole('heading', { name: /sign in to unbak/i })).toBeInTheDocument();
+    expect(attempts).toBe(MAX_LAZY_RETRIES + 1);
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('recovers when the LoginScreen lazy chunk fails and resets it on route cleanup', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const user = userEvent.setup();
+
+    let shouldFailChunk = true;
+    let attempts = 0;
+    setLazyImportInterceptor((id, importer) => {
+      if (id === 'login') {
+        attempts += 1;
+        if (shouldFailChunk) {
+          return Promise.reject(
+            new TypeError('Failed to fetch dynamically imported module: LoginScreen-abc123.js'),
+          );
+        }
+      }
+      return importer();
+    });
+
+    render(<App />);
+
+    const alert = await screen.findByRole('alert');
+    expect(attempts).toBe(MAX_LAZY_RETRIES + 1);
+    expect(alert).toHaveTextContent('Unable to load sign in.');
+
+    // Navigating away via popstate resets the failed login loader via resetIfFailed().
+    act(() => {
+      window.history.replaceState(null, '', '/invite/test-invite-token');
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    expect(
+      await screen.findByRole('heading', { name: /activate your unbak account/i }),
+    ).toBeInTheDocument();
+
+    // Returning to / retries from a fresh loader; failing again can recover via Try again.
+    act(() => {
+      window.history.replaceState(null, '', '/');
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    expect(await screen.findByRole('alert')).toHaveTextContent('Unable to load sign in.');
+
+    shouldFailChunk = false;
+    await user.click(screen.getByRole('button', { name: 'Try again' }));
+    expect(await screen.findByRole('heading', { name: /sign in to unbak/i })).toBeInTheDocument();
+  });
+
+  it('automatically retries transient rejected ActiveSessionConflictDialog lazy imports', async () => {
+    let attempts = 0;
+    setLazyImportInterceptor((id, importer) => {
+      if (id === 'active-session-conflict-dialog') {
+        attempts += 1;
+        if (attempts <= MAX_LAZY_RETRIES) {
+          return Promise.reject(
+            new TypeError(
+              `Failed to fetch dynamically imported module: ActiveSessionConflictDialog-blip-${attempts}.js`,
+            ),
+          );
+        }
+      }
+      return importer();
+    });
+
+    window.history.replaceState(null, '', '/invite/test-conflict-token');
+    renderAppAs('casey.admin', 'connections');
+
+    expect(
+      await screen.findByRole('dialog', { name: /you are already signed in/i }),
+    ).toBeInTheDocument();
+    expect(attempts).toBe(MAX_LAZY_RETRIES + 1);
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(hasBearerToken()).toBe(true);
+  });
+
+  it('recovers when the ActiveSessionConflictDialog lazy chunk fails and resets when publicRoute clears', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const user = userEvent.setup();
+
+    let shouldFailChunk = true;
+    let attempts = 0;
+    setLazyImportInterceptor((id, importer) => {
+      if (id === 'active-session-conflict-dialog') {
+        attempts += 1;
+        if (shouldFailChunk) {
+          return Promise.reject(
+            new TypeError(
+              'Failed to fetch dynamically imported module: ActiveSessionConflictDialog-def456.js',
+            ),
+          );
+        }
+      }
+      return importer();
+    });
+
+    window.history.replaceState(null, '', '/invite/test-conflict-token');
+    renderAppAs('casey.admin', 'connections');
+    const initialToken = getBearerToken();
+
+    const alert = await screen.findByRole('alert');
+    expect(attempts).toBe(MAX_LAZY_RETRIES + 1);
+    expect(alert).toHaveTextContent('Unable to load session confirmation dialog.');
+    expect(hasBearerToken()).toBe(true);
+
+    // Clearing publicRoute via popstate resets the failed conflict-dialog loader via resetIfFailed().
+    act(() => {
+      window.history.replaceState(null, '', '/connections');
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    expect(
+      screen.queryByText('Unable to load session confirmation dialog.'),
+    ).not.toBeInTheDocument();
+
+    // Re-entering a public auth route retries from a fresh loader; failing again can recover via Try again.
+    act(() => {
+      window.history.replaceState(null, '', '/invite/test-conflict-token');
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Unable to load session confirmation dialog.',
+    );
+
+    shouldFailChunk = false;
+    await user.click(screen.getByRole('button', { name: 'Try again' }));
+    expect(
+      await screen.findByRole('dialog', { name: /you are already signed in/i }),
+    ).toBeInTheDocument();
+    expect(getBearerToken()).toBe(initialToken);
+    expect(hasBearerToken()).toBe(true);
+  });
+
+  it('keeps LoginScreen, ActiveSessionConflictDialog, and pqcChallenge out of static entry imports', () => {
+    const appSource = readFileSync(resolve(process.cwd(), 'src/App.tsx'), 'utf8');
+    const sessionContextSource = readFileSync(
+      resolve(process.cwd(), 'src/context/SessionContext.tsx'),
+      'utf8',
+    );
+
+    expect(appSource).not.toMatch(/^\s*import\b[^;]*from\s+['"]\.\/screens\/LoginScreen['"]/m);
+    expect(appSource).not.toMatch(
+      /^\s*import\b[^;]*from\s+['"]\.\/components\/ActiveSessionConflictDialog['"]/m,
+    );
+    expect(appSource).toMatch(/import\(['"]\.\/screens\/LoginScreen['"]\)/);
+    expect(appSource).toMatch(/import\(['"]\.\/components\/ActiveSessionConflictDialog['"]\)/);
+
+    expect(sessionContextSource).not.toMatch(
+      /^\s*import\b[^;]*from\s+['"]\.\.\/lib\/pqcChallenge['"]/m,
+    );
+    expect(sessionContextSource).toMatch(/import\(['"]\.\.\/lib\/pqcChallenge['"]\)/);
   });
 });

@@ -8,7 +8,7 @@
 #![forbid(unsafe_code)]
 #![expect(clippy::expect_used)]
 
-use source_mssql_bak::container::BakContainer;
+use source_mssql_bak::container::{BakContainer, DEFAULT_COALESCED_CHUNK_SPAN_BYTES};
 use source_mssql_bak::crypto::{
     AES_256_KEY_LEN, AES_BLOCK_LEN, BackupCipherMode, BackupStreamDecryptor, TdePageDecryptor,
     compute_page_checksum, encrypt_tde_page, stamp_page_checksum,
@@ -345,7 +345,7 @@ fn container_mssqlbak_xpress_and_error_branches() {
     ));
 
     // 8. Valid XPRESS MSSQLBAK v2 container -> exercises XPRESS path, bomb cap, and cancellation
-    //    in decompress_chunk_range_from_reader!
+    //    in decompress_chunk_range_from_reader_with_cap!
     let table_a = pack_xpress_table(&[(usize::from(b'A'), 1)]);
     let mut xpress_payload = table_a.to_vec();
     // 512 'A's = 512 zero bits = 64 zero bytes
@@ -361,38 +361,37 @@ fn container_mssqlbak_xpress_and_error_branches() {
     let parsed_xp = BakContainer::parse(&xpress_bak).expect("parse xpress bak");
     assert_eq!(parsed_xp.chunks.len(), 1);
 
-    // decompress_chunk_range_from_reader valid, bomb cap, and cancelled
+    // decompress_chunk_range_from_reader_with_cap valid, bomb cap, and cancelled
     let mut dec = XpressHuffmanDecoder::new();
     let mut zstd_dec = None;
     let mut comp_scratch = Vec::new();
-    let mut uncomp_scratch = Vec::new();
     let mut range_out = Vec::new();
     let cancel = CancellationToken::new();
     parsed_xp
-        .decompress_chunk_range_from_reader(
+        .decompress_chunk_range_from_reader_with_cap(
             &SliceReader(&xpress_bak),
             0,
             1,
             4096,
+            DEFAULT_COALESCED_CHUNK_SPAN_BYTES,
             &mut dec,
             &mut zstd_dec,
             &mut comp_scratch,
-            &mut uncomp_scratch,
             &mut range_out,
             Some(&cancel),
         )
         .expect("range xp");
     assert_eq!(range_out, vec![b'A'; 512]);
     assert!(matches!(
-        parsed_xp.decompress_chunk_range_from_reader(
+        parsed_xp.decompress_chunk_range_from_reader_with_cap(
             &SliceReader(&xpress_bak),
             0,
             1,
             100,
+            DEFAULT_COALESCED_CHUNK_SPAN_BYTES,
             &mut dec,
             &mut zstd_dec,
             &mut comp_scratch,
-            &mut uncomp_scratch,
             &mut range_out,
             Some(&cancel),
         ),
@@ -401,35 +400,35 @@ fn container_mssqlbak_xpress_and_error_branches() {
     let cancelled = CancellationToken::new();
     cancelled.cancel();
     assert!(matches!(
-        parsed_xp.decompress_chunk_range_from_reader(
+        parsed_xp.decompress_chunk_range_from_reader_with_cap(
             &SliceReader(&xpress_bak),
             0,
             1,
             4096,
+            DEFAULT_COALESCED_CHUNK_SPAN_BYTES,
             &mut dec,
             &mut zstd_dec,
             &mut comp_scratch,
-            &mut uncomp_scratch,
             &mut range_out,
             Some(&cancelled),
         ),
         Err(BakError::Core(CoreError::Cancelled))
     ));
 
-    // 9. Calling decompress_chunk_range_from_reader on uncompressed MTF -> InvalidContainer
+    // 9. Calling decompress_chunk_range_from_reader_with_cap on uncompressed MTF -> InvalidContainer
     let mut mtf_tape = vec![0u8; 64];
     mtf_tape[0..4].copy_from_slice(b"TAPE");
     let mtf_container = BakContainer::parse(&mtf_tape).expect("mtf");
     assert!(matches!(
-        mtf_container.decompress_chunk_range_from_reader(
+        mtf_container.decompress_chunk_range_from_reader_with_cap(
             &SliceReader(&mtf_tape),
             0,
             0,
             4096,
+            DEFAULT_COALESCED_CHUNK_SPAN_BYTES,
             &mut dec,
             &mut zstd_dec,
             &mut comp_scratch,
-            &mut uncomp_scratch,
             &mut range_out,
             None,
         ),

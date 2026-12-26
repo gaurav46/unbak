@@ -1,6 +1,5 @@
 import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { ActiveSessionConflictDialog } from './components/ActiveSessionConflictDialog';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { ScreenLoadingFallback } from './components/ScreenLoadingFallback';
 import { LiveAnnouncerProvider, useLiveAnnounce } from './context/LiveAnnouncerContext';
@@ -19,11 +18,23 @@ import {
 import { resolveDefaultScreen } from './lib/screenAccess';
 import { getScreenMeta, type ScreenId } from './lib/screenMeta';
 import { useDocumentTitle } from './lib/useDocumentTitle';
-import { LoginScreen } from './screens/LoginScreen';
+
+const ActiveSessionConflictDialog = lazyWithRetry(
+  () =>
+    import('./components/ActiveSessionConflictDialog').then((m) => ({
+      default: m.ActiveSessionConflictDialog,
+    })),
+  { id: 'active-session-conflict-dialog' },
+);
 
 const AuthenticatedWorkspace = lazyWithRetry(
   () => import('./AuthenticatedWorkspace').then((m) => ({ default: m.AuthenticatedWorkspace })),
   { id: 'workspace' },
+);
+
+const LoginScreen = lazyWithRetry(
+  () => import('./screens/LoginScreen').then((m) => ({ default: m.LoginScreen })),
+  { id: 'login' },
 );
 
 const InviteActivationScreen = lazyWithRetry(
@@ -252,10 +263,16 @@ function AuthenticatedApp({ initialScreen }: { initialScreen?: ScreenId }) {
   const publicRouteToken = publicRoute?.token ?? null;
   useEffect(() => {
     return () => {
-      if (publicRouteKind === 'invite') {
-        InviteActivationScreen.resetIfFailed();
-      } else if (publicRouteKind === 'password-reset') {
-        PasswordResetScreen.resetIfFailed();
+      if (nextUserId !== null && publicRouteKind !== null) {
+        ActiveSessionConflictDialog.resetIfFailed();
+      } else if (nextUserId === null) {
+        if (publicRouteKind === 'invite') {
+          InviteActivationScreen.resetIfFailed();
+        } else if (publicRouteKind === 'password-reset') {
+          PasswordResetScreen.resetIfFailed();
+        } else {
+          LoginScreen.resetIfFailed();
+        }
       }
     };
   }, [publicRouteKind, publicRouteToken, nextUserId]);
@@ -300,10 +317,24 @@ function AuthenticatedApp({ initialScreen }: { initialScreen?: ScreenId }) {
       );
     }
     return (
-      <LoginScreen
-        preservedScreen={sessionEndKind === 'involuntary' ? (expiredSession?.screen ?? null) : null}
-        focusHeadingOnMount={focusSignInHeading}
-      />
+      <ErrorBoundary
+        key="login"
+        fullScreen
+        title="Unable to load sign in."
+        description="This screen could not be loaded. Click Try again to retry."
+        onReset={() => {
+          LoginScreen.reset();
+        }}
+      >
+        <Suspense fallback={<ScreenLoadingFallback />}>
+          <LoginScreen
+            preservedScreen={
+              sessionEndKind === 'involuntary' ? (expiredSession?.screen ?? null) : null
+            }
+            focusHeadingOnMount={focusSignInHeading}
+          />
+        </Suspense>
+      </ErrorBoundary>
     );
   }
 
@@ -328,13 +359,24 @@ function AuthenticatedApp({ initialScreen }: { initialScreen?: ScreenId }) {
         </Suspense>
       </ErrorBoundary>
       {publicRoute !== null && (
-        <ActiveSessionConflictDialog
-          open={true}
-          username={user.username}
-          routeKind={publicRoute.kind}
-          onStaySignedIn={handleStaySignedIn}
-          onSignOutAndContinue={handleSignOutAndContinue}
-        />
+        <ErrorBoundary
+          key={`active-session-conflict:${publicRoute.kind}:${publicRoute.token}`}
+          title="Unable to load session confirmation dialog."
+          description="Your session is still active. Click Try again to reload the dialog."
+          onReset={() => {
+            ActiveSessionConflictDialog.reset();
+          }}
+        >
+          <Suspense fallback={null}>
+            <ActiveSessionConflictDialog
+              open={true}
+              username={user.username}
+              routeKind={publicRoute.kind}
+              onStaySignedIn={handleStaySignedIn}
+              onSignOutAndContinue={handleSignOutAndContinue}
+            />
+          </Suspense>
+        </ErrorBoundary>
       )}
     </>
   );

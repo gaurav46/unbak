@@ -10,6 +10,7 @@ import {
 import { createPortal } from 'react-dom';
 import type { SimilarColumnMember } from '../api/types';
 import type { RowSimilarityInfo } from '../lib/columnSimilarity';
+import { getFocusableElements, trapTabFocus } from '../lib/focusTrap';
 import { ScrollableRegion } from './ScrollableRegion';
 
 export interface SimilarColumnsPopoverProps {
@@ -25,34 +26,6 @@ export interface SimilarColumnsPopoverProps {
 
 const VIEWPORT_MARGIN = 8;
 const POPOVER_GAP = 8;
-const FOCUSABLE_SELECTOR =
-  'a[href], area[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), iframe, [contenteditable]:not([contenteditable="false"]), [tabindex]:not([tabindex="-1"])';
-
-function isElementFocusable(el: HTMLElement, boundary: HTMLElement): boolean {
-  if (el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true') {
-    return false;
-  }
-  if (el.hidden || el.closest('[hidden], [inert]')) {
-    return false;
-  }
-
-  let current: HTMLElement | null = el;
-  while (current && current !== boundary) {
-    const style = window.getComputedStyle(current);
-    if (style.display === 'none' || style.visibility === 'hidden') {
-      return false;
-    }
-    current = current.parentElement;
-  }
-
-  return true;
-}
-
-function getFocusableElements(container: HTMLElement): HTMLElement[] {
-  return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter((el) =>
-    isElementFocusable(el, container),
-  );
-}
 
 function formatMemberAction(member: SimilarColumnMember): {
   label: string;
@@ -169,26 +142,7 @@ export function SimilarColumnsPopover({
       if (event.key === 'Tab') {
         const popoverEl = popoverRef.current;
         if (!popoverEl) return;
-        const focusable = getFocusableElements(popoverEl);
-        if (focusable.length === 0) {
-          event.preventDefault();
-          popoverEl.focus();
-          return;
-        }
-        const first = focusable[0]!;
-        const last = focusable[focusable.length - 1]!;
-        const active = document.activeElement;
-        const activeIndex = active instanceof HTMLElement ? focusable.indexOf(active) : -1;
-
-        if (event.shiftKey) {
-          if (activeIndex <= 0) {
-            event.preventDefault();
-            last.focus();
-          }
-        } else if (activeIndex === -1 || activeIndex === focusable.length - 1) {
-          event.preventDefault();
-          first.focus();
-        }
+        trapTabFocus(event, popoverEl);
       }
     };
 

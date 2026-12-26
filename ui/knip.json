@@ -5,11 +5,13 @@
     "src/**/*.{ts,tsx,css}!",
     "!src/**/*.test.{ts,tsx}!",
     "!src/test/**!",
+    "!src/mocks/server.ts!",
     "src/**/*.test.{ts,tsx}",
     "src/test/**",
+    "src/mocks/server.ts",
     "e2e/**/*.ts"
   ],
-  "ignore": ["src/api/generated/schema.ts", "src/mocks/**"],
+  "ignore": ["src/api/generated/schema.ts"],
   "ignoreExportsUsedInFile": true,
   "tags": ["-testOnly"]
 }

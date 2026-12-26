@@ -35,8 +35,8 @@ interface GovernanceStageCompletionInput {
 }
 
 /**
- * Pure computation of per-stage completion booleans for the 6-stage governance workflow bar,
- * aligned with `computeOnboardingState`. Unloaded/empty workspace data defaults to all false.
+ * Pure computation of per-stage completion booleans for the 6-stage governance workflow bar.
+ * Unloaded/empty workspace data defaults to all false.
  */
 function computeGovernanceStageCompletion(
   input: GovernanceStageCompletionInput,

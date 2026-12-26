@@ -642,7 +642,7 @@ class CheckDocSyncTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, msg=f"stderr: {proc.stderr}")
         self.assertIn("Doc-sync contract check passed", proc.stdout)
         self.assertIn("25 migration(s)", proc.stdout)
-        self.assertIn("38 workspace benchmark(s)", proc.stdout)
+        self.assertIn("40 workspace benchmark(s)", proc.stdout)
 
     def test_valid_fixture_passes_cli(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -747,25 +747,6 @@ class CheckDocSyncTest(unittest.TestCase):
                 any("SecurityAuditScreen.tsx" in err for err in errors),
                 msg=f"expected unmatched SecurityAuditScreen.tsx error, got {errors}",
             )
-
-    def test_clap_parser_multiline_and_explicit_long(self) -> None:
-        sample = """
-struct SampleArgs {
-    #[arg(
-        long,
-        default_value = "http://127.0.0.1:8080",
-    )]
-    server_url: String,
-
-    #[arg(
-        long = "cors-origin",
-        value_name = "ORIGIN"
-    )]
-    cors_origins: Vec<String>,
-}
-"""
-        parsed = check_doc_sync.parse_clap_long_flags_from_source(sample, "SampleArgs")
-        self.assertEqual(parsed, {"--server-url", "--cors-origin"})
 
     def test_unknown_server_cli_flag_in_command_and_prose_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -2310,6 +2291,7 @@ class PreCommitHookParityTest(unittest.TestCase):
             "ui/vite.config.ts",
             ".github/CODEOWNERS",
             ".github/scripts/check_doc_sync.py",
+            ".github/scripts/clap_flags.py",
             ".github/workflows/ci.yml",
             "ui/package.json",
             "deploy/docker-compose.yml",

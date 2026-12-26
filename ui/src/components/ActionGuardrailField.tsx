@@ -134,8 +134,6 @@ interface ActionGuardrailFieldProps {
   selectClassName?: string;
   /** Class applied to the `Use <safeReplacementAction>` quick-fix button. */
   quickFixButtonClassName?: string;
-  /** Class applied to `<LowerEnvGuardrailNotice>` when rendered inline. */
-  noticeClassName?: string;
 }
 
 /**
@@ -171,7 +169,6 @@ export function ActionGuardrailField({
   controlRowClassName,
   selectClassName,
   quickFixButtonClassName,
-  noticeClassName,
 }: ActionGuardrailFieldProps) {
   const generatedSelectId = useId();
   const generatedNoticeId = useId();
@@ -259,7 +256,6 @@ export function ActionGuardrailField({
           forbiddenReason={forbiddenReason}
           blockedHint={blockedHint}
           truncate={truncateNotice}
-          className={noticeClassName}
         />
       )}
     </div>

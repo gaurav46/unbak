@@ -1,13 +1,16 @@
 import {
+  AlertCircle,
   AlertTriangle,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Info,
   ListChecks,
   Loader2,
   RefreshCw,
 } from 'lucide-react';
-import { type KeyboardEvent, useMemo, useRef } from 'react';
+import { type KeyboardEvent, useMemo, useRef, useState } from 'react';
 
 import type { DestinationNamespaceMode, Pipeline, SinkRecord } from '../api/types';
 import {
@@ -15,6 +18,7 @@ import {
   type DestinationCollisionReport,
   type DestinationNamingDraft,
   type IntraPipelineDuplicate,
+  type ResolvedDestinationRow,
   SOURCE_NAMESPACE_TOKEN,
   type SiblingDestinationIndex,
   type SourceTableRef,
@@ -30,6 +34,19 @@ import { ScrollableRegion } from './ScrollableRegion';
 
 const EMPTY_PIPELINES: readonly Pipeline[] = [];
 const EMPTY_POLICY_TABLES: ReadonlyMap<string, readonly SourceTableRef[]> = new Map();
+const PREVIEW_ROW_LIMIT = 6;
+const ROW_ERROR_SUMMARY_LIMIT = 3;
+const COLLISION_SUMMARY_LIMIT = 3;
+
+interface PrioritizedPreviewRow {
+  row: ResolvedDestinationRow;
+  originalIndex: number;
+  fq: string | null;
+  displayTarget: string;
+  crossCollisions: readonly DestinationCollision[] | undefined;
+  intraDuplicate: IntraPipelineDuplicate | undefined;
+  isColliding: boolean;
+}
 
 function formatSiblingCount(count: number): string {
   return count === 1 ? '1 sibling pipeline' : `${count} sibling pipelines`;
@@ -190,10 +207,67 @@ export function DestinationNamingSection({
     return map;
   }, [collisionReport.intraPipelineDuplicates]);
 
+  const prioritizedPreviewRows = useMemo<readonly PrioritizedPreviewRow[]>(() => {
+    const errored: PrioritizedPreviewRow[] = [];
+    const colliding: PrioritizedPreviewRow[] = [];
+    const clean: PrioritizedPreviewRow[] = [];
+
+    for (let originalIndex = 0; originalIndex < previewRows.length; originalIndex += 1) {
+      const row = previewRows[originalIndex];
+      if (!row) continue;
+      const fq = !row.error
+        ? row.destinationNamespace
+          ? `${row.destinationNamespace}.${row.destinationTable}`
+          : null
+        : null;
+      const displayTarget = fq ?? row.destinationTable;
+      const crossCollisions = fq ? crossCollisionsByTarget.get(fq) : undefined;
+      const intraDuplicate = fq ? intraDuplicatesByTarget.get(fq) : undefined;
+      const isColliding = Boolean(crossCollisions || intraDuplicate);
+
+      const entry: PrioritizedPreviewRow = {
+        row,
+        originalIndex,
+        fq,
+        displayTarget,
+        crossCollisions,
+        intraDuplicate,
+        isColliding,
+      };
+
+      if (row.error) {
+        errored.push(entry);
+      } else if (isColliding) {
+        colliding.push(entry);
+      } else {
+        clean.push(entry);
+      }
+    }
+
+    return [...errored, ...colliding, ...clean];
+  }, [previewRows, crossCollisionsByTarget, intraDuplicatesByTarget]);
+
+  const tablesKey = useMemo(
+    () => tables.map((t) => `${t.schema_name}\u0000${t.table_name}`).join('\u0001'),
+    [tables],
+  );
+  const [previewExpandedForKey, setPreviewExpandedForKey] = useState<string | null>(null);
+  const [rowErrorsExpandedForKey, setRowErrorsExpandedForKey] = useState<string | null>(null);
+  const [crossCollisionsExpandedForKey, setCrossCollisionsExpandedForKey] = useState<string | null>(
+    null,
+  );
+  const [intraDuplicatesExpandedForKey, setIntraDuplicatesExpandedForKey] = useState<string | null>(
+    null,
+  );
+
   const radioRefs = useRef<Map<DestinationNamespaceMode, HTMLButtonElement>>(new Map());
   const modeLabelId = `${idPrefix}-namespace-mode-label`;
   const modeDescriptionId = `${idPrefix}-namespace-mode-description`;
   const previewHeadingId = `${idPrefix}-preview-heading`;
+  const previewTableRegionId = `${idPrefix}-preview-table-region`;
+  const rowErrorsListId = `${idPrefix}-row-errors-list`;
+  const crossCollisionsListId = `${idPrefix}-cross-collisions-list`;
+  const intraDuplicatesListId = `${idPrefix}-intra-duplicates-list`;
   const tabStopMode: DestinationNamespaceMode =
     MODE_OPTIONS.find((opt) => opt.value === draft.mode)?.value ??
     MODE_OPTIONS[0]?.value ??
@@ -229,8 +303,34 @@ export function DestinationNamingSection({
     radioRefs.current.get(nextOption.value)?.focus();
   };
 
-  const visibleRows = previewRows.slice(0, 6);
-  const hiddenRowCount = Math.max(0, previewRows.length - visibleRows.length);
+  const canExpandPreview = prioritizedPreviewRows.length > PREVIEW_ROW_LIMIT;
+  const isPreviewExpanded = canExpandPreview && previewExpandedForKey === tablesKey;
+  const visibleRows = isPreviewExpanded
+    ? prioritizedPreviewRows
+    : prioritizedPreviewRows.slice(0, PREVIEW_ROW_LIMIT);
+  const hiddenRowCount = Math.max(0, prioritizedPreviewRows.length - PREVIEW_ROW_LIMIT);
+
+  const canExpandRowErrors = validation.rowErrors.length > ROW_ERROR_SUMMARY_LIMIT;
+  const isRowErrorsExpanded = canExpandRowErrors && rowErrorsExpandedForKey === tablesKey;
+  const visibleRowErrors = isRowErrorsExpanded
+    ? validation.rowErrors
+    : validation.rowErrors.slice(0, ROW_ERROR_SUMMARY_LIMIT);
+
+  const canExpandCrossCollisions =
+    collisionReport.crossPipelineCollisions.length > COLLISION_SUMMARY_LIMIT;
+  const isCrossCollisionsExpanded =
+    canExpandCrossCollisions && crossCollisionsExpandedForKey === tablesKey;
+  const visibleCrossCollisions = isCrossCollisionsExpanded
+    ? collisionReport.crossPipelineCollisions
+    : collisionReport.crossPipelineCollisions.slice(0, COLLISION_SUMMARY_LIMIT);
+
+  const canExpandIntraDuplicates =
+    collisionReport.intraPipelineDuplicates.length > COLLISION_SUMMARY_LIMIT;
+  const isIntraDuplicatesExpanded =
+    canExpandIntraDuplicates && intraDuplicatesExpandedForKey === tablesKey;
+  const visibleIntraDuplicates = isIntraDuplicatesExpanded
+    ? collisionReport.intraPipelineDuplicates
+    : collisionReport.intraPipelineDuplicates.slice(0, COLLISION_SUMMARY_LIMIT);
 
   const hasTablesError = Boolean(tablesError);
   const hasSiblingError = Boolean(siblingTablesError);
@@ -423,13 +523,17 @@ export function DestinationNamingSection({
 
           <div className="rounded-lg border border-slate-200 bg-white">
             <ScrollableRegion
+              id={previewTableRegionId}
               axis="x"
               ariaLabelledBy={previewHeadingId}
-              className={hiddenRowCount > 0 ? 'rounded-t-lg' : 'rounded-lg'}
+              scrollPaddingTop={isPreviewExpanded ? 32 : undefined}
+              className={`${canExpandPreview ? 'rounded-t-lg' : 'rounded-lg'}${
+                isPreviewExpanded ? ' max-h-96 overflow-y-auto' : ''
+              }`}
             >
               <table className="w-full border-collapse text-left text-xs">
-                <thead>
-                  <tr className="border-b border-slate-200 bg-slate-50/80 text-[11px] font-medium text-slate-600">
+                <thead className={isPreviewExpanded ? 'sticky top-0 z-10' : undefined}>
+                  <tr className="border-b border-slate-200 bg-slate-50 text-[11px] font-medium text-slate-600">
                     <th scope="col" className="px-3 py-2 font-medium">
                       Source table
                     </th>
@@ -453,24 +557,26 @@ export function DestinationNamingSection({
                       </td>
                     </tr>
                   ) : (
-                    visibleRows.map((row, index) => {
-                      const fq = !row.error
-                        ? row.destinationNamespace
-                          ? `${row.destinationNamespace}.${row.destinationTable}`
-                          : null
-                        : null;
-                      const displayTarget = fq ?? row.destinationTable;
-                      const rowCrossCollisions = fq ? crossCollisionsByTarget.get(fq) : undefined;
-                      const rowIntraDuplicate = fq ? intraDuplicatesByTarget.get(fq) : undefined;
-                      const isCollidingRow = Boolean(rowCrossCollisions || rowIntraDuplicate);
+                    visibleRows.map((entry) => {
+                      const {
+                        row,
+                        originalIndex,
+                        fq,
+                        displayTarget,
+                        crossCollisions: rowCrossCollisions,
+                        intraDuplicate: rowIntraDuplicate,
+                        isColliding: isCollidingRow,
+                      } = entry;
 
                       return (
                         <tr
-                          key={`${row.sourceSchema}.${row.sourceTable}:${index}`}
+                          key={`${row.sourceSchema}.${row.sourceTable}:${originalIndex}`}
                           className={
-                            isCollidingRow
-                              ? 'bg-amber-50/70 border-l-2 border-amber-600'
-                              : undefined
+                            row.error
+                              ? 'bg-rose-50/80 border-l-2 border-l-rose-600'
+                              : isCollidingRow
+                                ? 'bg-amber-50/70 border-l-2 border-l-amber-600'
+                                : undefined
                           }
                         >
                           <td className="px-3 py-2 text-slate-800 wrap-break-word">
@@ -480,7 +586,13 @@ export function DestinationNamingSection({
                           </td>
                           <td className="px-3 py-2 wrap-break-word">
                             {row.error ? (
-                              <span className="font-sans text-rose-700">{row.error}</span>
+                              <div className="flex items-start gap-1.5 font-sans text-rose-700">
+                                <AlertCircle
+                                  className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-700"
+                                  aria-hidden="true"
+                                />
+                                <span>{row.error}</span>
+                              </div>
                             ) : (
                               <div className="flex flex-wrap items-center justify-between gap-1.5">
                                 <span
@@ -517,9 +629,28 @@ export function DestinationNamingSection({
                 </tbody>
               </table>
             </ScrollableRegion>
-            {hiddenRowCount > 0 && (
-              <div className="rounded-b-lg border-t border-slate-100 bg-slate-50/60 px-3 py-1.5 text-[11px] text-slate-500">
-                +{hiddenRowCount} more {hiddenRowCount === 1 ? 'table' : 'tables'}
+            {canExpandPreview && (
+              <div className="flex items-center justify-center rounded-b-lg border-t border-slate-200 bg-slate-50/70 px-3 py-1.5">
+                <button
+                  type="button"
+                  aria-expanded={isPreviewExpanded}
+                  aria-controls={isPreviewExpanded ? previewTableRegionId : undefined}
+                  onClick={() =>
+                    setPreviewExpandedForKey((prev) => (prev === tablesKey ? null : tablesKey))
+                  }
+                  className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium text-emerald-800 transition-colors hover:bg-slate-200/60 hover:text-emerald-900 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-700"
+                >
+                  <span>
+                    {isPreviewExpanded
+                      ? 'Show fewer tables'
+                      : `Show all ${prioritizedPreviewRows.length} tables (${hiddenRowCount} more)`}
+                  </span>
+                  {isPreviewExpanded ? (
+                    <ChevronUp className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  ) : (
+                    <ChevronDown className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  )}
+                </button>
               </div>
             )}
           </div>
@@ -527,9 +658,56 @@ export function DestinationNamingSection({
           {validation.rowErrors.length > 0 && (
             <div
               role="alert"
-              className="rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-2 text-[11px] text-rose-800"
+              className="flex items-start gap-2 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-2 text-[11px] text-rose-800"
             >
-              {validation.rowErrors[0]}
+              <AlertCircle
+                className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-700"
+                aria-hidden="true"
+              />
+              <div className="min-w-0 flex-1 space-y-1">
+                <p className="font-medium text-rose-900">
+                  {validation.rowErrors.length === 1
+                    ? '1 table naming error'
+                    : `${validation.rowErrors.length} table naming errors`}
+                </p>
+                <ul
+                  id={rowErrorsListId}
+                  className={`list-disc space-y-0.5 pl-4${
+                    isRowErrorsExpanded ? ' max-h-48 overflow-y-auto pr-1' : ''
+                  }`}
+                >
+                  {visibleRowErrors.map((err, idx) => {
+                    const sepIndex = err.indexOf(': ');
+                    return (
+                      <li key={`${err}:${idx}`} className="wrap-break-word">
+                        {sepIndex !== -1 ? (
+                          <>
+                            <span className="font-mono">{err.slice(0, sepIndex)}</span>
+                            {err.slice(sepIndex)}
+                          </>
+                        ) : (
+                          err
+                        )}
+                      </li>
+                    );
+                  })}
+                </ul>
+                {canExpandRowErrors && (
+                  <button
+                    type="button"
+                    aria-expanded={isRowErrorsExpanded}
+                    aria-controls={isRowErrorsExpanded ? rowErrorsListId : undefined}
+                    onClick={() =>
+                      setRowErrorsExpandedForKey((prev) => (prev === tablesKey ? null : tablesKey))
+                    }
+                    className="inline-flex items-center font-medium text-rose-900 underline underline-offset-2 hover:text-rose-950 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-rose-700"
+                  >
+                    {isRowErrorsExpanded
+                      ? 'Show fewer errors'
+                      : `Show all ${validation.rowErrors.length} errors`}
+                  </button>
+                )}
+              </div>
             </div>
           )}
 
@@ -565,35 +743,82 @@ export function DestinationNamingSection({
                       className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700"
                       aria-hidden="true"
                     />
-                    <div className="space-y-1">
+                    <div className="min-w-0 flex-1 space-y-1.5">
                       <p className="font-medium">
                         Target collision on sink <span className="font-mono">{sinkName}</span>
                       </p>
                       {collisionReport.crossPipelineCollisions.length > 0 && (
-                        <p className="text-amber-900">
-                          {collisionReport.crossPipelineCollisions
-                            .slice(0, 3)
-                            .map(
-                              (c) =>
-                                `${c.target} conflicts with pipeline ${c.pipelineName} (v${c.policyVersion})`,
-                            )
-                            .join(', ')}
-                          {collisionReport.crossPipelineCollisions.length > 3
-                            ? ` +${collisionReport.crossPipelineCollisions.length - 3} more`
-                            : ''}
-                        </p>
+                        <div className="space-y-1">
+                          <ul
+                            id={crossCollisionsListId}
+                            className={`space-y-0.5 text-amber-900${
+                              isCrossCollisionsExpanded ? ' max-h-48 overflow-y-auto pr-1' : ''
+                            }`}
+                          >
+                            {visibleCrossCollisions.map((c) => (
+                              <li key={`${c.pipelineId}:${c.target}`} className="wrap-break-word">
+                                {`${c.target} conflicts with pipeline ${c.pipelineName} (v${c.policyVersion})`}
+                              </li>
+                            ))}
+                          </ul>
+                          {canExpandCrossCollisions && (
+                            <button
+                              type="button"
+                              aria-expanded={isCrossCollisionsExpanded}
+                              aria-controls={
+                                isCrossCollisionsExpanded ? crossCollisionsListId : undefined
+                              }
+                              onClick={() =>
+                                setCrossCollisionsExpandedForKey((prev) =>
+                                  prev === tablesKey ? null : tablesKey,
+                                )
+                              }
+                              className="inline-flex items-center font-medium text-amber-900 underline underline-offset-2 hover:text-amber-950 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-700"
+                            >
+                              {isCrossCollisionsExpanded
+                                ? 'Show fewer conflicts'
+                                : `Show all ${collisionReport.crossPipelineCollisions.length} conflicts`}
+                            </button>
+                          )}
+                        </div>
                       )}
                       {collisionReport.intraPipelineDuplicates.length > 0 && (
-                        <p className="text-amber-900">
-                          Duplicate targets within this policy:{' '}
-                          {collisionReport.intraPipelineDuplicates
-                            .slice(0, 3)
-                            .map((d) => `${d.target} (${d.sourceTables.join(', ')})`)
-                            .join('; ')}
-                          {collisionReport.intraPipelineDuplicates.length > 3
-                            ? ` +${collisionReport.intraPipelineDuplicates.length - 3} more`
-                            : ''}
-                        </p>
+                        <div className="space-y-1">
+                          <p className="font-medium text-amber-900">
+                            Duplicate targets within this policy:
+                          </p>
+                          <ul
+                            id={intraDuplicatesListId}
+                            className={`space-y-0.5 text-amber-900${
+                              isIntraDuplicatesExpanded ? ' max-h-48 overflow-y-auto pr-1' : ''
+                            }`}
+                          >
+                            {visibleIntraDuplicates.map((d) => (
+                              <li key={d.target} className="wrap-break-word">
+                                {`${d.target} (${d.sourceTables.join(', ')})`}
+                              </li>
+                            ))}
+                          </ul>
+                          {canExpandIntraDuplicates && (
+                            <button
+                              type="button"
+                              aria-expanded={isIntraDuplicatesExpanded}
+                              aria-controls={
+                                isIntraDuplicatesExpanded ? intraDuplicatesListId : undefined
+                              }
+                              onClick={() =>
+                                setIntraDuplicatesExpandedForKey((prev) =>
+                                  prev === tablesKey ? null : tablesKey,
+                                )
+                              }
+                              className="inline-flex items-center font-medium text-amber-900 underline underline-offset-2 hover:text-amber-950 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-700"
+                            >
+                              {isIntraDuplicatesExpanded
+                                ? 'Show fewer duplicate targets'
+                                : `Show all ${collisionReport.intraPipelineDuplicates.length} duplicate targets`}
+                            </button>
+                          )}
+                        </div>
                       )}
                     </div>
                   </div>
