@@ -1,5 +1,5 @@
 import { useId, useRef, useState, type ReactNode, type RefObject } from 'react';
-import { Trash2 } from 'lucide-react';
+import { Trash } from 'lucide-react';
 import { ActionButton, OutlinedButton, TextInput, Heading } from './FormControls';
 import { ModalDialog } from './ModalDialog';
 
@@ -87,7 +87,7 @@ function DeleteResourceDialogBody({
     <>
       <div className="flex items-start gap-3">
         <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-rose-100 text-rose-700">
-          <Trash2 className="h-4 w-4" aria-hidden="true" />
+          <Trash className="h-4 w-4" aria-hidden="true" />
         </span>
         <div className="min-w-0 space-y-1">
           <Heading level="dialog" id={titleId}>
@@ -142,7 +142,7 @@ function DeleteResourceDialogBody({
           pending={deleting}
           pendingLabel="Deleting…"
           disabled={!matchesName}
-          icon={<Trash2 className="h-3.5 w-3.5" aria-hidden="true" />}
+          icon={<Trash className="h-3.5 w-3.5" aria-hidden="true" />}
           onClick={onConfirm}
         >
           Delete {resourceLabel}

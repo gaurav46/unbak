@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef } from 'react';
-import { AlertTriangle, X } from 'lucide-react';
+import { TriangleExclamationPoint, X } from 'lucide-react';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import type { PublicAuthRoute } from '../lib/router';
 import { ActionButton, OutlinedButton, Heading } from './FormControls';
@@ -59,7 +59,7 @@ export function ActiveSessionConflictDialog({
       <div className="flex items-start justify-between gap-3">
         <div className="flex items-center gap-3">
           <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-amber-200 bg-amber-50 text-amber-600">
-            <AlertTriangle className="h-5 w-5" aria-hidden="true" />
+            <TriangleExclamationPoint className="h-5 w-5" aria-hidden="true" />
           </div>
           <Heading level="dialog" id={titleId}>
             You are already signed in

@@ -1,17 +1,17 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
-  AlertCircle,
-  AlertTriangle,
   Check,
-  CheckCircle2,
+  CircleCheck,
+  CircleExclamationPoint,
   CloudOff,
   Copy,
   Database,
-  Loader2,
+  LoaderCircle,
   RefreshCw,
   Search,
   Server,
   Terminal,
+  TriangleExclamationPoint,
 } from 'lucide-react';
 import { useSystemStatus, useSystemWorkers } from '../api/hooks';
 import type { WorkerHealthStatus } from '../api/types';
@@ -225,11 +225,11 @@ export function SystemStatusPanel({ onNavigate }: SystemStatusPanelProps = {}) {
                 className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-semibold ${statusBadgeClasses(display.api.tone)}`}
               >
                 {display.api.tone === 'healthy' ? (
-                  <CheckCircle2 className="h-3 w-3" aria-hidden="true" />
+                  <CircleCheck className="h-3 w-3" aria-hidden="true" />
                 ) : display.api.tone === 'error' ? (
-                  <AlertCircle className="h-3 w-3" aria-hidden="true" />
+                  <CircleExclamationPoint className="h-3 w-3" aria-hidden="true" />
                 ) : (
-                  <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                  <LoaderCircle className="h-3 w-3 animate-spin" aria-hidden="true" />
                 )}
                 {display.api.label}
               </span>
@@ -246,7 +246,7 @@ export function SystemStatusPanel({ onNavigate }: SystemStatusPanelProps = {}) {
                 className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-semibold ${statusBadgeClasses(display.storage.tone)}`}
               >
                 {display.storage.badgeLabel === 'Checking…' ? (
-                  <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                  <LoaderCircle className="h-3 w-3 animate-spin" aria-hidden="true" />
                 ) : (
                   <Database className="h-3 w-3" aria-hidden="true" />
                 )}
@@ -265,15 +265,15 @@ export function SystemStatusPanel({ onNavigate }: SystemStatusPanelProps = {}) {
                 className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-semibold ${statusBadgeClasses(display.fleet.tone)}`}
               >
                 {display.fleet.tone === 'healthy' ? (
-                  <CheckCircle2 className="h-3 w-3" aria-hidden="true" />
+                  <CircleCheck className="h-3 w-3" aria-hidden="true" />
                 ) : display.fleet.tone === 'neutral' ? (
                   display.fleet.label === 'Checking…' ? (
-                    <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                    <LoaderCircle className="h-3 w-3 animate-spin" aria-hidden="true" />
                   ) : (
-                    <AlertCircle className="h-3 w-3" aria-hidden="true" />
+                    <CircleExclamationPoint className="h-3 w-3" aria-hidden="true" />
                   )
                 ) : (
-                  <AlertTriangle className="h-3 w-3" aria-hidden="true" />
+                  <TriangleExclamationPoint className="h-3 w-3" aria-hidden="true" />
                 )}
                 {display.fleet.label}
               </span>

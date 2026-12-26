@@ -1,4 +1,4 @@
-import { AlertTriangle } from 'lucide-react';
+import { TriangleExclamationPoint } from 'lucide-react';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useCopyFeedback } from '../lib/useCopyFeedback';
 import { Heading } from './FormControls';
@@ -34,7 +34,10 @@ export function SecureContextBanner({
       className="space-y-2.5 rounded-xl border border-amber-200 bg-amber-50 p-3.5 text-amber-950"
     >
       <div role="alert" className="flex items-start gap-2.5">
-        <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" aria-hidden="true" />
+        <TriangleExclamationPoint
+          className="mt-0.5 h-4 w-4 shrink-0 text-amber-600"
+          aria-hidden="true"
+        />
         <div className="min-w-0">
           <Heading level="card" className="text-amber-950">
             Secure connection required

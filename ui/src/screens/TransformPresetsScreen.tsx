@@ -1,18 +1,18 @@
 import { useVirtualizer, type Rect } from '@tanstack/react-virtual';
 import {
-  AlertTriangle,
   ArrowUpRight,
-  CheckCircle2,
+  CircleCheck,
   Download,
   ExternalLink,
-  FileJson,
+  FileBraces,
   Lock,
   Pencil,
   Plus,
   Search,
   Send,
   Settings2,
-  Trash2,
+  Trash,
+  TriangleExclamationPoint,
   Upload,
   X,
 } from 'lucide-react';
@@ -1335,7 +1335,7 @@ export function TransformPresetsScreen({
                         size="sm"
                         className="text-rose-700 border-rose-200 hover:bg-rose-50"
                       >
-                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                        <Trash className="h-3.5 w-3.5" aria-hidden="true" />
                         Delete
                       </OutlinedButton>
                     </div>
@@ -1361,7 +1361,7 @@ export function TransformPresetsScreen({
                     data-testid="legacy-preset-consistent-with-banner"
                     className="mt-3 flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900"
                   >
-                    <AlertTriangle
+                    <TriangleExclamationPoint
                       className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700"
                       aria-hidden="true"
                     />
@@ -1659,7 +1659,7 @@ export function TransformPresetsScreen({
                       className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2.5 text-xs text-emerald-950 space-y-1.5"
                     >
                       <div className="font-semibold flex items-center gap-1.5">
-                        <CheckCircle2
+                        <CircleCheck
                           className="h-3.5 w-3.5 text-emerald-600 shrink-0"
                           aria-hidden="true"
                         />
@@ -1858,7 +1858,7 @@ export function TransformPresetsScreen({
               data-testid="legacy-preset-edit-warning"
               className="mb-3 flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900"
             >
-              <AlertTriangle
+              <TriangleExclamationPoint
                 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700"
                 aria-hidden="true"
               />
@@ -1956,7 +1956,7 @@ export function TransformPresetsScreen({
         <div className="p-5 space-y-4">
           <div className="flex items-start gap-3">
             <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-rose-100 text-rose-700">
-              <AlertTriangle className="h-5 w-5" aria-hidden="true" />
+              <TriangleExclamationPoint className="h-5 w-5" aria-hidden="true" />
             </div>
             <div className="space-y-1">
               <h3 id={deleteTitleId} className="text-base font-semibold text-slate-900">
@@ -2043,7 +2043,7 @@ export function TransformPresetsScreen({
         header={
           <div className="flex items-center justify-between border-b border-slate-200 px-5 py-4">
             <div className="flex items-center gap-2">
-              <FileJson className="h-5 w-5 text-indigo-700" aria-hidden="true" />
+              <FileBraces className="h-5 w-5 text-indigo-700" aria-hidden="true" />
               <h3 id={importTitleId} className="text-base font-semibold text-slate-900">
                 Import Transform Presets (JSON)
               </h3>

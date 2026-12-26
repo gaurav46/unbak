@@ -6,7 +6,7 @@ import {
   type ReactNode,
   type RefObject,
 } from 'react';
-import { BookOpen, Plus, Trash2 } from 'lucide-react';
+import { BookOpen, Plus, Trash } from 'lucide-react';
 import type { SecretRef } from '../api/types';
 import { isGuideSectionId, type GuideSectionId } from '../lib/connectorSetupGuides';
 import { formatRbacRequirement } from '../lib/rbacGuidance';
@@ -332,7 +332,7 @@ function ConnectorResourceRow<
                 aria-label={`Delete ${item.name}`}
                 iconOnly
               >
-                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                <Trash className="h-3.5 w-3.5" aria-hidden="true" />
               </OutlinedButton>
             </div>
           </div>

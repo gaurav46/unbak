@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type SubmitEvent } from 'react';
-import { AlertTriangle, RefreshCw, ShieldCheck } from 'lucide-react';
+import { RefreshCw, ShieldCheck, TriangleExclamationPoint } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import { usePqcKeys, useRotatePqcKeys } from '../api/hooks';
 import type { PqcKeySummary } from '../api/types';
@@ -299,7 +299,7 @@ export function PqcKeyManagementPanel({ onRegisterDirtyGuard }: PqcKeyManagement
 
             <div className="space-y-3.5 px-5 py-4">
               <div className="flex items-start gap-2.5 rounded-lg border border-amber-600 bg-amber-50 p-3 text-xs text-amber-900">
-                <AlertTriangle
+                <TriangleExclamationPoint
                   className="h-4 w-4 text-amber-700 shrink-0 mt-0.5"
                   aria-hidden="true"
                 />

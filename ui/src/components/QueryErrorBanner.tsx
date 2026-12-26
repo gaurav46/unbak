@@ -1,5 +1,5 @@
 import type { RefObject } from 'react';
-import { AlertCircle, AlertTriangle, RefreshCw } from 'lucide-react';
+import { CircleExclamationPoint, RefreshCw, TriangleExclamationPoint } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 import { OutlinedButton } from './FormControls';
@@ -94,7 +94,7 @@ export function QueryErrorBanner({
 
   const detail = errorMessage(error, fallback);
   const styles = BANNER_TONE_STYLES[tone];
-  const Icon = tone === 'warning' ? AlertTriangle : AlertCircle;
+  const Icon = tone === 'warning' ? TriangleExclamationPoint : CircleExclamationPoint;
 
   return (
     <div

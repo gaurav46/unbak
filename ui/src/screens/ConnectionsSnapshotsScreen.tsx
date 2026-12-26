@@ -9,7 +9,7 @@ import {
   Layers,
   Server,
   Sparkles,
-  Trash2,
+  Trash,
   X,
 } from 'lucide-react';
 import { ApiClientError, apiCall, errorMessage } from '../api/client';
@@ -1001,7 +1001,7 @@ export function ConnectionsSnapshotsScreen({
                     pending={deleteSampleDataset.isPending}
                     pendingLabel="Removing…"
                     onClick={() => handleRemoveSampleDataset('load-sample-button')}
-                    icon={<Trash2 className="h-3.5 w-3.5" aria-hidden="true" />}
+                    icon={<Trash className="h-3.5 w-3.5" aria-hidden="true" />}
                   >
                     Remove Sample Data
                   </ActionButton>
@@ -1072,7 +1072,7 @@ export function ConnectionsSnapshotsScreen({
                   pending={deleteSampleDataset.isPending}
                   pendingLabel="Removing…"
                   onClick={() => handleRemoveSampleDataset('sources-heading')}
-                  icon={<Trash2 className="h-3.5 w-3.5" aria-hidden="true" />}
+                  icon={<Trash className="h-3.5 w-3.5" aria-hidden="true" />}
                 >
                   Remove Sample Data
                 </ActionButton>
