@@ -79,30 +79,31 @@ use crate::models::{
     LeasePartitionRequest, LeaseProbeJobRequest, LeaseWorkRequest, LeasedDiscoveryJob,
     LeasedProbeJob, LeasedWork, LineageEdge, LoginResponse, LogoutOtherSessionsResponse,
     LogoutResponse, MAX_INVITATION_EXPIRY_HOURS, MAX_PARTITION_ATTEMPT_HISTORY,
-    MAX_PIPELINE_TAG_NAME_LEN, MAX_POST_JOB_SCRIPT_SQL_BYTES, MAX_POST_JOB_SCRIPT_TIMEOUT_SECS,
-    MAX_POST_JOB_SCRIPTS_PER_PIPELINE, MAX_PRE_RUN_FRESHNESS_LIMIT_SECS,
-    MAX_RETRY_BACKOFF_MULTIPLIER, MAX_RETRY_INITIAL_DELAY_SECS, MAX_RETRY_MAX_ATTEMPTS,
-    MAX_RETRY_MAX_DELAY_SECS, MAX_TAGS_PER_PIPELINE, MIN_PRE_RUN_FRESHNESS_LIMIT_SECS,
-    MIN_RETRY_BACKOFF_MULTIPLIER, MIN_RETRY_INITIAL_DELAY_SECS, MIN_RETRY_MAX_ATTEMPTS,
-    NotificationChannel, NotificationChannelKind, NotificationDelivery, PASSWORD_RESET_EXPIRY_SECS,
+    MAX_PIPELINE_SCHEDULES, MAX_PIPELINE_TAG_NAME_LEN, MAX_POST_JOB_SCRIPT_SQL_BYTES,
+    MAX_POST_JOB_SCRIPT_TIMEOUT_SECS, MAX_POST_JOB_SCRIPTS_PER_PIPELINE,
+    MAX_PRE_RUN_FRESHNESS_LIMIT_SECS, MAX_RETRY_BACKOFF_MULTIPLIER, MAX_RETRY_INITIAL_DELAY_SECS,
+    MAX_RETRY_MAX_ATTEMPTS, MAX_RETRY_MAX_DELAY_SECS, MAX_SCHEDULE_LABEL_LEN,
+    MAX_TAGS_PER_PIPELINE, MIN_PRE_RUN_FRESHNESS_LIMIT_SECS, MIN_RETRY_BACKOFF_MULTIPLIER,
+    MIN_RETRY_INITIAL_DELAY_SECS, MIN_RETRY_MAX_ATTEMPTS, NotificationChannel,
+    NotificationChannelKind, NotificationDelivery, PASSWORD_RESET_EXPIRY_SECS,
     PIPELINE_EXPORT_VERSION, PartitionAttemptInterval, PartitionAttemptOutcome, PartitionStatus,
     Permission, PermissionEffect, PermissionOverride, Pipeline, PipelineExport,
     PipelineExportConfig, PipelineExportReferences, PipelineExportTagRef, PipelineFailureAlert,
-    PipelineImportMode, PipelineScheduleStatus, PipelineSyncRunPoint, PipelineSyncSummaryResponse,
-    PipelineTableFreshness, PipelineTag, PipelineTimelineCategory, PipelineTimelineItem,
-    PipelineTimelineResponse, PlannedReadMode, Policy, PolicyColumnRule, PolicyDecisionResponse,
-    PolicyDefinition, PolicyEnvironment, PolicyExport, PolicyRowRule, PolicyTableRef,
-    PolicyTableRule, PolicyVersion, PolicyVersionState, PolicyVersionSummary, PostJobFailurePolicy,
-    PostJobScript, PostJobScriptExecution, PostJobScriptInput, PostJobScriptStatus,
-    PqcChallengeResponse, PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary,
-    PqcPublicKeysResponse, PreviewSchemaChangesForDraftRequest,
-    PreviewSchemaChangesForDraftResponse, ProbeJob, ProbeJobStatus, ProbeJobTargetKind,
-    ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus, PushPartitionLogItem,
-    PushPartitionLogsRequest, PushPartitionLogsResponse, RecordPostJobResultRequest,
-    ReportProbeProgressRequest, ReportedLineageEdge, ResolveSchemaChangeRequest,
-    RetryFailedPartitionsRequest, ReviewClassificationRequest, ReviewDecision,
-    RevokeApiTokenResponse, RevokeSessionResponse, RevokeSessionsResponse, Role, RoleRecord,
-    RotatePqcKeysRequest, RotateSecretRequest, RulePack, Run, RunDestinationTarget,
+    PipelineImportMode, PipelineScheduleEntry, PipelineScheduleEntryInput, PipelineScheduleStatus,
+    PipelineSyncRunPoint, PipelineSyncSummaryResponse, PipelineTableFreshness, PipelineTag,
+    PipelineTimelineCategory, PipelineTimelineItem, PipelineTimelineResponse, PlannedReadMode,
+    Policy, PolicyColumnRule, PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment,
+    PolicyExport, PolicyRowRule, PolicyTableRef, PolicyTableRule, PolicyVersion,
+    PolicyVersionState, PolicyVersionSummary, PostJobFailurePolicy, PostJobScript,
+    PostJobScriptExecution, PostJobScriptInput, PostJobScriptStatus, PqcChallengeResponse,
+    PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary, PqcPublicKeysResponse,
+    PreviewSchemaChangesForDraftRequest, PreviewSchemaChangesForDraftResponse, ProbeJob,
+    ProbeJobStatus, ProbeJobTargetKind, ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus,
+    PushPartitionLogItem, PushPartitionLogsRequest, PushPartitionLogsResponse,
+    RecordPostJobResultRequest, ReportProbeProgressRequest, ReportedLineageEdge,
+    ResolveSchemaChangeRequest, RetryFailedPartitionsRequest, ReviewClassificationRequest,
+    ReviewDecision, RevokeApiTokenResponse, RevokeSessionResponse, RevokeSessionsResponse, Role,
+    RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, RulePack, Run, RunDestinationTarget,
     RunListResponse, RunLogEntry, RunLogsResponse, RunPartition, RunStatus, ScheduledTickOutcome,
     SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus, SecretRef,
     SecretUsageRef, SeedSampleDatasetResponse, SinkPolicyTablesEntry, SinkRecord, SourceSnapshot,
@@ -4880,12 +4881,14 @@ impl StoreInner {
         &mut self,
         pipeline_id: Uuid,
         scheduled_for: Timestamp,
-        next_slot: Timestamp,
+        updated_schedules: Vec<PipelineScheduleEntry>,
+        next_slot: Option<Timestamp>,
         reason: ScheduledSkipReason,
         audit_permit: ReservedAuditSlot<'_>,
     ) -> Option<(ScheduledTickOutcome, oneshot::Receiver<Result<AuditEntry>>)> {
         let updated_pipeline = self.mutate_pipeline(pipeline_id, |p| {
-            p.next_run_at = Some(next_slot);
+            p.schedules = updated_schedules;
+            sync_pipeline_schedule_projections(p);
             p.pending_freshness_discovery_job_id = None;
             p.pending_freshness_scheduled_for = None;
             p.pending_freshness_snapshot_at = None;
@@ -4998,7 +5001,9 @@ impl StoreInner {
         pipeline_snapshot: &Pipeline,
         pv: &PolicyVersion,
         scheduled_for: Timestamp,
-        next_slot: Timestamp,
+        mut updated_schedules: Vec<PipelineScheduleEntry>,
+        due_indices: &[usize],
+        next_slot: Option<Timestamp>,
         now: Timestamp,
         snapshot_id: Option<Uuid>,
         audit_permit: ReservedAuditSlot<'_>,
@@ -5064,9 +5069,15 @@ impl StoreInner {
         };
         self.insert_run(run.clone());
 
+        for &idx in due_indices {
+            if let Some(entry) = updated_schedules.get_mut(idx) {
+                entry.last_scheduled_at = Some(now);
+            }
+        }
         let Some(updated_pipeline) = self.mutate_pipeline(pipeline_id, |p| {
+            p.schedules = updated_schedules;
             p.last_scheduled_at = Some(now);
-            p.next_run_at = Some(next_slot);
+            sync_pipeline_schedule_projections(p);
             p.pending_freshness_discovery_job_id = None;
             p.pending_freshness_scheduled_for = None;
             p.pending_freshness_snapshot_at = None;
@@ -5151,7 +5162,12 @@ impl StoreInner {
             return Ok(None);
         }
 
-        let Some(ref cron_expr) = pipeline_snapshot.schedule_cron else {
+        let scheduled_for = pipeline_snapshot
+            .pending_freshness_scheduled_for
+            .or(pipeline_snapshot.next_run_at)
+            .unwrap_or(now);
+        let due_cutoff = std::cmp::max(now, scheduled_for);
+        let Some(advanced) = advance_due_schedule_entries(&pipeline_snapshot, due_cutoff)? else {
             self.mutate_pipeline(pipeline_id, |p| {
                 p.pending_freshness_discovery_job_id = None;
                 p.pending_freshness_scheduled_for = None;
@@ -5159,42 +5175,20 @@ impl StoreInner {
             });
             return Ok(None);
         };
-        let parsed = match CronSchedule::parse(cron_expr) {
-            Ok(schedule) => schedule,
-            Err(_) => {
-                self.mutate_pipeline(pipeline_id, |p| {
-                    p.schedule_enabled = false;
-                    p.next_run_at = None;
-                    p.pending_freshness_discovery_job_id = None;
-                    p.pending_freshness_scheduled_for = None;
-                    p.pending_freshness_snapshot_at = None;
-                });
-                return Ok(None);
-            }
-        };
-        let tz = match pipeline_snapshot.schedule_timezone.as_deref() {
-            Some(name) => match parse_timezone(name) {
-                Ok(tz) => tz,
-                Err(_) => {
-                    self.mutate_pipeline(pipeline_id, |p| {
-                        p.schedule_enabled = false;
-                        p.next_run_at = None;
-                        p.pending_freshness_discovery_job_id = None;
-                        p.pending_freshness_scheduled_for = None;
-                        p.pending_freshness_snapshot_at = None;
-                    });
-                    return Ok(None);
-                }
-            },
-            None => TimeZone::UTC,
-        };
-        let scheduled_for = pipeline_snapshot
-            .pending_freshness_scheduled_for
-            .or(pipeline_snapshot.next_run_at)
-            .unwrap_or(now);
-        let next_slot = parsed
-            .next_run_after_in_tz(std::cmp::max(now, scheduled_for), &tz)
-            .map_err(|err| ServerError::Internal(err.to_string()))?;
+        if advanced.due_indices.is_empty() {
+            // All due entries were unparseable and disabled.
+            self.mutate_pipeline(pipeline_id, |p| {
+                p.schedules = advanced.updated_schedules;
+                sync_pipeline_schedule_projections(p);
+                p.pending_freshness_discovery_job_id = None;
+                p.pending_freshness_scheduled_for = None;
+                p.pending_freshness_snapshot_at = None;
+            });
+            return Ok(None);
+        }
+        let updated_schedules = advanced.updated_schedules;
+        let due_indices = advanced.due_indices;
+        let next_slot = advanced.next_pipeline_slot;
 
         match job {
             Some(j) if j.status == DiscoveryJobStatus::Completed => {
@@ -5202,6 +5196,7 @@ impl StoreInner {
                     return Ok(self.skip_scheduled_pipeline(
                         pipeline_id,
                         scheduled_for,
+                        updated_schedules,
                         next_slot,
                         ScheduledSkipReason::PolicyNotApproved,
                         audit_permit,
@@ -5213,6 +5208,7 @@ impl StoreInner {
                     return Ok(self.skip_scheduled_pipeline(
                         pipeline_id,
                         scheduled_for,
+                        updated_schedules,
                         next_slot,
                         ScheduledSkipReason::ActiveRunOverlap {
                             active_run_id: active_id,
@@ -5225,6 +5221,7 @@ impl StoreInner {
                     return Ok(self.skip_scheduled_pipeline(
                         pipeline_id,
                         scheduled_for,
+                        updated_schedules,
                         next_slot,
                         ScheduledSkipReason::SchemaDriftBlocked {
                             drift_policy: pipeline_snapshot.drift_policy,
@@ -5238,6 +5235,8 @@ impl StoreInner {
                     &pipeline_snapshot,
                     &pv,
                     scheduled_for,
+                    updated_schedules,
+                    &due_indices,
                     next_slot,
                     now,
                     j.snapshot_id,
@@ -5248,6 +5247,7 @@ impl StoreInner {
                 .skip_scheduled_pipeline(
                     pipeline_id,
                     scheduled_for,
+                    updated_schedules,
                     next_slot,
                     ScheduledSkipReason::FreshnessCheckCancelled {
                         discovery_job_id: job_id,
@@ -5271,6 +5271,7 @@ impl StoreInner {
                 Ok(self.skip_scheduled_pipeline(
                     pipeline_id,
                     scheduled_for,
+                    updated_schedules,
                     next_slot,
                     reason,
                     audit_permit,
@@ -5279,6 +5280,7 @@ impl StoreInner {
             None => Ok(self.skip_scheduled_pipeline(
                 pipeline_id,
                 scheduled_for,
+                updated_schedules,
                 next_slot,
                 ScheduledSkipReason::FreshnessCheckFailed {
                     discovery_job_id: job_id,
@@ -7668,6 +7670,7 @@ impl InMemoryStore {
                 schedule_enabled: false,
                 next_run_at: None,
                 last_scheduled_at: None,
+                schedules: Vec::new(),
                 consecutive_failures: 0,
                 first_failure_at: None,
                 failure_warning_sent_at: None,
@@ -14732,7 +14735,22 @@ impl MetadataStore for InMemoryStore {
                 let (assigned_tag_ids, resolved_tags) =
                     validate_and_resolve_pipeline_tags(guard, &req.tag_ids)?;
 
-                let pipeline = Pipeline {
+                let schedules = resolved_schedule
+                    .cron
+                    .as_ref()
+                    .map_or_else(Vec::new, |cron| {
+                        vec![PipelineScheduleEntry {
+                            id: Uuid::new_v4(),
+                            label: None,
+                            cron: cron.clone(),
+                            timezone: resolved_schedule.timezone.clone(),
+                            enabled: resolved_schedule.enabled,
+                            next_run_at: resolved_schedule.next_run_at,
+                            last_scheduled_at: None,
+                        }]
+                    });
+
+                let mut pipeline = Pipeline {
                     id: Uuid::new_v4(),
                     name: req.name,
                     connection_id: req.connection_id,
@@ -14751,6 +14769,7 @@ impl MetadataStore for InMemoryStore {
                     schedule_enabled: resolved_schedule.enabled,
                     next_run_at: resolved_schedule.next_run_at,
                     last_scheduled_at: None,
+                    schedules,
                     consecutive_failures: 0,
                     first_failure_at: None,
                     failure_warning_sent_at: None,
@@ -14772,6 +14791,7 @@ impl MetadataStore for InMemoryStore {
                     created_by: actor.id(),
                     created_at: now,
                 };
+                sync_pipeline_schedule_projections(&mut pipeline);
                 guard.index_pipeline(&pipeline);
                 if !assigned_tag_ids.is_empty() {
                     guard
@@ -14920,14 +14940,56 @@ impl MetadataStore for InMemoryStore {
             )?;
 
             // Default schedule_enabled to false on clones unless explicitly enabled.
-            let resolved_schedule = resolve_pipeline_schedule(
-                Some(&source),
-                parsed_incoming_cron,
-                parsed_incoming_tz,
-                ScheduleEnablePolicy::Force(req.schedule_enabled.unwrap_or(false)),
-                true,
-                now,
-            )?;
+            let clone_enabled = req.schedule_enabled.unwrap_or(false);
+            let cloned_schedules = if parsed_incoming_cron.is_none()
+                && parsed_incoming_tz.is_none()
+                && !source.schedules.is_empty()
+            {
+                let mut entries = Vec::with_capacity(source.schedules.len());
+                for entry in &source.schedules {
+                    let next_run_at = if clone_enabled {
+                        Some(
+                            compute_next_run_in_tz(&entry.cron, entry.timezone.as_deref(), now)
+                                .map_err(|err| ServerError::BadRequest(err.to_string()))?,
+                        )
+                    } else {
+                        None
+                    };
+                    entries.push(PipelineScheduleEntry {
+                        id: Uuid::new_v4(),
+                        label: entry.label.clone(),
+                        cron: entry.cron.clone(),
+                        timezone: entry.timezone.clone(),
+                        enabled: clone_enabled,
+                        next_run_at,
+                        last_scheduled_at: None,
+                    });
+                }
+                entries
+            } else {
+                let resolved_schedule = resolve_pipeline_schedule(
+                    Some(&source),
+                    parsed_incoming_cron,
+                    parsed_incoming_tz,
+                    ScheduleEnablePolicy::Force(clone_enabled),
+                    true,
+                    now,
+                )?;
+                resolved_schedule
+                    .cron
+                    .map(|cron| {
+                        vec![PipelineScheduleEntry {
+                            id: Uuid::new_v4(),
+                            label: None,
+                            cron,
+                            timezone: resolved_schedule.timezone,
+                            enabled: resolved_schedule.enabled,
+                            next_run_at: resolved_schedule.next_run_at,
+                            last_scheduled_at: None,
+                        }]
+                    })
+                    .unwrap_or_default()
+            };
             let next_tag_ids: Vec<Uuid> = match req.tag_ids {
                 Some(ref ids) => ids.clone(),
                 None => source.tags.iter().map(|t| t.id).collect(),
@@ -14935,7 +14997,7 @@ impl MetadataStore for InMemoryStore {
             let (assigned_tag_ids, resolved_tags) =
                 validate_and_resolve_pipeline_tags(guard, &next_tag_ids)?;
 
-            let pipeline = Pipeline {
+            let mut pipeline = Pipeline {
                 id: Uuid::new_v4(),
                 name: trimmed_name,
                 connection_id,
@@ -14949,11 +15011,12 @@ impl MetadataStore for InMemoryStore {
                 pending_freshness_discovery_job_id: None,
                 pending_freshness_scheduled_for: None,
                 pending_freshness_snapshot_at: None,
-                schedule_cron: resolved_schedule.cron,
-                schedule_timezone: resolved_schedule.timezone,
-                schedule_enabled: resolved_schedule.enabled,
-                next_run_at: resolved_schedule.next_run_at,
+                schedule_cron: None,
+                schedule_timezone: None,
+                schedule_enabled: false,
+                next_run_at: None,
                 last_scheduled_at: None,
+                schedules: cloned_schedules,
                 consecutive_failures: 0,
                 first_failure_at: None,
                 failure_warning_sent_at: None,
@@ -14975,6 +15038,7 @@ impl MetadataStore for InMemoryStore {
                 created_by: actor.id(),
                 created_at: now,
             };
+            sync_pipeline_schedule_projections(&mut pipeline);
             guard.index_pipeline(&pipeline);
             if !assigned_tag_ids.is_empty() {
                 guard
@@ -15070,6 +15134,8 @@ impl MetadataStore for InMemoryStore {
                     .pre_run_freshness_limit_secs
                     .unwrap_or(existing.pre_run_freshness_limit_secs);
                 validate_pre_run_freshness_limit_secs(next_pre_run_freshness_limit_secs)?;
+                let schedule_fields_updated =
+                    parsed_incoming_cron.is_some() || parsed_incoming_tz.is_some();
                 let resolved_schedule = resolve_pipeline_schedule(
                     Some(&existing),
                     parsed_incoming_cron,
@@ -15178,7 +15244,17 @@ impl MetadataStore for InMemoryStore {
                 let clear_pending_freshness = cleared_to_manual
                     || !resolved_schedule.enabled
                     || !next_pre_run_freshness_check_enabled;
-                let updated = Pipeline {
+                let next_schedules = if !schedule_fields_updated {
+                    existing.schedules.clone()
+                } else {
+                    apply_scalar_schedule_update(
+                        &existing.schedules,
+                        &resolved_schedule,
+                        cleared_to_manual,
+                        existing.last_scheduled_at,
+                    )?
+                };
+                let mut updated = Pipeline {
                     id: existing.id,
                     name: next_name,
                     connection_id: next_connection_id,
@@ -15209,6 +15285,7 @@ impl MetadataStore for InMemoryStore {
                     schedule_enabled: resolved_schedule.enabled,
                     next_run_at: resolved_schedule.next_run_at,
                     last_scheduled_at: existing.last_scheduled_at,
+                    schedules: next_schedules,
                     consecutive_failures: existing.consecutive_failures,
                     first_failure_at: existing.first_failure_at,
                     failure_warning_sent_at: existing.failure_warning_sent_at,
@@ -15238,6 +15315,7 @@ impl MetadataStore for InMemoryStore {
                     created_by: existing.created_by,
                     created_at: existing.created_at,
                 };
+                sync_pipeline_schedule_projections(&mut updated);
                 if let Some(tag_set) = next_assigned_tag_ids {
                     if tag_set.is_empty() {
                         guard.pipeline_tag_assignments.remove(&updated.id);
@@ -15539,7 +15617,13 @@ impl MetadataStore for InMemoryStore {
 
                 let (pipeline, prev_scripts) = match existing {
                     Some(prev) => {
-                        let updated = Pipeline {
+                        let next_schedules = apply_scalar_schedule_update(
+                            &prev.schedules,
+                            &resolved_schedule,
+                            cleared_to_manual,
+                            prev.last_scheduled_at,
+                        )?;
+                        let mut updated = Pipeline {
                             id: prev.id,
                             name: next_name.clone(),
                             connection_id: next_connection_id,
@@ -15570,6 +15654,7 @@ impl MetadataStore for InMemoryStore {
                             schedule_enabled: resolved_schedule.enabled,
                             next_run_at: resolved_schedule.next_run_at,
                             last_scheduled_at: prev.last_scheduled_at,
+                            schedules: next_schedules,
                             consecutive_failures: prev.consecutive_failures,
                             first_failure_at: prev.first_failure_at,
                             failure_warning_sent_at: prev.failure_warning_sent_at,
@@ -15600,6 +15685,7 @@ impl MetadataStore for InMemoryStore {
                             created_by: prev.created_by,
                             created_at: prev.created_at,
                         };
+                        sync_pipeline_schedule_projections(&mut updated);
                         if assigned_tag_ids.is_empty() {
                             guard.pipeline_tag_assignments.remove(&updated.id);
                         } else {
@@ -15611,7 +15697,21 @@ impl MetadataStore for InMemoryStore {
                         (updated, prev.post_job_scripts)
                     }
                     None => {
-                        let created = Pipeline {
+                        let schedules = resolved_schedule
+                            .cron
+                            .as_ref()
+                            .map_or_else(Vec::new, |cron| {
+                                vec![PipelineScheduleEntry {
+                                    id: Uuid::new_v4(),
+                                    label: None,
+                                    cron: cron.clone(),
+                                    timezone: resolved_schedule.timezone.clone(),
+                                    enabled: resolved_schedule.enabled,
+                                    next_run_at: resolved_schedule.next_run_at,
+                                    last_scheduled_at: None,
+                                }]
+                            });
+                        let mut created = Pipeline {
                             id: Uuid::new_v4(),
                             name: next_name.clone(),
                             connection_id: next_connection_id,
@@ -15630,6 +15730,7 @@ impl MetadataStore for InMemoryStore {
                             schedule_enabled: resolved_schedule.enabled,
                             next_run_at: resolved_schedule.next_run_at,
                             last_scheduled_at: None,
+                            schedules,
                             consecutive_failures: 0,
                             first_failure_at: None,
                             failure_warning_sent_at: None,
@@ -15652,6 +15753,7 @@ impl MetadataStore for InMemoryStore {
                             created_by: actor.id(),
                             created_at: now,
                         };
+                        sync_pipeline_schedule_projections(&mut created);
                         guard.index_pipeline(&created);
                         if !assigned_tag_ids.is_empty() {
                             guard
@@ -15782,8 +15884,17 @@ impl MetadataStore for InMemoryStore {
     ) -> Result<Pipeline> {
         // Parse any newly supplied cron expression and timezone before acquiring store locks so
         // invalid syntax fails fast with HTTP 400.
-        let parsed_incoming = parse_incoming_schedule_cron(req.schedule_cron)?;
-        let parsed_incoming_tz = parse_incoming_schedule_timezone(req.schedule_timezone)?;
+        let incoming_schedules = req.schedules;
+        let parsed_incoming = if incoming_schedules.is_some() {
+            None
+        } else {
+            parse_incoming_schedule_cron(req.schedule_cron)?
+        };
+        let parsed_incoming_tz = if incoming_schedules.is_some() {
+            None
+        } else {
+            parse_incoming_schedule_timezone(req.schedule_timezone)?
+        };
 
         let now = Timestamp::now();
         self.audited_write(|guard| {
@@ -15853,23 +15964,53 @@ impl MetadataStore for InMemoryStore {
 
             let was_enabled = pipeline.schedule_enabled;
             let was_auto_disabled = pipeline.auto_disabled_at.is_some();
-            let clearing_cron = matches!(parsed_incoming, Some(None));
 
-            let resolved_schedule = resolve_pipeline_schedule(
-                Some(pipeline),
-                parsed_incoming,
-                parsed_incoming_tz,
-                ScheduleEnablePolicy::InheritOrOverride(req.schedule_enabled),
-                true,
-                now,
-            )?;
+            let (next_schedules, clearing_cron) = if let Some(ref inputs) = incoming_schedules {
+                let entries =
+                    validate_and_resolve_schedule_entries(inputs, &pipeline.schedules, now)?;
+                let cleared = entries.is_empty();
+                (entries, cleared)
+            } else if parsed_incoming.is_none()
+                && parsed_incoming_tz.is_none()
+                && let Some(desired_enabled) = req.schedule_enabled
+                && pipeline.schedules.len() > 1
+            {
+                let mut entries = pipeline.schedules.clone();
+                for entry in &mut entries {
+                    entry.enabled = desired_enabled;
+                    entry.next_run_at = if desired_enabled {
+                        Some(
+                            compute_next_run_in_tz(&entry.cron, entry.timezone.as_deref(), now)
+                                .map_err(|err| ServerError::BadRequest(err.to_string()))?,
+                        )
+                    } else {
+                        None
+                    };
+                }
+                (entries, false)
+            } else {
+                let clearing = matches!(parsed_incoming, Some(None));
+                let resolved_schedule = resolve_pipeline_schedule(
+                    Some(pipeline),
+                    parsed_incoming,
+                    parsed_incoming_tz,
+                    ScheduleEnablePolicy::InheritOrOverride(req.schedule_enabled),
+                    true,
+                    now,
+                )?;
+                let entries = apply_scalar_schedule_update(
+                    &pipeline.schedules,
+                    &resolved_schedule,
+                    clearing,
+                    pipeline.last_scheduled_at,
+                )?;
+                (entries, clearing)
+            };
 
             let updated = guard
                 .mutate_pipeline(pipeline_id, |pipeline| {
-                    pipeline.schedule_cron = resolved_schedule.cron;
-                    pipeline.schedule_timezone = resolved_schedule.timezone;
-                    pipeline.schedule_enabled = resolved_schedule.enabled;
-                    pipeline.next_run_at = resolved_schedule.next_run_at;
+                    pipeline.schedules = next_schedules;
+                    sync_pipeline_schedule_projections(pipeline);
                     if clearing_cron || !pipeline.schedule_enabled {
                         pipeline.pending_freshness_discovery_job_id = None;
                         pipeline.pending_freshness_scheduled_for = None;
@@ -15914,6 +16055,7 @@ impl MetadataStore for InMemoryStore {
                     "schedule_cron": updated.schedule_cron,
                     "schedule_timezone": updated.schedule_timezone,
                     "schedule_enabled": updated.schedule_enabled,
+                    "schedule_count": updated.schedules.len(),
                     "next_run_at": updated.next_run_at,
                     "failure_warning_count": updated.failure_warning_count,
                     "failure_warning_window_hours": updated.failure_warning_window_hours,
@@ -15962,9 +16104,22 @@ impl MetadataStore for InMemoryStore {
             let mut errors = Vec::new();
 
             for pipeline_id in unique_ids {
-                let (policy_id, has_cron, currently_enabled) =
+                let (policy_id, has_cron, all_enabled, any_enabled) =
                     match guard.pipelines.get(&pipeline_id) {
-                        Some(p) => (p.policy_id, p.schedule_cron.is_some(), p.schedule_enabled),
+                        Some(p) => {
+                            let has_schedule = !p.schedules.is_empty() || p.schedule_cron.is_some();
+                            let all_en = if p.schedules.is_empty() {
+                                p.schedule_enabled
+                            } else {
+                                p.schedules.iter().all(|s| s.enabled)
+                            };
+                            let any_en = if p.schedules.is_empty() {
+                                p.schedule_enabled
+                            } else {
+                                p.schedules.iter().any(|s| s.enabled)
+                            };
+                            (p.policy_id, has_schedule, all_en, any_en)
+                        }
                         None => {
                             errors.push(BulkPipelineScheduleError {
                                 pipeline_id,
@@ -15983,7 +16138,8 @@ impl MetadataStore for InMemoryStore {
                     continue;
                 }
 
-                if currently_enabled == req.schedule_enabled {
+                if (req.schedule_enabled && all_enabled) || (!req.schedule_enabled && !any_enabled)
+                {
                     skipped.push(BulkPipelineScheduleSkipped {
                         pipeline_id,
                         reason: if req.schedule_enabled {
@@ -16011,25 +16167,41 @@ impl MetadataStore for InMemoryStore {
                 }
 
                 if req.schedule_enabled {
-                    let next_run_result = {
+                    let next_entries_result = {
                         let Some(pipeline) = guard.pipelines.get(&pipeline_id) else {
                             continue;
                         };
-                        let Some(existing_cron) = pipeline.schedule_cron.as_deref() else {
-                            continue;
-                        };
-                        compute_next_run_in_tz(
-                            existing_cron,
-                            pipeline.schedule_timezone.as_deref(),
-                            now,
-                        )
+                        let base_entries = effective_schedule_entries(pipeline);
+                        let mut resolved = Vec::with_capacity(base_entries.len());
+                        let mut err_opt = None;
+                        for mut entry in base_entries {
+                            match compute_next_run_in_tz(
+                                &entry.cron,
+                                entry.timezone.as_deref(),
+                                now,
+                            ) {
+                                Ok(next_run_at) => {
+                                    entry.enabled = true;
+                                    entry.next_run_at = Some(next_run_at);
+                                    resolved.push(entry);
+                                }
+                                Err(err) => {
+                                    err_opt = Some(err);
+                                    break;
+                                }
+                            }
+                        }
+                        match err_opt {
+                            Some(err) => Err(err),
+                            None => Ok(resolved),
+                        }
                     };
-                    match next_run_result {
-                        Ok(next_run_at) => {
+                    match next_entries_result {
+                        Ok(resolved_entries) => {
                             if let Some(updated_pipeline) =
                                 guard.mutate_pipeline(pipeline_id, |pipeline| {
-                                    pipeline.schedule_enabled = true;
-                                    pipeline.next_run_at = Some(next_run_at);
+                                    pipeline.schedules = resolved_entries;
+                                    sync_pipeline_schedule_projections(pipeline);
                                     pipeline.clone()
                                 })
                             {
@@ -16046,8 +16218,11 @@ impl MetadataStore for InMemoryStore {
                     }
                 } else if let Some(updated_pipeline) =
                     guard.mutate_pipeline(pipeline_id, |pipeline| {
-                        pipeline.schedule_enabled = false;
-                        pipeline.next_run_at = None;
+                        for entry in &mut pipeline.schedules {
+                            entry.enabled = false;
+                            entry.next_run_at = None;
+                        }
+                        sync_pipeline_schedule_projections(pipeline);
                         pipeline.pending_freshness_discovery_job_id = None;
                         pipeline.pending_freshness_scheduled_for = None;
                         pipeline.pending_freshness_snapshot_at = None;
@@ -16171,45 +16346,21 @@ impl MetadataStore for InMemoryStore {
                 if scheduled_for > now {
                     continue;
                 }
-                let Some(ref cron_expr) = pipeline_snapshot.schedule_cron else {
+                let Some(advanced) = advance_due_schedule_entries(&pipeline_snapshot, now)? else {
                     continue;
                 };
-                let parsed = match CronSchedule::parse(cron_expr) {
-                    Ok(schedule) => schedule,
-                    Err(err) => {
-                        tracing::warn!(
-                            pipeline_id = %pipeline_id,
-                            error = %err,
-                            "disabling pipeline with unparseable cron schedule"
-                        );
-                        guard.mutate_pipeline(pipeline_id, |p| {
-                            p.schedule_enabled = false;
-                            p.next_run_at = None;
-                        });
-                        continue;
-                    }
-                };
-                let tz = match pipeline_snapshot.schedule_timezone.as_deref() {
-                    Some(name) => match parse_timezone(name) {
-                        Ok(tz) => tz,
-                        Err(err) => {
-                            tracing::warn!(
-                                pipeline_id = %pipeline_id,
-                                error = %err,
-                                "disabling pipeline with invalid schedule timezone"
-                            );
-                            guard.mutate_pipeline(pipeline_id, |p| {
-                                p.schedule_enabled = false;
-                                p.next_run_at = None;
-                            });
-                            continue;
-                        }
-                    },
-                    None => TimeZone::UTC,
-                };
-                let next_slot = parsed
-                    .next_run_after_in_tz(now, &tz)
-                    .map_err(|err| ServerError::Internal(err.to_string()))?;
+                if advanced.due_indices.is_empty() {
+                    // All due entries were unparseable and disabled.
+                    guard.mutate_pipeline(pipeline_id, |p| {
+                        p.schedules = advanced.updated_schedules;
+                        sync_pipeline_schedule_projections(p);
+                    });
+                    continue;
+                }
+                let scheduled_for = advanced.earliest_due;
+                let updated_schedules = advanced.updated_schedules;
+                let due_indices = advanced.due_indices;
+                let next_slot = advanced.next_pipeline_slot;
 
                 // Governance check: bound policy must be active (not archived) and version Approved.
                 let policy_approved = guard.resolve_approved_policy_version(&pipeline_snapshot);
@@ -16224,6 +16375,7 @@ impl MetadataStore for InMemoryStore {
                         guard.skip_scheduled_pipeline(
                             pipeline_id,
                             scheduled_for,
+                            updated_schedules,
                             next_slot,
                             ScheduledSkipReason::ActiveRunOverlap {
                                 active_run_id: active_id,
@@ -16296,6 +16448,7 @@ impl MetadataStore for InMemoryStore {
                                 guard.skip_scheduled_pipeline(
                                     pipeline_id,
                                     scheduled_for,
+                                    updated_schedules,
                                     next_slot,
                                     ScheduledSkipReason::DiscoveryQueueFull,
                                     audit_permit,
@@ -16312,6 +16465,7 @@ impl MetadataStore for InMemoryStore {
                                     guard.skip_scheduled_pipeline(
                                         pipeline_id,
                                         scheduled_for,
+                                        updated_schedules,
                                         next_slot,
                                         ScheduledSkipReason::DiscoveryQueueFull,
                                         audit_permit,
@@ -16379,6 +16533,7 @@ impl MetadataStore for InMemoryStore {
                                 guard.skip_scheduled_pipeline(
                                     pipeline_id,
                                     scheduled_for,
+                                    updated_schedules,
                                     next_slot,
                                     ScheduledSkipReason::SchemaDriftBlocked {
                                         drift_policy: pipeline_snapshot.drift_policy,
@@ -16392,6 +16547,8 @@ impl MetadataStore for InMemoryStore {
                                     &pipeline_snapshot,
                                     &pv,
                                     scheduled_for,
+                                    updated_schedules,
+                                    &due_indices,
                                     next_slot,
                                     now,
                                     latest_snapshot.map(|s| s.id),
@@ -16404,6 +16561,7 @@ impl MetadataStore for InMemoryStore {
                     guard.skip_scheduled_pipeline(
                         pipeline_id,
                         scheduled_for,
+                        updated_schedules,
                         next_slot,
                         ScheduledSkipReason::PolicyNotApproved,
                         audit_permit,
@@ -19352,8 +19510,11 @@ impl MetadataStore for InMemoryStore {
                                     if pipeline.consecutive_failures >= disable_count
                                         && elapsed_secs >= required_secs
                                     {
-                                        pipeline.schedule_enabled = false;
-                                        pipeline.next_run_at = None;
+                                        for entry in &mut pipeline.schedules {
+                                            entry.enabled = false;
+                                            entry.next_run_at = None;
+                                        }
+                                        sync_pipeline_schedule_projections(pipeline);
                                         pipeline.auto_disabled_at = Some(now);
                                         pipeline.auto_disable_reason =
                                             Some(format_auto_disable_reason(
@@ -22924,6 +23085,337 @@ fn compute_next_run_in_tz(
     };
     let parsed = CronSchedule::parse(cron_expr)?;
     parsed.next_run_after_in_tz(now, &tz)
+}
+
+fn normalized_schedule_pair_key(cron: &str, timezone: Option<&str>) -> (String, String) {
+    (cron.to_owned(), timezone.unwrap_or("UTC").to_owned())
+}
+
+fn effective_schedule_entries(pipeline: &Pipeline) -> Vec<PipelineScheduleEntry> {
+    if !pipeline.schedules.is_empty() {
+        return pipeline.schedules.clone();
+    }
+    pipeline
+        .schedule_cron
+        .as_ref()
+        .map(|cron| {
+            vec![PipelineScheduleEntry {
+                id: Uuid::new_v4(),
+                label: None,
+                cron: cron.clone(),
+                timezone: pipeline.schedule_timezone.clone(),
+                enabled: pipeline.schedule_enabled,
+                next_run_at: pipeline.next_run_at,
+                last_scheduled_at: pipeline.last_scheduled_at,
+            }]
+        })
+        .unwrap_or_default()
+}
+
+fn sync_pipeline_schedule_projections(pipeline: &mut Pipeline) {
+    if pipeline.schedules.is_empty() {
+        pipeline.schedule_cron = None;
+        pipeline.schedule_timezone = None;
+        pipeline.schedule_enabled = false;
+        pipeline.next_run_at = None;
+        return;
+    }
+
+    let earliest_enabled = pipeline
+        .schedules
+        .iter()
+        .filter(|entry| entry.enabled && entry.next_run_at.is_some())
+        .min_by_key(|entry| entry.next_run_at);
+
+    if let Some(entry) = earliest_enabled {
+        pipeline.schedule_cron = Some(entry.cron.clone());
+        pipeline.schedule_timezone = entry.timezone.clone();
+        pipeline.schedule_enabled = true;
+        pipeline.next_run_at = entry.next_run_at;
+    } else {
+        let first = &pipeline.schedules[0];
+        pipeline.schedule_cron = Some(first.cron.clone());
+        pipeline.schedule_timezone = first.timezone.clone();
+        pipeline.schedule_enabled = false;
+        pipeline.next_run_at = None;
+    }
+}
+
+fn validate_and_resolve_schedule_entries(
+    inputs: &[PipelineScheduleEntryInput],
+    existing: &[PipelineScheduleEntry],
+    now: Timestamp,
+) -> Result<Vec<PipelineScheduleEntry>> {
+    if inputs.len() > MAX_PIPELINE_SCHEDULES {
+        return Err(ServerError::Validation(format!(
+            "at most {MAX_PIPELINE_SCHEDULES} schedule configurations are allowed per pipeline"
+        )));
+    }
+
+    let existing_by_id: HashMap<Uuid, &PipelineScheduleEntry> =
+        existing.iter().map(|entry| (entry.id, entry)).collect();
+    let mut seen_ids = HashSet::with_capacity(inputs.len());
+    let mut seen_pairs = HashSet::with_capacity(inputs.len());
+    let mut resolved = Vec::with_capacity(inputs.len());
+
+    for (idx, input) in inputs.iter().enumerate() {
+        let row_num = idx + 1;
+        let trimmed_cron = input.cron.trim();
+        if trimmed_cron.is_empty() {
+            return Err(ServerError::BadRequest(format!(
+                "schedule configuration #{row_num} requires a cron expression"
+            )));
+        }
+        let parsed = CronSchedule::parse(trimmed_cron)
+            .map_err(|err| ServerError::BadRequest(format!("schedule #{row_num}: {err}")))?;
+        let normalized_cron = parsed.expression().to_owned();
+
+        let (tz_name, tz) = match input.timezone.as_deref() {
+            None => (None, TimeZone::UTC),
+            Some(raw_tz) => {
+                if raw_tz.chars().any(|c| c.is_ascii_control()) {
+                    return Err(ServerError::BadRequest(format!(
+                        "schedule #{row_num}: timezone must not contain control characters"
+                    )));
+                }
+                let trimmed = raw_tz.trim();
+                if trimmed.is_empty() {
+                    (None, TimeZone::UTC)
+                } else {
+                    let parsed_tz = parse_timezone(trimmed).map_err(|err| {
+                        ServerError::BadRequest(format!("schedule #{row_num}: {err}"))
+                    })?;
+                    (Some(trimmed.to_owned()), parsed_tz)
+                }
+            }
+        };
+
+        let label = match input.label.as_deref() {
+            None => None,
+            Some(raw_label) => {
+                if raw_label.chars().any(|c| c.is_ascii_control()) {
+                    return Err(ServerError::Validation(format!(
+                        "schedule #{row_num}: label must not contain control characters"
+                    )));
+                }
+                let trimmed = raw_label.trim();
+                if trimmed.is_empty() {
+                    None
+                } else if trimmed.len() > MAX_SCHEDULE_LABEL_LEN {
+                    return Err(ServerError::Validation(format!(
+                        "schedule #{row_num}: label must be at most {MAX_SCHEDULE_LABEL_LEN} characters"
+                    )));
+                } else {
+                    Some(trimmed.to_owned())
+                }
+            }
+        };
+
+        let pair_key = normalized_schedule_pair_key(&normalized_cron, tz_name.as_deref());
+        if !seen_pairs.insert(pair_key.clone()) {
+            return Err(ServerError::Validation(format!(
+                "duplicate schedule configuration: `{}` ({}) already exists on this pipeline",
+                pair_key.0, pair_key.1
+            )));
+        }
+
+        let id = match input.id {
+            Some(existing_id) => {
+                if !seen_ids.insert(existing_id) {
+                    return Err(ServerError::Validation(format!(
+                        "duplicate schedule configuration id `{existing_id}`"
+                    )));
+                }
+                existing_id
+            }
+            None => {
+                let fresh = Uuid::new_v4();
+                seen_ids.insert(fresh);
+                fresh
+            }
+        };
+
+        let next_run_at = if input.enabled {
+            Some(
+                parsed
+                    .next_run_after_in_tz(now, &tz)
+                    .map_err(|err| ServerError::BadRequest(err.to_string()))?,
+            )
+        } else {
+            None
+        };
+
+        let last_scheduled_at = existing_by_id
+            .get(&id)
+            .and_then(|entry| entry.last_scheduled_at);
+
+        resolved.push(PipelineScheduleEntry {
+            id,
+            label,
+            cron: normalized_cron,
+            timezone: tz_name,
+            enabled: input.enabled,
+            next_run_at,
+            last_scheduled_at,
+        });
+    }
+
+    Ok(resolved)
+}
+
+fn apply_scalar_schedule_update(
+    existing_schedules: &[PipelineScheduleEntry],
+    resolved: &ResolvedSchedule,
+    clearing: bool,
+    pipeline_last_scheduled_at: Option<Timestamp>,
+) -> Result<Vec<PipelineScheduleEntry>> {
+    if clearing || resolved.cron.is_none() {
+        return Ok(Vec::new());
+    }
+    let cron = resolved.cron.clone().unwrap_or_default();
+    let mut entries = existing_schedules.to_vec();
+    if let Some(primary) = entries.first_mut() {
+        primary.cron = cron;
+        primary.timezone = resolved.timezone.clone();
+        primary.enabled = resolved.enabled;
+        primary.next_run_at = resolved.next_run_at;
+    } else {
+        entries.push(PipelineScheduleEntry {
+            id: Uuid::new_v4(),
+            label: None,
+            cron,
+            timezone: resolved.timezone.clone(),
+            enabled: resolved.enabled,
+            next_run_at: resolved.next_run_at,
+            last_scheduled_at: pipeline_last_scheduled_at,
+        });
+    }
+
+    let mut seen_pairs = HashSet::with_capacity(entries.len());
+    for entry in &entries {
+        let pair_key = normalized_schedule_pair_key(&entry.cron, entry.timezone.as_deref());
+        if !seen_pairs.insert(pair_key.clone()) {
+            return Err(ServerError::Validation(format!(
+                "duplicate schedule configuration: `{}` ({}) already exists on this pipeline",
+                pair_key.0, pair_key.1
+            )));
+        }
+    }
+
+    Ok(entries)
+}
+
+struct AdvancedScheduleTick {
+    earliest_due: Timestamp,
+    updated_schedules: Vec<PipelineScheduleEntry>,
+    due_indices: Vec<usize>,
+    next_pipeline_slot: Option<Timestamp>,
+}
+
+fn advance_due_schedule_entries(
+    pipeline: &Pipeline,
+    due_cutoff: Timestamp,
+) -> Result<Option<AdvancedScheduleTick>> {
+    let mut entries = effective_schedule_entries(pipeline);
+    if entries.is_empty() {
+        return Ok(None);
+    }
+
+    // If a caller mutated `pipeline.next_run_at` directly (legacy single-schedule projection)
+    // without updating `schedules[*].next_run_at`, align the primary enabled entry so it fires.
+    if let Some(projected_due) = pipeline.next_run_at.filter(|&ts| ts <= due_cutoff) {
+        let any_entry_due = entries
+            .iter()
+            .any(|e| e.enabled && e.next_run_at.is_some_and(|ts| ts <= due_cutoff));
+        if !any_entry_due {
+            let primary_idx = entries
+                .iter()
+                .position(|e| {
+                    e.enabled
+                        && pipeline.schedule_cron.as_deref() == Some(e.cron.as_str())
+                        && pipeline.schedule_timezone == e.timezone
+                })
+                .or_else(|| entries.iter().position(|e| e.enabled));
+            if let Some(idx) = primary_idx {
+                entries[idx].next_run_at = Some(projected_due);
+            }
+        }
+    }
+
+    let mut earliest_due: Option<Timestamp> = None;
+    let mut due_indices = Vec::new();
+    let mut had_any_due = false;
+
+    for (idx, entry) in entries.iter_mut().enumerate() {
+        if !entry.enabled {
+            continue;
+        }
+        let Some(entry_next) = entry.next_run_at else {
+            continue;
+        };
+        if entry_next > due_cutoff {
+            continue;
+        }
+        had_any_due = true;
+        earliest_due = Some(match earliest_due {
+            Some(prev) => std::cmp::min(prev, entry_next),
+            None => entry_next,
+        });
+
+        let parsed = match CronSchedule::parse(&entry.cron) {
+            Ok(schedule) => schedule,
+            Err(err) => {
+                tracing::warn!(
+                    pipeline_id = %pipeline.id,
+                    schedule_id = %entry.id,
+                    error = %err,
+                    "disabling schedule entry with unparseable cron expression"
+                );
+                entry.enabled = false;
+                entry.next_run_at = None;
+                continue;
+            }
+        };
+        let tz = match entry.timezone.as_deref() {
+            Some(name) => match parse_timezone(name) {
+                Ok(tz) => tz,
+                Err(err) => {
+                    tracing::warn!(
+                        pipeline_id = %pipeline.id,
+                        schedule_id = %entry.id,
+                        error = %err,
+                        "disabling schedule entry with invalid schedule timezone"
+                    );
+                    entry.enabled = false;
+                    entry.next_run_at = None;
+                    continue;
+                }
+            },
+            None => TimeZone::UTC,
+        };
+        let next_slot = parsed
+            .next_run_after_in_tz(due_cutoff, &tz)
+            .map_err(|err| ServerError::Internal(err.to_string()))?;
+        entry.next_run_at = Some(next_slot);
+        due_indices.push(idx);
+    }
+
+    if !had_any_due {
+        return Ok(None);
+    }
+
+    let next_pipeline_slot = entries
+        .iter()
+        .filter(|entry| entry.enabled)
+        .filter_map(|entry| entry.next_run_at)
+        .min();
+
+    Ok(Some(AdvancedScheduleTick {
+        earliest_due: earliest_due.unwrap_or(due_cutoff),
+        updated_schedules: entries,
+        due_indices,
+        next_pipeline_slot,
+    }))
 }
 
 fn validate_policy_bindings(
@@ -40235,6 +40727,7 @@ mod tests {
                     schedule_cron: None,
                     schedule_enabled: Some(false),
                     schedule_timezone: None,
+                    schedules: None,
                     failure_warning_count: None,
                     failure_warning_window_hours: None,
                     failure_auto_disable_count: None,
@@ -40403,6 +40896,7 @@ mod tests {
                         schedule_cron: None,
                         schedule_enabled: Some(false),
                         schedule_timezone: None,
+                        schedules: None,
                         failure_warning_count: None,
                         failure_warning_window_hours: None,
                         failure_auto_disable_count: None,
@@ -49479,5 +49973,338 @@ mod tests {
         assert_eq!(config_page.items.len(), 1);
         assert!(!config_page.has_more);
         assert_eq!(config_page.items[0].action, "pipeline.create");
+    }
+
+    #[tokio::test]
+    async fn multi_schedule_crud_projections_and_validation() {
+        let store = InMemoryStore::new();
+        let (op, base_pipeline) =
+            setup_lineage_test_pipeline(&store, simple_public_table_rules()).await;
+
+        // 1. Legacy POST /api/pipelines with scalar schedule_cron populates 1 schedule entry.
+        let pipeline = store
+            .create_pipeline(
+                &op,
+                CreatePipelineRequest {
+                    name: "ms-pipe".to_owned(),
+                    connection_id: base_pipeline.connection_id,
+                    sink_id: base_pipeline.sink_id,
+                    policy_id: base_pipeline.policy_id,
+                    policy_version: base_pipeline.policy_version,
+                    target_mode: TargetMode::Lake,
+                    drift_policy: None,
+                    pre_run_freshness_check_enabled: Some(false),
+                    pre_run_freshness_limit_secs: None,
+                    schedule_cron: Some("0 2 * * *".to_owned()),
+                    schedule_timezone: Some("UTC".to_owned()),
+                    post_job_scripts: Vec::new(),
+                    retry_max_attempts: None,
+                    retry_initial_delay_secs: None,
+                    retry_max_delay_secs: None,
+                    retry_backoff_multiplier: None,
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
+                    tag_ids: Vec::new(),
+                },
+            )
+            .await
+            .expect("create pipeline");
+        assert_eq!(pipeline.schedules.len(), 1);
+        assert_eq!(pipeline.schedules[0].cron, "0 2 * * *");
+        assert!(pipeline.schedules[0].enabled);
+        assert_eq!(pipeline.schedule_cron.as_deref(), Some("0 2 * * *"));
+        assert!(pipeline.schedule_enabled);
+
+        // 2. Save two independent schedules via `schedules` array; next_run_at projects earliest.
+        let updated = store
+            .update_pipeline_schedule(
+                &op,
+                pipeline.id,
+                UpdatePipelineScheduleRequest {
+                    schedules: Some(vec![
+                        PipelineScheduleEntryInput {
+                            id: None,
+                            label: Some("Every 15 minutes".to_owned()),
+                            cron: "*/15 * * * *".to_owned(),
+                            timezone: Some("America/New_York".to_owned()),
+                            enabled: true,
+                        },
+                        PipelineScheduleEntryInput {
+                            id: None,
+                            label: Some("Weekend nightly".to_owned()),
+                            cron: "0 2 * * 0,6".to_owned(),
+                            timezone: Some("UTC".to_owned()),
+                            enabled: true,
+                        },
+                    ]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("save two schedules");
+        assert_eq!(updated.schedules.len(), 2);
+        let first_id = updated.schedules[0].id;
+        let second_id = updated.schedules[1].id;
+        let min_next = updated
+            .schedules
+            .iter()
+            .filter_map(|s| s.next_run_at)
+            .min()
+            .expect("min next_run_at");
+        assert_eq!(updated.next_run_at, Some(min_next));
+        assert!(updated.schedule_enabled);
+
+        // 3. Pause the first cadence while keeping the second active.
+        let paused_first = store
+            .update_pipeline_schedule(
+                &op,
+                pipeline.id,
+                UpdatePipelineScheduleRequest {
+                    schedules: Some(vec![
+                        PipelineScheduleEntryInput {
+                            id: Some(first_id),
+                            label: Some("Every 15 minutes".to_owned()),
+                            cron: "*/15 * * * *".to_owned(),
+                            timezone: Some("America/New_York".to_owned()),
+                            enabled: false,
+                        },
+                        PipelineScheduleEntryInput {
+                            id: Some(second_id),
+                            label: Some("Weekend nightly".to_owned()),
+                            cron: "0 2 * * 0,6".to_owned(),
+                            timezone: Some("UTC".to_owned()),
+                            enabled: true,
+                        },
+                    ]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("pause first schedule");
+        assert!(paused_first.schedule_enabled);
+        assert_eq!(paused_first.schedule_cron.as_deref(), Some("0 2 * * 0,6"));
+        assert_eq!(paused_first.schedule_timezone.as_deref(), Some("UTC"));
+        assert_eq!(
+            paused_first.next_run_at,
+            paused_first.schedules[1].next_run_at
+        );
+        assert_eq!(paused_first.schedules[0].next_run_at, None);
+
+        // 4. Reject duplicate (cron, timezone) pair (including None vs Some("UTC")).
+        let dup_err = store
+            .update_pipeline_schedule(
+                &op,
+                pipeline.id,
+                UpdatePipelineScheduleRequest {
+                    schedules: Some(vec![
+                        PipelineScheduleEntryInput {
+                            id: None,
+                            label: Some("A".to_owned()),
+                            cron: "0 2 * * *".to_owned(),
+                            timezone: None,
+                            enabled: true,
+                        },
+                        PipelineScheduleEntryInput {
+                            id: None,
+                            label: Some("B".to_owned()),
+                            cron: "0 2 * * *".to_owned(),
+                            timezone: Some("UTC".to_owned()),
+                            enabled: true,
+                        },
+                    ]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("duplicate pair must fail");
+        assert!(matches!(dup_err, ServerError::Validation(_)));
+
+        // 5. Reject more than 10 schedule entries.
+        let eleven: Vec<PipelineScheduleEntryInput> = (0..11)
+            .map(|h| PipelineScheduleEntryInput {
+                id: None,
+                label: Some(format!("Slot {h}")),
+                cron: format!("0 {h} * * *"),
+                timezone: Some("UTC".to_owned()),
+                enabled: true,
+            })
+            .collect();
+        let max_err = store
+            .update_pipeline_schedule(
+                &op,
+                pipeline.id,
+                UpdatePipelineScheduleRequest {
+                    schedules: Some(eleven),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("11 schedules must fail");
+        assert!(matches!(max_err, ServerError::Validation(_)));
+
+        // 6. Legacy scalar update omits `schedules` and updates the primary entry without error.
+        let legacy_updated = store
+            .update_pipeline_schedule(
+                &op,
+                pipeline.id,
+                UpdatePipelineScheduleRequest {
+                    schedule_cron: Some(Some("0 */4 * * *".to_owned())),
+                    schedule_timezone: Some(Some("Europe/London".to_owned())),
+                    schedule_enabled: Some(true),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("legacy scalar update");
+        assert_eq!(legacy_updated.schedules[0].cron, "0 */4 * * *");
+        assert_eq!(
+            legacy_updated.schedules[0].timezone.as_deref(),
+            Some("Europe/London")
+        );
+        assert!(legacy_updated.schedules[0].enabled);
+    }
+
+    #[tokio::test]
+    async fn multi_schedule_simultaneous_due_starts_one_run_and_advances_both() {
+        let store = InMemoryStore::new();
+        let (op, pipeline) = setup_lineage_test_pipeline(&store, simple_public_table_rules()).await;
+
+        // Configure two schedules: hourly (0 * * * *) and every 2 hours (0 */2 * * *).
+        let updated = store
+            .update_pipeline_schedule(
+                &op,
+                pipeline.id,
+                UpdatePipelineScheduleRequest {
+                    schedules: Some(vec![
+                        PipelineScheduleEntryInput {
+                            id: None,
+                            label: Some("Hourly".to_owned()),
+                            cron: "0 * * * *".to_owned(),
+                            timezone: Some("UTC".to_owned()),
+                            enabled: true,
+                        },
+                        PipelineScheduleEntryInput {
+                            id: None,
+                            label: Some("Bi-hourly".to_owned()),
+                            cron: "0 */2 * * *".to_owned(),
+                            timezone: Some("UTC".to_owned()),
+                            enabled: true,
+                        },
+                    ]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("set two schedules");
+
+        // Force both entries to be due at 2026-06-01T02:00:00Z and disable freshness deferral.
+        let due_ts: Timestamp = "2026-06-01T02:00:00Z".parse().expect("ts");
+        {
+            let mut guard = store.write().expect("write lock");
+            guard.mutate_pipeline(updated.id, |p| {
+                p.pre_run_freshness_check_enabled = false;
+                for entry in &mut p.schedules {
+                    entry.next_run_at = Some(due_ts);
+                }
+                sync_pipeline_schedule_projections(p);
+            });
+        }
+
+        let outcomes = store
+            .evaluate_scheduled_pipelines(due_ts)
+            .await
+            .expect("evaluate_scheduled_pipelines");
+        assert_eq!(outcomes.len(), 1, "must trigger at most one run per tick");
+        let ScheduledTickOutcome::Started {
+            pipeline: after_tick,
+            ..
+        } = &outcomes[0]
+        else {
+            panic!("expected Started outcome, got {:?}", outcomes[0]);
+        };
+
+        let expected_hourly: Timestamp = "2026-06-01T03:00:00Z".parse().expect("ts");
+        let expected_bihourly: Timestamp = "2026-06-01T04:00:00Z".parse().expect("ts");
+        assert_eq!(after_tick.schedules[0].next_run_at, Some(expected_hourly));
+        assert_eq!(after_tick.schedules[1].next_run_at, Some(expected_bihourly));
+        assert_eq!(after_tick.schedules[0].last_scheduled_at, Some(due_ts));
+        assert_eq!(after_tick.schedules[1].last_scheduled_at, Some(due_ts));
+        assert_eq!(after_tick.next_run_at, Some(expected_hourly));
+    }
+
+    #[tokio::test]
+    async fn multi_schedule_bulk_pause_and_resume_updates_all_entries() {
+        let store = InMemoryStore::new();
+        let (op, pipeline) = setup_lineage_test_pipeline(&store, simple_public_table_rules()).await;
+
+        store
+            .update_pipeline_schedule(
+                &op,
+                pipeline.id,
+                UpdatePipelineScheduleRequest {
+                    schedules: Some(vec![
+                        PipelineScheduleEntryInput {
+                            id: None,
+                            label: Some("Weekday".to_owned()),
+                            cron: "0 */2 * * 1-5".to_owned(),
+                            timezone: Some("America/New_York".to_owned()),
+                            enabled: true,
+                        },
+                        PipelineScheduleEntryInput {
+                            id: None,
+                            label: Some("Weekend".to_owned()),
+                            cron: "0 2 * * 0,6".to_owned(),
+                            timezone: Some("UTC".to_owned()),
+                            enabled: false,
+                        },
+                    ]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("set schedules");
+
+        // Bulk pause disables all entries.
+        let paused = store
+            .bulk_update_pipeline_schedule(
+                &op,
+                BulkPipelineScheduleRequest {
+                    pipeline_ids: vec![pipeline.id],
+                    schedule_enabled: false,
+                },
+            )
+            .await
+            .expect("bulk pause");
+        assert_eq!(paused.updated.len(), 1);
+        assert!(!paused.updated[0].schedule_enabled);
+        assert!(paused.updated[0].schedules.iter().all(|s| !s.enabled));
+        assert!(paused.updated[0].next_run_at.is_none());
+
+        // Bulk resume enables all entries and projects earliest next_run_at.
+        let resumed = store
+            .bulk_update_pipeline_schedule(
+                &op,
+                BulkPipelineScheduleRequest {
+                    pipeline_ids: vec![pipeline.id],
+                    schedule_enabled: true,
+                },
+            )
+            .await
+            .expect("bulk resume");
+        assert_eq!(resumed.updated.len(), 1);
+        assert!(resumed.updated[0].schedule_enabled);
+        assert!(
+            resumed.updated[0]
+                .schedules
+                .iter()
+                .all(|s| s.enabled && s.next_run_at.is_some())
+        );
+        let earliest = resumed.updated[0]
+            .schedules
+            .iter()
+            .filter_map(|s| s.next_run_at)
+            .min();
+        assert_eq!(resumed.updated[0].next_run_at, earliest);
     }
 }

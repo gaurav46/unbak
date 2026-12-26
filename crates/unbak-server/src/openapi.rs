@@ -5210,6 +5210,14 @@ fn build_schemas() -> Value {
             ),
             ("auto_disable_reason", json!({ "type": ["string", "null"] })),
             (
+                "schedules",
+                json!({
+                    "type": "array",
+                    "items": ref_schema("PipelineScheduleEntry"),
+                    "maxItems": 10
+                }),
+            ),
+            (
                 "post_job_scripts",
                 json!({ "type": "array", "items": ref_schema("PostJobScript") }),
             ),
@@ -5301,6 +5309,36 @@ fn build_schemas() -> Value {
             "properties": {
                 "tag_id": { "type": "string", "format": "uuid" },
                 "deleted": { "type": "boolean" }
+            }
+        }),
+    );
+    add(
+        "PipelineScheduleEntry",
+        json!({
+            "type": "object",
+            "required": ["id", "cron", "enabled"],
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "label": { "type": ["string", "null"], "maxLength": 120 },
+                "cron": { "type": "string" },
+                "timezone": { "type": ["string", "null"] },
+                "enabled": { "type": "boolean" },
+                "next_run_at": { "type": ["string", "null"], "format": "date-time" },
+                "last_scheduled_at": { "type": ["string", "null"], "format": "date-time" }
+            }
+        }),
+    );
+    add(
+        "PipelineScheduleEntryInput",
+        json!({
+            "type": "object",
+            "required": ["cron"],
+            "properties": {
+                "id": { "type": ["string", "null"], "format": "uuid" },
+                "label": { "type": ["string", "null"], "maxLength": 120 },
+                "cron": { "type": "string" },
+                "timezone": { "type": ["string", "null"] },
+                "enabled": { "type": "boolean" }
             }
         }),
     );
@@ -5482,6 +5520,14 @@ fn build_schemas() -> Value {
     insert_pipeline_schedule_properties(&mut update_pipeline_schedule_props);
     update_pipeline_schedule_props
         .insert("schedule_enabled".to_owned(), json!({ "type": "boolean" }));
+    update_pipeline_schedule_props.insert(
+        "schedules".to_owned(),
+        json!({
+            "type": "array",
+            "items": ref_schema("PipelineScheduleEntryInput"),
+            "maxItems": 10
+        }),
+    );
     insert_pipeline_failure_threshold_properties(&mut update_pipeline_schedule_props);
     insert_pipeline_retry_properties(&mut update_pipeline_schedule_props);
     add(

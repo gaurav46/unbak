@@ -3359,6 +3359,7 @@ export interface components {
             schedule_cron?: string | null;
             schedule_enabled: boolean;
             schedule_timezone?: string | null;
+            schedules?: components["schemas"]["PipelineScheduleEntry"][];
             /** Format: uuid */
             sink_id: string;
             tags: components["schemas"]["PipelineTag"][];
@@ -3414,6 +3415,26 @@ export interface components {
         };
         /** @enum {string} */
         PipelineImportMode: "create" | "update";
+        PipelineScheduleEntry: {
+            cron: string;
+            enabled: boolean;
+            /** Format: uuid */
+            id: string;
+            label?: string | null;
+            /** Format: date-time */
+            last_scheduled_at?: string | null;
+            /** Format: date-time */
+            next_run_at?: string | null;
+            timezone?: string | null;
+        };
+        PipelineScheduleEntryInput: {
+            cron: string;
+            enabled?: boolean;
+            /** Format: uuid */
+            id?: string | null;
+            label?: string | null;
+            timezone?: string | null;
+        };
         /** @enum {string} */
         PipelineScheduleStatus: "active" | "paused" | "manual";
         PipelineSyncRunPoint: {
@@ -4575,6 +4596,7 @@ export interface components {
             schedule_cron?: string | null;
             schedule_enabled?: boolean;
             schedule_timezone?: string | null;
+            schedules?: components["schemas"]["PipelineScheduleEntryInput"][];
         };
         UpdatePipelineTagRequest: {
             color?: components["schemas"]["PipelineTagColor"];
