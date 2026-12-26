@@ -1177,9 +1177,15 @@ describe('ApprovalsScreen', () => {
           },
         ],
         seed_ref: 'clinical-subset-seed',
-        lookup_mode: 'full',
+        lookup_mode: 'referenced_only',
         out_of_subset_mode: 'truncate',
-        cycle_break_edges: [],
+        cycle_break_edges: [
+          {
+            from_schema: 'dbo',
+            from_table: 'ClinicalNotes',
+            constraint_name: 'fk_notes_patients',
+          },
+        ],
         virtual_foreign_keys: [
           {
             name: 'vfk_notes_patients',
@@ -1277,8 +1283,17 @@ describe('ApprovalsScreen', () => {
     const fullPanel = within(card).getByRole('tabpanel', { name: /full policy \(1 table\)/i });
     const subsettingSection = within(fullPanel).getByTestId('full-policy-subsetting');
     expect(subsettingSection).toHaveTextContent('dbo.ClinicalNotes @ 15%');
-    expect(subsettingSection).toHaveTextContent('seed=clinical-subset-seed');
-    expect(subsettingSection).toHaveTextContent('out_of_subset=truncate');
+    expect(subsettingSection).toHaveTextContent('Deterministic seed');
+    expect(subsettingSection).toHaveTextContent('clinical-subset-seed');
+    expect(subsettingSection).toHaveTextContent('Upstream lookup tables');
+    expect(subsettingSection).toHaveTextContent('Referenced rows only');
+    expect(subsettingSection).toHaveTextContent('Out-of-subset tables');
+    expect(subsettingSection).toHaveTextContent('Truncate (0 rows)');
+    expect(subsettingSection).toHaveTextContent('Cycle-break edges');
+    expect(subsettingSection).toHaveTextContent('dbo.ClinicalNotes:fk_notes_patients');
+    expect(subsettingSection.textContent).not.toMatch(
+      /\b(seed|lookup|out_of_subset|cycle_breaks)=/,
+    );
     expect(subsettingSection).toHaveTextContent("where status = 'active'");
     expect(subsettingSection).toHaveTextContent(
       'vfk_notes_patients: dbo.ClinicalNotes(patient_id) → dbo.Patients(patient_id)',
