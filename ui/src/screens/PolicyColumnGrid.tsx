@@ -40,6 +40,7 @@ import {
   getLowerEnvForbiddenActionReason,
   getLowerEnvForbiddenActions,
   getLowerEnvRecommendedSafeAction,
+  isLowerEnvActionForbidden,
 } from '../lib/lowerEnvGuardrails';
 import {
   MAX_POLICY_COLUMN_COMMENT_LEN,
@@ -214,6 +215,8 @@ interface PolicyColumnGridProps {
   initialRect: Rect;
   overscan?: number;
   getRow: (index: number) => PolicyColumnGridRow | undefined;
+  rowHeightDataKey?: unknown;
+  getRowRule?: (index: number) => PolicyColumnRule | undefined;
   allVisibleSelected: boolean;
   someVisibleSelected: boolean;
   onToggleSelectAllVisible: () => void;
@@ -514,6 +517,8 @@ export function PolicyColumnGrid({
   initialRect,
   overscan = 8,
   getRow,
+  rowHeightDataKey,
+  getRowRule,
   allVisibleSelected,
   someVisibleSelected,
   onToggleSelectAllVisible,
@@ -570,31 +575,36 @@ export function PolicyColumnGrid({
   const getRowHeight = useCallback(
     (index: number): number => {
       if (environment !== 'lower-env') return estimateRowHeight;
-      const row = getRow(index);
-      const col = row?.rule;
+      const col = getRowRule ? getRowRule(index) : getRow(index)?.rule;
       if (!col) return estimateRowHeight;
-      const forbidden = getLowerEnvForbiddenActions(environment, col.classification);
-      if (forbidden.length === 0) return estimateRowHeight;
-      return forbidden.includes(col.action)
+      if (getLowerEnvForbiddenActions(environment, col.classification).length === 0) {
+        return estimateRowHeight;
+      }
+      return isLowerEnvActionForbidden(environment, col.classification, col.action)
         ? Math.max(estimateRowHeight, 84)
         : Math.max(estimateRowHeight, 68);
     },
-    [environment, estimateRowHeight, getRow],
+    [environment, estimateRowHeight, getRow, getRowRule],
   );
 
-  let rowHeightSignature = `${environment}:${rowCount}`;
-  if (environment === 'lower-env') {
+  const rowHeightDependency =
+    rowHeightDataKey !== undefined ? rowHeightDataKey : (getRowRule ?? getRow);
+  const rowHeightSignature = useMemo(() => {
+    const baseSignature = `${environment}:${rowCount}`;
+    if (environment !== 'lower-env') return baseSignature;
     const parts: string[] = [];
     for (let i = 0; i < rowCount; i += 1) {
-      const col = getRow(i)?.rule;
+      const col = getRowRule ? getRowRule(i) : getRow(i)?.rule;
       if (!col) continue;
-      const forbidden = getLowerEnvForbiddenActions(environment, col.classification);
-      if (forbidden.length > 0) {
-        parts.push(`${i}:${forbidden.includes(col.action) ? '1' : '0'}`);
+      if (getLowerEnvForbiddenActions(environment, col.classification).length > 0) {
+        parts.push(
+          `${i}:${isLowerEnvActionForbidden(environment, col.classification, col.action) ? '1' : '0'}`,
+        );
       }
     }
-    rowHeightSignature = `${rowHeightSignature}:${parts.join(',')}`;
-  }
+    return `${baseSignature}:${parts.join(',')}`;
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- intentionally keyed on rowHeightDataKey when provided so unrelated parent renders with fresh inline getRow/getRowRule closures do not rescan all rows.
+  }, [environment, rowCount, rowHeightDependency]);
 
   // eslint-disable-next-line react-hooks/incompatible-library -- TanStack Virtual returns imperative accessors; React Compiler is not enabled.
   const rowVirtualizer = useVirtualizer({

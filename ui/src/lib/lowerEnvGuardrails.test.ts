@@ -253,4 +253,28 @@ describe('lowerEnvGuardrails', () => {
       }),
     ).toBeNull();
   });
+
+  it('returns frozen, referentially cached arrays without per-call allocations', () => {
+    const phiFirst = getLowerEnvForbiddenActions('lower-env', 'phi.direct');
+    const phiSecond = getLowerEnvForbiddenActions('lower-env', 'phi.direct');
+    expect(phiFirst).toBe(phiSecond);
+    expect(Object.isFrozen(phiFirst)).toBe(true);
+
+    const secretFirst = getLowerEnvForbiddenActions('lower-env', 'secret');
+    const secretSecond = getLowerEnvForbiddenActions('lower-env', 'secret');
+    expect(secretFirst).toBe(secretSecond);
+    expect(Object.isFrozen(secretFirst)).toBe(true);
+
+    const freeTextFirst = getLowerEnvForbiddenActions('lower-env', 'free_text_possible_phi');
+    const freeTextSecond = getLowerEnvForbiddenActions('lower-env', 'free_text_possible_phi');
+    expect(freeTextFirst).toBe(freeTextSecond);
+    expect(Object.isFrozen(freeTextFirst)).toBe(true);
+
+    const publicFirst = getLowerEnvForbiddenActions('lower-env', 'public');
+    const prodFirst = getLowerEnvForbiddenActions('prod-analytics', 'phi.direct');
+    const nullFirst = getLowerEnvForbiddenActions('lower-env', null);
+    expect(publicFirst).toBe(prodFirst);
+    expect(publicFirst).toBe(nullFirst);
+    expect(Object.isFrozen(publicFirst)).toBe(true);
+  });
 });
