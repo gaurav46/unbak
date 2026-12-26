@@ -356,13 +356,26 @@ class CiWorkflowRoutingTest(unittest.TestCase):
         )
 
         fuzz_steps = jobs["fuzz-smoke-target"]["steps"]
+        fuzz_action_steps = [
+            step for step in fuzz_steps if step.get("uses") == "./.github/actions/run-fuzz-target"
+        ]
+        self.assertEqual(len(fuzz_action_steps), 1)
+        self.assertEqual(
+            fuzz_action_steps[0]["with"]["cache-save-if"],
+            "${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}",
+        )
+
+        fuzz_action_path = SCRIPT_DIR.parent / "actions" / "run-fuzz-target" / "action.yml"
+        fuzz_action = yaml.safe_load(fuzz_action_path.read_text(encoding="utf-8"))
         fuzz_cache_steps = [
-            step for step in fuzz_steps if str(step.get("uses", "")).startswith("Swatinem/rust-cache@")
+            step
+            for step in fuzz_action["runs"]["steps"]
+            if str(step.get("uses", "")).startswith("Swatinem/rust-cache@")
         ]
         self.assertEqual(len(fuzz_cache_steps), 1)
         self.assertEqual(
             fuzz_cache_steps[0]["with"]["save-if"],
-            "${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}",
+            "${{ inputs.cache-save-if }}",
         )
 
         containers_job = jobs["containers"]
