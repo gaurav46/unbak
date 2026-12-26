@@ -115,11 +115,14 @@ export function PasswordResetScreen({ token, onBackToSignIn }: PasswordResetScre
           <PqcKeyStatusBanner
             ariaLabel="Password reset security status"
             webCryptoAvailable={pqcStatus.webCryptoAvailable}
-            isOffline={pqcStatus.isOffline}
+            isError={pqcStatus.isOffline}
+            error={pqcStatus.offlineError}
             isRetrying={pqcStatus.isRetrying}
-            offlineError={pqcStatus.offlineError}
-            kemKey={pqcStatus.kemKey}
             onRetry={() => void pqcStatus.handleRetry()}
+            kemKey={pqcStatus.kemKey}
+            readyLabel="New password encrypted with ML-KEM-768 before transmission."
+            loadingLabel="Preparing encrypted password reset…"
+            showSecurityDetails
             detailsId="reset-security-details"
           />
         )}

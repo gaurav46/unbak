@@ -23,10 +23,12 @@ describe('PqcKeyStatusBanner', () => {
         <PqcKeyStatusBanner
           ariaLabel="Activation security status"
           webCryptoAvailable={false}
-          isOffline={false}
+          isError={false}
+          error={null}
           isRetrying={false}
-          offlineError={null}
           onRetry={vi.fn()}
+          readyLabel="Encrypted ready"
+          loadingLabel="Preparing encrypted submission…"
         />
       </LiveAnnouncerProvider>,
     );
@@ -41,10 +43,12 @@ describe('PqcKeyStatusBanner', () => {
       <PqcKeyStatusBanner
         ariaLabel="Activation security status"
         webCryptoAvailable={true}
-        isOffline={false}
+        isError={false}
+        error={null}
         isRetrying={false}
-        offlineError={null}
         onRetry={vi.fn()}
+        readyLabel="Encrypted ready"
+        loadingLabel="Preparing encrypted submission…"
       />,
     );
 
@@ -62,16 +66,22 @@ describe('PqcKeyStatusBanner', () => {
       <PqcKeyStatusBanner
         ariaLabel="Activation security status"
         webCryptoAvailable={true}
-        isOffline={true}
+        isError={true}
+        error={new Error('Cannot reach unbak-server to fetch the encryption key.')}
         isRetrying={false}
-        offlineError={new Error('Cannot reach unbak-server to fetch the encryption key.')}
         onRetry={onRetry}
+        readyLabel="Encrypted ready"
+        loadingLabel="Preparing encrypted submission…"
       />,
     );
 
     const region = screen.getByRole('region', { name: 'Activation security status' });
     expect(region).toHaveClass('bg-rose-50');
-    expect(within(region).getByRole('alert')).toHaveTextContent(/server unreachable/i);
+    const alert = within(region).getByRole('alert');
+    expect(alert).toHaveTextContent(/server unreachable/i);
+    expect(
+      within(alert).getByText('Cannot reach unbak-server to fetch the encryption key.'),
+    ).toHaveClass('wrap-break-word');
     const retryBtn = within(region).getByRole('button', { name: /^retry$/i });
     expect(retryBtn).toBeEnabled();
     await user.click(retryBtn);
@@ -81,40 +91,73 @@ describe('PqcKeyStatusBanner', () => {
       <PqcKeyStatusBanner
         ariaLabel="Activation security status"
         webCryptoAvailable={true}
-        isOffline={true}
+        isError={true}
+        error={new Error('Cannot reach unbak-server to fetch the encryption key.')}
         isRetrying={true}
-        offlineError={new Error('Cannot reach unbak-server to fetch the encryption key.')}
         onRetry={onRetry}
+        readyLabel="Encrypted ready"
+        loadingLabel="Preparing encrypted submission…"
       />,
     );
 
     expect(within(region).getByRole('button', { name: /retrying…/i })).toBeDisabled();
   });
 
-  it('renders active emerald banner with expandable Security details when kemKey is present', async () => {
+  it('omits Security details toggle by default when showSecurityDetails is not set', () => {
+    render(
+      <PqcKeyStatusBanner
+        ariaLabel="Activation security status"
+        webCryptoAvailable={true}
+        isError={false}
+        error={null}
+        isRetrying={false}
+        kemKey={SAMPLE_KEM_KEY}
+        onRetry={vi.fn()}
+        readyLabel="Password encrypted with ML-KEM-768 before leaving your browser."
+        loadingLabel="Preparing encrypted account activation…"
+      />,
+    );
+
+    const region = screen.getByRole('region', { name: 'Activation security status' });
+    expect(region).toHaveClass('bg-emerald-50');
+    expect(region).toHaveTextContent(
+      /password encrypted with ML-KEM-768 before leaving your browser/i,
+    );
+    expect(
+      within(region).queryByRole('button', { name: /security details/i }),
+    ).not.toBeInTheDocument();
+  });
+
+  it('renders active emerald banner with focusable expandable Security details when enabled', async () => {
     const user = userEvent.setup();
 
     render(
       <PqcKeyStatusBanner
         ariaLabel="Activation security status"
         webCryptoAvailable={true}
-        isOffline={false}
+        isError={false}
+        error={null}
         isRetrying={false}
-        offlineError={null}
         kemKey={SAMPLE_KEM_KEY}
         onRetry={vi.fn()}
+        readyLabel="Encrypted sign-in active"
+        loadingLabel="Preparing encrypted sign-in…"
+        showSecurityDetails
+        detailsId="activation-security-details"
       />,
     );
 
     const region = screen.getByRole('region', { name: 'Activation security status' });
     expect(region).toHaveClass('bg-emerald-50');
-    expect(region).toHaveTextContent(/encrypted submission active/i);
+    expect(region).toHaveTextContent(/encrypted sign-in active/i);
     expect(region).not.toHaveTextContent(/kem-2026-01/);
 
     const detailsToggle = within(region).getByRole('button', { name: /security details/i });
+    expect(detailsToggle).toHaveClass('focus-ring-visible');
     expect(detailsToggle).toHaveAttribute('aria-expanded', 'false');
     await user.click(detailsToggle);
     expect(detailsToggle).toHaveAttribute('aria-expanded', 'true');
+    expect(detailsToggle).toHaveAttribute('aria-controls', 'activation-security-details');
     expect(region).toHaveTextContent(/ML-KEM-768 \+ ML-DSA-65/);
     expect(region).toHaveTextContent(/kem-2026-01/);
   });

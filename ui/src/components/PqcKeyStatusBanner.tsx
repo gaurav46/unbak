@@ -92,57 +92,60 @@ export function usePqcKeyStatus(options?: UsePqcKeyStatusOptions) {
 }
 
 export interface PqcKeyStatusBannerProps {
-  /** Accessible label for the wrapping `<section>` status landmark. */
-  ariaLabel?: string;
-  /** Whether browser Web Crypto (`crypto.subtle`) is available. */
+  /** Accessible label for the wrapping status region. */
+  ariaLabel: string;
+  /** Whether browser Web Crypto (`crypto.subtle`) is available in this context. */
   webCryptoAvailable: boolean;
-  /** True when fetching `/crypto/pqc-keys` failed or a disconnect refetch is in flight. */
-  isOffline: boolean;
-  /** True while a manual Retry or disconnect refetch is actively in flight. */
+  /** True when fetching the PQC key failed or the server is known to be unreachable. */
+  isError: boolean;
+  /** Error object from the PQC key query or disconnect handler. */
+  error: unknown;
+  /** True while a manual or automatic retry request is in flight. */
   isRetrying: boolean;
-  /** Error object rendered in the offline alert banner. */
-  offlineError: unknown;
-  /** Active ML-KEM-768 key summary when loaded. */
-  kemKey?: PqcKeySummary;
-  /** Retry callback invoked when the user clicks the inline Retry button. */
+  /** Callback invoked when the user clicks the Retry button. */
   onRetry: () => void;
-  /** Heading for the active encrypted state. */
-  activeLabel?: string;
-  /** Subtext shown while connecting to `unbak-server`. */
-  connectingDetail?: string;
-  /** Optional explicit element id for the collapsible security details panel. */
+  /** Loaded ML-KEM-768 credential key, when available. */
+  kemKey?: PqcKeySummary;
+  /** Heading/message displayed when encryption is ready. */
+  readyLabel: string;
+  /** Secondary message displayed while connecting to unbak-server. */
+  loadingLabel: string;
+  /** Enables the expandable Security details disclosure in the ready state. */
+  showSecurityDetails?: boolean;
+  /** Optional DOM id for the expandable Security details panel. */
   detailsId?: string;
 }
 
 /**
- * Shared security status banner across public authentication flows (`LoginScreen`,
- * `InviteActivationScreen`, `PasswordResetScreen`). Renders all four states:
- * 1. Insecure context (`SecureContextBanner`)
- * 2. Server unreachable with inline Retry button
- * 3. Encrypted submission active with expandable key fingerprint details
- * 4. Connecting to `unbak-server…`
+ * Shared public-auth post-quantum key status banner.
+ * Renders four states in priority order:
+ * 1. Missing Web Crypto (`SecureContextBanner`)
+ * 2. Server unreachable (`role="alert"` + `Retry` button)
+ * 3. Encrypted ready (with optional expandable `Security details`)
+ * 4. Connecting spinner (`role="status"`)
  */
 export function PqcKeyStatusBanner({
-  ariaLabel = 'Security status',
+  ariaLabel,
   webCryptoAvailable,
-  isOffline,
+  isError,
+  error,
   isRetrying,
-  offlineError,
-  kemKey,
   onRetry,
-  activeLabel = 'Encrypted submission active',
-  connectingDetail = 'Preparing encrypted submission…',
+  kemKey,
+  readyLabel,
+  loadingLabel,
+  showSecurityDetails = false,
   detailsId,
 }: PqcKeyStatusBannerProps) {
   const [securityDetailsOpen, setSecurityDetailsOpen] = useState(false);
   const generatedDetailsId = useId();
-  const detailsPanelId = detailsId ?? generatedDetailsId;
+  const resolvedDetailsId = detailsId ?? generatedDetailsId;
 
   if (!webCryptoAvailable) {
     return <SecureContextBanner ariaLabel={ariaLabel} />;
   }
 
-  if (isOffline) {
+  if (isError) {
     return (
       <section
         aria-label={ariaLabel}
@@ -152,8 +155,8 @@ export function PqcKeyStatusBanner({
           <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-700" aria-hidden="true" />
           <div className="min-w-0">
             <div className="font-semibold leading-snug text-rose-900">Server unreachable</div>
-            <div className="mt-0.5 text-[11px] leading-tight text-rose-700">
-              {offlineKeyErrorDetail(offlineError)}
+            <div className="mt-0.5 text-[11px] leading-tight text-rose-700 wrap-break-word">
+              {offlineKeyErrorDetail(error)}
             </div>
           </div>
         </div>
@@ -179,25 +182,27 @@ export function PqcKeyStatusBanner({
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0">
             <KeyRound className="h-4 w-4 shrink-0" aria-hidden="true" />
-            <div className="font-semibold">{activeLabel}</div>
+            <div className="font-semibold">{readyLabel}</div>
           </div>
-          <button
-            type="button"
-            aria-expanded={securityDetailsOpen}
-            aria-controls={securityDetailsOpen ? detailsPanelId : undefined}
-            onClick={() => setSecurityDetailsOpen((prev) => !prev)}
-            className="inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium text-emerald-900 hover:bg-emerald-100"
-          >
-            <ChevronRight
-              className={`h-3 w-3 transition-transform ${securityDetailsOpen ? 'rotate-90' : ''}`}
-              aria-hidden="true"
-            />
-            Security details
-          </button>
+          {showSecurityDetails && (
+            <button
+              type="button"
+              aria-expanded={securityDetailsOpen}
+              aria-controls={securityDetailsOpen ? resolvedDetailsId : undefined}
+              onClick={() => setSecurityDetailsOpen((prev) => !prev)}
+              className="focus-ring-visible inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium text-emerald-900 hover:bg-emerald-100"
+            >
+              <ChevronRight
+                className={`h-3 w-3 transition-transform ${securityDetailsOpen ? 'rotate-90' : ''}`}
+                aria-hidden="true"
+              />
+              Security details
+            </button>
+          )}
         </div>
-        {securityDetailsOpen && (
+        {showSecurityDetails && securityDetailsOpen && (
           <div
-            id={detailsPanelId}
+            id={resolvedDetailsId}
             className="rounded-lg border border-emerald-200/80 bg-white/75 px-2.5 py-1.5 text-[11px] text-emerald-950 space-y-0.5"
           >
             <div className="font-medium">
@@ -218,10 +223,10 @@ export function PqcKeyStatusBanner({
       className="flex items-center gap-2.5 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-700"
     >
       <div role="status" className="flex items-center gap-2.5 min-w-0">
-        <Loader2 className="h-4 w-4 shrink-0 animate-spin text-slate-500" aria-hidden="true" />
+        <Loader2 className="h-4 w-4 shrink-0 animate-spin text-slate-600" aria-hidden="true" />
         <div className="min-w-0">
           <div className="font-semibold text-slate-800">Connecting to unbak-server…</div>
-          <div className="truncate text-[11px] text-slate-500">{connectingDetail}</div>
+          <div className="truncate text-[11px] text-slate-600">{loadingLabel}</div>
         </div>
       </div>
     </section>

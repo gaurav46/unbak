@@ -87,7 +87,7 @@ function AuthenticatedApp({ initialScreen }: { initialScreen?: ScreenId }) {
     () => resolveInitialRoute(defaultScreen).screen,
   );
   const [publicRoute, setPublicRoute] = useState<PublicAuthRoute>(() =>
-    user ? null : parsePublicAuthRoute(window.location.pathname),
+    parsePublicAuthRoute(window.location.pathname),
   );
 
   useEffect(() => {
@@ -103,6 +103,10 @@ function AuthenticatedApp({ initialScreen }: { initialScreen?: ScreenId }) {
     setPublicRoute(null);
   };
 
+  const handleInviteActivated = () => {
+    setPublicRoute(null);
+  };
+
   const nextUserId = user?.id ?? null;
   const [trackedUserId, setTrackedUserId] = useState<string | null>(nextUserId);
   const [hasSignedOutOrSwitched, setHasSignedOutOrSwitched] = useState<boolean>(false);
@@ -113,9 +117,6 @@ function AuthenticatedApp({ initialScreen }: { initialScreen?: ScreenId }) {
   if (trackedUserId !== nextUserId) {
     const leavingSignedInSession = trackedUserId !== null;
     setTrackedUserId(nextUserId);
-    if (publicRoute !== null) {
-      setPublicRoute(null);
-    }
     if (leavingSignedInSession && nextUserId === null && sessionEndKind === 'involuntary') {
       setHasSignedOutOrSwitched(false);
       setExpiredSession({ userId: trackedUserId, screen: activeScreen });
@@ -184,7 +185,11 @@ function AuthenticatedApp({ initialScreen }: { initialScreen?: ScreenId }) {
   if (!user) {
     if (publicRoute?.kind === 'invite') {
       return (
-        <InviteActivationScreen token={publicRoute.token} onBackToSignIn={handleBackToSignIn} />
+        <InviteActivationScreen
+          token={publicRoute.token}
+          onBackToSignIn={handleBackToSignIn}
+          onActivated={handleInviteActivated}
+        />
       );
     }
     if (publicRoute?.kind === 'password-reset') {

@@ -24,9 +24,14 @@ import { useDocumentTitle } from '../lib/useDocumentTitle';
 export interface InviteActivationScreenProps {
   token: string;
   onBackToSignIn: () => void;
+  onActivated?: () => void;
 }
 
-export function InviteActivationScreen({ token, onBackToSignIn }: InviteActivationScreenProps) {
+export function InviteActivationScreen({
+  token,
+  onBackToSignIn,
+  onActivated,
+}: InviteActivationScreenProps) {
   useDocumentTitle('Activate account');
   const { activateSession } = useSession();
   const inviteQuery = useValidateInvitation(token);
@@ -83,6 +88,7 @@ export function InviteActivationScreen({ token, onBackToSignIn }: InviteActivati
         body: { pqc_encrypted_password: pqcEncryptedPassword },
       });
       window.history.replaceState(null, '', '/');
+      onActivated?.();
       activateSession(loginResponse);
     } catch (err) {
       setSubmitError(errorMessage(err, 'Unable to activate account.'));
@@ -116,11 +122,14 @@ export function InviteActivationScreen({ token, onBackToSignIn }: InviteActivati
         <PqcKeyStatusBanner
           ariaLabel="Activation security status"
           webCryptoAvailable={pqcStatus.webCryptoAvailable}
-          isOffline={pqcStatus.isOffline}
+          isError={pqcStatus.isOffline}
+          error={pqcStatus.offlineError}
           isRetrying={pqcStatus.isRetrying}
-          offlineError={pqcStatus.offlineError}
-          kemKey={pqcStatus.kemKey}
           onRetry={() => void pqcStatus.handleRetry()}
+          kemKey={pqcStatus.kemKey}
+          readyLabel="Password encrypted with ML-KEM-768 before leaving your browser."
+          loadingLabel="Preparing encrypted account activation…"
+          showSecurityDetails
           detailsId="invite-security-details"
         />
 

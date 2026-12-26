@@ -158,13 +158,14 @@ export function LoginScreen({ preservedScreen = null }: LoginScreenProps) {
         <PqcKeyStatusBanner
           ariaLabel="Sign-in security status"
           webCryptoAvailable={pqcStatus.webCryptoAvailable}
-          isOffline={pqcStatus.isOffline}
+          isError={pqcStatus.isOffline}
+          error={pqcStatus.offlineError}
           isRetrying={pqcStatus.isRetrying}
-          offlineError={pqcStatus.offlineError}
-          kemKey={pqcStatus.kemKey}
           onRetry={() => void pqcStatus.handleRetry()}
-          activeLabel="Encrypted sign-in active"
-          connectingDetail="Preparing encrypted sign-in…"
+          kemKey={pqcStatus.kemKey}
+          readyLabel="Encrypted sign-in active"
+          loadingLabel="Preparing encrypted sign-in…"
+          showSecurityDetails
           detailsId="login-security-details"
         />
 
@@ -207,7 +208,7 @@ export function LoginScreen({ preservedScreen = null }: LoginScreenProps) {
             </div>
 
             {resetStatusQuery.isLoading ? (
-              <div className="flex items-center gap-2 text-xs text-slate-600 py-2">
+              <div role="status" className="flex items-center gap-2 text-xs text-slate-600 py-2">
                 <Loader2 className="h-4 w-4 animate-spin text-indigo-600" aria-hidden="true" />
                 <span>Checking workspace email configuration…</span>
               </div>

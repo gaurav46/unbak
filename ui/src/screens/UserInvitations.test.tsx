@@ -304,8 +304,11 @@ describe('Email invitations, activation, and password reset flows', () => {
     await user.click(within(statusRegion).getByRole('button', { name: /^retry$/i }));
 
     await waitFor(() => {
-      expect(statusRegion).toHaveTextContent(/encrypted submission active/i);
+      expect(statusRegion).toHaveTextContent(
+        /password encrypted with ML-KEM-768 before leaving your browser/i,
+      );
     });
+    expect(within(statusRegion).getByRole('button', { name: /security details/i })).toBeEnabled();
     expect(screen.getByLabelText(/^new password$/i)).toHaveValue('ElenaStrongPass!2026');
     expect(screen.getByLabelText(/confirm password/i)).toHaveValue('ElenaStrongPass!2026');
     expect(screen.getByRole('button', { name: /activate account/i })).toBeEnabled();
@@ -336,7 +339,9 @@ describe('Email invitations, activation, and password reset flows', () => {
     focusManager.setFocused(true);
 
     await waitFor(() => {
-      expect(statusRegion).toHaveTextContent(/encrypted submission active/i);
+      expect(statusRegion).toHaveTextContent(
+        /password encrypted with ML-KEM-768 before leaving your browser/i,
+      );
     });
     expect(await screen.findByRole('button', { name: /activate account/i })).toBeEnabled();
   });
@@ -387,8 +392,11 @@ describe('Email invitations, activation, and password reset flows', () => {
     await user.click(within(statusRegion).getByRole('button', { name: /^retry$/i }));
 
     await waitFor(() => {
-      expect(statusRegion).toHaveTextContent(/encrypted submission active/i);
+      expect(statusRegion).toHaveTextContent(
+        /new password encrypted with ML-KEM-768 before transmission/i,
+      );
     });
+    expect(within(statusRegion).getByRole('button', { name: /security details/i })).toBeEnabled();
     expect(screen.getByLabelText(/^new password$/i)).toHaveValue('CaseyResetPass!2026');
     expect(screen.getByLabelText(/^confirm password$/i)).toHaveValue('CaseyResetPass!2026');
     expect(screen.getByRole('button', { name: /update password/i })).toBeEnabled();
@@ -419,7 +427,9 @@ describe('Email invitations, activation, and password reset flows', () => {
     focusManager.setFocused(true);
 
     await waitFor(() => {
-      expect(statusRegion).toHaveTextContent(/encrypted submission active/i);
+      expect(statusRegion).toHaveTextContent(
+        /new password encrypted with ML-KEM-768 before transmission/i,
+      );
     });
     expect(await screen.findByRole('button', { name: /update password/i })).toBeEnabled();
   });
