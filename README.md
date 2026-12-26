@@ -8,7 +8,7 @@
 
 ## Why unbak?
 
-- **Direct clean-room `.bak` decoding (no SQL Server required):** Decodes MTF 1.0 & `MSSQLBAK` v2 containers, `[MS-XCA]` XPRESS, SQL Server 2025 ZSTD (`ruzstd`), Differential DCM overlays, AES-256 / TDE decryption, `ROW` & `PAGE` compression, row-overflow/LOB chains, and Columnstore segments directly into Apache Arrow batches at **313 MB/s E2E per core** (**2,540 / 2,540 cells byte-exact** vs SQL Server 2022 restore oracles).
+- **Direct clean-room `.bak` decoding (no SQL Server required):** Decodes MTF 1.0 & `MSSQLBAK` v2 containers, `[MS-XCA]` XPRESS, SQL Server 2025 ZSTD (`ruzstd`), AES-256 / TDE decryption, `ROW` & `PAGE` compression, row-overflow/LOB chains, and Columnstore segments directly into Apache Arrow batches at **313 MB/s E2E per core** (**2,540 / 2,540 cells byte-exact** vs SQL Server 2022 restore oracles).
 - **Selective I/O:** Reads only the pages and compressed chunks needed for selected tables (`IAM`/`PFS` + seek index — measured **1.7% of compressed chunks** on factory backups, vs ≤ 10% target) with mandatory projection pushdown so unselected columns and LOBs are never decoded.
 - **Flat, bounded memory:** Every worker enforces a single FIFO-fair `ByteBudget` (`--memory-limit-bytes`) across decompression, decryption, record decoding, Arrow builders, and sink writes, scaling horizontally across stateless workers to sustain **10 TB in ≤ 2 hours** ([ADR 0010](docs/adr/0010-distributed-runs.md)).
 - **Deny-by-default governance, granular RBAC & NIST Post-Quantum Cryptography:** Built-in HIPAA-18 and Secrets classifiers (plus custom rule packs), masked steward review, **four-eyes policy approval**, lower-environment guards on `phi.direct` / `free_text_possible_phi` / `secret` (forbidding `keep`, `cast`, `generalize`, `categorical`, `noise`, `keep_last > 4` on PHI, and `redact` on `secret`), **18 granular permissions** with custom roles & `deny`-wins per-user overrides, **end-to-end NIST FIPS 203 (`ML-KEM-768`) + FIPS 204 (`ML-DSA-65`)** credential transport, signed bearer tokens, browser-verifiable audit logs, and v1/v2 hybrid envelope-encrypted keys ([ADR 0012](docs/adr/0012-rbac-permissions-and-pqc.md)), deterministic HMAC/FPE tokenization preserving cross-table FK joins, per-entity date shifting, realistic fakes (with linked `link_group` personas), path-targeted JSON/XML semi-structured masking, Safe Harbor ZIP3 generalization, FK-graph subsetting with policy-scoped `virtual_foreign_keys`, and immutable per-run compliance reports with column lineage.
@@ -28,7 +28,7 @@ https://github.com/user-attachments/assets/b380ece3-28f2-493b-baa6-6d3d5c76b6f5
 | Timestamp | Screen / Workflow | What's Shown |
 |---|---|---|
 | `0:00` | **Intro** | Direct `.bak` & PostgreSQL extraction without SQL Server |
-| `0:11` | **Connections & Snapshots** | Registered `mssql-bak` / `postgres` sources, ClickHouse / Iceberg sinks, and full + differential `.bak` snapshots |
+| `0:11` | **Connections & Snapshots** | Registered `mssql-bak` / `postgres` sources, ClickHouse / Iceberg sinks, and full + differential `.bak` snapshots *(current `source-mssql-bak` decoder supports full backups only)* |
 | `0:18` | **Catalog Explorer** | Virtualized 1,040-column grid (`WideClinicalRegistry`) with live column filtering & unsupported type flags |
 | `0:27` | **Classification Queue** | HIPAA-18 & Secrets detector scores, server-masked samples (`***-**-4821`), steward accept |
 | `0:35` | **Policy Editor** | Deny-by-default table/column allow-list, `patient`/`member` entity bindings, `tokenize`/`date_shift`/`null` transforms, row rules *(current UI also supports `json_mask`/`xml_mask`, `fake` `link_group`, and `virtual_foreign_keys`)* |
@@ -88,7 +88,7 @@ The console uses a Material 3 theme seeded from teal. It opens in light mode; th
 |---|---|
 | [crates/unbak-types](crates/unbak-types/README.md) | 19 canonical `LogicalType`s, Arrow schema mapping, `TypeMapper` trait & `MssqlTypeMapper` |
 | [crates/unbak-core](crates/unbak-core/README.md) | Frozen v0 traits (`Source`, `Sink`, `Transform`, `TypeMapper`, `KeyProvider`), FIFO `ByteBudget`, `SecretBytes`, `Projection`, `PartitionId`, `ConnectorRegistry` |
-| [crates/source-mssql-bak](crates/source-mssql-bak/README.md) | Clean-room SQL Server `.bak` decoder (MTF/MSSQLBAK v2, XPRESS, ZSTD, Differential DCM, AES-256/TDE, `ROW`/`PAGE` compression, LOBs, Selective `IAM`/`PFS`, Columnstore, fuzzy LSN) |
+| [crates/source-mssql-bak](crates/source-mssql-bak/README.md) | Clean-room SQL Server `.bak` decoder (MTF/MSSQLBAK v2, XPRESS, ZSTD, AES-256/TDE, `ROW`/`PAGE` compression, LOBs, Selective `IAM`/`PFS`, Columnstore, fuzzy LSN) |
 | [crates/source-postgres](crates/source-postgres/README.md) | PostgreSQL `COPY ... FORMAT binary` (`PGCOPY`) source, type mapper, SQL-injection-safe pushdown, key-range partitions (proves Goal G5 with zero core edits) |
 | [crates/sink-clickhouse](crates/sink-clickhouse/README.md) | Pure-Rust ClickHouse `FORMAT Native` encoder, RAW & LAKE DDL, least-privilege insert vs commit credentials, dedup tokens, atomic `EXCHANGE TABLES` |
 | [crates/sink-iceberg](crates/sink-iceberg/README.md) | Apache Iceberg v2 sink with streaming Parquet 2.0 + ZSTD writes to local `warehouse_root`, run-scoped immutable snapshots, `InMemorySqlCatalog` + canonical Postgres CAS SQL queries, and DuckDB `iceberg_scan` views |
