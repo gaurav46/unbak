@@ -3,6 +3,7 @@
 
 use std::borrow::Borrow;
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::fmt::{self, Write as _};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -151,27 +152,30 @@ impl FpeSkeletonCache {
         fpe_prefix: &FramedHmacPrefix,
         skeleton: &str,
     ) -> Option<&CachedFpeSkeleton> {
-        if self.total_entries >= MAX_FPE_SKELETON_CACHE_ENTRIES {
-            return None;
-        }
         let prefix_ptr = std::ptr::from_ref(fpe_prefix).addr();
-        let key = ZeroizingSkeletonKey(Zeroizing::new(skeleton.to_owned()));
-        let cached = CachedFpeSkeleton::new(fpe_prefix, skeleton);
         if let Some(bucket_idx) = self
             .buckets
             .iter()
             .position(|bucket| bucket.prefix_ptr == prefix_ptr)
         {
-            self.total_entries += 1;
-            return Some(
-                self.buckets[bucket_idx]
-                    .entries
-                    .entry(key)
-                    .or_insert(cached),
-            );
+            if self.total_entries >= MAX_FPE_SKELETON_CACHE_ENTRIES {
+                return self.buckets[bucket_idx].entries.get(skeleton);
+            }
+            let key = ZeroizingSkeletonKey(Zeroizing::new(skeleton.to_owned()));
+            return Some(match self.buckets[bucket_idx].entries.entry(key) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    self.total_entries += 1;
+                    entry.insert(CachedFpeSkeleton::new(fpe_prefix, skeleton))
+                }
+            });
         }
+        if self.total_entries >= MAX_FPE_SKELETON_CACHE_ENTRIES {
+            return None;
+        }
+        let key = ZeroizingSkeletonKey(Zeroizing::new(skeleton.to_owned()));
         let mut entries = HashMap::new();
-        entries.insert(key, cached);
+        entries.insert(key, CachedFpeSkeleton::new(fpe_prefix, skeleton));
         self.total_entries += 1;
         self.buckets.push(PrefixSkeletonBucket {
             prefix_ptr,
@@ -945,6 +949,30 @@ mod tests {
             }
         }
         assert_eq!(scratch.skeleton_cache.len(), MAX_FPE_SKELETON_CACHE_ENTRIES);
+    }
+
+    #[test]
+    fn fpe_skeleton_cache_duplicate_insert_does_not_overcount() {
+        let key = derived_test_key(0x5D);
+        let plan = CompiledTokenizePlan::compile(&EntityType::Patient, &key, true);
+        let fpe_prefix = plan.fpe_prefix.as_ref().unwrap();
+        let mut cache = FpeSkeletonCache::default();
+
+        assert!(cache.insert(fpe_prefix, "DDD-DD-DDDD").is_some());
+        assert_eq!(cache.len(), 1);
+        assert!(cache.insert(fpe_prefix, "DDD-DD-DDDD").is_some());
+        assert_eq!(cache.len(), 1);
+
+        // Fill up to the cap with distinct skeletons, then verify duplicate insert of an existing
+        // skeleton still returns Some without exceeding the cap, while a new skeleton returns None.
+        for idx in 1..MAX_FPE_SKELETON_CACHE_ENTRIES {
+            let skel = format!("U-{}", "D".repeat(idx));
+            assert!(cache.insert(fpe_prefix, &skel).is_some());
+        }
+        assert_eq!(cache.len(), MAX_FPE_SKELETON_CACHE_ENTRIES);
+        assert!(cache.insert(fpe_prefix, "DDD-DD-DDDD").is_some());
+        assert!(cache.insert(fpe_prefix, "NEW-SKELETON").is_none());
+        assert_eq!(cache.len(), MAX_FPE_SKELETON_CACHE_ENTRIES);
     }
 
     #[test]
