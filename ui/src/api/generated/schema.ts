@@ -977,7 +977,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** List configured pipelines with optional name substring, schedule status, and tag filters */
+        /** List configured pipelines with optional name substring, schedule status, tag, health status, source connection, and destination sink filters */
         get: operations["listPipelines"];
         put?: never;
         /** Create a pipeline referencing an approved policy version (pipelines:manage) */
@@ -999,6 +999,23 @@ export interface paths {
         put?: never;
         /** Bulk pause or resume schedules across multiple pipelines with per-pipeline results (pipelines:manage) */
         post: operations["bulkUpdatePipelineSchedule"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/pipelines/health-summary": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Return aggregate workspace pipeline health status counts and chronological 8-run sparklines for matching pipelines (catalog:read) */
+        get: operations["getWorkspacePipelineHealthSummary"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1897,6 +1914,57 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/transform-presets/export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Export custom workspace transform presets as portable JSON without raw key material (catalog:read) */
+        get: operations["exportTransformPresets"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/transform-presets/import": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Validate and import custom transform presets from JSON with conflict handling (policies:author) */
+        post: operations["importTransformPresets"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/transform-presets/usage": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Compute baseline and override occurrence counts per preset across active policies (catalog:read) */
+        get: operations["listTransformPresetUsage"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/transform-presets/{id}": {
         parameters: {
             query?: never;
@@ -1913,6 +1981,23 @@ export interface paths {
         head?: never;
         /** Validate and update a custom workspace transform preset (policies:author) */
         patch: operations["updateTransformPreset"];
+        trace?: never;
+    };
+    "/api/transform-presets/{id}/propagate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Propagate a transform preset into draft versions for selected policies without mutating approved versions (policies:author) */
+        post: operations["propagateTransformPreset"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/api/users": {
@@ -3034,6 +3119,13 @@ export interface components {
         };
         /** @enum {string} */
         EventSeverity: "info" | "success" | "warning";
+        ExportedTransformPreset: {
+            action: components["schemas"]["ColumnAction"];
+            description?: string;
+            key_name?: string | null;
+            name: string;
+            transform_params?: components["schemas"]["TransformParams"] | null;
+        };
         FailDiscoveryJobRequest: {
             error_detail: string;
             worker_id: string;
@@ -3094,6 +3186,30 @@ export interface components {
             overrides?: components["schemas"]["ImportPipelineOverrides"] | null;
             /** Format: uuid */
             target_pipeline_id?: string | null;
+        };
+        ImportTransformPresetItemResult: {
+            error?: string | null;
+            final_name?: string | null;
+            index: number;
+            original_name: string;
+            /** Format: uuid */
+            preset_id?: string | null;
+            status: components["schemas"]["ImportTransformPresetStatus"];
+        };
+        /** @enum {string} */
+        ImportTransformPresetStatus: "created" | "renamed" | "skipped" | "error";
+        ImportTransformPresetsRequest: {
+            on_conflict?: components["schemas"]["PresetImportConflictMode"];
+            presets: components["schemas"]["ExportedTransformPreset"][];
+            schema_version: number;
+        };
+        ImportTransformPresetsResponse: {
+            created_count: number;
+            error_count: number;
+            imported: components["schemas"]["TransformPresetRecord"][];
+            renamed_count: number;
+            results: components["schemas"]["ImportTransformPresetItemResult"][];
+            skipped_count: number;
         };
         /** @enum {string} */
         InvitationDeliveryStatus: "email_sent" | "manual_link" | "email_failed";
@@ -3421,6 +3537,35 @@ export interface components {
             id: string;
             name: string;
         };
+        PipelineHealthCounts: {
+            failing: number;
+            healthy: number;
+            never_run: number;
+            paused: number;
+            running: number;
+            total: number;
+        };
+        PipelineHealthItem: {
+            consecutive_failures: number;
+            health_status: components["schemas"]["PipelineHealthStatus"];
+            /** Format: date-time */
+            latest_run_at: string | null;
+            latest_run_status: components["schemas"]["RunStatus"] | null;
+            /** Format: uuid */
+            pipeline_id: string;
+            recent_runs: components["schemas"]["PipelineHealthRunOutcome"][];
+        };
+        PipelineHealthRunOutcome: {
+            /** Format: date-time */
+            finished_at: string | null;
+            /** Format: uuid */
+            run_id: string;
+            /** Format: date-time */
+            started_at: string;
+            status: components["schemas"]["RunStatus"];
+        };
+        /** @enum {string} */
+        PipelineHealthStatus: "failing" | "running" | "healthy" | "paused" | "never_run";
         /** @enum {string} */
         PipelineImportMode: "create" | "update";
         PipelineScheduleEntry: {
@@ -3811,6 +3956,8 @@ export interface components {
             retired_signing_keys: components["schemas"]["PqcKeySummary"][];
             token_signing: components["schemas"]["PqcKeySummary"];
         };
+        /** @enum {string} */
+        PresetImportConflictMode: "skip" | "rename";
         PreviewRow: {
             cells: {
                 [key: string]: components["schemas"]["PreviewRowCell"];
@@ -3895,6 +4042,32 @@ export interface components {
         };
         /** @enum {string} */
         ProbeStepStatus: "pass" | "warning" | "skipped" | "fatal";
+        /** @enum {string} */
+        PropagatePolicyDraftOutcome: "created_draft" | "updated_draft" | "skipped";
+        PropagatePolicyDraftResult: {
+            outcome: components["schemas"]["PropagatePolicyDraftOutcome"];
+            /** Format: uuid */
+            policy_id: string;
+            policy_name: string;
+            updated_columns: number;
+            version?: number | null;
+            /** Format: uuid */
+            version_id?: string | null;
+        };
+        PropagateTransformPresetRequest: {
+            include_overrides?: boolean;
+            policy_ids: string[];
+        };
+        PropagateTransformPresetResponse: {
+            drafts_created: number;
+            drafts_updated: number;
+            include_overrides: boolean;
+            policies: components["schemas"]["PropagatePolicyDraftResult"][];
+            /** Format: uuid */
+            preset_id: string;
+            preset_name: string;
+            total_columns_updated: number;
+        };
         PushPartitionLogItem: {
             level: components["schemas"]["RunLogLevel"];
             message: string;
@@ -4517,6 +4690,28 @@ export interface components {
             value?: string | null;
             values?: components["schemas"]["CustomCategoryValue"][] | null;
         };
+        TransformPresetExportBundle: {
+            /** Format: date-time */
+            exported_at: string;
+            presets: components["schemas"]["ExportedTransformPreset"][];
+            schema_version: number;
+        };
+        TransformPresetOccurrence: {
+            action: components["schemas"]["ColumnAction"];
+            column: string;
+            is_override: boolean;
+            is_row_override: boolean;
+            key_name?: string | null;
+            /** Format: uuid */
+            policy_id: string;
+            policy_name: string;
+            policy_version: number;
+            policy_version_state: components["schemas"]["PolicyVersionState"];
+            row_rule_when?: string | null;
+            schema: string;
+            table: string;
+            transform_params?: components["schemas"]["TransformParams"] | null;
+        };
         TransformPresetRecord: {
             action: components["schemas"]["ColumnAction"];
             built_in: boolean;
@@ -4534,6 +4729,14 @@ export interface components {
             updated_at: string;
             /** Format: uuid */
             updated_by?: string | null;
+        };
+        TransformPresetUsage: {
+            affected_policy_count: number;
+            baseline_count: number;
+            occurrences: components["schemas"]["TransformPresetOccurrence"][];
+            override_count: number;
+            /** Format: uuid */
+            preset_id: string;
         };
         UnmaskSampleRequest: {
             reason: string;
@@ -4773,6 +4976,10 @@ export interface components {
             status: components["schemas"]["WorkerHealthStatus"];
             uptime_secs: number;
             worker_id: string;
+        };
+        WorkspacePipelineHealthSummaryResponse: {
+            counts: components["schemas"]["PipelineHealthCounts"];
+            pipelines: components["schemas"]["PipelineHealthItem"][];
         };
         WorkspaceSmtpSettings: {
             configured: boolean;
@@ -10172,6 +10379,12 @@ export interface operations {
                 schedule_status?: components["schemas"]["PipelineScheduleStatus"];
                 /** @description Optional comma-separated workspace tag UUIDs (returns pipelines assigned all listed tags) */
                 tag_ids?: string;
+                /** @description Optional sync health status filter (failing, running, healthy, paused, or never_run) */
+                health_status?: components["schemas"]["PipelineHealthStatus"];
+                /** @description Optional source connection UUID filter */
+                connection_id?: string;
+                /** @description Optional destination sink UUID filter */
+                sink_id?: string;
             };
             header?: never;
             path?: never;
@@ -10347,6 +10560,91 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["BulkPipelineScheduleResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    getWorkspacePipelineHealthSummary: {
+        parameters: {
+            query?: {
+                /** @description Optional case-insensitive substring match on pipeline name */
+                q?: string;
+                /** @description Optional schedule status filter (active, paused, or manual) */
+                schedule_status?: components["schemas"]["PipelineScheduleStatus"];
+                /** @description Optional comma-separated workspace tag UUIDs (returns pipelines assigned all listed tags) */
+                tag_ids?: string;
+                /** @description Optional sync health status filter (failing, running, healthy, paused, or never_run) */
+                health_status?: components["schemas"]["PipelineHealthStatus"];
+                /** @description Optional source connection UUID filter */
+                connection_id?: string;
+                /** @description Optional destination sink UUID filter */
+                sink_id?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkspacePipelineHealthSummaryResponse"];
                 };
             };
             /** @description Unauthorized */
@@ -15166,6 +15464,229 @@ export interface operations {
             };
         };
     };
+    exportTransformPresets: {
+        parameters: {
+            query?: {
+                /** @description Optional comma-separated custom preset UUIDs to export */
+                ids?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TransformPresetExportBundle"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    importTransformPresets: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ImportTransformPresetsRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ImportTransformPresetsResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    listTransformPresetUsage: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TransformPresetUsage"][];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
     deleteTransformPreset: {
         parameters: {
             query?: never;
@@ -15264,6 +15785,85 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["TransformPresetRecord"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    propagateTransformPreset: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource UUID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PropagateTransformPresetRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PropagateTransformPresetResponse"];
                 };
             };
             /** @description Unauthorized */

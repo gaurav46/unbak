@@ -24,6 +24,7 @@ use crate::models::{
     SensitivityRecommendationGroup, SimilarColumnGroup, SimilarColumnMember, SuggestionStatus,
     TableMode, TablePrivacySummary, TransformParams, TransformPresetRecord,
 };
+use crate::store::is_lower_env_action_forbidden;
 
 /// Default minimum pairwise similarity score in `[0.0, 1.0]` required to link two columns from
 /// different tables into a [`SimilarColumnGroup`].
@@ -1958,6 +1959,8 @@ mod tests {
             catalog_tables: &catalog_tables,
             approved_labels: &approved_labels,
             suggestions: &suggestions,
+            custom_rule_packs: &[],
+            transform_presets: &[],
         });
 
         assert_eq!(summary.total_columns, 5);
@@ -2155,6 +2158,8 @@ mod tests {
             catalog_tables: &catalog_tables,
             approved_labels: &approved_labels,
             suggestions: &suggestions,
+            custom_rule_packs: &[],
+            transform_presets: &[],
         });
 
         assert_eq!(summary.total_columns, 5);
@@ -2315,6 +2320,8 @@ mod tests {
             catalog_tables: &catalog_tables,
             approved_labels: &BTreeMap::new(),
             suggestions: &[],
+            custom_rule_packs: &[],
+            transform_presets: &[],
         });
 
         let by_key: BTreeMap<(&str, &str), Option<&str>> = summary
@@ -2596,6 +2603,8 @@ mod tests {
             catalog_tables: &catalog_tables,
             approved_labels: &BTreeMap::new(),
             suggestions: &suggestions,
+            custom_rule_packs: &[],
+            transform_presets: &[],
         });
 
         assert_eq!(summary.similar_column_groups.len(), 2);
@@ -2656,6 +2665,8 @@ mod tests {
             catalog_tables: &catalog_tables,
             approved_labels: &BTreeMap::new(),
             suggestions: &suggestions,
+            custom_rule_packs: &[],
+            transform_presets: &[],
         });
         assert_eq!(
             summary.similar_column_groups,
@@ -3231,6 +3242,8 @@ mod tests {
             catalog_tables: &catalog_tables,
             approved_labels: &BTreeMap::new(),
             suggestions: &[],
+            custom_rule_packs: &[],
+            transform_presets: &[],
         });
 
         assert_eq!(summary.total_columns, 6);
@@ -3283,6 +3296,8 @@ mod tests {
             catalog_tables: &catalog_tables,
             approved_labels: &BTreeMap::new(),
             suggestions: &[],
+            custom_rule_packs: &[],
+            transform_presets: &[],
         });
         assert_eq!(deid_summary.at_risk_columns, 2);
         assert_eq!(deid_summary.protected_columns, 2);
@@ -3390,6 +3405,8 @@ mod tests {
             catalog_tables: &catalog_tables,
             approved_labels: &BTreeMap::new(),
             suggestions: &[],
+            custom_rule_packs: &[],
+            transform_presets: &[],
         });
 
         assert_eq!(lower_summary.at_risk_columns, 3);
@@ -3429,6 +3446,8 @@ mod tests {
             catalog_tables: &catalog_tables,
             approved_labels: &BTreeMap::new(),
             suggestions: &[],
+            custom_rule_packs: &[],
+            transform_presets: &[],
         });
         assert_eq!(prod_summary.at_risk_columns, 0);
         assert_eq!(prod_summary.protected_columns, 3);

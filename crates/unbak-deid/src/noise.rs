@@ -860,8 +860,11 @@ mod tests {
                 true,
                 &EntityType::Patient,
                 None,
-                None, None, &mut scratch,
-            ).expect("unkeyed noise succeeds");
+                None,
+                None,
+                &mut scratch,
+            )
+            .expect("unkeyed noise succeeds");
             assert_eq!(out.len(), n);
             assert!(scratch.stream.is_seeded());
             assert_eq!(scratch.stream.counter(), 4);
@@ -905,6 +908,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "test covers empty, null, keyed, and non-finite lazy-seeding paths"
+    )]
     fn noise_scratch_is_lazily_seeded_on_empty_null_keyed_and_non_finite_inputs() {
         let key = random_test_key();
         let scale = FiniteF64::new(1.0).expect("finite");
@@ -923,8 +930,11 @@ mod tests {
             true,
             &EntityType::Patient,
             None,
-            None, None, &mut scratch,
-        ).expect("empty batch");
+            None,
+            None,
+            &mut scratch,
+        )
+        .expect("empty batch");
         assert!(!scratch.stream.is_seeded());
 
         // All-null batch with preserve_nulls = true
@@ -939,8 +949,11 @@ mod tests {
             true,
             &EntityType::Patient,
             None,
-            None, None, &mut scratch,
-        ).expect("all-null batch");
+            None,
+            None,
+            &mut scratch,
+        )
+        .expect("all-null batch");
         assert!(!scratch.stream.is_seeded());
 
         // Non-finite floats (Float32 and Float64)
@@ -959,8 +972,11 @@ mod tests {
             true,
             &EntityType::Patient,
             None,
-            None, None, &mut scratch,
-        ).expect("non-finite f64");
+            None,
+            None,
+            &mut scratch,
+        )
+        .expect("non-finite f64");
         assert!(!scratch.stream.is_seeded());
 
         let nf32: ArrayRef = Arc::new(Float32Array::from(vec![
@@ -978,8 +994,11 @@ mod tests {
             true,
             &EntityType::Patient,
             None,
-            None, None, &mut scratch,
-        ).expect("non-finite f32");
+            None,
+            None,
+            &mut scratch,
+        )
+        .expect("non-finite f32");
         assert!(!scratch.stream.is_seeded());
 
         // Keyed batch
@@ -994,8 +1013,11 @@ mod tests {
             true,
             &EntityType::Patient,
             Some(&key),
-            None, None, &mut scratch,
-        ).expect("keyed batch");
+            None,
+            None,
+            &mut scratch,
+        )
+        .expect("keyed batch");
         assert!(!scratch.stream.is_seeded());
 
         // Non-finite scalar

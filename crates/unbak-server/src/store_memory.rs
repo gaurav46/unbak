@@ -73,12 +73,55 @@ use crate::models::{
     DeleteRoleResponse, DeleteSampleDatasetResponse, DeleteSecretResponse, DeleteSinkResponse,
     DeleteTransformPresetResponse, DeleteUserResponse, DiscoveryJob, DiscoveryJobStatus,
     DiscoveryJobTrigger, DocEntry, DocObjectKind, DriftPolicy, DriftPreviewRow, DryRunResponse,
-    EntityType, ExportedTransformPreset, FailDiscoveryJobRequest, FailPartitionOutcome, FailPartitionRequest, FailProbeJobRequest, GovernanceReadiness, HeartbeatDiscoveryJobRequest, HeartbeatRequest, ImportPipelineRequest, ImportTransformPresetItemResult, ImportTransformPresetStatus, ImportTransformPresetsRequest, ImportTransformPresetsResponse, InvitationDeliveryStatus, InvitationStatus, LeaseDiscoveryJobRequest, LeasePartitionRequest, LeaseProbeJobRequest, LeaseWorkRequest, LeasedDiscoveryJob, LeasedProbeJob, LeasedWork, LineageEdge, LoginResponse, LogoutOtherSessionsResponse, LogoutResponse, MAX_INVITATION_EXPIRY_HOURS, MAX_PARTITION_ATTEMPT_HISTORY, MAX_PIPELINE_SCHEDULES, MAX_PIPELINE_TAG_NAME_LEN, MAX_POST_JOB_SCRIPTS_PER_PIPELINE, MAX_POST_JOB_SCRIPT_SQL_BYTES, MAX_POST_JOB_SCRIPT_TIMEOUT_SECS, MAX_PRE_RUN_FRESHNESS_LIMIT_SECS, MAX_RETRY_BACKOFF_MULTIPLIER, MAX_RETRY_INITIAL_DELAY_SECS, MAX_RETRY_MAX_ATTEMPTS, MAX_RETRY_MAX_DELAY_SECS, MAX_SCHEDULE_LABEL_LEN, MAX_TAGS_PER_PIPELINE, MIN_PRE_RUN_FRESHNESS_LIMIT_SECS, MIN_RETRY_BACKOFF_MULTIPLIER, MIN_RETRY_INITIAL_DELAY_SECS, MIN_RETRY_MAX_ATTEMPTS, NotificationChannel, NotificationChannelKind, NotificationDelivery, PASSWORD_RESET_EXPIRY_SECS, PIPELINE_EXPORT_VERSION, PartitionAttemptInterval, PartitionAttemptOutcome, PartitionStatus, Permission, PermissionEffect, PermissionOverride, Pipeline, PipelineExport, PipelineExportConfig, PipelineExportReferences, PipelineExportTagRef, PipelineFailureAlert, PipelineHealthCounts, PipelineHealthItem, PipelineHealthRunOutcome, PipelineHealthStatus, PipelineImportMode, PipelineScheduleEntry, PipelineScheduleEntryInput, PipelineScheduleStatus, PipelineSyncRunPoint, PipelineSyncSummaryResponse, PipelineTableFreshness, PipelineTag, PipelineTimelineCategory, PipelineTimelineItem, PipelineTimelineResponse, PlannedReadMode, Policy, PolicyColumnRule, PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment, PolicyExport, PolicyRowRule, PolicyTableRef, PolicyTableRule, PolicyVersion, PolicyVersionState, PolicyVersionSummary, PostJobFailurePolicy, PostJobScript, PostJobScriptExecution, PostJobScriptInput, PostJobScriptStatus, PqcChallengeResponse, PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary, PqcPublicKeysResponse, PresetImportConflictMode, PreviewSchemaChangesForDraftRequest, PreviewSchemaChangesForDraftResponse, ProbeJob, ProbeJobStatus, ProbeJobTargetKind, ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus, PropagatePolicyDraftOutcome, PropagatePolicyDraftResult, PropagateTransformPresetRequest, PropagateTransformPresetResponse,
+    EntityType, ExportedTransformPreset, FailDiscoveryJobRequest, FailPartitionOutcome,
+    FailPartitionRequest, FailProbeJobRequest, GovernanceReadiness, HeartbeatDiscoveryJobRequest,
+    HeartbeatRequest, ImportPipelineRequest, ImportTransformPresetItemResult,
+    ImportTransformPresetStatus, ImportTransformPresetsRequest, ImportTransformPresetsResponse,
+    InvitationDeliveryStatus, InvitationStatus, LeaseDiscoveryJobRequest, LeasePartitionRequest,
+    LeaseProbeJobRequest, LeaseWorkRequest, LeasedDiscoveryJob, LeasedProbeJob, LeasedWork,
+    LineageEdge, LoginResponse, LogoutOtherSessionsResponse, LogoutResponse,
+    MAX_INVITATION_EXPIRY_HOURS, MAX_PARTITION_ATTEMPT_HISTORY, MAX_PIPELINE_SCHEDULES,
+    MAX_PIPELINE_TAG_NAME_LEN, MAX_POST_JOB_SCRIPT_SQL_BYTES, MAX_POST_JOB_SCRIPT_TIMEOUT_SECS,
+    MAX_POST_JOB_SCRIPTS_PER_PIPELINE, MAX_PRE_RUN_FRESHNESS_LIMIT_SECS,
+    MAX_RETRY_BACKOFF_MULTIPLIER, MAX_RETRY_INITIAL_DELAY_SECS, MAX_RETRY_MAX_ATTEMPTS,
+    MAX_RETRY_MAX_DELAY_SECS, MAX_SCHEDULE_LABEL_LEN, MAX_TAGS_PER_PIPELINE,
+    MIN_PRE_RUN_FRESHNESS_LIMIT_SECS, MIN_RETRY_BACKOFF_MULTIPLIER, MIN_RETRY_INITIAL_DELAY_SECS,
+    MIN_RETRY_MAX_ATTEMPTS, NotificationChannel, NotificationChannelKind, NotificationDelivery,
+    PASSWORD_RESET_EXPIRY_SECS, PIPELINE_EXPORT_VERSION, PartitionAttemptInterval,
+    PartitionAttemptOutcome, PartitionStatus, Permission, PermissionEffect, PermissionOverride,
+    Pipeline, PipelineExport, PipelineExportConfig, PipelineExportReferences, PipelineExportTagRef,
+    PipelineFailureAlert, PipelineHealthCounts, PipelineHealthItem, PipelineHealthRunOutcome,
+    PipelineHealthStatus, PipelineImportMode, PipelineScheduleEntry, PipelineScheduleEntryInput,
+    PipelineScheduleStatus, PipelineSyncRunPoint, PipelineSyncSummaryResponse,
+    PipelineTableFreshness, PipelineTag, PipelineTimelineCategory, PipelineTimelineItem,
+    PipelineTimelineResponse, PlannedReadMode, Policy, PolicyColumnRule, PolicyDecisionResponse,
+    PolicyDefinition, PolicyEnvironment, PolicyExport, PolicyRowRule, PolicyTableRef,
+    PolicyTableRule, PolicyVersion, PolicyVersionState, PolicyVersionSummary, PostJobFailurePolicy,
+    PostJobScript, PostJobScriptExecution, PostJobScriptInput, PostJobScriptStatus,
+    PqcChallengeResponse, PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary,
+    PqcPublicKeysResponse, PresetImportConflictMode, PreviewSchemaChangesForDraftRequest,
+    PreviewSchemaChangesForDraftResponse, ProbeJob, ProbeJobStatus, ProbeJobTargetKind,
+    ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus, PropagatePolicyDraftOutcome,
+    PropagatePolicyDraftResult, PropagateTransformPresetRequest, PropagateTransformPresetResponse,
     PushPartitionLogItem, PushPartitionLogsRequest, PushPartitionLogsResponse,
     RecordPostJobResultRequest, ReportProbeProgressRequest, ReportedLineageEdge,
     ResolveSchemaChangeRequest, RetryFailedPartitionsRequest, ReviewClassificationRequest,
     ReviewDecision, RevokeApiTokenResponse, RevokeSessionResponse, RevokeSessionsResponse, Role,
-    RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, RowColumnOverride, RulePack, Run, RunDestinationTarget, RunListResponse, RunLogEntry, RunLogsResponse, RunPartition, RunStatus, ScheduledTickOutcome, SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus, SecretRef, SecretUsageRef, SeedSampleDatasetResponse, SinkPolicyTablesEntry, SinkRecord, SourceSnapshot, StartPostJobRequest, StartRunRequest, SuggestionStatus, TableMode, TableSyncStatus, TargetMode, TransformParams, TransformPresetExportBundle, TransformPresetOccurrence, TransformPresetRecord, TransformPresetUsage, UnmaskSampleRequest, UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePipelineTagRequest, UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest, UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest, UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UserInvitation, UserProfile, ValidateInvitationResponse, ValidatePasswordResetResponse, WorkerActivityKind, WorkerFleetStatus, WorkerFleetSummary, WorkerFleetTransition, WorkerHealthStatus, WorkerStatus, WorkspacePipelineHealthSummaryResponse, WorkspaceSmtpSettings,
+    RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, RowColumnOverride, RulePack, Run,
+    RunDestinationTarget, RunListResponse, RunLogEntry, RunLogsResponse, RunPartition, RunStatus,
+    ScheduledTickOutcome, SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus,
+    SecretRef, SecretUsageRef, SeedSampleDatasetResponse, SinkPolicyTablesEntry, SinkRecord,
+    SourceSnapshot, StartPostJobRequest, StartRunRequest, SuggestionStatus, TableMode,
+    TableSyncStatus, TargetMode, TransformParams, TransformPresetExportBundle,
+    TransformPresetOccurrence, TransformPresetRecord, TransformPresetUsage, UnmaskSampleRequest,
+    UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
+    UpdateNotificationChannelRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
+    UpdatePipelineTagRequest, UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest,
+    UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
+    UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UserInvitation, UserProfile,
+    ValidateInvitationResponse, ValidatePasswordResetResponse, WorkerActivityKind,
+    WorkerFleetStatus, WorkerFleetSummary, WorkerFleetTransition, WorkerHealthStatus, WorkerStatus,
+    WorkspacePipelineHealthSummaryResponse, WorkspaceSmtpSettings,
 };
 use crate::notifications::ResolvedEventScope;
 use crate::privacy::{is_sensitive_label, resolve_recommended_action};
@@ -118,7 +161,16 @@ use crate::store::{
     parse_ssh_tunnel_config, policy_definition_references_change, reject_credential_keys_in_config,
     render_duckdb_views_sql, sanitize_client_ip, sanitize_error_detail,
     sanitize_text_bounded_bytes, summarize_user_agent, target_endpoint_changed,
-    transform_preset_config_matches, validate_api_token_request, validate_api_token_scopes, validate_connection_config, validate_custom_rule_pack, validate_custom_transform_preset, validate_email_address, validate_notification_channel_name, validate_notification_custom_headers, validate_notification_email_recipients, validate_notification_environments, validate_notification_events, validate_notification_payload_properties, validate_notification_pipeline_ids, validate_notification_webhook_url, validate_object_store_url, validate_password_strength, validate_policy_definition, validate_policy_definition_with_lookup, validate_role_slug, validate_rule_pack_preset_references, validate_smtp_host, validate_smtp_port, validate_smtp_username, validate_username,
+    transform_preset_config_matches, validate_api_token_request, validate_api_token_scopes,
+    validate_connection_config, validate_custom_rule_pack, validate_custom_transform_preset,
+    validate_email_address, validate_notification_channel_name,
+    validate_notification_custom_headers, validate_notification_email_recipients,
+    validate_notification_environments, validate_notification_events,
+    validate_notification_payload_properties, validate_notification_pipeline_ids,
+    validate_notification_webhook_url, validate_object_store_url, validate_password_strength,
+    validate_policy_definition, validate_policy_definition_with_lookup, validate_role_slug,
+    validate_rule_pack_preset_references, validate_smtp_host, validate_smtp_port,
+    validate_smtp_username, validate_username,
 };
 
 type TransformPresetConfigSnapshot = (ColumnAction, Option<String>, Option<TransformParams>);
@@ -604,6 +656,10 @@ fn collect_channel_secret_ids(
     ids
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "compares signing secret separately from custom header bindings to block secret exfiltration"
+)]
 fn validate_notification_secret_references(
     guard: &StoreInner,
     actor: &AuthUser,
@@ -51324,7 +51380,9 @@ mod tests {
         let admin = mk_fast_user(&store, "wh_sec_admin", vec![Role::Admin]).await;
         let operator = mk_fast_user(&store, "wh_sec_operator", vec![Role::Operator]).await;
         let mut notif_op_profile = operator.profile.clone();
-        notif_op_profile.permissions.push(Permission::NotificationsManage);
+        notif_op_profile
+            .permissions
+            .push(Permission::NotificationsManage);
         let notif_op = AuthUser::interactive(notif_op_profile);
 
         let signing_secret = store
@@ -51364,7 +51422,7 @@ mod tests {
                     kind: NotificationChannelKind::GenericWebhook,
                     url: "https://hooks.acme.example/events".to_owned(),
                     recipients: Vec::new(),
-                    events: vec![RealtimeEventKind::RunFailed],
+                    events: vec![crate::RealtimeEventKind::RunFailed],
                     pipeline_ids: Vec::new(),
                     environments: Vec::new(),
                     enabled: true,
