@@ -111,6 +111,10 @@ describe('ConnectionsSnapshotsScreen', () => {
     expect(within(reopenedConnForm).getByLabelText(/^database$/i)).toBeInTheDocument();
     expect(within(reopenedConnForm).getByLabelText(/ssl mode/i)).toHaveValue('require');
     await user.click(within(reopenedConnForm).getByRole('button', { name: /^cancel$/i }));
+    const cancelConnDialog = await screen.findByRole('dialog', {
+      name: /unsaved connection changes/i,
+    });
+    await user.click(within(cancelConnDialog).getByRole('button', { name: /discard changes/i }));
     expect(
       screen.queryByRole('form', { name: /register source connection/i }),
     ).not.toBeInTheDocument();
@@ -148,6 +152,10 @@ describe('ConnectionsSnapshotsScreen', () => {
     );
 
     await user.click(within(sinkForm).getByRole('button', { name: /^cancel$/i }));
+    const cancelSinkDialog = await screen.findByRole('dialog', {
+      name: /unsaved sink changes/i,
+    });
+    await user.click(within(cancelSinkDialog).getByRole('button', { name: /discard changes/i }));
     expect(screen.queryByRole('form', { name: /register target sink/i })).not.toBeInTheDocument();
   });
 
@@ -3169,18 +3177,21 @@ describe('ConnectionsSnapshotsScreen', () => {
     ]);
 
     // 2. Switching Add Source from mssql-bak to postgres while a backup_cert key is selected
-    //    scopes "+ New Secret" to connection_credential and shows a non-contradictory alert.
+    //    clears the incompatible secret, shows an inline notice, and scopes "+ New Secret" to connection_credential.
     await user.selectOptions(addSecretSelect, backupCertKeyId);
     expect(within(addForm).queryByRole('alert')).not.toBeInTheDocument();
     await user.selectOptions(within(addForm).getByLabelText(/source kind/i), 'postgres');
 
     expect(await openAndReadSecretDialogPurposes(addForm)).toEqual(['connection_credential']);
-    const switchedAlert = within(addForm).getByRole('alert');
-    expect(switchedAlert).toHaveTextContent(
-      /has purpose backup_cert and cannot be used as a connector credential\. Select a Connection credential key\./i,
-    );
-    expect(switchedAlert).not.toHaveTextContent(/backup \/ tde certificate/i);
+    expect(within(addForm).getByLabelText(/^secret key$/i)).toHaveValue('');
+    const clearedNotice = within(addForm).getByRole('status');
+    expect(clearedNotice).toHaveTextContent(/backup_cert/i);
+    expect(clearedNotice).toHaveTextContent(/postgresql/i);
     await user.click(within(addForm).getByRole('button', { name: /^cancel$/i }));
+    const discardAddDialog = await screen.findByRole('dialog', {
+      name: /unsaved connection changes/i,
+    });
+    await user.click(within(discardAddDialog).getByRole('button', { name: /discard changes/i }));
 
     // 3. Edit mode on mssql-bak with a bound tokenization key offers both purposes and suggests both.
     await user.click(
@@ -3227,6 +3238,12 @@ describe('ConnectionsSnapshotsScreen', () => {
     await user.selectOptions(within(addSinkForm).getByLabelText(/sink engine/i), 'iceberg');
     expect(await openAndReadSecretDialogPurposes(addSinkForm)).toEqual(['connection_credential']);
     await user.click(within(addSinkForm).getByRole('button', { name: /^cancel$/i }));
+    const discardAddSinkDialog = await screen.findByRole('dialog', {
+      name: /unsaved sink changes/i,
+    });
+    await user.click(
+      within(discardAddSinkDialog).getByRole('button', { name: /discard changes/i }),
+    );
 
     // 6. Edit Sink (ClickHouse with bound backup_cert and Iceberg) scopes "+ New Secret" and alert copy.
     await user.click(
@@ -6645,5 +6662,173 @@ describe('ConnectionsSnapshotsScreen', () => {
     expect(
       within(secretSelect).getByRole('option', { name: /prod-conn-cred/i }),
     ).toBeInTheDocument();
+  });
+
+  it('guards multiple dirty connector forms together, saves or discards all dirty drafts, and resets closed add panels', async () => {
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'connections');
+
+    const sourcesSection = await screen.findByRole('region', { name: /source connections/i });
+    const sinksSection = await screen.findByRole('region', { name: /target sinks/i });
+    await within(sourcesSection).findByText('claims-postgres');
+    await within(sinksSection).findByText('clickhouse-lower-env');
+
+    // 1. Open Edit on claims-postgres and modify its name.
+    await user.click(
+      within(sourcesSection).getByRole('button', { name: /^edit claims-postgres$/i }),
+    );
+    const editConnForm = within(sourcesSection).getByRole('form', {
+      name: /edit source connection claims-postgres/i,
+    });
+    const connNameInput = within(editConnForm).getByLabelText(/connection name/i);
+    await user.click(connNameInput);
+    await user.paste('-prod');
+
+    // 2. Simultaneously open Add Sink and enter a partial invalid draft (missing endpoint/database).
+    await user.click(within(sinksSection).getByRole('button', { name: /add sink/i }));
+    const addSinkForm = within(sinksSection).getByRole('form', { name: /register target sink/i });
+    const sinkNameInput = within(addSinkForm).getByLabelText(/sink name/i);
+    await user.click(sinkNameInput);
+    await user.paste('analytics-clickhouse');
+
+    // 3. Navigating away opens composite Unsaved connector changes dialog listing both forms,
+    //    with Save & continue disabled because the sink draft is incomplete.
+    const primaryNav = screen.getByRole('navigation', { name: /primary navigation/i });
+    await user.click(within(primaryNav).getByRole('link', { name: /catalog explorer/i }));
+
+    const invalidCompositeDialog = await screen.findByRole('dialog', {
+      name: /unsaved connector changes/i,
+    });
+    expect(invalidCompositeDialog).toHaveTextContent(/claims-postgres/i);
+    expect(invalidCompositeDialog).toHaveTextContent(/analytics-clickhouse/i);
+    expect(
+      within(invalidCompositeDialog).getByRole('button', { name: /save & continue/i }),
+    ).toBeDisabled();
+    await user.click(within(invalidCompositeDialog).getByRole('button', { name: /^stay$/i }));
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+
+    // 4. Complete the sink draft so both dirty forms are valid, then navigate and Save & continue.
+    const sinkEndpointInput = within(addSinkForm).getByLabelText(/endpoint url/i);
+    await user.click(sinkEndpointInput);
+    await user.paste('https://ch.synthetic.example:8443');
+    const sinkDbInput = within(addSinkForm).getByLabelText(/^database$/i);
+    await user.click(sinkDbInput);
+    await user.paste('analytics');
+
+    await user.click(within(primaryNav).getByRole('link', { name: /catalog explorer/i }));
+    const validCompositeDialog = await screen.findByRole('dialog', {
+      name: /unsaved connector changes/i,
+    });
+    expect(validCompositeDialog).toHaveTextContent(/claims-postgres/i);
+    expect(validCompositeDialog).toHaveTextContent(/analytics-clickhouse/i);
+    const saveAllButton = within(validCompositeDialog).getByRole('button', {
+      name: /save & continue/i,
+    });
+    expect(saveAllButton).toBeEnabled();
+    await user.click(saveAllButton);
+
+    // Navigation completes to Catalog Explorer; navigating back shows both persisted changes.
+    await screen.findByRole('heading', { name: /catalog explorer/i });
+    await user.click(within(primaryNav).getByRole('link', { name: /connections & snapshots/i }));
+    const reloadedSources = await screen.findByRole('region', { name: /source connections/i });
+    const reloadedSinks = await screen.findByRole('region', { name: /target sinks/i });
+    expect(await within(reloadedSources).findByText('claims-postgres-prod')).toBeInTheDocument();
+    expect(await within(reloadedSinks).findByText('analytics-clickhouse')).toBeInTheDocument();
+
+    // 5. Closing a dirty Add Source panel prompts to discard, and reopening shows clean defaults.
+    await user.click(within(reloadedSources).getByRole('button', { name: /add source/i }));
+    const addSourceForm = within(reloadedSources).getByRole('form', {
+      name: /register source connection/i,
+    });
+    const addUriInput = within(addSourceForm).getByLabelText(/backup uri/i);
+    await user.click(addUriInput);
+    await user.paste('partial-draft.bak');
+
+    await user.click(within(reloadedSources).getByRole('button', { name: /add source/i }));
+    const closeAddDialog = await screen.findByRole('dialog', {
+      name: /unsaved connection changes/i,
+    });
+    await user.click(within(closeAddDialog).getByRole('button', { name: /discard changes/i }));
+    expect(
+      within(reloadedSources).queryByRole('form', { name: /register source connection/i }),
+    ).not.toBeInTheDocument();
+
+    await user.click(within(reloadedSources).getByRole('button', { name: /add source/i }));
+    const reopenedAddSource = within(reloadedSources).getByRole('form', {
+      name: /register source connection/i,
+    });
+    expect(within(reopenedAddSource).getByLabelText(/backup uri/i)).toHaveValue('');
+  });
+
+  it('blocks submitting or testing a sink with a disallowed secretId on the client and focuses Secret Key', async () => {
+    const user = userEvent.setup();
+    const backupCertKeyId = '00000000-0000-4000-8013-000000000801';
+    let networkTestCalls = 0;
+    let networkUpdateCalls = 0;
+
+    server.use(
+      http.get(`${API_BASE}/keys`, () =>
+        HttpResponse.json([
+          {
+            id: backupCertKeyId,
+            name: 'mssql-tde-cert',
+            purpose: 'backup_cert',
+            kek_id: 'kek-primary-2026',
+            algorithm: 'AES-256-GCM',
+            version: 1,
+            created_by: '00000000-0000-4000-8001-000000000005',
+            created_at: '2026-11-02T09:46:00Z',
+            rotated_at: null,
+            used_by: [],
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/sinks`, () =>
+        HttpResponse.json([
+          {
+            id: 'sink-bad-secret',
+            name: 'ch-bad-secret-sink',
+            kind: 'clickhouse',
+            config: {
+              endpoint: 'https://ch.synthetic.example:8443',
+              database: 'analytics',
+            },
+            object_store_url: null,
+            secret_id: backupCertKeyId,
+            ssh_tunnel_secret_id: null,
+            created_at: '2026-11-02T09:46:00Z',
+          },
+        ]),
+      ),
+      http.post(`${API_BASE}/sinks/test`, () => {
+        networkTestCalls += 1;
+        return HttpResponse.json({ ok: true, status: 'pass', steps: [] });
+      }),
+      http.patch(`${API_BASE}/sinks/:id`, () => {
+        networkUpdateCalls += 1;
+        return HttpResponse.json({});
+      }),
+    );
+
+    renderAppAs('casey.admin', 'connections');
+    const sinksSection = await screen.findByRole('region', { name: /target sinks/i });
+    await within(sinksSection).findByText('ch-bad-secret-sink');
+
+    await user.click(
+      within(sinksSection).getByRole('button', { name: /^edit ch-bad-secret-sink$/i }),
+    );
+    const editSinkForm = within(sinksSection).getByRole('form', {
+      name: /edit target sink ch-bad-secret-sink/i,
+    });
+
+    await user.click(within(editSinkForm).getByRole('button', { name: /test sink/i }));
+    expect(networkTestCalls).toBe(0);
+    const secretSelect = within(editSinkForm).getByLabelText(/^secret key$/i);
+    expect(secretSelect).toHaveFocus();
+    expect(editSinkForm).toHaveTextContent(/mssql-tde-cert has purpose backup_cert/i);
+
+    await user.click(within(editSinkForm).getByRole('button', { name: /save changes/i }));
+    expect(networkUpdateCalls).toBe(0);
+    expect(secretSelect).toHaveFocus();
   });
 });
