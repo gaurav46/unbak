@@ -699,4 +699,32 @@ describe('RunTimelinePanel', () => {
     fireEvent.mouseEnter(liveBar);
     expect(screen.getByTestId('timeline-tooltip')).toHaveTextContent('31s');
   });
+
+  it('uses border-outline on toolbar filter pills and zoom controls for WCAG 1.4.11 contrast', () => {
+    render(<RunTimelinePanel run={buildFixtureRun()} />);
+
+    const inactiveFilterPill = screen.getByRole('button', { name: 'Partitions' });
+    expect(inactiveFilterPill).toHaveClass('border-outline');
+    expect(inactiveFilterPill).not.toHaveClass('border-outline-variant');
+
+    const zoomGroup = screen.getByRole('group', { name: 'Timeline zoom' });
+    expect(zoomGroup).toHaveClass('border-outline');
+    expect(zoomGroup).not.toHaveClass('border-outline-variant');
+
+    const activeZoomButton = screen.getByRole('button', { name: 'Fit run' });
+    expect(activeZoomButton).toHaveAttribute('aria-pressed', 'true');
+    expect(activeZoomButton).toHaveClass('border-outline');
+    expect(activeZoomButton).not.toHaveClass('border-outline-variant');
+  });
+
+  it('renders partition attempt and backoff buttons with 24px minimum hit targets', () => {
+    render(<RunTimelinePanel run={buildFixtureRun()} />);
+
+    const attemptButton = screen.getByTestId('timeline-bar-p-ord-2-attempt-1-0');
+    expect(attemptButton).toHaveClass('min-h-6', 'min-w-6', 'hover:z-20', 'focus-visible:z-20');
+    expect(attemptButton.querySelector('span')).toHaveClass('h-4');
+
+    const backoffButton = screen.getByTestId('timeline-bar-p-ord-2-backoff-1');
+    expect(backoffButton).toHaveClass('min-h-6', 'min-w-6', 'hover:z-20', 'focus-visible:z-20');
+  });
 });

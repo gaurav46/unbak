@@ -356,7 +356,7 @@ describe('Material 3 @theme inline palette remap & WCAG contrast contract', () =
       {
         fg: '--md-warning',
         bgs: ['--md-surface', '--md-warning-tint'],
-        minRatio: WCAG_AA_UI_COMPONENT_RATIO,
+        minRatio: WCAG_AA_NORMAL_TEXT_RATIO,
       },
       {
         fg: '--md-error',
@@ -396,5 +396,41 @@ describe('Material 3 @theme inline palette remap & WCAG contrast contract', () =
     }
 
     expect(failures).toEqual([]);
+  });
+
+  it('meets WCAG 2.2 AA (>= 4.5:1) contrast for --md-warning on --md-surface-container-lowest and >= 3:1 for --md-outline borders in light and dark themes', () => {
+    const themes = [
+      { name: 'light', tokens: lightTokens },
+      { name: 'dark', tokens: darkTokens },
+    ] as const;
+
+    for (const { name, tokens } of themes) {
+      const warningHex = tokens.get('--md-warning');
+      const outlineHex = tokens.get('--md-outline');
+      const surfaceLowestHex = tokens.get('--md-surface-container-lowest');
+      const surfaceLowHex = tokens.get('--md-surface-container-low');
+
+      expect(warningHex, `${name}: missing --md-warning`).toBeTruthy();
+      expect(outlineHex, `${name}: missing --md-outline`).toBeTruthy();
+      expect(surfaceLowestHex, `${name}: missing --md-surface-container-lowest`).toBeTruthy();
+      expect(surfaceLowHex, `${name}: missing --md-surface-container-low`).toBeTruthy();
+
+      const warningRatio = contrastRatio(warningHex!, surfaceLowestHex!);
+      expect(
+        warningRatio,
+        `${name}: --md-warning (${warningHex}) on --md-surface-container-lowest (${surfaceLowestHex}) = ${warningRatio.toFixed(2)}:1`,
+      ).toBeGreaterThanOrEqual(WCAG_AA_NORMAL_TEXT_RATIO);
+
+      for (const [bgToken, bgHex] of [
+        ['--md-surface-container-lowest', surfaceLowestHex!],
+        ['--md-surface-container-low', surfaceLowHex!],
+      ] as const) {
+        const outlineRatio = contrastRatio(outlineHex!, bgHex);
+        expect(
+          outlineRatio,
+          `${name}: --md-outline (${outlineHex}) on ${bgToken} (${bgHex}) = ${outlineRatio.toFixed(2)}:1`,
+        ).toBeGreaterThanOrEqual(WCAG_AA_UI_COMPONENT_RATIO);
+      }
+    }
   });
 });
