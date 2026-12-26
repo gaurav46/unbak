@@ -490,11 +490,15 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
     const formRegion = await screen.findByRole('region', { name: /new alert channel/i });
     await user.click(within(formRegion).getByRole('button', { name: /generic https/i }));
 
-    // Error banner with Retry appears instead of None (unsigned) dropdown
+    // Error banner with Retry appears alongside a disabled labeled select instead of None (unsigned) dropdown
     expect(
       await within(formRegion).findByText(/could not load signing secrets/i),
     ).toBeInTheDocument();
-    expect(within(formRegion).queryByLabelText(/signing secret/i)).not.toBeInTheDocument();
+    const disabledSecretSelect = within(formRegion).getByLabelText(/signing secret/i);
+    expect(disabledSecretSelect).toBeDisabled();
+    expect(
+      within(disabledSecretSelect).queryByRole('option', { name: /none \(unsigned\)/i }),
+    ).not.toBeInTheDocument();
 
     // Retry recovers and renders the dropdown with the loaded webhook_signing key
     failKeys = false;
@@ -503,10 +507,11 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
       /signing secret \(hmac-sha256\)/i,
     );
     expect(
-      within(secretSelect).getByRole('option', {
+      await within(secretSelect).findByRole('option', {
         name: /webhook-hmac-key \(v1\)/i,
       }),
     ).toBeInTheDocument();
+    expect(secretSelect).toBeEnabled();
   });
 
   it('refreshes Configured Channels and Recent Deliveries automatically on remote realtime events', async () => {
@@ -966,15 +971,20 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
     expect(
       await within(smtpModal).findByText(/could not load smtp credential secrets/i),
     ).toBeInTheDocument();
-    expect(within(smtpModal).queryByLabelText(/smtp password secret/i)).not.toBeInTheDocument();
+    const disabledSmtpSelect = within(smtpModal).getByLabelText(/smtp password secret/i);
+    expect(disabledSmtpSelect).toBeDisabled();
+    expect(
+      within(disabledSmtpSelect).queryByRole('option', { name: /none \(unauthenticated relay\)/i }),
+    ).not.toBeInTheDocument();
 
     failKeys = false;
     await user.click(within(smtpModal).getByRole('button', { name: /^retry$/i }));
 
     const secretSelect = await within(smtpModal).findByLabelText(/smtp password secret/i);
     expect(
-      within(secretSelect).getByRole('option', { name: /smtp-prod-relay \(v1\)/i }),
+      await within(secretSelect).findByRole('option', { name: /smtp-prod-relay \(v1\)/i }),
     ).toBeInTheDocument();
+    expect(secretSelect).toBeEnabled();
   });
 
   it('locks SMTP host, port, and password secret controls for users without keys:manage when a secret is bound', async () => {
