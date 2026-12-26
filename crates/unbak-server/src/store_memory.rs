@@ -2894,7 +2894,7 @@ struct StoreInner {
     schema_changes: BTreeMap<Uuid, SchemaChange>,
     unresolved_schema_changes_by_connection: BTreeMap<Uuid, BTreeSet<Uuid>>,
     unresolved_breaking_schema_changes_by_connection: BTreeMap<Uuid, BTreeSet<Uuid>>,
-    schema_changes_by_snapshot: BTreeMap<Uuid, BTreeSet<Uuid>>,
+    schema_changes_by_snapshot: BTreeMap<Uuid, BTreeSet<SchemaChangeOrderKey>>,
     schema_changes_ordered: BTreeSet<SchemaChangeOrderKey>,
     schema_changes_by_connection: BTreeMap<Uuid, BTreeSet<SchemaChangeOrderKey>>,
     column_locations: BTreeMap<Uuid, ColumnCatalogLocation>,
@@ -4285,7 +4285,7 @@ impl StoreInner {
                 }
             }
             if let Some(by_snap) = self.schema_changes_by_snapshot.get_mut(&prev.snapshot_id) {
-                by_snap.remove(&prev.id);
+                by_snap.remove(&prev_key);
                 if by_snap.is_empty() {
                     self.schema_changes_by_snapshot.remove(&prev.snapshot_id);
                 }
@@ -4319,11 +4319,11 @@ impl StoreInner {
         self.schema_changes_by_connection
             .entry(connection_id)
             .or_default()
-            .insert(order_key);
+            .insert(order_key.clone());
         self.schema_changes_by_snapshot
             .entry(snapshot_id)
             .or_default()
-            .insert(id);
+            .insert(order_key);
         if status == SchemaChangeStatus::Unresolved {
             self.unresolved_schema_changes_by_connection
                 .entry(connection_id)
@@ -4409,7 +4409,7 @@ impl StoreInner {
                         .schema_changes_by_snapshot
                         .get_mut(&removed.snapshot_id)
                 {
-                    by_snap.remove(&change_id);
+                    by_snap.remove(&key);
                     if by_snap.is_empty() {
                         self.schema_changes_by_snapshot.remove(&removed.snapshot_id);
                     }
@@ -4581,13 +4581,13 @@ impl StoreInner {
     }
 
     fn count_snapshot_schema_changes(&self, snapshot_id: Uuid) -> (u32, u32) {
-        let Some(ids) = self.schema_changes_by_snapshot.get(&snapshot_id) else {
+        let Some(keys) = self.schema_changes_by_snapshot.get(&snapshot_id) else {
             return (0, 0);
         };
         let mut total = 0u32;
         let mut breaking = 0u32;
-        for id in ids {
-            if let Some(change) = self.schema_changes.get(id) {
+        for key in keys {
+            if let Some(change) = self.schema_changes.get(&key.5) {
                 total = total.saturating_add(1);
                 if change.severity == SchemaChangeSeverity::Breaking {
                     breaking = breaking.saturating_add(1);
@@ -10186,10 +10186,10 @@ impl MetadataStore for InMemoryStore {
                     }
                 }
 
-                if let Some(change_ids) = guard.schema_changes_by_snapshot.remove(snap_id) {
-                    for change_id in change_ids {
+                if let Some(keys) = guard.schema_changes_by_snapshot.remove(snap_id) {
+                    for key in keys {
+                        let change_id = key.5;
                         if let Some(change) = guard.schema_changes.remove(&change_id) {
-                            let key = schema_change_order_key(&change);
                             guard.schema_changes_ordered.remove(&key);
                             if let Some(entries) = guard
                                 .schema_changes_by_connection
@@ -11412,12 +11412,12 @@ impl MetadataStore for InMemoryStore {
         let guard = self.read()?;
 
         if let Some(snapshot_id) = params.snapshot_id {
-            let Some(ids) = guard.schema_changes_by_snapshot.get(&snapshot_id) else {
+            let Some(keys) = guard.schema_changes_by_snapshot.get(&snapshot_id) else {
                 return Ok(Vec::new());
             };
-            let mut matches: Vec<&SchemaChange> = ids
+            return Ok(keys
                 .iter()
-                .filter_map(|id| guard.schema_changes.get(id))
+                .filter_map(|key| guard.schema_changes.get(&key.5))
                 .filter(|c| {
                     params
                         .connection_id
@@ -11425,21 +11425,6 @@ impl MetadataStore for InMemoryStore {
                         && params.status.is_none_or(|st| c.status == st)
                         && params.severity.is_none_or(|sev| c.severity == sev)
                 })
-                .collect();
-            matches.sort_by(|a, b| {
-                b.detected_at
-                    .cmp(&a.detected_at)
-                    .then_with(|| {
-                        schema_change_severity_rank(a.severity)
-                            .cmp(&schema_change_severity_rank(b.severity))
-                    })
-                    .then_with(|| a.schema_name.cmp(&b.schema_name))
-                    .then_with(|| a.table_name.cmp(&b.table_name))
-                    .then_with(|| a.column_name.cmp(&b.column_name))
-                    .then_with(|| a.id.cmp(&b.id))
-            });
-            return Ok(matches
-                .into_iter()
                 .skip(offset)
                 .take(limit)
                 .cloned()
@@ -34646,7 +34631,7 @@ mod tests {
         let guard = store.read().expect("read store");
         let mut expected_ordered: BTreeSet<SchemaChangeOrderKey> = BTreeSet::new();
         let mut expected_by_conn: BTreeMap<Uuid, BTreeSet<SchemaChangeOrderKey>> = BTreeMap::new();
-        let mut expected_by_snap: BTreeMap<Uuid, BTreeSet<Uuid>> = BTreeMap::new();
+        let mut expected_by_snap: BTreeMap<Uuid, BTreeSet<SchemaChangeOrderKey>> = BTreeMap::new();
         let mut expected_unresolved: BTreeMap<Uuid, BTreeSet<Uuid>> = BTreeMap::new();
         let mut expected_unresolved_breaking: BTreeMap<Uuid, BTreeSet<Uuid>> = BTreeMap::new();
 
@@ -34656,11 +34641,11 @@ mod tests {
             expected_by_conn
                 .entry(change.connection_id)
                 .or_default()
-                .insert(key);
+                .insert(key.clone());
             expected_by_snap
                 .entry(change.snapshot_id)
                 .or_default()
-                .insert(change.id);
+                .insert(key);
             if change.status == SchemaChangeStatus::Unresolved {
                 expected_unresolved
                     .entry(change.connection_id)
@@ -36174,6 +36159,451 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn list_schema_changes_snapshot_ordering_clamping_and_combined_filters() {
+        let store = InMemoryStore::new();
+        let conn_a = Uuid::new_v4();
+        let conn_b = Uuid::new_v4();
+        let snap_1 = Uuid::new_v4();
+        let snap_other = Uuid::new_v4();
+        let t_old = Timestamp::from_second(1_700_001_100).expect("ts");
+        let t_new = Timestamp::from_second(1_700_001_200).expect("ts");
+
+        let mk_change = |id_num: u128,
+                         connection_id: Uuid,
+                         snapshot_id: Uuid,
+                         detected_at: Timestamp,
+                         severity: SchemaChangeSeverity,
+                         status: SchemaChangeStatus,
+                         schema_name: &str,
+                         table_name: &str,
+                         column_name: Option<&str>| SchemaChange {
+            id: Uuid::from_u128(id_num),
+            connection_id,
+            previous_snapshot_id: Uuid::from_u128(1),
+            snapshot_id,
+            schema_name: schema_name.to_owned(),
+            table_name: table_name.to_owned(),
+            column_name: column_name.map(str::to_owned),
+            change_kind: SchemaChangeKind::ColumnRemoved,
+            severity,
+            status,
+            previous_native_type: None,
+            new_native_type: None,
+            previous_logical_type: None,
+            new_logical_type: None,
+            previous_nullable: None,
+            new_nullable: None,
+            previous_is_primary_key: None,
+            new_is_primary_key: None,
+            details: "snapshot test".to_owned(),
+            affected_policy_ids: Vec::new(),
+            affected_policies: Vec::new(),
+            detected_at,
+            resolved_by: None,
+            resolved_at: None,
+            resolution_note: None,
+        };
+
+        // Insert out of canonical order covering all 6 SchemaChangeOrderKey tie-breakers.
+        {
+            let mut guard = store.write().expect("write");
+            // Other snapshot record (must be excluded by snapshot_id filter).
+            guard.insert_schema_change(mk_change(
+                99,
+                conn_a,
+                snap_other,
+                t_new,
+                SchemaChangeSeverity::Breaking,
+                SchemaChangeStatus::Unresolved,
+                "aaa",
+                "a_tbl",
+                None,
+            ));
+            // 7. Older detected_at
+            guard.insert_schema_change(mk_change(
+                70,
+                conn_a,
+                snap_1,
+                t_old,
+                SchemaChangeSeverity::Breaking,
+                SchemaChangeStatus::Unresolved,
+                "aaa",
+                "a_tbl",
+                None,
+            ));
+            // 6. NonBreaking at t_new
+            guard.insert_schema_change(mk_change(
+                60,
+                conn_a,
+                snap_1,
+                t_new,
+                SchemaChangeSeverity::NonBreaking,
+                SchemaChangeStatus::Resolved,
+                "aaa",
+                "a_tbl",
+                None,
+            ));
+            // 5. Higher schema_name
+            guard.insert_schema_change(mk_change(
+                50,
+                conn_a,
+                snap_1,
+                t_new,
+                SchemaChangeSeverity::Breaking,
+                SchemaChangeStatus::Unresolved,
+                "dbo",
+                "a_tbl",
+                None,
+            ));
+            // 4. Higher table_name
+            guard.insert_schema_change(mk_change(
+                40,
+                conn_a,
+                snap_1,
+                t_new,
+                SchemaChangeSeverity::Breaking,
+                SchemaChangeStatus::Unresolved,
+                "app",
+                "b_tbl",
+                None,
+            ));
+            // 3. Same schema/table/column, higher id
+            guard.insert_schema_change(mk_change(
+                31,
+                conn_a,
+                snap_1,
+                t_new,
+                SchemaChangeSeverity::Breaking,
+                SchemaChangeStatus::Resolved,
+                "app",
+                "a_tbl",
+                Some("col_a"),
+            ));
+            // 2. Same schema/table/column, lower id
+            guard.insert_schema_change(mk_change(
+                30,
+                conn_a,
+                snap_1,
+                t_new,
+                SchemaChangeSeverity::Breaking,
+                SchemaChangeStatus::Unresolved,
+                "app",
+                "a_tbl",
+                Some("col_a"),
+            ));
+            // 1. column_name = None sorts before Some(...)
+            guard.insert_schema_change(mk_change(
+                20,
+                conn_a,
+                snap_1,
+                t_new,
+                SchemaChangeSeverity::Breaking,
+                SchemaChangeStatus::Unresolved,
+                "app",
+                "a_tbl",
+                None,
+            ));
+        }
+        assert_schema_change_indexes_consistent(&store);
+
+        // Verify count_snapshot_schema_changes matches total=7, breaking=6.
+        {
+            let guard = store.read().expect("read");
+            assert_eq!(guard.count_snapshot_schema_changes(snap_1), (7, 6));
+            assert_eq!(guard.count_snapshot_schema_changes(snap_other), (1, 1));
+            assert_eq!(guard.count_snapshot_schema_changes(Uuid::new_v4()), (0, 0));
+        }
+
+        let expected_ids: Vec<Uuid> = [20u128, 30, 31, 40, 50, 60, 70]
+            .into_iter()
+            .map(Uuid::from_u128)
+            .collect();
+
+        // Snapshot-only query returns exact 6-field canonical order.
+        let all_snap = store
+            .list_schema_changes(SchemaChangeListParams {
+                snapshot_id: Some(snap_1),
+                ..Default::default()
+            })
+            .await
+            .expect("list snap_1");
+        assert_eq!(
+            all_snap.iter().map(|c| c.id).collect::<Vec<_>>(),
+            expected_ids
+        );
+
+        // Combined snapshot_id + matching connection_id returns the same records.
+        let matched_conn = store
+            .list_schema_changes(SchemaChangeListParams {
+                connection_id: Some(conn_a),
+                snapshot_id: Some(snap_1),
+                ..Default::default()
+            })
+            .await
+            .expect("matched conn + snap");
+        assert_eq!(
+            matched_conn.iter().map(|c| c.id).collect::<Vec<_>>(),
+            expected_ids
+        );
+
+        // Combined snapshot_id + mismatched connection_id must return empty.
+        let mismatched_conn = store
+            .list_schema_changes(SchemaChangeListParams {
+                connection_id: Some(conn_b),
+                snapshot_id: Some(snap_1),
+                ..Default::default()
+            })
+            .await
+            .expect("mismatched conn + snap");
+        assert!(mismatched_conn.is_empty());
+
+        // Combined snapshot_id + status + severity + pagination.
+        let filtered_page = store
+            .list_schema_changes(SchemaChangeListParams {
+                connection_id: Some(conn_a),
+                snapshot_id: Some(snap_1),
+                status: Some(SchemaChangeStatus::Unresolved),
+                severity: Some(SchemaChangeSeverity::Breaking),
+                limit: Some(2),
+                offset: Some(1),
+            })
+            .await
+            .expect("filtered snapshot page");
+        assert_eq!(
+            filtered_page.iter().map(|c| c.id).collect::<Vec<_>>(),
+            vec![Uuid::from_u128(30), Uuid::from_u128(40)]
+        );
+
+        // Offset past the end returns empty.
+        let past_end = store
+            .list_schema_changes(SchemaChangeListParams {
+                snapshot_id: Some(snap_1),
+                offset: Some(100),
+                ..Default::default()
+            })
+            .await
+            .expect("past end");
+        assert!(past_end.is_empty());
+
+        // Clamping on snapshot branch: limit=0 clamps to 1.
+        let zero_limit = store
+            .list_schema_changes(SchemaChangeListParams {
+                snapshot_id: Some(snap_1),
+                limit: Some(0),
+                ..Default::default()
+            })
+            .await
+            .expect("snap zero limit");
+        assert_eq!(zero_limit.len(), 1);
+        assert_eq!(zero_limit[0].id, Uuid::from_u128(20));
+
+        // Seed > MAX_SCHEMA_CHANGES_PAGE_LIMIT into snap_1 and verify default and max clamping.
+        {
+            let mut guard = store.write().expect("write bulk snap");
+            for i in 0..600u128 {
+                guard.insert_schema_change(mk_change(
+                    20_000 + i,
+                    conn_a,
+                    snap_1,
+                    t_old,
+                    SchemaChangeSeverity::NonBreaking,
+                    SchemaChangeStatus::Resolved,
+                    "dbo",
+                    "bulk",
+                    Some("c"),
+                ));
+            }
+        }
+        assert_schema_change_indexes_consistent(&store);
+
+        let default_snap_page = store
+            .list_schema_changes(SchemaChangeListParams {
+                snapshot_id: Some(snap_1),
+                ..Default::default()
+            })
+            .await
+            .expect("default snap page");
+        assert_eq!(default_snap_page.len(), DEFAULT_SCHEMA_CHANGES_PAGE_LIMIT);
+
+        let max_clamped_snap = store
+            .list_schema_changes(SchemaChangeListParams {
+                snapshot_id: Some(snap_1),
+                limit: Some(10_000),
+                ..Default::default()
+            })
+            .await
+            .expect("max clamped snap");
+        assert_eq!(max_clamped_snap.len(), MAX_SCHEMA_CHANGES_PAGE_LIMIT);
+    }
+
+    #[tokio::test]
+    async fn schema_changes_by_snapshot_overwrite_status_and_cleanup_consistency() {
+        let store = InMemoryStore::new();
+        let conn_a = Uuid::new_v4();
+        let conn_b = Uuid::new_v4();
+        let snap_1 = Uuid::new_v4();
+        let snap_2 = Uuid::new_v4();
+        let snap_b = Uuid::new_v4();
+        let t1 = Timestamp::from_second(1_700_002_100).expect("ts");
+        let t2 = Timestamp::from_second(1_700_002_200).expect("ts");
+
+        let mk_change = |id: Uuid,
+                         connection_id: Uuid,
+                         snapshot_id: Uuid,
+                         detected_at: Timestamp,
+                         severity: SchemaChangeSeverity| SchemaChange {
+            id,
+            connection_id,
+            previous_snapshot_id: Uuid::from_u128(1),
+            snapshot_id,
+            schema_name: "dbo".to_owned(),
+            table_name: "orders".to_owned(),
+            column_name: Some("total".to_owned()),
+            change_kind: SchemaChangeKind::ColumnRemoved,
+            severity,
+            status: SchemaChangeStatus::Unresolved,
+            previous_native_type: None,
+            new_native_type: None,
+            previous_logical_type: None,
+            new_logical_type: None,
+            previous_nullable: None,
+            new_nullable: None,
+            previous_is_primary_key: None,
+            new_is_primary_key: None,
+            details: "overwrite test".to_owned(),
+            affected_policy_ids: Vec::new(),
+            affected_policies: Vec::new(),
+            detected_at,
+            resolved_by: None,
+            resolved_at: None,
+            resolution_note: None,
+        };
+
+        let id_move = Uuid::from_u128(101);
+        let id_stay = Uuid::from_u128(102);
+        let id_other = Uuid::from_u128(103);
+
+        {
+            let mut guard = store.write().expect("write initial");
+            guard.insert_schema_change(mk_change(
+                id_move,
+                conn_a,
+                snap_1,
+                t1,
+                SchemaChangeSeverity::NonBreaking,
+            ));
+            guard.insert_schema_change(mk_change(
+                id_stay,
+                conn_a,
+                snap_2,
+                t1,
+                SchemaChangeSeverity::Breaking,
+            ));
+            guard.insert_schema_change(mk_change(
+                id_other,
+                conn_b,
+                snap_b,
+                t1,
+                SchemaChangeSeverity::Breaking,
+            ));
+        }
+        assert_schema_change_indexes_consistent(&store);
+
+        // Overwrite id_move: change snapshot_id (snap_1 -> snap_2), detected_at (t1 -> t2),
+        // and severity (NonBreaking -> Breaking). Old empty snap_1 bucket must be pruned.
+        {
+            let mut guard = store.write().expect("overwrite");
+            guard.insert_schema_change(mk_change(
+                id_move,
+                conn_a,
+                snap_2,
+                t2,
+                SchemaChangeSeverity::Breaking,
+            ));
+            assert!(
+                !guard.schema_changes_by_snapshot.contains_key(&snap_1),
+                "empty snapshot bucket must be pruned on overwrite"
+            );
+        }
+        assert_schema_change_indexes_consistent(&store);
+
+        // id_move now has newer detected_at (t2) so it sorts before id_stay (t1) in snap_2.
+        let snap2_list = store
+            .list_schema_changes(SchemaChangeListParams {
+                snapshot_id: Some(snap_2),
+                ..Default::default()
+            })
+            .await
+            .expect("list snap_2");
+        assert_eq!(
+            snap2_list.iter().map(|c| c.id).collect::<Vec<_>>(),
+            vec![id_move, id_stay]
+        );
+
+        // Status mutation must preserve snapshot index ordering and consistency.
+        {
+            let mut guard = store.write().expect("set status");
+            let updated = guard
+                .set_schema_change_status(
+                    id_move,
+                    SchemaChangeStatus::Resolved,
+                    Some(Uuid::new_v4()),
+                    Some(t2),
+                    Some("fixed".to_owned()),
+                )
+                .expect("updated");
+            assert_eq!(updated.status, SchemaChangeStatus::Resolved);
+        }
+        assert_schema_change_indexes_consistent(&store);
+
+        let snap2_unresolved = store
+            .list_schema_changes(SchemaChangeListParams {
+                snapshot_id: Some(snap_2),
+                status: Some(SchemaChangeStatus::Unresolved),
+                ..Default::default()
+            })
+            .await
+            .expect("snap_2 unresolved");
+        assert_eq!(
+            snap2_unresolved.iter().map(|c| c.id).collect::<Vec<_>>(),
+            vec![id_stay]
+        );
+
+        // Removing conn_a's schema changes must prune snap_2 while leaving conn_b / snap_b intact.
+        {
+            let mut guard = store.write().expect("remove conn_a");
+            guard.remove_schema_changes_for_connection(conn_a);
+            assert!(
+                !guard.schema_changes_by_snapshot.contains_key(&snap_2),
+                "empty snapshot bucket must be pruned on connection cleanup"
+            );
+            assert!(guard.schema_changes_by_snapshot.contains_key(&snap_b));
+        }
+        assert_schema_change_indexes_consistent(&store);
+
+        let snap2_after = store
+            .list_schema_changes(SchemaChangeListParams {
+                snapshot_id: Some(snap_2),
+                ..Default::default()
+            })
+            .await
+            .expect("snap_2 after cleanup");
+        assert!(snap2_after.is_empty());
+
+        let snap_b_after = store
+            .list_schema_changes(SchemaChangeListParams {
+                snapshot_id: Some(snap_b),
+                ..Default::default()
+            })
+            .await
+            .expect("snap_b after cleanup");
+        assert_eq!(
+            snap_b_after.iter().map(|c| c.id).collect::<Vec<_>>(),
+            vec![id_other]
+        );
+    }
+
+    #[tokio::test]
     async fn schema_drift_benchmark_10k_history_and_500_col_catalog() {
         let store = Arc::new(InMemoryStore::new());
         let op = mk_fast_user(&store, "op", vec![Role::Operator]).await;
@@ -36399,6 +36829,26 @@ mod tests {
         list_samples.sort();
         let list_p95 = list_samples[47];
 
+        // Benchmark snapshot-filtered paginated list_schema_changes across 50 iterations with 10,000 snapshot records.
+        let mut snap_list_samples = Vec::with_capacity(50);
+        for _ in 0..50 {
+            let start = std::time::Instant::now();
+            let page = store
+                .list_schema_changes(SchemaChangeListParams {
+                    connection_id: Some(conn.id),
+                    snapshot_id: Some(snap1.snapshot.id),
+                    limit: Some(50),
+                    offset: Some(0),
+                    ..Default::default()
+                })
+                .await
+                .expect("list snapshot page");
+            snap_list_samples.push(start.elapsed());
+            assert_eq!(page.len(), 50);
+        }
+        snap_list_samples.sort();
+        let snap_list_p95 = snap_list_samples[47];
+
         // Benchmark approve_policy_version auto-resolution with 10,001 records.
         let pv2 = store
             .create_policy_version(
@@ -36435,11 +36885,17 @@ mod tests {
         let approve_elapsed = t_approve.elapsed();
 
         eprintln!(
-            "[schema_drift_benchmark] 10k_history + 500_cols: blocking_p95={block_p95:?}, list_page_p95={list_p95:?}, approve={approve_elapsed:?}, complete_discovery={disc_elapsed:?}"
+            "[schema_drift_benchmark] 10k_history + 500_cols: blocking_p95={block_p95:?}, list_page_p95={list_p95:?}, snapshot_list_page_p95={snap_list_p95:?}, approve={approve_elapsed:?}, complete_discovery={disc_elapsed:?}"
         );
 
         assert_schema_change_indexes_consistent(&store);
-        let _ = (block_p95, list_p95, approve_elapsed, disc_elapsed);
+        let _ = (
+            block_p95,
+            list_p95,
+            snap_list_p95,
+            approve_elapsed,
+            disc_elapsed,
+        );
     }
 
     #[test]
