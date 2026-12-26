@@ -3216,6 +3216,9 @@ pub trait MetadataStore: Send + Sync {
     /// List all built-in and custom RBAC roles with assigned permissions and user counts.
     async fn list_roles(&self) -> Result<Vec<RoleRecord>>;
 
+    /// List the IDs of all users currently assigned to the given RBAC role name.
+    async fn list_user_ids_for_role(&self, role_name: &str) -> Result<Vec<Uuid>>;
+
     /// Create a custom RBAC role with granular permissions.
     ///
     /// # Security invariants
@@ -3438,8 +3441,9 @@ pub fn has_full_admin_permissions(permissions: &[Permission]) -> bool {
 /// Returns `true` when `action` is forbidden for `label` in `lower-env`.
 ///
 /// Mirrors `unbak_policy::PolicyCompiler`'s lower-env guardrails:
-/// - `phi.direct` and `free_text_possible_phi` forbid `keep`, `cast`, `generalize`, and `categorical`.
-/// - `secret` forbids `keep`, `cast`, `redact`, `generalize`, and `categorical`.
+/// - `phi.direct` and `free_text_possible_phi` forbid `keep`, `cast`, `generalize`,
+///   `categorical`, and `noise`.
+/// - `secret` forbids `keep`, `cast`, `redact`, `generalize`, `categorical`, and `noise`.
 pub(crate) const fn is_lower_env_action_forbidden(
     label: ClassificationLabel,
     action: ColumnAction,
@@ -3451,6 +3455,7 @@ pub(crate) const fn is_lower_env_action_forbidden(
                 | ColumnAction::Cast
                 | ColumnAction::Generalize
                 | ColumnAction::Categorical
+                | ColumnAction::Noise
         ),
         ClassificationLabel::Secret => matches!(
             action,
@@ -3459,6 +3464,7 @@ pub(crate) const fn is_lower_env_action_forbidden(
                 | ColumnAction::Redact
                 | ColumnAction::Generalize
                 | ColumnAction::Categorical
+                | ColumnAction::Noise
         ),
         ClassificationLabel::PhiQuasi
         | ClassificationLabel::Pii
@@ -3497,10 +3503,10 @@ pub(crate) fn forbidden_actions_for_column(
 ///   [`ColumnAction::Drop`], or uses [`ColumnAction::Drop`] as an override action.
 /// - `environment == PolicyEnvironment::LowerEnv` and any selected column lacks a classification,
 ///   any `phi.direct` or `free_text_possible_phi` column uses [`ColumnAction::Keep`],
-///   [`ColumnAction::Cast`], [`ColumnAction::Generalize`], or [`ColumnAction::Categorical`], or
-///   any `secret` column uses [`ColumnAction::Keep`], [`ColumnAction::Cast`],
-///   [`ColumnAction::Redact`], [`ColumnAction::Generalize`], or [`ColumnAction::Categorical`]
-///   (directly or via `column_overrides`).
+///   [`ColumnAction::Cast`], [`ColumnAction::Generalize`], [`ColumnAction::Categorical`], or
+///   [`ColumnAction::Noise`], or any `secret` column uses [`ColumnAction::Keep`],
+///   [`ColumnAction::Cast`], [`ColumnAction::Redact`], [`ColumnAction::Generalize`],
+///   [`ColumnAction::Categorical`], or [`ColumnAction::Noise`] (directly or via `column_overrides`).
 pub fn validate_policy_definition(
     environment: PolicyEnvironment,
     definition: &PolicyDefinition,
@@ -4364,7 +4370,7 @@ const fn semi_structured_leaf_action(
         ColumnAction::XmlMask => SemiStructuredLeafAction::XmlMask,
         ColumnAction::CharacterScramble => SemiStructuredLeafAction::CharacterScramble,
         ColumnAction::RegexMask => SemiStructuredLeafAction::RegexMask,
-        ColumnAction::Noise => SemiStructuredLeafAction::Noise { zero_scale: false },
+        ColumnAction::Noise => SemiStructuredLeafAction::Noise,
         ColumnAction::Constant => SemiStructuredLeafAction::Constant,
         ColumnAction::Categorical => SemiStructuredLeafAction::Categorical,
         ColumnAction::CustomCategorical => SemiStructuredLeafAction::CustomCategorical,
@@ -9609,6 +9615,7 @@ mod tests {
                 ColumnAction::Keep,
                 ColumnAction::Generalize,
                 ColumnAction::Cast,
+                ColumnAction::Noise,
                 ColumnAction::Categorical,
             ]
         );
@@ -9621,6 +9628,7 @@ mod tests {
                 ColumnAction::Keep,
                 ColumnAction::Generalize,
                 ColumnAction::Cast,
+                ColumnAction::Noise,
                 ColumnAction::Categorical,
             ]
         );
@@ -9634,6 +9642,7 @@ mod tests {
                 ColumnAction::Redact,
                 ColumnAction::Generalize,
                 ColumnAction::Cast,
+                ColumnAction::Noise,
                 ColumnAction::Categorical,
             ]
         );

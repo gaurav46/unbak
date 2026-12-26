@@ -217,9 +217,9 @@ describe('PolicyColumnGrid column comments and filter', () => {
       />,
     );
 
-    // phi.direct disables keep, generalize, cast, categorical; keeps tokenize & redact enabled.
+    // phi.direct disables keep, generalize, cast, noise, categorical; keeps tokenize & redact enabled.
     const ssnSelect = screen.getByLabelText<HTMLSelectElement>('Action for dbo.Patients.ssn');
-    for (const action of ['keep', 'generalize', 'cast', 'categorical']) {
+    for (const action of ['keep', 'generalize', 'cast', 'noise', 'categorical']) {
       expect(
         within(ssnSelect).getByRole('option', { name: new RegExp(`^${action}\\b`) }),
       ).toBeDisabled();

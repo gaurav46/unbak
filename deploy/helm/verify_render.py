@@ -412,6 +412,7 @@ def verify_custom_overrides(server_flags: set[str], worker_flags: set[str]) -> N
             "server.allowMultiReplicaInMemory=true",
             "server.corsOrigins[0]=https://ui.example.com",
             "server.corsOrigins[1]=https://admin.example.com",
+            "server.publicUrl=https://console.example.com",
             "server.bootstrap.admin.user=ops-admin",
             "server.bootstrap.approver.existingSecretName=unbak-bootstrap-approver",
             "server.bootstrap.approver.user=privacy-approver",
@@ -431,6 +432,7 @@ def verify_custom_overrides(server_flags: set[str], worker_flags: set[str]) -> N
         "--bind=0.0.0.0:9090",
         "--cors-origin=https://ui.example.com",
         "--cors-origin=https://admin.example.com",
+        "--public-url=https://console.example.com",
         "--bootstrap-admin-user=ops-admin",
         "--bootstrap-admin-password-file=/run/secrets/unbak/bootstrap-admin/password",
         "--bootstrap-approver-user=privacy-approver",
@@ -441,6 +443,38 @@ def verify_custom_overrides(server_flags: set[str], worker_flags: set[str]) -> N
     server_env = {e["name"]: e.get("value") for e in server_container.get("env", [])}
     assert server_env["UNBAK_LISTEN_ADDR"] == "0.0.0.0:9090"
     assert not (extract_flag_names(server_args) - server_flags)
+
+    # Whitespace-only or malformed server.publicUrl fails at render time.
+    for bad_public_url in [
+        "   ",
+        "ftp://console.example.com",
+        "https://:8080",
+        "https://console.example.com:",
+        "https://console.example.com:notaport",
+        "https://console.example.com:99999",
+        "https://console.example.com:0",
+        "https://console.example.com/app",
+        "https://user:pass@console.example.com",
+        "https://console.example.com?a=1",
+        "https://console.example.com#frag",
+        r"https://console.example.com\\evil",
+    ]:
+        render_chart_expect_failure(
+            [f"server.publicUrl={bad_public_url}"],
+            "server.publicUrl",
+        )
+    # Valid trailing-slash, host:port, and IPv6 origins render cleanly.
+    for valid_public_url in [
+        "https://console.example.com:8443/",
+        "http://[::1]:5173/",
+    ]:
+        valid_docs = render_chart([f"server.publicUrl={valid_public_url}"])
+        valid_args = find_deployment(valid_docs, "-server")["spec"]["template"]["spec"][
+            "containers"
+        ][0]["args"]
+        assert f"--public-url={valid_public_url}" in valid_args, (
+            f"unexpected server args: {valid_args}"
+        )
 
     server_mounts = {m["name"]: m for m in server_container["volumeMounts"]}
     assert server_mounts["bootstrap-approver"]["mountPath"] == "/run/secrets/unbak/bootstrap-approver"

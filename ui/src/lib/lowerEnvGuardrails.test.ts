@@ -42,27 +42,30 @@ describe('lowerEnvGuardrails', () => {
     expect(new Set(POLICY_COLUMN_ACTIONS).size).toBe(allSchemaActions.length);
   });
 
-  it('forbids keep, generalize, cast, and categorical for phi.direct and free_text_possible_phi in lower-env', () => {
+  it('forbids keep, generalize, cast, noise, and categorical for phi.direct and free_text_possible_phi in lower-env', () => {
     expect(getLowerEnvForbiddenActions('lower-env', 'phi.direct')).toEqual([
       'keep',
       'generalize',
       'cast',
+      'noise',
       'categorical',
     ]);
     expect(getLowerEnvForbiddenActions('lower-env', 'free_text_possible_phi')).toEqual([
       'keep',
       'generalize',
       'cast',
+      'noise',
       'categorical',
     ]);
   });
 
-  it('forbids keep, redact, generalize, cast, and categorical for secret in lower-env', () => {
+  it('forbids keep, redact, generalize, cast, noise, and categorical for secret in lower-env', () => {
     expect(getLowerEnvForbiddenActions('lower-env', 'secret')).toEqual([
       'keep',
       'redact',
       'generalize',
       'cast',
+      'noise',
       'categorical',
     ]);
   });
@@ -105,6 +108,7 @@ describe('lowerEnvGuardrails', () => {
       'keep',
       'generalize',
       'cast',
+      'noise',
       'categorical',
     ]);
     expect(getUnionLowerEnvForbiddenActions('lower-env', ['phi.direct', 'secret'])).toEqual([
@@ -112,6 +116,7 @@ describe('lowerEnvGuardrails', () => {
       'redact',
       'generalize',
       'cast',
+      'noise',
       'categorical',
     ]);
     expect(getUnionLowerEnvForbiddenActions('prod-analytics', ['phi.direct', 'secret'])).toEqual(

@@ -4774,7 +4774,7 @@ describe('TransformPresetDrawer', () => {
     const actionSelect = within(dialog).getByLabelText<HTMLSelectElement>(/^action$/i);
     expect(actionSelect).toHaveValue('categorical');
     expect(actionSelect).toHaveAttribute('aria-invalid', 'true');
-    for (const action of ['keep', 'generalize', 'cast', 'categorical']) {
+    for (const action of ['keep', 'generalize', 'cast', 'noise', 'categorical']) {
       expect(
         within(actionSelect).getByRole('option', { name: new RegExp(`^${action}\\b`) }),
       ).toBeDisabled();
