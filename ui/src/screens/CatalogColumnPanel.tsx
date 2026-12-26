@@ -446,7 +446,25 @@ export function CatalogColumnPanel({
       .filter((group) => group.options.length > 0);
   }, [facetGroups, facetSearch]);
 
-  const popoverResetKey = `${allTablesMode ? 'all' : (activeTable?.id ?? '')}:${columnFilter}:${serializedFacetFilters}`;
+  const popoverResetKey = `${selection.snapshotId ?? ''}:${allTablesMode ? 'all' : (activeTable?.id ?? '')}:${columnFilter}:${serializedFacetFilters}`;
+  const filtersContextKey = `${selection.snapshotId ?? ''}:${activeTable?.id ?? ''}:${String(allTablesMode)}`;
+  const [prevFiltersContextKey, setPrevFiltersContextKey] = useState(filtersContextKey);
+  if (prevFiltersContextKey !== filtersContextKey) {
+    setPrevFiltersContextKey(filtersContextKey);
+    if (isFiltersOpen) {
+      setIsFiltersOpen(false);
+    }
+    if (facetSearch !== '') {
+      setFacetSearch('');
+    }
+  }
+
+  useEffect(() => {
+    if (scrollContainerRef.current) {
+      scrollContainerRef.current.scrollTop = 0;
+      scrollContainerRef.current.scrollLeft = 0;
+    }
+  }, [activeTable?.id, allTablesMode, selection.snapshotId]);
 
   useEffect(() => {
     if (!hasFilteredRef.current) return;

@@ -1103,7 +1103,7 @@ describe('CatalogExplorerScreen and SnapshotPicker', () => {
     expect(screen.getByText('Showing 9 of 9 columns')).toBeInTheDocument();
   });
 
-  it('resets columnFilter and unsupportedOnly when switching tables, All Tables mode, or snapshots', async () => {
+  it('persists columnFilter and unsupportedOnly across tables, All Tables mode, and same-connection snapshots, and resets on connection switch', async () => {
     const user = userEvent.setup();
     renderAppAs('alex.steward', 'catalog');
 
@@ -1117,26 +1117,29 @@ describe('CatalogExplorerScreen and SnapshotPicker', () => {
 
     await user.click(screen.getByRole('button', { name: /Encounters/ }));
     expect(await screen.findByRole('heading', { name: 'dbo.Encounters' })).toBeInTheDocument();
-    expect(screen.getByLabelText(/filter columns by name, type, or label/i)).toHaveValue('');
-    expect(screen.getByLabelText(/unsupported types only/i)).not.toBeChecked();
+    expect(screen.getByLabelText(/filter columns by name, type, or label/i)).toHaveValue('ssn');
+    expect(screen.getByLabelText(/unsupported types only/i)).toBeChecked();
 
-    // Apply filters on dbo.Encounters, then toggle All Tables mode.
-    await user.type(screen.getByLabelText(/filter columns by name, type, or label/i), 'diagnosis');
-    await user.click(screen.getByLabelText(/unsupported types only/i));
+    // Toggle All Tables mode; active filters persist.
     const treeAside = screen.getByRole('complementary', { name: /schema and table tree/i });
     await user.click(within(treeAside).getByRole('button', { name: /^all tables$/i }));
     expect(screen.getByRole('heading', { name: 'All Tables' })).toBeInTheDocument();
-    expect(screen.getByLabelText(/filter columns by name, type, or label/i)).toHaveValue('');
-    expect(screen.getByLabelText(/unsupported types only/i)).not.toBeChecked();
+    expect(screen.getByLabelText(/filter columns by name, type, or label/i)).toHaveValue('ssn');
+    expect(screen.getByLabelText(/unsupported types only/i)).toBeChecked();
 
-    // Apply filters in All Tables mode, then switch snapshot.
-    await user.type(screen.getByLabelText(/filter columns by name, type, or label/i), 'patient_id');
-    await user.click(screen.getByLabelText(/unsupported types only/i));
+    // Switch snapshot within the same connection; active filters persist.
     const snapSelect = screen.getByLabelText(/^snapshot$/i);
     await user.selectOptions(snapSelect, SNAP_CLINICAL_FULL);
     await waitFor(() => {
       expect(snapSelect).toHaveValue(SNAP_CLINICAL_FULL);
     });
+    expect(screen.getByLabelText(/filter columns by name, type, or label/i)).toHaveValue('ssn');
+    expect(screen.getByLabelText(/unsupported types only/i)).toBeChecked();
+
+    // Switch to a different connection; CatalogColumnPanel remounts and resets all filters.
+    const connSelect = screen.getByLabelText(/^connection$/i);
+    await user.selectOptions(connSelect, CONN_CLAIMS);
+    expect(await within(treeAside).findByRole('button', { name: /claims/i })).toBeInTheDocument();
     expect(screen.getByLabelText(/filter columns by name, type, or label/i)).toHaveValue('');
     expect(screen.getByLabelText(/unsupported types only/i)).not.toBeChecked();
   });
@@ -1335,7 +1338,7 @@ describe('CatalogExplorerScreen and SnapshotPicker', () => {
     expect(screen.getByRole('button', { name: /^filters$/i })).toHaveFocus();
   });
 
-  it('filters by foreign key and classification in All Tables mode and resets facets on mode switch', async () => {
+  it('filters by foreign key and classification in All Tables mode, persists facets across mode switches, and resets on connection switch', async () => {
     const user = userEvent.setup();
     renderAppAs('alex.steward', 'catalog');
 
@@ -1350,15 +1353,23 @@ describe('CatalogExplorerScreen and SnapshotPicker', () => {
     const popover = screen.getByRole('dialog', { name: /filter columns/i });
     const keyRoleGroup = within(popover).getByRole('group', { name: /^key role$/i });
     await user.click(within(keyRoleGroup).getByLabelText(/foreign key/i));
-    await user.keyboard('{Escape}');
 
     const table = screen.getByRole('table', { name: 'All Tables' });
     expect(within(table).getByText('patient_id')).toBeInTheDocument();
     expect(screen.getByText('Key Role: Foreign key')).toBeInTheDocument();
 
-    // Switching back to a single table resets active facets automatically.
+    // Switching back to a single table closes the popover while keeping active facets intact.
     await user.click(within(treeAside).getByRole('button', { name: /Patients/i }));
     expect(await screen.findByRole('heading', { name: 'dbo.Patients' })).toBeInTheDocument();
+    expect(screen.queryByRole('dialog', { name: /filter columns/i })).not.toBeInTheDocument();
+    expect(screen.getByRole('region', { name: /active column filters/i })).toBeInTheDocument();
+    expect(screen.getByText('Key Role: Foreign key')).toBeInTheDocument();
+    expect(screen.getByText('No columns match the current filter.')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^clear filter$/i })).toBeInTheDocument();
+
+    // Switching connections resets all active facet filters.
+    await user.selectOptions(screen.getByLabelText(/^connection$/i), CONN_CLAIMS);
+    expect(await screen.findByRole('heading', { name: 'public.claims' })).toBeInTheDocument();
     expect(
       screen.queryByRole('region', { name: /active column filters/i }),
     ).not.toBeInTheDocument();
@@ -1835,5 +1846,369 @@ describe('CatalogExplorerScreen and SnapshotPicker', () => {
     await waitFor(() => {
       expect(discoverCount).toBe(1);
     });
+  });
+
+  it('adopts an active external discovery scan, auto-loads the completed snapshot with status strip, and preserves column filters', async () => {
+    const user = userEvent.setup();
+    const externalJobId = '00000000-0000-4000-8019-000000000811';
+    const freshSnapshotId = '00000000-0000-4000-8004-000000000811';
+    let includeFreshSnapshot = false;
+    let currentJob: DiscoveryJob = {
+      id: externalJobId,
+      connection_id: CONN_CLINICAL,
+      status: 'leased',
+      trigger_source: 'scheduler',
+      requested_by: '00000000-0000-4000-8001-000000000002',
+      lease_owner: 'worker-01',
+      lease_expires_at: new Date(Date.now() + 60_000).toISOString(),
+      snapshot_id: null,
+      tables_discovered: 0,
+      suggestions_registered: 0,
+      error_detail: null,
+      created_at: new Date().toISOString(),
+      started_at: new Date().toISOString(),
+      finished_at: null,
+    };
+
+    server.use(
+      http.get(`${API_BASE}/connections/${CONN_CLINICAL}/discovery-jobs`, () =>
+        HttpResponse.json([currentJob]),
+      ),
+      http.get(`${API_BASE}/connections/${CONN_CLINICAL}/snapshots`, () => {
+        const base = [
+          {
+            id: SNAP_CLINICAL_FULL,
+            connection_id: CONN_CLINICAL,
+            snapshot_key: 'full-2026-12-01.bak',
+            database_name: 'ClinicalDB',
+            discovered_at: '2026-12-01T02:00:00Z',
+          },
+        ];
+        return HttpResponse.json(
+          includeFreshSnapshot
+            ? [
+                {
+                  id: freshSnapshotId,
+                  connection_id: CONN_CLINICAL,
+                  snapshot_key: 'external-2026-12-26.bak',
+                  database_name: 'ClinicalDB',
+                  discovered_at: '2026-12-26T04:00:00Z',
+                },
+                ...base,
+              ]
+            : base,
+        );
+      }),
+      http.get(`${API_BASE}/snapshots/${freshSnapshotId}/catalog`, () =>
+        HttpResponse.json({
+          snapshot: {
+            id: freshSnapshotId,
+            connection_id: CONN_CLINICAL,
+            snapshot_key: 'external-2026-12-26.bak',
+            database_name: 'ClinicalDB',
+            discovered_at: '2026-12-26T04:00:00Z',
+          },
+          tables: [
+            {
+              id: '00000000-0000-4000-8005-000000000811',
+              schema_name: 'dbo',
+              table_name: 'ExternalDischarges',
+              description: 'Externally discovered discharges table',
+              row_count_estimate: 120,
+              primary_key: ['discharge_id'],
+              foreign_keys: [],
+              columns: [
+                {
+                  id: '00000000-0000-4000-8006-000000000811',
+                  name: 'discharge_id',
+                  ordinal: 1,
+                  logical_type: 'int64',
+                  native_type: 'bigint',
+                  nullable: false,
+                  is_primary_key: true,
+                  classification_label: 'public',
+                  description: null,
+                  unsupported_reason: null,
+                },
+              ],
+            },
+          ],
+        }),
+      ),
+    );
+
+    renderAppAs('alex.steward', 'catalog');
+    expect(await screen.findByRole('heading', { name: 'dbo.Patients' })).toBeInTheDocument();
+
+    // Active external scan is shown immediately.
+    const statusStrip = await screen.findByTestId('catalog-discovery-status-strip');
+    expect(within(statusStrip).getByRole('status')).toHaveTextContent(
+      /scanning source via worker-01/i,
+    );
+
+    // Apply a column filter before the external scan completes.
+    await user.type(screen.getByLabelText(/filter columns by name, type, or label/i), 'discharge');
+    expect(screen.getByLabelText(/filter columns by name, type, or label/i)).toHaveValue(
+      'discharge',
+    );
+
+    // Complete the external scan and emit realtime update.
+    includeFreshSnapshot = true;
+    currentJob = {
+      ...currentJob,
+      status: 'completed',
+      snapshot_id: freshSnapshotId,
+      tables_discovered: 1,
+      suggestions_registered: 3,
+      finished_at: new Date().toISOString(),
+    };
+    act(() => {
+      emitSimulatedRemotePacket({
+        event: {
+          id: '00000000-0000-4000-8fff-000000000811',
+          seq: 9811,
+          occurred_at: new Date().toISOString(),
+          kind: 'discovery_job_updated',
+          screen: 'connections',
+          actor_id: '00000000-0000-4000-8001-000000000002',
+          actor_username: 'riley.operator',
+          actor_role: 'operator',
+          resource_kind: 'discovery_job',
+          resource_id: externalJobId,
+          parent_id: CONN_CLINICAL,
+          summary: 'External discovery job completed',
+          affected_user_ids: null,
+          severity: 'success',
+        },
+      });
+    });
+
+    expect(
+      await screen.findByRole('heading', { name: 'dbo.ExternalDischarges' }),
+    ).toBeInTheDocument();
+    expect(screen.getByLabelText(/^snapshot$/i)).toHaveValue(freshSnapshotId);
+    expect(
+      within(screen.getByTestId('catalog-discovery-status-strip')).getByRole('status'),
+    ).toHaveTextContent(
+      /last scan completed by worker-01 · 1 table discovered · 3 classification suggestions ready/i,
+    );
+    expect(screen.getByLabelText(/filter columns by name, type, or label/i)).toHaveValue(
+      'discharge',
+    );
+  });
+
+  it('shows Discovery scan cancelled when an adopted external scan is cancelled remotely', async () => {
+    const externalJobId = '00000000-0000-4000-8019-000000000812';
+    let currentJob: DiscoveryJob = {
+      id: externalJobId,
+      connection_id: CONN_CLINICAL,
+      status: 'pending',
+      trigger_source: 'manual',
+      requested_by: '00000000-0000-4000-8001-000000000002',
+      lease_owner: null,
+      lease_expires_at: null,
+      snapshot_id: null,
+      tables_discovered: 0,
+      suggestions_registered: 0,
+      error_detail: null,
+      created_at: new Date().toISOString(),
+      started_at: null,
+      finished_at: null,
+    };
+
+    server.use(
+      http.get(`${API_BASE}/connections/${CONN_CLINICAL}/discovery-jobs`, () =>
+        HttpResponse.json([currentJob]),
+      ),
+    );
+
+    renderAppAs('alex.steward', 'catalog');
+    expect(await screen.findByRole('heading', { name: 'dbo.Patients' })).toBeInTheDocument();
+
+    const statusStrip = await screen.findByTestId('catalog-discovery-status-strip');
+    expect(within(statusStrip).getByRole('status')).toHaveTextContent(/discovery scan queued/i);
+
+    // Cancel the scan externally and broadcast the update.
+    currentJob = {
+      ...currentJob,
+      status: 'cancelled',
+      finished_at: new Date().toISOString(),
+    };
+    act(() => {
+      emitSimulatedRemotePacket({
+        event: {
+          id: '00000000-0000-4000-8fff-000000000812',
+          seq: 9812,
+          occurred_at: new Date().toISOString(),
+          kind: 'discovery_job_updated',
+          screen: 'connections',
+          actor_id: '00000000-0000-4000-8001-000000000002',
+          actor_username: 'riley.operator',
+          actor_role: 'operator',
+          resource_kind: 'discovery_job',
+          resource_id: externalJobId,
+          parent_id: CONN_CLINICAL,
+          summary: 'External discovery job cancelled',
+          affected_user_ids: null,
+          severity: 'info',
+        },
+      });
+    });
+
+    expect(
+      await within(screen.getByTestId('catalog-discovery-status-strip')).findByText(
+        /discovery scan cancelled\./i,
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it('keeps discovery status strip and discovery query error visible when snapshotsQuery fails', async () => {
+    const activeJob: DiscoveryJob = {
+      id: '00000000-0000-4000-8019-000000000813',
+      connection_id: CONN_CLINICAL,
+      status: 'leased',
+      trigger_source: 'manual',
+      requested_by: '00000000-0000-4000-8001-000000000002',
+      lease_owner: 'worker-03',
+      lease_expires_at: new Date(Date.now() + 60_000).toISOString(),
+      snapshot_id: null,
+      tables_discovered: 0,
+      suggestions_registered: 0,
+      error_detail: null,
+      created_at: new Date().toISOString(),
+      started_at: new Date().toISOString(),
+      finished_at: null,
+    };
+
+    server.use(
+      http.get(`${API_BASE}/connections/${CONN_CLINICAL}/snapshots`, () =>
+        HttpResponse.json({ message: 'snapshot store unavailable' }, { status: 500 }),
+      ),
+      http.get(`${API_BASE}/connections/${CONN_CLINICAL}/discovery-jobs`, () =>
+        HttpResponse.json([activeJob]),
+      ),
+    );
+
+    const { unmount } = renderAppAs('riley.operator', 'catalog');
+    const statusStrip = await screen.findByTestId('catalog-discovery-status-strip');
+    expect(within(statusStrip).getByRole('status')).toHaveTextContent(
+      /scanning source via worker-03/i,
+    );
+    unmount();
+
+    // When both snapshots and discovery-jobs fail, the discovery error alert still renders.
+    server.use(
+      http.get(`${API_BASE}/connections/${CONN_CLINICAL}/snapshots`, () =>
+        HttpResponse.json({ error: 'snapshot store unavailable' }, { status: 500 }),
+      ),
+      http.get(`${API_BASE}/connections/${CONN_CLINICAL}/discovery-jobs`, () =>
+        HttpResponse.json({ error: 'discovery queue unreachable' }, { status: 500 }),
+      ),
+    );
+
+    renderAppAs('riley.operator', 'catalog');
+    const discoveryError = await screen.findByText(/unable to check discovery scan status:/i);
+    const discoveryAlert = discoveryError.closest('[role="alert"]');
+    expect(discoveryAlert).not.toBeNull();
+    expect(
+      within(discoveryAlert as HTMLElement).getByRole('button', { name: /^retry$/i }),
+    ).toBeEnabled();
+  });
+
+  it('does not adopt historical completed jobs on initial mount and ignores old connection external scan completion after switching connections', async () => {
+    const user = userEvent.setup();
+    const historicalSnapshotId = '00000000-0000-4000-8004-000000000814';
+    const historicalJob: DiscoveryJob = {
+      id: '00000000-0000-4000-8019-000000000814',
+      connection_id: CONN_CLINICAL,
+      status: 'completed',
+      trigger_source: 'manual',
+      requested_by: '00000000-0000-4000-8001-000000000002',
+      lease_owner: 'worker-01',
+      lease_expires_at: null,
+      snapshot_id: historicalSnapshotId,
+      tables_discovered: 4,
+      suggestions_registered: 2,
+      error_detail: null,
+      created_at: '2026-12-01T00:00:00Z',
+      started_at: '2026-12-01T00:00:01Z',
+      finished_at: '2026-12-01T00:00:10Z',
+    };
+
+    server.use(
+      http.get(`${API_BASE}/connections/${CONN_CLINICAL}/discovery-jobs`, () =>
+        HttpResponse.json([historicalJob]),
+      ),
+    );
+
+    const { unmount } = renderAppAs('alex.steward', 'catalog');
+    expect(await screen.findByRole('heading', { name: 'dbo.Patients' })).toBeInTheDocument();
+    expect(screen.queryByTestId('catalog-discovery-status-strip')).not.toBeInTheDocument();
+    expect(screen.getByLabelText(/^snapshot$/i)).not.toHaveValue(historicalSnapshotId);
+    unmount();
+
+    // Switching connections while an external scan is active ignores the old connection's completion.
+    let clinicalJob: DiscoveryJob = {
+      id: '00000000-0000-4000-8019-000000000815',
+      connection_id: CONN_CLINICAL,
+      status: 'leased',
+      trigger_source: 'scheduler',
+      requested_by: '00000000-0000-4000-8001-000000000002',
+      lease_owner: 'worker-01',
+      lease_expires_at: new Date(Date.now() + 60_000).toISOString(),
+      snapshot_id: null,
+      tables_discovered: 0,
+      suggestions_registered: 0,
+      error_detail: null,
+      created_at: new Date().toISOString(),
+      started_at: new Date().toISOString(),
+      finished_at: null,
+    };
+
+    server.use(
+      http.get(`${API_BASE}/connections/${CONN_CLINICAL}/discovery-jobs`, () =>
+        HttpResponse.json([clinicalJob]),
+      ),
+    );
+
+    renderAppAs('alex.steward', 'catalog');
+    expect(await screen.findByRole('heading', { name: 'dbo.Patients' })).toBeInTheDocument();
+    await screen.findByTestId('catalog-discovery-status-strip');
+
+    await user.selectOptions(screen.getByLabelText(/^connection$/i), CONN_CLAIMS);
+    expect(await screen.findByRole('heading', { name: 'public.claims' })).toBeInTheDocument();
+
+    clinicalJob = {
+      ...clinicalJob,
+      status: 'completed',
+      snapshot_id: '00000000-0000-4000-8004-000000000815',
+      tables_discovered: 2,
+      finished_at: new Date().toISOString(),
+    };
+    act(() => {
+      emitSimulatedRemotePacket({
+        event: {
+          id: '00000000-0000-4000-8fff-000000000815',
+          seq: 9815,
+          occurred_at: new Date().toISOString(),
+          kind: 'discovery_job_updated',
+          screen: 'connections',
+          actor_id: '00000000-0000-4000-8001-000000000002',
+          actor_username: 'riley.operator',
+          actor_role: 'operator',
+          resource_kind: 'discovery_job',
+          resource_id: clinicalJob.id,
+          parent_id: CONN_CLINICAL,
+          summary: 'External discovery job completed',
+          affected_user_ids: null,
+          severity: 'success',
+        },
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByLabelText(/^connection$/i)).toHaveValue(CONN_CLAIMS);
+    });
+    expect(screen.getByRole('heading', { name: 'public.claims' })).toBeInTheDocument();
   });
 });
