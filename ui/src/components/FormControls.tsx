@@ -734,6 +734,7 @@ export function ActionButton({
   title,
   'aria-describedby': ariaDescribedBy,
   'aria-disabled': ariaDisabledProp,
+  'aria-busy': ariaBusyProp,
   onClick,
   children,
   className,
@@ -762,7 +763,7 @@ export function ActionButton({
         type={type}
         disabled={isNativeDisabled}
         aria-disabled={isSoftDisabled ? true : ariaDisabledProp}
-        aria-busy={pending ? true : undefined}
+        aria-busy={pending ? true : ariaBusyProp}
         onClick={onClick || isSoftDisabled ? handleClick : undefined}
         title={showReason ? (title ?? disabledReason) : title}
         aria-describedby={describedBy}
@@ -843,6 +844,7 @@ export function Switch({
   title,
   'aria-describedby': ariaDescribedBy,
   'aria-disabled': ariaDisabledProp,
+  'aria-busy': ariaBusyProp,
   onClick,
   className,
   ...props
@@ -873,7 +875,7 @@ export function Switch({
         aria-checked={checked}
         disabled={isNativeDisabled}
         aria-disabled={isSoftDisabled ? true : ariaDisabledProp}
-        aria-busy={pending ? true : undefined}
+        aria-busy={pending ? true : ariaBusyProp}
         onClick={onClick || isSoftDisabled ? handleClick : undefined}
         title={showReason ? (title ?? disabledReason) : title}
         aria-describedby={describedBy}
