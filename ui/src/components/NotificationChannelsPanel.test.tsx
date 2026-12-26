@@ -110,7 +110,9 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
     await user.click(newSecretBtn);
 
     const dialog = screen.getByRole('dialog');
-    expect(within(dialog).getByLabelText(/purpose/i)).toHaveValue('webhook_signing');
+    const purposeSelect = within(dialog).getByLabelText(/purpose/i);
+    expect(purposeSelect).toHaveValue('webhook_signing');
+    expect(within(purposeSelect).getAllByRole('option')).toHaveLength(1);
     await user.type(within(dialog).getByLabelText(/secret name/i), 'siem-inline-hmac');
     await user.type(within(dialog).getByLabelText(/secret value/i), 'whsec_inline_secret_value');
     await user.click(within(dialog).getByRole('button', { name: /save secret/i }));
@@ -139,7 +141,7 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
     ).toBeInTheDocument();
   });
 
-  it('disables inline + New Secret when user has keys:read but lacks keys:manage', async () => {
+  it('locks webhook signing secret controls and signed URL when user has keys:read but lacks keys:manage', async () => {
     const user = userEvent.setup();
     const baseSession = issueMockSession('casey.admin');
     const limitedSession = {
@@ -158,9 +160,44 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
 
     const newSecretBtn = within(formRegion).getByRole('button', { name: /\+ new secret/i });
     expect(newSecretBtn).toBeDisabled();
+    expect(within(formRegion).getByLabelText(/signing secret/i)).toBeDisabled();
+    expect(
+      within(formRegion).getByText(/attaching or changing a signing secret requires/i),
+    ).toHaveTextContent(/keys:manage.*admin role/i);
+
+    // When keys lookup fails while editing a signed webhook, fallback TextInput is also locked.
+    server.use(
+      http.get(`${API_BASE}/keys`, () =>
+        HttpResponse.json(
+          { error: { code: 'internal_error', message: 'Key catalog temporarily unavailable' } },
+          { status: 500 },
+        ),
+      ),
+    );
+    const channelsRegion = screen.getByRole('region', { name: /configured alert channels/i });
+    const pagerDutyCard = (
+      await within(channelsRegion).findByText('PagerDuty Security Webhook')
+    ).closest('li')!;
+    await user.click(
+      within(pagerDutyCard).getByRole('button', { name: /^edit pagerduty security webhook$/i }),
+    );
+    await user.click(await screen.findByRole('button', { name: /discard changes/i }));
+
+    const editForm = screen.getByRole('region', { name: /edit alert channel/i });
+    expect(within(editForm).getByRole('button', { name: /slack webhook/i })).toBeDisabled();
+    expect(within(editForm).getByRole('button', { name: /generic https/i })).toBeDisabled();
+    expect(within(editForm).getByRole('button', { name: /^email$/i })).toBeDisabled();
+    expect(within(editForm).getByText(/target type requires/i)).toHaveTextContent(
+      /keys:manage.*admin role/i,
+    );
+    expect(within(editForm).getByLabelText(/endpoint url/i)).toBeDisabled();
+    expect(within(editForm).getByText(/endpoint url requires/i)).toHaveTextContent(
+      /keys:manage.*admin role/i,
+    );
+    expect(within(editForm).getByLabelText(/signing secret/i)).toBeDisabled();
   });
 
-  it('defaults Operator directly to Alert Channels & Webhooks and lets them attach and clear a signing secret UUID without keys:read', async () => {
+  it('defaults Operator directly to Alert Channels & Webhooks and locks webhook secret and signed URL fields', async () => {
     const user = userEvent.setup();
     renderAppAs('riley.operator', 'security');
 
@@ -171,60 +208,159 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
     });
     expect(await within(channelsRegion).findByText('Slack #data-platform-ops')).toBeInTheDocument();
 
-    // Operator sees Signing secret ID (optional UUID) text input instead of a select dropdown.
+    // Operator sees a locked Signing secret ID input instead of a select dropdown on a new webhook,
+    // while Endpoint URL remains editable for creating an unsigned webhook.
     const formRegion = screen.getByRole('region', { name: /new alert channel/i });
     await user.click(within(formRegion).getByRole('button', { name: /generic https/i }));
     expect(
       within(formRegion).queryByRole('button', { name: /\+ new secret/i }),
     ).not.toBeInTheDocument();
 
+    const newUrlInput = within(formRegion).getByLabelText(/endpoint url/i);
+    expect(newUrlInput).toBeEnabled();
     const secretUuidInput = within(formRegion).getByLabelText(
       /signing secret id \(optional uuid\)/i,
     );
     expect(secretUuidInput.tagName).toBe('INPUT');
-
-    await user.type(within(formRegion).getByLabelText(/^name$/i), 'SIEM Incident Webhook');
-    await user.type(
-      within(formRegion).getByLabelText(/endpoint url/i),
-      'https://hooks.example.com/unbak-alerts',
-    );
-    await user.type(secretUuidInput, SECRET_PAGERDUTY_WEBHOOK);
-    await user.click(within(formRegion).getByRole('button', { name: /save channel/i }));
-
+    expect(secretUuidInput).toBeDisabled();
     expect(
-      await within(formRegion).findByText(/saved alert channel "siem incident webhook"/i),
+      within(formRegion).getByText(/attaching or changing a signing secret requires/i),
+    ).toHaveTextContent(/keys:manage.*admin role/i);
+
+    // Operator can create an unsigned Generic HTTPS webhook and later edit its Endpoint URL freely.
+    await user.type(within(formRegion).getByLabelText(/^name$/i), 'Unsigned Ops Webhook');
+    await user.type(newUrlInput, 'https://hooks.example.com/unsigned-ops');
+    await user.click(within(formRegion).getByRole('button', { name: /save channel/i }));
+    expect(
+      await within(formRegion).findByText(/saved alert channel "unsigned ops webhook"/i),
     ).toBeInTheDocument();
 
-    // Newly created channel displays HMAC-SHA256 signed badge.
-    const siemHeading = await within(channelsRegion).findByText('SIEM Incident Webhook');
-    const siemCard = siemHeading.closest('li')!;
-    expect(within(siemCard).getByText(/hmac-sha256 signed/i)).toBeInTheDocument();
-
-    // Operator can edit the channel and clear the signing secret UUID via the inline Clear button.
+    const unsignedCard = (await within(channelsRegion).findByText('Unsigned Ops Webhook')).closest(
+      'li',
+    )!;
     await user.click(
-      within(siemCard).getByRole('button', { name: /^edit siem incident webhook$/i }),
+      within(unsignedCard).getByRole('button', { name: /^edit unsigned ops webhook$/i }),
+    );
+    const unsignedEditForm = screen.getByRole('region', { name: /edit alert channel/i });
+    expect(within(unsignedEditForm).getByRole('button', { name: /slack webhook/i })).toBeEnabled();
+    expect(within(unsignedEditForm).getByRole('button', { name: /generic https/i })).toBeEnabled();
+    expect(within(unsignedEditForm).getByRole('button', { name: /^email$/i })).toBeEnabled();
+    expect(within(unsignedEditForm).getByLabelText(/endpoint url/i)).toBeEnabled();
+    expect(
+      within(unsignedEditForm).getByLabelText(/signing secret id \(optional uuid\)/i),
+    ).toBeDisabled();
+
+    // Editing a signed webhook locks Target type, Endpoint URL, and Signing secret ID (without Clear button).
+    const pagerDutyCard = within(channelsRegion)
+      .getByText('PagerDuty Security Webhook')
+      .closest('li')!;
+    await user.click(
+      within(pagerDutyCard).getByRole('button', { name: /^edit pagerduty security webhook$/i }),
+    );
+    const signedEditForm = screen.getByRole('region', { name: /edit alert channel/i });
+    const slackTypeBtn = within(signedEditForm).getByRole('button', { name: /slack webhook/i });
+    const genericTypeBtn = within(signedEditForm).getByRole('button', { name: /generic https/i });
+    const emailTypeBtn = within(signedEditForm).getByRole('button', { name: /^email$/i });
+    expect(slackTypeBtn).toBeDisabled();
+    expect(genericTypeBtn).toBeDisabled();
+    expect(emailTypeBtn).toBeDisabled();
+    expect(within(signedEditForm).getByText(/target type requires/i)).toHaveTextContent(
+      /keys:manage.*admin role/i,
+    );
+    expect(within(signedEditForm).getByLabelText(/endpoint url/i)).toBeDisabled();
+    expect(within(signedEditForm).getByText(/endpoint url requires/i)).toHaveTextContent(
+      /keys:manage.*admin role/i,
+    );
+    const editSecretInput = within(signedEditForm).getByLabelText(
+      /signing secret id \(optional uuid\)/i,
+    );
+    expect(editSecretInput).toHaveValue(SECRET_PAGERDUTY_WEBHOOK);
+    expect(editSecretInput).toBeDisabled();
+    expect(
+      within(signedEditForm).queryByRole('button', { name: /clear signing secret id/i }),
+    ).not.toBeInTheDocument();
+
+    // Operator can still update non-locked fields (like Name) on the signed webhook.
+    const nameInput = within(signedEditForm).getByLabelText(/^name$/i);
+    await user.clear(nameInput);
+    await user.type(nameInput, 'PagerDuty SecOps Webhook');
+    await user.click(within(signedEditForm).getByRole('button', { name: /update channel/i }));
+    expect(
+      await within(signedEditForm).findByText(/updated alert channel "pagerduty secops webhook"/i),
+    ).toBeInTheDocument();
+  });
+
+  it('syncs open edit form enabled state with row toggle on success and preserves it on failure', async () => {
+    const user = userEvent.setup();
+    let failNextToggle = false;
+    const patchPayloads: Record<string, unknown>[] = [];
+
+    server.use(
+      http.patch(`${API_BASE}/notifications/channels/:id`, async ({ request, params }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        patchPayloads.push(body);
+        if (failNextToggle) {
+          failNextToggle = false;
+          return HttpResponse.json(
+            { error: { code: 'internal_error', message: 'Temporary toggle failure' } },
+            { status: 500 },
+          );
+        }
+        return HttpResponse.json({
+          id: String(params.id),
+          name: (body.name as string | undefined) ?? 'PagerDuty Security Webhook',
+          kind: (body.kind as string | undefined) ?? 'generic_webhook',
+          url: (body.url as string | undefined) ?? 'https://hooks.example.com/unbak-alerts',
+          recipients: [],
+          events: (body.events as string[] | undefined) ?? ['run_failed'],
+          pipeline_ids: [],
+          environments: [],
+          enabled: (body.enabled as boolean | undefined) ?? false,
+          secret_id: SECRET_PAGERDUTY_WEBHOOK,
+          created_at: '2026-12-01T10:00:00Z',
+          updated_at: '2026-12-25T10:00:00Z',
+        });
+      }),
+    );
+
+    renderAppAs('riley.operator', 'security');
+    const channelsRegion = await screen.findByRole('region', {
+      name: /configured alert channels/i,
+    });
+    const pagerDutyCard = (
+      await within(channelsRegion).findByText('PagerDuty Security Webhook')
+    ).closest('li')!;
+
+    await user.click(
+      within(pagerDutyCard).getByRole('button', { name: /^edit pagerduty security webhook$/i }),
     );
     const editForm = screen.getByRole('region', { name: /edit alert channel/i });
-    const editSecretInput = within(editForm).getByLabelText(/signing secret id \(optional uuid\)/i);
-    expect(editSecretInput).toHaveValue(SECRET_PAGERDUTY_WEBHOOK);
+    const enabledCheckbox = within(editForm).getByLabelText(/enable channel immediately/i);
+    expect(enabledCheckbox).toBeChecked();
 
-    const clearSecretBtn = within(editForm).getByRole('button', {
-      name: /clear signing secret id/i,
+    // If the row toggle fails on the server, open edit form checkbox stays unchanged.
+    failNextToggle = true;
+    const rowToggle = within(pagerDutyCard).getByRole('switch', {
+      name: /enable pagerduty security webhook/i,
     });
-    expect(clearSecretBtn).toHaveClass('min-h-[34px]', 'min-w-6');
-
-    await user.click(clearSecretBtn);
-    expect(editSecretInput).toHaveValue('');
-    expect(editSecretInput).toHaveFocus();
-    await user.click(within(editForm).getByRole('button', { name: /update channel/i }));
-
+    await user.click(rowToggle);
     expect(
-      await within(editForm).findByText(/updated alert channel "siem incident webhook"/i),
+      await within(channelsRegion).findByText(/temporary toggle failure/i),
     ).toBeInTheDocument();
+    expect(enabledCheckbox).toBeChecked();
+
+    // When the row toggle succeeds, open edit form checkbox syncs to unchecked.
+    await user.click(rowToggle);
     await waitFor(() => {
-      const updatedCard = within(channelsRegion).getByText('SIEM Incident Webhook').closest('li')!;
-      expect(within(updatedCard).queryByText(/hmac-sha256 signed/i)).not.toBeInTheDocument();
+      expect(enabledCheckbox).not.toBeChecked();
     });
+
+    // Saving the open edit form submits enabled: false (preserving the live toggle state).
+    await user.click(within(editForm).getByRole('button', { name: /update channel/i }));
+    await waitFor(() => {
+      expect(patchPayloads).toHaveLength(3);
+    });
+    expect(patchPayloads[2]).toMatchObject({ enabled: false });
   });
 
   it('renders the Recent Deliveries table inside a keyboard-focusable ScrollableRegion landmark', async () => {
