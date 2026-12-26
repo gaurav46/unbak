@@ -1403,6 +1403,13 @@
             },
             "type": "array"
           },
+          "recommended_preset_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "required_types": {
             "items": {
               "$ref": "#/components/schemas/ColumnTypeClass"
@@ -6580,6 +6587,35 @@
           },
           "recommended_action": {
             "$ref": "#/components/schemas/ColumnAction"
+          },
+          "recommended_key_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "recommended_preset_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "recommended_preset_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "recommended_transform_params": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TransformParams"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "schema_name": {
             "type": "string"

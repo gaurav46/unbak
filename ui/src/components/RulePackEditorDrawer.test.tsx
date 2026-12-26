@@ -1,7 +1,10 @@
-import { fireEvent, render, screen, within } from '@testing-library/react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { http, HttpResponse } from 'msw';
 import { describe, expect, it, vi } from 'vitest';
-import type { ClassificationRulePackRecord } from '../api/types';
+import type { ClassificationRulePackRecord, TransformPresetRecord } from '../api/types';
+import { server } from '../mocks/server';
 import { RulePackEditorDrawer } from './RulePackEditorDrawer';
 
 function makeRulePack(
@@ -464,5 +467,127 @@ describe('RulePackEditorDrawer', () => {
     const deletedBanner = screen.getByTestId('rule-pack-stale-banner');
     expect(deletedBanner).toHaveTextContent(/this pack was deleted since you opened it/i);
     expect(within(deletedBanner).queryByRole('button', { name: /reload latest/i })).toBeNull();
+  });
+
+  it('binds existing presets, allows clearing, and creates and auto-binds a preset inline', async () => {
+    const user = userEvent.setup();
+    const onSubmit = vi.fn<(payload: { rules: unknown[] }) => void>();
+
+    const builtinPreset: TransformPresetRecord = {
+      id: '00000000-0000-0000-0000-000000000001',
+      name: 'Format-Preserving Token',
+      description: 'Deterministic Feistel FPE',
+      action: 'tokenize',
+      key_name: null,
+      transform_params: { format_preserving: true },
+      built_in: true,
+      created_by: null,
+      updated_by: null,
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:00:00Z',
+    };
+    const customPreset: TransformPresetRecord = {
+      id: '11111111-1111-1111-1111-111111111111',
+      name: 'Tokenize Clinical MRN',
+      description: 'MRN tokenization',
+      action: 'tokenize',
+      key_name: 'patient-token-key',
+      transform_params: null,
+      built_in: false,
+      created_by: null,
+      updated_by: null,
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:00:00Z',
+    };
+    const createdPreset: TransformPresetRecord = {
+      id: '22222222-2222-2222-2222-222222222222',
+      name: 'MRN HMAC Keyed',
+      description: '',
+      action: 'tokenize',
+      key_name: 'mrn-hmac-key',
+      transform_params: null,
+      built_in: false,
+      created_by: null,
+      updated_by: null,
+      created_at: '2026-01-02T00:00:00Z',
+      updated_at: '2026-01-02T00:00:00Z',
+    };
+
+    const presetsState = [builtinPreset, customPreset];
+    const createdPayloads: unknown[] = [];
+    server.use(
+      http.get('/api/transform-presets', () => HttpResponse.json(presetsState)),
+      http.post('/api/transform-presets', async ({ request }) => {
+        createdPayloads.push(await request.json());
+        presetsState.push(createdPreset);
+        return HttpResponse.json(createdPreset, { status: 201 });
+      }),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <RulePackEditorDrawer
+          open
+          mode="edit"
+          initialPack={makeRulePack()}
+          saving={false}
+          serverError={null}
+          onClose={() => {}}
+          onSubmit={onSubmit}
+        />
+      </QueryClientProvider>,
+    );
+
+    const rule1 = screen.getByRole('group', { name: 'Rule #1' });
+    const presetSelect = within(rule1).getByLabelText('Recommended Transform Preset');
+
+    await waitFor(() => {
+      expect(
+        within(presetSelect).getByRole('option', { name: 'Tokenize Clinical MRN' }),
+      ).toBeInTheDocument();
+    });
+
+    // Select an existing custom preset and verify summary strip renders.
+    await user.selectOptions(presetSelect, customPreset.id);
+    expect(presetSelect).toHaveValue(customPreset.id);
+    expect(screen.getByTestId('rule-preset-summary-0')).toHaveTextContent(
+      /Tokenize.*patient-token-key/i,
+    );
+
+    // Clear the selection back to None.
+    await user.selectOptions(presetSelect, '');
+    expect(presetSelect).toHaveValue('');
+    expect(screen.queryByTestId('rule-preset-summary-0')).not.toBeInTheDocument();
+
+    // Open inline Quick-Create Preset, create a preset, and verify it auto-binds to Rule #1.
+    await user.click(within(rule1).getByRole('button', { name: /new preset/i }));
+    const quickCard = screen.getByTestId('rule-quick-create-preset-0');
+    await user.type(within(quickCard).getByLabelText('Preset Name'), 'MRN HMAC Keyed');
+    await user.type(within(quickCard).getByLabelText('Tokenization Key'), 'mrn-hmac-key');
+    await user.click(within(quickCard).getByRole('button', { name: /save & bind/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('rule-quick-create-preset-0')).not.toBeInTheDocument();
+    });
+    expect(createdPayloads).toHaveLength(1);
+    expect(createdPayloads[0]).toMatchObject({
+      name: 'MRN HMAC Keyed',
+      action: 'tokenize',
+      key_name: 'mrn-hmac-key',
+    });
+    expect(presetSelect).toHaveValue(createdPreset.id);
+    expect(screen.getByTestId('rule-preset-summary-0')).toHaveTextContent(/mrn-hmac-key/i);
+
+    // Submit rule pack and verify recommended_preset_id is included on the submitted rule.
+    await user.click(screen.getByRole('button', { name: /save rule pack/i }));
+    expect(onSubmit).toHaveBeenCalledTimes(1);
+    expect(onSubmit.mock.calls[0]?.[0].rules[0]).toMatchObject({
+      id: 'custom.member_mrn',
+      recommended_preset_id: createdPreset.id,
+    });
   });
 });

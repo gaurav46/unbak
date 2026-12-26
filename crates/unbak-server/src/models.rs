@@ -3806,6 +3806,18 @@ pub struct RecommendedColumnRule {
     pub v1_action: String,
     /// Concrete proposed [`ColumnAction`] resolved for this column's type and policy environment.
     pub recommended_action: ColumnAction,
+    /// Optional logical key reference name proposed by a bound transform preset (never raw key bytes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended_key_name: Option<String>,
+    /// Optional typed transform parameters proposed by a bound transform preset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended_transform_params: Option<TransformParams>,
+    /// Optional workspace transform preset ID resolved from a matching custom classification rule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended_preset_id: Option<Uuid>,
+    /// Optional human-readable name of the bound workspace transform preset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended_preset_name: Option<String>,
     /// Detector or profiler identifier when backed by a classification suggestion.
     pub detector: Option<String>,
     /// Detector confidence score in `[0.0, 1.0]`, if backed by a classification suggestion.

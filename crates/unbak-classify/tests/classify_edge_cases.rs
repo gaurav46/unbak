@@ -105,6 +105,7 @@ fn column_type_class_and_rule_pack_validation_and_accessors() {
                 required_types: vec![ColumnTypeClass::Binary],
                 base_score: 0.70,
                 type_match_bonus: 0.15,
+                recommended_preset_id: None,
             },
             ColumnRule {
                 id: "custom.any_tag".to_owned(),
@@ -115,6 +116,7 @@ fn column_type_class_and_rule_pack_validation_and_accessors() {
                 required_types: vec![],
                 base_score: 0.50,
                 type_match_bonus: 0.10,
+                recommended_preset_id: None,
             },
         ],
     }
@@ -151,6 +153,7 @@ fn column_type_class_and_rule_pack_validation_and_accessors() {
             required_types: vec![],
             base_score: 0.5,
             type_match_bonus: 0.0,
+            recommended_preset_id: None,
         }],
     };
     assert!(matches!(
@@ -172,6 +175,7 @@ fn column_type_class_and_rule_pack_validation_and_accessors() {
                 required_types: vec![],
                 base_score: 0.5,
                 type_match_bonus: bad_bonus,
+                recommended_preset_id: None,
             }],
         };
         assert!(matches!(
@@ -269,6 +273,7 @@ fn classifier_all_signals_tie_breaking_threshold_filtering_and_accessors() {
                 required_types: vec![],
                 base_score: 0.70,
                 type_match_bonus: 0.0,
+                recommended_preset_id: None,
             },
             ColumnRule {
                 id: "tie.conf".to_owned(),
@@ -279,6 +284,7 @@ fn classifier_all_signals_tie_breaking_threshold_filtering_and_accessors() {
                 required_types: vec![],
                 base_score: 0.70,
                 type_match_bonus: 0.0,
+                recommended_preset_id: None,
             },
             ColumnRule {
                 id: "tie.quasi".to_owned(),
@@ -289,6 +295,7 @@ fn classifier_all_signals_tie_breaking_threshold_filtering_and_accessors() {
                 required_types: vec![],
                 base_score: 0.70,
                 type_match_bonus: 0.0,
+                recommended_preset_id: None,
             },
             ColumnRule {
                 id: "tie.pii".to_owned(),
@@ -299,6 +306,7 @@ fn classifier_all_signals_tie_breaking_threshold_filtering_and_accessors() {
                 required_types: vec![],
                 base_score: 0.70,
                 type_match_bonus: 0.0,
+                recommended_preset_id: None,
             },
             ColumnRule {
                 id: "tie.freetext".to_owned(),
@@ -309,6 +317,7 @@ fn classifier_all_signals_tie_breaking_threshold_filtering_and_accessors() {
                 required_types: vec![],
                 base_score: 0.70,
                 type_match_bonus: 0.0,
+                recommended_preset_id: None,
             },
             ColumnRule {
                 id: "tie.phi".to_owned(),
@@ -319,6 +328,7 @@ fn classifier_all_signals_tie_breaking_threshold_filtering_and_accessors() {
                 required_types: vec![],
                 base_score: 0.70,
                 type_match_bonus: 0.0,
+                recommended_preset_id: None,
             },
             ColumnRule {
                 id: "tie.secret".to_owned(),
@@ -329,6 +339,7 @@ fn classifier_all_signals_tie_breaking_threshold_filtering_and_accessors() {
                 required_types: vec![],
                 base_score: 0.70,
                 type_match_bonus: 0.0,
+                recommended_preset_id: None,
             },
             // Same rule_id added twice to exercise dedup branch + lower score branch.
             ColumnRule {
@@ -340,6 +351,7 @@ fn classifier_all_signals_tie_breaking_threshold_filtering_and_accessors() {
                 required_types: vec![],
                 base_score: 0.60,
                 type_match_bonus: 0.0,
+                recommended_preset_id: None,
             },
             // Below-threshold rule (score 0.20 < 0.35).
             ColumnRule {
@@ -351,6 +363,7 @@ fn classifier_all_signals_tie_breaking_threshold_filtering_and_accessors() {
                 required_types: vec![],
                 base_score: 0.20,
                 type_match_bonus: 0.0,
+                recommended_preset_id: None,
             },
         ],
     };
