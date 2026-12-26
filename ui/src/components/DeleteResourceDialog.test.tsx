@@ -54,8 +54,8 @@ describe('DeleteResourceDialog', () => {
 
     const dialog = screen.getByRole('dialog');
     expect(dialog).toHaveAttribute('aria-modal', 'true');
-    expect(dialog).toHaveClass('rounded-xl');
-    expect(dialog).not.toHaveClass('rounded-2xl');
+    expect(dialog).toHaveClass('rounded-2xl', 'border', 'border-outline', 'bg-white', 'shadow-xl');
+    expect(dialog).not.toHaveClass('rounded-xl');
 
     const input = within(dialog).getByLabelText(/type prod-sql-01 to confirm/i);
     const cancelBtn = within(dialog).getByRole('button', { name: /^cancel$/i });

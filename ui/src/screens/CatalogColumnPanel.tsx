@@ -14,7 +14,13 @@ import { useVirtualizer } from '@tanstack/react-virtual';
 import { CircleExclamationPoint, ListFilter, RefreshCw, Search, X } from 'lucide-react';
 import type { CatalogTable } from '../api/types';
 import { CountBadge } from '../components/CountBadge';
-import { Checkbox, OutlinedButton, TextInput, Heading } from '../components/FormControls';
+import {
+  ActionButton,
+  Checkbox,
+  OutlinedButton,
+  TextInput,
+  Heading,
+} from '../components/FormControls';
 import type { CatalogEmptyContext } from '../components/SchemaChangesPanel';
 import { ScrollableRegion } from '../components/ScrollableRegion';
 import { SkeletonTableRows } from '../components/Skeleton';
@@ -966,13 +972,9 @@ export function CatalogColumnPanel({
               >
                 Clear all
               </button>
-              <button
-                type="button"
-                onClick={() => closeFiltersPopover(true)}
-                className="rounded-md bg-indigo-600 px-3 py-1 text-xs font-medium text-white hover:bg-indigo-700 transition-colors cursor-pointer"
-              >
+              <ActionButton tone="primary" size="sm" onClick={() => closeFiltersPopover(true)}>
                 Done
-              </button>
+              </ActionButton>
             </div>
           </div>,
           document.body,

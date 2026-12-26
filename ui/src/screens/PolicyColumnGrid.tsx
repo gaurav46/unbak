@@ -28,7 +28,7 @@ import type {
   TransformPresetRecord,
 } from '../api/types';
 import { ActionGuardrailField } from '../components/ActionGuardrailField';
-import { Checkbox, Select, TextArea, TextInput } from '../components/FormControls';
+import { ActionButton, Checkbox, Select, TextArea, TextInput } from '../components/FormControls';
 import { LoadingStatus } from '../components/LiveStatusRegion';
 import type { PickerQueryStatus } from '../components/PickerQueryState';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
@@ -454,13 +454,9 @@ function ColumnCommentPopover({
             >
               Clear
             </button>
-            <button
-              type="button"
-              onClick={handleSave}
-              className="rounded-md bg-indigo-600 px-3 py-1 text-xs font-medium text-white hover:bg-indigo-700 transition-colors"
-            >
+            <ActionButton tone="primary" size="sm" onClick={handleSave}>
               Save
-            </button>
+            </ActionButton>
           </div>
         </>
       ) : (

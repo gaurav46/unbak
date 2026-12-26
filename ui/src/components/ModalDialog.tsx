@@ -75,14 +75,19 @@ export interface ModalDialogProps {
 const DEFAULT_BACKDROP_CLASS =
   'fixed inset-0 z-50 flex items-center justify-center bg-scrim/50 dark:bg-scrim/70 p-4';
 
-const DEFAULT_DIALOG_CLASS =
-  'flex max-h-[calc(100dvh-2rem)] w-full max-w-md flex-col rounded-xl border border-slate-200 bg-white shadow-xl';
+export const MODAL_DIALOG_SURFACE_CLASS = 'rounded-2xl border border-outline bg-white shadow-xl';
+
+const DEFAULT_DIALOG_CLASS = `flex max-h-[calc(100dvh-2rem)] w-full max-w-md flex-col ${MODAL_DIALOG_SURFACE_CLASS}`;
 
 const FULL_HEIGHT_CLASS_RE = /\b(?:h-full|h-screen|h-dvh)\b/;
 const MAX_HEIGHT_CLASS_RE = /\bmax-h-\S+/;
 const OVERFLOW_CLASS_RE = /\boverflow(?:-[xy])?-\S+/;
 const FLEX_CLASS_RE = /\bflex\b/;
 const FLEX_COL_CLASS_RE = /\bflex-col\b/;
+const ROUNDED_CLASS_RE = /\brounded(?:-\S+)?\b/;
+const BORDER_CLASS_RE = /\bborder(?:-[trblxyse])?(?:-\S+)?\b/;
+const BG_CLASS_RE = /\bbg-\S+/;
+const SHADOW_CLASS_RE = /\bshadow(?:-\S+)?\b/;
 
 function joinClasses(...classes: readonly (string | false | null | undefined)[]): string {
   return classes.filter(Boolean).join(' ');
@@ -249,6 +254,10 @@ export function ModalDialog({
   const hasExplicitOverflow = OVERFLOW_CLASS_RE.test(className);
 
   const resolvedDialogClassName = joinClasses(
+    !isFullHeight && !ROUNDED_CLASS_RE.test(className) && 'rounded-2xl',
+    !isFullHeight && !BORDER_CLASS_RE.test(className) && 'border border-outline',
+    !isFullHeight && !BG_CLASS_RE.test(className) && 'bg-white',
+    !isFullHeight && !SHADOW_CLASS_RE.test(className) && 'shadow-xl',
     className,
     !isFullHeight && !hasMaxHeight && 'max-h-[calc(100dvh-2rem)]',
     hasSlots && !FLEX_CLASS_RE.test(className) && 'flex',

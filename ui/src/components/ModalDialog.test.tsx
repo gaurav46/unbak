@@ -4,7 +4,7 @@ import { useRef, useState } from 'react';
 import { fireEvent, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
-import { ModalDialog, useModalFocusContext } from './ModalDialog';
+import { MODAL_DIALOG_SURFACE_CLASS, ModalDialog, useModalFocusContext } from './ModalDialog';
 
 function TestHarness({
   useInitialFocusRef = false,
@@ -762,5 +762,51 @@ describe('ModalDialog', () => {
     );
 
     expect(screen.getByRole('dialog', { name: 'Custom ID Modal' })).not.toHaveAttribute('id');
+  });
+
+  it('applies canonical Material 3 surface tokens by default and when only width/spacing classes are passed', () => {
+    const expectedSurfaceClasses = MODAL_DIALOG_SURFACE_CLASS.split(' ');
+
+    const { rerender } = render(
+      <ModalDialog open onClose={() => {}} labelledBy="surface-title">
+        <h2 id="surface-title">Default Surface Modal</h2>
+        <button type="button">Close</button>
+      </ModalDialog>,
+    );
+
+    const defaultDialog = screen.getByRole('dialog', { name: 'Default Surface Modal' });
+    expect(defaultDialog).toHaveClass(...expectedSurfaceClasses);
+
+    rerender(
+      <ModalDialog
+        open
+        onClose={() => {}}
+        labelledBy="surface-title"
+        className="w-full max-w-lg p-6"
+      >
+        <h2 id="surface-title">Default Surface Modal</h2>
+        <button type="button">Close</button>
+      </ModalDialog>,
+    );
+
+    const inheritedDialog = screen.getByRole('dialog', { name: 'Default Surface Modal' });
+    expect(inheritedDialog).toHaveClass('w-full', 'max-w-lg', 'p-6', ...expectedSurfaceClasses);
+
+    rerender(
+      <ModalDialog
+        open
+        onClose={() => {}}
+        labelledBy="surface-title"
+        className="flex h-full w-full max-w-[460px] flex-col border-l border-outline bg-white shadow-2xl"
+      >
+        <h2 id="surface-title">Default Surface Modal</h2>
+        <button type="button">Close</button>
+      </ModalDialog>,
+    );
+
+    const drawerDialog = screen.getByRole('dialog', { name: 'Default Surface Modal' });
+    expect(drawerDialog).not.toHaveClass('rounded-2xl');
+    expect(drawerDialog).not.toHaveClass('shadow-xl');
+    expect(drawerDialog).toHaveClass('h-full', 'border-l', 'border-outline', 'shadow-2xl');
   });
 });
