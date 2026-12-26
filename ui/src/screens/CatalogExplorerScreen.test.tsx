@@ -1516,8 +1516,10 @@ describe('CatalogExplorerScreen and SnapshotPicker', () => {
     expect(within(statusStrip).getByRole('button', { name: /cancel scan/i })).toBeEnabled();
 
     const refreshingButton = screen.getByRole('button', { name: /refreshing…/i });
-    expect(refreshingButton).toBeDisabled();
+    expect(refreshingButton).not.toBeDisabled();
+    expect(refreshingButton).toHaveAttribute('aria-disabled', 'true');
     expect(refreshingButton).toHaveAttribute('aria-busy', 'true');
+    expect(refreshingButton).toHaveFocus();
     await user.click(refreshingButton);
     expect(discoverCount).toBe(1);
 
@@ -1835,5 +1837,244 @@ describe('CatalogExplorerScreen and SnapshotPicker', () => {
     await waitFor(() => {
       expect(discoverCount).toBe(1);
     });
+  });
+
+  it('traps Tab and Shift+Tab inside the filter dialog and closes on outside focusin', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'catalog');
+
+    expect(await screen.findByRole('heading', { name: 'dbo.Patients' })).toBeInTheDocument();
+
+    const filtersButton = screen.getByRole('button', { name: /^filters$/i });
+    await user.click(filtersButton);
+
+    const popover = screen.getByRole('dialog', { name: /filter columns/i });
+    const facetSearch = within(popover).getByLabelText(/search filters/i);
+    const doneButton = within(popover).getByRole('button', { name: /^done$/i });
+    const clearAllButton = within(popover).getByRole('button', { name: /^clear all$/i });
+    expect(facetSearch).toHaveFocus();
+    expect(clearAllButton).toBeDisabled();
+
+    // Shift+Tab from the first focusable control wraps to the last focusable control (Done).
+    await user.tab({ shift: true });
+    expect(doneButton).toHaveFocus();
+
+    // Tab from the last focusable control wraps back to Search filters.
+    await user.tab();
+    expect(facetSearch).toHaveFocus();
+
+    // Enable Clear all by selecting a facet, then narrow search to zero checkboxes so the
+    // focusable element list shrinks dynamically.
+    const classificationGroup = within(popover).getByRole('group', { name: /^classification$/i });
+    await user.click(within(classificationGroup).getByLabelText(/direct phi/i));
+    expect(clearAllButton).toBeEnabled();
+
+    await user.type(facetSearch, 'zzz-no-match');
+    expect(facetSearch).toHaveFocus();
+
+    const optionsRegion = within(popover).getByRole('region', { name: /filter options/i });
+    await user.tab();
+    expect(optionsRegion).toHaveFocus();
+    await user.tab();
+    expect(clearAllButton).toHaveFocus();
+    await user.tab();
+    expect(doneButton).toHaveFocus();
+    await user.tab();
+    expect(facetSearch).toHaveFocus();
+
+    // Moving focus programmatically outside the popover and trigger closes the dialog without
+    // stealing focus back to the Filters button.
+    const columnFilterInput = screen.getByLabelText(/filter columns by name, type, or label/i);
+    act(() => {
+      columnFilterInput.focus();
+    });
+    expect(screen.queryByRole('dialog', { name: /filter columns/i })).not.toBeInTheDocument();
+    expect(columnFilterInput).toHaveFocus();
+  });
+
+  it('announces zero-match filter searches via a persistent debounced role="status" region', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'catalog');
+
+    expect(await screen.findByRole('heading', { name: 'dbo.Patients' })).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /^filters$/i }));
+    const popover = screen.getByRole('dialog', { name: /filter columns/i });
+
+    // Live region is mounted while the popover is open even before an empty state occurs.
+    const statusRegion = within(popover).getByRole('status');
+    expect(statusRegion).toHaveAttribute('aria-live', 'polite');
+    expect(statusRegion).toHaveAttribute('aria-atomic', 'true');
+    expect(statusRegion).toHaveTextContent('');
+
+    const facetSearch = within(popover).getByLabelText(/search filters/i);
+    await user.type(facetSearch, 'zzz-no-match');
+    expect(statusRegion).toHaveTextContent(/no filters match/i);
+
+    await waitFor(
+      () => {
+        expect(statusRegion).toHaveTextContent('No filters match “zzz-no-match”.');
+      },
+      { timeout: FILTER_ANNOUNCE_DEBOUNCE_MS + 1000 },
+    );
+
+    await user.clear(facetSearch);
+    expect(statusRegion).toHaveTextContent('');
+  });
+
+  it('restores focus to CatalogDiscoveryStatusStrip when pendingTimedOut swaps Refresh Source Schema to Queued (no worker)', async () => {
+    const user = userEvent.setup();
+    let resolveDiscover!: () => void;
+    const discoverGate = new Promise<void>((resolve) => {
+      resolveDiscover = resolve;
+    });
+    let currentJob: DiscoveryJob | null = null;
+
+    server.use(
+      http.get(`${API_BASE}/connections/${CONN_CLINICAL}/discovery-jobs`, () =>
+        HttpResponse.json(currentJob ? [currentJob] : []),
+      ),
+      http.post(`${API_BASE}/connections/${CONN_CLINICAL}/discover`, async () => {
+        await discoverGate;
+        currentJob = {
+          id: '00000000-0000-4000-8019-000000000810',
+          connection_id: CONN_CLINICAL,
+          status: 'pending',
+          trigger_source: 'manual',
+          requested_by: '00000000-0000-4000-8001-000000000002',
+          lease_owner: null,
+          lease_expires_at: null,
+          snapshot_id: null,
+          tables_discovered: 0,
+          suggestions_registered: 0,
+          error_detail: null,
+          created_at: new Date(Date.now() - 30_000).toISOString(),
+          started_at: null,
+          finished_at: null,
+        };
+        return HttpResponse.json(currentJob, { status: 202 });
+      }),
+    );
+
+    renderAppAs('riley.operator', 'catalog');
+    expect(await screen.findByRole('heading', { name: 'dbo.Patients' })).toBeInTheDocument();
+
+    const refreshButton = screen.getByRole('button', { name: /refresh source schema/i });
+    await user.click(refreshButton);
+
+    // While the mutation is pending, the button retains focus via aria-disabled="true".
+    const refreshingButton = await screen.findByRole('button', { name: /refreshing…/i });
+    expect(refreshingButton).toHaveFocus();
+    expect(refreshingButton).toHaveAttribute('aria-disabled', 'true');
+
+    // Resolve with a timed-out pending job so Refresh Source Schema swaps to native disabled Queued (no worker).
+    resolveDiscover();
+
+    const queuedBtn = await screen.findByRole('button', { name: /queued \(no worker\)/i });
+    expect(queuedBtn).toBeDisabled();
+    const statusStrip = await screen.findByTestId('catalog-discovery-status-strip');
+    await waitFor(() => {
+      expect(statusStrip).toHaveFocus();
+    });
+  });
+
+  it('preserves pending focus and restores focus when Retry Scan and Retry error banners unmount', async () => {
+    const user = userEvent.setup();
+    let discoverAttempts = 0;
+    let resolveSecondDiscover!: () => void;
+    const secondDiscoverGate = new Promise<void>((resolve) => {
+      resolveSecondDiscover = resolve;
+    });
+
+    server.use(
+      http.get(`${API_BASE}/connections/${CONN_CLINICAL}/discovery-jobs`, () =>
+        HttpResponse.json([]),
+      ),
+      http.post(`${API_BASE}/connections/${CONN_CLINICAL}/discover`, async () => {
+        discoverAttempts += 1;
+        if (discoverAttempts === 1) {
+          return HttpResponse.json(
+            { error: { code: 'internal', message: 'worker queue temporarily unavailable' } },
+            { status: 500 },
+          );
+        }
+        await secondDiscoverGate;
+        return HttpResponse.json(
+          {
+            id: '00000000-0000-4000-8019-000000000811',
+            connection_id: CONN_CLINICAL,
+            status: 'leased',
+            trigger_source: 'manual',
+            requested_by: '00000000-0000-4000-8001-000000000002',
+            lease_owner: 'worker-01',
+            lease_expires_at: new Date(Date.now() + 60_000).toISOString(),
+            snapshot_id: null,
+            tables_discovered: 0,
+            suggestions_registered: 0,
+            error_detail: null,
+            created_at: new Date().toISOString(),
+            started_at: new Date().toISOString(),
+            finished_at: null,
+          },
+          { status: 202 },
+        );
+      }),
+    );
+
+    const { unmount } = renderAppAs('riley.operator', 'catalog');
+    expect(await screen.findByRole('heading', { name: 'dbo.Patients' })).toBeInTheDocument();
+
+    // 1. Trigger error banner: clicking Retry Scan unmounts the banner while Refresh Source Schema
+    // is aria-disabled="true", so focus restores safely to #main-content instead of document.body.
+    await user.click(screen.getByRole('button', { name: /refresh source schema/i }));
+    const triggerAlert = await screen.findByRole('alert');
+    expect(triggerAlert).toHaveTextContent(/worker queue temporarily unavailable/i);
+
+    const retryScanBtn = within(triggerAlert).getByRole('button', { name: /retry scan/i });
+    await user.click(retryScanBtn);
+
+    await waitFor(() => {
+      expect(screen.queryByText(/worker queue temporarily unavailable/i)).not.toBeInTheDocument();
+    });
+    expect(document.getElementById('main-content')).toHaveFocus();
+    resolveSecondDiscover();
+    unmount();
+  });
+
+  it('restores focus to Refresh Source Schema when discovery status Retry unmounts the error banner', async () => {
+    const user = userEvent.setup();
+    let shouldFailJobs = true;
+    let refetchCalls = 0;
+
+    server.use(
+      http.get(`${API_BASE}/connections/${CONN_CLINICAL}/discovery-jobs`, () => {
+        if (shouldFailJobs) {
+          return HttpResponse.json(
+            { error: { code: 'internal', message: 'discovery status backend offline' } },
+            { status: 500 },
+          );
+        }
+        refetchCalls += 1;
+        return HttpResponse.json([]);
+      }),
+    );
+
+    renderAppAs('riley.operator', 'catalog');
+    expect(await screen.findByRole('heading', { name: 'dbo.Patients' })).toBeInTheDocument();
+
+    const jobsAlert = await screen.findByRole('alert');
+    expect(jobsAlert).toHaveTextContent(/discovery status backend offline/i);
+
+    shouldFailJobs = false;
+    const retryBtn = within(jobsAlert).getByRole('button', { name: /^retry$/i });
+    await user.click(retryBtn);
+
+    await waitFor(() => {
+      expect(refetchCalls).toBe(1);
+    });
+    await waitFor(() => {
+      expect(screen.queryByText(/discovery status backend offline/i)).not.toBeInTheDocument();
+    });
+    expect(screen.getByRole('button', { name: /refresh source schema/i })).toHaveFocus();
   });
 });
