@@ -222,7 +222,7 @@ jobs:
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail
-          cargo cyclonedx --format json --spec-version 1.5 --all
+          cargo cyclonedx --format json --spec-version 1.5 --all --target all
           mkdir -p sbom-out
           for crate in unbak-cli unbak-server unbak-worker; do
             cp "crates/${crate}/${crate}.cdx.json" "sbom-out/${crate}-${VERSION}.cdx.json"
@@ -311,12 +311,24 @@ jobs:
           provenance: false
           sbom: false
           outputs: type=oci,dest=oci-out/${{ matrix.image }}.tar
-      - name: Generate container SBOM from OCI archive
+      - name: Generate linux/amd64 container SBOM from OCI archive
         uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        env:
+          SYFT_PLATFORM: linux/amd64
         with:
           image: oci-archive:oci-out/${{ matrix.image }}.tar
           format: spdx-json
-          output-file: sbom-out/${{ matrix.image }}-${{ needs.prepare.outputs.version }}-container.spdx.json
+          output-file: sbom-out/${{ matrix.image }}-${{ needs.prepare.outputs.version }}-linux-amd64-container.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+      - name: Generate linux/arm64 container SBOM from OCI archive
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        env:
+          SYFT_PLATFORM: linux/arm64
+        with:
+          image: oci-archive:oci-out/${{ matrix.image }}.tar
+          format: spdx-json
+          output-file: sbom-out/${{ matrix.image }}-${{ needs.prepare.outputs.version }}-linux-arm64-container.spdx.json
           upload-artifact: false
           upload-release-assets: false
       - name: Upload OCI archive
@@ -326,7 +338,7 @@ jobs:
           path: oci-out/${{ matrix.image }}.tar
           if-no-files-found: error
           retention-days: 7
-      - name: Upload container SBOM
+      - name: Upload container SBOMs
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sbom-container-${{ matrix.image }}
@@ -569,7 +581,7 @@ jobs:
           shopt -s nullglob
           archives=(*.tar.gz *.zip)
           charts=(unbak-*.tgz)
-          sboms=(*.cdx.json *-container.spdx.json)
+          sboms=(*.cdx.json *-linux-*-container.spdx.json)
           if [ "${#archives[@]}" -eq 0 ]; then
             echo "::error::No binary archives found in dist/"
             exit 1
@@ -578,8 +590,8 @@ jobs:
             echo "::error::Expected 1 Helm chart archive in dist/, found ${#charts[@]}"
             exit 1
           fi
-          if [ "${#sboms[@]}" -ne 5 ]; then
-            echo "::error::Expected 5 SBOM files in dist/, found ${#sboms[@]}"
+          if [ "${#sboms[@]}" -ne 7 ]; then
+            echo "::error::Expected 7 SBOM files in dist/, found ${#sboms[@]}"
             exit 1
           fi
           LC_ALL=C sha256sum "${archives[@]}" "${charts[@]}" "${sboms[@]}" > SHA256SUMS
@@ -593,7 +605,7 @@ jobs:
             dist/SHA256SUMS
             dist/unbak-*.tgz
             dist/*.cdx.json
-            dist/*-container.spdx.json
+            dist/*-linux-*-container.spdx.json
           if-no-files-found: error
           retention-days: 7
 
@@ -632,7 +644,7 @@ jobs:
           shopt -s nullglob
           archives=(*.tar.gz *.zip)
           charts=(unbak-*.tgz)
-          sboms=(*.cdx.json *-container.spdx.json)
+          sboms=(*.cdx.json *-linux-*-container.spdx.json)
           if [ "${#archives[@]}" -eq 0 ]; then
             echo "::error::No binary archives found in dist/"
             exit 1
@@ -641,8 +653,8 @@ jobs:
             echo "::error::Expected 1 Helm chart archive in dist/, found ${#charts[@]}"
             exit 1
           fi
-          if [ "${#sboms[@]}" -ne 5 ]; then
-            echo "::error::Expected 5 SBOM files in dist/, found ${#sboms[@]}"
+          if [ "${#sboms[@]}" -ne 7 ]; then
+            echo "::error::Expected 7 SBOM files in dist/, found ${#sboms[@]}"
             exit 1
           fi
           LC_ALL=C sha256sum "${archives[@]}" "${charts[@]}" "${sboms[@]}" > SHA256SUMS
@@ -662,7 +674,7 @@ jobs:
             dist/*.zip
             dist/unbak-*.tgz
             dist/*.cdx.json
-            dist/*-container.spdx.json
+            dist/*-linux-*-container.spdx.json
             dist/SHA256SUMS
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
@@ -675,6 +687,6 @@ jobs:
             dist/*.zip
             dist/unbak-*.tgz
             dist/*.cdx.json
-            dist/*-container.spdx.json
+            dist/*-linux-*-container.spdx.json
             dist/SHA256SUMS
             dist/SHA256SUMS.sigstore.json
