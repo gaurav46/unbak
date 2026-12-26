@@ -1190,6 +1190,7 @@ pub(crate) fn parse_origin(raw: &str) -> Option<ParsedOrigin> {
     };
     if rest.is_empty()
         || rest.contains('/')
+        || rest.contains('\\')
         || rest.contains('?')
         || rest.contains('#')
         || rest.contains('@')

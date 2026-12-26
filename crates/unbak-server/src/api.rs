@@ -167,7 +167,7 @@ pub struct AppState {
     /// Optional canonical public console origin (normalized `http://` or `https://` origin
     /// without path, query, fragment, or userinfo) preferred over request `Origin` headers when
     /// building emailed password-reset and user-invitation links.
-    pub public_console_url: Option<String>,
+    pub public_url: Option<String>,
     /// Real-time control-plane broadcast hub backing `GET /api/events/ws`.
     pub events: EventHub,
     /// Maximum simultaneous in-flight `POST /api/auth/login` requests before load shedding.
@@ -213,7 +213,7 @@ impl AppState {
         Self {
             store,
             allowed_origins: Vec::new(),
-            public_console_url: None,
+            public_url: None,
             events: EventHub::new().with_notification_filter(notification_filter),
             login_concurrency_limit,
             login_semaphore: Arc::new(Semaphore::new(login_concurrency_limit)),
@@ -373,10 +373,10 @@ impl AppState {
     ///
     /// When set, this origin takes precedence over request `Origin` headers. Invalid origins
     /// (missing `http://`/`https://` scheme, or containing a path, query, fragment, userinfo,
-    /// whitespace, or control characters) are ignored.
+    /// backslash, whitespace, control characters, or port `0`) are ignored.
     #[must_use]
-    pub fn with_public_console_url(mut self, origin: impl AsRef<str>) -> Self {
-        self.public_console_url = normalize_console_origin(origin.as_ref());
+    pub fn with_public_url(mut self, origin: impl AsRef<str>) -> Self {
+        self.public_url = normalize_console_origin(origin.as_ref());
         self
     }
 }
@@ -1366,7 +1366,7 @@ async fn create_user(
 }
 
 fn extract_console_origin(headers: &HeaderMap, state: &AppState) -> Option<String> {
-    if let Some(public_url) = state.public_console_url.as_deref() {
+    if let Some(public_url) = state.public_url.as_deref() {
         return normalize_console_origin(public_url);
     }
 

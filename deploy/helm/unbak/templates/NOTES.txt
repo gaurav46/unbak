@@ -62,9 +62,10 @@ unbak {{ .Chart.AppVersion }} has been deployed to namespace "{{ .Release.Namesp
      --bootstrap-worker-user, and --bootstrap-worker-password-file (wired from `server.bootstrap.admin`
      and optional `server.bootstrap.worker` / `server.bootstrap.approver`), optional
      --probe-allow-private-networks (wired when `probes.allowPrivateNetworks=true`, default false),
-     plus optional --public-console-url, --allowed-backup-dir, dev-only --probe-allow-loopback,
-     --smtp-host, --smtp-port, --smtp-tls-mode, --smtp-from, --smtp-username, --smtp-password-file,
-     and --seed-sample-dataset (intentionally not wired by the chart).
+     plus optional --public-url (falls back to UNBAK_PUBLIC_URL), --allowed-backup-dir, dev-only
+     --probe-allow-loopback, --smtp-host, --smtp-port, --smtp-tls-mode, --smtp-from,
+     --smtp-username, --smtp-password-file, and --seed-sample-dataset (intentionally not wired by
+     the chart).
    - Worker pool (unbak-worker): Currently runs a no-op lease loop returning rows_in=0, rows_out=0,
      bytes_written=0, and artifact_ids=["noop-<id>"]. In `credentials` mode (default), workers mint
      ML-DSA-65 `unbak_pqt_` tokens via POST /api/auth/login and automatically re-authenticate on HTTP 401
@@ -77,9 +78,11 @@ unbak {{ .Chart.AppVersion }} has been deployed to namespace "{{ .Release.Namesp
      --allow-loopback-probes (intentionally not wired by the chart; local mssql-bak backup reads fail
      closed if --allowed-backup-dir is omitted).
    - Environment variables: unbak-server reads RUST_LOG (plain-text logs; defaults to
-     unbak_server=info,warn when unset) and UNBAK_KEK_FILE (loaded via
+     unbak_server=info,warn when unset), UNBAK_KEK_FILE (loaded via
      InMemoryStore::try_from_env() / FileKekProvider::from_env(); falls back to EphemeralKekProvider
-     only when unset, and fails closed at startup if configured and unreadable or invalid).
+     only when unset, and fails closed at startup if configured and unreadable or invalid), and
+     UNBAK_PUBLIC_URL (fallback canonical public console origin for emailed links when
+     --public-url is omitted; blank values are treated as unset and malformed values fail closed).
      On startup, unbak-server logs WARN messages for ephemeral InMemoryStore and whenever
      DATABASE_URL or UNBAK_DB_MAX_CONNECTIONS is set and ignored.
      unbak-worker reads RUST_LOG (defaults to unbak_worker=info,warn when unset) and UNBAK_KEK_FILE

@@ -1241,7 +1241,7 @@ async fn console_origin_validation_blocks_unlisted_and_duplicate_origins() {
 }
 
 #[tokio::test]
-async fn public_console_url_takes_precedence_over_request_origin_headers() {
+async fn public_url_takes_precedence_over_request_origin_headers() {
     let (smtp_addr, captured, smtp_handle) = spawn_mock_smtp_server().await;
     let store = Arc::new(InMemoryStore::new());
     let mut notif_cfg =
@@ -1250,7 +1250,7 @@ async fn public_console_url_takes_precedence_over_request_origin_headers() {
     let app = build_router(
         AppState::new(store.clone())
             .with_allowed_origins(["https://cors-only.acme.example".to_owned()])
-            .with_public_console_url("HTTPS://Console.Canonical.Example:443")
+            .with_public_url("HTTPS://Console.Canonical.Example:443")
             .with_notification_config(notif_cfg),
     );
     let admin_pw = format!("pw-{}", Uuid::new_v4());
@@ -1277,7 +1277,7 @@ async fn public_console_url_takes_precedence_over_request_origin_headers() {
     .await;
     assert_eq!(status, StatusCode::CREATED);
 
-    // 1. Invite with untrusted Origin -> uses normalized public_console_url.
+    // 1. Invite with untrusted Origin -> uses normalized public_url.
     let (status, body) = send_json_with_origin(
         &app,
         Method::POST,
@@ -1300,7 +1300,7 @@ async fn public_console_url_takes_precedence_over_request_origin_headers() {
         Some(format!("https://console.canonical.example{}", created.invite_path).as_str()),
     );
 
-    // 2. Resend with allowlisted CORS Origin -> still prefers public_console_url.
+    // 2. Resend with allowlisted CORS Origin -> still prefers public_url.
     let (status, resend_body) = send_json_with_origin(
         &app,
         Method::POST,
@@ -1318,7 +1318,7 @@ async fn public_console_url_takes_precedence_over_request_origin_headers() {
         Some(format!("https://console.canonical.example{}", resent.invite_path).as_str()),
     );
 
-    // 3. Password reset without any Origin header -> still uses public_console_url.
+    // 3. Password reset without any Origin header -> still uses public_url.
     let (status, reset_body) = send_json(
         &app,
         Method::POST,
@@ -1334,7 +1334,7 @@ async fn public_console_url_takes_precedence_over_request_origin_headers() {
         let unfolded = msgs[2].data.replace("=\r\n", "").replace("=\n", "");
         assert!(
             unfolded.contains("https://console.canonical.example/reset-password/unbak_rst_"),
-            "password reset email should use configured public_console_url: {unfolded}",
+            "password reset email should use configured public_url: {unfolded}",
         );
     }
 

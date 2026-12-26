@@ -62,9 +62,9 @@ struct ServerArgs {
 
     /// Optional canonical public console origin (`http://` or `https://` without path, query,
     /// fragment, or userinfo) preferred over request `Origin` headers when building emailed
-    /// password-reset and user-invitation links.
+    /// password-reset and user-invitation links. Falls back to `UNBAK_PUBLIC_URL` when omitted.
     #[arg(long)]
-    public_console_url: Option<String>,
+    public_url: Option<String>,
 
     /// Optional local dev bootstrap admin username; requires `--bootstrap-admin-password-file`
     /// (both flags must be provided together; never use static dev credentials in prod).
@@ -190,10 +190,11 @@ struct BuiltApp {
     probe_policy: ProbePolicy,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct StorageEnvPresence {
     database_url_set: bool,
     db_max_connections_set: bool,
+    public_url: Option<std::ffi::OsString>,
 }
 
 impl StorageEnvPresence {
@@ -201,15 +202,43 @@ impl StorageEnvPresence {
         Self {
             database_url_set: env_var_is_non_empty("DATABASE_URL"),
             db_max_connections_set: env_var_is_non_empty("UNBAK_DB_MAX_CONNECTIONS"),
+            public_url: std::env::var_os("UNBAK_PUBLIC_URL"),
         }
     }
+}
+
+fn resolve_startup_public_url(
+    cli_public_url: Option<&str>,
+    env_public_url: Option<&std::ffi::OsStr>,
+) -> anyhow::Result<Option<String>> {
+    if let Some(raw) = cli_public_url {
+        return normalize_console_origin(raw).map(Some).ok_or_else(|| {
+            anyhow::anyhow!(
+                "--public-url must be a valid http:// or https:// origin without path, query, fragment, userinfo, backslash, whitespace, control characters, or port 0"
+            )
+        });
+    }
+    if let Some(raw_os) = env_public_url {
+        let raw = raw_os.to_str().ok_or_else(|| {
+            anyhow::anyhow!("invalid UNBAK_PUBLIC_URL: value must be valid UTF-8")
+        })?;
+        if raw.trim().is_empty() {
+            return Ok(None);
+        }
+        return normalize_console_origin(raw).map(Some).ok_or_else(|| {
+            anyhow::anyhow!(
+                "UNBAK_PUBLIC_URL must be a valid http:// or https:// origin without path, query, fragment, userinfo, backslash, whitespace, control characters, or port 0"
+            )
+        });
+    }
+    Ok(None)
 }
 
 fn env_var_is_non_empty(name: &str) -> bool {
     std::env::var_os(name).is_some_and(|val| !val.to_string_lossy().trim().is_empty())
 }
 
-fn log_in_memory_storage_warnings(env_presence: StorageEnvPresence) {
+fn log_in_memory_storage_warnings(env_presence: &StorageEnvPresence) {
     tracing::warn!(
         storage_mode = unbak_server::models::STORAGE_MODE_IN_MEMORY,
         "unbak-server is running with ephemeral InMemoryStore; connections, sinks, keys, roles, policies, and audit state reset when unbak-server restarts"
@@ -264,21 +293,17 @@ async fn build_app_components_with_store_init_and_env<F>(
 where
     F: FnOnce() -> unbak_keys::Result<InMemoryStore>,
 {
-    let public_console_url = match args.public_console_url.as_deref() {
-        Some(raw) => Some(normalize_console_origin(raw).ok_or_else(|| {
-            anyhow::anyhow!(
-                "--public-console-url must be a valid http:// or https:// origin without path, query, fragment, or userinfo"
-            )
-        })?),
-        None => None,
-    };
+    let public_url = resolve_startup_public_url(
+        args.public_url.as_deref(),
+        env_presence.public_url.as_deref(),
+    )?;
 
     let mut store = init_store()
         .context("failed to initialize metadata store KEK provider from UNBAK_KEK_FILE")?;
     if let Some(ref dir) = args.allowed_backup_dir {
         store = store.with_allowed_backup_dir(dir.clone());
     }
-    log_in_memory_storage_warnings(env_presence);
+    log_in_memory_storage_warnings(&env_presence);
     let store = Arc::new(store);
     let argon2_limiter = store.argon2_limiter();
     // Pre-initialize the dummy Argon2id hash once at startup so concurrent first login requests
@@ -449,8 +474,8 @@ where
         .with_storage_status(SystemStatusResponse::in_memory(
             env_presence.database_url_set,
         ));
-    if let Some(public_console_url) = public_console_url {
-        app_state = app_state.with_public_console_url(public_console_url);
+    if let Some(public_url) = public_url {
+        app_state = app_state.with_public_url(public_url);
     }
     let router = build_router(app_state);
 
@@ -779,7 +804,7 @@ mod tests {
         let make_base = || ServerArgs {
             bind: "127.0.0.1:0".parse().expect("addr"),
             cors_origins: Vec::new(),
-            public_console_url: None,
+            public_url: None,
             bootstrap_admin_user: None,
             bootstrap_admin_password_file: None,
             bootstrap_approver_user: None,
@@ -1489,6 +1514,7 @@ mod tests {
             StorageEnvPresence {
                 database_url_set: true,
                 db_max_connections_set: true,
+                public_url: None,
             },
         )
         .with_subscriber(subscriber)
@@ -1730,11 +1756,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn public_console_url_flag_validates_origin_at_startup() {
+    async fn public_url_flag_and_env_validate_origin_at_startup() {
         for invalid in [
             "ftp://console.acme.example",
             "https://console.acme.example/path",
             "https://console.acme.example/",
+            "https://console.acme.example\\evil",
             "https://console.acme.example?a=1",
             "https://console.acme.example#frag",
             "https://user:pass@console.acme.example",
@@ -1746,19 +1773,61 @@ mod tests {
                 "unbak-server",
                 "--bind",
                 "127.0.0.1:0",
-                "--public-console-url",
+                "--public-url",
                 invalid,
             ])
             .expect("parse args");
             let err = build_app(&args, CancellationToken::new())
                 .await
                 .expect_err(&format!(
-                    "expected invalid --public-console-url `{invalid}` to fail"
+                    "expected invalid --public-url `{invalid}` to fail"
                 ));
             assert!(
-                err.to_string().contains("--public-console-url"),
+                err.to_string().contains("--public-url"),
                 "unexpected error for `{invalid}`: {err}"
             );
+        }
+
+        // Invalid UNBAK_PUBLIC_URL fails closed at startup; blank values are treated as unset.
+        let bare_args =
+            ServerArgs::try_parse_from(["unbak-server", "--bind", "127.0.0.1:0"]).expect("parse");
+        for invalid_env in [
+            "https://console.acme.example/",
+            "https://console.acme.example\\evil",
+            "https://console.acme.example:0",
+            "ftp://console.acme.example",
+        ] {
+            let err = match build_app_components_with_store_init_and_env(
+                &bare_args,
+                CancellationToken::new(),
+                || Ok(InMemoryStore::new()),
+                StorageEnvPresence {
+                    public_url: Some(std::ffi::OsString::from(invalid_env)),
+                    ..StorageEnvPresence::default()
+                },
+            )
+            .await
+            {
+                Ok(_) => panic!("expected invalid UNBAK_PUBLIC_URL `{invalid_env}` to fail"),
+                Err(err) => err,
+            };
+            assert!(
+                err.to_string().contains("UNBAK_PUBLIC_URL"),
+                "unexpected error for UNBAK_PUBLIC_URL `{invalid_env}`: {err}"
+            );
+        }
+        for blank in ["", "   ", "\t\n"] {
+            build_app_components_with_store_init_and_env(
+                &bare_args,
+                CancellationToken::new(),
+                || Ok(InMemoryStore::new()),
+                StorageEnvPresence {
+                    public_url: Some(std::ffi::OsString::from(blank)),
+                    ..StorageEnvPresence::default()
+                },
+            )
+            .await
+            .expect("blank UNBAK_PUBLIC_URL should be treated as unset");
         }
 
         let tmp = std::env::temp_dir().join(format!("unbak-public-url-{}", uuid::Uuid::new_v4()));
@@ -1767,21 +1836,31 @@ mod tests {
         let bootstrap_pw = format!("syn-{}", uuid::Uuid::new_v4());
         std::fs::write(&admin_pw_path, format!("{bootstrap_pw}\n")).expect("write pw");
 
+        // CLI --public-url takes precedence over UNBAK_PUBLIC_URL and normalizes host/default port.
         let args = ServerArgs::try_parse_from([
             "unbak-server",
             "--bind",
             "127.0.0.1:0",
-            "--public-console-url",
+            "--public-url",
             "HTTPS://Console.Acme.Example:443",
             "--bootstrap-admin-user",
             "urladmin",
             "--bootstrap-admin-password-file",
             admin_pw_path.to_str().expect("str"),
         ])
-        .expect("parse valid --public-console-url args");
-        let router = build_app(&args, CancellationToken::new())
-            .await
-            .expect("build_app with valid --public-console-url should succeed");
+        .expect("parse valid --public-url args");
+        let built = build_app_components_with_store_init_and_env(
+            &args,
+            CancellationToken::new(),
+            || Ok(InMemoryStore::new()),
+            StorageEnvPresence {
+                public_url: Some(std::ffi::OsString::from("https://env.acme.example")),
+                ..StorageEnvPresence::default()
+            },
+        )
+        .await
+        .expect("build_app with valid --public-url should succeed");
+        let router = built.router;
 
         let login_resp = router
             .clone()
@@ -1841,10 +1920,10 @@ mod tests {
             serde_json::from_slice(&invite_bytes).expect("parse invite json");
         let invite_url = invite_json["invite_url"]
             .as_str()
-            .expect("invite_url should be populated from --public-console-url");
+            .expect("invite_url should be populated from --public-url");
         assert!(
             invite_url.starts_with("https://console.acme.example/invite/"),
-            "expected normalized --public-console-url, got: {invite_url}"
+            "expected normalized --public-url, got: {invite_url}"
         );
 
         let _ = std::fs::remove_dir_all(&tmp);

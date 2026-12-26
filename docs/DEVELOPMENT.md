@@ -184,9 +184,10 @@ jq -n --arg p "$(cat .dev-secrets/admin-password)" '{username:"admin",password:$
 ```
 
 Server flags (19): `--bind` (default `127.0.0.1:8080`), `--cors-origin` (repeatable),
-`--public-console-url` (optional canonical `http://` or `https://` origin without path, query,
-fragment, or userinfo, preferred over request `Origin` headers when building emailed password-reset
-and user-invitation links),
+`--public-url` (optional canonical `http://` or `https://` origin without path, query,
+fragment, userinfo, or trailing slash, preferred over request `Origin` headers when building
+emailed password-reset and user-invitation links; falls back to `UNBAK_PUBLIC_URL` when omitted,
+treats blank env values as unset, and fails closed on malformed origins),
 `--bootstrap-admin-user` + `--bootstrap-admin-password-file` (paired; provisions an `admin` +
 `operator` + `data_steward` account), `--bootstrap-approver-user` +
 `--bootstrap-approver-password-file` (paired; provisions an initial `approver` account with
