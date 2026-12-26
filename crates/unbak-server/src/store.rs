@@ -3264,23 +3264,6 @@ pub trait MetadataStore: Send + Sync {
         envelope: &PqcEncryptedEnvelope,
     ) -> Result<ZeroizingSecret>;
 
-    /// Mint and persist an `ML-DSA-65` signed bearer token (`unbak_pqt_...`) whose SHA-256 digest
-    /// is recorded for instant revocation.
-    async fn mint_pqc_session_token(
-        &self,
-        user_id: Uuid,
-        name: &str,
-        expires_at: Timestamp,
-    ) -> Result<ZeroizingSecret> {
-        self.mint_pqc_session_token_with_metadata(
-            user_id,
-            name,
-            expires_at,
-            SessionClientMetadata::default(),
-        )
-        .await
-    }
-
     /// Mint and persist an `ML-DSA-65` signed interactive session token (`unbak_pqt_...`) with
     /// sanitized client device and IP metadata for self-service session inventory.
     async fn mint_pqc_session_token_with_metadata(

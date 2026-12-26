@@ -26495,7 +26495,12 @@ mod tests {
 
         let exp = Timestamp::now() + SignedDuration::from_hours(1);
         let initial_token = store
-            .mint_pqc_session_token(admin.id(), "initial", exp)
+            .mint_pqc_session_token_with_metadata(
+                admin.id(),
+                "initial",
+                exp,
+                SessionClientMetadata::default(),
+            )
             .await
             .expect("mint initial token");
 
@@ -26561,7 +26566,12 @@ mod tests {
 
         // Fresh token signed with newest key also verifies.
         let fresh_token = store
-            .mint_pqc_session_token(admin.id(), "fresh", exp)
+            .mint_pqc_session_token_with_metadata(
+                admin.id(),
+                "fresh",
+                exp,
+                SessionClientMetadata::default(),
+            )
             .await
             .expect("mint fresh token");
         assert_eq!(

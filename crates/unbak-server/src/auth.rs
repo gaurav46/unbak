@@ -875,7 +875,7 @@ mod tests {
     #[tokio::test]
     async fn authenticate_bearer_token_checks_hash_before_pqc_and_enforces_uid_match() {
         use crate::models::UpdateUserRequest;
-        use crate::store::MetadataStore;
+        use crate::store::{MetadataStore, SessionClientMetadata};
         use crate::{InMemoryStore, NewUser};
 
         let store = InMemoryStore::new();
@@ -928,7 +928,12 @@ mod tests {
         // 2. Valid active unbak_pqt_ token passes hash lookup and calls verify_pqc_token once.
         let future = Timestamp::now() + SignedDuration::from_hours(1);
         let viewer_pqt = store
-            .mint_pqc_session_token(viewer.id, "session", future)
+            .mint_pqc_session_token_with_metadata(
+                viewer.id,
+                "session",
+                future,
+                SessionClientMetadata::default(),
+            )
             .await
             .expect("mint viewer pqt");
         let authed = authenticate_bearer_token(&store, viewer_pqt.expose_secret().as_str())
@@ -965,7 +970,12 @@ mod tests {
 
         // 4. UID mismatch between stored token owner and verified PQC claims is rejected uniformly.
         let admin_pqt = store
-            .mint_pqc_session_token(admin.id, "admin-session", future)
+            .mint_pqc_session_token_with_metadata(
+                admin.id,
+                "admin-session",
+                future,
+                SessionClientMetadata::default(),
+            )
             .await
             .expect("mint admin pqt");
         // Overwrite token_hash mapping so the store resolves admin's signed token to viewer.id.
@@ -984,10 +994,11 @@ mod tests {
 
         // 5. Expired token fails at hash lookup without calling verify_pqc_token.
         let expired_pqt = store
-            .mint_pqc_session_token(
+            .mint_pqc_session_token_with_metadata(
                 viewer.id,
                 "expired",
                 Timestamp::now() - SignedDuration::from_secs(5),
+                SessionClientMetadata::default(),
             )
             .await
             .expect("mint expired");
@@ -1059,7 +1070,7 @@ mod tests {
     #[tokio::test]
     async fn authenticate_token_hash_checks_hash_and_active_without_pqc_verify() {
         use crate::models::{Role, UpdateUserRequest};
-        use crate::store::{MetadataStore as _, NewUser};
+        use crate::store::{MetadataStore as _, NewUser, SessionClientMetadata};
         use crate::store_memory::InMemoryStore;
         use jiff::SignedDuration;
 
@@ -1086,7 +1097,12 @@ mod tests {
         let future = Timestamp::now() + SignedDuration::from_hours(1);
 
         let token = store
-            .mint_pqc_session_token(viewer.id, "ws-session", future)
+            .mint_pqc_session_token_with_metadata(
+                viewer.id,
+                "ws-session",
+                future,
+                SessionClientMetadata::default(),
+            )
             .await
             .expect("mint token");
         let token_hash = hash_bearer_token(&token);
@@ -1108,10 +1124,11 @@ mod tests {
 
         // Expired token fails without calling verify_pqc_token.
         let expired = store
-            .mint_pqc_session_token(
+            .mint_pqc_session_token_with_metadata(
                 viewer.id,
                 "expired",
                 Timestamp::now() - SignedDuration::from_secs(5),
+                SessionClientMetadata::default(),
             )
             .await
             .expect("mint expired");
