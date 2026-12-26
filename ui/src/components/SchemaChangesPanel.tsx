@@ -55,7 +55,7 @@ import { DetailPopover } from './DetailPopover';
 import { EmptyState } from './EmptyState';
 import { ActionButton, Checkbox, OutlinedButton, Select, TextInput } from './FormControls';
 import { InlineDisclosure } from './InlineDisclosure';
-import { LoadingStatus, restoreFocusOrFallback } from './LiveStatusRegion';
+import { LiveStatusRegion, LoadingStatus, restoreFocusOrFallback } from './LiveStatusRegion';
 import { QueryErrorBanner } from './QueryErrorBanner';
 import { ScrollableRegion } from './ScrollableRegion';
 
@@ -263,6 +263,7 @@ export function SchemaChangesPanel({
   const [bulkPendingStatus, setBulkPendingStatus] = useState<TriageTargetStatus | null>(null);
   const [prunedSelectionNotice, setPrunedSelectionNotice] = useState<string | null>(null);
   const [confirmBreakingBulk, setConfirmBreakingBulk] = useState(false);
+  const [isRetryingPipelineGate, setIsRetryingPipelineGate] = useState(false);
 
   const [applyDrawerState, setApplyDrawerState] = useState<{
     openKey: number;
@@ -475,8 +476,10 @@ export function SchemaChangesPanel({
     [activeSelectedChanges],
   );
 
-  const isPipelineGateUnknown = Boolean(connectionId) && hasPipelinesError;
-  const isPipelineGateLoading = Boolean(connectionId) && isPipelinesInitialLoading;
+  const isPipelineGateUnknown =
+    Boolean(connectionId) && (hasPipelinesError || isRetryingPipelineGate);
+  const isPipelineGateLoading =
+    Boolean(connectionId) && isPipelinesInitialLoading && !isRetryingPipelineGate;
   const isBulkBlockedByPipelineLoading = selectedBlockingBreakingCount > 0 && isPipelineGateLoading;
   const requiresBreakingConfirmation =
     selectedBlockingBreakingCount > 0 && (blockingPipelines.length > 0 || isPipelineGateUnknown);
@@ -544,9 +547,6 @@ export function SchemaChangesPanel({
       appliedCount: result.applied_schema_change_ids.length,
       tableKey: firstTableKey,
     });
-    announce(
-      `Staged Draft v${result.draft_version.version} on ${result.policy_name} from ${result.applied_schema_change_ids.length} schema ${result.applied_schema_change_ids.length === 1 ? 'change' : 'changes'}`,
-    );
   };
 
   const applyFilterChange = (nextPatch: Partial<SchemaChangeFilters>) => {
@@ -619,8 +619,8 @@ export function SchemaChangesPanel({
     isVisible: isBulkBarVisible,
     returnFocusRef: selectAllRef,
   });
-  const armStagedDraftBannerFocusRestore = useDismissFocusRestore({
-    isVisible: Boolean(stagedDraftBanner),
+  const armPrunedSelectionNoticeFocusRestore = useDismissFocusRestore({
+    isVisible: Boolean(prunedSelectionNotice),
     returnFocusRef: filterInputRef,
   });
 
@@ -1105,7 +1105,10 @@ export function SchemaChangesPanel({
             <button
               type="button"
               aria-label="Dismiss selection notice"
-              onClick={() => setPrunedSelectionNotice(null)}
+              onClick={() => {
+                armPrunedSelectionNoticeFocusRestore();
+                setPrunedSelectionNotice(null);
+              }}
               className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-xs font-medium text-slate-600 hover:bg-slate-200 hover:text-slate-900 transition-colors cursor-pointer"
             >
               <X className="h-3.5 w-3.5" aria-hidden="true" />
@@ -1123,53 +1126,26 @@ export function SchemaChangesPanel({
           </div>
         )}
 
-        {stagedDraftBanner && (
-          <div
-            data-testid="staged-draft-banner"
-            role="status"
-            className="rounded-lg border border-emerald-300 bg-emerald-50 px-3.5 py-2.5 text-xs text-emerald-950 flex flex-wrap items-center justify-between gap-3"
-          >
-            <div className="flex items-center gap-2 min-w-0">
-              <CheckCircle2 className="h-4 w-4 text-emerald-700 shrink-0" aria-hidden="true" />
-              <span>
-                Staged{' '}
-                <span className="font-mono font-semibold">
-                  Draft v{stagedDraftBanner.draftVersion}
-                </span>{' '}
-                on <span className="font-semibold">{stagedDraftBanner.policyName}</span> from{' '}
-                {stagedDraftBanner.appliedCount} schema{' '}
-                {stagedDraftBanner.appliedCount === 1 ? 'change' : 'changes'}. Four-eyes approval is
-                required before runs use it.
-              </span>
-            </div>
-            <div className="flex items-center gap-2 shrink-0">
-              {onOpenPolicy && (
-                <OutlinedButton
-                  tone="primary"
-                  onClick={() =>
-                    onOpenPolicy(stagedDraftBanner.policyId, stagedDraftBanner.tableKey)
-                  }
-                  className="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-semibold whitespace-nowrap"
-                >
-                  <ExternalLink className="h-3 w-3" aria-hidden="true" />
-                  {`Open Draft v${stagedDraftBanner.draftVersion} in Policy Editor`}
-                </OutlinedButton>
-              )}
-              <button
-                type="button"
-                aria-label="Dismiss staged draft notice"
-                onClick={() => {
-                  armStagedDraftBannerFocusRestore();
-                  setStagedDraftBanner(null);
-                }}
-                className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-xs font-medium text-emerald-800 hover:bg-emerald-100 transition-colors cursor-pointer"
-              >
-                <X className="h-3.5 w-3.5" aria-hidden="true" />
-                Dismiss
-              </button>
-            </div>
-          </div>
-        )}
+        <LiveStatusRegion
+          tone="success"
+          testId="staged-draft-banner"
+          message={
+            stagedDraftBanner
+              ? `Staged Draft v${stagedDraftBanner.draftVersion} on ${stagedDraftBanner.policyName} from ${stagedDraftBanner.appliedCount} schema ${stagedDraftBanner.appliedCount === 1 ? 'change' : 'changes'}. Four-eyes approval is required before runs use it.`
+              : null
+          }
+          action={
+            stagedDraftBanner && onOpenPolicy
+              ? {
+                  label: `Open Draft v${stagedDraftBanner.draftVersion} in Policy Editor`,
+                  onClick: () =>
+                    onOpenPolicy(stagedDraftBanner.policyId, stagedDraftBanner.tableKey),
+                }
+              : undefined
+          }
+          onDismiss={() => setStagedDraftBanner(null)}
+          returnFocusRef={filterInputRef}
+        />
       </div>
 
       {/* Inline Bulk Action Bar */}
@@ -1181,10 +1157,13 @@ export function SchemaChangesPanel({
           bulkPendingStatus={bulkPendingStatus}
           isBulkBlockedByPipelineLoading={isBulkBlockedByPipelineLoading}
           isPipelineGateUnknown={isPipelineGateUnknown}
-          isPipelineRefetching={pipelinesQuery.isFetching}
+          isPipelineRefetching={pipelinesQuery.isFetching || isRetryingPipelineGate}
           onRetryPipelineCheck={() => {
             setConfirmBreakingBulk(false);
-            void pipelinesQuery.refetch();
+            setIsRetryingPipelineGate(true);
+            void pipelinesQuery.refetch().finally(() => {
+              setIsRetryingPipelineGate(false);
+            });
           }}
           requiresBreakingConfirmation={requiresBreakingConfirmation}
           selectedBlockingBreakingCount={selectedBlockingBreakingCount}
@@ -1209,6 +1188,7 @@ export function SchemaChangesPanel({
           onApplyToDraft={() => handleOpenApplyDrawer(activeSelectedChanges, true)}
           onBulkTriage={handleBulkTriage}
           onClearSelection={handleClearSelection}
+          selectAllRef={selectAllRef}
         />
       )}
 
@@ -1377,6 +1357,7 @@ interface BulkTriageBarProps {
   onApplyToDraft: () => void;
   onBulkTriage: (targetStatus: TriageTargetStatus, noteText: string) => Promise<void>;
   onClearSelection: () => void;
+  selectAllRef: RefObject<HTMLInputElement | null>;
 }
 
 function BulkTriageBar({
@@ -1397,9 +1378,22 @@ function BulkTriageBar({
   onApplyToDraft,
   onBulkTriage,
   onClearSelection,
+  selectAllRef,
 }: BulkTriageBarProps) {
   const [bulkNote, setBulkNote] = useState('');
   const isBulkPending = bulkPendingStatus !== null;
+  const confirmBreakingCheckboxRef = useRef<HTMLInputElement | null>(null);
+  const armRetryPipelineFocusRestore = useDismissFocusRestore({
+    isVisible: isPipelineGateUnknown,
+    returnFocusRef: confirmBreakingCheckboxRef,
+    fallbackRef: selectAllRef,
+    restoreOnUnmount: true,
+  });
+
+  const handleRetryPipelineCheck = () => {
+    armRetryPipelineFocusRestore();
+    onRetryPipelineCheck();
+  };
 
   return (
     <div data-testid="bulk-triage-bar" className="border-b border-indigo-200 bg-indigo-50">
@@ -1443,7 +1437,7 @@ function BulkTriageBar({
             pending={bulkPendingStatus === 'acknowledged'}
             pendingLabel="Acknowledging…"
             disabled={
-              isBulkPending ||
+              bulkPendingStatus === 'resolved' ||
               eligibleAcknowledgeCount === 0 ||
               isBulkBlockedByPipelineLoading ||
               (requiresBreakingConfirmation && !confirmBreakingBulk)
@@ -1469,7 +1463,7 @@ function BulkTriageBar({
             pending={bulkPendingStatus === 'resolved'}
             pendingLabel="Resolving…"
             disabled={
-              isBulkPending ||
+              bulkPendingStatus === 'acknowledged' ||
               isBulkBlockedByPipelineLoading ||
               (requiresBreakingConfirmation && !confirmBreakingBulk)
             }
@@ -1545,18 +1539,17 @@ function BulkTriageBar({
           </div>
           <div className="flex flex-wrap items-center gap-3">
             {isPipelineGateUnknown && (
-              <OutlinedButton
-                tone="warning"
-                disabled={isPipelineRefetching || isBulkPending}
-                onClick={onRetryPipelineCheck}
-                className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-semibold whitespace-nowrap"
+              <ActionButton
+                tone="outlined-warning"
+                pending={isPipelineRefetching}
+                pendingLabel="Retrying…"
+                icon={<RefreshCw className="h-3 w-3 shrink-0" aria-hidden="true" />}
+                disabled={isBulkPending}
+                onClick={handleRetryPipelineCheck}
+                className="rounded-md px-2.5 py-1 text-xs font-semibold whitespace-nowrap"
               >
-                <RefreshCw
-                  className={`h-3 w-3 ${isPipelineRefetching ? 'animate-spin' : ''}`}
-                  aria-hidden="true"
-                />
-                <span>{isPipelineRefetching ? 'Retrying…' : 'Retry pipeline check'}</span>
-              </OutlinedButton>
+                Retry pipeline check
+              </ActionButton>
             )}
             <label
               className={`inline-flex items-center gap-2 font-semibold cursor-pointer select-none ${
@@ -1564,6 +1557,7 @@ function BulkTriageBar({
               }`}
             >
               <Checkbox
+                ref={confirmBreakingCheckboxRef}
                 checked={confirmBreakingBulk}
                 disabled={isBulkPending}
                 onChange={(e) => onConfirmBreakingChange(e.target.checked)}
@@ -1628,15 +1622,16 @@ function InlineTriageForm({
       />
       <span className="text-[11px] text-slate-600">Do not include PHI. Max 1,024 bytes.</span>
       <div className="flex items-center gap-1.5">
-        <OutlinedButton
-          tone="primary"
-          disabled={isPending}
+        <ActionButton
+          tone="outlined-primary"
+          pending={isPending}
+          pendingLabel="Saving…"
+          icon={<Check className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />}
           onClick={() => onConfirm(change, targetStatus, triageNote)}
-          className="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-semibold"
+          className="rounded-md px-2.5 py-1 text-xs font-semibold"
         >
-          <Check className="h-3.5 w-3.5" aria-hidden="true" />
           Confirm
-        </OutlinedButton>
+        </ActionButton>
         <OutlinedButton
           tone="neutral"
           disabled={isPending}

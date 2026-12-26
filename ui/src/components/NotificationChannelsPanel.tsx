@@ -18,6 +18,7 @@ import {
   Edit3,
   Filter,
   Globe,
+  Info,
   Lock,
   Mail,
   MessageSquare,
@@ -844,8 +845,12 @@ export function NotificationChannelsPanel({
     deliveries.length === 0 &&
     Boolean(effectiveDeliveryChannelFilter);
 
+  const showSmtpError =
+    smtpQuery.isError || (smtpQuery.isFetching && smtpQuery.errorUpdateCount > 0 && !smtpSettings);
+  const showSmtpLoading = smtpQuery.isLoading && !showSmtpError;
+
   const armSmtpRetryFocusRestore = useDismissFocusRestore({
-    isVisible: smtpQuery.isError,
+    isVisible: showSmtpError,
     returnFocusRef: configureSmtpButtonRef,
   });
   const armInlineSmtpBannerFocusRestore = useDismissFocusRestore({
@@ -1686,8 +1691,13 @@ export function NotificationChannelsPanel({
     );
   };
 
+  const isSaving = createChannel.isPending || updateChannel.isPending;
+
   const handleSubmit = async (ev: SubmitEvent<HTMLFormElement>) => {
     ev.preventDefault();
+    if (isSaving || testChannelDraft.isPending) {
+      return;
+    }
     setFormFeedback(null);
     if (validateChannelFields().error) {
       return;
@@ -1984,8 +1994,6 @@ export function NotificationChannelsPanel({
     }
   };
 
-  const isSaving = createChannel.isPending || updateChannel.isPending;
-
   const renderWebhookEndpointUrlField = (placeholder: string) => (
     <FormField
       id="notif-channel-url"
@@ -2050,27 +2058,28 @@ export function NotificationChannelsPanel({
               <Server className="h-4 w-4" aria-hidden="true" />
             </span>
             <span className="text-sm font-semibold text-slate-900">Workspace SMTP Relay</span>
-            {smtpQuery.isLoading ? (
+            {showSmtpLoading ? (
               <LoadingStatus className="inline-flex rounded-full border border-slate-200 bg-slate-50 px-2.5 py-0.5 text-[11px] font-medium text-slate-600">
                 Checking…
               </LoadingStatus>
-            ) : smtpQuery.isError ? (
+            ) : showSmtpError ? (
               <div role="alert" className="flex flex-wrap items-center gap-2">
                 <span className="inline-flex items-center gap-1.5 rounded-full border border-rose-200 bg-rose-50 px-2.5 py-0.5 text-[11px] font-semibold text-rose-800">
                   <AlertTriangle className="h-3 w-3" aria-hidden="true" />
                   Could not load SMTP relay
                 </span>
-                <button
-                  type="button"
-                  disabled={smtpQuery.isFetching}
+                <ActionButton
+                  tone="outlined-danger"
+                  pending={smtpQuery.isFetching}
+                  pendingLabel="Retrying…"
                   onClick={() => {
                     armSmtpRetryFocusRestore();
                     void smtpQuery.refetch();
                   }}
-                  className="shrink-0 rounded-md border border-rose-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-rose-700 hover:bg-rose-100/60 disabled:opacity-50"
+                  className="shrink-0 rounded-md px-2.5 py-1 text-[11px] font-semibold"
                 >
-                  {smtpQuery.isFetching ? 'Retrying…' : 'Retry'}
-                </button>
+                  Retry
+                </ActionButton>
               </div>
             ) : smtpSettings?.configured ? (
               <>
@@ -2097,23 +2106,28 @@ export function NotificationChannelsPanel({
           </div>
           <div className="flex items-center gap-2 shrink-0">
             {smtpSettings?.configured && (
-              <OutlinedButton
+              <ActionButton
+                tone="outlined"
+                icon={<Send className="h-3.5 w-3.5" aria-hidden="true" />}
+                pending={testSmtpSettings.isPending && !smtpDialogOpen}
+                pendingLabel="Testing…"
+                disabled={
+                  showSmtpLoading || showSmtpError || (testSmtpSettings.isPending && smtpDialogOpen)
+                }
                 onClick={() => void handleTestSavedSmtp()}
-                disabled={testSmtpSettings.isPending || smtpQuery.isLoading || smtpQuery.isError}
-                className="inline-flex items-center gap-1.5 shrink-0 rounded-lg px-3 py-1.5 text-xs font-semibold disabled:cursor-not-allowed"
+                className="shrink-0 rounded-lg px-3 py-1.5 text-xs font-semibold"
               >
-                <Send className="h-3.5 w-3.5" aria-hidden="true" />
-                {testSmtpSettings.isPending && !smtpDialogOpen ? 'Testing…' : 'Test SMTP'}
-              </OutlinedButton>
+                Test SMTP
+              </ActionButton>
             )}
             <OutlinedButton
               ref={configureSmtpButtonRef}
               onClick={openSmtpDialog}
-              disabled={smtpQuery.isLoading || smtpQuery.isError}
+              disabled={showSmtpLoading || showSmtpError}
               title={
-                smtpQuery.isError
+                showSmtpError
                   ? 'Retry loading workspace SMTP relay settings before configuring'
-                  : smtpQuery.isLoading
+                  : showSmtpLoading
                     ? 'Waiting for workspace SMTP relay settings to load'
                     : undefined
               }
@@ -2356,7 +2370,8 @@ export function NotificationChannelsPanel({
                           size="md"
                           checked={channel.enabled}
                           aria-label={`Enable ${channel.name}`}
-                          disabled={isToggling || isRowLockedForDelete}
+                          pending={isToggling}
+                          disabled={isRowLockedForDelete}
                           onClick={() => void handleToggleEnabled(channel)}
                         />
                       </div>
@@ -2368,15 +2383,18 @@ export function NotificationChannelsPanel({
                         {formatTimestamp(channel.updated_at)}
                       </span>
                       <div className="flex flex-wrap items-center gap-1.5">
-                        <OutlinedButton
+                        <ActionButton
+                          tone="outlined"
                           aria-label={`Send test for ${channel.name}`}
-                          className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs"
-                          disabled={isTesting || isRowLockedForDelete}
+                          icon={<Send className="h-3 w-3" aria-hidden="true" />}
+                          pending={isTesting}
+                          pendingLabel="Sending…"
+                          disabled={isRowLockedForDelete}
+                          className="gap-1 rounded-lg px-2.5 py-1.5 text-xs"
                           onClick={() => void handleSendTest(channel)}
                         >
-                          <Send className="h-3 w-3" aria-hidden="true" />
-                          {isTesting ? 'Sending…' : 'Send test'}
-                        </OutlinedButton>
+                          Send test
+                        </ActionButton>
                         <OutlinedButton
                           aria-label={`Edit ${channel.name}`}
                           className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs"
@@ -3488,10 +3506,27 @@ export function NotificationChannelsPanel({
                     Pipelines (optional)
                   </legend>
                   {unresolvedPipelineIds.length > 0 && (
-                    <div className="space-y-2 rounded-xl border border-amber-200 bg-amber-50 p-3">
+                    <div
+                      className={`space-y-2 rounded-xl border p-3 ${
+                        canReadCatalog
+                          ? 'border-amber-200 bg-amber-50'
+                          : 'border-slate-200 bg-slate-50'
+                      }`}
+                    >
                       <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-amber-900">
-                          <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                        <div
+                          className={`inline-flex items-center gap-1.5 text-xs font-semibold ${
+                            canReadCatalog ? 'text-amber-900' : 'text-slate-800'
+                          }`}
+                        >
+                          {canReadCatalog ? (
+                            <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                          ) : (
+                            <Info
+                              className="h-3.5 w-3.5 shrink-0 text-slate-600"
+                              aria-hidden="true"
+                            />
+                          )}
                           <span>
                             {canReadCatalog
                               ? `${unresolvedPipelineIds.length} deleted ${unresolvedPipelineIds.length === 1 ? 'pipeline' : 'pipelines'} in scope`
@@ -3501,18 +3536,31 @@ export function NotificationChannelsPanel({
                         <button
                           type="button"
                           onClick={removeUnresolvedPipelines}
-                          className="rounded text-xs font-semibold text-amber-900 underline hover:text-amber-950 focus-ring-visible"
+                          className={`rounded text-xs font-semibold underline focus-ring-visible ${
+                            canReadCatalog
+                              ? 'text-amber-900 hover:text-amber-950'
+                              : 'text-slate-700 hover:text-slate-900'
+                          }`}
                         >
-                          Remove deleted pipelines
+                          {canReadCatalog ? 'Remove deleted pipelines' : 'Clear pipeline scope'}
                         </button>
                       </div>
+                      {!canReadCatalog && (
+                        <p className="text-xs text-slate-600">
+                          Clearing these scopes lets this channel match all pipelines.
+                        </p>
+                      )}
                       <div className="flex flex-wrap gap-1.5">
                         {unresolvedPipelineIds.map((pid) => {
                           const shortId = pid.slice(0, 8);
                           return (
                             <span
                               key={pid}
-                              className="inline-flex items-center gap-1.5 rounded-md border border-amber-300 bg-white px-2 py-0.5 text-xs font-medium text-amber-900"
+                              className={`inline-flex items-center gap-1.5 rounded-md border bg-white px-2 py-0.5 text-xs font-medium ${
+                                canReadCatalog
+                                  ? 'border-amber-300 text-amber-900'
+                                  : 'border-slate-300 text-slate-800'
+                              }`}
                             >
                               <span>
                                 {canReadCatalog ? 'Deleted pipeline' : 'Scoped pipeline'} (
@@ -3527,7 +3575,11 @@ export function NotificationChannelsPanel({
                                   }
                                   togglePipelineId(pid);
                                 }}
-                                className="rounded p-0.5 text-amber-800 hover:bg-amber-100 hover:text-amber-950 focus-ring-visible"
+                                className={`rounded p-0.5 focus-ring-visible ${
+                                  canReadCatalog
+                                    ? 'text-amber-800 hover:bg-amber-100 hover:text-amber-950'
+                                    : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                                }`}
                               >
                                 <X className="h-3 w-3" aria-hidden="true" />
                               </button>
@@ -3617,26 +3669,25 @@ export function NotificationChannelsPanel({
                   Cancel
                 </OutlinedButton>
               )}
-              <OutlinedButton
+              <ActionButton
+                tone="outlined"
+                icon={<Send className="h-3.5 w-3.5" aria-hidden="true" />}
+                pending={testChannelDraft.isPending}
+                pendingLabel="Testing…"
+                disabled={isSaving}
                 onClick={() => void handleSendDraftTest()}
-                disabled={testChannelDraft.isPending || isSaving}
-                className="inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold"
+                className="rounded-lg px-3.5 py-2 text-xs font-semibold"
               >
-                <Send className="h-3.5 w-3.5" aria-hidden="true" />
-                {testChannelDraft.isPending ? 'Testing…' : 'Send test'}
-              </OutlinedButton>
+                Send test
+              </ActionButton>
               <ActionButton
                 type="submit"
                 className="rounded-lg px-4 py-2 text-xs"
-                disabled={isSaving || testChannelDraft.isPending}
+                pending={isSaving}
+                pendingLabel={editingId ? 'Updating…' : 'Saving…'}
+                disabled={testChannelDraft.isPending}
               >
-                {isSaving
-                  ? editingId
-                    ? 'Updating…'
-                    : 'Saving…'
-                  : editingId
-                    ? 'Update channel'
-                    : 'Save channel'}
+                {editingId ? 'Update channel' : 'Save channel'}
               </ActionButton>
             </div>
           </form>
@@ -3671,17 +3722,15 @@ export function NotificationChannelsPanel({
                 </option>
               ))}
             </Select>
-            <OutlinedButton
-              className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs"
-              disabled={deliveriesQuery.isFetching}
+            <ActionButton
+              tone="outlined"
+              icon={<RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />}
+              pending={deliveriesQuery.isFetching}
+              className="rounded-lg px-3 py-1.5 text-xs"
               onClick={() => void deliveriesQuery.refetch()}
             >
-              <RefreshCw
-                className={`h-3.5 w-3.5 ${deliveriesQuery.isFetching ? 'animate-spin' : ''}`}
-                aria-hidden="true"
-              />
               Refresh
-            </OutlinedButton>
+            </ActionButton>
           </div>
         </div>
 

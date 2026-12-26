@@ -6,7 +6,7 @@ import {
   type ReactNode,
   type RefObject,
 } from 'react';
-import { BookOpen, Loader2, Plus, Trash2 } from 'lucide-react';
+import { BookOpen, Plus, Trash2 } from 'lucide-react';
 import type { SecretRef } from '../api/types';
 import { isGuideSectionId, type GuideSectionId } from '../lib/connectorSetupGuides';
 import { formatRbacRequirement } from '../lib/rbacGuidance';
@@ -295,9 +295,11 @@ function ConnectorResourceRow<
               )}
             </div>
             <div className="flex items-center gap-1.5 shrink-0">
-              <OutlinedButton
+              <ActionButton
                 ref={rowTestButtonRef}
-                disabled={!canRegister || isSample || isProbingRow}
+                tone="outlined"
+                pending={isProbingRow}
+                disabled={!canRegister || isSample}
                 disabledReason={
                   isSample
                     ? sampleTestDisabledReason
@@ -307,11 +309,10 @@ function ConnectorResourceRow<
                 }
                 onClick={() => crud.handleTestRow(item.id)}
                 aria-label={`Test ${item.name}`}
-                className="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium"
+                className="rounded-md px-2.5 py-1 text-xs font-medium"
               >
-                {isProbingRow && <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />}
                 Test
-              </OutlinedButton>
+              </ActionButton>
               <OutlinedButton
                 {...triggerProps}
                 disabled={!canRegister}
@@ -418,18 +419,17 @@ function ConnectorResourceRow<
                         >
                           Cancel
                         </OutlinedButton>
-                        <OutlinedButton
+                        <ActionButton
                           ref={editTestButtonRef}
+                          tone="outlined"
                           onClick={crud.handleTestEdit}
-                          disabled={isSample || crud.isTesting || crud.isUpdating}
+                          pending={crud.isTesting}
+                          disabled={isSample || crud.isUpdating}
                           disabledReason={isSample ? sampleTestDisabledReason : undefined}
-                          className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium hover:bg-slate-100"
+                          className="rounded-full px-3 py-1.5 text-xs font-medium hover:bg-slate-100"
                         >
-                          {crud.isTesting && (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                          )}
                           {testButtonLabel}
-                        </OutlinedButton>
+                        </ActionButton>
                         <ActionButton
                           type="submit"
                           disabled={crud.isTesting}
@@ -630,17 +630,16 @@ export function ConnectorResourceSection<
                         >
                           Cancel
                         </OutlinedButton>
-                        <OutlinedButton
+                        <ActionButton
                           ref={addTestButtonRef}
+                          tone="outlined"
                           onClick={crud.handleTestAdd}
-                          disabled={crud.isTesting || crud.isCreating}
-                          className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium hover:bg-slate-100"
+                          pending={crud.isTesting}
+                          disabled={crud.isCreating}
+                          className="rounded-full px-3 py-1.5 text-xs font-medium hover:bg-slate-100"
                         >
-                          {crud.isTesting && (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                          )}
                           {testButtonLabel}
-                        </OutlinedButton>
+                        </ActionButton>
                         <ActionButton
                           type="submit"
                           disabled={crud.isTesting}

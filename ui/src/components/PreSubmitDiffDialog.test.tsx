@@ -292,6 +292,8 @@ describe('PreSubmitDiffDialog', () => {
 
     const table = await within(dialog).findByTestId('pre-submit-diff-table');
     expect(within(table).getByText('column mrn')).toBeInTheDocument();
+    expect(within(dialog).getByRole('button', { name: /confirm & submit v1/i })).toBeEnabled();
+    expect(within(dialog).queryByTestId('pre-submit-footer-status')).not.toBeInTheDocument();
     expect(exportRequests).toEqual([]);
     expect(versionsListRequests).toEqual([]);
   });
@@ -336,6 +338,12 @@ describe('PreSubmitDiffDialog', () => {
     expect(alert).toHaveTextContent(/unable to load baseline version for diff preview\./i);
     expect(attempts).toBe(1);
 
+    const submitButton = within(dialog).getByRole('button', { name: /confirm & submit v4/i });
+    expect(submitButton).toBeDisabled();
+    expect(within(dialog).getByTestId('pre-submit-footer-status')).toHaveTextContent(
+      /retry loading the baseline diff before submitting\./i,
+    );
+
     const retryButton = within(alert).getByRole('button', { name: /retry/i });
     retryButton.focus();
     expect(document.activeElement).toBe(retryButton);
@@ -348,14 +356,64 @@ describe('PreSubmitDiffDialog', () => {
     expect(document.activeElement).not.toBe(document.body);
     expect(dialog.contains(document.activeElement)).toBe(true);
     expect(within(dialog).getByRole('button', { name: /^cancel$/i })).toHaveFocus();
+    expect(submitButton).toBeDisabled();
+    expect(within(dialog).getByTestId('pre-submit-footer-status')).toHaveTextContent(
+      /wait for the baseline diff to finish loading before submitting\./i,
+    );
 
     resolveRetry();
 
     const table = await within(dialog).findByTestId('pre-submit-diff-table');
     expect(within(table).getByText('column dob')).toBeInTheDocument();
     expect(attempts).toBe(2);
+    expect(submitButton).toBeEnabled();
+    expect(within(dialog).getByTestId('pre-submit-footer-status')).toHaveTextContent(
+      /baseline v2 diff verified/i,
+    );
     expect(document.activeElement).not.toBe(document.body);
     expect(dialog.contains(document.activeElement)).toBe(true);
+  });
+
+  it('disables Confirm & Submit and shows a waiting status in the footer while baseline export is loading', async () => {
+    const policy = makePolicy({ latest_version: 4, latest_approved_version: 2 });
+    const candidate = makeVersion(4, CANDIDATE_DEFINITION);
+    const baseline = makeVersion(2, BASELINE_DEFINITION, { state: 'approved' });
+    let resolveBaseline!: () => void;
+    const baselineGate = new Promise<void>((resolve) => {
+      resolveBaseline = resolve;
+    });
+
+    server.use(
+      http.get(`${API_BASE}/policies/${POLICY_ID}/export`, async () => {
+        await baselineGate;
+        return HttpResponse.json({
+          export_version: '1',
+          policy,
+          version: baseline,
+          approvals: [],
+        } satisfies PolicyExport);
+      }),
+    );
+
+    const { onConfirmSubmit } = renderDialog({ policy, candidate });
+
+    const dialog = await screen.findByRole('dialog', {
+      name: /review changes before submitting v4/i,
+    });
+    const submitButton = within(dialog).getByRole('button', { name: /confirm & submit v4/i });
+    expect(submitButton).toBeDisabled();
+    expect(within(dialog).getByTestId('pre-submit-footer-status')).toHaveTextContent(
+      /wait for the baseline diff to finish loading before submitting\./i,
+    );
+    expect(onConfirmSubmit).not.toHaveBeenCalled();
+
+    resolveBaseline();
+
+    await within(dialog).findByTestId('pre-submit-diff-table');
+    expect(submitButton).toBeEnabled();
+    expect(within(dialog).getByTestId('pre-submit-footer-status')).toHaveTextContent(
+      /baseline v2 diff verified/i,
+    );
   });
 
   it('shows zero-Approver callout with Open Users & Access for admins and hides it when hasApprover is true', async () => {

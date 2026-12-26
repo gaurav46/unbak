@@ -3292,27 +3292,30 @@ export function TestResultBox({
         </span>
         <div className="flex flex-wrap items-center gap-2">
           {isPartial && onSaveWithoutLiveVerification && (
-            <OutlinedButton
+            <ActionButton
+              tone="outlined"
               onClick={onSaveWithoutLiveVerification}
-              disabled={retrying || savingWithoutLiveVerification}
+              disabled={retrying}
+              pending={savingWithoutLiveVerification}
+              pendingLabel="Saving…"
               className="rounded-md px-2.5 py-1 text-xs font-medium"
             >
-              {savingWithoutLiveVerification ? 'Saving…' : 'Save without live verification'}
-            </OutlinedButton>
+              Save without live verification
+            </ActionButton>
           )}
           {pollIssue ? (
             <>
               {pollJobId && (
-                <OutlinedButton
+                <ActionButton
+                  tone="outlined"
                   onClick={() => void probeJobQuery.refetch()}
-                  disabled={retrying || isCheckingAgain}
-                  className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium text-slate-800"
+                  disabled={retrying}
+                  pending={isCheckingAgain}
+                  pendingLabel="Checking…"
+                  className="rounded-md px-2.5 py-1 text-xs font-medium text-slate-800"
                 >
-                  {isCheckingAgain && (
-                    <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
-                  )}
-                  {isCheckingAgain ? 'Checking…' : 'Retry check'}
-                </OutlinedButton>
+                  Retry check
+                </ActionButton>
               )}
               {onRetry && (
                 <ActionButton
@@ -3329,14 +3332,14 @@ export function TestResultBox({
             </>
           ) : (
             onRetry && (
-              <OutlinedButton
+              <ActionButton
+                tone="outlined"
                 onClick={onRetry}
-                disabled={retrying}
-                className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-semibold text-slate-800"
+                pending={retrying}
+                className="rounded-md px-2.5 py-1 text-xs font-semibold text-slate-800"
               >
-                {retrying && <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />}
                 Retry on Worker
-              </OutlinedButton>
+              </ActionButton>
             )
           )}
         </div>

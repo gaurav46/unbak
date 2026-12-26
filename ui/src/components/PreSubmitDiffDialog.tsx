@@ -1,5 +1,5 @@
 import { useId, useMemo, useRef } from 'react';
-import { GitCompare, Send, X } from 'lucide-react';
+import { AlertCircle, CheckCircle2, GitCompare, Loader2, Send, X } from 'lucide-react';
 import { usePolicyVersion } from '../api/hooks';
 import type { Policy, PolicyVersion } from '../api/types';
 import { diffPolicyDefinitions } from '../lib/policyDiff';
@@ -63,14 +63,18 @@ export function PreSubmitDiffDialog({
 
   const isLoadingBaseline = shouldFetchBaselineExport && baselineExportQuery.isLoading;
 
+  const isFetchingBaseline = shouldFetchBaselineExport && baselineExportQuery.isFetching;
+
   const baselineError = shouldFetchBaselineExport ? baselineExportQuery.error : null;
+
+  const isBaselineBlocked = isLoadingBaseline || isFetchingBaseline || Boolean(baselineError);
+
+  const submitDisabled = submitting || isBaselineBlocked;
 
   const diffEntries = useMemo(
     () =>
-      isLoadingBaseline || baselineError
-        ? []
-        : diffPolicyDefinitions(baselineDefinition, candidate.definition),
-    [isLoadingBaseline, baselineError, baselineDefinition, candidate.definition],
+      isBaselineBlocked ? [] : diffPolicyDefinitions(baselineDefinition, candidate.definition),
+    [isBaselineBlocked, baselineDefinition, candidate.definition],
   );
 
   const counts = useMemo(() => {
@@ -100,7 +104,7 @@ export function PreSubmitDiffDialog({
       describedBy={descriptionId}
       initialFocusRef={cancelBtnRef}
       preventClose={submitting}
-      className="w-full max-w-2xl rounded-xl border border-slate-200 bg-white shadow-xl"
+      className="w-full max-w-4xl rounded-xl border border-slate-200 bg-white shadow-xl"
       header={
         <div className="flex items-start justify-between gap-3 border-b border-slate-200 px-5 py-4">
           <div className="min-w-0">
@@ -128,25 +132,52 @@ export function PreSubmitDiffDialog({
       }
       bodyClassName="space-y-3 px-5 py-4"
       footer={
-        <div className="flex flex-wrap items-center justify-end gap-2.5 border-t border-slate-200 bg-slate-50/60 px-5 py-3.5">
-          <OutlinedButton
-            ref={cancelBtnRef}
-            disabled={submitting}
-            onClick={onClose}
-            className="rounded-full px-4 py-2 text-xs font-semibold"
-          >
-            Cancel
-          </OutlinedButton>
-          <ActionButton
-            disabled={submitting}
-            pending={submitting}
-            pendingLabel="Submitting…"
-            onClick={onConfirmSubmit}
-            icon={<Send className="h-3.5 w-3.5" aria-hidden="true" />}
-            className="rounded-full px-4 py-2 text-xs font-semibold"
-          >
-            Confirm &amp; Submit v{candidate.version}
-          </ActionButton>
+        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 bg-slate-50/60 px-5 py-3.5">
+          {isLoadingBaseline || isFetchingBaseline ? (
+            <p
+              data-testid="pre-submit-footer-status"
+              className="flex items-center gap-1.5 text-xs text-slate-600"
+            >
+              <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" aria-hidden="true" />
+              <span>Wait for the baseline diff to finish loading before submitting.</span>
+            </p>
+          ) : baselineError ? (
+            <p
+              data-testid="pre-submit-footer-status"
+              className="flex items-center gap-1.5 text-xs font-medium text-rose-700"
+            >
+              <AlertCircle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span>Retry loading the baseline diff before submitting.</span>
+            </p>
+          ) : baselineInfo.version !== null ? (
+            <p
+              data-testid="pre-submit-footer-status"
+              className="flex items-center gap-1.5 text-xs text-slate-600"
+            >
+              <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-primary" aria-hidden="true" />
+              <span>Baseline v{baselineInfo.version} diff verified</span>
+            </p>
+          ) : null}
+          <div className="ml-auto flex items-center gap-2.5">
+            <OutlinedButton
+              ref={cancelBtnRef}
+              disabled={submitting}
+              onClick={onClose}
+              className="rounded-full px-4 py-2 text-xs font-semibold"
+            >
+              Cancel
+            </OutlinedButton>
+            <ActionButton
+              disabled={submitDisabled}
+              pending={submitting}
+              pendingLabel="Submitting…"
+              onClick={onConfirmSubmit}
+              icon={<Send className="h-3.5 w-3.5" aria-hidden="true" />}
+              className="rounded-full px-4 py-2 text-xs font-semibold"
+            >
+              Confirm &amp; Submit v{candidate.version}
+            </ActionButton>
+          </div>
         </div>
       }
     >

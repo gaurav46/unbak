@@ -582,6 +582,48 @@ describe('AppShell sticky header offset', () => {
     expect(screen.queryByTestId('nav-restricted-lock-system')).not.toBeInTheDocument();
   });
 
+  it('shows Keys & Secrets unlocked in the sidebar for an auditor with audit:read and lands on Audit Log by default', async () => {
+    window.history.replaceState(null, '', '/');
+    const baseSession = issueMockSession('pat.viewer');
+    const auditorSession = {
+      ...baseSession,
+      user: {
+        ...baseSession.user,
+        id: '00000000-0000-4000-8001-000000000099',
+        username: 'ava.auditor',
+        display_name: 'Ava Auditor',
+        roles: ['auditor'],
+        permissions: ['audit:read' as const],
+      },
+    };
+
+    render(<App initialSession={auditorSession} />);
+
+    // Default landing screen remains Audit Log (security).
+    expect(await screen.findByRole('heading', { name: 'Audit Log', level: 1 })).toBeVisible();
+    expect(window.location.pathname).toBe('/security');
+
+    const nav = screen.getByRole('navigation', { name: /primary navigation/i });
+    const keysLink = within(nav).getByRole('link', { name: /keys & secrets/i });
+    expect(keysLink).not.toHaveAttribute('data-restricted');
+    expect(keysLink).not.toHaveAttribute('aria-label', 'Keys & Secrets (restricted)');
+    expect(within(keysLink).queryByTestId('nav-restricted-lock-keys')).not.toBeInTheDocument();
+
+    const auditLink = within(nav).getByRole('link', { name: /audit log/i });
+    expect(auditLink).not.toHaveAttribute('data-restricted');
+    expect(within(auditLink).queryByTestId('nav-restricted-lock-security')).not.toBeInTheDocument();
+
+    const connectionsLink = within(nav).getByRole('link', {
+      name: 'Connections & Snapshots (restricted)',
+    });
+    expect(connectionsLink).toHaveAttribute('data-restricted', 'true');
+    expect(
+      within(connectionsLink).getByTestId('nav-restricted-lock-connections'),
+    ).toBeInTheDocument();
+
+    window.history.replaceState(null, '', '/');
+  });
+
   it('renders header h1 without truncate so long page titles can wrap on narrow viewports', async () => {
     renderAppAs('casey.admin', 'connections');
     const banner = await screen.findByRole('banner');

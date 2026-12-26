@@ -1,9 +1,17 @@
 import { describe, expect, it } from 'vitest';
-import type { ClassificationLabel, ColumnAction, TableMode } from '../api/types';
+import type {
+  ClassificationLabel,
+  ColumnAction,
+  LookupTableMode,
+  OutOfSubsetTableMode,
+  TableMode,
+} from '../api/types';
 import {
   formatActorName,
   formatClassificationLabel,
   formatColumnAction,
+  formatLookupTableMode,
+  formatOutOfSubsetTableMode,
   formatTableMode,
 } from './presentation';
 
@@ -54,6 +62,34 @@ describe('presentation helpers', () => {
     expect(formatTableMode(undefined)).toBe('De-identify');
     expect(formatTableMode('   ')).toBe('De-identify');
     expect(formatTableMode('custom_mode')).toBe('custom_mode');
+  });
+
+  it.each<[LookupTableMode, string]>([
+    ['full', 'Full copy'],
+    ['referenced_only', 'Referenced rows only'],
+  ])('maps lookup table mode %s to %s', (mode, expected) => {
+    expect(formatLookupTableMode(mode)).toBe(expected);
+  });
+
+  it('handles missing, blank, and unknown lookup table modes', () => {
+    expect(formatLookupTableMode(null)).toBe('Full copy');
+    expect(formatLookupTableMode(undefined)).toBe('Full copy');
+    expect(formatLookupTableMode('   ')).toBe('Full copy');
+    expect(formatLookupTableMode('custom_lookup')).toBe('custom_lookup');
+  });
+
+  it.each<[OutOfSubsetTableMode, string]>([
+    ['full', 'Full copy'],
+    ['truncate', 'Truncate (0 rows)'],
+  ])('maps out-of-subset table mode %s to %s', (mode, expected) => {
+    expect(formatOutOfSubsetTableMode(mode)).toBe(expected);
+  });
+
+  it('handles missing, blank, and unknown out-of-subset table modes', () => {
+    expect(formatOutOfSubsetTableMode(null)).toBe('Full copy');
+    expect(formatOutOfSubsetTableMode(undefined)).toBe('Full copy');
+    expect(formatOutOfSubsetTableMode('   ')).toBe('Full copy');
+    expect(formatOutOfSubsetTableMode('custom_oos')).toBe('custom_oos');
   });
 
   it('resolves actor names with current-user, display-name, username, and deleted-user fallbacks', () => {

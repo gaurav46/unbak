@@ -137,6 +137,111 @@ describe('FormControls', () => {
     expect(screen.getByRole('button', { name: 'Delete' })).toHaveClass('border', 'border-rose-600');
   });
 
+  it('keeps OutlinedButton focusable with aria-disabled="true" and aria-busy="true" by default while pending and supports preserveFocusWhenPending={false} opt-out', async () => {
+    const user = userEvent.setup();
+    const onClick = vi.fn();
+    const { rerender } = render(
+      <OutlinedButton onClick={onClick} className="rounded-full px-3 py-1.5 text-xs">
+        Server verify
+      </OutlinedButton>,
+    );
+
+    const btn = screen.getByRole('button', { name: 'Server verify' });
+    btn.focus();
+    expect(btn).toHaveFocus();
+    expect(btn).toBeEnabled();
+    expect(btn).not.toHaveAttribute('aria-disabled');
+    expect(btn).not.toHaveAttribute('aria-busy');
+
+    rerender(
+      <OutlinedButton
+        pending
+        disabledReason="Non-pending precondition."
+        onClick={onClick}
+        className="rounded-full px-3 py-1.5 text-xs"
+      >
+        Verifying…
+      </OutlinedButton>,
+    );
+
+    const pendingBtn = screen.getByRole('button', { name: 'Verifying…' });
+    expect(pendingBtn).toHaveFocus();
+    expect(pendingBtn).not.toBeDisabled();
+    expect(pendingBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(pendingBtn).toHaveAttribute('aria-busy', 'true');
+    expect(pendingBtn).not.toHaveAttribute('title');
+    expect(pendingBtn).not.toHaveAttribute('aria-describedby');
+
+    await user.click(pendingBtn);
+    await user.keyboard('{Enter}');
+    await user.keyboard(' ');
+    expect(onClick).not.toHaveBeenCalled();
+    expect(pendingBtn).toHaveFocus();
+
+    // Passing preserveFocusWhenPending={false} opts back into native disabled while pending.
+    rerender(
+      <OutlinedButton
+        pending
+        preserveFocusWhenPending={false}
+        onClick={onClick}
+        className="rounded-full px-3 py-1.5 text-xs"
+      >
+        Verifying…
+      </OutlinedButton>,
+    );
+
+    const nativeDisabledPendingBtn = screen.getByRole('button', { name: 'Verifying…' });
+    expect(nativeDisabledPendingBtn).toBeDisabled();
+    expect(nativeDisabledPendingBtn).not.toHaveAttribute('aria-disabled');
+    expect(nativeDisabledPendingBtn).toHaveAttribute('aria-busy', 'true');
+
+    // Explicit disabled applies native disabled and preserves disabledReason even when pending.
+    rerender(
+      <OutlinedButton
+        disabled
+        pending
+        disabledReason="Requires valid date range."
+        onClick={onClick}
+        className="rounded-full px-3 py-1.5 text-xs"
+      >
+        Export CSV
+      </OutlinedButton>,
+    );
+
+    const disabledBtn = screen.getByRole('button', { name: 'Export CSV' });
+    expect(disabledBtn).toBeDisabled();
+    expect(disabledBtn).not.toHaveAttribute('aria-disabled');
+    expect(disabledBtn).toHaveAttribute('aria-busy', 'true');
+    expect(disabledBtn).toHaveAttribute('title', 'Requires valid date range.');
+    expect(disabledBtn).toHaveAccessibleDescription('Requires valid date range.');
+  });
+
+  it('blocks duplicate form submissions on pending type="submit" OutlinedButton while keeping focus', async () => {
+    const user = userEvent.setup();
+    const onSubmit = vi.fn((e: React.SubmitEvent<HTMLFormElement>) => e.preventDefault());
+
+    render(
+      <form onSubmit={onSubmit}>
+        <OutlinedButton type="submit" pending>
+          Submitting…
+        </OutlinedButton>
+      </form>,
+    );
+
+    const submitBtn = screen.getByRole('button', { name: 'Submitting…' });
+    submitBtn.focus();
+    expect(submitBtn).toHaveFocus();
+    expect(submitBtn).not.toBeDisabled();
+    expect(submitBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(submitBtn).toHaveAttribute('aria-busy', 'true');
+
+    await user.click(submitBtn);
+    await user.keyboard('{Enter}');
+    await user.keyboard(' ');
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(submitBtn).toHaveFocus();
+  });
+
   it('forwards refs directly to native elements in React 19', () => {
     const inputRef = createRef<HTMLInputElement>();
     const selectRef = createRef<HTMLSelectElement>();
@@ -224,6 +329,17 @@ describe('FormControls', () => {
       </ActionButton>,
     );
     expect(screen.getByRole('button', { name: 'Dry Run' })).toHaveClass('border', 'border-outline');
+
+    rerender(
+      <ActionButton tone="outlined-warning" className="rounded-lg px-3 py-1.5 text-xs">
+        Retry Check
+      </ActionButton>,
+    );
+    expect(screen.getByRole('button', { name: 'Retry Check' })).toHaveClass(
+      'border',
+      'border-amber-600',
+      'text-amber-900',
+    );
   });
 
   it('wires title, sr-only span, and aria-describedby when ActionButton or OutlinedButton is disabled with disabledReason', () => {
@@ -350,6 +466,23 @@ describe('FormControls', () => {
     const disabledBtn = screen.getByRole('button', { name: 'Refreshing…' });
     expect(disabledBtn).toBeDisabled();
     expect(disabledBtn).not.toHaveAttribute('aria-disabled');
+
+    // Caller-supplied aria-busy is preserved when pending is false/omitted.
+    rerender(
+      <ActionButton
+        tone="outlined-primary"
+        disabled
+        aria-busy={true}
+        pendingLabel="Refreshing…"
+        onClick={onClick}
+      >
+        Refresh
+      </ActionButton>,
+    );
+
+    const callerBusyBtn = screen.getByRole('button', { name: 'Refresh' });
+    expect(callerBusyBtn).toBeDisabled();
+    expect(callerBusyBtn).toHaveAttribute('aria-busy', 'true');
   });
 
   it('blocks duplicate form submissions on pending type="submit" ActionButton while keeping focus', async () => {
@@ -457,6 +590,89 @@ describe('FormControls', () => {
     expect(reenabledToggle).toBeEnabled();
     expect(reenabledToggle).not.toHaveAttribute('title');
     expect(reenabledToggle).not.toHaveAttribute('aria-describedby');
+  });
+
+  it('keeps Switch focusable with aria-disabled="true" and aria-busy="true" while pending, suppresses activation, and supports preserveFocusWhenPending={false} opt-out', async () => {
+    const user = userEvent.setup();
+    const onClick = vi.fn();
+    const { rerender } = render(
+      <Switch checked={false} aria-label="Enable Slack channel" onClick={onClick} />,
+    );
+
+    const toggle = screen.getByRole('switch', { name: 'Enable Slack channel' });
+    toggle.focus();
+    expect(toggle).toHaveFocus();
+    expect(toggle).toBeEnabled();
+    expect(toggle).not.toHaveAttribute('aria-disabled');
+    expect(toggle).not.toHaveAttribute('aria-busy');
+
+    rerender(
+      <Switch checked={false} pending aria-label="Enable Slack channel" onClick={onClick} />,
+    );
+
+    const pendingToggle = screen.getByRole('switch', { name: 'Enable Slack channel' });
+    expect(pendingToggle).toHaveFocus();
+    expect(pendingToggle).not.toBeDisabled();
+    expect(pendingToggle).toHaveAttribute('aria-disabled', 'true');
+    expect(pendingToggle).toHaveAttribute('aria-busy', 'true');
+    expect(pendingToggle).toHaveClass(
+      'aria-disabled:cursor-not-allowed',
+      'aria-disabled:opacity-50',
+    );
+    await user.click(pendingToggle);
+    await user.keyboard('{Enter}');
+    await user.keyboard(' ');
+    expect(onClick).not.toHaveBeenCalled();
+    expect(pendingToggle).toHaveFocus();
+
+    // Passing preserveFocusWhenPending={false} opts back into native disabled while pending.
+    rerender(
+      <Switch
+        checked={false}
+        pending
+        preserveFocusWhenPending={false}
+        aria-label="Enable Slack channel"
+        onClick={onClick}
+      />,
+    );
+
+    const nativeDisabledPendingToggle = screen.getByRole('switch', {
+      name: 'Enable Slack channel',
+    });
+    expect(nativeDisabledPendingToggle).toBeDisabled();
+    expect(nativeDisabledPendingToggle).not.toHaveAttribute('aria-disabled');
+    expect(nativeDisabledPendingToggle).toHaveAttribute('aria-busy', 'true');
+
+    // Explicit disabled still applies native disabled even when preserveFocusWhenPending is true.
+    rerender(
+      <Switch
+        checked={false}
+        disabled
+        pending
+        aria-label="Enable Slack channel"
+        onClick={onClick}
+      />,
+    );
+
+    const disabledToggle = screen.getByRole('switch', { name: 'Enable Slack channel' });
+    expect(disabledToggle).toBeDisabled();
+    expect(disabledToggle).not.toHaveAttribute('aria-disabled');
+    expect(disabledToggle).toHaveAttribute('aria-busy', 'true');
+
+    // Caller-supplied aria-busy is preserved when pending is false/omitted.
+    rerender(
+      <Switch
+        checked={false}
+        disabled
+        aria-busy={true}
+        aria-label="Enable Slack channel"
+        onClick={onClick}
+      />,
+    );
+
+    const callerBusyToggle = screen.getByRole('switch', { name: 'Enable Slack channel' });
+    expect(callerBusyToggle).toBeDisabled();
+    expect(callerBusyToggle).toHaveAttribute('aria-busy', 'true');
   });
 
   it('sets aria-invalid and rose error border classes on TextInput, Select, and TextArea when invalid', () => {

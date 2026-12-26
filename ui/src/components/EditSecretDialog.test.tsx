@@ -698,4 +698,124 @@ describe('EditSecretDialog', () => {
       secret_access_key: 'rotated-secret-access-key',
     });
   });
+
+  it('preserves unsaved form inputs when version, name, or used_by updates on the server and shows a non-destructive notice', async () => {
+    const user = userEvent.setup();
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+
+    const { rerender } = render(
+      <QueryClientProvider client={queryClient}>
+        <EditSecretDialog
+          open
+          secret={CONNECTION_CRED_SECRET}
+          fallbackName={CONNECTION_CRED_SECRET.name}
+          onClose={vi.fn()}
+          onUpdated={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+
+    const dialog = screen.getByRole('dialog');
+    expect(within(dialog).getByText(/current version v1/i)).toBeInTheDocument();
+    expect(
+      within(dialog).getByText(/not currently referenced by any connection or sink/i),
+    ).toBeInTheDocument();
+
+    const nameInput = within(dialog).getByLabelText(/secret name/i);
+    const secretInput = within(dialog).getByLabelText(/new secret value/i);
+    const reasonInput = within(dialog).getByLabelText(/update reason/i);
+
+    await user.clear(nameInput);
+    await user.paste('s3-clinical-backups-renamed');
+    await user.click(secretInput);
+    await user.paste('draft-unsaved-secret-value');
+    await user.click(reasonInput);
+    await user.paste('Mid-edit audit reason');
+
+    // Background update changes version, name, and used_by for the same secret ID.
+    const updatedFromServer: SecretRef = {
+      ...CONNECTION_CRED_SECRET,
+      name: 's3-clinical-backups-server-name',
+      version: 2,
+      used_by: [
+        {
+          resource_kind: 'connection',
+          resource_id: 'conn-s3-1',
+          resource_name: 'clinical-backups-s3',
+        },
+      ],
+    };
+
+    rerender(
+      <QueryClientProvider client={queryClient}>
+        <EditSecretDialog
+          open
+          secret={updatedFromServer}
+          fallbackName={CONNECTION_CRED_SECRET.name}
+          onClose={vi.fn()}
+          onUpdated={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+
+    // Header and usage summary update live while unsaved inputs remain intact.
+    expect(within(dialog).getByText(/current version v2/i)).toBeInTheDocument();
+    expect(within(dialog).getByText(/used by 1 connection/i)).toBeInTheDocument();
+    expect(within(dialog).getByText(/clinical-backups-s3/i)).toBeInTheDocument();
+    expect(nameInput).toHaveValue('s3-clinical-backups-renamed');
+    expect(secretInput).toHaveValue('draft-unsaved-secret-value');
+    expect(reasonInput).toHaveValue('Mid-edit audit reason');
+
+    const statusNotice = within(dialog).getByRole('status');
+    expect(statusNotice).toHaveTextContent(/updated on the server while you were editing/i);
+    expect(statusNotice).toHaveTextContent(/version is now v2/i);
+    expect(statusNotice).toHaveTextContent(/s3-clinical-backups-server-name/i);
+  });
+
+  it('shows a removed-secret notice and disables submit when the secret disappears while editing', async () => {
+    const user = userEvent.setup();
+    const onClose = vi.fn();
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+
+    const { rerender } = render(
+      <QueryClientProvider client={queryClient}>
+        <EditSecretDialog
+          open
+          secret={CONNECTION_CRED_SECRET}
+          fallbackName={CONNECTION_CRED_SECRET.name}
+          onClose={onClose}
+          onUpdated={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+
+    const dialog = screen.getByRole('dialog');
+    await user.click(within(dialog).getByLabelText(/new secret value/i));
+    await user.paste('transient-secret-before-removal');
+
+    // Secret disappears from keysQuery.data while modal stays open.
+    rerender(
+      <QueryClientProvider client={queryClient}>
+        <EditSecretDialog
+          open
+          secret={null}
+          fallbackName={CONNECTION_CRED_SECRET.name}
+          onClose={onClose}
+          onUpdated={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+
+    expect(within(dialog).getByRole('heading')).toHaveTextContent(/s3-clinical-backups-cred/i);
+    expect(within(dialog).getByRole('alert')).toHaveTextContent(/this secret was removed/i);
+    expect(within(dialog).queryByText(/transient-secret-before-removal/)).not.toBeInTheDocument();
+    expect(within(dialog).getByRole('button', { name: /save changes/i })).toBeDisabled();
+
+    await user.click(within(dialog).getByRole('button', { name: /^close$/i }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
 });
