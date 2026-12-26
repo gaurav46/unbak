@@ -4591,15 +4591,25 @@ function EditPipelineForm({
     excludePipelineId: pipeline.id,
   });
 
+  const isApprovedVersionsReady = !approvedVersionsQuery.isLoading && !approvedVersionsQuery.error;
+  const approvedVersionOptions = approvedVersions.map((pv) => ({
+    id: pv.id,
+    version: pv.version,
+    isApproved: true,
+  }));
   const versionOptions = approvedVersions.some((pv) => pv.version === pipeline.policy_version)
-    ? approvedVersions
+    ? approvedVersionOptions
     : [
-        ...approvedVersions,
+        ...approvedVersionOptions,
         {
           id: `${pipeline.policy_id}-v${pipeline.policy_version}`,
           version: pipeline.policy_version,
+          isApproved: false,
         },
       ];
+  const isSelectedVersionApproved =
+    !isApprovedVersionsReady || approvedVersions.some((pv) => pv.version === policyVersion);
+  const policyVersionWarningId = `edit-pipeline-policy-version-warning-${pipeline.id}`;
 
   const schedulesChanged = !areScheduleInputsEqual(
     initialSerializedSchedules,
@@ -4642,6 +4652,7 @@ function EditPipelineForm({
     }
     if (requiresClearConfirmation && !confirmClearSchedules) return;
     if (approvedVersionsQuery.isLoading || approvedVersionsQuery.error) return;
+    if (!isSelectedVersionApproved) return;
     setError(null);
     update.mutate(
       {
@@ -4695,28 +4706,53 @@ function EditPipelineForm({
             />
           )}
         </FormField>
-        <label className="block">
-          <span className="font-medium text-slate-700">Policy version (approved)</span>
-          <Select
-            value={String(policyVersion)}
-            disabled={approvedVersionsQuery.isLoading}
-            onChange={(e) => {
-              const parsed = Number.parseInt(e.target.value, 10);
-              if (Number.isFinite(parsed)) setPolicyVersion(parsed);
-            }}
-            className="mt-1 w-full rounded-md px-2 py-1"
-          >
-            {approvedVersionsQuery.isLoading ? (
-              <option value={String(pipeline.policy_version)}>Loading approved versions…</option>
-            ) : (
-              versionOptions.map((pv) => (
-                <option key={pv.id} value={String(pv.version)}>
-                  v{pv.version} (Approved)
-                </option>
-              ))
-            )}
-          </Select>
-        </label>
+        <div>
+          <label className="block">
+            <span className="font-medium text-slate-700">Policy version (approved)</span>
+            <Select
+              value={String(policyVersion)}
+              disabled={approvedVersionsQuery.isLoading}
+              aria-describedby={!isSelectedVersionApproved ? policyVersionWarningId : undefined}
+              onChange={(e) => {
+                const parsed = Number.parseInt(e.target.value, 10);
+                if (Number.isFinite(parsed)) {
+                  setPolicyVersion(parsed);
+                  setError(null);
+                }
+              }}
+              className="mt-1 w-full rounded-md px-2 py-1"
+            >
+              {approvedVersionsQuery.isLoading ? (
+                <option value={String(pipeline.policy_version)}>Loading approved versions…</option>
+              ) : approvedVersionsQuery.error ? (
+                <option value={String(pipeline.policy_version)}>v{pipeline.policy_version}</option>
+              ) : (
+                versionOptions.map((pv) => (
+                  <option key={pv.id} value={String(pv.version)}>
+                    v{pv.version} ({pv.isApproved ? 'Approved' : 'Retired'})
+                  </option>
+                ))
+              )}
+            </Select>
+          </label>
+          {!isSelectedVersionApproved && (
+            <div
+              id={policyVersionWarningId}
+              role="alert"
+              className="mt-1.5 flex items-start gap-2 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-2 text-[11px] text-amber-950"
+            >
+              <AlertTriangle
+                className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700"
+                aria-hidden="true"
+              />
+              <p>
+                {approvedVersions.length > 0
+                  ? `Policy version v${policyVersion} is retired and cannot be saved. Select an approved version to save changes.`
+                  : `Policy version v${policyVersion} is retired and no approved policy version is available. Approve a policy version before saving changes.`}
+              </p>
+            </div>
+          )}
+        </div>
         <ReadOnlyTargetModeField targetMode={pipeline.target_mode} />
         <div>
           <label className="block">
@@ -4852,6 +4888,7 @@ function EditPipelineForm({
           disabled={
             approvedVersionsQuery.isLoading ||
             Boolean(approvedVersionsQuery.error) ||
+            !isSelectedVersionApproved ||
             !name.trim() ||
             isScheduleInvalid ||
             (requiresClearConfirmation && !confirmClearSchedules) ||
