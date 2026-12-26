@@ -966,10 +966,26 @@ export function usePropagateTransformPreset() {
   return useMutation({
     mutationFn: ({ id, body }: { id: string; body: PropagateTransformPresetRequest }) =>
       apiCall('post', '/transform-presets/{id}/propagate', { path: { id }, body }),
-    onSuccess: () => {
+    onSuccess: (data) => {
       void queryClient.invalidateQueries({ queryKey: ['transform-presets'] });
-      void queryClient.invalidateQueries({ queryKey: ['policies'] });
-      void queryClient.invalidateQueries({ queryKey: ['approvals', 'queue'] });
+      const modifiedPolicies = data.policies.filter(
+        (item) => item.outcome === 'created_draft' || item.outcome === 'updated_draft',
+      );
+      if (modifiedPolicies.length === 0) {
+        return;
+      }
+      void invalidatePolicyListsAndQueue(queryClient);
+      for (const item of modifiedPolicies) {
+        void queryClient.invalidateQueries({
+          queryKey: ['policies', item.policy_id, 'versions-list'],
+        });
+        if (typeof item.version === 'number') {
+          void queryClient.invalidateQueries({
+            queryKey: ['policies', item.policy_id, 'versions', item.version],
+            exact: true,
+          });
+        }
+      }
     },
   });
 }
