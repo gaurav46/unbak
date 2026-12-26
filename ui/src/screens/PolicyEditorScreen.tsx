@@ -4690,6 +4690,7 @@ function TableRuleEditor({
   );
 
   const visibleNameSet = useMemo(() => new Set(visible.map((r) => r.name)), [visible]);
+  const getTableRowRule = useCallback((index: number) => visible[index]?.rule, [visible]);
   const visibleSelectedNames = useMemo(
     () => visible.filter((r) => selectedColumns.has(r.name)).map((r) => r.name),
     [visible, selectedColumns],
@@ -5402,6 +5403,8 @@ function TableRuleEditor({
                 rowCount={visible.length}
                 estimateRowHeight={48}
                 initialRect={TABLE_GRID_INITIAL_RECT}
+                rowHeightDataKey={visible}
+                getRowRule={getTableRowRule}
                 getRow={(index): PolicyColumnGridRow | undefined => {
                   const item = visible[index];
                   if (!item) return undefined;
@@ -5934,6 +5937,7 @@ function AllColumnsRuleEditor({
   );
 
   const visibleRowKeySet = useMemo(() => new Set(visible.map((r) => r.rowKey)), [visible]);
+  const getAllColumnsRowRule = useCallback((index: number) => visible[index]?.rule, [visible]);
   const visibleSelectedRows = useMemo(
     () => visible.filter((r) => selectedRowKeys.has(r.rowKey)),
     [visible, selectedRowKeys],
@@ -6678,6 +6682,8 @@ function AllColumnsRuleEditor({
         rowCount={visible.length}
         estimateRowHeight={50}
         initialRect={ALL_COLUMNS_GRID_INITIAL_RECT}
+        rowHeightDataKey={visible}
+        getRowRule={getAllColumnsRowRule}
         getRow={(index): PolicyColumnGridRow | undefined => {
           const item = visible[index];
           if (!item) return undefined;

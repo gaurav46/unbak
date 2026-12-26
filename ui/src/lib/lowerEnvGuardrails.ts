@@ -35,6 +35,31 @@ export function isLowerEnvActionForbidden(
   return false;
 }
 
+const EMPTY_FORBIDDEN_ACTIONS: readonly ColumnAction[] = Object.freeze([]);
+
+const LOWER_ENV_FORBIDDEN_BY_LABEL: Readonly<Record<ClassificationLabel, readonly ColumnAction[]>> =
+  {
+    'phi.direct': Object.freeze(
+      POLICY_COLUMN_ACTIONS.filter((action) =>
+        isLowerEnvActionForbidden('lower-env', 'phi.direct', action),
+      ),
+    ),
+    free_text_possible_phi: Object.freeze(
+      POLICY_COLUMN_ACTIONS.filter((action) =>
+        isLowerEnvActionForbidden('lower-env', 'free_text_possible_phi', action),
+      ),
+    ),
+    secret: Object.freeze(
+      POLICY_COLUMN_ACTIONS.filter((action) =>
+        isLowerEnvActionForbidden('lower-env', 'secret', action),
+      ),
+    ),
+    'phi.quasi': EMPTY_FORBIDDEN_ACTIONS,
+    pii: EMPTY_FORBIDDEN_ACTIONS,
+    confidential: EMPTY_FORBIDDEN_ACTIONS,
+    public: EMPTY_FORBIDDEN_ACTIONS,
+  };
+
 /**
  * Return the canonical ordered list of actions forbidden for `label` in `environment`,
  * derived from `POLICY_COLUMN_ACTIONS` and `isLowerEnvActionForbidden`.
@@ -42,11 +67,9 @@ export function isLowerEnvActionForbidden(
 export function getLowerEnvForbiddenActions(
   environment: PolicyEnvironment,
   label: ClassificationLabel | null | undefined,
-): ColumnAction[] {
-  if (environment !== 'lower-env' || !label) return [];
-  return POLICY_COLUMN_ACTIONS.filter((action) =>
-    isLowerEnvActionForbidden(environment, label, action),
-  );
+): readonly ColumnAction[] {
+  if (environment !== 'lower-env' || !label) return EMPTY_FORBIDDEN_ACTIONS;
+  return LOWER_ENV_FORBIDDEN_BY_LABEL[label] ?? EMPTY_FORBIDDEN_ACTIONS;
 }
 
 /**
