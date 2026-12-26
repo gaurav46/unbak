@@ -96,6 +96,7 @@ interface EventOption {
   kind: RealtimeEventKind;
   label: string;
   description: string;
+  badge?: string;
 }
 
 const PRIMARY_EVENT_OPTIONS: readonly EventOption[] = [
@@ -120,9 +121,15 @@ const PRIMARY_EVENT_OPTIONS: readonly EventOption[] = [
     description: 'Operator-initiated abort of an active pipeline run',
   },
   {
-    kind: 'schema_drift_detected',
-    label: 'Schema drift detected',
-    description: 'Source schema changes affecting governed tables or policies',
+    kind: 'schema_drift_breaking',
+    label: 'Breaking schema drift',
+    description: 'Removed tables/columns, type changes, or primary-key changes requiring action',
+    badge: 'Action required',
+  },
+  {
+    kind: 'schema_drift_non_breaking',
+    label: 'Non-breaking schema drift',
+    description: 'Additive tables, new columns, or non-breaking nullability updates',
   },
   {
     kind: 'policy_version_submitted',
@@ -602,9 +609,42 @@ function deliveryStatusBadge(delivery: NotificationDelivery): {
   };
 }
 
+function describeDriftRouting(selectedEvents: readonly RealtimeEventKind[]): {
+  summary: string;
+  highlighted: boolean;
+} {
+  const hasLegacy = selectedEvents.includes('schema_drift_detected');
+  const routesBreaking = hasLegacy || selectedEvents.includes('schema_drift_breaking');
+  const routesNonBreaking = hasLegacy || selectedEvents.includes('schema_drift_non_breaking');
+  if (routesBreaking && routesNonBreaking) {
+    return {
+      summary: hasLegacy
+        ? 'Breaking and non-breaking drift alerts enabled (via legacy schema_drift_detected subscription).'
+        : 'Breaking and non-breaking drift alerts enabled for this channel.',
+      highlighted: true,
+    };
+  }
+  if (routesBreaking) {
+    return {
+      summary: 'Breaking drift alerts enabled · Non-breaking additions muted for this channel.',
+      highlighted: true,
+    };
+  }
+  if (routesNonBreaking) {
+    return {
+      summary: 'Non-breaking drift alerts enabled · Breaking drift alerts muted for this channel.',
+      highlighted: false,
+    };
+  }
+  return {
+    summary: 'Schema drift alerts muted for this channel.',
+    highlighted: false,
+  };
+}
+
 const DEFAULT_CHANNEL_EVENTS: readonly RealtimeEventKind[] = [
   'run_failed',
-  'schema_drift_detected',
+  'schema_drift_breaking',
 ];
 
 interface ChannelFormSnapshot {
@@ -650,6 +690,7 @@ interface OptionCheckboxItemProps {
   id: string;
   label: string;
   description: string;
+  badge?: string;
   checked: boolean;
   onChange: () => void;
 }
@@ -658,6 +699,7 @@ function OptionCheckboxItem({
   id,
   label,
   description,
+  badge,
   checked,
   onChange,
 }: OptionCheckboxItemProps) {
@@ -665,7 +707,14 @@ function OptionCheckboxItem({
     <div className="flex items-start gap-2.5 select-none">
       <Checkbox id={id} checked={checked} onChange={onChange} className="mt-0.5" />
       <label htmlFor={id} className="min-w-0 cursor-pointer">
-        <span className="block text-xs font-medium text-slate-900">{label}</span>
+        <span className="flex flex-wrap items-center gap-1.5 text-xs font-medium text-slate-900">
+          <span>{label}</span>
+          {badge && (
+            <span className="rounded border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-[10px] font-semibold text-amber-900">
+              {badge}
+            </span>
+          )}
+        </span>
         <span className="block text-[11px] text-slate-500">{description}</span>
       </label>
     </div>
@@ -919,6 +968,7 @@ export function NotificationChannelsPanel({
     () => otherEventKinds.filter((evKind) => selectedEvents.includes(evKind)).length,
     [otherEventKinds, selectedEvents],
   );
+  const driftRoutingPreview = useMemo(() => describeDriftRouting(selectedEvents), [selectedEvents]);
   const filteredChannelName = useMemo(
     () => channels.find((ch) => ch.id === effectiveDeliveryChannelFilter)?.name ?? null,
     [channels, effectiveDeliveryChannelFilter],
@@ -2288,14 +2338,24 @@ export function NotificationChannelsPanel({
                         </div>
 
                         <div className="flex flex-wrap gap-1.5 pt-0.5">
-                          {channel.events.map((ev) => (
-                            <span
-                              key={ev}
-                              className="rounded-md bg-white border border-slate-200 px-2 py-0.5 text-[11px] font-medium text-slate-700"
-                            >
-                              {eventKindLabel(ev)}
-                            </span>
-                          ))}
+                          {channel.events.map((ev) => {
+                            const isBreakingDrift = ev === 'schema_drift_breaking';
+                            return (
+                              <span
+                                key={ev}
+                                className={
+                                  isBreakingDrift
+                                    ? 'inline-flex items-center gap-1 rounded-md border border-amber-200 bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-900'
+                                    : 'rounded-md bg-white border border-slate-200 px-2 py-0.5 text-[11px] font-medium text-slate-700'
+                                }
+                              >
+                                {isBreakingDrift && (
+                                  <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden="true" />
+                                )}
+                                {eventKindLabel(ev)}
+                              </span>
+                            );
+                          })}
                         </div>
 
                         <div className="flex flex-wrap items-center gap-1.5 pt-1">
@@ -3420,6 +3480,7 @@ export function NotificationChannelsPanel({
                         id={`notif-event-${opt.kind}`}
                         label={opt.label}
                         description={opt.description}
+                        badge={opt.badge}
                         checked={selectedEvents.includes(opt.kind)}
                         onChange={() => toggleEvent(opt.kind)}
                       />
@@ -3472,6 +3533,21 @@ export function NotificationChannelsPanel({
                         ))}
                       </div>
                     )}
+
+                    <div
+                      data-testid="drift-routing-preview"
+                      className={`mt-2 flex items-start gap-2 rounded-lg border px-2.5 py-2 text-[11px] ${
+                        driftRoutingPreview.highlighted
+                          ? 'border-amber-200 bg-amber-50 text-amber-900'
+                          : 'border-slate-200 bg-white text-slate-700'
+                      }`}
+                    >
+                      <Info className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                      <span>
+                        <span className="font-semibold">Drift routing preview:</span>{' '}
+                        {driftRoutingPreview.summary}
+                      </span>
+                    </div>
                   </div>
                 </CheckboxGroup>
 

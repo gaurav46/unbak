@@ -479,6 +479,24 @@ describe('router', () => {
       params: { connectionId: 'conn-1', snapshotId: 'snap-2', view: 'changes' },
     });
 
+    for (const driftKind of ['schema_drift_breaking', 'schema_drift_non_breaking'] as const) {
+      expect(
+        routeFromRealtimeEvent(
+          makeEvent({
+            kind: driftKind,
+            screen: 'catalog',
+            resource_kind: 'snapshot',
+            resource_id: 'snap-3',
+            parent_id: 'conn-2',
+            route_context: { connection_id: 'conn-2', snapshot_id: 'snap-3' },
+          }),
+        ),
+      ).toEqual({
+        screen: 'catalog',
+        params: { connectionId: 'conn-2', snapshotId: 'snap-3', view: 'changes' },
+      });
+    }
+
     expect(
       routeFromRealtimeEvent(
         makeEvent({

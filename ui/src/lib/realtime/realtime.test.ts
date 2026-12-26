@@ -1238,6 +1238,23 @@ describe('canUserReceiveEvent RBAC parity', () => {
       }),
     );
     expect(schemaDrift.map((t) => t.filter.queryKey)).toContainEqual(['pipeline-timeline']);
+
+    for (const driftKind of ['schema_drift_breaking', 'schema_drift_non_breaking'] as const) {
+      const splitDrift = resolveRealtimeInvalidations(
+        makeEvent({
+          kind: driftKind,
+          screen: 'catalog',
+          resource_kind: 'snapshot',
+          resource_id: 'snap-2',
+          parent_id: 'conn-1',
+        }),
+      );
+      const keys = splitDrift.map((t) => t.filter.queryKey);
+      expect(keys).toContainEqual(['schema-changes']);
+      expect(keys).toContainEqual(['snapshots']);
+      expect(keys).toContainEqual(['connections']);
+      expect(keys).toContainEqual(['pipeline-timeline']);
+    }
   });
 
   it('invalidates both the approved version and cached approved predecessors on policy_version_approved while preserving terminal and other-policy caches', () => {
