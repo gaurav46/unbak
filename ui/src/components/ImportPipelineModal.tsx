@@ -29,19 +29,29 @@ import { ModalDialog } from './ModalDialog';
 import { ScrollableRegion } from './ScrollableRegion';
 
 const MAX_IMPORT_BYTES = 1024 * 1024; // 1 MiB
+const MAX_IMPORT_JSON_DEPTH = 32;
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
-function hasForbiddenKeys(value: unknown): boolean {
-  if (value === null || typeof value !== 'object') return false;
+function checkImportPayloadSafety(
+  value: unknown,
+  depth = 0,
+): 'forbidden_key' | 'max_depth' | null {
+  if (depth > MAX_IMPORT_JSON_DEPTH) return 'max_depth';
+  if (value === null || typeof value !== 'object') return null;
   if (Array.isArray(value)) {
-    return value.some((item) => hasForbiddenKeys(item));
+    for (const item of value) {
+      const issue = checkImportPayloadSafety(item, depth + 1);
+      if (issue) return issue;
+    }
+    return null;
   }
   const record = value as Record<string, unknown>;
   for (const key of Object.keys(record)) {
-    if (FORBIDDEN_KEYS.has(key)) return true;
-    if (hasForbiddenKeys(record[key])) return true;
+    if (FORBIDDEN_KEYS.has(key)) return 'forbidden_key';
+    const issue = checkImportPayloadSafety(record[key], depth + 1);
+    if (issue) return issue;
   }
-  return false;
+  return null;
 }
 
 export interface ParsedPipelineExportResult {
@@ -80,11 +90,19 @@ export function parsePipelineExportJson(rawText: string): ParsedPipelineExportRe
       error: 'Pipeline export must be a JSON object with `export_version` and `pipeline`.',
     };
   }
-  if (hasForbiddenKeys(parsed)) {
+  const safetyIssue = checkImportPayloadSafety(parsed);
+  if (safetyIssue === 'forbidden_key') {
     return {
       exportBundle: null,
       fieldCount: 0,
       error: 'JSON payload contains disallowed property names.',
+    };
+  }
+  if (safetyIssue === 'max_depth') {
+    return {
+      exportBundle: null,
+      fieldCount: 0,
+      error: 'JSON payload exceeds the maximum supported nesting depth.',
     };
   }
   const obj = parsed as Record<string, unknown>;

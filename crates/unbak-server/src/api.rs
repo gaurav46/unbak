@@ -124,6 +124,9 @@ pub const PRIVACY_SUMMARY_MAX_BODY_BYTES: usize = 1024 * 1024;
 /// Maximum JSON request body size accepted by `POST /api/policies/{id}/subset-estimate` (1 MiB).
 pub const SUBSET_ESTIMATE_MAX_BODY_BYTES: usize = 1024 * 1024;
 
+/// Maximum JSON request body size accepted by `POST /api/pipelines/import` (1 MiB).
+pub const PIPELINE_IMPORT_MAX_BODY_BYTES: usize = 1024 * 1024;
+
 /// Maximum request body size accepted by `POST /api/crypto/pqc-challenge` (1 KiB).
 ///
 /// The endpoint takes no request body; this cap prevents unauthenticated callers from sending
@@ -531,6 +534,15 @@ pub fn build_router(mut state: AppState) -> Router {
             state.request_timeout,
         ));
 
+    let pipeline_import_route = Router::new()
+        .route("/api/pipelines/import", post(import_pipeline))
+        .layer(DefaultBodyLimit::max(PIPELINE_IMPORT_MAX_BODY_BYTES))
+        .layer(RequestBodyLimitLayer::new(PIPELINE_IMPORT_MAX_BODY_BYTES))
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            state.request_timeout,
+        ));
+
     let pqc_challenge_route = Router::new()
         .route("/api/crypto/pqc-challenge", post(issue_pqc_challenge))
         .layer(DefaultBodyLimit::max(PQC_CHALLENGE_MAX_BODY_BYTES))
@@ -690,7 +702,6 @@ pub fn build_router(mut state: AppState) -> Router {
             patch(update_pipeline_tag).delete(delete_pipeline_tag),
         )
         .route("/api/pipelines", get(list_pipelines).post(create_pipeline))
-        .route("/api/pipelines/import", post(import_pipeline))
         .route(
             "/api/pipelines/bulk-schedule",
             post(bulk_update_pipeline_schedule),
@@ -821,6 +832,7 @@ pub fn build_router(mut state: AppState) -> Router {
         .merge(preview_route)
         .merge(privacy_summary_route)
         .merge(subset_estimate_route)
+        .merge(pipeline_import_route)
         .merge(pqc_challenge_route)
         .merge(http_routes)
         .merge(ws_routes)
@@ -3829,7 +3841,22 @@ async fn export_pipeline(
     ApiPath(pipeline_id): ApiPath<Uuid>,
 ) -> Result<Json<PipelineExport>> {
     user.require_permission(Permission::CatalogRead)?;
-    Ok(Json(state.store.export_pipeline(pipeline_id).await?))
+    let exported = state.store.export_pipeline(pipeline_id).await?;
+    state
+        .store
+        .append_audit(AuditEvent {
+            actor_id: Some(user.id()),
+            actor_role: user.primary_role_label(),
+            action: "pipeline.export".to_owned(),
+            resource_kind: "pipeline".to_owned(),
+            resource_id: pipeline_id.to_string(),
+            metadata: json!({
+                "export_version": exported.export_version,
+                "name": exported.pipeline.name,
+            }),
+        })
+        .await?;
+    Ok(Json(exported))
 }
 
 fn sanitize_import_deser_error(err: &serde_json::Error) -> String {

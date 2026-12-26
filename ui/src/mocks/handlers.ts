@@ -8445,7 +8445,7 @@ export const handlers: HttpHandler[] = [
 
     return { updated, skipped, errors };
   }),
-  route('get', '/pipelines/{id}/export', ({ params, caller }) => {
+  route('get', '/pipelines/{id}/export', async ({ params, caller }) => {
     requirePermission(caller, 'catalog:read');
     const id = params.id ?? '';
     const pipe = state.pipelines.find((p) => p.id === id);
@@ -8495,6 +8495,17 @@ export const handlers: HttpHandler[] = [
         tags: (pipe.tags ?? []).map((t) => ({ id: t.id, name: t.name, color: t.color })),
       },
     };
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: primaryRoleOf(caller),
+      action: 'pipeline.export',
+      resource_kind: 'pipeline',
+      resource_id: pipe.id,
+      metadata: {
+        export_version: exported.export_version,
+        name: exported.pipeline.name,
+      },
+    });
     return exported;
   }),
   route(

@@ -2220,7 +2220,46 @@ async fn pipeline_export_and_import_round_trip_create_update_and_rbac() {
     assert_eq!(ev.event.kind, RealtimeEventKind::PipelineUpdated);
     assert_eq!(ev.event.resource_id, source.id.to_string());
 
-    // 7. Verify pipeline.import audit events were recorded.
+    // 7. Verify pipeline.export and pipeline.import audit events were recorded.
+    let (st, export_audit_body) = send_json(
+        &fx.app,
+        Method::GET,
+        &format!(
+            "/api/audit?action=pipeline.export&resource_id={}",
+            source.id
+        ),
+        Some(&fx.approver_tok),
+        None,
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "export audit query: {export_audit_body}"
+    );
+    let export_audit: AuditListResponse =
+        serde_json::from_value(export_audit_body).expect("export audit list");
+    assert_eq!(
+        export_audit.entries.len(),
+        1,
+        "expected 1 pipeline.export audit entry, got {}",
+        export_audit.entries.len()
+    );
+    assert_eq!(
+        export_audit.entries[0]
+            .metadata
+            .get("export_version")
+            .and_then(Value::as_str),
+        Some("1")
+    );
+    assert_eq!(
+        export_audit.entries[0]
+            .metadata
+            .get("name")
+            .and_then(Value::as_str),
+        Some("orders-export-source")
+    );
+
     let (st, audit_body) = send_json(
         &fx.app,
         Method::GET,
@@ -2389,7 +2428,20 @@ async fn pipeline_import_validation_errors_and_atomic_rejection() {
     .await;
     assert_eq!(st, StatusCode::NOT_FOUND);
 
-    // 6. Verify no partial pipelines were created.
+    // 6. Oversized payload (> 1 MiB) -> 413 Payload Too Large.
+    let mut oversized = export_body.clone();
+    oversized["pipeline"]["name"] = json!("a".repeat(1024 * 1024 + 64));
+    let (st, _) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/pipelines/import",
+        Some(&fx.operator_tok),
+        Some(json!({ "mode": "create", "export": oversized })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::PAYLOAD_TOO_LARGE);
+
+    // 7. Verify no partial pipelines were created.
     let (st, list_body) = send_json(
         &fx.app,
         Method::GET,

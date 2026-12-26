@@ -51,6 +51,21 @@ describe('parsePipelineExportJson', () => {
     expect(result.error).toMatch(/disallowed property names/i);
   });
 
+  it('rejects deeply nested payloads beyond the max depth cap', () => {
+    let nested: Record<string, unknown> = { leaf: true };
+    for (let i = 0; i < 40; i += 1) {
+      nested = { child: nested };
+    }
+    const result = parsePipelineExportJson(
+      JSON.stringify({
+        ...validBundle,
+        pipeline: { ...validBundle.pipeline, extra: nested },
+      }),
+    );
+    expect(result.exportBundle).toBeNull();
+    expect(result.error).toMatch(/maximum supported nesting depth/i);
+  });
+
   it('rejects payloads larger than 1 MiB', () => {
     const huge = JSON.stringify({
       ...validBundle,
