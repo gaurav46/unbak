@@ -166,11 +166,6 @@ impl PostgresBackend for ControllableBackend {
         guard.key_bounds(ctx, table, key_column).await
     }
 
-    async fn copy_to_stdout(&self, ctx: &Ctx, request: CopyRequest) -> PgResult<Vec<u8>> {
-        let guard = self.inner.read().await;
-        guard.copy_to_stdout(ctx, request).await
-    }
-
     async fn copy_to_stdout_stream(
         &self,
         ctx: &Ctx,
