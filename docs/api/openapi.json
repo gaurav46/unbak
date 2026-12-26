@@ -4344,6 +4344,13 @@
               "null"
             ]
           },
+          "schedules": {
+            "items": {
+              "$ref": "#/components/schemas/PipelineScheduleEntry"
+            },
+            "maxItems": 10,
+            "type": "array"
+          },
           "sink_id": {
             "format": "uuid",
             "type": "string"
@@ -4382,6 +4389,87 @@
           "tags",
           "created_by",
           "created_at"
+        ],
+        "type": "object"
+      },
+      "PipelineScheduleEntry": {
+        "properties": {
+          "cron": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "label": {
+            "maxLength": 120,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_scheduled_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "next_run_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "timezone": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "cron",
+          "enabled"
+        ],
+        "type": "object"
+      },
+      "PipelineScheduleEntryInput": {
+        "properties": {
+          "cron": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "label": {
+            "maxLength": 120,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "timezone": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "cron"
         ],
         "type": "object"
       },
@@ -9405,6 +9493,13 @@
               "string",
               "null"
             ]
+          },
+          "schedules": {
+            "items": {
+              "$ref": "#/components/schemas/PipelineScheduleEntryInput"
+            },
+            "maxItems": 10,
+            "type": "array"
           }
         },
         "type": "object"

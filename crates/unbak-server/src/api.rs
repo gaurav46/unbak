@@ -3853,19 +3853,29 @@ async fn update_pipeline_schedule(
         .update_pipeline_schedule(&user, pipeline_id, req)
         .await?;
     let tz_label = updated.schedule_timezone.as_deref().unwrap_or("UTC");
-    let summary = match (&updated.schedule_cron, updated.schedule_enabled) {
-        (Some(cron), true) => format!(
-            "{} enabled schedule ({cron} {tz_label}) on pipeline \"{}\"",
-            user.profile.username, updated.name
-        ),
-        (Some(cron), false) => format!(
-            "{} paused schedule ({cron} {tz_label}) on pipeline \"{}\"",
-            user.profile.username, updated.name
-        ),
-        (None, _) => format!(
-            "{} cleared schedule on pipeline \"{}\"",
-            user.profile.username, updated.name
-        ),
+    let summary = if updated.schedules.len() > 1 {
+        let active_count = updated.schedules.iter().filter(|s| s.enabled).count();
+        format!(
+            "{} updated {} schedule configurations ({active_count} active) on pipeline \"{}\"",
+            user.profile.username,
+            updated.schedules.len(),
+            updated.name
+        )
+    } else {
+        match (&updated.schedule_cron, updated.schedule_enabled) {
+            (Some(cron), true) => format!(
+                "{} enabled schedule ({cron} {tz_label}) on pipeline \"{}\"",
+                user.profile.username, updated.name
+            ),
+            (Some(cron), false) => format!(
+                "{} paused schedule ({cron} {tz_label}) on pipeline \"{}\"",
+                user.profile.username, updated.name
+            ),
+            (None, _) => format!(
+                "{} cleared schedule on pipeline \"{}\"",
+                user.profile.username, updated.name
+            ),
+        }
     };
     emit_event(
         &state,

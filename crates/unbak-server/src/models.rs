@@ -4412,6 +4412,55 @@ pub struct DeletePipelineTagResponse {
     pub deleted: bool,
 }
 
+/// Maximum number of schedule configurations allowed on a single pipeline.
+pub const MAX_PIPELINE_SCHEDULES: usize = 10;
+
+/// Maximum length in bytes of a schedule configuration label.
+pub const MAX_SCHEDULE_LABEL_LEN: usize = 120;
+
+/// A single schedule configuration embedded on a [`Pipeline`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PipelineScheduleEntry {
+    /// Stable identifier for this schedule entry.
+    pub id: Uuid,
+    /// Optional human-readable label (for example, `"Weekday business hours"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// 5-field cron expression evaluated in `timezone` (or UTC when `None`).
+    pub cron: String,
+    /// Optional IANA timezone identifier (defaults to `UTC` when `None`).
+    #[serde(default)]
+    pub timezone: Option<String>,
+    /// Whether this schedule entry is currently active.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Next scheduled UTC run timestamp when `enabled` is `true`.
+    #[serde(default)]
+    pub next_run_at: Option<Timestamp>,
+    /// UTC timestamp of the most recent run triggered while this entry was due.
+    #[serde(default)]
+    pub last_scheduled_at: Option<Timestamp>,
+}
+
+/// Input payload for a single schedule configuration in [`UpdatePipelineScheduleRequest`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PipelineScheduleEntryInput {
+    /// Optional existing schedule entry ID (preserved when present; generated when omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<Uuid>,
+    /// Optional human-readable label (trimmed; empty becomes `None`; max 120 chars).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// 5-field cron expression.
+    pub cron: String,
+    /// Optional IANA timezone identifier (`None` or empty defaults to `UTC`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
+    /// Whether this schedule entry is active (defaults to `true` when omitted).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
 /// Pipeline binding a connection, sink, and approved policy version.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Pipeline {
@@ -4448,20 +4497,23 @@ pub struct Pipeline {
     /// Discovery timestamp of the stale snapshot observed when deferring the scheduled run (`None` if no snapshot existed yet).
     #[serde(default)]
     pub pending_freshness_snapshot_at: Option<Timestamp>,
-    /// Optional 5-field cron schedule (evaluated in `schedule_timezone`, or UTC when `None`).
+    /// Optional 5-field cron schedule (read projection of the earliest enabled schedule entry, or first entry when all are paused).
     pub schedule_cron: Option<String>,
-    /// Optional IANA timezone identifier for evaluating `schedule_cron` (defaults to `UTC` when `None`).
+    /// Optional IANA timezone identifier for evaluating `schedule_cron` (read projection; defaults to `UTC` when `None`).
     #[serde(default)]
     pub schedule_timezone: Option<String>,
-    /// Whether automated recurring runs are currently active for this pipeline.
+    /// Whether automated recurring runs are currently active for this pipeline (true when any schedule entry is enabled).
     #[serde(default)]
     pub schedule_enabled: bool,
-    /// Next scheduled UTC run timestamp when `schedule_enabled` is `true`.
+    /// Next scheduled UTC run timestamp across all enabled schedule entries when `schedule_enabled` is `true`.
     #[serde(default)]
     pub next_run_at: Option<Timestamp>,
     /// UTC timestamp of the most recent run triggered by the scheduler.
     #[serde(default)]
     pub last_scheduled_at: Option<Timestamp>,
+    /// Embedded schedule configurations for this pipeline (max 10).
+    #[serde(default)]
+    pub schedules: Vec<PipelineScheduleEntry>,
     /// Count of consecutive terminal run failures since the last committed run or manual resume.
     #[serde(default)]
     pub consecutive_failures: u32,
@@ -4698,6 +4750,14 @@ pub struct UpdatePipelineScheduleRequest {
     /// Whether automated recurring runs are active.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schedule_enabled: Option<bool>,
+    /// Optional replacement list of schedule configurations (max 10).
+    ///
+    /// When provided, replaces the pipeline's `schedules` list atomically and updates
+    /// legacy scalar projections (`schedule_cron`, `schedule_timezone`, `schedule_enabled`,
+    /// `next_run_at`) from the earliest enabled entry. An empty array clears all schedules
+    /// to manual-only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedules: Option<Vec<PipelineScheduleEntryInput>>,
     /// Optional warning failure count threshold.
     ///
     /// - Omitted: preserve the pipeline's existing `failure_warning_count`.

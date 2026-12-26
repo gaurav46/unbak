@@ -71,6 +71,7 @@ import type {
   Permission,
   PermissionOverride,
   Pipeline,
+  PipelineScheduleEntry,
   PipelineScheduleStatus,
   PipelineSyncRunPoint,
   PipelineSyncSummaryResponse,
@@ -8360,14 +8361,33 @@ export const handlers: HttpHandler[] = [
         });
         continue;
       }
-      if (!pipe.schedule_cron) {
+      const entries: PipelineScheduleEntry[] =
+        pipe.schedules && pipe.schedules.length > 0
+          ? pipe.schedules
+          : pipe.schedule_cron
+            ? [
+                {
+                  id: nextMockId(MOCK_ID_KIND.pipeline),
+                  label: null,
+                  cron: pipe.schedule_cron,
+                  timezone: pipe.schedule_timezone ?? null,
+                  enabled: pipe.schedule_enabled,
+                  next_run_at: pipe.next_run_at ?? null,
+                  last_scheduled_at: pipe.last_scheduled_at ?? null,
+                },
+              ]
+            : [];
+      if (entries.length === 0) {
         skipped.push({
           pipeline_id: pipelineId,
           reason: 'manual-only pipeline has no cron schedule',
         });
         continue;
       }
-      if (pipe.schedule_enabled === body.schedule_enabled) {
+      const alreadyInTargetState = body.schedule_enabled
+        ? entries.every((entry) => entry.enabled)
+        : entries.every((entry) => !entry.enabled);
+      if (alreadyInTargetState) {
         skipped.push({
           pipeline_id: pipelineId,
           reason: body.schedule_enabled
@@ -8386,27 +8406,49 @@ export const handlers: HttpHandler[] = [
           });
           continue;
         }
-        const validated = validateCronExpression(
-          pipe.schedule_cron,
-          new Date(),
-          pipe.schedule_timezone,
-        );
-        if (!validated.valid) {
+        const nextEntries: PipelineScheduleEntry[] = [];
+        let cronErr: string | null = null;
+        for (const entry of entries) {
+          const validated = validateCronExpression(entry.cron, new Date(), entry.timezone ?? null);
+          if (!validated.valid) {
+            cronErr = validated.error;
+            break;
+          }
+          nextEntries.push({
+            ...entry,
+            enabled: true,
+            next_run_at: validated.nextRunIso,
+          });
+        }
+        if (cronErr) {
           errors.push({
             pipeline_id: pipelineId,
             code: 'bad_request',
-            message: validated.error,
+            message: cronErr,
           });
           continue;
         }
+        pipe.schedules = nextEntries;
+        const earliest = [...nextEntries]
+          .filter((e) => e.enabled)
+          .sort((a, b) => (a.next_run_at ?? '').localeCompare(b.next_run_at ?? ''))[0];
+        pipe.schedule_cron = earliest?.cron ?? null;
+        pipe.schedule_timezone = earliest?.timezone ?? null;
         pipe.schedule_enabled = true;
-        pipe.next_run_at = validated.nextRunIso;
+        pipe.next_run_at = earliest?.next_run_at ?? null;
         pipe.consecutive_failures = 0;
         pipe.first_failure_at = null;
         pipe.failure_warning_sent_at = null;
         pipe.auto_disabled_at = null;
         pipe.auto_disable_reason = null;
       } else {
+        pipe.schedules = entries.map((entry) => ({
+          ...entry,
+          enabled: false,
+          next_run_at: null,
+        }));
+        pipe.schedule_cron = pipe.schedules[0]?.cron ?? null;
+        pipe.schedule_timezone = pipe.schedules[0]?.timezone ?? null;
         pipe.schedule_enabled = false;
         pipe.next_run_at = null;
       }
@@ -8595,6 +8637,19 @@ export const handlers: HttpHandler[] = [
         schedule_enabled: desiredEnabled,
         next_run_at: nextRunAt,
         last_scheduled_at: null,
+        schedules: nextCron
+          ? [
+              {
+                id: nextMockId(MOCK_ID_KIND.pipeline),
+                label: null,
+                cron: nextCron,
+                timezone: nextTimezone,
+                enabled: desiredEnabled,
+                next_run_at: nextRunAt,
+                last_scheduled_at: null,
+              },
+            ]
+          : [],
         consecutive_failures: 0,
         first_failure_at: null,
         failure_warning_sent_at: null,
@@ -8757,6 +8812,19 @@ export const handlers: HttpHandler[] = [
         schedule_enabled: scheduleEnabled,
         next_run_at: nextRunAt,
         last_scheduled_at: null,
+        schedules: normalizedCron
+          ? [
+              {
+                id: nextMockId(MOCK_ID_KIND.pipeline),
+                label: null,
+                cron: normalizedCron,
+                timezone: normalizedTimezone,
+                enabled: scheduleEnabled,
+                next_run_at: nextRunAt,
+                last_scheduled_at: null,
+              },
+            ]
+          : [],
         consecutive_failures: 0,
         first_failure_at: null,
         failure_warning_sent_at: null,
@@ -8983,6 +9051,21 @@ export const handlers: HttpHandler[] = [
     existing.schedule_timezone = nextScheduleTimezone;
     existing.schedule_enabled = nextScheduleEnabled;
     existing.next_run_at = nextRunAt;
+    if (Object.hasOwn(body, 'schedule_cron') || Object.hasOwn(body, 'schedule_timezone')) {
+      existing.schedules = nextScheduleCron
+        ? [
+            {
+              id: existing.schedules?.[0]?.id ?? nextMockId(MOCK_ID_KIND.pipeline),
+              label: existing.schedules?.[0]?.label ?? null,
+              cron: nextScheduleCron,
+              timezone: nextScheduleTimezone,
+              enabled: nextScheduleEnabled,
+              next_run_at: nextRunAt,
+              last_scheduled_at: existing.schedules?.[0]?.last_scheduled_at ?? null,
+            },
+          ]
+        : [];
+    }
     if (body.post_job_scripts !== undefined) {
       existing.post_job_scripts = normalizeMockPostJobScripts(body.post_job_scripts);
     }
@@ -9076,59 +9159,161 @@ export const handlers: HttpHandler[] = [
     if (!pipe) throw notFound('pipeline', id);
     const body = await jsonBody<UpdatePipelineScheduleRequest>(request);
 
-    let nextTimezone = pipe.schedule_timezone ?? null;
-    if (Object.hasOwn(body, 'schedule_timezone')) {
-      const rawTz = body.schedule_timezone;
-      if (rawTz === null || rawTz === undefined || rawTz.trim() === '') {
-        nextTimezone = null;
-      } else {
-        const trimmedTz = rawTz.trim();
-        if (!isValidTimeZone(trimmedTz)) {
-          throw badRequest(`invalid IANA timezone \`${trimmedTz}\``);
-        }
-        nextTimezone = trimmedTz;
-      }
-    }
+    let nextSchedules: PipelineScheduleEntry[];
+    let nextCron: string | null;
+    let nextTimezone: string | null;
+    let nextEnabled: boolean;
+    let nextRunAt: string | null;
 
-    let nextCron = pipe.schedule_cron;
-    let cronProvided = false;
-    if (Object.hasOwn(body, 'schedule_cron')) {
-      cronProvided = true;
-      const raw = body.schedule_cron;
-      if (raw === null || raw === undefined || raw.trim() === '') {
-        nextCron = null;
-        nextTimezone = null;
-      } else {
-        const validated = validateCronExpression(raw, new Date(), nextTimezone);
+    if (Array.isArray(body.schedules)) {
+      if (body.schedules.length > 10) {
+        throw validation('pipelines support at most 10 schedule configurations');
+      }
+      const existingById = new Map((pipe.schedules ?? []).map((entry) => [entry.id, entry]));
+      const seenPairs = new Set<string>();
+      const resolved: PipelineScheduleEntry[] = [];
+      for (const input of body.schedules) {
+        const rawTz = input.timezone;
+        let entryTz: string | null = null;
+        if (rawTz !== null && rawTz !== undefined && rawTz.trim() !== '') {
+          const trimmedTz = rawTz.trim();
+          if (!isValidTimeZone(trimmedTz)) {
+            throw badRequest(`invalid IANA timezone \`${trimmedTz}\``);
+          }
+          entryTz = trimmedTz;
+        }
+        const validated = validateCronExpression(input.cron ?? '', new Date(), entryTz);
         if (!validated.valid) {
           throw badRequest(validated.error);
         }
-        nextCron = validated.normalized;
+        const pairKey = `${validated.normalized}|${entryTz ?? 'UTC'}`;
+        if (seenPairs.has(pairKey)) {
+          throw validation(
+            `duplicate schedule configuration for \`${validated.normalized}\` (${entryTz ?? 'UTC'})`,
+          );
+        }
+        seenPairs.add(pairKey);
+        const trimmedLabel = input.label?.trim() ? input.label.trim() : null;
+        const prev = input.id ? existingById.get(input.id) : undefined;
+        resolved.push({
+          id: prev?.id ?? input.id ?? nextMockId(MOCK_ID_KIND.pipeline),
+          label: trimmedLabel,
+          cron: validated.normalized,
+          timezone: entryTz,
+          enabled: Boolean(input.enabled),
+          next_run_at: input.enabled ? validated.nextRunIso : null,
+          last_scheduled_at: prev?.last_scheduled_at ?? null,
+        });
       }
-    }
-
-    let nextEnabled: boolean;
-    if (nextCron === null) {
-      if (body.schedule_enabled === true) {
-        throw badRequest('cannot enable schedule without a valid cron expression');
+      nextSchedules = resolved;
+      const enabledEntries = resolved
+        .filter((e) => e.enabled)
+        .sort((a, b) => (a.next_run_at ?? '').localeCompare(b.next_run_at ?? ''));
+      const primary = enabledEntries[0] ?? resolved[0] ?? null;
+      nextCron = primary?.cron ?? null;
+      nextTimezone = primary?.timezone ?? null;
+      nextEnabled = enabledEntries.length > 0;
+      nextRunAt = enabledEntries[0]?.next_run_at ?? null;
+    } else if (
+      !Object.hasOwn(body, 'schedule_cron') &&
+      !Object.hasOwn(body, 'schedule_timezone') &&
+      typeof body.schedule_enabled === 'boolean' &&
+      (pipe.schedules?.length ?? 0) > 1
+    ) {
+      const targetEnabled = body.schedule_enabled;
+      const resolved: PipelineScheduleEntry[] = [];
+      for (const entry of pipe.schedules ?? []) {
+        let entryNext: string | null = null;
+        if (targetEnabled) {
+          const validated = validateCronExpression(entry.cron, new Date(), entry.timezone ?? null);
+          if (!validated.valid) {
+            throw badRequest(validated.error);
+          }
+          entryNext = validated.nextRunIso;
+        }
+        resolved.push({
+          ...entry,
+          enabled: targetEnabled,
+          next_run_at: entryNext,
+        });
       }
-      nextEnabled = false;
-      nextTimezone = null;
-    } else if (typeof body.schedule_enabled === 'boolean') {
-      nextEnabled = body.schedule_enabled;
-    } else if (cronProvided) {
-      nextEnabled = pipe.schedule_cron === null ? true : pipe.schedule_enabled;
+      nextSchedules = resolved;
+      const enabledEntries = resolved
+        .filter((e) => e.enabled)
+        .sort((a, b) => (a.next_run_at ?? '').localeCompare(b.next_run_at ?? ''));
+      const primary = enabledEntries[0] ?? resolved[0] ?? null;
+      nextCron = primary?.cron ?? null;
+      nextTimezone = primary?.timezone ?? null;
+      nextEnabled = enabledEntries.length > 0;
+      nextRunAt = enabledEntries[0]?.next_run_at ?? null;
     } else {
-      nextEnabled = pipe.schedule_enabled;
-    }
-
-    let nextRunAt: string | null = null;
-    if (nextCron && nextEnabled) {
-      const validated = validateCronExpression(nextCron, new Date(), nextTimezone);
-      if (!validated.valid) {
-        throw badRequest(validated.error);
+      nextTimezone = pipe.schedule_timezone ?? null;
+      if (Object.hasOwn(body, 'schedule_timezone')) {
+        const rawTz = body.schedule_timezone;
+        if (rawTz === null || rawTz === undefined || rawTz.trim() === '') {
+          nextTimezone = null;
+        } else {
+          const trimmedTz = rawTz.trim();
+          if (!isValidTimeZone(trimmedTz)) {
+            throw badRequest(`invalid IANA timezone \`${trimmedTz}\``);
+          }
+          nextTimezone = trimmedTz;
+        }
       }
-      nextRunAt = validated.nextRunIso;
+
+      nextCron = pipe.schedule_cron ?? null;
+      let cronProvided = false;
+      if (Object.hasOwn(body, 'schedule_cron')) {
+        cronProvided = true;
+        const raw = body.schedule_cron;
+        if (raw === null || raw === undefined || raw.trim() === '') {
+          nextCron = null;
+          nextTimezone = null;
+        } else {
+          const validated = validateCronExpression(raw, new Date(), nextTimezone);
+          if (!validated.valid) {
+            throw badRequest(validated.error);
+          }
+          nextCron = validated.normalized;
+        }
+      }
+
+      if (nextCron === null) {
+        if (body.schedule_enabled === true) {
+          throw badRequest('cannot enable schedule without a valid cron expression');
+        }
+        nextEnabled = false;
+        nextTimezone = null;
+      } else if (typeof body.schedule_enabled === 'boolean') {
+        nextEnabled = body.schedule_enabled;
+      } else if (cronProvided) {
+        nextEnabled = pipe.schedule_cron === null ? true : pipe.schedule_enabled;
+      } else {
+        nextEnabled = pipe.schedule_enabled;
+      }
+
+      nextRunAt = null;
+      if (nextCron && nextEnabled) {
+        const validated = validateCronExpression(nextCron, new Date(), nextTimezone);
+        if (!validated.valid) {
+          throw badRequest(validated.error);
+        }
+        nextRunAt = validated.nextRunIso;
+      }
+
+      nextSchedules = nextCron
+        ? [
+            {
+              id: pipe.schedules?.[0]?.id ?? nextMockId(MOCK_ID_KIND.pipeline),
+              label: pipe.schedules?.[0]?.label ?? null,
+              cron: nextCron,
+              timezone: nextTimezone,
+              enabled: nextEnabled,
+              next_run_at: nextRunAt,
+              last_scheduled_at: pipe.schedules?.[0]?.last_scheduled_at ?? null,
+            },
+          ]
+        : [];
     }
 
     const nextWarnCount = Object.hasOwn(body, 'failure_warning_count')
@@ -9191,6 +9376,7 @@ export const handlers: HttpHandler[] = [
     const wasEnabled = pipe.schedule_enabled;
     const wasAutoDisabled = Boolean(pipe.auto_disabled_at);
 
+    pipe.schedules = nextSchedules;
     pipe.schedule_cron = nextCron;
     pipe.schedule_timezone = nextTimezone;
     pipe.schedule_enabled = nextEnabled;
