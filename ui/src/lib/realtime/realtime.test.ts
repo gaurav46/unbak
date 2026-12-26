@@ -1398,4 +1398,144 @@ describe('canUserReceiveEvent RBAC parity', () => {
     expect(qc.getQueryState(['policies', policyId, 'versions', 2])?.isInvalidated).toBe(true);
     expect(qc.getQueryState(['policies', policyId, 'versions', 1])?.isInvalidated).toBe(true);
   });
+
+  it('emits resync and deduplicated profile_updated on reconnect without emitting resync on initial auth', () => {
+    vi.useFakeTimers();
+    const sockets: FakeWebSocket[] = [];
+    const hub = new SharedWorkerHub({
+      transport: 'shared-worker',
+      createWebSocket: (url) => {
+        const ws = new FakeWebSocket(url);
+        sockets.push(ws);
+        return ws;
+      },
+      baseReconnectDelayMs: 500,
+      maxReconnectDelayMs: 2_000,
+    });
+
+    const tab1 = createFakePortPair();
+    const tab2 = createFakePortPair();
+    hub.attachPort(tab1.workerPort);
+    hub.attachPort(tab2.workerPort);
+
+    const initialProfile = makeUser({
+      id: 'user-reconnect-1',
+      roles: ['viewer'],
+      permissions: ['catalog:read'],
+    });
+    const sessionKey = deriveSessionKey(initialProfile.id, 'tok-1');
+
+    tab1.tabPort.postMessage({
+      type: 'connect',
+      wsUrl: 'wss://unbak.example/api/events/ws',
+      token: 'tok-1',
+      sessionKey,
+    });
+    tab2.tabPort.postMessage({
+      type: 'connect',
+      wsUrl: 'wss://unbak.example/api/events/ws',
+      token: 'tok-2',
+      sessionKey,
+    });
+
+    // Initial sign-in connects directly to connected without emitting resync.
+    sockets[0]!.simulateOpen();
+    sockets[0]!.simulateFrame({
+      type: 'authenticated',
+      user_id: initialProfile.id,
+      connection_id: 'conn-1',
+      user: initialProfile,
+    });
+    expect(tab1.receivedByTab.some((m) => m.type === 'resync')).toBe(false);
+    expect(tab2.receivedByTab.some((m) => m.type === 'resync')).toBe(false);
+    expect(tab1.receivedByTab.at(-1)).toEqual({
+      type: 'status',
+      state: 'connected',
+      transport: 'shared-worker',
+    });
+
+    // Clear received buffers before simulating a disconnect + reconnect with unchanged profile.
+    tab1.receivedByTab.length = 0;
+    tab2.receivedByTab.length = 0;
+
+    sockets[0]!.simulateClose(1006, 'proxy drop');
+    vi.advanceTimersByTime(500);
+    expect(sockets).toHaveLength(2);
+
+    sockets[1]!.simulateOpen();
+    sockets[1]!.simulateFrame({
+      type: 'authenticated',
+      user_id: initialProfile.id,
+      connection_id: 'conn-2',
+      user: { ...initialProfile },
+    });
+
+    // Unchanged profile emits resync to all attached tabs, but no duplicate profile_updated.
+    expect(tab1.receivedByTab.filter((m) => m.type === 'profile_updated')).toHaveLength(0);
+    expect(tab2.receivedByTab.filter((m) => m.type === 'profile_updated')).toHaveLength(0);
+    expect(tab1.receivedByTab).toContainEqual({ type: 'resync', skipped: 0 });
+    expect(tab2.receivedByTab).toContainEqual({ type: 'resync', skipped: 0 });
+
+    // Second disconnect + reconnect where permissions changed during the outage.
+    tab1.receivedByTab.length = 0;
+    tab2.receivedByTab.length = 0;
+
+    sockets[1]!.simulateClose(1006, 'server restart');
+    vi.advanceTimersByTime(500);
+    expect(sockets).toHaveLength(3);
+
+    const updatedProfile = makeUser({
+      id: 'user-reconnect-1',
+      roles: ['operator'],
+      permissions: ['catalog:read', 'pipelines:manage'],
+    });
+    sockets[2]!.simulateOpen();
+    sockets[2]!.simulateFrame({
+      type: 'authenticated',
+      user_id: updatedProfile.id,
+      connection_id: 'conn-3',
+      user: updatedProfile,
+    });
+
+    expect(tab1.receivedByTab).toContainEqual({ type: 'profile_updated', user: updatedProfile });
+    expect(tab2.receivedByTab).toContainEqual({ type: 'profile_updated', user: updatedProfile });
+    expect(tab1.receivedByTab).toContainEqual({ type: 'resync', skipped: 0 });
+    expect(tab2.receivedByTab).toContainEqual({ type: 'resync', skipped: 0 });
+  });
+
+  it('coalesces overlapping flushResync calls and propagates refetch errors', async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    let resolveFirst!: () => void;
+    let rejectSecond!: (err: Error) => void;
+    const invalidateSpy = vi
+      .spyOn(qc, 'invalidateQueries')
+      .mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve) => {
+            resolveFirst = resolve;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<void>((_resolve, reject) => {
+            rejectSecond = reject;
+          }),
+      );
+
+    const coalescer = new InvalidationCoalescer(qc);
+    const p1 = coalescer.flushResync();
+    const p2 = coalescer.flushResync();
+    expect(p1).toBe(p2);
+    expect(invalidateSpy).toHaveBeenCalledTimes(1);
+    expect(invalidateSpy).toHaveBeenCalledWith(undefined, { throwOnError: true });
+
+    resolveFirst();
+    await expect(p1).resolves.toBeUndefined();
+
+    // After settlement, a subsequent flushResync starts a new invalidation and propagates failures.
+    const p3 = coalescer.flushResync();
+    expect(invalidateSpy).toHaveBeenCalledTimes(2);
+    rejectSecond(new Error('transient 503'));
+    await expect(p3).rejects.toThrow('transient 503');
+  });
 });

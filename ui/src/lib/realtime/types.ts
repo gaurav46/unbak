@@ -4,7 +4,13 @@ import type { RealtimeEvent, UserProfile } from '../../api/types';
 export const WS_CLOSE_UNAUTHORIZED = 4401;
 
 export type RealtimeConnectionState =
-  'disconnected' | 'connecting' | 'connected' | 'reconnecting' | 'blocked';
+  | 'disconnected'
+  | 'connecting'
+  | 'connected'
+  | 'syncing'
+  | 'sync_failed'
+  | 'reconnecting'
+  | 'blocked';
 
 export type RealtimeTransportKind = 'shared-worker' | 'direct-ws' | 'mock-bus';
 
@@ -13,13 +19,39 @@ export type WsClientFrame = { type: 'auth'; token: string } | { type: 'ping' };
 
 /** Server-to-client WebSocket JSON text frames (`GET /api/events/ws`). */
 export type WsServerFrame =
-  | { type: 'authenticated'; user_id: string; connection_id: string }
+  | { type: 'authenticated'; user_id: string; connection_id: string; user?: UserProfile }
   | { type: 'event'; event: RealtimeEvent }
   | { type: 'profile_updated'; user: UserProfile }
   | { type: 'session_revoked'; reason: string }
   | { type: 'resync'; skipped: number }
   | { type: 'pong' }
   | { type: 'error'; code: string; message: string };
+
+/**
+ * Returns true when a newly delivered {@link UserProfile} differs from the previously known
+ * profile in roles, effective permissions, display name, or user identity.
+ */
+export function hasUserProfileChanged(
+  prev: UserProfile | null | undefined,
+  next: UserProfile,
+): boolean {
+  if (!prev) return true;
+  if (prev.id !== next.id || prev.display_name !== next.display_name) {
+    return true;
+  }
+  if (prev.roles.length !== next.roles.length) {
+    return true;
+  }
+  const nextRoles = new Set(next.roles);
+  if (prev.roles.some((role) => !nextRoles.has(role))) {
+    return true;
+  }
+  if (prev.permissions.length !== next.permissions.length) {
+    return true;
+  }
+  const nextPermissions = new Set(next.permissions);
+  return prev.permissions.some((perm) => !nextPermissions.has(perm));
+}
 
 /** Messages sent from a browser tab to the SharedWorker multiplexer over `MessagePort`. */
 export type TabToWorkerMessage =
