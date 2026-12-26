@@ -55,7 +55,8 @@ changes; `python3 .github/scripts/check_toolchain_sync.py` on `rust-toolchain.to
 `Dockerfile`, `deploy/docker-compose.yml`, `migrations/*`, or workflow/script changes;
 `docker compose -f deploy/docker-compose.yml --profile app --profile ui config --quiet` on
 `deploy/docker-compose.yml` changes; `.github/scripts/` workflow/container policy checks and unit
-tests; and `python3 deploy/helm/verify_render.py`).
+tests on `.github/workflows/*`, `.github/scripts/*`, `Dockerfile`, `Dockerfile.release`, or
+`deploy/docker-compose.yml` changes; and `python3 deploy/helm/verify_render.py`).
 
 Before pushing or opening a PR, run the active checks enforced by [`.github/workflows/ci.yml`](.github/workflows/ci.yml)
 (also listed in [docs/ci.md#pre-pr-verification-commands](docs/ci.md#pre-pr-verification-commands)):
