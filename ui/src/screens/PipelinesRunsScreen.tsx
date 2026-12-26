@@ -5584,6 +5584,7 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
   const [error, setError] = useState<string | null>(null);
   const {
     scheduleRows: rows,
+    setScheduleRows,
     expandedScheduleKey: expandedKey,
     setExpandedScheduleKey: setExpandedKey,
     currentSerializedSchedules: serializedSchedules,
@@ -5592,7 +5593,6 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
     scheduleListError,
     hasInvalidCron,
     activeConfigurationCount,
-    handleUpdateScheduleRow,
     handleAddScheduleRow,
     handleRemoveScheduleRow,
   } = useScheduleRowDrafts({
@@ -5750,7 +5750,8 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
 
   const handleUpdateRow = (key: string, updater: (row: ScheduleRowDraft) => ScheduleRowDraft) => {
     const next = rows.map((row) => (row.key === key ? updater(row) : row));
-    handleUpdateScheduleRow(key, updater);
+    setScheduleRows(next);
+    setError(null);
     if (evaluateScheduleRows(next).activeConfigurationCount > 0) {
       setConfirmClearSchedules(false);
     }
