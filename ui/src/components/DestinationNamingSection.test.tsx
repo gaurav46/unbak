@@ -824,4 +824,118 @@ describe('DestinationNamingSection', () => {
       /Collision check incomplete on sink analytics-clickhouse \(1 of 2 sibling pipelines unchecked\)/i,
     );
   });
+
+  it('resolves current tables once per keystroke and does not re-index sibling tables while typing', () => {
+    const siblingPipelines: Pipeline[] = Array.from({ length: 5 }, (_, i) => ({
+      id: `pipe-sib-${i}`,
+      name: `sibling-${i}`,
+      sink_id: 'sink-ch-1',
+      policy_id: `pol-sib-${i}`,
+      policy_version: 1,
+      destination_namespace_mode: 'destination_defined',
+      destination_namespace_format: null,
+      destination_table_prefix: `sib${i}_`,
+    })) as Pipeline[];
+    const policyTablesByKey = new Map(
+      siblingPipelines.map((p) => [
+        `${p.policy_id}:${p.policy_version}`,
+        [
+          { schema_name: 'public', table_name: 'orders' },
+          { schema_name: 'billing', table_name: 'invoices' },
+          { schema_name: 'crm', table_name: 'accounts' },
+        ],
+      ]),
+    );
+
+    const resolveSpy = vi.spyOn(destinationNamingLib, 'resolveDestinationTarget');
+    const indexSpy = vi.spyOn(destinationNamingLib, 'buildSiblingDestinationIndex');
+
+    try {
+      function StatefulTypingHarness() {
+        const [draft, setDraft] = useState<DestinationNamingDraft>({
+          mode: 'custom',
+          format: 'staging_${SOURCE_NAMESPACE}',
+          tablePrefix: '',
+        });
+        return (
+          <DestinationNamingSection
+            idPrefix="typing-test"
+            sink={CLICKHOUSE_SINK}
+            tables={TABLES}
+            draft={draft}
+            onChange={setDraft}
+            otherPipelines={siblingPipelines}
+            policyTablesByKey={policyTablesByKey}
+          />
+        );
+      }
+
+      render(<StatefulTypingHarness />);
+      expect(indexSpy).toHaveBeenCalledTimes(1);
+      expect(resolveSpy).toHaveBeenCalledTimes(TABLES.length);
+
+      indexSpy.mockClear();
+      resolveSpy.mockClear();
+
+      const prefixInput = screen.getByLabelText('Table prefix');
+      const keystrokes = ['s', 'st', 'stg', 'stg_'];
+      for (const value of keystrokes) {
+        fireEvent.change(prefixInput, { target: { value } });
+      }
+
+      expect(indexSpy).not.toHaveBeenCalled();
+      expect(resolveSpy).toHaveBeenCalledTimes(TABLES.length * keystrokes.length);
+      expect(screen.getByText('staging_public.stg_orders')).toBeInTheDocument();
+    } finally {
+      resolveSpy.mockRestore();
+      indexSpy.mockRestore();
+    }
+  });
+
+  it('keeps sibling index and collision memo stable across unrelated parent re-renders when otherPipelines is omitted', () => {
+    const stableDraft: DestinationNamingDraft = {
+      mode: 'destination_defined',
+      format: '',
+      tablePrefix: 'stg_',
+    };
+    const onChange = vi.fn();
+    const indexSpy = vi.spyOn(destinationNamingLib, 'buildSiblingDestinationIndex');
+    const collisionSpy = vi.spyOn(destinationNamingLib, 'detectDestinationCollisions');
+
+    try {
+      function ParentWithoutOtherPipelines() {
+        const [label, setLabel] = useState('initial');
+        return (
+          <div>
+            <input
+              aria-label="Unrelated label"
+              value={label}
+              onChange={(e) => setLabel(e.target.value)}
+            />
+            <DestinationNamingSection
+              idPrefix="omitted-siblings"
+              sink={CLICKHOUSE_SINK}
+              tables={TABLES}
+              draft={stableDraft}
+              onChange={onChange}
+            />
+          </div>
+        );
+      }
+
+      render(<ParentWithoutOtherPipelines />);
+      expect(indexSpy).toHaveBeenCalledTimes(1);
+      expect(collisionSpy).toHaveBeenCalledTimes(1);
+
+      const input = screen.getByLabelText('Unrelated label');
+      fireEvent.change(input, { target: { value: 'updated-1' } });
+      fireEvent.change(input, { target: { value: 'updated-2' } });
+
+      expect(indexSpy).toHaveBeenCalledTimes(1);
+      expect(collisionSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      indexSpy.mockRestore();
+      collisionSpy.mockRestore();
+    }
+  });
 });

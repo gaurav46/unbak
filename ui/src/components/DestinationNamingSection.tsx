@@ -16,7 +16,9 @@ import {
   type DestinationNamingDraft,
   type IntraPipelineDuplicate,
   SOURCE_NAMESPACE_TOKEN,
+  type SiblingDestinationIndex,
   type SourceTableRef,
+  buildSiblingDestinationIndex,
   detectDestinationCollisions,
   resolveDestinationTarget,
   sinkDefaultNamespace,
@@ -26,6 +28,7 @@ import {
 import { FormField, TextInput } from './FormControls';
 import { ScrollableRegion } from './ScrollableRegion';
 
+const EMPTY_PIPELINES: readonly Pipeline[] = [];
 const EMPTY_POLICY_TABLES: ReadonlyMap<string, readonly SourceTableRef[]> = new Map();
 
 function formatSiblingCount(count: number): string {
@@ -86,7 +89,7 @@ export function DestinationNamingSection({
   tables,
   draft,
   onChange,
-  otherPipelines = [],
+  otherPipelines = EMPTY_PIPELINES,
   isPipelinesLoading = false,
   pipelinesError = null,
   policyTablesByKey,
@@ -117,14 +120,29 @@ export function DestinationNamingSection({
         ? 'ClickHouse target'
         : 'Destination target';
 
-  const validation = useMemo(
-    () => validateDestinationNamingDraft(draft, tables, defaultNs, sinkKind),
-    [draft, tables, defaultNs, sinkKind],
-  );
-
   const previewRows = useMemo(
     () => tables.map((t) => resolveDestinationTarget(t, draft, defaultNs, sinkKind)),
     [tables, draft, defaultNs, sinkKind],
+  );
+
+  const validation = useMemo(
+    () => validateDestinationNamingDraft(draft, tables, defaultNs, sinkKind, previewRows),
+    [draft, tables, defaultNs, sinkKind, previewRows],
+  );
+
+  const resolvedPolicyTablesByKey = policyTablesByKey ?? EMPTY_POLICY_TABLES;
+
+  const siblingIndex: SiblingDestinationIndex = useMemo(
+    () =>
+      buildSiblingDestinationIndex(
+        sinkId,
+        defaultNs,
+        sinkKind,
+        otherPipelines,
+        resolvedPolicyTablesByKey,
+        currentPipelineId,
+      ),
+    [sinkId, defaultNs, sinkKind, otherPipelines, resolvedPolicyTablesByKey, currentPipelineId],
   );
 
   const collisionReport: DestinationCollisionReport = useMemo(
@@ -135,8 +153,9 @@ export function DestinationNamingSection({
         defaultNs,
         sinkKind,
         otherPipelines,
-        policyTablesByKey ?? EMPTY_POLICY_TABLES,
+        resolvedPolicyTablesByKey,
         currentPipelineId,
+        siblingIndex,
       ),
     [
       previewRows,
@@ -144,8 +163,9 @@ export function DestinationNamingSection({
       defaultNs,
       sinkKind,
       otherPipelines,
-      policyTablesByKey,
+      resolvedPolicyTablesByKey,
       currentPipelineId,
+      siblingIndex,
     ],
   );
 

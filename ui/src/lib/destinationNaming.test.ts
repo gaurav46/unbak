@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import type { Pipeline } from '../api/types';
 import {
+  buildSiblingDestinationIndex,
   defaultNamespaceModeForSink,
   detectDestinationCollisions,
   resolveDestinationTarget,
@@ -273,5 +274,386 @@ describe('destinationNaming', () => {
     expect(report.checkedSiblingCount).toBe(1);
     expect(report.uncheckedSiblingCount).toBe(1);
     expect(report.totalSiblingCount).toBe(2);
+  });
+
+  it('matches unindexed detectDestinationCollisions output when given a pre-built sibling index', () => {
+    const draft = {
+      mode: 'destination_defined' as const,
+      format: '',
+      tablePrefix: 'stg_',
+    };
+    const currentTables = [
+      { schema_name: 'public', table_name: 'orders' },
+      { schema_name: 'analytics', table_name: 'public_orders' },
+      { schema_name: 'billing', table_name: 'invoices' },
+    ];
+    const rows = currentTables.map((t) =>
+      resolveDestinationTarget(t, draft, 'analytics', 'clickhouse'),
+    );
+
+    const selfPipe = {
+      id: 'pipe-self',
+      name: 'self-pipeline',
+      sink_id: 'sink-ch-1',
+      policy_id: 'pol-self',
+      policy_version: 1,
+      destination_namespace_mode: 'destination_defined',
+      destination_namespace_format: null,
+      destination_table_prefix: 'stg_',
+    } as Pipeline;
+    const siblingA = {
+      id: 'pipe-a',
+      name: 'sibling-a',
+      sink_id: 'sink-ch-1',
+      policy_id: 'pol-a',
+      policy_version: 1,
+      destination_namespace_mode: 'destination_defined',
+      destination_namespace_format: null,
+      destination_table_prefix: 'stg_',
+    } as Pipeline;
+    const siblingB = {
+      id: 'pipe-b',
+      name: 'sibling-b',
+      sink_id: 'sink-ch-1',
+      policy_id: 'pol-b',
+      policy_version: 2,
+      destination_namespace_mode: 'destination_defined',
+      destination_namespace_format: null,
+      destination_table_prefix: 'stg_',
+    } as Pipeline;
+    const uncheckedSibling = {
+      id: 'pipe-unchecked',
+      name: 'sibling-unchecked',
+      sink_id: 'sink-ch-1',
+      policy_id: 'pol-missing',
+      policy_version: 1,
+      destination_namespace_mode: 'destination_defined',
+      destination_namespace_format: null,
+      destination_table_prefix: 'stg_',
+    } as Pipeline;
+    const otherSinkPipe = {
+      id: 'pipe-other-sink',
+      name: 'other-sink',
+      sink_id: 'sink-other',
+      policy_id: 'pol-a',
+      policy_version: 1,
+      destination_namespace_mode: 'destination_defined',
+      destination_namespace_format: null,
+      destination_table_prefix: 'stg_',
+    } as Pipeline;
+
+    const otherPipelines = [selfPipe, siblingA, siblingB, uncheckedSibling, otherSinkPipe];
+    const policyTablesByKey = new Map([
+      ['pol-self:1', [{ schema_name: 'public', table_name: 'orders' }]],
+      [
+        'pol-a:1',
+        [
+          { schema_name: 'public', table_name: 'orders' },
+          // Second table resolving to the same target in siblingA should deduplicate
+          { schema_name: 'analytics', table_name: 'public_orders' },
+          { schema_name: 'billing', table_name: 'invoices' },
+        ],
+      ],
+      ['pol-b:2', [{ schema_name: 'public', table_name: 'orders' }]],
+    ]);
+
+    const unindexed = detectDestinationCollisions(
+      rows,
+      'sink-ch-1',
+      'analytics',
+      'clickhouse',
+      otherPipelines,
+      policyTablesByKey,
+      'pipe-self',
+    );
+    const index = buildSiblingDestinationIndex(
+      'sink-ch-1',
+      'analytics',
+      'clickhouse',
+      otherPipelines,
+      policyTablesByKey,
+      'pipe-self',
+    );
+    const indexed = detectDestinationCollisions(
+      rows,
+      'sink-ch-1',
+      'analytics',
+      'clickhouse',
+      otherPipelines,
+      policyTablesByKey,
+      'pipe-self',
+      index,
+    );
+
+    expect(indexed).toEqual(unindexed);
+    expect(indexed.checkedSiblingCount).toBe(2);
+    expect(indexed.uncheckedSiblingCount).toBe(1);
+    expect(indexed.totalSiblingCount).toBe(3);
+    expect(indexed.intraPipelineDuplicates).toEqual([
+      {
+        target: 'analytics.stg_public_orders',
+        sourceTables: ['public.orders', 'analytics.public_orders'],
+      },
+    ]);
+    // Preserves otherPipelines order per target (sibling-a before sibling-b)
+    expect(indexed.crossPipelineCollisions.map((c) => `${c.target}:${c.pipelineId}`)).toEqual([
+      'analytics.stg_public_orders:pipe-a',
+      'analytics.stg_public_orders:pipe-b',
+      'analytics.stg_billing_invoices:pipe-a',
+    ]);
+  });
+
+  it('handles null/empty sinkId and zero valid current targets identically with a pre-built index', () => {
+    const sibling = {
+      id: 'pipe-sib',
+      name: 'sibling-1',
+      sink_id: 'sink-ch-1',
+      policy_id: 'pol-1',
+      policy_version: 1,
+      destination_namespace_mode: 'destination_defined',
+      destination_namespace_format: null,
+      destination_table_prefix: 'stg_',
+    } as Pipeline;
+    const unchecked = {
+      id: 'pipe-unchecked',
+      name: 'sibling-2',
+      sink_id: 'sink-ch-1',
+      policy_id: 'pol-missing',
+      policy_version: 1,
+      destination_namespace_mode: 'destination_defined',
+      destination_namespace_format: null,
+      destination_table_prefix: 'stg_',
+    } as Pipeline;
+    const policyTablesByKey = new Map([
+      ['pol-1:1', [{ schema_name: 'public', table_name: 'orders' }]],
+    ]);
+
+    const emptyNullIndex = buildSiblingDestinationIndex(
+      null,
+      'analytics',
+      'clickhouse',
+      [sibling, unchecked],
+      policyTablesByKey,
+    );
+    expect(emptyNullIndex.collisionsByTarget.size).toBe(0);
+    expect(emptyNullIndex.checkedSiblingCount).toBe(0);
+    expect(emptyNullIndex.uncheckedSiblingCount).toBe(0);
+    expect(emptyNullIndex.totalSiblingCount).toBe(0);
+
+    const emptyStrIndex = buildSiblingDestinationIndex(
+      '',
+      'analytics',
+      'clickhouse',
+      [sibling, unchecked],
+      policyTablesByKey,
+    );
+    expect(emptyStrIndex.collisionsByTarget.size).toBe(0);
+    expect(emptyStrIndex.totalSiblingCount).toBe(0);
+
+    const dupRows = [
+      resolveDestinationTarget(
+        { schema_name: 'public', table_name: 'orders' },
+        { mode: 'destination_defined', format: '', tablePrefix: 'stg_' },
+        'analytics',
+        'clickhouse',
+      ),
+      resolveDestinationTarget(
+        { schema_name: 'analytics', table_name: 'public_orders' },
+        { mode: 'destination_defined', format: '', tablePrefix: 'stg_' },
+        'analytics',
+        'clickhouse',
+      ),
+    ];
+    const noSinkReport = detectDestinationCollisions(
+      dupRows,
+      null,
+      'analytics',
+      'clickhouse',
+      [sibling, unchecked],
+      policyTablesByKey,
+      undefined,
+      emptyNullIndex,
+    );
+    expect(noSinkReport.crossPipelineCollisions).toEqual([]);
+    expect(noSinkReport.intraPipelineDuplicates).toHaveLength(1);
+    expect(noSinkReport.totalSiblingCount).toBe(0);
+
+    // Zero valid targets (all errored rows): must still preserve sibling counts from the index
+    const erroredRows = [
+      resolveDestinationTarget(
+        { schema_name: 'public', table_name: 'bad;table' },
+        { mode: 'destination_defined', format: '', tablePrefix: '' },
+        'analytics',
+        'clickhouse',
+      ),
+    ];
+    expect(erroredRows[0]?.error).not.toBeNull();
+
+    const index = buildSiblingDestinationIndex(
+      'sink-ch-1',
+      'analytics',
+      'clickhouse',
+      [sibling, unchecked],
+      policyTablesByKey,
+    );
+    const unindexedEmptyTargets = detectDestinationCollisions(
+      erroredRows,
+      'sink-ch-1',
+      'analytics',
+      'clickhouse',
+      [sibling, unchecked],
+      policyTablesByKey,
+    );
+    const indexedEmptyTargets = detectDestinationCollisions(
+      erroredRows,
+      'sink-ch-1',
+      'analytics',
+      'clickhouse',
+      [sibling, unchecked],
+      policyTablesByKey,
+      undefined,
+      index,
+    );
+    expect(indexedEmptyTargets).toEqual(unindexedEmptyTargets);
+    expect(indexedEmptyTargets.crossPipelineCollisions).toEqual([]);
+    expect(indexedEmptyTargets.checkedSiblingCount).toBe(1);
+    expect(indexedEmptyTargets.uncheckedSiblingCount).toBe(1);
+    expect(indexedEmptyTargets.totalSiblingCount).toBe(2);
+  });
+
+  it('reuses resolvedRows in validateDestinationNamingDraft while preserving exact rowErrors formatting', () => {
+    const draft = {
+      mode: 'destination_defined' as const,
+      format: '',
+      tablePrefix: 'p'.repeat(240),
+    };
+    const tables = [
+      { schema_name: ' public ', table_name: ` ${'t'.repeat(10)} ` },
+      { schema_name: 'analytics', table_name: 'ok' },
+    ];
+    const resolvedRows = tables.map((t) =>
+      resolveDestinationTarget(t, draft, 'analytics', 'clickhouse'),
+    );
+
+    const withoutCache = validateDestinationNamingDraft(draft, tables, 'analytics', 'clickhouse');
+    const withCache = validateDestinationNamingDraft(
+      draft,
+      tables,
+      'analytics',
+      'clickhouse',
+      resolvedRows,
+    );
+
+    expect(withCache).toEqual(withoutCache);
+    expect(withCache.isValid).toBe(false);
+    expect(withCache.rowErrors).toHaveLength(1);
+    expect(withCache.rowErrors[0]).toMatch(/^ public \. t{10} : /);
+  });
+
+  it('benchmarks pre-indexed keystroke work over 50 sibling pipelines x 100 tables across 20 keystrokes', () => {
+    const siblingCount = 50;
+    const tablesPerPipeline = 100;
+    const keystrokeCount = 20;
+
+    const currentTables = Array.from({ length: tablesPerPipeline }, (_, t) => ({
+      schema_name: `src_${t % 5}`,
+      table_name: `table_${t}`,
+    }));
+
+    const otherPipelines: Pipeline[] = [];
+    const policyTablesByKey = new Map<
+      string,
+      readonly { schema_name: string; table_name: string }[]
+    >();
+
+    for (let s = 0; s < siblingCount; s += 1) {
+      const policyId = `pol-sib-${s}`;
+      otherPipelines.push({
+        id: `pipe-sib-${s}`,
+        name: `sibling-${s}`,
+        sink_id: 'sink-bench',
+        policy_id: policyId,
+        policy_version: 1,
+        destination_namespace_mode: 'destination_defined',
+        destination_namespace_format: null,
+        destination_table_prefix: s === 0 ? 'pref_19_' : `sib${s}_`,
+      } as Pipeline);
+      policyTablesByKey.set(
+        `${policyId}:1`,
+        Array.from({ length: tablesPerPipeline }, (_, t) => ({
+          schema_name: `src_${t % 5}`,
+          table_name: `table_${t}`,
+        })),
+      );
+    }
+
+    const drafts = Array.from({ length: keystrokeCount }, (_, k) => ({
+      mode: 'destination_defined' as const,
+      format: '',
+      tablePrefix: `pref_${k}_`,
+    }));
+
+    const unindexedStart = performance.now();
+    const unindexedResults = drafts.map((draft) => {
+      const validation = validateDestinationNamingDraft(
+        draft,
+        currentTables,
+        'analytics',
+        'clickhouse',
+      );
+      const previewRows = currentTables.map((t) =>
+        resolveDestinationTarget(t, draft, 'analytics', 'clickhouse'),
+      );
+      const report = detectDestinationCollisions(
+        previewRows,
+        'sink-bench',
+        'analytics',
+        'clickhouse',
+        otherPipelines,
+        policyTablesByKey,
+      );
+      return { validation, report };
+    });
+    const unindexedElapsedMs = performance.now() - unindexedStart;
+
+    const siblingIndex = buildSiblingDestinationIndex(
+      'sink-bench',
+      'analytics',
+      'clickhouse',
+      otherPipelines,
+      policyTablesByKey,
+    );
+
+    const indexedStart = performance.now();
+    const indexedResults = drafts.map((draft) => {
+      const previewRows = currentTables.map((t) =>
+        resolveDestinationTarget(t, draft, 'analytics', 'clickhouse'),
+      );
+      const validation = validateDestinationNamingDraft(
+        draft,
+        currentTables,
+        'analytics',
+        'clickhouse',
+        previewRows,
+      );
+      const report = detectDestinationCollisions(
+        previewRows,
+        'sink-bench',
+        'analytics',
+        'clickhouse',
+        otherPipelines,
+        policyTablesByKey,
+        undefined,
+        siblingIndex,
+      );
+      return { validation, report };
+    });
+    const indexedElapsedMs = performance.now() - indexedStart;
+
+    expect(indexedResults).toEqual(unindexedResults);
+    expect(indexedResults[keystrokeCount - 1]?.report.crossPipelineCollisions).toHaveLength(
+      tablesPerPipeline,
+    );
+    expect(indexedElapsedMs).toBeLessThan(unindexedElapsedMs);
   });
 });
