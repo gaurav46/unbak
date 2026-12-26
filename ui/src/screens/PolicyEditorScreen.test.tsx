@@ -5063,4 +5063,127 @@ describe('PolicyEditorScreen', () => {
     expect(exprInput).not.toHaveAttribute('aria-invalid', 'true');
     expect(exprInput).not.toHaveAttribute('aria-describedby');
   });
+
+  it('hands focus to the active similarity filter chip after pivoting and restores focus to the filter input when cleared', async () => {
+    const user = userEvent.setup();
+
+    server.use(
+      http.post(`${API_BASE}/policies/:id/privacy-summary`, ({ params }) => {
+        const response: PolicyPrivacySummaryResponse = {
+          policy_id: String(params.id),
+          snapshot_id: SNAP_CLINICAL_FULL,
+          environment: 'lower-env',
+          total_columns: 16,
+          at_risk_columns: 2,
+          protected_columns: 8,
+          not_sensitive_columns: 6,
+          at_risk_pct: 12.5,
+          protected_pct: 50,
+          not_sensitive_pct: 37.5,
+          total_recommendations: 1,
+          tables: [],
+          columns: [],
+          recommendation_groups: [],
+          similar_column_groups: [
+            {
+              group_id: 'sim-test-dob-focus',
+              match_reason: 'Matched by token synonym, date32 type, and phi.quasi classification',
+              members: [
+                {
+                  schema_name: 'dbo',
+                  table_name: 'Encounters',
+                  table_ref: 'dbo.Encounters',
+                  column_name: 'admit_date',
+                  logical_type: 'timestamp[us]',
+                  table_included: true,
+                  label: 'phi.quasi',
+                  current_action: 'date_shift',
+                  detector: 'hipaa18.date',
+                  similarity_score: 0.94,
+                  match_reasons: ['token synonym', 'temporal type'],
+                },
+                {
+                  schema_name: 'dbo',
+                  table_name: 'Patients',
+                  table_ref: 'dbo.Patients',
+                  column_name: 'date_of_birth',
+                  logical_type: 'date32',
+                  table_included: true,
+                  label: 'phi.quasi',
+                  current_action: 'date_shift',
+                  detector: 'hipaa18.date',
+                  similarity_score: 0.94,
+                  match_reasons: ['token synonym', 'temporal type'],
+                },
+              ],
+            },
+          ],
+        };
+        return HttpResponse.json(response);
+      }),
+    );
+
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+
+    const pivotFromTable = async () => {
+      const dobBadge = await screen.findByTestId(
+        'similar-columns-badge-dbo.Patients.date_of_birth',
+      );
+      dobBadge.focus();
+      await user.keyboard('{Enter}');
+
+      const popover = screen.getByTestId('similar-columns-popover');
+      // Tab from the scrollable region to "Filter similar columns" and activate via keyboard.
+      await user.tab();
+      const filterBtn = within(popover).getByRole('button', { name: 'Filter similar columns' });
+      expect(filterBtn).toHaveFocus();
+      await user.keyboard('{Enter}');
+
+      expect(await screen.findByRole('heading', { name: /all columns/i })).toBeInTheDocument();
+      expect(screen.getByTestId('active-similarity-filter-chip')).toBeInTheDocument();
+    };
+
+    // 1. Pivot focuses the chip clear button; clearing it via keyboard restores focus to the filter input.
+    await pivotFromTable();
+    const chip = screen.getByTestId('active-similarity-filter-chip');
+    const clearChipBtn = within(chip).getByRole('button', {
+      name: 'Clear similar columns filter',
+    });
+    expect(clearChipBtn).toHaveFocus();
+
+    await user.keyboard('{Enter}');
+    expect(screen.queryByTestId('active-similarity-filter-chip')).not.toBeInTheDocument();
+    expect(screen.getByPlaceholderText(/filter columns/i)).toHaveFocus();
+
+    // 2. Selecting a table in the sidebar clears the active similarity filter.
+    const tableSidebar = screen.getByRole('region', { name: 'Table allow-list' });
+    await user.click(screen.getByRole('button', { name: 'All Columns' }));
+    await pivotFromTable();
+    await user.click(within(tableSidebar).getByRole('button', { name: /dbo\.Encounters/i }));
+    await user.click(screen.getByRole('button', { name: 'All Columns' }));
+    expect(await screen.findByRole('heading', { name: /all columns/i })).toBeInTheDocument();
+    expect(screen.queryByTestId('active-similarity-filter-chip')).not.toBeInTheDocument();
+
+    // 3. Toggling the All Columns header button clears the active similarity filter.
+    await user.click(within(tableSidebar).getByRole('button', { name: /dbo\.Patients/i }));
+    await pivotFromTable();
+    await user.click(screen.getByRole('button', { name: 'All Columns' }));
+    await user.click(screen.getByRole('button', { name: 'All Columns' }));
+    expect(await screen.findByRole('heading', { name: /all columns/i })).toBeInTheDocument();
+    expect(screen.queryByTestId('active-similarity-filter-chip')).not.toBeInTheDocument();
+
+    // 4. Switching the policy version selector clears the active similarity filter and does not resurrect it.
+    await user.click(within(tableSidebar).getByRole('button', { name: /dbo\.Patients/i }));
+    await pivotFromTable();
+    const versionSelect = screen.getByLabelText<HTMLSelectElement>('Policy version');
+    const versionOptions = within(versionSelect).getAllByRole<HTMLOptionElement>('option');
+    const otherVersion = versionOptions.find((opt) => opt.value !== versionSelect.value);
+    expect(otherVersion).toBeDefined();
+    const originalVersion = versionSelect.value;
+    await user.selectOptions(versionSelect, otherVersion!.value);
+    expect(screen.queryByTestId('active-similarity-filter-chip')).not.toBeInTheDocument();
+    await user.selectOptions(versionSelect, originalVersion);
+    expect(screen.queryByTestId('active-similarity-filter-chip')).not.toBeInTheDocument();
+  });
 });

@@ -40,7 +40,11 @@ import {
 } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import type { RegisterDirtyGuard, RequestNavigation } from '../lib/dirtyGuard';
-import { useDismissFocusRestore, useListRemovalFocus } from '../lib/useDismissFocusRestore';
+import {
+  restoreFocusOrFallback,
+  useDismissFocusRestore,
+  useListRemovalFocus,
+} from '../lib/useDismissFocusRestore';
 import {
   latestSnapshot,
   useArchivePolicy,
@@ -1874,6 +1878,15 @@ function PolicyVersionEditor({
     [livePrivacySummaryRequest],
   );
   const privacySummaryImmediateScope = `${policy.id}|${isViewingHistory ? 'history' : 'live'}|${viewedVersionNumber ?? ''}|${snapshot?.id ?? ''}`;
+  const [lastSimilarityFilterScope, setLastSimilarityFilterScope] = useState(
+    privacySummaryImmediateScope,
+  );
+  if (lastSimilarityFilterScope !== privacySummaryImmediateScope) {
+    setLastSimilarityFilterScope(privacySummaryImmediateScope);
+    if (activeSimilarityFilter !== null) {
+      setActiveSimilarityFilter(null);
+    }
+  }
 
   const [debouncedPrivacySummary, setDebouncedPrivacySummary] = useState(() => ({
     scope: privacySummaryImmediateScope,
@@ -2185,6 +2198,7 @@ function PolicyVersionEditor({
 
   const handleSelectTable = useCallback(
     (key: string) => {
+      setActiveSimilarityFilter(null);
       setEditorViewMode('table');
       if (onSelectTable) {
         onSelectTable(policy.id, key);
@@ -3026,6 +3040,7 @@ function PolicyVersionEditor({
                   value={String(isViewingHistory ? selectedVersionNumber : policy.latest_version)}
                   onChange={(e) => {
                     const next = Number(e.target.value);
+                    setActiveSimilarityFilter(null);
                     setSelectedVersionNumber(next === policy.latest_version ? null : next);
                   }}
                   className="rounded-md px-2 py-1 text-xs font-medium"
@@ -3929,9 +3944,10 @@ function PolicyVersionEditor({
                 <button
                   type="button"
                   aria-pressed={editorViewMode === 'all-columns'}
-                  onClick={() =>
-                    setEditorViewMode((m) => (m === 'all-columns' ? 'table' : 'all-columns'))
-                  }
+                  onClick={() => {
+                    setActiveSimilarityFilter(null);
+                    setEditorViewMode((m) => (m === 'all-columns' ? 'table' : 'all-columns'));
+                  }}
                   className={`shrink-0 rounded-md px-2.5 py-1 text-xs font-semibold transition-colors cursor-pointer ${
                     editorViewMode === 'all-columns'
                       ? 'bg-indigo-600 text-white hover:bg-indigo-700'
@@ -5630,6 +5646,8 @@ function AllColumnsRuleEditor({
 }: AllColumnsRuleEditorProps) {
   const announce = useLiveAnnounce();
   const filterInputRef = useRef<HTMLInputElement | null>(null);
+  const similarityFilterClearRef = useRef<HTMLButtonElement | null>(null);
+  const lastFocusedPivotVersionRef = useRef(0);
   const presetsById = useMemo(
     () => new Map(transformPresets.map((p) => [p.id, p])),
     [transformPresets],
@@ -5666,6 +5684,23 @@ function AllColumnsRuleEditor({
     setHasCommentOnly(false);
     setSelectedRowKeys(new Set());
   }
+
+  useEffect(() => {
+    if (
+      similarityPivotVersion === 0 ||
+      activeSimilarityFilter === null ||
+      lastFocusedPivotVersionRef.current === similarityPivotVersion
+    ) {
+      return;
+    }
+    lastFocusedPivotVersionRef.current = similarityPivotVersion;
+    const clearBtn = similarityFilterClearRef.current;
+    if (clearBtn && clearBtn.isConnected && !clearBtn.disabled) {
+      clearBtn.focus();
+      if (document.activeElement === clearBtn) return;
+    }
+    restoreFocusOrFallback(filterInputRef);
+  }, [similarityPivotVersion, activeSimilarityFilter]);
   const [bulkClassification, setBulkClassification] = useState<BulkClassificationValue>(UNCHANGED);
   const [bulkAction, setBulkAction] = useState<BulkActionValue>(UNCHANGED);
   const [bulkKeyName, setBulkKeyName] = useState('');
@@ -6338,9 +6373,13 @@ function AllColumnsRuleEditor({
                     ({activeSimilarityFilter.matchCount})
                   </span>
                   <button
+                    ref={similarityFilterClearRef}
                     type="button"
                     aria-label="Clear similar columns filter"
-                    onClick={() => onClearSimilarityFilter?.()}
+                    onClick={() => {
+                      onClearSimilarityFilter?.();
+                      restoreFocusOrFallback(filterInputRef);
+                    }}
                     className="inline-flex h-4 w-4 items-center justify-center rounded-full text-sky-700 hover:bg-sky-200/70 hover:text-sky-950 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-sky-600 cursor-pointer"
                   >
                     <X className="h-3 w-3" aria-hidden="true" />
