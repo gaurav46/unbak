@@ -1,4 +1,13 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type SubmitEvent } from 'react';
+import {
+  useCallback,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type Ref,
+  type RefObject,
+  type SubmitEvent,
+} from 'react';
 import {
   AlertTriangle,
   Check,
@@ -15,6 +24,9 @@ import {
 import { errorMessage } from '../api/client';
 import { useCreatePipelineTag, useDeletePipelineTag, useUpdatePipelineTag } from '../api/hooks';
 import type { Pipeline, PipelineTag, PipelineTagColor } from '../api/types';
+import { useListRemovalFocus } from '../lib/useDismissFocusRestore';
+import { useDismissiblePopover } from '../lib/useDismissiblePopover';
+import { useFocusHandoff } from '../lib/useFocusHandoff';
 import { ActionButton, FormErrorSummary, OutlinedButton, TextInput } from './FormControls';
 import { ModalDialog } from './ModalDialog';
 
@@ -159,28 +171,33 @@ export function PipelineTagPill({
   tag,
   onRemove,
   removeLabel,
+  removeButtonRef,
   className = '',
 }: {
   tag: PipelineTag;
   onRemove?: () => void;
   removeLabel?: string;
+  removeButtonRef?: Ref<HTMLButtonElement>;
   className?: string;
 }) {
   const style = PIPELINE_TAG_COLOR_STYLES[tag.color] ?? PIPELINE_TAG_COLOR_STYLES.slate;
   return (
     <span
-      className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] font-semibold ${style.pill} ${className}`}
+      className={`inline-flex items-center gap-1.5 rounded-full border text-[11px] font-semibold ${
+        onRemove ? 'py-0 pl-2 pr-0.5' : 'px-2 py-0.5'
+      } ${style.pill} ${className}`}
     >
       <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${style.dot}`} aria-hidden="true" />
       <span className="max-w-44 truncate">{tag.name}</span>
       {onRemove && (
         <button
+          ref={removeButtonRef}
           type="button"
           onClick={onRemove}
           aria-label={removeLabel ?? `Remove tag ${tag.name}`}
-          className="ml-0.5 inline-flex h-3.5 w-3.5 items-center justify-center rounded-full hover:bg-slate-900/10 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-indigo-600"
+          className="inline-flex min-h-6 min-w-6 items-center justify-center rounded-full hover:bg-slate-900/10 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-indigo-600"
         >
-          <X className="h-2.5 w-2.5" aria-hidden="true" />
+          <X className="h-3 w-3" aria-hidden="true" />
         </button>
       )}
     </span>
@@ -238,7 +255,7 @@ export function PipelineTagsFilterPopover({
   canManage: boolean;
   onToggleTag: (tagId: string) => void;
   onClear: () => void;
-  onOpenManage: () => void;
+  onOpenManage: (returnFocusTo?: HTMLElement | null) => void;
 }) {
   const [open, setOpen] = useState(false);
   const [search, setSearch] = useState('');
@@ -254,31 +271,23 @@ export function PipelineTagsFilterPopover({
     return tags.filter((tag) => tag.name.toLowerCase().includes(q));
   }, [tags, search]);
 
-  useEffect(() => {
-    if (!open) return;
-    searchInputRef.current?.focus();
-
-    const handlePointerDown = (event: MouseEvent) => {
-      if (containerRef.current && !containerRef.current.contains(event.target as Node)) {
-        setOpen(false);
-      }
-    };
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        event.stopPropagation();
-        setOpen(false);
-        triggerRef.current?.focus();
-      }
-    };
-    document.addEventListener('mousedown', handlePointerDown);
-    document.addEventListener('keydown', handleKeyDown);
-    return () => {
-      document.removeEventListener('mousedown', handlePointerDown);
-      document.removeEventListener('keydown', handleKeyDown);
-    };
-  }, [open]);
+  useDismissiblePopover({
+    open,
+    onDismiss: () => setOpen(false),
+    containerRef,
+    triggerRef,
+    onOpenFocus: () => {
+      searchInputRef.current?.focus();
+    },
+  });
 
   const activeCount = selectedTagIds.length;
+  const emptyStatusMessage =
+    tags.length === 0
+      ? 'No workspace tags yet.'
+      : filteredTags.length === 0
+        ? `No tags match \u201c${search.trim()}\u201d.`
+        : null;
 
   return (
     <div ref={containerRef} className="relative">
@@ -336,49 +345,50 @@ export function PipelineTagsFilterPopover({
             </div>
           </div>
 
-          <div className="max-h-60 overflow-y-auto p-1.5 space-y-0.5">
-            {tags.length === 0 ? (
-              <p className="px-2.5 py-3 text-center text-xs text-slate-500">
-                No workspace tags yet.
-              </p>
-            ) : filteredTags.length === 0 ? (
-              <p className="px-2.5 py-3 text-center text-xs text-slate-500">
-                No tags match &ldquo;{search.trim()}&rdquo;.
-              </p>
-            ) : (
-              filteredTags.map((tag) => {
-                const checked = selectedSet.has(tag.id);
-                const style =
-                  PIPELINE_TAG_COLOR_STYLES[tag.color] ?? PIPELINE_TAG_COLOR_STYLES.slate;
-                const count = usageCounts.get(tag.id) ?? 0;
-                return (
-                  <label
-                    key={tag.id}
-                    className={`flex cursor-pointer items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-xs transition-colors ${
-                      checked
-                        ? 'bg-indigo-50/80 text-slate-900'
-                        : 'text-slate-700 hover:bg-slate-50'
-                    }`}
-                  >
-                    <span className="flex min-w-0 items-center gap-2">
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        onChange={() => onToggleTag(tag.id)}
-                        className="h-3.5 w-3.5 shrink-0 rounded border border-outline accent-indigo-600 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
-                      />
-                      <span
-                        className={`h-2 w-2 shrink-0 rounded-full ${style.dot}`}
-                        aria-hidden="true"
-                      />
-                      <span className="truncate font-medium">{tag.name}</span>
-                    </span>
-                    <span className="shrink-0 rounded-full bg-slate-100 px-1.5 py-0.5 text-[11px] font-medium text-slate-600">
-                      {count}
-                    </span>
-                  </label>
-                );
-              })
+          <div className="max-h-60 overflow-y-auto p-1.5">
+            <div role="status" aria-live="polite" aria-atomic="true">
+              {emptyStatusMessage && (
+                <p className="px-2.5 py-3 text-center text-xs text-slate-500">
+                  {emptyStatusMessage}
+                </p>
+              )}
+            </div>
+            {filteredTags.length > 0 && (
+              <div className="space-y-0.5">
+                {filteredTags.map((tag) => {
+                  const checked = selectedSet.has(tag.id);
+                  const style =
+                    PIPELINE_TAG_COLOR_STYLES[tag.color] ?? PIPELINE_TAG_COLOR_STYLES.slate;
+                  const count = usageCounts.get(tag.id) ?? 0;
+                  return (
+                    <label
+                      key={tag.id}
+                      className={`flex cursor-pointer items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-xs transition-colors ${
+                        checked
+                          ? 'bg-indigo-50/80 text-slate-900'
+                          : 'text-slate-700 hover:bg-slate-50'
+                      }`}
+                    >
+                      <span className="flex min-w-0 items-center gap-2">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => onToggleTag(tag.id)}
+                          className="h-3.5 w-3.5 shrink-0 rounded border border-outline accent-indigo-600 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
+                        />
+                        <span
+                          className={`h-2 w-2 shrink-0 rounded-full ${style.dot}`}
+                          aria-hidden="true"
+                        />
+                        <span className="truncate font-medium">{tag.name}</span>
+                      </span>
+                      <span className="shrink-0 rounded-full bg-slate-100 px-1.5 py-0.5 text-[11px] font-medium text-slate-600">
+                        {count}
+                      </span>
+                    </label>
+                  );
+                })}
+              </div>
             )}
           </div>
 
@@ -386,7 +396,10 @@ export function PipelineTagsFilterPopover({
             <button
               type="button"
               disabled={activeCount === 0}
-              onClick={onClear}
+              onClick={() => {
+                onClear();
+                searchInputRef.current?.focus();
+              }}
               className="rounded px-1.5 py-0.5 font-medium text-slate-600 hover:text-slate-900 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 disabled:cursor-not-allowed disabled:opacity-40"
             >
               Clear
@@ -397,7 +410,7 @@ export function PipelineTagsFilterPopover({
               title={!canManage ? MANAGE_TAGS_DISABLED_REASON : undefined}
               onClick={() => {
                 setOpen(false);
-                onOpenManage();
+                onOpenManage(triggerRef.current);
               }}
               className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-semibold text-indigo-700 hover:text-indigo-900 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 disabled:cursor-not-allowed disabled:opacity-50"
             >
@@ -428,7 +441,7 @@ export function InlinePipelineTagPicker({
   canManage: boolean;
   isUpdating: boolean;
   onSaveTagIds: (nextTagIds: string[]) => Promise<void>;
-  onOpenManage: () => void;
+  onOpenManage: (returnFocusTo?: HTMLElement | null) => void;
 }) {
   const [open, setOpen] = useState(false);
   const [search, setSearch] = useState('');
@@ -465,31 +478,18 @@ export function InlinePipelineTagPicker({
     !exactMatchExists;
   const canQuickCreate = wantsQuickCreate && !atLimit;
 
-  useEffect(() => {
-    if (!open) return;
-    searchInputRef.current?.focus();
-
-    const handlePointerDown = (event: MouseEvent) => {
-      if (containerRef.current && !containerRef.current.contains(event.target as Node)) {
-        setOpen(false);
-      }
-    };
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        event.stopPropagation();
-        setOpen(false);
-        triggerRef.current?.focus();
-      }
-    };
-    document.addEventListener('mousedown', handlePointerDown);
-    document.addEventListener('keydown', handleKeyDown);
-    return () => {
-      document.removeEventListener('mousedown', handlePointerDown);
-      document.removeEventListener('keydown', handleKeyDown);
-    };
-  }, [open]);
+  useDismissiblePopover({
+    open,
+    onDismiss: () => setOpen(false),
+    containerRef,
+    triggerRef,
+    onOpenFocus: () => {
+      searchInputRef.current?.focus();
+    },
+  });
 
   const handleToggle = async (tagId: string) => {
+    if (isUpdating) return;
     setPickerError(null);
     const nextIds = assignedSet.has(tagId)
       ? assignedIds.filter((id) => id !== tagId)
@@ -514,11 +514,21 @@ export function InlinePipelineTagPicker({
         color: newTagColor,
       });
       setSearch('');
+      searchInputRef.current?.focus();
       await onSaveTagIds([...assignedIds, created.id]);
     } catch (err) {
       setPickerError(errorMessage(err));
     }
   };
+
+  const emptyStatusMessage =
+    filteredTags.length === 0 && !canQuickCreate
+      ? trimmedSearch.length > MAX_PIPELINE_TAG_NAME_LEN
+        ? `Tag names must be at most ${MAX_PIPELINE_TAG_NAME_LEN} characters.`
+        : workspaceTags.length === 0
+          ? 'No workspace tags yet.'
+          : 'No matching tags.'
+      : null;
 
   return (
     <div ref={containerRef} className="relative inline-flex">
@@ -578,43 +588,53 @@ export function InlinePipelineTagPicker({
             </div>
           </div>
 
-          <div className="max-h-52 overflow-y-auto p-1.5 space-y-0.5">
-            {filteredTags.map((tag) => {
-              const checked = assignedSet.has(tag.id);
-              const disabled = isUpdating || (!checked && atLimit);
-              const style = PIPELINE_TAG_COLOR_STYLES[tag.color] ?? PIPELINE_TAG_COLOR_STYLES.slate;
-              return (
-                <label
-                  key={tag.id}
-                  className={`flex items-center gap-2 rounded-lg px-2 py-1.5 text-xs ${
-                    disabled ? 'cursor-not-allowed opacity-50' : 'cursor-pointer hover:bg-slate-50'
-                  } ${checked ? 'bg-indigo-50/70 text-slate-900' : 'text-slate-700'}`}
-                >
-                  <input
-                    type="checkbox"
-                    checked={checked}
-                    disabled={disabled}
-                    onChange={() => void handleToggle(tag.id)}
-                    className="h-3.5 w-3.5 shrink-0 rounded border border-outline accent-indigo-600 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
-                  />
-                  <span
-                    className={`h-2 w-2 shrink-0 rounded-full ${style.dot}`}
-                    aria-hidden="true"
-                  />
-                  <span className="truncate font-medium">{tag.name}</span>
-                </label>
-              );
-            })}
-
-            {filteredTags.length === 0 && !canQuickCreate && (
-              <p className="px-2 py-2.5 text-center text-xs text-slate-500">
-                {trimmedSearch.length > MAX_PIPELINE_TAG_NAME_LEN
-                  ? `Tag names must be at most ${MAX_PIPELINE_TAG_NAME_LEN} characters.`
-                  : workspaceTags.length === 0
-                    ? 'No workspace tags yet.'
-                    : 'No matching tags.'}
-              </p>
+          <div className="max-h-52 overflow-y-auto p-1.5">
+            {filteredTags.length > 0 && (
+              <div className="space-y-0.5">
+                {filteredTags.map((tag) => {
+                  const checked = assignedSet.has(tag.id);
+                  const blockedByLimit = !checked && atLimit;
+                  const isInactive = isUpdating || blockedByLimit;
+                  const style =
+                    PIPELINE_TAG_COLOR_STYLES[tag.color] ?? PIPELINE_TAG_COLOR_STYLES.slate;
+                  return (
+                    <label
+                      key={tag.id}
+                      className={`flex items-center gap-2 rounded-lg px-2 py-1.5 text-xs ${
+                        isInactive
+                          ? 'cursor-not-allowed opacity-50'
+                          : 'cursor-pointer hover:bg-slate-50'
+                      } ${checked ? 'bg-indigo-50/70 text-slate-900' : 'text-slate-700'}`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        disabled={blockedByLimit}
+                        aria-disabled={isUpdating ? 'true' : undefined}
+                        onChange={() => {
+                          if (isUpdating || blockedByLimit) return;
+                          void handleToggle(tag.id);
+                        }}
+                        className="h-3.5 w-3.5 shrink-0 rounded border border-outline accent-indigo-600 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
+                      />
+                      <span
+                        className={`h-2 w-2 shrink-0 rounded-full ${style.dot}`}
+                        aria-hidden="true"
+                      />
+                      <span className="truncate font-medium">{tag.name}</span>
+                    </label>
+                  );
+                })}
+              </div>
             )}
+
+            <div role="status" aria-live="polite" aria-atomic="true">
+              {emptyStatusMessage && (
+                <p className="px-2 py-2.5 text-center text-xs text-slate-500">
+                  {emptyStatusMessage}
+                </p>
+              )}
+            </div>
           </div>
 
           {canQuickCreate && (
@@ -642,23 +662,24 @@ export function InlinePipelineTagPicker({
             </div>
           )}
 
-          {atLimit && (
-            <div
-              role="status"
-              data-testid={`pipeline-tag-limit-notice-${pipelineId}`}
-              className="mx-2 my-1.5 flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50/80 px-2.5 py-2 text-[11px] text-amber-900"
-            >
-              <AlertTriangle
-                className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700"
-                aria-hidden="true"
-              />
-              <p>
-                {wantsQuickCreate
-                  ? `Maximum ${MAX_TAGS_PER_PIPELINE} tags per pipeline reached. Remove a tag to create and assign a new one.`
-                  : `Maximum ${MAX_TAGS_PER_PIPELINE} tags per pipeline reached.`}
-              </p>
-            </div>
-          )}
+          <div role="status" aria-live="polite" aria-atomic="true">
+            {atLimit && (
+              <div
+                data-testid={`pipeline-tag-limit-notice-${pipelineId}`}
+                className="mx-2 my-1.5 flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50/80 px-2.5 py-2 text-[11px] text-amber-900"
+              >
+                <AlertTriangle
+                  className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700"
+                  aria-hidden="true"
+                />
+                <p>
+                  {wantsQuickCreate
+                    ? `Maximum ${MAX_TAGS_PER_PIPELINE} tags per pipeline reached. Remove a tag to create and assign a new one.`
+                    : `Maximum ${MAX_TAGS_PER_PIPELINE} tags per pipeline reached.`}
+                </p>
+              </div>
+            )}
+          </div>
 
           {pickerError && (
             <p
@@ -674,7 +695,7 @@ export function InlinePipelineTagPicker({
               type="button"
               onClick={() => {
                 setOpen(false);
-                onOpenManage();
+                onOpenManage(triggerRef.current);
               }}
               className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-semibold text-indigo-700 hover:text-indigo-900 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
             >
@@ -692,11 +713,13 @@ export function ManagePipelineTagsModal({
   open,
   tags,
   usageCounts,
+  returnFocusRef,
   onClose,
 }: {
   open: boolean;
   tags: readonly PipelineTag[];
   usageCounts: ReadonlyMap<string, number>;
+  returnFocusRef?: RefObject<HTMLElement | null>;
   onClose: () => void;
 }) {
   const createTag = useCreatePipelineTag();
@@ -712,8 +735,15 @@ export function ManagePipelineTagsModal({
   const [error, setError] = useState<string | null>(null);
   const titleId = useId();
   const newNameRef = useRef<HTMLInputElement | null>(null);
+  const focusHandoff = useFocusHandoff([editingId, confirmDeleteId, tags.length]);
+  const { armRemovalFocus, getItemRef } = useListRemovalFocus({
+    itemCount: tags.length,
+    fallbackRef: newNameRef,
+    fallbackToMainContent: false,
+  });
 
   const handleClose = () => {
+    focusHandoff.cancelFocus();
     setEditingId(null);
     setConfirmDeleteId(null);
     setError(null);
@@ -751,6 +781,7 @@ export function ManagePipelineTagsModal({
     setEditingId(tag.id);
     setEditName(tag.name);
     setEditColor(tag.color);
+    focusHandoff.requestFocus([`edit-input:${tag.id}`]);
   };
 
   const handleSaveEdit = (tagId: string) => {
@@ -769,14 +800,16 @@ export function ManagePipelineTagsModal({
       {
         onSuccess: () => {
           setEditingId(null);
+          focusHandoff.requestFocus([`edit-btn:${tagId}`]);
         },
         onError: (err) => setError(errorMessage(err)),
       },
     );
   };
 
-  const handleConfirmDelete = (tagId: string) => {
+  const handleConfirmDelete = (tagId: string, index: number) => {
     setError(null);
+    armRemovalFocus(index);
     deleteTag.mutate(tagId, {
       onSuccess: () => {
         setConfirmDeleteId(null);
@@ -792,6 +825,7 @@ export function ManagePipelineTagsModal({
       onClose={handleClose}
       labelledBy={titleId}
       initialFocusRef={newNameRef}
+      returnFocusRef={returnFocusRef}
       dialogTestId="manage-pipeline-tags-modal"
       className="flex max-h-[calc(100dvh-2rem)] w-full max-w-lg flex-col rounded-xl border border-slate-200 bg-white shadow-xl"
       header={
@@ -881,16 +915,19 @@ export function ManagePipelineTagsModal({
           </p>
         ) : (
           <ul className="divide-y divide-slate-200 rounded-lg border border-slate-200">
-            {tags.map((tag) => {
+            {tags.map((tag, index) => {
               const count = usageCounts.get(tag.id) ?? 0;
               const isEditing = editingId === tag.id;
               const isConfirmingDelete = confirmDeleteId === tag.id;
+              const editBtnHandoffRef = focusHandoff.register(`edit-btn:${tag.id}`);
+              const itemRemovalRef = getItemRef(index);
               return (
                 <li key={tag.id} className="p-3 space-y-2">
                   {isEditing ? (
                     <div className="space-y-2.5">
                       <div className="flex flex-wrap items-center gap-2">
                         <TextInput
+                          ref={focusHandoff.register(`edit-input:${tag.id}`)}
                           value={editName}
                           maxLength={MAX_PIPELINE_TAG_NAME_LEN}
                           onChange={(e) => {
@@ -910,7 +947,10 @@ export function ManagePipelineTagsModal({
                       <div className="flex items-center justify-end gap-2">
                         <OutlinedButton
                           disabled={updateTag.isPending}
-                          onClick={() => setEditingId(null)}
+                          onClick={() => {
+                            setEditingId(null);
+                            focusHandoff.requestFocus([`edit-btn:${tag.id}`]);
+                          }}
                           className="rounded-full px-2.5 py-1 text-xs font-medium"
                         >
                           Cancel
@@ -947,8 +987,12 @@ export function ManagePipelineTagsModal({
                               : 'Delete tag?'}
                           </span>
                           <OutlinedButton
+                            ref={focusHandoff.register(`delete-cancel:${tag.id}`)}
                             disabled={deleteTag.isPending}
-                            onClick={() => setConfirmDeleteId(null)}
+                            onClick={() => {
+                              setConfirmDeleteId(null);
+                              focusHandoff.requestFocus([`delete-btn:${tag.id}`]);
+                            }}
                             className="rounded-full px-2 py-0.5 text-[11px] font-medium"
                           >
                             Cancel
@@ -958,7 +1002,7 @@ export function ManagePipelineTagsModal({
                             tone="danger"
                             pending={deleteTag.isPending}
                             pendingLabel="Deleting…"
-                            onClick={() => handleConfirmDelete(tag.id)}
+                            onClick={() => handleConfirmDelete(tag.id, index)}
                             className="rounded-full px-2.5 py-0.5 text-[11px] font-semibold"
                           >
                             Delete
@@ -967,6 +1011,10 @@ export function ManagePipelineTagsModal({
                       ) : (
                         <div className="flex items-center gap-1">
                           <OutlinedButton
+                            ref={(node) => {
+                              editBtnHandoffRef(node);
+                              itemRemovalRef(node);
+                            }}
                             aria-label={`Edit tag ${tag.name}`}
                             onClick={() => handleStartEdit(tag)}
                             className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium"
@@ -975,11 +1023,13 @@ export function ManagePipelineTagsModal({
                             Edit
                           </OutlinedButton>
                           <OutlinedButton
+                            ref={focusHandoff.register(`delete-btn:${tag.id}`)}
                             tone="danger"
                             aria-label={`Delete tag ${tag.name}`}
                             onClick={() => {
                               setEditingId(null);
                               setConfirmDeleteId(tag.id);
+                              focusHandoff.requestFocus([`delete-cancel:${tag.id}`]);
                             }}
                             className="inline-flex items-center justify-center rounded-full p-1.5"
                           >
@@ -1013,11 +1063,14 @@ export function PipelineTagSelector({
   tags: readonly PipelineTag[];
   selectedTagIds: readonly string[];
   onChange: (nextTagIds: string[]) => void;
-  onOpenManage?: () => void;
+  onOpenManage?: (returnFocusTo?: HTMLElement | null) => void;
   disabled?: boolean;
   removedDeletedTagCount?: number;
   onDismissRemovedDeletedTagNotice?: () => void;
 }) {
+  const manageButtonRef = useRef<HTMLButtonElement | null>(null);
+  const firstTagToggleRef = useRef<HTMLButtonElement | null>(null);
+  const fallbackRefs = useMemo(() => [manageButtonRef], []);
   const validTagIdSet = useMemo(() => new Set(tags.map((tag) => tag.id)), [tags]);
   const selectedSet = useMemo(() => new Set(selectedTagIds), [selectedTagIds]);
   const selectedTags = useMemo(
@@ -1025,6 +1078,11 @@ export function PipelineTagSelector({
     [tags, selectedSet],
   );
   const atLimit = selectedTags.length >= MAX_TAGS_PER_PIPELINE;
+  const { armRemovalFocus, getItemRef } = useListRemovalFocus({
+    itemCount: selectedTags.length,
+    fallbackRef: firstTagToggleRef,
+    fallbackRefs,
+  });
 
   const toggleTag = (tagId: string) => {
     const knownSelectedIds = selectedTagIds.filter((id) => validTagIdSet.has(id));
@@ -1046,9 +1104,10 @@ export function PipelineTagSelector({
         </span>
         {onOpenManage && (
           <button
+            ref={manageButtonRef}
             type="button"
             disabled={disabled}
-            onClick={onOpenManage}
+            onClick={() => onOpenManage(manageButtonRef.current)}
             className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-semibold text-indigo-700 hover:text-indigo-900 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 disabled:opacity-50"
           >
             <Settings2 className="h-3 w-3" aria-hidden="true" />
@@ -1086,11 +1145,19 @@ export function PipelineTagSelector({
 
       {selectedTags.length > 0 && (
         <div className="flex flex-wrap items-center gap-1.5">
-          {selectedTags.map((tag) => (
+          {selectedTags.map((tag, index) => (
             <PipelineTagPill
               key={tag.id}
               tag={tag}
-              onRemove={disabled ? undefined : () => toggleTag(tag.id)}
+              removeButtonRef={getItemRef(index)}
+              onRemove={
+                disabled
+                  ? undefined
+                  : () => {
+                      armRemovalFocus(index);
+                      toggleTag(tag.id);
+                    }
+              }
             />
           ))}
         </div>
@@ -1102,13 +1169,14 @@ export function PipelineTagSelector({
         </p>
       ) : (
         <div className="flex flex-wrap gap-1.5 pt-0.5">
-          {tags.map((tag) => {
+          {tags.map((tag, index) => {
             const isSelected = selectedSet.has(tag.id);
             const isDisabled = disabled || (!isSelected && atLimit);
             const style = PIPELINE_TAG_COLOR_STYLES[tag.color] ?? PIPELINE_TAG_COLOR_STYLES.slate;
             return (
               <button
                 key={tag.id}
+                ref={index === 0 ? firstTagToggleRef : undefined}
                 type="button"
                 disabled={isDisabled}
                 aria-pressed={isSelected}

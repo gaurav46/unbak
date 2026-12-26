@@ -362,6 +362,11 @@ export function PipelinesRunsScreen({
   );
   const [selectedTagIds, setSelectedTagIds] = useState<string[]>([]);
   const [manageTagsOpen, setManageTagsOpen] = useState(false);
+  const manageTagsReturnFocusRef = useRef<HTMLElement | null>(null);
+  const handleOpenManageTags = useCallback((returnFocusTo?: HTMLElement | null) => {
+    manageTagsReturnFocusRef.current = returnFocusTo ?? null;
+    setManageTagsOpen(true);
+  }, []);
   const [pendingTagPipelineIds, setPendingTagPipelineIds] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
@@ -1129,7 +1134,7 @@ export function PipelinesRunsScreen({
                     canManage={canCreate}
                     onToggleTag={handleToggleTagFilter}
                     onClear={() => setSelectedTagIds([])}
-                    onOpenManage={() => setManageTagsOpen(true)}
+                    onOpenManage={handleOpenManageTags}
                   />
                   <ActionButton
                     {...triggerProps}
@@ -1204,7 +1209,7 @@ export function PipelinesRunsScreen({
                     hasApprover={governanceReadiness.hasApprover}
                     workspaceTags={workspaceTags}
                     workspaceTagsReady={pipelineTagsQuery.isSuccess}
-                    onOpenManageTags={canCreate ? () => setManageTagsOpen(true) : undefined}
+                    onOpenManageTags={canCreate ? handleOpenManageTags : undefined}
                     onNavigate={onNavigate}
                     onSelectScreen={onSelectScreen}
                     onDone={() => setShowCreate(false)}
@@ -1613,7 +1618,7 @@ export function PipelinesRunsScreen({
                                     onSaveTagIds={(nextTagIds) =>
                                       handleSavePipelineTags(pipe.id, nextTagIds)
                                     }
-                                    onOpenManage={() => setManageTagsOpen(true)}
+                                    onOpenManage={handleOpenManageTags}
                                   />
                                 </div>
                                 {pipe.pending_freshness_discovery_job_id && (
@@ -1824,9 +1829,7 @@ export function PipelinesRunsScreen({
                                 pipeline={pipe}
                                 workspaceTags={workspaceTags}
                                 workspaceTagsReady={pipelineTagsQuery.isSuccess}
-                                onOpenManageTags={
-                                  canCreate ? () => setManageTagsOpen(true) : undefined
-                                }
+                                onOpenManageTags={canCreate ? handleOpenManageTags : undefined}
                                 onDone={() => setEditingPipelineId(null)}
                               />
                             </div>
@@ -2335,7 +2338,7 @@ export function PipelinesRunsScreen({
         source={cloneSource}
         workspaceTags={workspaceTags}
         workspaceTagsReady={pipelineTagsQuery.isSuccess}
-        onOpenManageTags={canCreate ? () => setManageTagsOpen(true) : undefined}
+        onOpenManageTags={canCreate ? handleOpenManageTags : undefined}
         onClose={() => setCloneSource(null)}
         onCloned={(created) => {
           setCloneSource(null);
@@ -2347,6 +2350,7 @@ export function PipelinesRunsScreen({
         open={manageTagsOpen}
         tags={workspaceTags}
         usageCounts={tagUsageCounts}
+        returnFocusRef={manageTagsReturnFocusRef}
         onClose={() => setManageTagsOpen(false)}
       />
 
@@ -3677,7 +3681,7 @@ function ClonePipelineModal({
   source: Pipeline | null;
   workspaceTags: readonly Pipeline['tags'][number][];
   workspaceTagsReady: boolean;
-  onOpenManageTags?: () => void;
+  onOpenManageTags?: (returnFocusTo?: HTMLElement | null) => void;
   onClose: () => void;
   onCloned: (created: Pipeline) => void;
 }) {
@@ -4128,7 +4132,7 @@ function EditPipelineForm({
   pipeline: Pipeline;
   workspaceTags: readonly Pipeline['tags'][number][];
   workspaceTagsReady: boolean;
-  onOpenManageTags?: () => void;
+  onOpenManageTags?: (returnFocusTo?: HTMLElement | null) => void;
   onDone: () => void;
 }) {
   const update = useUpdatePipeline();
@@ -4894,7 +4898,7 @@ function CreatePipelineForm({
   hasApprover?: boolean;
   workspaceTags: readonly Pipeline['tags'][number][];
   workspaceTagsReady: boolean;
-  onOpenManageTags?: () => void;
+  onOpenManageTags?: (returnFocusTo?: HTMLElement | null) => void;
   onNavigate?: (route: AppRoute) => boolean;
   onSelectScreen?: (screen: ScreenId) => void;
   onDone: () => void;
