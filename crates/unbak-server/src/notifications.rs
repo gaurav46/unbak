@@ -3982,6 +3982,7 @@ mod tests {
                     schedule_cron: None,
                     schedule_timezone: None,
                     schedule_enabled: None,
+                    schedules: None,
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,

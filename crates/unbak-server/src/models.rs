@@ -4953,6 +4953,14 @@ pub struct UpdatePipelineRequest {
         deserialize_with = "deserialize_double_option"
     )]
     pub schedule_timezone: Option<Option<String>>,
+    /// Optional replacement list of schedule configurations (max 10).
+    ///
+    /// When provided, replaces the pipeline's `schedules` list atomically and updates
+    /// legacy scalar projections (`schedule_cron`, `schedule_timezone`, `schedule_enabled`,
+    /// `next_run_at`) from the earliest enabled entry. An empty array clears all schedules
+    /// to manual-only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedules: Option<Vec<PipelineScheduleEntryInput>>,
     /// Optional updated ordered list of post-commit SQL scripts (omitted leaves unchanged).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub post_job_scripts: Option<Vec<PostJobScriptInput>>,
@@ -5409,6 +5417,12 @@ pub struct ClonePipelineRequest {
     /// Whether automated recurring runs are active on the clone (defaults to `false`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schedule_enabled: Option<bool>,
+    /// Optional replacement list of schedule configurations for the clone (max 10).
+    ///
+    /// When provided, replaces the source pipeline's schedules with fresh UUIDs and preserves
+    /// labels and timezones. Entries start paused unless `schedule_enabled` is `true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedules: Option<Vec<PipelineScheduleEntryInput>>,
     /// Optional destination namespace mode override (defaults to source pipeline's mode).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub destination_namespace_mode: Option<DestinationNamespaceMode>,
