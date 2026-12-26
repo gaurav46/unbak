@@ -19,8 +19,8 @@ import {
   Shield,
 } from 'lucide-react';
 import { ApiClientError, errorMessage } from '../api/client';
-import { usePasswordResetStatus, useRequestPasswordReset } from '../api/hooks';
 import { usePqcKeys } from '../api/pqcKeys';
+import { usePasswordResetStatus, useRequestPasswordReset } from '../api/publicAuthHooks';
 import {
   ActionButton,
   FormErrorSummary,

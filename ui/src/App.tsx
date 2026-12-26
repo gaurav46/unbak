@@ -12,9 +12,7 @@ import { resolveInitialRoute, serializeRoute, type AppRoute } from './lib/router
 import { resolveDefaultScreen } from './lib/screenAccess';
 import { getScreenMeta, type ScreenId } from './lib/screenMeta';
 import { useDocumentTitle } from './lib/useDocumentTitle';
-import { InviteActivationScreen } from './screens/InviteActivationScreen';
 import { LoginScreen } from './screens/LoginScreen';
-import { PasswordResetScreen } from './screens/PasswordResetScreen';
 
 type PublicAuthRoute =
   { kind: 'invite'; token: string } | { kind: 'password-reset'; token: string } | null;
@@ -42,6 +40,22 @@ function parsePublicAuthRoute(pathname: string): PublicAuthRoute {
 const AuthenticatedWorkspace = lazyWithRetry(
   () => import('./AuthenticatedWorkspace').then((m) => ({ default: m.AuthenticatedWorkspace })),
   { id: 'workspace' },
+);
+
+const InviteActivationScreen = lazyWithRetry(
+  () =>
+    import('./screens/InviteActivationScreen').then((m) => ({
+      default: m.InviteActivationScreen,
+    })),
+  { id: 'invite-activation' },
+);
+
+const PasswordResetScreen = lazyWithRetry(
+  () =>
+    import('./screens/PasswordResetScreen').then((m) => ({
+      default: m.PasswordResetScreen,
+    })),
+  { id: 'password-reset' },
 );
 
 export interface AppProps {
@@ -178,14 +192,52 @@ function AuthenticatedApp({ initialScreen }: { initialScreen?: ScreenId }) {
     };
   }, [nextUserId]);
 
+  const publicRouteKind = publicRoute?.kind ?? null;
+  const publicRouteToken = publicRoute?.token ?? null;
+  useEffect(() => {
+    return () => {
+      if (publicRouteKind === 'invite') {
+        InviteActivationScreen.resetIfFailed();
+      } else if (publicRouteKind === 'password-reset') {
+        PasswordResetScreen.resetIfFailed();
+      }
+    };
+  }, [publicRouteKind, publicRouteToken, nextUserId]);
+
   if (!user) {
     if (publicRoute?.kind === 'invite') {
       return (
-        <InviteActivationScreen token={publicRoute.token} onBackToSignIn={handleBackToSignIn} />
+        <ErrorBoundary
+          key={`invite:${publicRoute.token}`}
+          fullScreen
+          title="Unable to load account activation."
+          description="This screen could not be loaded. Click Try again to retry."
+          onReset={() => {
+            InviteActivationScreen.reset();
+          }}
+        >
+          <Suspense fallback={<ScreenLoadingFallback />}>
+            <InviteActivationScreen token={publicRoute.token} onBackToSignIn={handleBackToSignIn} />
+          </Suspense>
+        </ErrorBoundary>
       );
     }
     if (publicRoute?.kind === 'password-reset') {
-      return <PasswordResetScreen token={publicRoute.token} onBackToSignIn={handleBackToSignIn} />;
+      return (
+        <ErrorBoundary
+          key={`password-reset:${publicRoute.token}`}
+          fullScreen
+          title="Unable to load password reset."
+          description="This screen could not be loaded. Click Try again to retry."
+          onReset={() => {
+            PasswordResetScreen.reset();
+          }}
+        >
+          <Suspense fallback={<ScreenLoadingFallback />}>
+            <PasswordResetScreen token={publicRoute.token} onBackToSignIn={handleBackToSignIn} />
+          </Suspense>
+        </ErrorBoundary>
+      );
     }
     return (
       <LoginScreen

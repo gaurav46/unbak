@@ -9,8 +9,8 @@ import {
   Shield,
 } from 'lucide-react';
 import { errorMessage } from '../api/client';
-import { useAcceptInvitation, useValidateInvitation } from '../api/hooks';
 import { usePqcKeys } from '../api/pqcKeys';
+import { useAcceptInvitation, useValidateInvitation } from '../api/publicAuthHooks';
 import {
   ActionButton,
   FormErrorSummary,
