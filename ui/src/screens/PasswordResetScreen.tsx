@@ -1,7 +1,6 @@
 import { useState, type SubmitEvent } from 'react';
 import { AlertTriangle, ArrowLeft, CheckCircle2, KeyRound, Loader2, Shield } from 'lucide-react';
 import { errorMessage } from '../api/client';
-import { usePqcKeys } from '../api/pqcKeys';
 import { useConfirmPasswordReset, useValidatePasswordReset } from '../api/publicAuthHooks';
 import {
   ActionButton,
@@ -11,11 +10,14 @@ import {
   TextInput,
   focusFieldById,
 } from '../components/FormControls';
-import { PqcKeyStatusBanner } from '../components/PqcKeyStatusBanner';
+import {
+  PqcKeyStatusBanner,
+  isServerDisconnectError,
+  usePqcKeyStatus,
+} from '../components/PqcKeyStatusBanner';
 import { ThemeSwitcher } from '../components/ThemeSwitcher';
 import { formatTimestamp } from '../lib/format';
 import { sealChallengedPassword } from '../lib/pqcChallenge';
-import { isWebCryptoAvailable } from '../lib/pqcCommon';
 import { useDocumentTitle } from '../lib/useDocumentTitle';
 
 export interface PasswordResetScreenProps {
@@ -27,7 +29,6 @@ export function PasswordResetScreen({ token, onBackToSignIn }: PasswordResetScre
   useDocumentTitle('Reset password');
   const resetQuery = useValidatePasswordReset(token);
   const confirmMutation = useConfirmPasswordReset();
-  const pqcKeysQuery = usePqcKeys({ refetchOnWindowFocus: true, retry: false });
 
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
@@ -38,13 +39,12 @@ export function PasswordResetScreen({ token, onBackToSignIn }: PasswordResetScre
   const [pending, setPending] = useState(false);
   const [completedUsername, setCompletedUsername] = useState<string | null>(null);
 
-  const webCryptoAvailable = isWebCryptoAvailable();
-  const kemKey = pqcKeysQuery.data?.credential_kem;
+  const pqcStatus = usePqcKeyStatus({ onRecovered: () => setSubmitError(null) });
   const resetInfo = resetQuery.data;
   const canSubmit =
-    webCryptoAvailable &&
-    Boolean(kemKey) &&
-    !pqcKeysQuery.isError &&
+    pqcStatus.webCryptoAvailable &&
+    Boolean(pqcStatus.kemKey) &&
+    !pqcStatus.isOffline &&
     Boolean(resetInfo) &&
     !pending;
 
@@ -84,9 +84,13 @@ export function PasswordResetScreen({ token, onBackToSignIn }: PasswordResetScre
       setCompletedUsername(result.username);
     } catch (err) {
       setSubmitError(errorMessage(err, 'Unable to reset password.'));
-    } finally {
       setPending(false);
+      if (isServerDisconnectError(err)) {
+        await pqcStatus.refetchAfterDisconnect(err);
+      }
+      return;
     }
+    setPending(false);
   };
 
   return (
@@ -110,14 +114,16 @@ export function PasswordResetScreen({ token, onBackToSignIn }: PasswordResetScre
         {!completedUsername && (
           <PqcKeyStatusBanner
             ariaLabel="Password reset security status"
-            webCryptoAvailable={webCryptoAvailable}
-            isError={pqcKeysQuery.isError}
-            error={pqcKeysQuery.error}
-            isRetrying={pqcKeysQuery.isFetching}
-            onRetry={() => void pqcKeysQuery.refetch()}
-            kemKey={kemKey}
+            webCryptoAvailable={pqcStatus.webCryptoAvailable}
+            isError={pqcStatus.isOffline}
+            error={pqcStatus.offlineError}
+            isRetrying={pqcStatus.isRetrying}
+            onRetry={() => void pqcStatus.handleRetry()}
+            kemKey={pqcStatus.kemKey}
             readyLabel="New password encrypted with ML-KEM-768 before transmission."
             loadingLabel="Preparing encrypted password reset…"
+            showSecurityDetails
+            detailsId="reset-security-details"
           />
         )}
 

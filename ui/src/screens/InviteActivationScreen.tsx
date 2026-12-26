@@ -1,7 +1,6 @@
 import { useState, type SubmitEvent } from 'react';
 import { AlertTriangle, ArrowLeft, CheckCircle2, Loader2, Mail, Shield } from 'lucide-react';
 import { errorMessage } from '../api/client';
-import { usePqcKeys } from '../api/pqcKeys';
 import { useAcceptInvitation, useValidateInvitation } from '../api/publicAuthHooks';
 import {
   ActionButton,
@@ -11,12 +10,15 @@ import {
   TextInput,
   focusFieldById,
 } from '../components/FormControls';
-import { PqcKeyStatusBanner } from '../components/PqcKeyStatusBanner';
+import {
+  PqcKeyStatusBanner,
+  isServerDisconnectError,
+  usePqcKeyStatus,
+} from '../components/PqcKeyStatusBanner';
 import { ThemeSwitcher } from '../components/ThemeSwitcher';
 import { formatRoleLabel, useSession } from '../context/SessionContext';
 import { formatTimestamp } from '../lib/format';
 import { sealChallengedPassword } from '../lib/pqcChallenge';
-import { isWebCryptoAvailable } from '../lib/pqcCommon';
 import { useDocumentTitle } from '../lib/useDocumentTitle';
 
 export interface InviteActivationScreenProps {
@@ -34,7 +36,6 @@ export function InviteActivationScreen({
   const { activateSession } = useSession();
   const inviteQuery = useValidateInvitation(token);
   const acceptMutation = useAcceptInvitation();
-  const pqcKeysQuery = usePqcKeys({ refetchOnWindowFocus: true, retry: false });
 
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
@@ -44,11 +45,14 @@ export function InviteActivationScreen({
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
 
-  const webCryptoAvailable = isWebCryptoAvailable();
-  const kemKey = pqcKeysQuery.data?.credential_kem;
+  const pqcStatus = usePqcKeyStatus({ onRecovered: () => setSubmitError(null) });
   const invite = inviteQuery.data;
   const canSubmit =
-    webCryptoAvailable && Boolean(kemKey) && !pqcKeysQuery.isError && Boolean(invite) && !pending;
+    pqcStatus.webCryptoAvailable &&
+    Boolean(pqcStatus.kemKey) &&
+    !pqcStatus.isOffline &&
+    Boolean(invite) &&
+    !pending;
 
   const handleSubmit = async (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -89,6 +93,9 @@ export function InviteActivationScreen({
     } catch (err) {
       setSubmitError(errorMessage(err, 'Unable to activate account.'));
       setPending(false);
+      if (isServerDisconnectError(err)) {
+        await pqcStatus.refetchAfterDisconnect(err);
+      }
     }
   };
 
@@ -114,14 +121,16 @@ export function InviteActivationScreen({
 
         <PqcKeyStatusBanner
           ariaLabel="Activation security status"
-          webCryptoAvailable={webCryptoAvailable}
-          isError={pqcKeysQuery.isError}
-          error={pqcKeysQuery.error}
-          isRetrying={pqcKeysQuery.isFetching}
-          onRetry={() => void pqcKeysQuery.refetch()}
-          kemKey={kemKey}
+          webCryptoAvailable={pqcStatus.webCryptoAvailable}
+          isError={pqcStatus.isOffline}
+          error={pqcStatus.offlineError}
+          isRetrying={pqcStatus.isRetrying}
+          onRetry={() => void pqcStatus.handleRetry()}
+          kemKey={pqcStatus.kemKey}
           readyLabel="Password encrypted with ML-KEM-768 before leaving your browser."
           loadingLabel="Preparing encrypted account activation…"
+          showSecurityDetails
+          detailsId="invite-security-details"
         />
 
         {inviteQuery.isLoading ? (

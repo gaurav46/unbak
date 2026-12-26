@@ -6,50 +6,32 @@ import {
   useSyncExternalStore,
   type SubmitEvent,
 } from 'react';
-import {
-  AlertTriangle,
-  ArrowLeft,
-  CheckCircle2,
-  Loader2,
-  LogIn,
-  Mail,
-  RefreshCw,
-  Shield,
-} from 'lucide-react';
-import { ApiClientError, errorMessage } from '../api/client';
-import { usePqcKeys } from '../api/pqcKeys';
+import { AlertTriangle, ArrowLeft, CheckCircle2, Loader2, LogIn, Mail, Shield } from 'lucide-react';
+import { errorMessage } from '../api/client';
 import { usePasswordResetStatus, useRequestPasswordReset } from '../api/publicAuthHooks';
 import {
   ActionButton,
   FormErrorSummary,
   FormField,
-  OutlinedButton,
   TextInput,
   focusFieldById,
 } from '../components/FormControls';
 import { LoadingStatus } from '../components/LiveStatusRegion';
-import { OFFLINE_KEY_FETCH_MESSAGE, PqcKeyStatusBanner } from '../components/PqcKeyStatusBanner';
+import {
+  PqcKeyStatusBanner,
+  isServerDisconnectError,
+  usePqcKeyStatus,
+} from '../components/PqcKeyStatusBanner';
+import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import { ThemeSwitcher } from '../components/ThemeSwitcher';
 import { useSession } from '../context/SessionContext';
 import { getUserPolicyDraftSummary, subscribePolicyDrafts } from '../lib/policyDraftStorage';
-import { isWebCryptoAvailable } from '../lib/pqcCommon';
 import { getScreenMeta, type ScreenId } from '../lib/screenMeta';
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 import { useDocumentTitle } from '../lib/useDocumentTitle';
 import { MOCK_LOGIN_HINT } from '../mocks/loginHint';
 
-const RESET_STATUS_UNREACHABLE_MESSAGE =
-  'Cannot reach unbak-server to check password reset availability.';
-
-function resetStatusErrorDetail(error: unknown): string {
-  if (
-    error instanceof ApiClientError &&
-    (error.code === 'SERVER_UNREACHABLE' || error.code === 'NETWORK_ERROR')
-  ) {
-    return RESET_STATUS_UNREACHABLE_MESSAGE;
-  }
-  return errorMessage(error, RESET_STATUS_UNREACHABLE_MESSAGE);
-}
+type ResetFeedback = { kind: 'accepted'; message: string } | { kind: 'rejected'; message: string };
 
 export interface LoginScreenProps {
   /** Preserved destination screen to return to when the expired user signs back in. */
@@ -60,7 +42,6 @@ export function LoginScreen({ preservedScreen = null }: LoginScreenProps) {
   useDocumentTitle('Sign in');
   const { login, sessionEndedReason, sessionEndKind, lastSignedInUserId, lastSignedInUsername } =
     useSession();
-  const pqcKeysQuery = usePqcKeys({ refetchOnWindowFocus: true, retry: false });
   const isInvoluntaryExpiry = sessionEndKind === 'involuntary' && sessionEndedReason !== null;
   const expiredUsername = isInvoluntaryExpiry ? (lastSignedInUsername ?? '') : '';
   const [username, setUsername] = useState(expiredUsername);
@@ -68,12 +49,11 @@ export function LoginScreen({ preservedScreen = null }: LoginScreenProps) {
   const [pending, setPending] = useState(false);
   const [fieldErrors, setFieldErrors] = useState<{ username?: string; password?: string }>({});
   const [error, setError] = useState<string | null>(null);
-  const [retryingError, setRetryingError] = useState<unknown>(null);
   const [forgotPasswordOpen, setForgotPasswordOpen] = useState(false);
   const [resetIdentifier, setResetIdentifier] = useState('');
   const [resetFieldError, setResetFieldError] = useState<string | undefined>(undefined);
   const [resetSubmitError, setResetSubmitError] = useState<string | null>(null);
-  const [resetConfirmation, setResetConfirmation] = useState<string | null>(null);
+  const [resetFeedback, setResetFeedback] = useState<ResetFeedback | null>(null);
   const mainRef = useRef<HTMLElement | null>(null);
   const usernameInputRef = useRef<HTMLInputElement | null>(null);
   const passwordInputRef = useRef<HTMLInputElement | null>(null);
@@ -81,6 +61,7 @@ export function LoginScreen({ preservedScreen = null }: LoginScreenProps) {
   const forgotPasswordButtonRef = useRef<HTMLButtonElement | null>(null);
   const prevForgotPasswordOpenRef = useRef(forgotPasswordOpen);
 
+  const pqcStatus = usePqcKeyStatus({ onRecovered: () => setError(null) });
   const resetStatusQuery = usePasswordResetStatus(forgotPasswordOpen);
   const requestPasswordReset = useRequestPasswordReset();
 
@@ -116,38 +97,18 @@ export function LoginScreen({ preservedScreen = null }: LoginScreenProps) {
     }
   }, [forgotPasswordOpen]);
 
-  const webCryptoAvailable = isWebCryptoAvailable();
-  const kemKey = pqcKeysQuery.data?.credential_kem;
-  const isOffline = pqcKeysQuery.isError || retryingError !== null;
-  const isRetrying = pqcKeysQuery.isFetching || retryingError !== null;
-  const offlineError = pqcKeysQuery.isError ? pqcKeysQuery.error : retryingError;
-  const canSubmit = webCryptoAvailable && Boolean(kemKey) && !isOffline;
+  const canSubmit =
+    pqcStatus.webCryptoAvailable && Boolean(pqcStatus.kemKey) && !pqcStatus.isOffline;
 
   const armOfflineRetryFocusRestore = useDismissFocusRestore({
-    isVisible: isOffline,
+    isVisible: pqcStatus.isOffline,
     returnFocusRef: expiredUsername ? passwordInputRef : usernameInputRef,
     fallbackRef: mainRef,
   });
 
-  const prevDataUpdatedAt = useRef(pqcKeysQuery.dataUpdatedAt);
-  useEffect(() => {
-    if (pqcKeysQuery.dataUpdatedAt > prevDataUpdatedAt.current && !pqcKeysQuery.isError && kemKey) {
-      setError(null);
-    }
-    prevDataUpdatedAt.current = pqcKeysQuery.dataUpdatedAt;
-  }, [pqcKeysQuery.dataUpdatedAt, pqcKeysQuery.isError, kemKey]);
-
   const handleRetry = async () => {
     armOfflineRetryFocusRestore();
-    setRetryingError(pqcKeysQuery.error ?? new Error(OFFLINE_KEY_FETCH_MESSAGE));
-    try {
-      const result = await pqcKeysQuery.refetch();
-      if (!result.isError && result.data?.credential_kem) {
-        setError(null);
-      }
-    } finally {
-      setRetryingError(null);
-    }
+    await pqcStatus.handleRetry();
   };
 
   const handleSubmit = async (event: SubmitEvent<HTMLFormElement>) => {
@@ -174,16 +135,8 @@ export function LoginScreen({ preservedScreen = null }: LoginScreenProps) {
     } catch (err) {
       setError(errorMessage(err, 'Sign-in failed.'));
       setPending(false);
-      if (
-        err instanceof ApiClientError &&
-        (err.code === 'SERVER_UNREACHABLE' || err.code === 'NETWORK_ERROR')
-      ) {
-        setRetryingError(err);
-        try {
-          await pqcKeysQuery.refetch();
-        } finally {
-          setRetryingError(null);
-        }
+      if (isServerDisconnectError(err)) {
+        await pqcStatus.refetchAfterDisconnect(err);
       }
     }
   };
@@ -199,10 +152,16 @@ export function LoginScreen({ preservedScreen = null }: LoginScreenProps) {
     }
     setResetFieldError(undefined);
     setResetSubmitError(null);
-    setResetConfirmation(null);
+    setResetFeedback(null);
     try {
       const resp = await requestPasswordReset.mutateAsync({ identifier: trimmed });
-      setResetConfirmation(resp.message);
+      const fallbackMessage = resp.accepted
+        ? 'If an active account matches, a password reset link has been sent.'
+        : 'Workspace SMTP relay is not configured. Contact a workspace administrator to reset your password in Users & Access.';
+      setResetFeedback({
+        kind: resp.accepted ? 'accepted' : 'rejected',
+        message: resp.message || fallbackMessage,
+      });
     } catch (err) {
       setResetSubmitError(errorMessage(err, 'Unable to submit password reset request.'));
     }
@@ -230,12 +189,12 @@ export function LoginScreen({ preservedScreen = null }: LoginScreenProps) {
 
         <PqcKeyStatusBanner
           ariaLabel="Sign-in security status"
-          webCryptoAvailable={webCryptoAvailable}
-          isError={isOffline}
-          error={offlineError}
-          isRetrying={isRetrying}
+          webCryptoAvailable={pqcStatus.webCryptoAvailable}
+          isError={pqcStatus.isOffline}
+          error={pqcStatus.offlineError}
+          isRetrying={pqcStatus.isRetrying}
           onRetry={() => void handleRetry()}
-          kemKey={kemKey}
+          kemKey={pqcStatus.kemKey}
           readyLabel="Encrypted sign-in active"
           loadingLabel="Preparing encrypted sign-in…"
           showSecurityDetails
@@ -320,6 +279,15 @@ export function LoginScreen({ preservedScreen = null }: LoginScreenProps) {
                   <span>{resetStatusQuery.isFetching ? 'Retrying…' : 'Retry'}</span>
                 </OutlinedButton>
               </div>
+            ) : resetStatusQuery.isError ? (
+              <QueryErrorBanner
+                error={resetStatusQuery.error}
+                title="Unable to check password reset availability"
+                fallback="Cannot reach unbak-server to verify workspace email configuration."
+                onRetry={() => void resetStatusQuery.refetch()}
+                isRetrying={resetStatusQuery.isFetching}
+                compact
+              />
             ) : resetStatusQuery.data && !resetStatusQuery.data.smtp_configured ? (
               <div
                 role="status"
@@ -367,7 +335,7 @@ export function LoginScreen({ preservedScreen = null }: LoginScreenProps) {
 
                 <FormErrorSummary error={resetSubmitError} />
 
-                {resetConfirmation && (
+                {resetFeedback?.kind === 'accepted' && (
                   <div
                     role="status"
                     aria-live="polite"
@@ -377,7 +345,20 @@ export function LoginScreen({ preservedScreen = null }: LoginScreenProps) {
                       className="mt-0.5 h-4 w-4 shrink-0 text-emerald-700"
                       aria-hidden="true"
                     />
-                    <span>{resetConfirmation}</span>
+                    <span>{resetFeedback.message}</span>
+                  </div>
+                )}
+
+                {resetFeedback?.kind === 'rejected' && (
+                  <div
+                    role="alert"
+                    className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900"
+                  >
+                    <AlertTriangle
+                      className="mt-0.5 h-4 w-4 shrink-0 text-amber-700"
+                      aria-hidden="true"
+                    />
+                    <span>{resetFeedback.message}</span>
                   </div>
                 )}
 
@@ -400,7 +381,7 @@ export function LoginScreen({ preservedScreen = null }: LoginScreenProps) {
                 setForgotPasswordOpen(false);
                 setResetFieldError(undefined);
                 setResetSubmitError(null);
-                setResetConfirmation(null);
+                setResetFeedback(null);
               }}
               className="focus-ring-visible inline-flex items-center gap-1.5 rounded-md px-1.5 py-1 text-xs font-medium text-indigo-700 hover:text-indigo-900"
             >
@@ -475,7 +456,7 @@ export function LoginScreen({ preservedScreen = null }: LoginScreenProps) {
                 onClick={() => {
                   setForgotPasswordOpen(true);
                   setResetIdentifier(username.trim());
-                  setResetConfirmation(null);
+                  setResetFeedback(null);
                   setResetSubmitError(null);
                   setResetFieldError(undefined);
                 }}
