@@ -7,11 +7,11 @@ Envelope-encrypted key/secret management and NIST post-quantum cryptography for 
 - Provides the [`KekProvider`](src/kek.rs) trait and [`FileKekProvider`](src/kek.rs) for loading
   256-bit key-encryption keys (KEKs) from `UNBAK_KEK_FILE` (with multi-KEK rotation support and
   Unix permission hardening).
-- Provides [`EnvelopeCipher`](src/envelope.rs) for v1 (`AES-256-GCM`) and hybrid v2 (`ML-KEM-768+AES-256-GCM`) envelope encryption:
+- Provides [`EnvelopeCipher`](src/envelope.rs) for v1 (`AES-256-GCM`) envelope encryption (currently v1 envelopes only; `WrappedSecret` retains optional `kem_ciphertext` and `pqc_key_id` fields for JSON/SQL schema compatibility):
   - Generates a fresh 256-bit DEK per secret from the OS CSPRNG.
   - Encrypts plaintext under the DEK with length-prefixed `(secret_id, purpose)` AAD.
-  - Wraps the DEK under the active KEK (v1) or a hybrid `HKDF-SHA256(classical_kek || ml_kem_768_ss)` KEK (v2) with length-prefixed AAD.
-  - Supports key rotation via `rewrap_dek` and `rewrap_dek_pqc` without decrypting or modifying secret ciphertext.
+  - Wraps the DEK under the active KEK with length-prefixed AAD.
+  - Supports key rotation via `rewrap_dek` without decrypting or modifying secret ciphertext.
 - Provides pure-Rust NIST post-quantum primitives in [`pqc.rs`](src/pqc.rs):
   - **NIST FIPS 203 (`ML-KEM-768`)** (`MlKem768Keypair`, `PqcEncryptedEnvelope`, `encapsulate_seal`, `decapsulate_open`) with `HKDF-SHA256 + AES-256-GCM` for quantum-resistant browser-to-server credential encapsulation and hybrid KEK derivation.
   - **NIST FIPS 204 (`ML-DSA-65`)** (`MlDsa65Keypair`, `verify_ml_dsa_65`, `verify_ml_dsa_65_b64`) with explicit domain contexts for signing control-plane bearer tokens and append-only audit log entries.
