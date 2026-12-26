@@ -278,7 +278,7 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
     const failedBadge = await within(deliveriesRegion).findByText('502 Failed');
     const failedRow = failedBadge.closest('tr');
     expect(failedRow).not.toBeNull();
-    await user.click(within(failedRow!).getByRole('button', { name: /^details$/i }));
+    await user.click(within(failedRow!).getByRole('button', { name: /^details for delivery /i }));
 
     expect(
       await within(deliveriesRegion).findByText(/request payload preview/i),
@@ -289,7 +289,7 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
     ).toBeInTheDocument();
 
     // Click Retry on the failed delivery and verify the new linked Replayed delivery succeeds
-    await user.click(within(failedRow!).getByRole('button', { name: /^retry$/i }));
+    await user.click(within(failedRow!).getByRole('button', { name: /^retry delivery /i }));
     expect(
       await within(deliveriesRegion).findByText(
         /replayed delivery to "pagerduty security webhook" \(http 200\)/i,
@@ -1414,5 +1414,257 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
       ),
     ).toBeInTheDocument();
     expect(within(pipelinesFieldset).queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('exposes keyboard-focusable delivery preview regions and unique delivery-scoped row action labels', async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.get(`${API_BASE}/notifications/deliveries`, () =>
+        HttpResponse.json([
+          {
+            id: 'a1b2c3d4-0000-4000-8021-000000000001',
+            channel_id: '00000000-0000-4000-8020-000000000002',
+            channel_name: 'PagerDuty Security Webhook',
+            channel_kind: 'generic_webhook',
+            event_id: 'evt-failed-001',
+            event_kind: 'run_failed',
+            status: 'failed',
+            http_status: 502,
+            attempts: 3,
+            is_test: false,
+            error_detail: 'Upstream receiver unavailable',
+            request_payload_preview: '{"event":"run_failed","run_id":"run-1"}',
+            response_body_snippet: '502 Bad Gateway',
+            attempted_at: '2026-12-20T12:00:00Z',
+          },
+          {
+            id: 'e5f60718-0000-4000-8021-000000000002',
+            channel_id: '00000000-0000-4000-8020-000000000001',
+            channel_name: 'Slack #data-platform-ops',
+            channel_kind: 'slack_webhook',
+            event_id: 'evt-ok-002',
+            event_kind: 'schema_drift_detected',
+            status: 'delivered',
+            http_status: 200,
+            attempts: 1,
+            is_test: false,
+            error_detail: null,
+            request_payload_preview: '{"event":"schema_drift_detected"}',
+            response_body_snippet: 'ok',
+            attempted_at: '2026-12-20T11:55:00Z',
+          },
+        ]),
+      ),
+    );
+
+    renderAppAs('casey.admin', 'security');
+
+    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+    const deliveriesRegion = await screen.findByRole('region', {
+      name: /^recent notification deliveries$/i,
+    });
+    const failedBadge = await within(deliveriesRegion).findByText('502 Failed');
+    const failedRow = failedBadge.closest('tr')!;
+
+    // Row Details buttons expose unique delivery-scoped accessible names starting with "Details".
+    const detailsButtons = within(deliveriesRegion).getAllByRole('button', {
+      name: /^details for delivery [0-9a-f]{8}$/i,
+    });
+    expect(detailsButtons).toHaveLength(2);
+    const uniqueNames = new Set(detailsButtons.map((btn) => btn.getAttribute('aria-label')));
+    expect(uniqueNames.size).toBe(2);
+
+    const failedDetailsBtn = within(failedRow).getByRole('button', {
+      name: /^Details for delivery a1b2c3d4$/,
+    });
+    expect(failedDetailsBtn).toHaveTextContent(/^Details$/);
+
+    const failedRetryBtn = within(failedRow).getByRole('button', {
+      name: /^Retry delivery a1b2c3d4$/,
+    });
+    expect(failedRetryBtn).toHaveTextContent(/^Retry$/);
+
+    // Expanding exposes Hide label and two keyboard-focusable ScrollableRegion preview landmarks.
+    await user.click(failedDetailsBtn);
+    const hideBtn = within(failedRow).getByRole('button', {
+      name: /^Hide delivery a1b2c3d4 details$/,
+    });
+    expect(hideBtn).toHaveTextContent(/^Hide$/);
+
+    const payloadRegion = await within(deliveriesRegion).findByRole('region', {
+      name: /^Request payload preview for delivery a1b2c3d4$/,
+    });
+    const responseRegion = within(deliveriesRegion).getByRole('region', {
+      name: /^Receiver response snippet for delivery a1b2c3d4$/,
+    });
+    expect(payloadRegion).toHaveAttribute('tabindex', '0');
+    expect(responseRegion).toHaveAttribute('tabindex', '0');
+    payloadRegion.focus();
+    expect(payloadRegion).toHaveFocus();
+    responseRegion.focus();
+    expect(responseRegion).toHaveFocus();
+  });
+
+  it('announces SMTP loading with role="status" and restores focus after SMTP Retry recovery', async () => {
+    const user = userEvent.setup();
+    let releaseInitialLoad!: () => void;
+    const initialLoadGate = new Promise<void>((resolve) => {
+      releaseInitialLoad = resolve;
+    });
+    let shouldFail = true;
+
+    server.use(
+      http.get(`${API_BASE}/notifications/smtp`, async () => {
+        if (shouldFail) {
+          await initialLoadGate;
+          return HttpResponse.json({ error: 'smtp store unavailable' }, { status: 500 });
+        }
+        return HttpResponse.json({
+          configured: true,
+          host: 'smtp.corp.example.com',
+          port: 587,
+          tls_mode: 'starttls',
+          from_address: 'alerts@unbak.example.com',
+          username: 'alerts-relay',
+          secret_id: null,
+        });
+      }),
+    );
+
+    renderAppAs('casey.admin', 'security');
+    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+
+    const smtpRegion = await screen.findByRole('region', { name: /workspace smtp relay/i });
+    const loadingStatus = await within(smtpRegion).findByText(/^Checking…$/);
+    expect(loadingStatus).toHaveAttribute('role', 'status');
+    expect(loadingStatus).toHaveAttribute('aria-live', 'polite');
+
+    // Transition to error state and activate Retry.
+    releaseInitialLoad();
+    const retryBtn = await within(smtpRegion).findByRole('button', { name: /^retry$/i });
+    const configureBtn = within(smtpRegion).getByRole('button', { name: /configure smtp/i });
+    expect(configureBtn).toBeDisabled();
+
+    shouldFail = false;
+    await user.click(retryBtn);
+
+    expect(await within(smtpRegion).findByText(/^configured$/i)).toBeInTheDocument();
+    await waitFor(() => {
+      expect(configureBtn).toBeEnabled();
+      expect(configureBtn).toHaveFocus();
+    });
+  });
+
+  it('restores focus to the top Configure SMTP button when saving from the inline email warning banner', async () => {
+    const user = userEvent.setup();
+    let configured = false;
+
+    server.use(
+      http.get(`${API_BASE}/notifications/smtp`, () =>
+        HttpResponse.json(
+          configured
+            ? {
+                configured: true,
+                host: 'smtp.inline.example.com',
+                port: 587,
+                tls_mode: 'starttls',
+                from_address: 'alerts@unbak.example.com',
+                username: null,
+                secret_id: null,
+              }
+            : {
+                configured: false,
+                host: null,
+                port: null,
+                tls_mode: null,
+                from_address: null,
+                username: null,
+                secret_id: null,
+              },
+        ),
+      ),
+      http.put(`${API_BASE}/notifications/smtp`, () => {
+        configured = true;
+        return HttpResponse.json({
+          configured: true,
+          host: 'smtp.inline.example.com',
+          port: 587,
+          tls_mode: 'starttls',
+          from_address: 'alerts@unbak.example.com',
+          username: null,
+          secret_id: null,
+        });
+      }),
+    );
+
+    renderAppAs('casey.admin', 'security');
+    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+
+    const smtpRegion = await screen.findByRole('region', { name: /workspace smtp relay/i });
+    expect(await within(smtpRegion).findByText(/^not configured$/i)).toBeInTheDocument();
+    const topConfigureBtn = within(smtpRegion).getByRole('button', { name: /configure smtp/i });
+
+    const formRegion = screen.getByRole('region', { name: /new alert channel/i });
+    await user.click(within(formRegion).getByRole('button', { name: /^email$/i }));
+
+    const inlineConfigureBtn = await within(formRegion).findByRole('button', {
+      name: /^configure smtp$/i,
+    });
+    await user.click(inlineConfigureBtn);
+
+    const smtpModal = await screen.findByRole('dialog', {
+      name: /configure workspace smtp relay/i,
+    });
+    await user.type(within(smtpModal).getByLabelText(/smtp host/i), 'smtp.inline.example.com');
+    await user.type(within(smtpModal).getByLabelText(/from address/i), 'alerts@unbak.example.com');
+    await user.click(within(smtpModal).getByRole('button', { name: /save smtp settings/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      expect(
+        within(formRegion).queryByRole('button', { name: /^configure smtp$/i }),
+      ).not.toBeInTheDocument();
+      expect(topConfigureBtn).toHaveFocus();
+    });
+  });
+
+  it('restores focus to the channel filter select when Clear filter unmounts the filtered empty state', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'security');
+
+    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+    const channelsRegion = await screen.findByRole('region', {
+      name: /configured alert channels/i,
+    });
+    const deliveriesRegion = screen.getByRole('region', {
+      name: /^recent notification deliveries$/i,
+    });
+    await within(channelsRegion).findByText('Slack #data-platform-ops');
+
+    // Create a channel with zero deliveries so filtering to it triggers the filtered EmptyState.
+    const formRegion = screen.getByRole('region', { name: /new alert channel/i });
+    await user.type(within(formRegion).getByLabelText(/^name$/i), 'Empty Filter Hook');
+    await user.type(
+      within(formRegion).getByLabelText(/endpoint url/i),
+      'https://hooks.slack.com/services/T111/B222/EMPTY',
+    );
+    await user.click(within(formRegion).getByRole('button', { name: /save channel/i }));
+    expect(await within(channelsRegion).findByText('Empty Filter Hook')).toBeInTheDocument();
+
+    const filterSelect = within(deliveriesRegion).getByLabelText(/filter deliveries by channel/i);
+    const emptyOption = within(filterSelect).getByRole<HTMLOptionElement>('option', {
+      name: 'Empty Filter Hook',
+    });
+    await user.selectOptions(filterSelect, emptyOption.value);
+
+    const clearFilterBtn = await within(deliveriesRegion).findByRole('button', {
+      name: /^clear filter$/i,
+    });
+    await user.click(clearFilterBtn);
+
+    await waitFor(() => {
+      expect(filterSelect).toHaveValue('');
+      expect(filterSelect).toHaveFocus();
+    });
   });
 });

@@ -74,13 +74,14 @@ import {
 } from './FormControls';
 import { InlineConfirmAction } from './InlineConfirmAction';
 import { InlineDisclosure } from './InlineDisclosure';
-import { LiveStatusRegion } from './LiveStatusRegion';
+import { LiveStatusRegion, LoadingStatus } from './LiveStatusRegion';
 import { ModalDialog } from './ModalDialog';
 import { PickerQueryState, QueryBackedSelect } from './PickerQueryState';
 import { ScrollableRegion } from './ScrollableRegion';
 import { useSession } from '../context/SessionContext';
 import { sameStringSet, type RegisterDirtyGuard, type RequestNavigation } from '../lib/dirtyGuard';
 import { formatTimestamp } from '../lib/format';
+import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 
 interface EventOption {
   kind: RealtimeEventKind;
@@ -320,6 +321,8 @@ export function NotificationChannelsPanel({
   const recipientInputRef = useRef<HTMLInputElement | null>(null);
   const smtpHostInputRef = useRef<HTMLInputElement | null>(null);
   const configuredChannelsHeadingRef = useRef<HTMLHeadingElement | null>(null);
+  const configureSmtpButtonRef = useRef<HTMLButtonElement | null>(null);
+  const deliveryChannelFilterRef = useRef<HTMLSelectElement | null>(null);
 
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editBaseline, setEditBaseline] = useState<ChannelFormSnapshot | null>(null);
@@ -386,6 +389,26 @@ export function NotificationChannelsPanel({
   } | null>(null);
 
   const deliveries = deliveriesQuery.data ?? [];
+  const showInlineSmtpWarning =
+    kind === 'email' && smtpQuery.isSuccess && !smtpSettings?.configured;
+  const showFilteredDeliveriesEmpty =
+    !deliveriesQuery.isLoading &&
+    !deliveriesQuery.isError &&
+    deliveries.length === 0 &&
+    Boolean(effectiveDeliveryChannelFilter);
+
+  const armSmtpRetryFocusRestore = useDismissFocusRestore({
+    isVisible: smtpQuery.isError,
+    returnFocusRef: configureSmtpButtonRef,
+  });
+  const armInlineSmtpBannerFocusRestore = useDismissFocusRestore({
+    isVisible: showInlineSmtpWarning,
+    returnFocusRef: configureSmtpButtonRef,
+  });
+  const armClearFilterFocusRestore = useDismissFocusRestore({
+    isVisible: showFilteredDeliveriesEmpty,
+    returnFocusRef: deliveryChannelFilterRef,
+  });
   const secrets = keysQuery.data ?? [];
   const webhookSigningSecrets = secrets.filter((sec) => sec.purpose === 'webhook_signing');
   const smtpCredentialSecrets = secrets.filter((sec) => sec.purpose === 'smtp_credential');
@@ -592,6 +615,7 @@ export function NotificationChannelsPanel({
         username: smtpUsername.trim() ? smtpUsername.trim() : null,
         secret_id: trimmedSmtpSecretId ? trimmedSmtpSecretId : null,
       });
+      armInlineSmtpBannerFocusRestore();
       setSmtpDialogOpen(false);
       setSmtpFeedback({
         kind: 'ok',
@@ -1169,9 +1193,9 @@ export function NotificationChannelsPanel({
             </span>
             <span className="text-sm font-semibold text-slate-900">Workspace SMTP Relay</span>
             {smtpQuery.isLoading ? (
-              <span className="rounded-full border border-slate-200 bg-slate-50 px-2.5 py-0.5 text-[11px] font-medium text-slate-600">
+              <LoadingStatus className="inline-flex rounded-full border border-slate-200 bg-slate-50 px-2.5 py-0.5 text-[11px] font-medium text-slate-600">
                 Checking…
-              </span>
+              </LoadingStatus>
             ) : smtpQuery.isError ? (
               <div role="alert" className="flex flex-wrap items-center gap-2">
                 <span className="inline-flex items-center gap-1.5 rounded-full border border-rose-200 bg-rose-50 px-2.5 py-0.5 text-[11px] font-semibold text-rose-800">
@@ -1181,7 +1205,10 @@ export function NotificationChannelsPanel({
                 <button
                   type="button"
                   disabled={smtpQuery.isFetching}
-                  onClick={() => void smtpQuery.refetch()}
+                  onClick={() => {
+                    armSmtpRetryFocusRestore();
+                    void smtpQuery.refetch();
+                  }}
                   className="shrink-0 rounded-md border border-rose-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-rose-700 hover:bg-rose-100/60 disabled:opacity-50"
                 >
                   {smtpQuery.isFetching ? 'Retrying…' : 'Retry'}
@@ -1222,6 +1249,7 @@ export function NotificationChannelsPanel({
               </OutlinedButton>
             )}
             <OutlinedButton
+              ref={configureSmtpButtonRef}
               onClick={openSmtpDialog}
               disabled={smtpQuery.isLoading || smtpQuery.isError}
               title={
@@ -2019,6 +2047,7 @@ export function NotificationChannelsPanel({
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <Select
+              ref={deliveryChannelFilterRef}
               aria-label="Filter deliveries by channel"
               value={effectiveDeliveryChannelFilter}
               onChange={(ev) => setDeliveryChannelFilter(ev.target.value)}
@@ -2073,7 +2102,10 @@ export function NotificationChannelsPanel({
                 action={{
                   label: 'Clear filter',
                   variant: 'outlined',
-                  onClick: () => setDeliveryChannelFilter(''),
+                  onClick: () => {
+                    armClearFilterFocusRestore();
+                    setDeliveryChannelFilter('');
+                  },
                 }}
                 surface="plain"
                 compact
@@ -2125,6 +2157,7 @@ export function NotificationChannelsPanel({
                   const isRetrying = retryingDeliveryId === delivery.id;
                   const canRetry = delivery.status === 'failed' || delivery.status === 'blocked';
                   const detailRowId = `delivery-detail-${delivery.id}`;
+                  const shortDeliveryId = delivery.id.slice(0, 8);
 
                   return (
                     <Fragment key={delivery.id}>
@@ -2137,8 +2170,8 @@ export function NotificationChannelsPanel({
                               aria-controls={isExpanded ? detailRowId : undefined}
                               aria-label={
                                 isExpanded
-                                  ? `Collapse delivery ${delivery.id.slice(0, 8)} details`
-                                  : `Expand delivery ${delivery.id.slice(0, 8)} details`
+                                  ? `Collapse delivery ${shortDeliveryId} details`
+                                  : `Expand delivery ${shortDeliveryId} details`
                               }
                               onClick={() =>
                                 setExpandedDeliveryId((prev) =>
@@ -2207,6 +2240,11 @@ export function NotificationChannelsPanel({
                               className="rounded-lg px-2.5 py-1 text-xs"
                               aria-expanded={isExpanded}
                               aria-controls={isExpanded ? detailRowId : undefined}
+                              aria-label={
+                                isExpanded
+                                  ? `Hide delivery ${shortDeliveryId} details`
+                                  : `Details for delivery ${shortDeliveryId}`
+                              }
                               onClick={() =>
                                 setExpandedDeliveryId((prev) =>
                                   prev === delivery.id ? null : delivery.id,
@@ -2219,6 +2257,11 @@ export function NotificationChannelsPanel({
                               <OutlinedButton
                                 className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs"
                                 disabled={isRetrying}
+                                aria-label={
+                                  isRetrying
+                                    ? `Retrying delivery ${shortDeliveryId}`
+                                    : `Retry delivery ${shortDeliveryId}`
+                                }
                                 onClick={() => void handleRetryDelivery(delivery)}
                               >
                                 <RotateCcw
@@ -2260,17 +2303,30 @@ export function NotificationChannelsPanel({
                                   <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-600">
                                     Request Payload Preview (metadata-only)
                                   </div>
-                                  <pre className="max-h-56 overflow-auto rounded-lg border border-slate-200 bg-white p-3 font-mono text-[11px] text-slate-800 whitespace-pre-wrap wrap-break-word">
-                                    {formatPayloadPreview(delivery.request_payload_preview)}
-                                  </pre>
+                                  <ScrollableRegion
+                                    axis="both"
+                                    ariaLabel={`Request payload preview for delivery ${shortDeliveryId}`}
+                                    className="max-h-56 rounded-lg border border-slate-200 bg-white p-3"
+                                  >
+                                    <pre className="font-mono text-[11px] text-slate-800 whitespace-pre-wrap wrap-break-word">
+                                      {formatPayloadPreview(delivery.request_payload_preview)}
+                                    </pre>
+                                  </ScrollableRegion>
                                 </div>
                                 <div className="space-y-1">
                                   <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-600">
                                     Receiver Response Snippet
                                   </div>
-                                  <pre className="max-h-56 overflow-auto rounded-lg border border-slate-200 bg-white p-3 font-mono text-[11px] text-slate-800 whitespace-pre-wrap wrap-break-word">
-                                    {delivery.response_body_snippet ?? 'No response body returned.'}
-                                  </pre>
+                                  <ScrollableRegion
+                                    axis="both"
+                                    ariaLabel={`Receiver response snippet for delivery ${shortDeliveryId}`}
+                                    className="max-h-56 rounded-lg border border-slate-200 bg-white p-3"
+                                  >
+                                    <pre className="font-mono text-[11px] text-slate-800 whitespace-pre-wrap wrap-break-word">
+                                      {delivery.response_body_snippet ??
+                                        'No response body returned.'}
+                                    </pre>
+                                  </ScrollableRegion>
                                 </div>
                               </div>
                             </div>
@@ -2292,6 +2348,7 @@ export function NotificationChannelsPanel({
         onClose={() => setSmtpDialogOpen(false)}
         labelledBy="smtp-settings-dialog-title"
         initialFocusRef={smtpHostInputRef}
+        returnFocusRef={configureSmtpButtonRef}
         className="w-full max-w-lg rounded-2xl bg-white shadow-xl border border-slate-200"
         formProps={{
           onSubmit: (ev) => void handleSaveSmtpSettings(ev),
