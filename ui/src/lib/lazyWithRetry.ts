@@ -83,7 +83,9 @@ function delay(ms: number): Promise<void> {
 }
 
 function retryDelayMs(attemptIndex: number): number {
-  return Math.min(lazyRetryBaseDelayMs * 2 ** attemptIndex, MAX_LAZY_RETRY_DELAY_MS);
+  const baseDelayMs =
+    import.meta.env.MODE === 'test' ? lazyRetryBaseDelayMs : DEFAULT_LAZY_RETRY_BASE_DELAY_MS;
+  return Math.min(baseDelayMs * 2 ** attemptIndex, MAX_LAZY_RETRY_DELAY_MS);
 }
 
 /**
@@ -102,7 +104,7 @@ export function lazyWithRetry<T extends AnyLazyComponent>(
   let generation = 0;
 
   const invokeImporter = (): Promise<LazyModule<T>> => {
-    if (lazyImportInterceptor) {
+    if (import.meta.env.MODE === 'test' && lazyImportInterceptor) {
       return lazyImportInterceptor(
         id,
         importer as () => Promise<LazyModule<AnyLazyComponent>>,
@@ -162,6 +164,8 @@ export function lazyWithRetry<T extends AnyLazyComponent>(
     }
   };
 
-  registeredLoaders.add(Wrapped);
+  if (import.meta.env.MODE === 'test') {
+    registeredLoaders.add(Wrapped);
+  }
   return Wrapped;
 }

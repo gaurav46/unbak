@@ -2,7 +2,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { apiCall, getBearerToken, hasBearerToken, setBearerToken } from '../api/client';
+import { apiCall, getBearerToken, setBearerToken } from '../api/client';
 import { clearAllPolicyDrafts, loadPolicyDraft, savePolicyDraft } from '../lib/policyDraftStorage';
 import { MOCK_PASSWORD, MOCK_USERS } from '../mocks/data';
 import { SessionProvider, useCurrentUser, useSession } from './SessionContext';
@@ -109,16 +109,16 @@ describe('SessionContext', () => {
     renderWithProvider(queryClient);
 
     expect(screen.getByTestId('username')).toHaveTextContent('none');
-    expect(hasBearerToken()).toBe(false);
+    expect(getBearerToken() !== null).toBe(false);
 
     await user.click(screen.getByRole('button', { name: /log in/i }));
     expect(await screen.findByText('morgan.approver')).toBeInTheDocument();
     expect(screen.getByTestId('can-approve')).toHaveTextContent('true');
-    expect(hasBearerToken()).toBe(true);
+    expect(getBearerToken() !== null).toBe(true);
 
     await user.click(screen.getByRole('button', { name: /log out/i }));
     expect(screen.getByTestId('username')).toHaveTextContent('none');
-    expect(hasBearerToken()).toBe(false);
+    expect(getBearerToken() !== null).toBe(false);
     expect(clearSpy).toHaveBeenCalled();
   });
 

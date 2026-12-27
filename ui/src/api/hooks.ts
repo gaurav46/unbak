@@ -404,7 +404,7 @@ export function useProbeJob(jobId: string | null) {
       if (pollDeadlineRef.current !== null && Date.now() >= pollDeadlineRef.current) {
         return false;
       }
-      return probePollIntervalMs;
+      return import.meta.env.MODE === 'test' ? probePollIntervalMs : DEFAULT_PROBE_POLL_INTERVAL_MS;
     },
   });
 
@@ -415,7 +415,8 @@ export function useProbeJob(jobId: string | null) {
       pollDeadlineRef.current = null;
       return;
     }
-    const timeoutMs = probePollTimeoutMs;
+    const timeoutMs =
+      import.meta.env.MODE === 'test' ? probePollTimeoutMs : DEFAULT_PROBE_POLL_TIMEOUT_MS;
     pollDeadlineRef.current = Date.now() + timeoutMs;
     const timer = window.setTimeout(() => {
       setTimedOutKey(pollKey);
@@ -1818,7 +1819,12 @@ export function useWorkspacePipelineHealthSummary(
     refetchInterval:
       connectionState === 'connected'
         ? false
-        : (query) => ((query.state.data?.counts.running ?? 0) > 0 ? runPollIntervalMs : false),
+        : (query) =>
+            (query.state.data?.counts.running ?? 0) > 0
+              ? import.meta.env.MODE === 'test'
+                ? runPollIntervalMs
+                : DEFAULT_RUN_POLL_INTERVAL_MS
+              : false,
   });
 }
 
@@ -1986,7 +1992,12 @@ export function usePipelineSyncSummary(
     refetchInterval:
       connectionState === 'connected'
         ? false
-        : (query) => (query.state.data?.runs.some(isRunActive) ? runPollIntervalMs : false),
+        : (query) =>
+            query.state.data?.runs.some(isRunActive)
+              ? import.meta.env.MODE === 'test'
+                ? runPollIntervalMs
+                : DEFAULT_RUN_POLL_INTERVAL_MS
+              : false,
   });
 }
 
@@ -2139,7 +2150,9 @@ export function isRunActive(run: Pick<Run, 'status'>): boolean {
   return isActiveRunStatus(run.status);
 }
 
-let runPollIntervalMs = 2000;
+const DEFAULT_RUN_POLL_INTERVAL_MS = 2000;
+
+let runPollIntervalMs = DEFAULT_RUN_POLL_INTERVAL_MS;
 
 /**
  * Tests shorten the poll interval instead of waiting on real time.
@@ -2151,7 +2164,7 @@ export function setRunPollIntervalMs(ms: number): void {
 
 /** Current active-run poll interval (also read by mock worker progression). */
 export function getRunPollIntervalMs(): number {
-  return runPollIntervalMs;
+  return import.meta.env.MODE === 'test' ? runPollIntervalMs : DEFAULT_RUN_POLL_INTERVAL_MS;
 }
 
 export function useRuns(filters: RunListFilters = {}, options?: { enabled?: boolean }) {
@@ -2177,7 +2190,12 @@ export function useRuns(filters: RunListFilters = {}, options?: { enabled?: bool
     refetchInterval:
       connectionState === 'connected'
         ? false
-        : (query) => (query.state.data?.runs.some(isRunActive) ? runPollIntervalMs : false),
+        : (query) =>
+            query.state.data?.runs.some(isRunActive)
+              ? import.meta.env.MODE === 'test'
+                ? runPollIntervalMs
+                : DEFAULT_RUN_POLL_INTERVAL_MS
+              : false,
   });
 }
 
@@ -2191,7 +2209,11 @@ export function useRun(runId: string | null) {
       connectionState === 'connected'
         ? false
         : (query) =>
-            query.state.data && isRunActive(query.state.data) ? runPollIntervalMs : false,
+            query.state.data && isRunActive(query.state.data)
+              ? import.meta.env.MODE === 'test'
+                ? runPollIntervalMs
+                : DEFAULT_RUN_POLL_INTERVAL_MS
+              : false,
   });
 }
 
@@ -2298,7 +2320,13 @@ export function useRunLogs(
         signal,
       }),
     refetchInterval:
-      connectionState === 'connected' ? false : isActiveRun ? runPollIntervalMs : false,
+      connectionState === 'connected'
+        ? false
+        : isActiveRun
+          ? import.meta.env.MODE === 'test'
+            ? runPollIntervalMs
+            : DEFAULT_RUN_POLL_INTERVAL_MS
+          : false,
   });
 }
 

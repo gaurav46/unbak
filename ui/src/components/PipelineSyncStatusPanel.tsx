@@ -420,17 +420,40 @@ const PLOT_HEIGHT = PLOT_BOTTOM - PLOT_TOP;
 type SyncPanelSectionId =
   'updated-ago-badge' | 'streams-status-chart' | 'rows-loaded-chart' | 'table-freshness-section';
 
-const SyncPanelProfilerContext = createContext<ProfilerOnRenderCallback | null>(null);
+const SyncPanelProfilerContext =
+  import.meta.env.MODE === 'test' ? createContext<ProfilerOnRenderCallback | null>(null) : null;
 
 /** @testOnly */
-export const PipelineSyncStatusPanelProfilerProvider = SyncPanelProfilerContext.Provider;
+export function PipelineSyncStatusPanelProfilerProvider({
+  value,
+  children,
+}: {
+  value: ProfilerOnRenderCallback | null;
+  children?: ReactNode;
+}): ReactNode {
+  if (import.meta.env.MODE === 'test' && SyncPanelProfilerContext) {
+    return (
+      <SyncPanelProfilerContext.Provider value={value}>
+        {children}
+      </SyncPanelProfilerContext.Provider>
+    );
+  }
+  return children ?? null;
+}
+
+function useTestSyncPanelProfiler(): ProfilerOnRenderCallback | null {
+  return useContext(SyncPanelProfilerContext!);
+}
+
+const useSyncPanelProfiler: () => ProfilerOnRenderCallback | null =
+  import.meta.env.MODE === 'test' ? useTestSyncPanelProfiler : () => null;
 
 function wrapWithSectionProfiler(
   id: SyncPanelSectionId,
   onRender: ProfilerOnRenderCallback | null,
   element: ReactElement,
 ): ReactElement {
-  if (!onRender) {
+  if (import.meta.env.MODE !== 'test' || !onRender) {
     return element;
   }
   return (
@@ -441,7 +464,7 @@ function wrapWithSectionProfiler(
 }
 
 const UpdatedAgoBadge = memo(function UpdatedAgoBadge({ updatedAtMs }: { updatedAtMs: number }) {
-  const onSectionRender = useContext(SyncPanelProfilerContext);
+  const onSectionRender = useSyncPanelProfiler();
   const [slowForUpdatedAt, setSlowForUpdatedAt] = useState<number | null>(null);
   const isSlowCadence = slowForUpdatedAt === updatedAtMs;
   const intervalMs = isSlowCadence ? SLOW_CLOCK_INTERVAL_MS : FAST_CLOCK_INTERVAL_MS;
@@ -459,9 +482,7 @@ const UpdatedAgoBadge = memo(function UpdatedAgoBadge({ updatedAtMs }: { updated
 
   const updatedAgoLabel = formatUpdatedAgo(updatedAtMs, effectiveNowMs);
 
-  return wrapWithSectionProfiler(
-    'updated-ago-badge',
-    onSectionRender,
+  const content = (
     <>
       <span aria-hidden="true" className="text-slate-400">
         ·
@@ -469,8 +490,12 @@ const UpdatedAgoBadge = memo(function UpdatedAgoBadge({ updatedAtMs }: { updated
       <span>
         Updated <span className="tabular-nums font-medium text-slate-800">{updatedAgoLabel}</span>
       </span>
-    </>,
+    </>
   );
+
+  return import.meta.env.MODE === 'test'
+    ? wrapWithSectionProfiler('updated-ago-badge', onSectionRender, content)
+    : content;
 });
 
 interface SyncChartProps {
@@ -528,7 +553,7 @@ function SyncBarChartFrame({
   renderTooltipMetrics,
   renderBar,
 }: SyncBarChartFrameProps) {
-  const onSectionRender = useContext(SyncPanelProfilerContext);
+  const onSectionRender = useSyncPanelProfiler();
   const tooltip = useHoverFocusTooltip({ itemCount: runs.length });
   const tooltipId = useId();
   const activeIndex = tooltip.activeIndex;
@@ -540,9 +565,7 @@ function SyncBarChartFrame({
   const tooltipAnchorPct =
     activeIndex !== null ? tooltipAnchorPercent(activeIndex, runs.length) : 50;
 
-  return wrapWithSectionProfiler(
-    profilerId,
-    onSectionRender,
+  const content = (
     <div className="rounded-lg border border-outline bg-slate-50/50 p-4 relative">
       <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
         <h4 className="text-sm font-semibold text-slate-900">{title}</h4>
@@ -648,8 +671,12 @@ function SyncBarChartFrame({
           })}
         </svg>
       </div>
-    </div>,
+    </div>
   );
+
+  return import.meta.env.MODE === 'test'
+    ? wrapWithSectionProfiler(profilerId, onSectionRender, content)
+    : content;
 }
 
 const StreamsStatusChart = memo(function StreamsStatusChart({
@@ -929,7 +956,7 @@ const TableFreshnessSection = memo(function TableFreshnessSection({
   clearDisabledReason,
   onClearTable,
 }: TableFreshnessSectionProps) {
-  const onSectionRender = useContext(SyncPanelProfilerContext);
+  const onSectionRender = useSyncPanelProfiler();
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
 
   // eslint-disable-next-line react-hooks/incompatible-library -- TanStack Virtual returns imperative accessors; React Compiler is not enabled.
@@ -954,9 +981,7 @@ const TableFreshnessSection = memo(function TableFreshnessSection({
   const columnCount = onClearTable ? 6 : 5;
   const nowMs = Date.now();
 
-  return wrapWithSectionProfiler(
-    'table-freshness-section',
-    onSectionRender,
+  const content = (
     <div className="space-y-2.5">
       <h4 className="text-sm font-semibold text-slate-900">Table freshness</h4>
       {tables.length === 0 ? (
@@ -1090,8 +1115,12 @@ const TableFreshnessSection = memo(function TableFreshnessSection({
           </ScrollableRegion>
         </div>
       )}
-    </div>,
+    </div>
   );
+
+  return import.meta.env.MODE === 'test'
+    ? wrapWithSectionProfiler('table-freshness-section', onSectionRender, content)
+    : content;
 });
 
 export function PipelineSyncStatusPanel({

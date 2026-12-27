@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { fireEvent, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
+import { LiveAnnouncerProvider } from '../context/LiveAnnouncerContext';
 import { focusFieldById } from './FormControls';
 import {
   draftsToPostJobScriptInputs,
@@ -484,5 +485,90 @@ describe('PostJobScriptsEditor', () => {
     const textarea = screen.getByLabelText<HTMLTextAreaElement>('SQL Statements');
     await user.click(screen.getByRole('button', { name: /jump to line/i }));
     expect(textarea).toHaveFocus();
+  });
+
+  it('keeps keyboard focus on the moved script across boundary and mid-list reorders and announces position changes', async () => {
+    const user = userEvent.setup();
+    render(
+      <LiveAnnouncerProvider>
+        <StatefulEditor
+          initialScripts={[
+            makeDraft({ clientKey: 's1', name: 'Refresh Views', sql: 'SELECT 1;' }),
+            makeDraft({ clientKey: 's2', name: 'Grant Roles', sql: 'SELECT 2;' }),
+          ]}
+        />
+      </LiveAnnouncerProvider>,
+    );
+
+    // Move script 2 up with Enter -> moves to position 1, focuses Move script 1 down (never body).
+    const move2Up = screen.getByRole('button', { name: 'Move script 2 up' });
+    move2Up.focus();
+    await user.keyboard('{Enter}');
+    expect(document.activeElement).not.toBe(document.body);
+    expect(screen.getByRole('button', { name: 'Move script 1 down' })).toHaveFocus();
+    expect(screen.getByTestId('live-announcer')).toHaveTextContent(
+      'Moved Grant Roles to position 1 of 2',
+    );
+
+    // Move script 1 down with Space -> moves to position 2, focuses Move script 2 up.
+    await user.keyboard(' ');
+    expect(document.activeElement).not.toBe(document.body);
+    expect(screen.getByRole('button', { name: 'Move script 2 up' })).toHaveFocus();
+    expect(screen.getByTestId('live-announcer')).toHaveTextContent(
+      'Moved Grant Roles to position 2 of 2',
+    );
+  });
+
+  it('keeps focus on the same-direction move button when moving a script to the middle of a 3-script list', async () => {
+    const user = userEvent.setup();
+    render(
+      <LiveAnnouncerProvider>
+        <StatefulEditor
+          initialScripts={[
+            makeDraft({ clientKey: 's1', name: 'First Script', sql: 'SELECT 1;' }),
+            makeDraft({ clientKey: 's2', name: 'Second Script', sql: 'SELECT 2;' }),
+            makeDraft({ clientKey: 's3', name: 'Third Script', sql: 'SELECT 3;' }),
+          ]}
+        />
+      </LiveAnnouncerProvider>,
+    );
+
+    const move3Up = screen.getByRole('button', { name: 'Move script 3 up' });
+    move3Up.focus();
+    await user.keyboard('{Enter}');
+    expect(screen.getByRole('button', { name: 'Move script 2 up' })).toHaveFocus();
+    expect(screen.getByTestId('live-announcer')).toHaveTextContent(
+      'Moved Third Script to position 2 of 3',
+    );
+  });
+
+  it('binds aria-controls on PostJobScriptCard disclosure buttons to the expanded panel id', async () => {
+    const user = userEvent.setup();
+    render(
+      <StatefulEditor
+        initialScripts={[
+          makeDraft({ clientKey: 's1', name: 'First Script', sql: 'SELECT 1;' }),
+          makeDraft({ clientKey: 's2', name: 'Second Script', sql: 'SELECT 2;' }),
+        ]}
+      />,
+    );
+
+    const firstToggle = screen.getByRole('button', { name: /1\s*first script/i });
+    const secondToggle = screen.getByRole('button', { name: /2\s*second script/i });
+
+    expect(firstToggle).toHaveAttribute('aria-expanded', 'true');
+    const firstPanelId = firstToggle.getAttribute('aria-controls');
+    expect(firstPanelId).toBe('test-editor-post-job-panel-0');
+    expect(document.getElementById(firstPanelId!)).toBeInTheDocument();
+
+    expect(secondToggle).toHaveAttribute('aria-expanded', 'false');
+    expect(secondToggle).not.toHaveAttribute('aria-controls');
+
+    // Expanding second script exposes aria-controls matching its panel id.
+    await user.click(secondToggle);
+    expect(secondToggle).toHaveAttribute('aria-expanded', 'true');
+    const secondPanelId = secondToggle.getAttribute('aria-controls');
+    expect(secondPanelId).toBe('test-editor-post-job-panel-1');
+    expect(document.getElementById(secondPanelId!)).toBeInTheDocument();
   });
 });

@@ -6,6 +6,7 @@ import {
   restoreFocusOrFallback,
   useDismissFocusRestore,
   useListRemovalFocus,
+  useListReorderFocus,
 } from './useDismissFocusRestore';
 
 function VisibilityHarness({
@@ -698,5 +699,176 @@ describe('useListRemovalFocus', () => {
     deleteFirst.focus();
     await user.keyboard('{Enter}');
     expect(screen.getByRole('button', { name: 'Add rule' })).toHaveFocus();
+  });
+});
+
+function ListReorderHarness({
+  initialItems,
+  keyMode = 'stable',
+  disableTargetMoveButtons = false,
+  disableItemFallback = false,
+  fallbackToMainContent = true,
+}: {
+  initialItems: readonly ListHarnessItem[];
+  keyMode?: 'stable' | 'index';
+  disableTargetMoveButtons?: boolean;
+  disableItemFallback?: boolean;
+  fallbackToMainContent?: boolean;
+}) {
+  const [items, setItems] = useState<readonly ListHarnessItem[]>(initialItems);
+  const addRef = useRef<HTMLButtonElement | null>(null);
+  const { queueReorderFocus, getButtonRef, getItemFallbackRef } = useListReorderFocus({
+    fallbackRef: disableItemFallback ? undefined : addRef,
+    fallbackToMainContent,
+  });
+
+  function move(index: number, delta: -1 | 1) {
+    const target = index + delta;
+    if (target < 0 || target >= items.length) return;
+    queueReorderFocus(target, delta === -1 ? 'up' : 'down');
+    setItems((prev) => {
+      const copy = [...prev];
+      const [item] = copy.splice(index, 1);
+      if (!item) return prev;
+      copy.splice(target, 0, item);
+      return copy;
+    });
+  }
+
+  return (
+    <main id="main-content" tabIndex={-1}>
+      <button ref={addRef} type="button" disabled={disableItemFallback}>
+        Add item
+      </button>
+      <ol>
+        {items.map((item, idx) => (
+          <li key={keyMode === 'stable' ? item.id : `slot-${idx}`}>
+            <button
+              ref={getButtonRef(idx, 'up')}
+              type="button"
+              disabled={idx === 0 || (disableTargetMoveButtons && idx === 0)}
+              onClick={() => move(idx, -1)}
+            >
+              Move {idx + 1} up
+            </button>
+            <button
+              ref={getButtonRef(idx, 'down')}
+              type="button"
+              disabled={idx === items.length - 1 || (disableTargetMoveButtons && idx === 0)}
+              onClick={() => move(idx, 1)}
+            >
+              Move {idx + 1} down
+            </button>
+            <button ref={getItemFallbackRef(idx)} type="button" disabled={disableItemFallback}>
+              Remove {idx + 1}
+            </button>
+          </li>
+        ))}
+      </ol>
+    </main>
+  );
+}
+
+describe('useListReorderFocus', () => {
+  it('moves focus to the opposite move button at top and bottom boundaries in a stable-keyed list', async () => {
+    const user = userEvent.setup();
+    render(
+      <ListReorderHarness
+        initialItems={[
+          { id: 'a', label: 'Alpha' },
+          { id: 'b', label: 'Beta' },
+        ]}
+      />,
+    );
+
+    const move2Up = screen.getByRole('button', { name: 'Move 2 up' });
+    move2Up.focus();
+    await user.keyboard('{Enter}');
+    expect(screen.getByRole('button', { name: 'Move 1 down' })).toHaveFocus();
+
+    await user.keyboard(' ');
+    expect(screen.getByRole('button', { name: 'Move 2 up' })).toHaveFocus();
+  });
+
+  it('keeps focus on the same-direction move button during mid-list moves in stable and index-keyed lists', async () => {
+    const user = userEvent.setup();
+
+    for (const keyMode of ['stable', 'index'] as const) {
+      const rendered = render(
+        <ListReorderHarness
+          keyMode={keyMode}
+          initialItems={[
+            { id: 'a', label: 'Alpha' },
+            { id: 'b', label: 'Beta' },
+            { id: 'c', label: 'Gamma' },
+          ]}
+        />,
+      );
+
+      // Move item 3 up to middle (index 1): same-direction up button stays focused.
+      const move3Up = screen.getByRole('button', { name: 'Move 3 up' });
+      move3Up.focus();
+      await user.keyboard('{Enter}');
+      expect(screen.getByRole('button', { name: 'Move 2 up' })).toHaveFocus();
+
+      // Move item 2 up to top (index 0): up button disables, so focus moves to Move 1 down.
+      await user.keyboard('{Enter}');
+      expect(screen.getByRole('button', { name: 'Move 1 down' })).toHaveFocus();
+
+      // Move item 1 down to middle (index 1): same-direction down button stays focused.
+      await user.keyboard(' ');
+      expect(screen.getByRole('button', { name: 'Move 2 down' })).toHaveFocus();
+
+      rendered.unmount();
+    }
+  });
+
+  it('falls back to the item fallback control and then #main-content when target move buttons are disabled', async () => {
+    const user = userEvent.setup();
+
+    const withItemFallback = render(
+      <ListReorderHarness
+        initialItems={[
+          { id: 'a', label: 'Alpha' },
+          { id: 'b', label: 'Beta' },
+        ]}
+        disableTargetMoveButtons
+      />,
+    );
+    const move2Up = screen.getByRole('button', { name: 'Move 2 up' });
+    move2Up.focus();
+    await user.keyboard('{Enter}');
+    expect(screen.getByRole('button', { name: 'Remove 1' })).toHaveFocus();
+    withItemFallback.unmount();
+
+    const withMainFallback = render(
+      <ListReorderHarness
+        initialItems={[
+          { id: 'a', label: 'Alpha' },
+          { id: 'b', label: 'Beta' },
+        ]}
+        disableTargetMoveButtons
+        disableItemFallback
+      />,
+    );
+    screen.getByRole('button', { name: 'Move 2 up' }).focus();
+    await user.keyboard('{Enter}');
+    expect(document.getElementById('main-content')).toHaveFocus();
+    withMainFallback.unmount();
+
+    render(
+      <ListReorderHarness
+        initialItems={[
+          { id: 'a', label: 'Alpha' },
+          { id: 'b', label: 'Beta' },
+        ]}
+        disableTargetMoveButtons
+        disableItemFallback
+        fallbackToMainContent={false}
+      />,
+    );
+    screen.getByRole('button', { name: 'Move 2 up' }).focus();
+    await user.keyboard('{Enter}');
+    expect(document.getElementById('main-content')).not.toHaveFocus();
   });
 });

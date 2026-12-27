@@ -5851,4 +5851,100 @@ describe('TransformPresetDrawer', () => {
     expect(dialog.contains(document.activeElement)).toBe(true);
     expect(document.getElementById('main-content')).not.toHaveFocus();
   });
+
+  it('moves keyboard focus with the reordered path rule and announces position changes across boundary and mid-list moves', async () => {
+    const user = userEvent.setup();
+    renderStatefulDrawer({
+      initialColumnRule: {
+        column: 'clinical_payload',
+        action: 'json_mask',
+        classification: 'phi.direct',
+        transform_params: {
+          path_rules: [
+            {
+              path: '$.patient.ssn',
+              action: 'redact',
+              transform_params: { mask_char: '*', keep_last: 4 },
+            },
+            {
+              path: '$.patient.dob',
+              action: 'redact',
+              transform_params: { mask_char: '*', keep_last: 4 },
+            },
+            {
+              path: '$.patient.name',
+              action: 'redact',
+              transform_params: { mask_char: '*', keep_last: 2 },
+            },
+          ],
+          on_parse_error: 'null',
+        },
+      },
+    });
+
+    const drawer = screen.getByTestId('transform-preset-drawer');
+
+    // Mid-list move: Move path rule 3 up -> moves $.patient.name to index 1, keeps focus on Move path rule 2 up.
+    const moveRule3Up = within(drawer).getByRole('button', { name: 'Move path rule 3 up' });
+    moveRule3Up.focus();
+    await user.keyboard('{Enter}');
+    expect(within(drawer).getByRole('button', { name: 'Move path rule 2 up' })).toHaveFocus();
+    expect(screen.getByTestId('live-announcer')).toHaveTextContent(
+      'Moved path rule $.patient.name to position 2 of 3',
+    );
+
+    // Top boundary move: Move path rule 2 up -> moves $.patient.name to index 0, focuses Move path rule 1 down (not displaced index 1).
+    await user.keyboard(' ');
+    expect(within(drawer).getByRole('button', { name: 'Move path rule 1 down' })).toHaveFocus();
+    expect(screen.getByTestId('live-announcer')).toHaveTextContent(
+      'Moved path rule $.patient.name to position 1 of 3',
+    );
+  });
+
+  it('moves keyboard focus with the reordered regex rule and announces position changes across boundary and mid-list moves', async () => {
+    const user = userEvent.setup();
+    renderStatefulDrawer({
+      initialColumnRule: {
+        column: 'clinical_notes',
+        action: 'regex_mask',
+        classification: 'phi.direct',
+        transform_params: {
+          regex_rules: [
+            {
+              pattern: '(\\d{3}-\\d{2}-\\d{4})',
+              groups: [{ action: 'redact', transform_params: { mask_char: '*', keep_last: 4 } }],
+            },
+            {
+              pattern: '(MRN-[0-9]+)',
+              groups: [{ action: 'redact', transform_params: { mask_char: '*', keep_last: 2 } }],
+            },
+            {
+              pattern: '([A-Z]{2}[0-9]{4})',
+              groups: [{ action: 'redact', transform_params: { mask_char: '*', keep_last: 2 } }],
+            },
+          ],
+          replace_all: true,
+          on_no_match: 'null',
+        },
+      },
+    });
+
+    const drawer = screen.getByTestId('transform-preset-drawer');
+
+    // Mid-list move: Move regex rule 3 up -> moves to index 1, keeps focus on Move regex rule 2 up.
+    const moveRegex3Up = within(drawer).getByRole('button', { name: 'Move regex rule 3 up' });
+    moveRegex3Up.focus();
+    await user.keyboard('{Enter}');
+    expect(within(drawer).getByRole('button', { name: 'Move regex rule 2 up' })).toHaveFocus();
+    expect(screen.getByTestId('live-announcer')).toHaveTextContent(
+      'Moved regex rule ([A-Z]{2}[0-9]{4}) to position 2 of 3',
+    );
+
+    // Top boundary move: Move regex rule 2 up -> moves to index 0, focuses Move regex rule 1 down.
+    await user.keyboard(' ');
+    expect(within(drawer).getByRole('button', { name: 'Move regex rule 1 down' })).toHaveFocus();
+    expect(screen.getByTestId('live-announcer')).toHaveTextContent(
+      'Moved regex rule ([A-Z]{2}[0-9]{4}) to position 1 of 3',
+    );
+  });
 });
