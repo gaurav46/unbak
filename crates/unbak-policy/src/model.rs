@@ -1,4 +1,4 @@
-//! Canonical governance policy model with JSON and YAML import/export.
+//! Canonical governance policy model with serde serialization.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -974,7 +974,7 @@ pub struct TablePolicy {
     pub extra_entity_keys: BTreeMap<EntityType, String>,
 }
 
-/// Versioned governance policy specification supporting JSON and YAML export/import.
+/// Versioned governance policy specification.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PolicySpec {
     /// Stable policy identifier.
@@ -990,52 +990,6 @@ pub struct PolicySpec {
     /// Optional policy-level FK-graph percentage subsetting configuration.
     #[serde(default)]
     pub subsetting: Option<SubsettingConfig>,
-}
-
-impl PolicySpec {
-    /// Serialize this policy to canonical pretty-printed JSON.
-    ///
-    /// # Errors
-    /// Returns [`PolicyError::Serialization`] on JSON encoding failure.
-    pub fn to_json(&self) -> Result<String> {
-        serde_json::to_string_pretty(self).map_err(|err| PolicyError::Serialization {
-            format: "json",
-            reason: err.to_string(),
-        })
-    }
-
-    /// Parse a [`PolicySpec`] from JSON.
-    ///
-    /// # Errors
-    /// Returns [`PolicyError::Serialization`] on invalid JSON or schema mismatch.
-    pub fn from_json(json: &str) -> Result<Self> {
-        serde_json::from_str(json).map_err(|err| PolicyError::Serialization {
-            format: "json",
-            reason: err.to_string(),
-        })
-    }
-
-    /// Serialize this policy to YAML.
-    ///
-    /// # Errors
-    /// Returns [`PolicyError::Serialization`] on YAML encoding failure.
-    pub fn to_yaml(&self) -> Result<String> {
-        yaml_serde::to_string(self).map_err(|err| PolicyError::Serialization {
-            format: "yaml",
-            reason: err.to_string(),
-        })
-    }
-
-    /// Parse a [`PolicySpec`] from YAML.
-    ///
-    /// # Errors
-    /// Returns [`PolicyError::Serialization`] on invalid YAML or schema mismatch.
-    pub fn from_yaml(yaml: &str) -> Result<Self> {
-        yaml_serde::from_str(yaml).map_err(|err| PolicyError::Serialization {
-            format: "yaml",
-            reason: err.to_string(),
-        })
-    }
 }
 
 /// Serde adapter for [`unbak_core::TableId`] (`"schema.table"` or `{ schema, name }`).
