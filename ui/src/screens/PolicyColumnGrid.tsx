@@ -37,7 +37,7 @@ import { ActionButton, Checkbox, Select, TextArea, TextInput } from '../componen
 import { LiveStatusRegion, LoadingStatus } from '../components/LiveStatusRegion';
 import type { PickerQueryStatus } from '../components/PickerQueryState';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
-import { SchemaDriftInlineBadge } from '../components/SchemaChangesPanel';
+import { SchemaDriftInlineBadge } from '../components/SchemaDriftInlineBadge';
 import { ScrollableRegion } from '../components/ScrollableRegion';
 import { SimilarColumnsPopover } from '../components/SimilarColumnsPopover';
 import { ClassificationBadge } from '../components/StatusBadge';
@@ -310,7 +310,7 @@ interface PolicyColumnGridProps {
   onSetColumn: (tableKey: string, columnName: string, next: PolicyColumnRule | null) => void;
   onPatchColumn: (tableKey: string, columnName: string, patch: Partial<PolicyColumnRule>) => void;
   onConfigureColumn?: (tableKey: string, columnName: string, trigger: HTMLButtonElement) => void;
-  onPreviewColumn?: (tableKey: string, columnName: string) => void;
+  onPreviewColumn?: (tableKey: string, columnName: string, trigger: HTMLButtonElement) => void;
   onFilterSimilarColumns?: (similarity: RowSimilarityInfo) => void;
   onOverrideFkInheritance?: (
     tableKey: string,
@@ -1450,7 +1450,7 @@ export function PolicyColumnGrid({
                                 ? `Previewing ${ariaLabelName}`
                                 : `Preview ${ariaLabelName}`
                             }
-                            onClick={() => onPreviewColumn?.(tKey, name)}
+                            onClick={(e) => onPreviewColumn?.(tKey, name, e.currentTarget)}
                             className={`inline-flex items-center justify-center rounded-md p-1.5 transition-colors ${
                               isPreviewing
                                 ? 'bg-indigo-100 text-indigo-800 ring-1 ring-indigo-300'

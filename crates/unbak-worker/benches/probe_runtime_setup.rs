@@ -10,6 +10,7 @@
 use std::hint::black_box;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use axum::Router;
@@ -87,6 +88,49 @@ async fn baseline_clickhouse_probe(addr: SocketAddr, url: &str) {
         .expect("stage2 clickhouse request");
     assert!(resp2.status().is_success());
     let _ = black_box(resp2.text().await.expect("stage2 body"));
+}
+
+async fn tunneled_clickhouse_reused_probe(addr: SocketAddr, url: &str) {
+    let client_stage1 = baseline_build_http_client(addr);
+    let resp1 = client_stage1
+        .post(url)
+        .body("SELECT 1 FORMAT TabSeparated")
+        .send()
+        .await
+        .expect("stage1 clickhouse request");
+    assert!(resp1.status().is_success());
+    let _ = black_box(resp1.text().await.expect("stage1 body"));
+
+    let resp2 = client_stage1
+        .post(url)
+        .body("SELECT name FROM system.databases WHERE name = 'default' FORMAT TabSeparated")
+        .send()
+        .await
+        .expect("stage2 clickhouse request");
+    assert!(resp2.status().is_success());
+    let _ = black_box(resp2.text().await.expect("stage2 body"));
+}
+
+async fn spawn_counting_tcp_forwarder(
+    upstream: SocketAddr,
+) -> (SocketAddr, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind counting forwarder");
+    let addr = listener.local_addr().expect("forwarder local addr");
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&accepted);
+    let handle = tokio::spawn(async move {
+        while let Ok((mut inbound, _)) = listener.accept().await {
+            counter.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                if let Ok(mut outbound) = TcpStream::connect(upstream).await {
+                    let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                }
+            });
+        }
+    });
+    (addr, accepted, handle)
 }
 
 fn make_postgres_tls_lease(port: u16) -> LeasedProbeJob {
@@ -257,13 +301,37 @@ async fn main() {
     }
     let http_cached_elapsed = http_cached_start.elapsed();
 
+    // 5. Tunneled ClickHouse two-stage probe: rebuilding client per stage vs. reusing Stage 1 session.
+    let (fwd_addr, fwd_conns, fwd_handle) = spawn_counting_tcp_forwarder(ch_addr).await;
+    let fwd_url = format!("http://{fwd_addr}");
+    baseline_clickhouse_probe(fwd_addr, &fwd_url).await;
+    fwd_conns.store(0, Ordering::SeqCst);
+    let tunnel_baseline_start = Instant::now();
+    for _ in 0..ITERATIONS {
+        baseline_clickhouse_probe(fwd_addr, &fwd_url).await;
+    }
+    let tunnel_baseline_elapsed = tunnel_baseline_start.elapsed();
+    let tunnel_baseline_conns = fwd_conns.load(Ordering::SeqCst);
+
+    tunneled_clickhouse_reused_probe(fwd_addr, &fwd_url).await;
+    fwd_conns.store(0, Ordering::SeqCst);
+    let tunnel_reused_start = Instant::now();
+    for _ in 0..ITERATIONS {
+        tunneled_clickhouse_reused_probe(fwd_addr, &fwd_url).await;
+    }
+    let tunnel_reused_elapsed = tunnel_reused_start.elapsed();
+    let tunnel_reused_conns = fwd_conns.load(Ordering::SeqCst);
+
     pg_handle.abort();
     ch_handle.abort();
+    fwd_handle.abort();
 
     let tls_base_us = tls_baseline_elapsed.as_secs_f64() * 1e6 / ITERATIONS as f64;
     let tls_cached_us = tls_cached_elapsed.as_secs_f64() * 1e6 / ITERATIONS as f64;
     let http_base_us = http_baseline_elapsed.as_secs_f64() * 1e6 / ITERATIONS as f64;
     let http_cached_us = http_cached_elapsed.as_secs_f64() * 1e6 / ITERATIONS as f64;
+    let tunnel_base_us = tunnel_baseline_elapsed.as_secs_f64() * 1e6 / ITERATIONS as f64;
+    let tunnel_reused_us = tunnel_reused_elapsed.as_secs_f64() * 1e6 / ITERATIONS as f64;
 
     println!("=== WorkerProbeRuntime TLS & HTTP Setup Benchmark ({ITERATIONS} iterations) ===");
     println!(
@@ -285,5 +353,15 @@ async fn main() {
         http_cached_us,
         http_cached_elapsed,
         http_base_us / http_cached_us
+    );
+    println!(
+        "Tunneled CH baseline (2 clients, {tunnel_baseline_conns} fwd conns): {:>8.1} us/iter ({:?} total)",
+        tunnel_base_us, tunnel_baseline_elapsed
+    );
+    println!(
+        "Tunneled CH reused   (1 client,  {tunnel_reused_conns} fwd conns): {:>8.1} us/iter ({:?} total) [{:.2}x speedup]",
+        tunnel_reused_us,
+        tunnel_reused_elapsed,
+        tunnel_base_us / tunnel_reused_us
     );
 }
