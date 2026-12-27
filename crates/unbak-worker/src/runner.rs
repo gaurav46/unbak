@@ -855,70 +855,101 @@ fn next_backoff(current: Duration) -> Duration {
     current.saturating_mul(2).min(MAX_BACKOFF)
 }
 
-async fn wait_for_next_poll(
-    idle_polls: &mut usize,
+struct PollLoopState<'a> {
+    worker_id: &'a str,
+    poll_interval: Duration,
+    idle_polls: usize,
     max_idle_polls: Option<usize>,
-    delay: Duration,
-    cancel: &tokio_util::sync::CancellationToken,
-) -> bool {
-    *idle_polls = idle_polls.saturating_add(1);
-    if let Some(limit) = max_idle_polls
-        && *idle_polls >= limit
-    {
-        return false;
-    }
-    tokio::select! {
-        () = cancel.cancelled() => false,
-        () = tokio::time::sleep(delay) => true,
-    }
+    backoff: Duration,
+    cancel: &'a tokio_util::sync::CancellationToken,
 }
 
-async fn wait_for_backoff_poll(
-    idle_polls: &mut usize,
-    max_idle_polls: Option<usize>,
-    backoff: &mut Duration,
-    cancel: &tokio_util::sync::CancellationToken,
-) -> bool {
-    let delay = *backoff;
-    let should_continue = wait_for_next_poll(idle_polls, max_idle_polls, delay, cancel).await;
-    if should_continue {
-        *backoff = next_backoff(delay);
+impl<'a> PollLoopState<'a> {
+    fn new(
+        worker_id: &'a str,
+        poll_interval: Duration,
+        max_idle_polls: Option<usize>,
+        cancel: &'a tokio_util::sync::CancellationToken,
+    ) -> Self {
+        Self {
+            worker_id,
+            poll_interval,
+            idle_polls: 0,
+            max_idle_polls,
+            backoff: poll_interval,
+            cancel,
+        }
     }
-    should_continue
-}
 
-#[expect(clippy::too_many_arguments)]
-async fn handle_poll_error(
-    worker_id: &str,
-    fallback_operation: &'static str,
-    phase_label: &str,
-    err: WorkerError,
-    idle_polls: &mut usize,
-    max_idle_polls: Option<usize>,
-    backoff: &mut Duration,
-    cancel: &tokio_util::sync::CancellationToken,
-) -> Result<bool> {
-    if err.is_fatal_auth() {
-        tracing::error!(
-            worker_id = %worker_id,
+    fn reset_idle(&mut self) {
+        self.idle_polls = 0;
+        self.backoff = self.poll_interval;
+    }
+
+    async fn wait(&mut self, delay: Duration) -> bool {
+        self.idle_polls = self.idle_polls.saturating_add(1);
+        if let Some(limit) = self.max_idle_polls
+            && self.idle_polls >= limit
+        {
+            return false;
+        }
+        tokio::select! {
+            () = self.cancel.cancelled() => false,
+            () = tokio::time::sleep(delay) => true,
+        }
+    }
+
+    async fn wait_idle(&mut self) -> bool {
+        self.wait(self.poll_interval).await
+    }
+
+    async fn wait_backoff(&mut self) -> bool {
+        let delay = self.backoff;
+        let should_continue = self.wait(delay).await;
+        if should_continue {
+            self.backoff = next_backoff(delay);
+        }
+        should_continue
+    }
+
+    async fn handle_error(
+        &mut self,
+        fallback_operation: &'static str,
+        phase_label: &str,
+        err: WorkerError,
+    ) -> Result<bool> {
+        if err.is_fatal_auth() {
+            tracing::error!(
+                worker_id = %self.worker_id,
+                operation = err.operation_context().unwrap_or(fallback_operation),
+                status = err.http_status(),
+                error_kind = err.kind_label(),
+                error = %err,
+                "fatal control-plane auth error during {phase_label}; exiting"
+            );
+            return Err(err);
+        }
+        tracing::warn!(
+            worker_id = %self.worker_id,
             operation = err.operation_context().unwrap_or(fallback_operation),
             status = err.http_status(),
+            detail = err.detail_label(),
             error_kind = err.kind_label(),
             error = %err,
-            "fatal control-plane auth error during {phase_label}; exiting"
+            "transient {phase_label} error; backing off"
         );
-        return Err(err);
+        Ok(self.wait_backoff().await)
     }
-    tracing::warn!(
-        worker_id = %worker_id,
-        operation = err.operation_context().unwrap_or(fallback_operation),
-        status = err.http_status(),
-        detail = err.detail_label(),
-        error_kind = err.kind_label(),
-        error = %err,
-        "transient {phase_label} error; backing off"
-    );
-    Ok(wait_for_backoff_poll(idle_polls, max_idle_polls, backoff, cancel).await)
+}
+
+enum PollStepOutcome {
+    Worked(bool),
+    Idle,
+    Error {
+        fallback_operation: &'static str,
+        phase_label: &'static str,
+        err: WorkerError,
+    },
 }
 
 /// Bounded, value-free, fail-open structured log shipper for a single leased partition execution.
@@ -1502,6 +1533,176 @@ impl WorkerRunner {
         .await
     }
 
+    fn discovery_options(&self) -> DiscoveryOptions<'_> {
+        DiscoveryOptions {
+            allowed_backup_dir: self.config.allowed_backup_dir.as_deref(),
+            table_concurrency: self.config.discovery_table_concurrency,
+        }
+    }
+
+    async fn poll_once<C, F, Fut>(
+        &self,
+        client: &C,
+        run_id: Option<uuid::Uuid>,
+        budget: &Arc<ByteBudget>,
+        probe_runtime: &WorkerProbeRuntime,
+        state: &mut PollLoopState<'_>,
+        executor: &mut F,
+    ) -> Result<PollStepOutcome>
+    where
+        C: PartitionLeaseClient + DiscoveryLeaseClient + ProbeLeaseClient,
+        F: FnMut(
+            unbak_server::models::RunPartition,
+            tokio_util::sync::CancellationToken,
+            Arc<CheckpointTracker>,
+        ) -> Fut,
+        Fut: std::future::Future<Output = Result<(PartitionWriteManifest, Vec<ReportedLineageEdge>)>>,
+    {
+        match client
+            .lease_work(&self.config.worker_id, run_id, self.config.lease_ttl_secs)
+            .await
+        {
+            Ok(Some(LeasedWork::Probe { lease })) => {
+                state.reset_idle();
+                return Ok(
+                    match execute_leased_probe(
+                        client,
+                        &self.config.worker_id,
+                        *lease,
+                        probe_runtime,
+                        state.cancel,
+                    )
+                    .await
+                    {
+                        Ok(()) => PollStepOutcome::Worked(true),
+                        Err(err) => PollStepOutcome::Error {
+                            fallback_operation: "lease_work",
+                            phase_label: "probe execution",
+                            err,
+                        },
+                    },
+                );
+            }
+            Ok(Some(LeasedWork::Discovery { lease })) => {
+                state.reset_idle();
+                return Ok(
+                    match execute_leased_discovery(
+                        client,
+                        &self.config.worker_id,
+                        self.config.lease_ttl_secs,
+                        *lease,
+                        Arc::clone(budget),
+                        state.cancel.child_token(),
+                        self.discovery_options(),
+                    )
+                    .await
+                    {
+                        Ok(()) => PollStepOutcome::Worked(true),
+                        Err(err) => PollStepOutcome::Error {
+                            fallback_operation: "lease_work",
+                            phase_label: "discovery execution",
+                            err,
+                        },
+                    },
+                );
+            }
+            Ok(Some(LeasedWork::Partition { partition })) => {
+                state.reset_idle();
+                let worked = self
+                    .execute_leased_partition_with_checkpoints(
+                        client,
+                        *partition,
+                        state.cancel,
+                        executor,
+                    )
+                    .await?;
+                return Ok(PollStepOutcome::Worked(worked));
+            }
+            Ok(Some(LeasedWork::None)) => return Ok(PollStepOutcome::Idle),
+            Ok(None) => {
+                // Unified endpoint unsupported (HTTP 404/405 during rolling upgrade or legacy
+                // mock client); fall through to the legacy three-endpoint polling path.
+            }
+            Err(err) => {
+                return Ok(PollStepOutcome::Error {
+                    fallback_operation: "lease_work",
+                    phase_label: "unified work lease",
+                    err,
+                });
+            }
+        }
+
+        match poll_probe_once(
+            client,
+            &self.config.worker_id,
+            self.config.lease_ttl_secs,
+            probe_runtime,
+            state.cancel,
+        )
+        .await
+        {
+            Ok(true) => {
+                state.reset_idle();
+                return Ok(PollStepOutcome::Worked(true));
+            }
+            Ok(false) => {}
+            Err(err) => {
+                return Ok(PollStepOutcome::Error {
+                    fallback_operation: "lease_next_probe",
+                    phase_label: "probe poll",
+                    err,
+                });
+            }
+        }
+
+        match poll_discovery_once_with_options(
+            client,
+            &self.config.worker_id,
+            self.config.lease_ttl_secs,
+            Arc::clone(budget),
+            state.cancel.child_token(),
+            self.discovery_options(),
+        )
+        .await
+        {
+            Ok(true) => {
+                state.reset_idle();
+                return Ok(PollStepOutcome::Worked(true));
+            }
+            Ok(false) => {}
+            Err(err) => {
+                return Ok(PollStepOutcome::Error {
+                    fallback_operation: "lease_next_discovery",
+                    phase_label: "discovery poll",
+                    err,
+                });
+            }
+        }
+
+        let part = match client
+            .lease_next(&self.config.worker_id, run_id, self.config.lease_ttl_secs)
+            .await
+        {
+            Ok(Some(part)) => {
+                state.reset_idle();
+                part
+            }
+            Ok(None) => return Ok(PollStepOutcome::Idle),
+            Err(err) => {
+                return Ok(PollStepOutcome::Error {
+                    fallback_operation: "lease_next",
+                    phase_label: "partition lease",
+                    err,
+                });
+            }
+        };
+
+        let worked = self
+            .execute_leased_partition_with_checkpoints(client, part, state.cancel, executor)
+            .await?;
+        Ok(PollStepOutcome::Worked(worked))
+    }
+
     /// Checkpoint-aware variant of [`Self::run_lease_loop_with_discovery`] that supplies each
     /// leased partition's [`CheckpointTracker`] to `executor` so sink flush boundaries are
     /// automatically published on every lease heartbeat.
@@ -1531,253 +1732,46 @@ impl WorkerRunner {
             self.config.max_concurrent_probes,
         );
         let mut completed = 0usize;
-        let mut idle_polls = 0usize;
-        let mut backoff = self.config.poll_interval;
+        let mut state = PollLoopState::new(
+            &self.config.worker_id,
+            self.config.poll_interval,
+            max_idle_polls,
+            cancel,
+        );
 
         while !cancel.is_cancelled() {
-            match client
-                .lease_work(&self.config.worker_id, run_id, self.config.lease_ttl_secs)
-                .await
-            {
-                Ok(Some(LeasedWork::Probe { lease })) => {
-                    idle_polls = 0;
-                    backoff = self.config.poll_interval;
-                    if let Err(err) = execute_leased_probe(
-                        client,
-                        &self.config.worker_id,
-                        *lease,
-                        &probe_runtime,
-                        cancel,
-                    )
-                    .await
-                    {
-                        if !handle_poll_error(
-                            &self.config.worker_id,
-                            "lease_work",
-                            "probe execution",
-                            err,
-                            &mut idle_polls,
-                            max_idle_polls,
-                            &mut backoff,
-                            cancel,
-                        )
-                        .await?
-                        {
-                            break;
-                        }
-                        continue;
-                    }
-                    completed = completed.saturating_add(1);
-                    continue;
-                }
-                Ok(Some(LeasedWork::Discovery { lease })) => {
-                    idle_polls = 0;
-                    backoff = self.config.poll_interval;
-                    if let Err(err) = execute_leased_discovery(
-                        client,
-                        &self.config.worker_id,
-                        self.config.lease_ttl_secs,
-                        *lease,
-                        Arc::clone(&budget),
-                        cancel.child_token(),
-                        DiscoveryOptions {
-                            allowed_backup_dir: self.config.allowed_backup_dir.as_deref(),
-                            table_concurrency: self.config.discovery_table_concurrency,
-                        },
-                    )
-                    .await
-                    {
-                        if !handle_poll_error(
-                            &self.config.worker_id,
-                            "lease_work",
-                            "discovery execution",
-                            err,
-                            &mut idle_polls,
-                            max_idle_polls,
-                            &mut backoff,
-                            cancel,
-                        )
-                        .await?
-                        {
-                            break;
-                        }
-                        continue;
-                    }
-                    completed = completed.saturating_add(1);
-                    continue;
-                }
-                Ok(Some(LeasedWork::Partition { partition })) => {
-                    idle_polls = 0;
-                    backoff = self.config.poll_interval;
-                    if self
-                        .execute_leased_partition_with_checkpoints(
-                            client,
-                            *partition,
-                            cancel,
-                            &mut executor,
-                        )
-                        .await?
-                    {
-                        completed = completed.saturating_add(1);
-                    }
-                    continue;
-                }
-                Ok(Some(LeasedWork::None)) => {
-                    if !wait_for_next_poll(
-                        &mut idle_polls,
-                        max_idle_polls,
-                        self.config.poll_interval,
-                        cancel,
-                    )
-                    .await
-                    {
-                        break;
-                    }
-                    continue;
-                }
-                Ok(None) => {
-                    // Unified endpoint unsupported (HTTP 404/405 during rolling upgrade or legacy
-                    // mock client); fall through to the legacy three-endpoint polling path.
-                }
-                Err(err) => {
-                    if !handle_poll_error(
-                        &self.config.worker_id,
-                        "lease_work",
-                        "unified work lease",
-                        err,
-                        &mut idle_polls,
-                        max_idle_polls,
-                        &mut backoff,
-                        cancel,
-                    )
-                    .await?
-                    {
-                        break;
-                    }
-                    continue;
-                }
-            }
-
-            match poll_probe_once(
-                client,
-                &self.config.worker_id,
-                self.config.lease_ttl_secs,
-                &probe_runtime,
-                cancel,
-            )
-            .await
-            {
-                Ok(true) => {
-                    idle_polls = 0;
-                    backoff = self.config.poll_interval;
-                    completed = completed.saturating_add(1);
-                    continue;
-                }
-                Ok(false) => {}
-                Err(err) => {
-                    if !handle_poll_error(
-                        &self.config.worker_id,
-                        "lease_next_probe",
-                        "probe poll",
-                        err,
-                        &mut idle_polls,
-                        max_idle_polls,
-                        &mut backoff,
-                        cancel,
-                    )
-                    .await?
-                    {
-                        break;
-                    }
-                    continue;
-                }
-            }
-
-            match poll_discovery_once_with_options(
-                client,
-                &self.config.worker_id,
-                self.config.lease_ttl_secs,
-                Arc::clone(&budget),
-                cancel.child_token(),
-                DiscoveryOptions {
-                    allowed_backup_dir: self.config.allowed_backup_dir.as_deref(),
-                    table_concurrency: self.config.discovery_table_concurrency,
-                },
-            )
-            .await
-            {
-                Ok(true) => {
-                    idle_polls = 0;
-                    backoff = self.config.poll_interval;
-                    completed = completed.saturating_add(1);
-                    continue;
-                }
-                Ok(false) => {}
-                Err(err) => {
-                    if !handle_poll_error(
-                        &self.config.worker_id,
-                        "lease_next_discovery",
-                        "discovery poll",
-                        err,
-                        &mut idle_polls,
-                        max_idle_polls,
-                        &mut backoff,
-                        cancel,
-                    )
-                    .await?
-                    {
-                        break;
-                    }
-                    continue;
-                }
-            }
-
-            let part = match client
-                .lease_next(&self.config.worker_id, run_id, self.config.lease_ttl_secs)
-                .await
-            {
-                Ok(Some(part)) => {
-                    idle_polls = 0;
-                    backoff = self.config.poll_interval;
-                    part
-                }
-                Ok(None) => {
-                    if !wait_for_next_poll(
-                        &mut idle_polls,
-                        max_idle_polls,
-                        self.config.poll_interval,
-                        cancel,
-                    )
-                    .await
-                    {
-                        break;
-                    }
-                    continue;
-                }
-                Err(err) => {
-                    if !handle_poll_error(
-                        &self.config.worker_id,
-                        "lease_next",
-                        "partition lease",
-                        err,
-                        &mut idle_polls,
-                        max_idle_polls,
-                        &mut backoff,
-                        cancel,
-                    )
-                    .await?
-                    {
-                        break;
-                    }
-                    continue;
-                }
-            };
-
-            if self
-                .execute_leased_partition_with_checkpoints(client, part, cancel, &mut executor)
+            match self
+                .poll_once(
+                    client,
+                    run_id,
+                    &budget,
+                    &probe_runtime,
+                    &mut state,
+                    &mut executor,
+                )
                 .await?
             {
-                completed = completed.saturating_add(1);
+                PollStepOutcome::Worked(true) => {
+                    completed = completed.saturating_add(1);
+                }
+                PollStepOutcome::Worked(false) => {}
+                PollStepOutcome::Idle => {
+                    if !state.wait_idle().await {
+                        break;
+                    }
+                }
+                PollStepOutcome::Error {
+                    fallback_operation,
+                    phase_label,
+                    err,
+                } => {
+                    if !state
+                        .handle_error(fallback_operation, phase_label, err)
+                        .await?
+                    {
+                        break;
+                    }
+                }
             }
         }
 
@@ -1803,16 +1797,15 @@ mod tests {
     #[tokio::test]
     async fn wait_for_backoff_poll_advances_backoff_and_stops_at_limit() {
         let cancel = tokio_util::sync::CancellationToken::new();
-        let mut idle_polls = 0;
-        let mut backoff = Duration::from_millis(1);
+        let mut state = PollLoopState::new("w-test", Duration::from_millis(1), Some(2), &cancel);
 
-        assert!(wait_for_backoff_poll(&mut idle_polls, Some(2), &mut backoff, &cancel).await);
-        assert_eq!(idle_polls, 1);
-        assert_eq!(backoff, Duration::from_millis(2));
+        assert!(state.wait_backoff().await);
+        assert_eq!(state.idle_polls, 1);
+        assert_eq!(state.backoff, Duration::from_millis(2));
 
-        assert!(!wait_for_backoff_poll(&mut idle_polls, Some(2), &mut backoff, &cancel).await);
-        assert_eq!(idle_polls, 2);
-        assert_eq!(backoff, Duration::from_millis(2));
+        assert!(!state.wait_backoff().await);
+        assert_eq!(state.idle_polls, 2);
+        assert_eq!(state.backoff, Duration::from_millis(2));
     }
 
     #[derive(Clone, Default)]
