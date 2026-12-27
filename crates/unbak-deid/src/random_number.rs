@@ -223,7 +223,7 @@ fn integer_bounds(
         ));
     }
     let lo = (min.ceil() as i128).clamp(type_min_i, type_max_i);
-    let hi_excl = (max.ceil() as i128).clamp(type_min_i, type_max_i + 1);
+    let hi_excl = (max.ceil() as i128).clamp(type_min_i, type_max_i.saturating_add(1));
     if lo >= hi_excl {
         return Err(invalid_bounds_err(
             column,
@@ -232,12 +232,7 @@ fn integer_bounds(
             ),
         ));
     }
-    let span = u128::try_from(hi_excl - lo).map_err(|_| {
-        invalid_bounds_err(
-            column,
-            format!("`random_number` invalid span for `{type_name}`"),
-        )
-    })?;
+    let span = hi_excl.abs_diff(lo);
     Ok((lo, span))
 }
 
@@ -275,16 +270,24 @@ where
             } else {
                 let bits = sampler.sample_u128(column, row, ENTITY_KEY_ABSENT_TAG, rng)?;
                 let offset = map_u128_to_span(bits, span);
-                #[expect(clippy::cast_possible_wrap)]
-                let val = lo + (offset as i128);
+                let val =
+                    lo.checked_add_unsigned(offset)
+                        .ok_or_else(|| DeidError::IntegerOverflow {
+                            column: column.to_owned(),
+                            operation: OP_RANDOM_NUMBER,
+                        })?;
                 builder.append_value(convert(val));
             }
         } else {
             let bytes = to_bytes(typed.value(row));
             let bits = sampler.sample_u128(column, row, &bytes, rng)?;
             let offset = map_u128_to_span(bits, span);
-            #[expect(clippy::cast_possible_wrap)]
-            let val = lo + (offset as i128);
+            let val =
+                lo.checked_add_unsigned(offset)
+                    .ok_or_else(|| DeidError::IntegerOverflow {
+                        column: column.to_owned(),
+                        operation: OP_RANDOM_NUMBER,
+                    })?;
             builder.append_value(convert(val));
         }
     }
@@ -594,7 +597,8 @@ pub(crate) fn random_number_array_with_ref(
                 ));
             }
             let lo = ((min_val * factor).ceil() as i128).clamp(-max_abs, max_abs);
-            let hi_excl = ((max_val * factor).ceil() as i128).clamp(-max_abs, max_abs + 1);
+            let hi_excl =
+                ((max_val * factor).ceil() as i128).clamp(-max_abs, max_abs.saturating_add(1));
             if lo >= hi_excl {
                 return Err(invalid_bounds_err(
                     column,
@@ -603,12 +607,7 @@ pub(crate) fn random_number_array_with_ref(
                     ),
                 ));
             }
-            let span = u128::try_from(hi_excl - lo).map_err(|_| {
-                invalid_bounds_err(
-                    column,
-                    format!("`random_number` invalid span for `Decimal128({precision}, {scale})`"),
-                )
-            })?;
+            let span = hi_excl.abs_diff(lo);
             let typed = downcast::<arrow_array::Decimal128Array>(array, column, OP_RANDOM_NUMBER)?;
             let mut builder = Decimal128Builder::with_capacity(typed.len())
                 .with_data_type(DataType::Decimal128(*precision, *scale));
@@ -619,16 +618,24 @@ pub(crate) fn random_number_array_with_ref(
                     } else {
                         let bits = sampler.sample_u128(column, row, ENTITY_KEY_ABSENT_TAG, rng)?;
                         let offset = map_u128_to_span(bits, span);
-                        #[expect(clippy::cast_possible_wrap)]
-                        let unscaled = lo + (offset as i128);
+                        let unscaled = lo.checked_add_unsigned(offset).ok_or_else(|| {
+                            DeidError::IntegerOverflow {
+                                column: column.to_owned(),
+                                operation: OP_RANDOM_NUMBER,
+                            }
+                        })?;
                         builder.append_value(unscaled);
                     }
                 } else {
                     let bytes = typed.value(row).to_be_bytes();
                     let bits = sampler.sample_u128(column, row, &bytes, rng)?;
                     let offset = map_u128_to_span(bits, span);
-                    #[expect(clippy::cast_possible_wrap)]
-                    let unscaled = lo + (offset as i128);
+                    let unscaled = lo.checked_add_unsigned(offset).ok_or_else(|| {
+                        DeidError::IntegerOverflow {
+                            column: column.to_owned(),
+                            operation: OP_RANDOM_NUMBER,
+                        }
+                    })?;
                     builder.append_value(unscaled);
                 }
             }
@@ -925,5 +932,88 @@ mod tests {
         )
         .expect_err("utf8 must fail");
         assert!(matches!(err, DeidError::UnsupportedType { .. }));
+    }
+
+    #[test]
+    fn random_number_decimal128_max_precision_wide_bounds_no_overflow() {
+        let key = SecretBytes::new(vec![0x7E_u8; 32]);
+        let max_abs = 10_i128.pow(38) - 1;
+        // 32 distinct inputs plus NULLs to exercise offsets spanning above i128::MAX.
+        let values: Vec<Option<i128>> = (0_i128..32)
+            .map(|i| {
+                if i % 7 == 0 {
+                    None
+                } else {
+                    Some(i * 123_456_789)
+                }
+            })
+            .collect();
+        let dec_arr = Decimal128Array::from(values)
+            .with_precision_and_scale(38, 0)
+            .expect("Decimal128(38, 0)");
+
+        // Span is ~2e38 (> i128::MAX ≈ 1.701e38); must not panic on `hi_excl - lo` or wrap negative.
+        let out_keyed = random_number_array(
+            "wide_dec",
+            &dec_arr,
+            ff(-1e38),
+            ff(1e38),
+            false,
+            &EntityType::Patient,
+            Some(&key),
+            None,
+        )
+        .expect("Decimal128(38, 0) wide bounds keyed");
+        let a_keyed = out_keyed
+            .as_any()
+            .downcast_ref::<Decimal128Array>()
+            .expect("dec");
+        let mut saw_positive = false;
+        let mut saw_negative = false;
+        for row in 0..a_keyed.len() {
+            assert!(!a_keyed.is_null(row));
+            let v = a_keyed.value(row);
+            assert!(
+                (-max_abs..=max_abs).contains(&v),
+                "emitted value {v} outside Decimal128(38, 0) bounds"
+            );
+            if v > 0 {
+                saw_positive = true;
+            } else if v < 0 {
+                saw_negative = true;
+            }
+        }
+        assert!(saw_positive && saw_negative);
+
+        // Also verify unkeyed mode with preserve_nulls = true on Decimal128(38, 2).
+        let scaled_arr = Decimal128Array::from(vec![Some(0), None, Some(42)])
+            .with_precision_and_scale(38, 2)
+            .expect("Decimal128(38, 2)");
+        let out_scaled = random_number_array(
+            "wide_dec_scaled",
+            &scaled_arr,
+            ff(-1e36),
+            ff(1e36),
+            true,
+            &EntityType::Patient,
+            None,
+            None,
+        )
+        .expect("Decimal128(38, 2) wide bounds unkeyed");
+        let a_scaled = out_scaled
+            .as_any()
+            .downcast_ref::<Decimal128Array>()
+            .expect("dec");
+        assert!(a_scaled.is_null(1));
+        assert!((-max_abs..=max_abs).contains(&a_scaled.value(0)));
+        assert!((-max_abs..=max_abs).contains(&a_scaled.value(2)));
+
+        // Direct check that an offset > i128::MAX adds cleanly without signed cast wrap.
+        let lo = -max_abs;
+        let hi_excl = max_abs.saturating_add(1);
+        let span = hi_excl.abs_diff(lo);
+        let large_offset = span - 1;
+        assert!(large_offset > i128::MAX as u128);
+        assert_eq!(lo.checked_add_unsigned(large_offset), Some(max_abs));
     }
 }

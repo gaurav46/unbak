@@ -11,7 +11,8 @@ for unbak ([ADR 0006](../../docs/adr/0006-deny-by-default.md),
   optional `comment` for steward/reviewer masking rationale), `ColumnRule` including
   `ColumnRule::CharacterScramble`, `ColumnRule::Fake { link_group, .. }`, `ColumnRule::JsonMask`,
   `ColumnRule::XmlMask`, `ColumnRule::RegexMask`, `ColumnRule::Noise`, `ColumnRule::Constant`,
-  `ColumnRule::Categorical`, and `ColumnRule::CustomCategorical`, `PathMaskRule`,
+  `ColumnRule::Categorical`, `ColumnRule::CustomCategorical`, `ColumnRule::SequentialInteger`,
+  and `ColumnRule::RandomNumber`, `PathMaskRule`,
   `ParseErrorFallback`, `RegexMaskRule`, `NoMatchFallback`, `NoiseMode`, `FiniteF64`,
   `CustomCategoryValue`, `RowRule`, `EntityBinding`, `EnvironmentTag`, `EntityType`, `PolicyState`,
   `SubsettingConfig`, `LookupTableMode` (`full`, `referenced_only`), `OutOfSubsetTableMode` (`full`, `truncate`), `CycleBreakEdge`, and
@@ -68,7 +69,12 @@ for unbak ([ADR 0006](../../docs/adr/0006-deny-by-default.md),
   `validate_lower_env_regex_mask_rule`) enforces the same posture on `on_no_match`
   (`NoMatchFallback::Keep` forbidden on `PhiDirect`/`FreeTextPossiblePhi`/`Secret`, and
   `NoMatchFallback::Redact` additionally forbidden on `Secret`) and on each capture-group leaf rule
-  inside `RegexMaskRule::group_rules`.
+  inside `RegexMaskRule::group_rules`. Data-free numeric generators
+  (`ColumnRule::SequentialInteger` and `ColumnRule::RandomNumber`) are permitted on sensitive
+  `lower-env` columns because source cell values are discarded; note that
+  `ColumnRule::SequentialInteger` preserves source row order (and `preserve_nulls: true` preserves
+  the nullness pattern) and is scoped per partition (not globally unique across multi-partition
+  runs or retries under ADR 0010 until coordinator range leasing is implemented).
 - **Hidden helper columns**: entity key columns, `consistent_with` reference columns
   (`consistency_key_column`, which must exist in the table catalog), and row-predicate columns not
   explicitly selected for output are added to `Selection::projection` for transform execution and

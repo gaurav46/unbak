@@ -2524,7 +2524,9 @@ export function LeafTransformParamsEditor({
         </div>
         {!compact && (
           <p className="text-[11px] text-slate-500 leading-snug">
-            Emits strictly increasing integers across batches; fails closed on integer overflow.
+            Emits strictly increasing integers per partition (not globally unique across
+            multi-partition runs or retries); preserves source row order and fails closed on integer
+            overflow.
           </p>
         )}
         <PreserveNullsCheckbox

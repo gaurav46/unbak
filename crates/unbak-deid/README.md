@@ -6,7 +6,7 @@ Arrow-native deterministic de-identification engine for unbak
 ## Purpose
 
 Implements `unbak_core::Transform` via [`DeidTransform`](src/transform.rs) operating directly on
-Arrow `RecordBatch`es with ten de-identification techniques:
+Arrow `RecordBatch`es with twelve de-identification techniques:
 
 1. **Deterministic Tokenization** (`tokenize.rs`): domain-separated, `u32` big-endian
    length-prefixed `HMAC-SHA256` via `hmac_sha256_framed` / `FramedHmacPrefix` (`DOMAIN_TOKENIZE`
@@ -82,11 +82,25 @@ Arrow `RecordBatch`es with ten de-identification techniques:
     entity seeds (`DOMAIN_CATEGORICAL` / `DOMAIN_CUSTOM_CATEGORICAL` when `consistent == true`,
     using `consistency_key_column` when `consistent_with` is set or falling back to
     `entity_key_column`).
+11. **Sequential Integer Generation** (`sequential.rs`): `sequential_integer_array_with_counter`
+    emits strictly increasing integers (`start`, `start + step`, …) across `Int8`, `Int16`, `Int32`,
+    `Int64`, and `UInt8` columns using a lock-free per-`DeidTransform` `SequentialCounter`,
+    preserving `NULL`s when `preserve_nulls == true` and failing closed with
+    `DeidError::IntegerOverflow` on overflow. **Partition scope (ADR 0010):** counters are scoped
+    per partition (`DeidTransform` instance) and restart from `start` on each partition or retry,
+    so values are per-partition monotonic and not globally unique across multi-partition runs until
+    coordinator-backed range leasing is implemented.
+12. **Bounded Random Number Generation** (`random_number.rs`): `random_number_array` emits
+    data-free uniform random numbers in `[min, max)` adapted to `Int8`, `Int16`, `Int32`, `Int64`,
+    `UInt8`, `Float32`, `Float64`, and `Decimal128`, supporting both unkeyed counter-mode
+    `HMAC-SHA256` CSPRNG (`consistent == false`) and keyed deterministic `HMAC-SHA256`
+    (`DOMAIN_RANDOM_NUMBER` / `DOMAIN_RANDOM_NUMBER_REF`, optionally seeded by `consistent_with`).
 
 Also enforces compiled `RowRule::ExcludeWhen` row filtering, `RowRule::ConditionalColumn` per-row
 overrides, `consistent_with` / `consistency_key_column` reference-column seeding across
-`character_scramble`, `date_shift`, `fake`, `noise`, `categorical`, and `custom_categorical`, and
-automatic dropping of hidden helper columns (`CompiledTablePlan::hidden_columns`).
+`character_scramble`, `date_shift`, `fake`, `noise`, `categorical`, `custom_categorical`, and
+`random_number`, and automatic dropping of hidden helper columns
+(`CompiledTablePlan::hidden_columns`).
 
 ## Invariants
 

@@ -3,8 +3,16 @@
 //!
 //! Supports `Int8`, `Int16`, `Int32`, `Int64`, and `UInt8`.
 //!
-//! - Uses a lock-free per-column [`SequentialCounter`] backed by [`AtomicU64`] so consecutive
-//!   `RecordBatch` executions emit strictly increasing, duplicate-free values across batches.
+//! - Uses a lock-free per-column [`SequentialCounter`] backed by [`AtomicU64`] scoped to a single
+//!   [`crate::DeidTransform`] instance (per partition) so consecutive `RecordBatch` executions
+//!   within that instance emit strictly increasing, duplicate-free values across batches.
+//! - **Partition scope (ADR 0010):** `SequentialCounter` is initialized at `0` per
+//!   `DeidTransform` instance. In multi-partition runs or partition retries, each partition starts
+//!   from `start`, so emitted values are **per-partition monotonic and not globally unique across
+//!   partitions** until coordinator-backed sequence range leasing is implemented. Within a single
+//!   partition, concurrent batch scheduling on the same `DeidTransform` reserves disjoint ranges
+//!   atomically via `compare_exchange_weak`, so row-to-integer assignment follows batch scheduling
+//!   order.
 //! - Rejects non-integer Arrow arrays with [`DeidError::UnsupportedType`].
 //! - Fails closed with [`DeidError::IntegerOverflow`] when the next emitted value would exceed
 //!   the target integer type's representable range (never wraps silently).
@@ -24,7 +32,12 @@ use crate::error::{DeidError, Result};
 
 const OP_SEQUENTIAL_INTEGER: &str = "sequential_integer";
 
-/// Lock-free monotonic per-column sequence counter shared across streaming Arrow batches.
+/// Lock-free monotonic per-column sequence counter shared across streaming Arrow batches within a
+/// single [`crate::DeidTransform`] (per-partition) instance.
+///
+/// Under ADR 0010 multi-partition execution or partition retries, each partition constructs its
+/// own counter starting at `start`; values are therefore per-partition monotonic and **not**
+/// globally unique across partitions until coordinator-backed range leasing is implemented.
 #[derive(Debug)]
 pub struct SequentialCounter {
     start: i64,

@@ -206,6 +206,9 @@ pub struct DeidTransform {
     conditional_tokenize: Vec<Option<CompiledTokenizePlan>>,
     base_column_hmac: Vec<Option<CompiledColumnRuleHmac>>,
     conditional_column_hmac: Vec<Option<CompiledColumnRuleHmac>>,
+    /// Per-`DeidTransform` (per-partition) monotonic counters for `sequential_integer` rules
+    /// (ADR 0010: per-partition monotonic, not globally unique across multi-partition runs or
+    /// retries until coordinator-backed range leasing is implemented).
     base_sequential_counters: Vec<Option<SequentialCounter>>,
     conditional_sequential_counters: Vec<Option<SequentialCounter>>,
     conditional_rules_by_column: Vec<Vec<usize>>,

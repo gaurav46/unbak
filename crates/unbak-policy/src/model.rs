@@ -726,10 +726,17 @@ pub enum ColumnRule {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         consistent_with: Option<String>,
     },
-    /// Emit unique monotonically increasing integers starting from `start` with increment `step`.
+    /// Emit monotonically increasing integers starting from `start` with increment `step` within a
+    /// single `DeidTransform` (per-partition) instance.
     ///
-    /// Data-free generator permitted on `phi.direct`, `free_text_possible_phi`, and `secret`
-    /// columns in `lower-env`.
+    /// **Partition scope (ADR 0010):** Counters are scoped per partition (`DeidTransform`
+    /// instance) and restart at `start` on each partition or partition retry; values are therefore
+    /// per-partition monotonic and **not** globally unique across multi-partition runs until
+    /// coordinator-backed sequence range leasing is implemented.
+    ///
+    /// **Lower-env posture:** Permitted on `phi.direct`, `free_text_possible_phi`, and `secret`
+    /// columns in `lower-env` because source cell values are discarded. Note that monotonic output
+    /// preserves source row order (and `preserve_nulls: true` preserves the nullness pattern).
     SequentialInteger {
         /// Starting integer value (default: `0`).
         #[serde(default)]

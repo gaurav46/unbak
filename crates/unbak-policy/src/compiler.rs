@@ -825,6 +825,10 @@ fn enforce_lower_env_rule(
                 on_no_match,
                 ..
             } => is_lower_env_regex_mask_forbidden(label, regex_rules, *on_no_match),
+            // Note: `SequentialInteger` and `RandomNumber` are permitted on sensitive lower-env
+            // columns because source cell values are discarded. `SequentialInteger` intentionally
+            // preserves source row order (and `preserve_nulls: true` preserves the nullness
+            // pattern), matching other row-aligned data-free transforms such as `Constant`/`Null`.
             _ => false,
         },
         ClassificationLabel::Secret => match rule {
@@ -847,6 +851,7 @@ fn enforce_lower_env_rule(
                 on_no_match,
                 ..
             } => is_lower_env_regex_mask_forbidden(label, regex_rules, *on_no_match),
+            // Same policy intent as above for `SequentialInteger` and `RandomNumber`.
             _ => false,
         },
         ClassificationLabel::PhiQuasi
