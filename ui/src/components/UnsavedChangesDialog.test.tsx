@@ -196,11 +196,16 @@ describe('UnsavedChangesDialog', () => {
     expect(screen.getByRole('dialog', { name: /unsaved role changes/i })).toBeInTheDocument();
     expect(screen.getByText(/you have unsaved edits on/i)).toBeInTheDocument();
     expect(
-      screen.getByText(/confirm adding new high-risk permissions before saving\./i),
+      screen.getByText(/confirm adding new high-risk permissions before saving\./i, {
+        selector: 'p',
+      }),
     ).toBeInTheDocument();
 
     const saveBtn = screen.getByRole('button', { name: /save & continue/i });
     expect(saveBtn).toBeDisabled();
+    expect(saveBtn).toHaveAccessibleDescription(
+      'Confirm adding new high-risk permissions before saving.',
+    );
     await user.click(saveBtn);
     expect(onSaveAndContinue).not.toHaveBeenCalled();
 

@@ -1,5 +1,12 @@
 import { useEffect, useRef, type FocusEvent, type ReactNode, type RefObject } from 'react';
-import { AlertCircle, AlertTriangle, CheckCircle2, Loader2, RefreshCw, X } from 'lucide-react';
+import {
+  CircleCheck,
+  CircleExclamationPoint,
+  LoaderCircle,
+  RefreshCw,
+  TriangleExclamationPoint,
+  X,
+} from 'lucide-react';
 import type { DiscoveryJob } from '../api/types';
 import { formatRelativeTime } from '../lib/format';
 import { restoreFocusOrFallback, useDismissFocusRestore } from '../lib/useDismissFocusRestore';
@@ -133,7 +140,10 @@ export function DiscoveryStatusStrip({
     if (pendingTimedOut) {
       statusClassName = `flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50 ${bannerSpacingClassName} text-xs text-amber-900`;
       statusIcon = (
-        <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600" aria-hidden="true" />
+        <TriangleExclamationPoint
+          className="h-3.5 w-3.5 shrink-0 text-amber-600"
+          aria-hidden="true"
+        />
       );
       statusMessage = (
         <>
@@ -166,7 +176,10 @@ export function DiscoveryStatusStrip({
     } else {
       statusClassName = `flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white ${bannerSpacingClassName} text-xs text-slate-700`;
       statusIcon = (
-        <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-600 shrink-0" aria-hidden="true" />
+        <LoaderCircle
+          className="h-3.5 w-3.5 animate-spin text-indigo-600 shrink-0"
+          aria-hidden="true"
+        />
       );
       statusMessage = 'Discovery scan queued — waiting for an active unbak-worker…';
       statusTrailing = (
@@ -194,7 +207,10 @@ export function DiscoveryStatusStrip({
   } else if (job.status === 'leased') {
     statusClassName = `flex flex-wrap items-center justify-between gap-2 rounded-lg border border-indigo-200 bg-indigo-50/70 ${bannerSpacingClassName} text-xs text-indigo-900`;
     statusIcon = (
-      <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-600 shrink-0" aria-hidden="true" />
+      <LoaderCircle
+        className="h-3.5 w-3.5 animate-spin text-indigo-600 shrink-0"
+        aria-hidden="true"
+      />
     );
     statusMessage = (
       <>
@@ -250,7 +266,7 @@ export function DiscoveryStatusStrip({
   } else if (!isFailed) {
     statusClassName = `flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-emerald-50/80 ${bannerSpacingClassName} text-xs text-emerald-900`;
     statusIcon = showCompletedIcon ? (
-      <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-700" aria-hidden="true" />
+      <CircleCheck className="h-3.5 w-3.5 shrink-0 text-emerald-700" aria-hidden="true" />
     ) : null;
     statusMessage = (
       <>
@@ -324,7 +340,10 @@ export function DiscoveryStatusStrip({
           className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-200 bg-rose-50 ${bannerSpacingClassName} text-xs text-rose-800`}
         >
           <div className="inline-flex flex-wrap items-center gap-2 min-w-0">
-            <AlertCircle className="h-3.5 w-3.5 shrink-0 text-rose-600" aria-hidden="true" />
+            <CircleExclamationPoint
+              className="h-3.5 w-3.5 shrink-0 text-rose-600"
+              aria-hidden="true"
+            />
             {triggerBadge}
             {failedAlert}
           </div>

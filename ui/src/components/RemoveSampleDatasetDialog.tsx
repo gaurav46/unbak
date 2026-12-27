@@ -1,5 +1,5 @@
 import { useId, useRef, type RefObject } from 'react';
-import { AlertTriangle, Loader2, Trash2 } from 'lucide-react';
+import { LoaderCircle, Trash, TriangleExclamationPoint } from 'lucide-react';
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 import { ActionButton, OutlinedButton, Heading } from './FormControls';
 import { ModalDialog } from './ModalDialog';
@@ -140,14 +140,14 @@ export function RemoveSampleDatasetDialog({
       returnFocusRef={returnFocusRef}
       preventClose={deleting}
       dialogTestId="remove-sample-dataset-dialog"
-      className="w-full max-w-lg rounded-xl border border-outline bg-white p-6 shadow-2xl"
+      className="w-full max-w-lg p-6"
     >
       <div className="flex items-start gap-3.5">
         <span
           aria-hidden="true"
           className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-rose-100 bg-rose-50 text-rose-600"
         >
-          <Trash2 className="h-5 w-5" aria-hidden="true" />
+          <Trash className="h-5 w-5" aria-hidden="true" />
         </span>
         <div className="min-w-0">
           <Heading level="dialog" ref={headingRef} id={titleId} tabIndex={-1}>
@@ -178,7 +178,7 @@ export function RemoveSampleDatasetDialog({
             data-testid="remove-sample-dataset-loading"
             className="flex items-center gap-2 border-t border-slate-200/80 pt-2 text-slate-600"
           >
-            <Loader2
+            <LoaderCircle
               className="h-3.5 w-3.5 animate-spin shrink-0 text-slate-500"
               aria-hidden="true"
             />
@@ -250,7 +250,10 @@ export function RemoveSampleDatasetDialog({
           data-testid="remove-sample-cascade-conflict"
           className="mt-3 flex items-start gap-2.5 rounded-lg border border-rose-300 bg-rose-50 p-3 text-xs text-rose-900"
         >
-          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-600" aria-hidden="true" />
+          <TriangleExclamationPoint
+            className="mt-0.5 h-4 w-4 shrink-0 text-rose-600"
+            aria-hidden="true"
+          />
           <div className="min-w-0 flex-1 space-y-2">
             <div>
               <p className="font-semibold text-rose-950">
@@ -313,7 +316,7 @@ export function RemoveSampleDatasetDialog({
           pendingLabel="Removing…"
           disabled={loadingDependents || cascadeBlockedByPermissions}
           disabledReason={confirmDisabledReason}
-          icon={<Trash2 className="h-4 w-4" aria-hidden="true" />}
+          icon={<Trash className="h-4 w-4" aria-hidden="true" />}
           onClick={onConfirm}
           size="lg"
         >

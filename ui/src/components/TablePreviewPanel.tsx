@@ -1,13 +1,13 @@
 import { memo, useCallback, useId, useMemo, useRef, useState, type SubmitEvent } from 'react';
 import {
-  AlertTriangle,
   Eye,
-  Filter,
+  Funnel,
   GitCompareArrows,
   Info,
-  Link2,
+  LinkHorizontal,
   Lock,
   ShieldCheck,
+  TriangleExclamationPoint,
 } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import type {
@@ -465,7 +465,7 @@ export function TablePreviewPanel({
         <div className="space-y-1.5">
           <div className="flex flex-wrap items-center gap-2.5">
             <div className="relative flex-1 min-w-[220px]">
-              <Filter
+              <Funnel
                 className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400"
                 aria-hidden="true"
               />
@@ -518,7 +518,7 @@ export function TablePreviewPanel({
               role="alert"
               className="flex items-start gap-1.5 rounded-md border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-xs text-rose-800"
             >
-              <AlertTriangle
+              <TriangleExclamationPoint
                 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-600"
                 aria-hidden="true"
               />
@@ -552,7 +552,7 @@ export function TablePreviewPanel({
             className="flex flex-wrap items-center gap-2 rounded-lg border border-slate-200 bg-slate-50/70 px-3 py-2 text-xs"
           >
             <span className="inline-flex items-center gap-1 font-semibold text-slate-700">
-              <Link2 className="h-3.5 w-3.5 text-indigo-600" aria-hidden="true" />
+              <LinkHorizontal className="h-3.5 w-3.5 text-indigo-600" aria-hidden="true" />
               Linked groups:
             </span>
             {linkedGroups.map((group) => {
@@ -641,7 +641,10 @@ export function TablePreviewPanel({
               className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-950 space-y-1"
             >
               <div className="flex items-center gap-1.5 font-semibold">
-                <AlertTriangle className="h-3.5 w-3.5 text-amber-700" aria-hidden="true" />
+                <TriangleExclamationPoint
+                  className="h-3.5 w-3.5 text-amber-700"
+                  aria-hidden="true"
+                />
                 <span>
                   {allWarnings.length} policy validation{' '}
                   {allWarnings.length === 1 ? 'warning' : 'warnings'}

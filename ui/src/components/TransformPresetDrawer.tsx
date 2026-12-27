@@ -12,20 +12,20 @@ import {
   type SubmitEvent,
 } from 'react';
 import {
-  AlertTriangle,
   ArrowDown,
   ArrowUp,
   ArrowUpRight,
   BookmarkPlus,
-  CheckCircle2,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
+  CircleCheck,
   Info,
   Lock,
   Pencil,
   Plus,
-  Trash2,
+  Trash,
+  TriangleExclamationPoint,
   X,
 } from 'lucide-react';
 import { errorMessage } from '../api/client';
@@ -1557,7 +1557,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                           className="mt-2 space-y-1.5 rounded-md border border-amber-300 bg-amber-50 p-2.5 text-[11px] text-amber-900"
                         >
                           <div className="flex items-center gap-1.5 font-semibold text-amber-900">
-                            <AlertTriangle
+                            <TriangleExclamationPoint
                               className="h-3.5 w-3.5 shrink-0 text-amber-700"
                               aria-hidden="true"
                             />
@@ -1649,7 +1649,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                             className="mt-2 space-y-1.5 rounded-md border border-amber-300 bg-amber-50 p-2.5 text-[11px] text-amber-900"
                           >
                             <div className="flex items-center gap-1.5 font-semibold text-amber-900">
-                              <AlertTriangle
+                              <TriangleExclamationPoint
                                 className="h-3.5 w-3.5 shrink-0 text-amber-700"
                                 aria-hidden="true"
                               />
@@ -1697,7 +1697,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                         className="mt-2 space-y-1.5 rounded-md border border-amber-300 bg-amber-50 p-2.5 text-[11px] text-amber-900"
                       >
                         <div className="flex items-center gap-1.5 font-semibold text-amber-900">
-                          <AlertTriangle
+                          <TriangleExclamationPoint
                             className="h-3.5 w-3.5 shrink-0 text-amber-700"
                             aria-hidden="true"
                           />
@@ -2014,7 +2014,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                     setIsConfirmingDelete(next);
                   }}
                   triggerLabel="Delete"
-                  triggerIcon={<Trash2 className="h-3 w-3" aria-hidden="true" />}
+                  triggerIcon={<Trash className="h-3 w-3" aria-hidden="true" />}
                   triggerDisabled={deletePreset.isPending}
                   confirmLabel="Confirm delete"
                   confirmPendingLabel="Deleting…"
@@ -2408,7 +2408,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                           onClick={() => handleDeletePathRule(idx)}
                           className="rounded p-1 text-slate-500 hover:bg-rose-50 hover:text-rose-700 disabled:opacity-35"
                         >
-                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                          <Trash className="h-3.5 w-3.5" aria-hidden="true" />
                         </button>
                       </div>
                     )}
@@ -2494,7 +2494,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                       data-testid={`path-rule-${idx}-blocked-action-warning`}
                       className="flex items-start gap-1.5 rounded-md border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-900"
                     >
-                      <AlertTriangle
+                      <TriangleExclamationPoint
                         className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600"
                         aria-hidden="true"
                       />
@@ -2685,7 +2685,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                           onClick={() => handleDeleteRegexRule(idx)}
                           className="rounded p-1 text-slate-500 hover:bg-rose-50 hover:text-rose-700 disabled:opacity-35"
                         >
-                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                          <Trash className="h-3.5 w-3.5" aria-hidden="true" />
                         </button>
                       </div>
                     )}
@@ -2718,7 +2718,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                         data-testid={`regex-pattern-capture-summary-${idx}`}
                         className="flex items-center gap-1.5 text-[11px] text-slate-600"
                       >
-                        <CheckCircle2
+                        <CircleCheck
                           className="h-3.5 w-3.5 shrink-0 text-emerald-700"
                           aria-hidden="true"
                         />

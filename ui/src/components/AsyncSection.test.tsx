@@ -51,6 +51,23 @@ describe('AsyncSection', () => {
     expect(onRetry).toHaveBeenCalledTimes(1);
   });
 
+  it('omits the Retry button in QueryErrorBanner when onRetry is not provided', () => {
+    render(
+      <AsyncSection
+        isLoading={false}
+        error={new Error('Unable to parse response')}
+        errorTitle="Unable to load snapshots."
+      >
+        <p>Loaded body</p>
+      </AsyncSection>,
+    );
+
+    const alert = screen.getByRole('alert');
+    expect(alert).toHaveTextContent('Unable to load snapshots.');
+    expect(alert).toHaveTextContent('Unable to parse response');
+    expect(screen.queryByRole('button', { name: 'Retry' })).not.toBeInTheDocument();
+  });
+
   it('renders empty slot only when !isLoading && !error && isEmpty', () => {
     render(
       <AsyncSection isLoading={false} isEmpty empty={<p>No items yet</p>}>

@@ -69,7 +69,7 @@ function ChangePasswordDialogContent({
 
   const pqcStatus = usePqcKeyStatus({ onRecovered: () => setServerError(null) });
   const canSubmit =
-    pqcStatus.webCryptoAvailable && Boolean(pqcStatus.kemKey) && !pqcStatus.isOffline && !pending;
+    pqcStatus.webCryptoAvailable && Boolean(pqcStatus.kemKey) && !pqcStatus.isOffline;
   const activeApiTokenCount = apiTokensQuery.data
     ? apiTokensQuery.data.filter((tok) => tok.status === 'active').length
     : undefined;
@@ -99,6 +99,7 @@ function ChangePasswordDialogContent({
 
   const handleSubmit = async (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (pending) return;
     setSubmitted(true);
     setServerError(null);
 
@@ -155,7 +156,7 @@ function ChangePasswordDialogContent({
       initialFocusRef={currentInputRef}
       returnFocusRef={returnFocusRef}
       preventClose={pending}
-      className="w-full max-w-[440px] rounded-2xl border border-slate-200 bg-white shadow-2xl"
+      className="w-full max-w-[440px]"
       header={
         <div className="px-6 pt-5 pb-4 flex items-start justify-between gap-4 border-b border-slate-100">
           <div className="flex items-start gap-3 min-w-0">

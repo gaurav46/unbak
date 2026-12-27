@@ -55,6 +55,8 @@ import {
   useDiscoveryJobs,
   useImportPipeline,
   usePipelines,
+  usePipelineSyncSummary,
+  usePipelineTimeline,
   usePolicyDecision,
   usePolicyPrivacySummary,
   usePolicySubsetEstimate,
@@ -1212,13 +1214,26 @@ describe('useCreateConnection scoped invalidation', () => {
 
 describe('scoped run mutation invalidations', () => {
   const targetPipelineId = '00000000-0000-4000-800a-000000000951';
+  const otherPipelineId = '00000000-0000-4000-800a-000000000952';
   const targetRunId = '00000000-0000-4000-800c-000000000951';
   const otherRunId = '00000000-0000-4000-800c-000000000952';
+  const defaultTimelineFilter = {
+    event_types: null,
+    timeframe: null,
+    from: null,
+    to: null,
+    limit: 25,
+    offset: 0,
+  };
 
-  function makeMockRun(id: string, status: 'pending' | 'running' | 'aborted' | 'failed') {
+  function makeMockRun(
+    id: string,
+    status: 'pending' | 'running' | 'aborted' | 'failed',
+    pipelineId: string | null = targetPipelineId,
+  ) {
     return {
       id,
-      pipeline_id: targetPipelineId,
+      pipeline_id: pipelineId,
       policy_version_id: '00000000-0000-4000-8009-000000000002',
       snapshot_id: null,
       status,
@@ -1253,7 +1268,58 @@ describe('scoped run mutation invalidations', () => {
     qc.setQueryData(['runs', otherRunId, 'compliance-report'], { run_id: otherRunId });
     qc.setQueryData(['runs', otherRunId, 'lineage'], { run_id: otherRunId });
     qc.setQueryData(['runs', otherRunId, 'logs', {}], { logs: [] });
+    qc.setQueryData(['pipeline-sync-summary', targetPipelineId, 8], {
+      pipeline_id: targetPipelineId,
+      runs: [],
+      tables: [],
+    });
+    qc.setQueryData(['pipeline-sync-summary', otherPipelineId, 8], {
+      pipeline_id: otherPipelineId,
+      runs: [],
+      tables: [],
+    });
+    qc.setQueryData(['pipeline-timeline', targetPipelineId, defaultTimelineFilter], {
+      events: [],
+      total: 0,
+      limit: 25,
+      offset: 0,
+    });
+    qc.setQueryData(['pipeline-timeline', otherPipelineId, defaultTimelineFilter], {
+      events: [],
+      total: 0,
+      limit: 25,
+      offset: 0,
+    });
+    qc.setQueryData(['pipeline-health-summary'], { counts: { running: 0 } });
     return qc;
+  }
+
+  function makePipelinePanelHandlers() {
+    const counts = {
+      targetSyncSummary: 0,
+      otherSyncSummary: 0,
+      targetTimeline: 0,
+      otherTimeline: 0,
+    };
+    const handlers = [
+      http.get(`${API_BASE}/pipelines/${targetPipelineId}/sync-summary`, () => {
+        counts.targetSyncSummary += 1;
+        return HttpResponse.json({ pipeline_id: targetPipelineId, runs: [], tables: [] });
+      }),
+      http.get(`${API_BASE}/pipelines/${otherPipelineId}/sync-summary`, () => {
+        counts.otherSyncSummary += 1;
+        return HttpResponse.json({ pipeline_id: otherPipelineId, runs: [], tables: [] });
+      }),
+      http.get(`${API_BASE}/pipelines/${targetPipelineId}/timeline`, () => {
+        counts.targetTimeline += 1;
+        return HttpResponse.json({ events: [], total: 0, limit: 25, offset: 0 });
+      }),
+      http.get(`${API_BASE}/pipelines/${otherPipelineId}/timeline`, () => {
+        counts.otherTimeline += 1;
+        return HttpResponse.json({ events: [], total: 0, limit: 25, offset: 0 });
+      }),
+    ];
+    return { counts, handlers };
   }
 
   function makeWrapper(qc: QueryClient) {
@@ -1273,11 +1339,23 @@ describe('scoped run mutation invalidations', () => {
     expect(qc.getQueryState(['runs', otherRunId, 'logs', {}])?.isInvalidated).toBe(false);
   }
 
-  it('useStartRun invalidates only ["runs", "list"] while keeping the seeded run and unrelated sub-resource caches fresh without refetching', async () => {
+  function assertOtherPipelineCachesFresh(qc: QueryClient) {
+    expect(qc.getQueryState(['pipeline-sync-summary', otherPipelineId, 8])?.isInvalidated).toBe(
+      false,
+    );
+    expect(
+      qc.getQueryState(['pipeline-timeline', otherPipelineId, defaultTimelineFilter])
+        ?.isInvalidated,
+    ).toBe(false);
+  }
+
+  it('useStartRun invalidates only ["runs", "list"] and the mutated pipeline caches while keeping unrelated pipelines and sub-resource caches fresh without refetching', async () => {
     const startedRun = makeMockRun(targetRunId, 'pending');
     let getRunRequests = 0;
+    const panelApi = makePipelinePanelHandlers();
 
     server.use(
+      ...panelApi.handlers,
       http.post(`${API_BASE}/pipelines/${targetPipelineId}/runs`, () =>
         HttpResponse.json(startedRun, { status: 201 }),
       ),
@@ -1294,12 +1372,28 @@ describe('scoped run mutation invalidations', () => {
       () => ({
         startRun: useStartRun(),
         runQuery: useRun(targetRunId),
+        targetSync: usePipelineSyncSummary(targetPipelineId, { enabled: true }),
+        otherSync: usePipelineSyncSummary(otherPipelineId, { enabled: true }),
+        targetTimeline: usePipelineTimeline(targetPipelineId, {}, { enabled: true }),
+        otherTimeline: usePipelineTimeline(otherPipelineId, {}, { enabled: true }),
       }),
       { wrapper: makeWrapper(qc) },
     );
 
-    await waitFor(() => expect(result.current.runQuery.isFetched).toBe(true));
+    await waitFor(() => {
+      expect(result.current.runQuery.isFetched).toBe(true);
+      expect(result.current.runQuery.isFetching).toBe(false);
+      expect(panelApi.counts.targetSyncSummary).toBe(1);
+      expect(panelApi.counts.otherSyncSummary).toBe(1);
+      expect(panelApi.counts.targetTimeline).toBe(1);
+      expect(panelApi.counts.otherTimeline).toBe(1);
+      expect(result.current.targetSync.isFetching).toBe(false);
+      expect(result.current.otherSync.isFetching).toBe(false);
+      expect(result.current.targetTimeline.isFetching).toBe(false);
+      expect(result.current.otherTimeline.isFetching).toBe(false);
+    });
     const requestsBeforeMutation = getRunRequests;
+    const panelCountsBefore = { ...panelApi.counts };
 
     await act(async () => {
       await result.current.startRun.mutateAsync({
@@ -1308,26 +1402,114 @@ describe('scoped run mutation invalidations', () => {
       });
     });
 
+    await waitFor(() => {
+      expect(panelApi.counts.targetSyncSummary).toBe(panelCountsBefore.targetSyncSummary + 1);
+      expect(panelApi.counts.targetTimeline).toBe(panelCountsBefore.targetTimeline + 1);
+    });
+
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['runs', 'list'] });
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: ['pipeline-sync-summary', targetPipelineId],
+    });
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: ['pipeline-timeline', targetPipelineId],
+    });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['pipeline-health-summary'] });
     expect(invalidateSpy).not.toHaveBeenCalledWith({ queryKey: ['runs'] });
+    expect(invalidateSpy).not.toHaveBeenCalledWith({ queryKey: ['pipeline-sync-summary'] });
+    expect(invalidateSpy).not.toHaveBeenCalledWith({ queryKey: ['pipeline-timeline'] });
     expect(qc.getQueryState(['runs', 'list', {}])?.isInvalidated).toBe(true);
     expect(
       qc.getQueryState(['runs', 'list', { pipeline_id: targetPipelineId }])?.isInvalidated,
     ).toBe(true);
+    expect(qc.getQueryState(['pipeline-health-summary'])?.isInvalidated).toBe(true);
     expect(qc.getQueryData(['runs', targetRunId])).toEqual(startedRun);
     expect(qc.getQueryState(['runs', targetRunId])?.isInvalidated).toBe(false);
     expect(getRunRequests).toBe(requestsBeforeMutation);
+    expect(panelApi.counts.otherSyncSummary).toBe(panelCountsBefore.otherSyncSummary);
+    expect(panelApi.counts.otherTimeline).toBe(panelCountsBefore.otherTimeline);
     expect(qc.getQueryState(['runs', targetRunId, 'compliance-report'])?.isInvalidated).toBe(false);
     expect(qc.getQueryState(['runs', targetRunId, 'lineage'])?.isInvalidated).toBe(false);
     expect(qc.getQueryState(['runs', targetRunId, 'logs', {}])?.isInvalidated).toBe(false);
     assertUnrelatedRunCachesFresh(qc);
+    assertOtherPipelineCachesFresh(qc);
   });
 
-  it('useAbortRun invalidates ["runs", "list"] and target run logs without refetching the run detail or invalidating unrelated caches', async () => {
-    const abortedRun = makeMockRun(targetRunId, 'aborted');
-    let getRunRequests = 0;
+  it('useClearPipeline invalidates only the mutated pipeline sync-summary cache without refetching unrelated pipelines or timeline caches', async () => {
+    const clearRun = makeMockRun(targetRunId, 'pending', null);
+    const panelApi = makePipelinePanelHandlers();
 
     server.use(
+      ...panelApi.handlers,
+      http.post(`${API_BASE}/pipelines/${targetPipelineId}/clear`, () =>
+        HttpResponse.json(clearRun, { status: 201 }),
+      ),
+    );
+
+    const qc = makeSeededRunClient();
+    const invalidateSpy = vi.spyOn(qc, 'invalidateQueries');
+
+    const { result } = renderHook(
+      () => ({
+        clearPipeline: useClearPipeline(),
+        targetSync: usePipelineSyncSummary(targetPipelineId, { enabled: true }),
+        otherSync: usePipelineSyncSummary(otherPipelineId, { enabled: true }),
+        targetTimeline: usePipelineTimeline(targetPipelineId, {}, { enabled: true }),
+        otherTimeline: usePipelineTimeline(otherPipelineId, {}, { enabled: true }),
+      }),
+      { wrapper: makeWrapper(qc) },
+    );
+
+    await waitFor(() => {
+      expect(panelApi.counts.targetSyncSummary).toBe(1);
+      expect(panelApi.counts.otherSyncSummary).toBe(1);
+      expect(panelApi.counts.targetTimeline).toBe(1);
+      expect(panelApi.counts.otherTimeline).toBe(1);
+      expect(result.current.targetSync.isFetching).toBe(false);
+      expect(result.current.otherSync.isFetching).toBe(false);
+      expect(result.current.targetTimeline.isFetching).toBe(false);
+      expect(result.current.otherTimeline.isFetching).toBe(false);
+    });
+    const panelCountsBefore = { ...panelApi.counts };
+
+    await act(async () => {
+      await result.current.clearPipeline.mutateAsync({
+        pipelineId: targetPipelineId,
+        body: {},
+      });
+    });
+
+    await waitFor(() => {
+      expect(panelApi.counts.targetSyncSummary).toBe(panelCountsBefore.targetSyncSummary + 1);
+    });
+
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['runs', 'list'] });
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: ['pipeline-sync-summary', targetPipelineId],
+    });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['pipeline-health-summary'] });
+    expect(invalidateSpy).not.toHaveBeenCalledWith({ queryKey: ['pipeline-sync-summary'] });
+    expect(invalidateSpy).not.toHaveBeenCalledWith({ queryKey: ['pipeline-timeline'] });
+    expect(invalidateSpy).not.toHaveBeenCalledWith({
+      queryKey: ['pipeline-timeline', targetPipelineId],
+    });
+    expect(panelApi.counts.otherSyncSummary).toBe(panelCountsBefore.otherSyncSummary);
+    expect(panelApi.counts.targetTimeline).toBe(panelCountsBefore.targetTimeline);
+    expect(panelApi.counts.otherTimeline).toBe(panelCountsBefore.otherTimeline);
+    expect(
+      qc.getQueryState(['pipeline-timeline', targetPipelineId, defaultTimelineFilter])
+        ?.isInvalidated,
+    ).toBe(false);
+    assertOtherPipelineCachesFresh(qc);
+  });
+
+  it('useAbortRun invalidates ["runs", "list"], target run logs, and the mutated pipeline caches without refetching the run detail or unrelated pipelines', async () => {
+    const abortedRun = makeMockRun(targetRunId, 'aborted');
+    let getRunRequests = 0;
+    const panelApi = makePipelinePanelHandlers();
+
+    server.use(
+      ...panelApi.handlers,
       http.post(`${API_BASE}/runs/${targetRunId}/abort`, () => HttpResponse.json(abortedRun)),
       http.get(`${API_BASE}/runs/${targetRunId}`, () => {
         getRunRequests += 1;
@@ -1342,12 +1524,28 @@ describe('scoped run mutation invalidations', () => {
       () => ({
         abortRun: useAbortRun(),
         runQuery: useRun(targetRunId),
+        targetSync: usePipelineSyncSummary(targetPipelineId, { enabled: true }),
+        otherSync: usePipelineSyncSummary(otherPipelineId, { enabled: true }),
+        targetTimeline: usePipelineTimeline(targetPipelineId, {}, { enabled: true }),
+        otherTimeline: usePipelineTimeline(otherPipelineId, {}, { enabled: true }),
       }),
       { wrapper: makeWrapper(qc) },
     );
 
-    await waitFor(() => expect(result.current.runQuery.isFetched).toBe(true));
+    await waitFor(() => {
+      expect(result.current.runQuery.isFetched).toBe(true);
+      expect(result.current.runQuery.isFetching).toBe(false);
+      expect(panelApi.counts.targetSyncSummary).toBe(1);
+      expect(panelApi.counts.otherSyncSummary).toBe(1);
+      expect(panelApi.counts.targetTimeline).toBe(1);
+      expect(panelApi.counts.otherTimeline).toBe(1);
+      expect(result.current.targetSync.isFetching).toBe(false);
+      expect(result.current.otherSync.isFetching).toBe(false);
+      expect(result.current.targetTimeline.isFetching).toBe(false);
+      expect(result.current.otherTimeline.isFetching).toBe(false);
+    });
     const requestsBeforeMutation = getRunRequests;
+    const panelCountsBefore = { ...panelApi.counts };
 
     await act(async () => {
       await result.current.abortRun.mutateAsync({
@@ -1356,9 +1554,23 @@ describe('scoped run mutation invalidations', () => {
       });
     });
 
+    await waitFor(() => {
+      expect(panelApi.counts.targetSyncSummary).toBe(panelCountsBefore.targetSyncSummary + 1);
+      expect(panelApi.counts.targetTimeline).toBe(panelCountsBefore.targetTimeline + 1);
+    });
+
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['runs', 'list'] });
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['runs', targetRunId, 'logs'] });
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: ['pipeline-sync-summary', targetPipelineId],
+    });
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: ['pipeline-timeline', targetPipelineId],
+    });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['pipeline-health-summary'] });
     expect(invalidateSpy).not.toHaveBeenCalledWith({ queryKey: ['runs'] });
+    expect(invalidateSpy).not.toHaveBeenCalledWith({ queryKey: ['pipeline-sync-summary'] });
+    expect(invalidateSpy).not.toHaveBeenCalledWith({ queryKey: ['pipeline-timeline'] });
     expect(qc.getQueryState(['runs', 'list', {}])?.isInvalidated).toBe(true);
     expect(
       qc.getQueryState(['runs', 'list', { pipeline_id: targetPipelineId }])?.isInvalidated,
@@ -1366,6 +1578,8 @@ describe('scoped run mutation invalidations', () => {
     expect(qc.getQueryData(['runs', targetRunId])).toEqual(abortedRun);
     expect(qc.getQueryState(['runs', targetRunId])?.isInvalidated).toBe(false);
     expect(getRunRequests).toBe(requestsBeforeMutation);
+    expect(panelApi.counts.otherSyncSummary).toBe(panelCountsBefore.otherSyncSummary);
+    expect(panelApi.counts.otherTimeline).toBe(panelCountsBefore.otherTimeline);
     expect(qc.getQueryState(['runs', targetRunId, 'logs', {}])?.isInvalidated).toBe(true);
     expect(qc.getQueryState(['runs', targetRunId, 'logs', { level: 'error' }])?.isInvalidated).toBe(
       true,
@@ -1373,13 +1587,16 @@ describe('scoped run mutation invalidations', () => {
     expect(qc.getQueryState(['runs', targetRunId, 'compliance-report'])?.isInvalidated).toBe(false);
     expect(qc.getQueryState(['runs', targetRunId, 'lineage'])?.isInvalidated).toBe(false);
     assertUnrelatedRunCachesFresh(qc);
+    assertOtherPipelineCachesFresh(qc);
   });
 
-  it('useRetryFailedPartitions invalidates ["runs", "list"] and target run logs without refetching the run detail or invalidating unrelated caches', async () => {
+  it('useRetryFailedPartitions invalidates ["runs", "list"], target run logs, and the mutated pipeline caches without refetching the run detail or unrelated pipelines', async () => {
     const retriedRun = makeMockRun(targetRunId, 'running');
     let getRunRequests = 0;
+    const panelApi = makePipelinePanelHandlers();
 
     server.use(
+      ...panelApi.handlers,
       http.post(`${API_BASE}/runs/${targetRunId}/retry-failed`, () =>
         HttpResponse.json(retriedRun),
       ),
@@ -1396,12 +1613,28 @@ describe('scoped run mutation invalidations', () => {
       () => ({
         retryFailed: useRetryFailedPartitions(),
         runQuery: useRun(targetRunId),
+        targetSync: usePipelineSyncSummary(targetPipelineId, { enabled: true }),
+        otherSync: usePipelineSyncSummary(otherPipelineId, { enabled: true }),
+        targetTimeline: usePipelineTimeline(targetPipelineId, {}, { enabled: true }),
+        otherTimeline: usePipelineTimeline(otherPipelineId, {}, { enabled: true }),
       }),
       { wrapper: makeWrapper(qc) },
     );
 
-    await waitFor(() => expect(result.current.runQuery.isFetched).toBe(true));
+    await waitFor(() => {
+      expect(result.current.runQuery.isFetched).toBe(true);
+      expect(result.current.runQuery.isFetching).toBe(false);
+      expect(panelApi.counts.targetSyncSummary).toBe(1);
+      expect(panelApi.counts.otherSyncSummary).toBe(1);
+      expect(panelApi.counts.targetTimeline).toBe(1);
+      expect(panelApi.counts.otherTimeline).toBe(1);
+      expect(result.current.targetSync.isFetching).toBe(false);
+      expect(result.current.otherSync.isFetching).toBe(false);
+      expect(result.current.targetTimeline.isFetching).toBe(false);
+      expect(result.current.otherTimeline.isFetching).toBe(false);
+    });
     const requestsBeforeMutation = getRunRequests;
+    const panelCountsBefore = { ...panelApi.counts };
 
     await act(async () => {
       await result.current.retryFailed.mutateAsync({
@@ -1409,9 +1642,23 @@ describe('scoped run mutation invalidations', () => {
       });
     });
 
+    await waitFor(() => {
+      expect(panelApi.counts.targetSyncSummary).toBe(panelCountsBefore.targetSyncSummary + 1);
+      expect(panelApi.counts.targetTimeline).toBe(panelCountsBefore.targetTimeline + 1);
+    });
+
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['runs', 'list'] });
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['runs', targetRunId, 'logs'] });
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: ['pipeline-sync-summary', targetPipelineId],
+    });
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: ['pipeline-timeline', targetPipelineId],
+    });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['pipeline-health-summary'] });
     expect(invalidateSpy).not.toHaveBeenCalledWith({ queryKey: ['runs'] });
+    expect(invalidateSpy).not.toHaveBeenCalledWith({ queryKey: ['pipeline-sync-summary'] });
+    expect(invalidateSpy).not.toHaveBeenCalledWith({ queryKey: ['pipeline-timeline'] });
     expect(qc.getQueryState(['runs', 'list', {}])?.isInvalidated).toBe(true);
     expect(
       qc.getQueryState(['runs', 'list', { pipeline_id: targetPipelineId }])?.isInvalidated,
@@ -1419,6 +1666,8 @@ describe('scoped run mutation invalidations', () => {
     expect(qc.getQueryData(['runs', targetRunId])).toEqual(retriedRun);
     expect(qc.getQueryState(['runs', targetRunId])?.isInvalidated).toBe(false);
     expect(getRunRequests).toBe(requestsBeforeMutation);
+    expect(panelApi.counts.otherSyncSummary).toBe(panelCountsBefore.otherSyncSummary);
+    expect(panelApi.counts.otherTimeline).toBe(panelCountsBefore.otherTimeline);
     expect(qc.getQueryState(['runs', targetRunId, 'logs', {}])?.isInvalidated).toBe(true);
     expect(qc.getQueryState(['runs', targetRunId, 'logs', { level: 'error' }])?.isInvalidated).toBe(
       true,
@@ -1426,6 +1675,110 @@ describe('scoped run mutation invalidations', () => {
     expect(qc.getQueryState(['runs', targetRunId, 'compliance-report'])?.isInvalidated).toBe(false);
     expect(qc.getQueryState(['runs', targetRunId, 'lineage'])?.isInvalidated).toBe(false);
     assertUnrelatedRunCachesFresh(qc);
+    assertOtherPipelineCachesFresh(qc);
+  });
+
+  it('falls back to variables.pipelineId for useStartRun and unscoped prefixes for useAbortRun and useRetryFailedPartitions when run.pipeline_id is null', async () => {
+    server.use(
+      http.post(`${API_BASE}/pipelines/${targetPipelineId}/runs`, () =>
+        HttpResponse.json(makeMockRun(targetRunId, 'pending', null), { status: 201 }),
+      ),
+      http.post(`${API_BASE}/runs/${targetRunId}/abort`, () =>
+        HttpResponse.json(makeMockRun(targetRunId, 'aborted', null)),
+      ),
+      http.post(`${API_BASE}/runs/${targetRunId}/retry-failed`, () =>
+        HttpResponse.json(makeMockRun(targetRunId, 'running', null)),
+      ),
+    );
+
+    // 1. useStartRun falls back to variables.pipelineId when run.pipeline_id is null
+    {
+      const qc = makeSeededRunClient();
+      const invalidateSpy = vi.spyOn(qc, 'invalidateQueries');
+      const { result } = renderHook(() => useStartRun(), { wrapper: makeWrapper(qc) });
+
+      await act(async () => {
+        await result.current.mutateAsync({ pipelineId: targetPipelineId, body: {} });
+      });
+
+      expect(invalidateSpy).toHaveBeenCalledWith({
+        queryKey: ['pipeline-sync-summary', targetPipelineId],
+      });
+      expect(invalidateSpy).toHaveBeenCalledWith({
+        queryKey: ['pipeline-timeline', targetPipelineId],
+      });
+      expect(invalidateSpy).not.toHaveBeenCalledWith({ queryKey: ['pipeline-sync-summary'] });
+      expect(invalidateSpy).not.toHaveBeenCalledWith({ queryKey: ['pipeline-timeline'] });
+      expect(qc.getQueryState(['pipeline-sync-summary', targetPipelineId, 8])?.isInvalidated).toBe(
+        true,
+      );
+      expect(
+        qc.getQueryState(['pipeline-timeline', targetPipelineId, defaultTimelineFilter])
+          ?.isInvalidated,
+      ).toBe(true);
+      assertOtherPipelineCachesFresh(qc);
+    }
+
+    // 2. useAbortRun falls back to unscoped prefixes when run.pipeline_id is null
+    {
+      const qc = makeSeededRunClient();
+      const invalidateSpy = vi.spyOn(qc, 'invalidateQueries');
+      const { result } = renderHook(() => useAbortRun(), { wrapper: makeWrapper(qc) });
+
+      await act(async () => {
+        await result.current.mutateAsync({
+          runId: targetRunId,
+          body: { reason: 'abort without pipeline_id' },
+        });
+      });
+
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['pipeline-sync-summary'] });
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['pipeline-timeline'] });
+      expect(qc.getQueryState(['pipeline-sync-summary', targetPipelineId, 8])?.isInvalidated).toBe(
+        true,
+      );
+      expect(qc.getQueryState(['pipeline-sync-summary', otherPipelineId, 8])?.isInvalidated).toBe(
+        true,
+      );
+      expect(
+        qc.getQueryState(['pipeline-timeline', targetPipelineId, defaultTimelineFilter])
+          ?.isInvalidated,
+      ).toBe(true);
+      expect(
+        qc.getQueryState(['pipeline-timeline', otherPipelineId, defaultTimelineFilter])
+          ?.isInvalidated,
+      ).toBe(true);
+    }
+
+    // 3. useRetryFailedPartitions falls back to unscoped prefixes when run.pipeline_id is null
+    {
+      const qc = makeSeededRunClient();
+      const invalidateSpy = vi.spyOn(qc, 'invalidateQueries');
+      const { result } = renderHook(() => useRetryFailedPartitions(), {
+        wrapper: makeWrapper(qc),
+      });
+
+      await act(async () => {
+        await result.current.mutateAsync({ runId: targetRunId });
+      });
+
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['pipeline-sync-summary'] });
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['pipeline-timeline'] });
+      expect(qc.getQueryState(['pipeline-sync-summary', targetPipelineId, 8])?.isInvalidated).toBe(
+        true,
+      );
+      expect(qc.getQueryState(['pipeline-sync-summary', otherPipelineId, 8])?.isInvalidated).toBe(
+        true,
+      );
+      expect(
+        qc.getQueryState(['pipeline-timeline', targetPipelineId, defaultTimelineFilter])
+          ?.isInvalidated,
+      ).toBe(true);
+      expect(
+        qc.getQueryState(['pipeline-timeline', otherPipelineId, defaultTimelineFilter])
+          ?.isInvalidated,
+      ).toBe(true);
+    }
   });
 });
 
@@ -3249,7 +3602,9 @@ describe('useClearPipeline', () => {
     expect(fullClearRun.snapshot_id).toBeNull();
     expect(fullClearRun.partitions.length).toBeGreaterThanOrEqual(2);
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['runs', 'list'] });
-    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['pipeline-sync-summary'] });
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: ['pipeline-sync-summary', PIPELINE_CLINICAL],
+    });
 
     const scopedRun = await result.current.mutateAsync({
       pipelineId: PIPELINE_CLINICAL,

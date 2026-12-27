@@ -1031,24 +1031,15 @@ impl DeidTransform {
                 key_ref,
                 ..
             } => {
-                let key = if *consistent {
-                    let kr = key_ref.as_deref().unwrap_or("");
-                    Some(self.lookup_key(kr)?)
-                } else {
-                    None
-                };
-                let ent = entity_type.unwrap_or(&EntityType::Patient);
-                let ref_keys = if *consistent && let Some(key_col) = consistency_key_column {
-                    let ek = match ctx.entity_keys.entry(key_col) {
-                        Entry::Occupied(entry) => entry.into_mut(),
-                        Entry::Vacant(entry) => {
-                            entry.insert(EntityKeyColumn::extract(ctx.batch, key_col)?)
-                        }
-                    };
-                    Some(&*ek)
-                } else {
-                    None
-                };
+                let key_ctx = self.resolve_optional_consistent_key_context(
+                    *consistent,
+                    key_ref.as_deref(),
+                    entity_type,
+                    None,
+                    consistency_key_column,
+                    ctx.batch,
+                    &mut ctx.entity_keys,
+                )?;
                 let precompiled = match compiled_column_hmac {
                     Some(CompiledColumnRuleHmac::CharacterScramble(p)) => Some(p),
                     _ => None,
@@ -1061,9 +1052,9 @@ impl DeidTransform {
                     &col_plan.name,
                     src_arr.as_ref(),
                     *preserve_case,
-                    ent,
-                    key,
-                    ref_keys,
+                    key_ctx.entity_type,
+                    key_ctx.key,
+                    key_ctx.entity_keys,
                     row_indices,
                     precompiled,
                     &mut ctx.scramble_scratch,
@@ -1276,24 +1267,15 @@ impl DeidTransform {
                 preserve_nulls,
                 ..
             } => {
-                let key = if *consistent {
-                    let kr = key_ref.as_deref().unwrap_or("");
-                    Some(self.lookup_key(kr)?)
-                } else {
-                    None
-                };
-                let ent = entity_type.unwrap_or(&EntityType::Patient);
-                let ref_keys = if *consistent && let Some(key_col) = consistency_key_column {
-                    let ek = match ctx.entity_keys.entry(key_col) {
-                        Entry::Occupied(entry) => entry.into_mut(),
-                        Entry::Vacant(entry) => {
-                            entry.insert(EntityKeyColumn::extract(ctx.batch, key_col)?)
-                        }
-                    };
-                    Some(&*ek)
-                } else {
-                    None
-                };
+                let key_ctx = self.resolve_optional_consistent_key_context(
+                    *consistent,
+                    key_ref.as_deref(),
+                    entity_type,
+                    None,
+                    consistency_key_column,
+                    ctx.batch,
+                    &mut ctx.entity_keys,
+                )?;
                 let precompiled = match compiled_column_hmac {
                     Some(CompiledColumnRuleHmac::Noise(p)) => Some(p),
                     _ => None,
@@ -1310,9 +1292,9 @@ impl DeidTransform {
                     *min,
                     *max,
                     *preserve_nulls,
-                    ent,
-                    key,
-                    ref_keys,
+                    key_ctx.entity_type,
+                    key_ctx.key,
+                    key_ctx.entity_keys,
                     row_indices,
                     precompiled,
                     &mut ctx.noise_rng,

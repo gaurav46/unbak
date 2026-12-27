@@ -1,4 +1,4 @@
-import { useId, useRef, type KeyboardEvent, type ReactNode } from 'react';
+import { useEffect, useId, useRef, type KeyboardEvent, type ReactNode } from 'react';
 
 export interface TabItem<T extends string> {
   id: T;
@@ -52,12 +52,27 @@ export function Tabs<T extends string>({
 }: TabsProps<T>) {
   const baseId = useId();
   const tabRefs = useRef<Map<T, HTMLButtonElement>>(new Map());
+  const pendingFocusTabRef = useRef<T | null>(null);
 
-  if (tabs.length === 0) {
+  const resolvedActiveTab: T | null =
+    tabs.length === 0 ? null : tabs.some((t) => t.id === activeTab) ? activeTab : tabs[0]!.id;
+
+  useEffect(() => {
+    if (resolvedActiveTab === null) {
+      pendingFocusTabRef.current = null;
+      return;
+    }
+    const pendingTarget = pendingFocusTabRef.current;
+    if (pendingTarget === null) return;
+    pendingFocusTabRef.current = null;
+    if (pendingTarget === resolvedActiveTab) {
+      tabRefs.current.get(resolvedActiveTab)?.focus();
+    }
+  }, [resolvedActiveTab]);
+
+  if (resolvedActiveTab === null) {
     return null;
   }
-
-  const resolvedActiveTab: T = tabs.some((t) => t.id === activeTab) ? activeTab : tabs[0]!.id;
   const resolvedClassName = className ?? DEFAULT_CONTAINER_CLASSES[variant];
   const resolvedTabListClassName = tabListClassName ?? DEFAULT_TABLIST_CLASSES[variant];
   const resolvedPanelClassName = panelClassName
@@ -87,9 +102,11 @@ export function Tabs<T extends string>({
     const nextTab = tabs[nextIndex];
     if (!nextTab) return;
     if (nextTab.id !== resolvedActiveTab) {
+      pendingFocusTabRef.current = nextTab.id;
       onTabChange(nextTab.id);
+    } else {
+      pendingFocusTabRef.current = null;
     }
-    tabRefs.current.get(nextTab.id)?.focus();
   };
 
   const tabList = (
@@ -133,7 +150,15 @@ export function Tabs<T extends string>({
             aria-controls={panelId}
             tabIndex={selected ? 0 : -1}
             data-testid={tab.testId}
-            onClick={() => onTabChange(tab.id)}
+            onClick={() => {
+              pendingFocusTabRef.current = null;
+              onTabChange(tab.id);
+            }}
+            onFocus={() => {
+              if (selected) {
+                pendingFocusTabRef.current = null;
+              }
+            }}
             onKeyDown={(event) => handleKeyDown(event, index)}
             className={tabButtonClassName}
           >

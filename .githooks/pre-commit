@@ -29,7 +29,11 @@ while IFS= read -r -d '' path; do
         fuzz/*.rs|fuzz/Cargo.toml)
             check_fuzz=1
             ;;
-        *.rs|Cargo.toml|*/Cargo.toml|rustfmt.toml)
+        rustfmt.toml)
+            check_rust=1
+            check_fuzz=1
+            ;;
+        *.rs|Cargo.toml|*/Cargo.toml)
             check_rust=1
             ;;
     esac
@@ -38,7 +42,7 @@ while IFS= read -r -d '' path; do
         ui/*)
             check_ui=1
             ;;
-        docs/deck/source/*|docs/deck/build.py)
+        docs/deck/source/*|docs/deck/build.py|docs/deck/unbak-plan.html)
             check_deck=1
             ;;
         deploy/dev/*.py)
