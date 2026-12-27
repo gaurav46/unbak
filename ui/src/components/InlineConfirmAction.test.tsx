@@ -446,7 +446,7 @@ describe('InlineConfirmAction', () => {
         triggerLabel="Reset state"
         triggerAriaLabel="Reset state for partition public.events#001"
         confirmLabel="Reset"
-        confirmAriaLabel="Confirm reset checkpoint for partition public.events#001"
+        confirmAriaLabel="Reset checkpoint for partition public.events#001"
         confirmGroupLabel="Confirm reset checkpoint for partition public.events#001"
         onConfirm={onConfirm}
       />,
@@ -466,7 +466,7 @@ describe('InlineConfirmAction', () => {
     expect(screen.getByRole('button', { name: /^cancel$/i })).toHaveFocus();
 
     const confirmBtn = screen.getByRole('button', {
-      name: 'Confirm reset checkpoint for partition public.events#001',
+      name: 'Reset checkpoint for partition public.events#001',
     });
     expect(confirmBtn).toHaveTextContent('Reset');
     await user.click(confirmBtn);

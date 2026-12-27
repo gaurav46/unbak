@@ -12883,7 +12883,7 @@ describe('PipelinesRunsScreen', () => {
     );
     await user.click(
       within(table).getByRole('button', {
-        name: /confirm reset checkpoint for partition public\.events#001/i,
+        name: /^reset checkpoint for partition public\.events#001$/i,
       }),
     );
 
@@ -13868,7 +13868,7 @@ describe('PipelinesRunsScreen', () => {
       }),
     );
     const failedConfirmBtn = within(table).getByRole('button', {
-      name: /confirm reset checkpoint for partition public\.events#001/i,
+      name: /^reset checkpoint for partition public\.events#001$/i,
     });
     await user.click(failedConfirmBtn);
     await waitFor(() => {
@@ -13890,7 +13890,7 @@ describe('PipelinesRunsScreen', () => {
     );
     await user.click(
       within(table).getByRole('button', {
-        name: /confirm reset checkpoint for partition public\.events#001/i,
+        name: /^reset checkpoint for partition public\.events#001$/i,
       }),
     );
     await waitFor(() => {
@@ -13912,7 +13912,7 @@ describe('PipelinesRunsScreen', () => {
     );
     await user.click(
       within(table).getByRole('button', {
-        name: /confirm reset checkpoint for partition public\.events#002/i,
+        name: /^reset checkpoint for partition public\.events#002$/i,
       }),
     );
     await waitFor(() => {
@@ -13948,7 +13948,7 @@ describe('PipelinesRunsScreen', () => {
     );
     await user.click(
       within(detail).getByRole('button', {
-        name: /confirm reset checkpoint for partition public\.orders#001/i,
+        name: /^reset checkpoint for partition public\.orders#001$/i,
       }),
     );
     await waitFor(() => {
@@ -13961,6 +13961,148 @@ describe('PipelinesRunsScreen', () => {
     expect(
       within(detail).getByRole('button', { name: /retry partition public\.orders#001/i }),
     ).toHaveFocus();
+  });
+
+  it('falls back to the All origin chip on checkpoint reset when a partition retry is pending', async () => {
+    const user = userEvent.setup();
+    const runId = '00000000-0000-4000-800d-000000009725';
+    let resolveRetry: () => void = () => {};
+
+    let activeRun: Run = {
+      id: runId,
+      pipeline_id: PIPELINE_CLINICAL,
+      snapshot_id: '00000000-0000-4000-8003-000000000001',
+      policy_version_id: '00000000-0000-4000-8009-000000000002',
+      status: 'failed',
+      read_mode: 'streaming',
+      partitions_completed: 0,
+      partitions_total: 2,
+      data_committed: false,
+      post_job_results: [],
+      destination_targets: [],
+      rows_in: 100_000,
+      rows_out: 0,
+      bytes_written: 0,
+      key_versions: { hmac: 3 },
+      triggered_by: '00000000-0000-4000-8001-000000000005',
+      started_at: '2026-12-26T10:00:00Z',
+      finished_at: '2026-12-26T10:02:00Z',
+      commit_id: null,
+      stage_id: 'stage-9725',
+      partitions: [
+        {
+          id: '00000000-0000-4000-8010-000000009726',
+          run_id: runId,
+          partition_id: 'public.events#001',
+          table_schema: 'public',
+          table_name: 'events',
+          spec: { kind: 'full_table' },
+          status: 'failed',
+          attempts: 2,
+          max_attempts: 3,
+          lease_owner: null,
+          lease_expires_at: null,
+          started_at: '2026-12-26T10:00:00Z',
+          finished_at: '2026-12-26T10:01:00Z',
+          error_kind: 'transient',
+          error_detail: 'connection reset',
+          next_attempt_at: null,
+          write_manifest: null,
+          checkpoint: null,
+        },
+        {
+          id: '00000000-0000-4000-8010-000000009727',
+          run_id: runId,
+          partition_id: 'public.orders#001',
+          table_schema: 'public',
+          table_name: 'orders',
+          spec: { kind: 'full_table' },
+          status: 'failed',
+          attempts: 2,
+          max_attempts: 3,
+          lease_owner: null,
+          lease_expires_at: null,
+          started_at: '2026-12-26T10:01:00Z',
+          finished_at: '2026-12-26T10:02:00Z',
+          error_kind: 'transient',
+          error_detail: 'socket timeout',
+          next_attempt_at: null,
+          write_manifest: null,
+          checkpoint: {
+            cursor: { kind: 'pg_ctid', block: 900, offset: 2 },
+            rows_processed: 60_000,
+            bytes_processed: 6_000_000,
+            staged_artifacts: [],
+          },
+        },
+      ],
+    };
+
+    server.use(
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json(runListPage([activeRun]))),
+      http.get(`${API_BASE}/runs/${runId}`, () => HttpResponse.json(activeRun)),
+      http.post(
+        `${API_BASE}/runs/${runId}/retry-failed`,
+        () =>
+          new Promise((resolve) => {
+            resolveRetry = () => resolve(HttpResponse.json(activeRun));
+          }),
+      ),
+      http.post(
+        `${API_BASE}/runs/${runId}/partitions/:partitionId/reset-checkpoint`,
+        ({ params }) => {
+          const targetId = String(params.partitionId);
+          activeRun = {
+            ...activeRun,
+            partitions: activeRun.partitions.map((p) =>
+              p.id === targetId ? { ...p, checkpoint: null } : p,
+            ),
+          };
+          return HttpResponse.json(activeRun);
+        },
+      ),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+
+    const detail = await screen.findByRole('article', { name: `Run ${runId}` });
+    await user.click(within(detail).getByRole('button', { name: /^All partitions/i }));
+    const table = within(detail).getByRole('table', { name: 'Run partitions' });
+
+    // Start an in-flight retry on events#001 so sibling Retry buttons become disabled.
+    await user.click(
+      within(table).getByRole('button', { name: /retry partition public\.events#001/i }),
+    );
+    await waitFor(() => {
+      expect(
+        within(table).getByRole('button', { name: /retry partition public\.orders#001/i }),
+      ).toBeDisabled();
+    });
+
+    // Confirm checkpoint reset on orders#001 while retry is pending -> falls back to All chip.
+    await user.click(
+      within(table).getByRole('button', {
+        name: /reset state for partition public\.orders#001/i,
+      }),
+    );
+    await user.click(
+      within(table).getByRole('button', {
+        name: /^reset checkpoint for partition public\.orders#001$/i,
+      }),
+    );
+    await waitFor(() => {
+      expect(
+        within(table).queryByRole('button', {
+          name: /reset state for partition public\.orders#001/i,
+        }),
+      ).not.toBeInTheDocument();
+    });
+    const originGroup = within(detail).getByRole('group', {
+      name: /filter partitions by failure origin/i,
+    });
+    expect(within(originGroup).getByRole('button', { name: /^all \(2\)$/i })).toHaveFocus();
+
+    resolveRetry();
   });
 
   it('restores focus to the All chip from both Reset filters buttons and announces filter changes in a persistent live status region', async () => {

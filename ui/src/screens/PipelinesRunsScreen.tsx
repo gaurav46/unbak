@@ -7513,7 +7513,7 @@ function PartitionResetStateControl({
       triggerTitle={resetDisabledReason}
       triggerDisabled={!canExecute || isResetPending}
       confirmLabel="Reset"
-      confirmAriaLabel={`Confirm reset checkpoint for partition ${partition.partition_id}`}
+      confirmAriaLabel={`Reset checkpoint for partition ${partition.partition_id}`}
       confirmPendingLabel={isResettingThisPartition ? 'Resetting…' : undefined}
       confirmGroupLabel={`Confirm reset checkpoint for partition ${partition.partition_id}`}
       confirmSummary={
@@ -7585,7 +7585,9 @@ function PartitionRowActions({
 
   const showRetryButton = display.canRetryRow && !(isConfirmingReset && canResetRow);
   const resetFallbackFocusRef =
-    display.canRetryRow && canExecute && hasActiveStage ? retryButtonRef : fallbackOriginFocusRef;
+    display.canRetryRow && canExecute && hasActiveStage && !isRetryPending
+      ? retryButtonRef
+      : fallbackOriginFocusRef;
 
   return (
     <div
