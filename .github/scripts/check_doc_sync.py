@@ -87,7 +87,7 @@ BANNED_HELM_VALUES_TERMS: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
     (
         re.compile(r"\bsqlx\b", re.IGNORECASE),
-        "embedded raw SQL migrations in crates/unbak-server/src/sql.rs",
+        "raw SQL migrations in migrations/*.sql",
     ),
 )
 COMPOSE_RUSTUP_TOOLCHAIN_RE = re.compile(
