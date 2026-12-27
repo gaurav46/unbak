@@ -92,6 +92,7 @@ import { sameStringSet, type RegisterDirtyGuard, type RequestNavigation } from '
 import { formatTimestamp } from '../lib/format';
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 import { useFocusHandoff } from '../lib/useFocusHandoff';
+import { usePendingIds } from '../lib/usePendingIds';
 
 interface EventOption {
   kind: RealtimeEventKind;
@@ -882,10 +883,10 @@ export function NotificationChannelsPanel({
     kind: 'ok' | 'err';
     text: string;
   } | null>(null);
-  const [testingChannelId, setTestingChannelId] = useState<string | null>(null);
-  const [togglingChannelId, setTogglingChannelId] = useState<string | null>(null);
-  const [deletingChannelId, setDeletingChannelId] = useState<string | null>(null);
-  const [retryingDeliveryId, setRetryingDeliveryId] = useState<string | null>(null);
+  const { isPending: isTestingChannel, run: runTestChannel } = usePendingIds();
+  const { isPending: isTogglingChannel, run: runToggleChannel } = usePendingIds();
+  const { isPending: isDeletingChannel, run: runDeleteChannel } = usePendingIds();
+  const { isPending: isRetryingDelivery, run: runRetryDelivery } = usePendingIds();
   const [expandedDeliveryId, setExpandedDeliveryId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [createSecretTarget, setCreateSecretTarget] = useState<
@@ -1971,99 +1972,95 @@ export function NotificationChannelsPanel({
   }, [payloadMode, payloadProperties]);
 
   const handleToggleEnabled = async (channel: NotificationChannel) => {
-    setChannelFeedback(null);
-    setTogglingChannelId(channel.id);
-    const nextEnabled = !channel.enabled;
-    try {
-      await updateChannel.mutateAsync({
-        id: channel.id,
-        body: { enabled: nextEnabled },
-      });
-      if (editingId === channel.id) {
-        setEnabled(nextEnabled);
-        setEditBaseline((prev) => (prev ? { ...prev, enabled: nextEnabled } : prev));
+    await runToggleChannel(channel.id, async () => {
+      setChannelFeedback(null);
+      const nextEnabled = !channel.enabled;
+      try {
+        await updateChannel.mutateAsync({
+          id: channel.id,
+          body: { enabled: nextEnabled },
+        });
+        if (editingId === channel.id) {
+          setEnabled(nextEnabled);
+          setEditBaseline((prev) => (prev ? { ...prev, enabled: nextEnabled } : prev));
+        }
+        setChannelFeedback({
+          kind: 'ok',
+          text: `${channel.name} ${nextEnabled ? 'enabled' : 'paused'}.`,
+        });
+      } catch (err) {
+        setChannelFeedback({ kind: 'err', text: errorMessage(err) });
       }
-      setChannelFeedback({
-        kind: 'ok',
-        text: `${channel.name} ${nextEnabled ? 'enabled' : 'paused'}.`,
-      });
-    } catch (err) {
-      setChannelFeedback({ kind: 'err', text: errorMessage(err) });
-    } finally {
-      setTogglingChannelId(null);
-    }
+    });
   };
 
   const handleSendTest = async (channel: NotificationChannel) => {
-    setChannelFeedback(null);
-    setTestingChannelId(channel.id);
-    try {
-      const delivery = await testChannel.mutateAsync(channel.id);
-      if (delivery.status === 'delivered') {
-        const protocol = channel.kind === 'email' ? 'SMTP' : 'HTTP';
-        const fallbackCode = channel.kind === 'email' ? 250 : 200;
-        setChannelFeedback({
-          kind: 'ok',
-          text: `Test notification delivered to "${channel.name}" (${protocol} ${delivery.http_status ?? fallbackCode}).`,
-        });
-      } else {
-        setChannelFeedback({
-          kind: 'err',
-          text: `Test notification to "${channel.name}" ${delivery.status}${delivery.error_detail ? `: ${delivery.error_detail}` : ''}.`,
-        });
+    await runTestChannel(channel.id, async () => {
+      setChannelFeedback(null);
+      try {
+        const delivery = await testChannel.mutateAsync(channel.id);
+        if (delivery.status === 'delivered') {
+          const protocol = channel.kind === 'email' ? 'SMTP' : 'HTTP';
+          const fallbackCode = channel.kind === 'email' ? 250 : 200;
+          setChannelFeedback({
+            kind: 'ok',
+            text: `Test notification delivered to "${channel.name}" (${protocol} ${delivery.http_status ?? fallbackCode}).`,
+          });
+        } else {
+          setChannelFeedback({
+            kind: 'err',
+            text: `Test notification to "${channel.name}" ${delivery.status}${delivery.error_detail ? `: ${delivery.error_detail}` : ''}.`,
+          });
+        }
+      } catch (err) {
+        setChannelFeedback({ kind: 'err', text: errorMessage(err) });
       }
-    } catch (err) {
-      setChannelFeedback({ kind: 'err', text: errorMessage(err) });
-    } finally {
-      setTestingChannelId(null);
-    }
+    });
   };
 
   const handleDelete = async (channel: NotificationChannel) => {
-    setChannelFeedback(null);
-    setDeletingChannelId(channel.id);
-    try {
-      await deleteChannel.mutateAsync(channel.id);
-      if (editingId === channel.id) {
-        resetFormToNewRaw();
+    await runDeleteChannel(channel.id, async () => {
+      setChannelFeedback(null);
+      try {
+        await deleteChannel.mutateAsync(channel.id);
+        if (editingId === channel.id) {
+          resetFormToNewRaw();
+        }
+        if (deliveryChannelFilter === channel.id) {
+          setDeliveryChannelFilter('');
+        }
+        setConfirmDeleteId((prev) => (prev === channel.id ? null : prev));
+        setChannelFeedback({ kind: 'ok', text: `Deleted alert channel "${channel.name}".` });
+      } catch (err) {
+        setChannelFeedback({ kind: 'err', text: errorMessage(err) });
+        throw err;
       }
-      if (deliveryChannelFilter === channel.id) {
-        setDeliveryChannelFilter('');
-      }
-      setConfirmDeleteId(null);
-      setChannelFeedback({ kind: 'ok', text: `Deleted alert channel "${channel.name}".` });
-    } catch (err) {
-      setChannelFeedback({ kind: 'err', text: errorMessage(err) });
-      throw err;
-    } finally {
-      setDeletingChannelId(null);
-    }
+    });
   };
 
   const handleRetryDelivery = async (delivery: NotificationDelivery) => {
-    setDeliveryFeedback(null);
-    setRetryingDeliveryId(delivery.id);
-    try {
-      const replayed = await retryDelivery.mutateAsync(delivery.id);
-      if (replayed.status === 'delivered') {
-        const protocol = replayed.channel_kind === 'email' ? 'SMTP' : 'HTTP';
-        const fallbackCode = replayed.channel_kind === 'email' ? 250 : 200;
-        setDeliveryFeedback({
-          kind: 'ok',
-          text: `Replayed delivery to "${replayed.channel_name}" (${protocol} ${replayed.http_status ?? fallbackCode}).`,
-        });
-      } else {
-        setDeliveryFeedback({
-          kind: 'err',
-          text: `Replay to "${replayed.channel_name}" ${replayed.status}${replayed.error_detail ? `: ${replayed.error_detail}` : ''}.`,
-        });
+    await runRetryDelivery(delivery.id, async () => {
+      setDeliveryFeedback(null);
+      try {
+        const replayed = await retryDelivery.mutateAsync(delivery.id);
+        if (replayed.status === 'delivered') {
+          const protocol = replayed.channel_kind === 'email' ? 'SMTP' : 'HTTP';
+          const fallbackCode = replayed.channel_kind === 'email' ? 250 : 200;
+          setDeliveryFeedback({
+            kind: 'ok',
+            text: `Replayed delivery to "${replayed.channel_name}" (${protocol} ${replayed.http_status ?? fallbackCode}).`,
+          });
+        } else {
+          setDeliveryFeedback({
+            kind: 'err',
+            text: `Replay to "${replayed.channel_name}" ${replayed.status}${replayed.error_detail ? `: ${replayed.error_detail}` : ''}.`,
+          });
+        }
+        setExpandedDeliveryId(replayed.id);
+      } catch (err) {
+        setDeliveryFeedback({ kind: 'err', text: errorMessage(err) });
       }
-      setExpandedDeliveryId(replayed.id);
-    } catch (err) {
-      setDeliveryFeedback({ kind: 'err', text: errorMessage(err) });
-    } finally {
-      setRetryingDeliveryId(null);
-    }
+    });
   };
 
   const renderWebhookEndpointUrlField = (placeholder: string) => (
@@ -2279,9 +2276,9 @@ export function NotificationChannelsPanel({
               {channels.map((channel) => {
                 const isSlack = channel.kind === 'slack_webhook';
                 const isEmail = channel.kind === 'email';
-                const isTesting = testingChannelId === channel.id;
-                const isToggling = togglingChannelId === channel.id;
-                const isDeleting = deletingChannelId === channel.id && deleteChannel.isPending;
+                const isTesting = isTestingChannel(channel.id);
+                const isToggling = isTogglingChannel(channel.id);
+                const isDeleting = isDeletingChannel(channel.id);
                 const isEditing = editingId === channel.id;
                 const isConfirmingDelete = confirmDeleteId === channel.id;
                 const isRowLockedForDelete = isConfirmingDelete || isDeleting;
@@ -3916,7 +3913,7 @@ export function NotificationChannelsPanel({
                   const badge = deliveryStatusBadge(delivery);
                   const BadgeIcon = badge.Icon;
                   const isExpanded = expandedDeliveryId === delivery.id;
-                  const isRetrying = retryingDeliveryId === delivery.id;
+                  const isRetrying = isRetryingDelivery(delivery.id);
                   const canRetry = delivery.status === 'failed' || delivery.status === 'blocked';
                   const detailRowId = `delivery-detail-${delivery.id}`;
                   const shortDeliveryId = delivery.id.slice(0, 8);
