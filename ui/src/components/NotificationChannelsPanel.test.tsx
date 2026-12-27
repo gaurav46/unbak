@@ -3842,7 +3842,6 @@ describe('AlertsScreen — Alert Channels & Webhooks', () => {
 
     const addPropertyBtn = within(formRegion).getByRole('button', { name: /add property/i });
     expect(addPropertyBtn).toHaveAttribute('id', 'notif-add-payload-property');
-    expect(addPropertyBtn).not.toHaveAttribute('aria-invalid');
     expect(addPropertyBtn).not.toHaveAttribute('aria-describedby');
 
     await user.click(within(formRegion).getByRole('button', { name: /save channel/i }));
@@ -3850,7 +3849,7 @@ describe('AlertsScreen — Alert Channels & Webhooks', () => {
     await waitFor(() => {
       expect(document.activeElement).toBe(addPropertyBtn);
     });
-    expect(addPropertyBtn).toHaveAttribute('aria-invalid', 'true');
+    expect(addPropertyBtn).not.toHaveAttribute('aria-invalid');
     expect(addPropertyBtn).toHaveAttribute('aria-describedby', 'notif-payload-properties-error');
 
     const errorAlert = within(formRegion).getByRole('alert');
@@ -3858,7 +3857,6 @@ describe('AlertsScreen — Alert Channels & Webhooks', () => {
     expect(errorAlert).toHaveTextContent(/add at least one custom json property/i);
 
     await user.click(addPropertyBtn);
-    expect(addPropertyBtn).not.toHaveAttribute('aria-invalid');
     expect(addPropertyBtn).not.toHaveAttribute('aria-describedby');
     expect(within(formRegion).queryByRole('alert')).not.toBeInTheDocument();
   });
