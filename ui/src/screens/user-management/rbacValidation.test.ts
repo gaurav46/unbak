@@ -80,10 +80,17 @@ describe('validateEmailAddress', () => {
     const invalid255 = `${valid254}x`;
     expect(invalid255.length).toBe(255);
     expect(validateEmailAddress(invalid255, { required: true })).toBe(
-      'Email address must be at most 254 characters.',
+      'Email address must be at most 254 UTF-8 bytes.',
     );
     expect(validateEmailAddress(invalid255, { required: false })).toBe(
-      'Email address must be at most 254 characters.',
+      'Email address must be at most 254 UTF-8 bytes.',
+    );
+
+    const multiByteOver254 = `${'é'.repeat(124)}@acme.io`;
+    expect(multiByteOver254.length).toBeLessThanOrEqual(254);
+    expect(new TextEncoder().encode(multiByteOver254).length).toBeGreaterThan(254);
+    expect(validateEmailAddress(multiByteOver254, { required: true })).toBe(
+      'Email address must be at most 254 UTF-8 bytes.',
     );
   });
 

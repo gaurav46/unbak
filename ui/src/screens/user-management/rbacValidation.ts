@@ -99,7 +99,7 @@ export function validateEmailAddress(
     return options.required ? 'Enter a valid email address.' : undefined;
   }
   if (utf8Encoder.encode(trimmed).length > MAX_EMAIL_ADDRESS_LEN) {
-    return `Email address must be at most ${MAX_EMAIL_ADDRESS_LEN} characters.`;
+    return `Email address must be at most ${MAX_EMAIL_ADDRESS_LEN} UTF-8 bytes.`;
   }
   if (hasControlOrWhitespace(trimmed)) {
     return 'Email address must not contain whitespace or control characters.';
