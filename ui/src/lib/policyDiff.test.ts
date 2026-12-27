@@ -733,4 +733,66 @@ describe('diffPolicyDefinitions', () => {
     expect(clearedDiff[0]?.before).toContain('comment="Tokenized with shared patient key"');
     expect(clearedDiff[0]?.after).not.toContain('comment=');
   });
+
+  it('surfaces fk_override toggles on columns and policy-level virtual_foreign_keys changes', () => {
+    const beforeDef: PolicyDefinition = {
+      tables: [
+        {
+          schema_name: 'dbo',
+          table_name: 'Encounters',
+          columns: [
+            {
+              column: 'patient_id',
+              action: 'keep',
+              classification: 'phi.direct',
+            },
+          ],
+        },
+      ],
+    };
+
+    const afterDef: PolicyDefinition = {
+      virtual_foreign_keys: [
+        {
+          name: 'vfk_encounters_patient',
+          child_schema: 'dbo',
+          child_table: 'Encounters',
+          child_columns: ['patient_id'],
+          parent_schema: 'dbo',
+          parent_table: 'Patients',
+          parent_columns: ['patient_id'],
+        },
+      ],
+      tables: [
+        {
+          schema_name: 'dbo',
+          table_name: 'Encounters',
+          columns: [
+            {
+              column: 'patient_id',
+              action: 'null',
+              classification: 'phi.direct',
+              fk_override: true,
+            },
+          ],
+        },
+      ],
+    };
+
+    const diff = diffPolicyDefinitions(beforeDef, afterDef);
+    expect(diff).toEqual(
+      expect.arrayContaining([
+        {
+          changeType: 'added',
+          table: '(policy)',
+          target: 'virtual foreign keys',
+          before: null,
+          after: 'vfk_encounters_patient:dbo.Encounters(patient_id)->dbo.Patients(patient_id)',
+        },
+      ]),
+    );
+    const colDiff = diff.find((d) => d.target === 'column patient_id');
+    expect(colDiff?.changeType).toBe('changed');
+    expect(colDiff?.after).toContain('fk_override=true');
+  });
 });

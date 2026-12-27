@@ -14,6 +14,7 @@ use crate::model::{
     IncrementalTableConfig, IncrementalWriteStrategy, NoMatchFallback, ParseErrorFallback,
     PathMaskRule, PolicySpec, PolicyState, RegexMaskRule, RowRule, TableMode, TablePolicy,
     validate_custom_categories, validate_link_group, validate_max_categories,
+    validate_max_partitions,
 };
 use crate::predicate::RowPredicate;
 use crate::regex_mask::{
@@ -283,6 +284,12 @@ impl PolicyCompiler {
         // Validate entity bindings and build entity_type -> key_column map.
         let entity_keys = build_entity_key_map(table_policy, &catalog_cols, &table_name)?;
 
+        let table_col_rules: BTreeMap<&str, &ColumnRule> = table_policy
+            .columns
+            .iter()
+            .map(|c| (c.name.as_str(), &c.rule))
+            .collect();
+
         let mut seen_cols = BTreeSet::new();
         let mut output_columns = Vec::new();
         let mut required_key_refs = BTreeSet::new();
@@ -324,6 +331,7 @@ impl PolicyCompiler {
                 entity_key_column,
                 link_group,
                 consistency_key_column,
+                partition_by_columns,
             } = validate_column_rule(
                 &table_name,
                 col_meta,
@@ -332,6 +340,7 @@ impl PolicyCompiler {
                 table_policy.entity_binding.as_ref(),
                 &entity_keys,
                 &catalog_cols,
+                &table_col_rules,
                 &mut required_key_refs,
             )?;
 
@@ -362,6 +371,9 @@ impl PolicyCompiler {
             if let Some(ref ref_col) = consistency_key_column {
                 helper_cols.insert(ref_col.clone());
             }
+            for part_col in &partition_by_columns {
+                helper_cols.insert(part_col.clone());
+            }
 
             let compiled_rule = match &col_pol.rule {
                 ColumnRule::Fake { key_ref, kind, .. } => ColumnRule::Fake {
@@ -369,6 +381,20 @@ impl PolicyCompiler {
                     kind: *kind,
                     link_group: link_group.clone(),
                     consistent_with: consistency_key_column.clone(),
+                },
+                ColumnRule::Categorical {
+                    consistent,
+                    key_ref,
+                    max_categories,
+                    max_partitions,
+                    ..
+                } => ColumnRule::Categorical {
+                    consistent: *consistent,
+                    key_ref: key_ref.clone(),
+                    max_categories: *max_categories,
+                    consistent_with: consistency_key_column.clone(),
+                    partition_by: partition_by_columns,
+                    max_partitions: *max_partitions,
                 },
                 other => other.clone(),
             };
@@ -589,6 +615,7 @@ impl PolicyCompiler {
                         entity_key_column,
                         link_group,
                         consistency_key_column,
+                        partition_by_columns,
                     } = validate_column_rule(
                         &table_name,
                         col_meta,
@@ -597,6 +624,7 @@ impl PolicyCompiler {
                         table_policy.entity_binding.as_ref(),
                         &entity_keys,
                         &catalog_cols,
+                        &table_col_rules,
                         &mut required_key_refs,
                     )?;
 
@@ -639,6 +667,9 @@ impl PolicyCompiler {
                     if let Some(ref ref_col) = consistency_key_column {
                         helper_cols.insert(ref_col.clone());
                     }
+                    for part_col in &partition_by_columns {
+                        helper_cols.insert(part_col.clone());
+                    }
 
                     let compiled_rule = match rule {
                         ColumnRule::Fake { key_ref, kind, .. } => ColumnRule::Fake {
@@ -646,6 +677,20 @@ impl PolicyCompiler {
                             kind: *kind,
                             link_group,
                             consistent_with: consistency_key_column.clone(),
+                        },
+                        ColumnRule::Categorical {
+                            consistent,
+                            key_ref,
+                            max_categories,
+                            max_partitions,
+                            ..
+                        } => ColumnRule::Categorical {
+                            consistent: *consistent,
+                            key_ref: key_ref.clone(),
+                            max_categories: *max_categories,
+                            consistent_with: consistency_key_column.clone(),
+                            partition_by: partition_by_columns,
+                            max_partitions: *max_partitions,
                         },
                         other => other.clone(),
                     };
@@ -661,6 +706,8 @@ impl PolicyCompiler {
                 }
             }
         }
+
+        validate_categorical_partition_cycles(&table_name, &output_columns, &conditional_rules)?;
 
         // Build minimal projection: output columns in policy order, followed by any hidden helper
         // columns needed by transforms or row predicates.
@@ -1038,6 +1085,145 @@ fn validate_consistent_with(
     Ok(Some(trimmed.to_owned()))
 }
 
+fn validate_categorical_partition_by(
+    table_name: &str,
+    col_name: &str,
+    partition_by: &[String],
+    catalog_cols: &BTreeMap<&str, &ColumnMeta>,
+    table_col_rules: &BTreeMap<&str, &ColumnRule>,
+) -> Result<Vec<String>> {
+    if partition_by.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut seen = BTreeSet::new();
+    let mut normalized = Vec::with_capacity(partition_by.len());
+    for raw in partition_by {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(PolicyError::InvalidRule {
+                table: table_name.to_owned(),
+                column: col_name.to_owned(),
+                reason: "`categorical` `partition_by` entries must be non-empty column names"
+                    .to_owned(),
+            });
+        }
+        if !catalog_cols.contains_key(trimmed) {
+            return Err(PolicyError::UnknownColumn {
+                table: table_name.to_owned(),
+                column: trimmed.to_owned(),
+            });
+        }
+        if trimmed == col_name {
+            return Err(PolicyError::InvalidRule {
+                table: table_name.to_owned(),
+                column: col_name.to_owned(),
+                reason: format!(
+                    "`categorical` `partition_by` cannot reference target column `{col_name}` itself"
+                ),
+            });
+        }
+        if !seen.insert(trimmed) {
+            return Err(PolicyError::InvalidRule {
+                table: table_name.to_owned(),
+                column: col_name.to_owned(),
+                reason: format!(
+                    "`categorical` `partition_by` contains duplicate column `{trimmed}`"
+                ),
+            });
+        }
+        if let Some(ref_rule) = table_col_rules.get(trimmed)
+            && !matches!(ref_rule, ColumnRule::Keep | ColumnRule::Categorical { .. })
+        {
+            return Err(PolicyError::InvalidRule {
+                table: table_name.to_owned(),
+                column: col_name.to_owned(),
+                reason: format!(
+                    "`categorical` `partition_by` column `{trimmed}` must use `keep`, `categorical`, or be omitted as a hidden source column"
+                ),
+            });
+        }
+        normalized.push(trimmed.to_owned());
+    }
+    Ok(normalized)
+}
+
+fn validate_categorical_partition_cycles(
+    table_name: &str,
+    output_columns: &[CompiledColumnPlan],
+    conditional_rules: &[CompiledConditionalRule],
+) -> Result<()> {
+    let mut edges: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for col in output_columns {
+        if let ColumnRule::Categorical { partition_by, .. } = &col.rule
+            && !partition_by.is_empty()
+        {
+            let entry = edges.entry(col.name.as_str()).or_default();
+            for dep in partition_by {
+                entry.insert(dep.as_str());
+            }
+        }
+    }
+    for cond in conditional_rules {
+        if let ColumnRule::Categorical { partition_by, .. } = &cond.rule
+            && !partition_by.is_empty()
+        {
+            let entry = edges.entry(cond.column.as_str()).or_default();
+            for dep in partition_by {
+                entry.insert(dep.as_str());
+            }
+        }
+    }
+    if edges.is_empty() {
+        return Ok(());
+    }
+
+    // 0 = unvisited, 1 = visiting (on current recursion stack), 2 = visited
+    let mut state: BTreeMap<&str, u8> = BTreeMap::new();
+    let mut stack: Vec<&str> = Vec::new();
+
+    for &start in edges.keys() {
+        if state.get(start).copied().unwrap_or(0) != 0 {
+            continue;
+        }
+        if let Some(cycle_col) = dfs_partition_cycle(start, &edges, &mut state, &mut stack) {
+            return Err(PolicyError::InvalidRule {
+                table: table_name.to_owned(),
+                column: cycle_col.to_owned(),
+                reason: format!(
+                    "`categorical` `partition_by` dependency cycle detected involving column `{cycle_col}`"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn dfs_partition_cycle<'a>(
+    node: &'a str,
+    edges: &BTreeMap<&'a str, BTreeSet<&'a str>>,
+    state: &mut BTreeMap<&'a str, u8>,
+    stack: &mut Vec<&'a str>,
+) -> Option<&'a str> {
+    state.insert(node, 1);
+    stack.push(node);
+    if let Some(neighbors) = edges.get(node) {
+        for &next in neighbors {
+            match state.get(next).copied().unwrap_or(0) {
+                1 => return Some(next),
+                0 => {
+                    if let Some(found) = dfs_partition_cycle(next, edges, state, stack) {
+                        return Some(found);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    stack.pop();
+    state.insert(node, 2);
+    None
+}
+
 #[expect(clippy::too_many_arguments)]
 fn validate_date_shift(
     table_name: &str,
@@ -1109,6 +1295,7 @@ fn validate_date_shift(
         entity_key_column: key_col,
         link_group: None,
         consistency_key_column,
+        partition_by_columns: Vec::new(),
     })
 }
 
@@ -1159,6 +1346,7 @@ struct ValidatedColumnRule {
     entity_key_column: Option<String>,
     link_group: Option<String>,
     consistency_key_column: Option<String>,
+    partition_by_columns: Vec<String>,
 }
 
 const fn plain_rule(ty: LogicalType, nullable: bool) -> ValidatedColumnRule {
@@ -1169,6 +1357,7 @@ const fn plain_rule(ty: LogicalType, nullable: bool) -> ValidatedColumnRule {
         entity_key_column: None,
         link_group: None,
         consistency_key_column: None,
+        partition_by_columns: Vec::new(),
     }
 }
 
@@ -1181,6 +1370,7 @@ fn validate_column_rule(
     primary_binding: Option<&EntityBinding>,
     entity_keys: &BTreeMap<EntityType, String>,
     catalog_cols: &BTreeMap<&str, &ColumnMeta>,
+    table_col_rules: &BTreeMap<&str, &ColumnRule>,
     required_key_refs: &mut BTreeSet<String>,
 ) -> Result<ValidatedColumnRule> {
     if let Some(ent) = entity_override {
@@ -1241,6 +1431,7 @@ fn validate_column_rule(
                     entity_key_column: None,
                     link_group: None,
                     consistency_key_column,
+                    partition_by_columns: Vec::new(),
                 })
             } else {
                 if let Some(kr) = key_ref.as_deref()
@@ -1287,6 +1478,7 @@ fn validate_column_rule(
                 entity_key_column: None,
                 link_group: None,
                 consistency_key_column: None,
+                partition_by_columns: Vec::new(),
             })
         }
         ColumnRule::Fake {
@@ -1426,6 +1618,7 @@ fn validate_column_rule(
                     entity_key_column: None,
                     link_group: None,
                     consistency_key_column,
+                    partition_by_columns: Vec::new(),
                 })
             } else {
                 if consistent_with.is_some() {
@@ -1461,6 +1654,8 @@ fn validate_column_rule(
             key_ref,
             max_categories,
             consistent_with,
+            partition_by,
+            max_partitions,
         } => {
             require_utf8(table_name, col_meta, "categorical")?;
             validate_max_categories(*max_categories).map_err(|reason| {
@@ -1470,7 +1665,21 @@ fn validate_column_rule(
                     reason,
                 }
             })?;
-            validate_optional_consistent_key(
+            validate_max_partitions(*max_partitions).map_err(|reason| {
+                PolicyError::InvalidRule {
+                    table: table_name.to_owned(),
+                    column: col_meta.name.clone(),
+                    reason,
+                }
+            })?;
+            let partition_by_columns = validate_categorical_partition_by(
+                table_name,
+                &col_meta.name,
+                partition_by,
+                catalog_cols,
+                table_col_rules,
+            )?;
+            let mut validated = validate_optional_consistent_key(
                 table_name,
                 col_meta,
                 "categorical",
@@ -1482,7 +1691,9 @@ fn validate_column_rule(
                 entity_keys,
                 catalog_cols,
                 required_key_refs,
-            )
+            )?;
+            validated.partition_by_columns = partition_by_columns;
+            Ok(validated)
         }
         ColumnRule::CustomCategorical {
             values,
@@ -1558,6 +1769,7 @@ fn validate_optional_consistent_key(
             entity_key_column: key_col,
             link_group: None,
             consistency_key_column,
+            partition_by_columns: Vec::new(),
         })
     } else {
         if let Some(kr) = key_ref
@@ -1639,6 +1851,7 @@ fn validate_fake(
         entity_key_column: key_col,
         link_group: normalized_group,
         consistency_key_column,
+        partition_by_columns: Vec::new(),
     })
 }
 
@@ -1952,6 +2165,7 @@ fn validate_semi_structured_mask(
         entity_key_column: resolved_key_col,
         link_group: None,
         consistency_key_column: None,
+        partition_by_columns: Vec::new(),
     })
 }
 
@@ -2023,6 +2237,7 @@ fn validate_regex_mask(
         entity_key_column: resolved_key_col,
         link_group: None,
         consistency_key_column: None,
+        partition_by_columns: Vec::new(),
     })
 }
 
@@ -2107,18 +2322,45 @@ fn validate_generalize(
                 });
             }
         }
-        GeneralizeMode::YearOnly => {
+        GeneralizeMode::YearOnly | GeneralizeMode::MonthOnly | GeneralizeMode::DayOnly => {
             if !matches!(
                 col_meta.logical_type,
                 LogicalType::Date32
                     | LogicalType::TimestampMicrosecond
                     | LogicalType::TimestampNanosecond
             ) {
+                let mode_name = match mode {
+                    GeneralizeMode::YearOnly => "year_only",
+                    GeneralizeMode::MonthOnly => "month_only",
+                    GeneralizeMode::DayOnly => "day_only",
+                    _ => unreachable!(),
+                };
                 return Err(PolicyError::InvalidRule {
                     table: table_name.to_owned(),
                     column: col_meta.name.clone(),
                     reason: format!(
-                        "`generalize(year_only)` requires Date32 or Timestamp, got `{}`",
+                        "`generalize({mode_name})` requires Date32 or Timestamp, got `{}`",
+                        col_meta.logical_type
+                    ),
+                });
+            }
+        }
+        GeneralizeMode::HourOnly | GeneralizeMode::MinuteOnly | GeneralizeMode::SecondOnly => {
+            if !matches!(
+                col_meta.logical_type,
+                LogicalType::TimestampMicrosecond | LogicalType::TimestampNanosecond
+            ) {
+                let mode_name = match mode {
+                    GeneralizeMode::HourOnly => "hour_only",
+                    GeneralizeMode::MinuteOnly => "minute_only",
+                    GeneralizeMode::SecondOnly => "second_only",
+                    _ => unreachable!(),
+                };
+                return Err(PolicyError::InvalidRule {
+                    table: table_name.to_owned(),
+                    column: col_meta.name.clone(),
+                    reason: format!(
+                        "`generalize({mode_name})` requires TimestampMicrosecond or TimestampNanosecond, got `{}`",
                         col_meta.logical_type
                     ),
                 });
@@ -2232,17 +2474,20 @@ mod semi_structured_tests {
                         },
                         entity_override: None,
                         comment: None,
+                        fk_override: false,
                     },
                     ColumnPolicy {
                         name: col_name.to_owned(),
                         rule,
                         entity_override: None,
                         comment: None,
+                        fk_override: false,
                     },
                 ],
                 row_rules: Vec::new(),
                 incremental: None,
             }],
+            virtual_foreign_keys: Vec::new(),
         };
         let classifications = BTreeMap::from([
             ("patient_id".to_owned(), ClassificationLabel::PhiDirect),
@@ -2557,17 +2802,20 @@ mod semi_structured_tests {
                                 },
                                 entity_override: None,
                                 comment: None,
+                                fk_override: false,
                             },
                             ColumnPolicy {
                                 name: "amount".to_owned(),
                                 rule,
                                 entity_override: None,
                                 comment: None,
+                                fk_override: false,
                             },
                         ],
                         row_rules: Vec::new(),
                         incremental: None,
                     }],
+                    virtual_foreign_keys: Vec::new(),
                 };
                 let classifications = BTreeMap::from([
                     ("patient_id".to_owned(), ClassificationLabel::PhiDirect),
@@ -2795,6 +3043,7 @@ mod semi_structured_tests {
             rule,
             entity_override: None,
             comment: None,
+            fk_override: false,
         }];
         if !row_rules.is_empty() {
             columns.push(ColumnPolicy {
@@ -2802,6 +3051,7 @@ mod semi_structured_tests {
                 rule: ColumnRule::Keep,
                 entity_override: None,
                 comment: None,
+                fk_override: false,
             });
         }
         PolicySpec {
@@ -2819,6 +3069,7 @@ mod semi_structured_tests {
                 row_rules,
                 incremental: None,
             }],
+            virtual_foreign_keys: Vec::new(),
         }
     }
 
@@ -3101,6 +3352,7 @@ mod semi_structured_tests {
                 incremental: None,
             }],
             subsetting: None,
+            virtual_foreign_keys: Vec::new(),
         };
 
         // Valid policy: `account_id` is omitted from output (hidden), yet referenced by `consistent_with`
@@ -3153,6 +3405,8 @@ mod semi_structured_tests {
                     key_ref: Some("k-cat".to_owned()),
                     consistent_with: Some("account_id".to_owned()),
                     max_categories: None,
+                    partition_by: Vec::new(),
+                    max_partitions: None,
                 },
             ),
             ColumnPolicy::new(
@@ -3323,6 +3577,7 @@ mod semi_structured_tests {
                 row_rules: vec![],
             }],
             subsetting: None,
+            virtual_foreign_keys: Vec::new(),
         };
 
         let base_cols = vec![

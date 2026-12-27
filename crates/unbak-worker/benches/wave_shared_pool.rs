@@ -157,6 +157,7 @@ impl WideWaveSource {
             environment: EnvironmentTag::LowerEnv,
             tables: table_policies,
             subsetting: None,
+            virtual_foreign_keys: Vec::new(),
         };
         let plan = PolicyCompiler::compile_policy(&policy, &catalog, &cls)
             .expect("compile wide wave policy");

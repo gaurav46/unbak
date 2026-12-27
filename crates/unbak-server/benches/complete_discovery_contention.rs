@@ -253,6 +253,7 @@ async fn bench_case(label: &str, iterations: usize, concurrent_policy_approvals:
                     transform_params: None,
                     preset_id: None,
                     comment: None,
+                    fk_override: false,
                 },
                 PolicyColumnRule {
                     column: "ssn".to_owned(),
@@ -263,6 +264,7 @@ async fn bench_case(label: &str, iterations: usize, concurrent_policy_approvals:
                     transform_params: None,
                     preset_id: None,
                     comment: None,
+                    fk_override: false,
                 },
             ],
             rows: vec![],
@@ -276,6 +278,7 @@ async fn bench_case(label: &str, iterations: usize, concurrent_policy_approvals:
                 definition: PolicyDefinition {
                     tables: policy_tables.clone(),
                     subsetting: None,
+                    virtual_foreign_keys: Vec::new(),
                 },
             },
         )
@@ -402,6 +405,7 @@ async fn bench_case(label: &str, iterations: usize, concurrent_policy_approvals:
                             definition: PolicyDefinition {
                                 tables: tables_bg.clone(),
                                 subsetting: None,
+                                virtual_foreign_keys: Vec::new(),
                             },
                         },
                     )

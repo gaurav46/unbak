@@ -51,12 +51,14 @@ fn build_synthetic_catalog(
                 rule: ColumnRule::Keep,
                 entity_override: None,
                 comment: None,
+                fk_override: false,
             },
             ColumnPolicy {
                 name: "label".to_owned(),
                 rule: ColumnRule::Keep,
                 entity_override: None,
                 comment: None,
+                fk_override: false,
             },
         ];
         let mut cls = BTreeMap::from([
@@ -77,6 +79,7 @@ fn build_synthetic_catalog(
                 rule: ColumnRule::Keep,
                 entity_override: None,
                 comment: None,
+                fk_override: false,
             });
             cls.insert("parent_id".to_owned(), ClassificationLabel::Public);
         }
@@ -130,6 +133,7 @@ fn build_synthetic_catalog(
         environment: EnvironmentTag::LowerEnv,
         tables: policy_tables,
         subsetting,
+        virtual_foreign_keys: Vec::new(),
     };
 
     (catalog, policy, classifications)
@@ -341,6 +345,7 @@ fn build_wide_high_edge_catalog(
             cycle_break_edges: vec![],
             virtual_foreign_keys,
         }),
+        virtual_foreign_keys: Vec::new(),
     };
 
     (catalog, policy, classifications)

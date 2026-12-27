@@ -108,6 +108,7 @@ async fn setup_multi_table_pipeline(
                 transform_params: None,
                 preset_id: None,
                 comment: None,
+                fk_override: false,
             }],
             rows: vec![],
         })
@@ -121,6 +122,7 @@ async fn setup_multi_table_pipeline(
                 definition: PolicyDefinition {
                     tables,
                     subsetting: None,
+                    virtual_foreign_keys: Vec::new(),
                 },
             },
         )
@@ -162,6 +164,9 @@ async fn setup_multi_table_pipeline(
                 retry_initial_delay_secs: None,
                 retry_max_delay_secs: None,
                 retry_backoff_multiplier: None,
+                max_concurrent_partitions: None,
+                run_timeout_secs: None,
+                partition_timeout_secs: None,
                 destination_namespace_mode: None,
                 destination_namespace_format: None,
                 destination_table_prefix: None,

@@ -510,6 +510,7 @@ fn build_policy_and_cls(
         version: 1,
         state: PolicyState::Approved,
         environment: EnvironmentTag::LowerEnv,
+        virtual_foreign_keys: Vec::new(),
         tables: vec![
             TablePolicy {
                 table: TableId::new("dbo", "customers"),
@@ -893,6 +894,7 @@ fn build_independent_wave_plan(
         environment: EnvironmentTag::LowerEnv,
         tables: table_policies,
         subsetting: None,
+        virtual_foreign_keys: Vec::new(),
     };
     let compiled =
         PolicyCompiler::compile_policy(&policy, &catalog, &cls).expect("compile wave policy");
@@ -1576,6 +1578,7 @@ async fn related_parent_and_child_targets_retain_union_and_cascade_to_grandchild
         version: 1,
         state: PolicyState::Approved,
         environment: EnvironmentTag::LowerEnv,
+        virtual_foreign_keys: Vec::new(),
         tables: vec![
             TablePolicy {
                 table: TableId::new("dbo", "customers"),
@@ -1870,6 +1873,7 @@ async fn clear_only_run_truncates_without_source_reads_or_post_job_scripts() {
             },
         ],
         subsetting: None,
+        virtual_foreign_keys: Vec::new(),
     };
 
     let cls = BTreeMap::from([

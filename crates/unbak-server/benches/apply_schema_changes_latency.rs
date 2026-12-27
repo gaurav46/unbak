@@ -239,6 +239,7 @@ async fn run_benchmark() {
                     transform_params: None,
                     preset_id: None,
                     comment: None,
+                    fk_override: false,
                 })
                 .collect(),
             rows: Vec::new(),
@@ -252,6 +253,7 @@ async fn run_benchmark() {
                 definition: PolicyDefinition {
                     tables: policy_tables,
                     subsetting: None,
+                    virtual_foreign_keys: Vec::new(),
                 },
             },
         )

@@ -122,6 +122,7 @@ async fn setup_large_masked_pipeline(
             transform_params: None,
             preset_id: None,
             comment: None,
+            fk_override: false,
         });
         for c in 0..KEYED_COLS_PER_TABLE {
             let key_idx = (t * KEYED_COLS_PER_TABLE + c) % DISTINCT_KEYS;
@@ -134,6 +135,7 @@ async fn setup_large_masked_pipeline(
                 transform_params: None,
                 preset_id: None,
                 comment: None,
+                fk_override: false,
             });
         }
         tables.push(PolicyTableRule {
@@ -156,6 +158,7 @@ async fn setup_large_masked_pipeline(
                 definition: PolicyDefinition {
                     tables,
                     subsetting: None,
+                    virtual_foreign_keys: Vec::new(),
                 },
             },
         )
@@ -197,6 +200,9 @@ async fn setup_large_masked_pipeline(
                 retry_initial_delay_secs: None,
                 retry_max_delay_secs: None,
                 retry_backoff_multiplier: None,
+                max_concurrent_partitions: None,
+                run_timeout_secs: None,
+                partition_timeout_secs: None,
                 destination_namespace_mode: None,
                 destination_namespace_format: None,
                 destination_table_prefix: None,

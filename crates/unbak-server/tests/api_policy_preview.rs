@@ -838,6 +838,7 @@ async fn store_load_policy_preview_context_enforces_rbac_and_deterministic_sugge
                 transform_params: None,
                 preset_id: None,
                 comment: None,
+                fk_override: false,
             }],
             rows: Vec::new(),
         },
@@ -2486,6 +2487,240 @@ async fn lower_env_forbids_noise_across_column_row_and_mask_rules() {
             ok_status,
             StatusCode::CREATED,
             "expected 201 for noise on {classification} at {uri}, got {ok_body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn preview_generalize_temporal_granularities() {
+    let h = setup_harness().await;
+    let preview_uri = format!("/api/policies/{}/preview", h.policy_id);
+
+    let (c_status, c_body) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/connections",
+        Some(&h.operator_tok),
+        None,
+    )
+    .await;
+    assert_eq!(c_status, StatusCode::OK, "list connections: {c_body}");
+    let conn_id: Uuid = serde_json::from_value(c_body[0]["id"].clone()).expect("connection id");
+
+    let snapshot = h
+        .store
+        .register_snapshot(
+            conn_id,
+            "events_temporal.bak".to_owned(),
+            Some("AnalyticsDW".to_owned()),
+            Some("00000010:00000020:0002".to_owned()),
+            vec![CatalogTableDto {
+                id: Uuid::new_v4(),
+                schema_name: "dbo".to_owned(),
+                table_name: "Events".to_owned(),
+                primary_key: vec!["event_id".to_owned()],
+                estimated_rows: Some(100),
+                estimated_bytes: Some(8_192),
+                description: Some("Synthetic temporal events".to_owned()),
+                columns: vec![
+                    CatalogColumnDto {
+                        id: Uuid::new_v4(),
+                        ordinal: 0,
+                        name: "event_id".to_owned(),
+                        native_type: "bigint".to_owned(),
+                        logical_type: "int64".to_owned(),
+                        nullable: false,
+                        is_primary_key: true,
+                        unsupported_reason: None,
+                        classification_label: Some("public".to_owned()),
+                        description: None,
+                    },
+                    CatalogColumnDto {
+                        id: Uuid::new_v4(),
+                        ordinal: 1,
+                        name: "created_at".to_owned(),
+                        native_type: "datetime2".to_owned(),
+                        logical_type: unbak_types::LogicalType::TimestampMicrosecond.to_string(),
+                        nullable: false,
+                        is_primary_key: false,
+                        unsupported_reason: None,
+                        classification_label: Some("phi.quasi".to_owned()),
+                        description: None,
+                    },
+                    CatalogColumnDto {
+                        id: Uuid::new_v4(),
+                        ordinal: 2,
+                        name: "event_date".to_owned(),
+                        native_type: "date".to_owned(),
+                        logical_type: "date32".to_owned(),
+                        nullable: false,
+                        is_primary_key: false,
+                        unsupported_reason: None,
+                        classification_label: Some("phi.quasi".to_owned()),
+                        description: None,
+                    },
+                ],
+                foreign_keys: Vec::new(),
+            }],
+        )
+        .await
+        .expect("register temporal snapshot");
+
+    // 1. All six temporal granularities succeed on timestamp_us with zero warnings.
+    for (mode, expected_suffix) in [
+        ("year_only", "-01-01T00:00:00Z"),
+        ("month_only", "-01T00:00:00Z"),
+        ("day_only", "T00:00:00Z"),
+        ("hour_only", ":00:00Z"),
+        ("minute_only", ":00Z"),
+        ("second_only", "Z"),
+    ] {
+        let table_rule = json!({
+            "schema_name": "dbo",
+            "table_name": "Events",
+            "entity_type": null,
+            "entity_key_column": null,
+            "columns": [{
+                "column": "created_at",
+                "classification": "phi.quasi",
+                "action": "generalize",
+                "entity_type": null,
+                "key_name": null,
+                "transform_params": { "mode": mode }
+            }],
+            "rows": []
+        });
+
+        let (status, body) = send_json(
+            &h.app,
+            Method::POST,
+            &preview_uri,
+            Some(&h.steward_tok),
+            Some(json!({
+                "snapshot_id": snapshot.id,
+                "table_rule": table_rule,
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "preview {mode} failed: {body}");
+        let resp: PolicyPreviewResponse =
+            serde_json::from_value(body).expect("parse preview response");
+        assert_eq!(resp.columns.len(), 1);
+        assert!(
+            resp.columns[0].warnings.is_empty(),
+            "unexpected warnings for {mode}: {:?}",
+            resp.columns[0].warnings
+        );
+        assert!(!resp.columns[0].samples.is_empty());
+        for sample in &resp.columns[0].samples {
+            let out = sample.output.as_deref().expect("output value");
+            assert!(
+                out.ends_with(expected_suffix),
+                "mode={mode}: expected output ending with `{expected_suffix}`, got `{out}`"
+            );
+            assert!(
+                !out.contains('.'),
+                "mode={mode}: expected no fractional seconds in `{out}`"
+            );
+        }
+    }
+
+    // 2. Date-level modes succeed on Date32 with zero warnings.
+    for (mode, expected_suffix) in [
+        ("year_only", "-01-01"),
+        ("month_only", "-01"),
+        ("day_only", ""),
+    ] {
+        let table_rule = json!({
+            "schema_name": "dbo",
+            "table_name": "Events",
+            "entity_type": null,
+            "entity_key_column": null,
+            "columns": [{
+                "column": "event_date",
+                "classification": "phi.quasi",
+                "action": "generalize",
+                "entity_type": null,
+                "key_name": null,
+                "transform_params": { "mode": mode }
+            }],
+            "rows": []
+        });
+        let (status, body) = send_json(
+            &h.app,
+            Method::POST,
+            &preview_uri,
+            Some(&h.steward_tok),
+            Some(json!({
+                "snapshot_id": snapshot.id,
+                "table_rule": table_rule,
+            })),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "date32 preview {mode} failed: {body}"
+        );
+        let resp: PolicyPreviewResponse =
+            serde_json::from_value(body).expect("parse preview response");
+        assert!(
+            resp.columns[0].warnings.is_empty(),
+            "unexpected date32 warnings for {mode}: {:?}",
+            resp.columns[0].warnings
+        );
+        let out = resp.columns[0].samples[0]
+            .output
+            .as_deref()
+            .expect("date32 output");
+        assert!(
+            out.ends_with(expected_suffix),
+            "date32 mode={mode}: expected `{out}` to end with `{expected_suffix}`"
+        );
+    }
+
+    // 3. Sub-day modes on Date32 surface the compiler validation warning.
+    for mode in ["hour_only", "minute_only", "second_only"] {
+        let table_rule = json!({
+            "schema_name": "dbo",
+            "table_name": "Events",
+            "entity_type": null,
+            "entity_key_column": null,
+            "columns": [{
+                "column": "event_date",
+                "classification": "phi.quasi",
+                "action": "generalize",
+                "entity_type": null,
+                "key_name": null,
+                "transform_params": { "mode": mode }
+            }],
+            "rows": []
+        });
+        let (status, body) = send_json(
+            &h.app,
+            Method::POST,
+            &preview_uri,
+            Some(&h.steward_tok),
+            Some(json!({
+                "snapshot_id": snapshot.id,
+                "table_rule": table_rule,
+            })),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "date32 subday preview {mode} failed: {body}"
+        );
+        let resp: PolicyPreviewResponse =
+            serde_json::from_value(body).expect("parse preview response");
+        assert!(
+            resp.columns[0]
+                .warnings
+                .iter()
+                .any(|w| w.contains("TimestampMicrosecond or TimestampNanosecond")),
+            "expected timestamp requirement warning for {mode} on Date32, got {:?}",
+            resp.columns[0].warnings
         );
     }
 }

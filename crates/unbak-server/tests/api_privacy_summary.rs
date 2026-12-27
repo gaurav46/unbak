@@ -481,6 +481,7 @@ async fn privacy_summary_matches_between_saved_version_and_unsaved_draft_and_upd
         transform_params: None,
         preset_id: None,
         comment: None,
+        fk_override: false,
     });
     tbl.columns.push(unbak_server::models::PolicyColumnRule {
         column: "zip_code".to_owned(),
@@ -491,6 +492,7 @@ async fn privacy_summary_matches_between_saved_version_and_unsaved_draft_and_upd
         transform_params: None,
         preset_id: None,
         comment: None,
+        fk_override: false,
     });
     tbl.columns.push(unbak_server::models::PolicyColumnRule {
         column: "api_secret".to_owned(),
@@ -501,6 +503,7 @@ async fn privacy_summary_matches_between_saved_version_and_unsaved_draft_and_upd
         transform_params: None,
         preset_id: None,
         comment: None,
+        fk_override: false,
     });
 
     let (status, after_body) = send_json(
@@ -752,6 +755,7 @@ async fn load_policy_privacy_summary_context_filters_rejected_suggestions_and_st
                 rows: vec![],
             }],
             subsetting: None,
+            virtual_foreign_keys: Vec::new(),
         }),
         version: None,
     };
@@ -862,6 +866,7 @@ async fn wide_catalog_privacy_summary_offloads_compute_and_supports_concurrent_w
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     });
                 }
             }
@@ -941,6 +946,7 @@ async fn wide_catalog_privacy_summary_offloads_compute_and_supports_concurrent_w
         definition: Some(PolicyDefinition {
             tables: policy_tables,
             subsetting: None,
+            virtual_foreign_keys: Vec::new(),
         }),
         version: None,
     };

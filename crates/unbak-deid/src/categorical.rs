@@ -13,14 +13,17 @@
 //!   (`getrandom::fill`) and draws unbiased values via rejection sampling.
 
 use std::collections::HashMap;
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::sync::Arc;
 
 use arrow_array::builder::GenericStringBuilder;
 use arrow_array::{Array, ArrayRef, GenericStringArray, OffsetSizeTrait};
+use arrow_cast::display::{ArrayFormatter, FormatOptions};
 use arrow_schema::DataType;
 use unbak_core::SecretBytes;
-use unbak_policy::{CustomCategoryValue, EntityType, validate_custom_categories};
+use unbak_policy::{
+    CustomCategoryValue, DEFAULT_MAX_CATEGORICAL_PARTITIONS, EntityType, validate_custom_categories,
+};
 use zeroize::Zeroizing;
 
 use crate::csprng::CsprngStream;
@@ -32,51 +35,201 @@ use crate::entity::{
 };
 use crate::error::{DeidError, Result};
 
+const PARTITION_VALUE_NULL_TAG: u8 = 0;
+const PARTITION_VALUE_PRESENT_TAG: u8 = 1;
+
+enum PartitionKeyColumn<'a> {
+    Utf8(&'a GenericStringArray<i32>),
+    LargeUtf8(&'a GenericStringArray<i64>),
+    Formatted {
+        array: &'a dyn Array,
+        formatter: ArrayFormatter<'a>,
+    },
+}
+
+impl<'a> PartitionKeyColumn<'a> {
+    fn new(array: &'a dyn Array) -> Result<Self> {
+        match array.data_type() {
+            DataType::Utf8 => {
+                if let Some(arr) = array.as_any().downcast_ref::<GenericStringArray<i32>>() {
+                    return Ok(Self::Utf8(arr));
+                }
+            }
+            DataType::LargeUtf8 => {
+                if let Some(arr) = array.as_any().downcast_ref::<GenericStringArray<i64>>() {
+                    return Ok(Self::LargeUtf8(arr));
+                }
+            }
+            _ => {}
+        }
+        let formatter = ArrayFormatter::try_new(array, &FormatOptions::default())
+            .map_err(|err| DeidError::arrow("categorical_partition_formatter", &err))?;
+        Ok(Self::Formatted { array, formatter })
+    }
+
+    fn append_row_to_key(&self, row: usize, buf: &mut Vec<u8>, scratch: &mut String) -> Result<()> {
+        match self {
+            Self::Utf8(arr) => {
+                if arr.is_null(row) {
+                    buf.push(PARTITION_VALUE_NULL_TAG);
+                } else {
+                    append_framed_bytes(buf, arr.value(row).as_bytes())?;
+                }
+            }
+            Self::LargeUtf8(arr) => {
+                if arr.is_null(row) {
+                    buf.push(PARTITION_VALUE_NULL_TAG);
+                } else {
+                    append_framed_bytes(buf, arr.value(row).as_bytes())?;
+                }
+            }
+            Self::Formatted { array, formatter } => {
+                if array.is_null(row) {
+                    buf.push(PARTITION_VALUE_NULL_TAG);
+                } else {
+                    scratch.clear();
+                    write!(scratch, "{}", formatter.value(row)).map_err(|_| DeidError::Arrow {
+                        context: "categorical_partition_format_row",
+                        kind: "format",
+                    })?;
+                    append_framed_bytes(buf, scratch.as_bytes())?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn append_framed_bytes(buf: &mut Vec<u8>, bytes: &[u8]) -> Result<()> {
+    let len = u32::try_from(bytes.len()).map_err(|_| {
+        DeidError::Core(unbak_core::Error::data(
+            "categorical_partition_key",
+            "partition key component exceeds 4 GiB framing limit",
+        ))
+    })?;
+    buf.push(PARTITION_VALUE_PRESENT_TAG);
+    buf.extend_from_slice(&len.to_be_bytes());
+    buf.extend_from_slice(bytes);
+    Ok(())
+}
+
+fn encode_partition_key_into(
+    cols: &[PartitionKeyColumn<'_>],
+    row: usize,
+    buf: &mut Vec<u8>,
+    scratch: &mut String,
+) -> Result<()> {
+    buf.clear();
+    for col in cols {
+        col.append_row_to_key(row, buf, scratch)?;
+    }
+    Ok(())
+}
+
+/// Summary statistics for a finalized [`CategoricalProfile`]'s observed partition groups.
+///
+/// Contains only counts (never raw partition key values or cell values).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CategoricalPartitionStats {
+    /// Number of distinct observed partition tuples.
+    pub observed_partitions: usize,
+    /// Row count of the largest observed partition group.
+    pub largest_group_size: u64,
+    /// Row count of the smallest observed partition group.
+    pub smallest_group_size: u64,
+}
+
+#[derive(Clone, Default)]
+struct PartitionAccumulator {
+    row_count: u64,
+    counts: HashMap<String, u64>,
+}
+
 /// Bounded per-column frequency accumulator for Pass 1 of [`unbak_policy::ColumnRule::Categorical`].
 ///
-/// Tracks distinct UTF-8 string counts up to `max_categories` and fails cleanly with
-/// [`DeidError::CategoricalCardinalityExceeded`] (without leaking any cell values) if cardinality
-/// exceeds the configured cap.
+/// Tracks distinct UTF-8 string counts up to `max_categories` (and distinct partition tuples up to
+/// `max_partitions` when partitioned) and fails cleanly with
+/// [`DeidError::CategoricalCardinalityExceeded`] or [`DeidError::CategoricalPartitionLimitExceeded`]
+/// (without leaking any cell values) if limits are exceeded.
 #[derive(Clone)]
 pub struct CategoricalProfiler {
     max_categories: usize,
-    counts: HashMap<String, u64>,
+    max_partitions: usize,
+    partitions: HashMap<Vec<u8>, PartitionAccumulator>,
 }
 
 impl fmt::Debug for CategoricalProfiler {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let distinct_count: usize = self.partitions.values().map(|p| p.counts.len()).sum();
         f.debug_struct("CategoricalProfiler")
             .field("max_categories", &self.max_categories)
-            .field("distinct_count", &self.counts.len())
+            .field("max_partitions", &self.max_partitions)
+            .field("partition_count", &self.partitions.len())
+            .field("distinct_count", &distinct_count)
             .finish_non_exhaustive()
     }
 }
 
 impl CategoricalProfiler {
-    /// Create a new profiler enforcing a maximum of `max_categories` distinct non-null values.
+    /// Create a new unpartitioned profiler enforcing a maximum of `max_categories` distinct
+    /// non-null values.
     #[must_use]
     pub fn new(max_categories: usize) -> Self {
+        Self::new_partitioned(max_categories, DEFAULT_MAX_CATEGORICAL_PARTITIONS)
+    }
+
+    /// Create a new partitioned profiler enforcing at most `max_partitions` distinct partition
+    /// tuples and at most `max_categories` distinct non-null values per partition.
+    #[must_use]
+    pub fn new_partitioned(max_categories: usize, max_partitions: usize) -> Self {
         Self {
             max_categories,
-            counts: HashMap::new(),
+            max_partitions,
+            partitions: HashMap::new(),
         }
     }
 
-    /// Observe all rows in an Arrow `Utf8` or `LargeUtf8` array.
+    /// Observe all rows in an Arrow `Utf8` or `LargeUtf8` array (unpartitioned).
     ///
     /// # Errors
     /// Returns [`DeidError::UnsupportedType`] for non-UTF-8 arrays, or
     /// [`DeidError::CategoricalCardinalityExceeded`] when observing a new distinct value would
     /// exceed `max_categories`.
     pub fn observe_array(&mut self, column: &str, array: &dyn Array) -> Result<()> {
+        self.observe_array_with_partitions(column, array, &[])
+    }
+
+    /// Observe all rows in an Arrow `Utf8` or `LargeUtf8` array partitioned by `partition_arrays`.
+    ///
+    /// # Errors
+    /// Returns [`DeidError::UnsupportedType`] for non-UTF-8 target arrays,
+    /// [`DeidError::LengthMismatch`] if any partition array length differs from `array.len()`,
+    /// [`DeidError::CategoricalPartitionLimitExceeded`] when distinct partition tuples exceed
+    /// `max_partitions`, or [`DeidError::CategoricalCardinalityExceeded`] when distinct values in
+    /// a partition exceed `max_categories`.
+    pub fn observe_array_with_partitions(
+        &mut self,
+        column: &str,
+        array: &dyn Array,
+        partition_arrays: &[&dyn Array],
+    ) -> Result<()> {
+        for part_arr in partition_arrays {
+            if part_arr.len() != array.len() {
+                return Err(DeidError::LengthMismatch {
+                    column: column.to_owned(),
+                    expected: array.len(),
+                    actual: part_arr.len(),
+                });
+            }
+        }
         match array.data_type() {
             DataType::Utf8 => {
                 let arr = downcast::<GenericStringArray<i32>>(array, column, "categorical")?;
-                self.observe_string_array(column, arr)
+                self.observe_string_array(column, arr, partition_arrays)
             }
             DataType::LargeUtf8 => {
                 let arr = downcast::<GenericStringArray<i64>>(array, column, "categorical")?;
-                self.observe_string_array(column, arr)
+                self.observe_string_array(column, arr, partition_arrays)
             }
             other => Err(DeidError::UnsupportedType {
                 column: column.to_owned(),
@@ -90,22 +243,70 @@ impl CategoricalProfiler {
         &mut self,
         column: &str,
         arr: &GenericStringArray<O>,
+        partition_arrays: &[&dyn Array],
     ) -> Result<()> {
-        for i in 0..arr.len() {
-            if arr.is_null(i) {
-                continue;
+        if partition_arrays.is_empty() {
+            if arr.is_empty() {
+                return Ok(());
             }
-            let val = arr.value(i);
-            if let Some(count) = self.counts.get_mut(val) {
-                *count = count.saturating_add(1);
-            } else {
-                if self.counts.len() >= self.max_categories {
-                    return Err(DeidError::CategoricalCardinalityExceeded {
+            let bucket = self.partitions.entry(Vec::new()).or_default();
+            for i in 0..arr.len() {
+                bucket.row_count = bucket.row_count.saturating_add(1);
+                if arr.is_null(i) {
+                    continue;
+                }
+                let val = arr.value(i);
+                if let Some(count) = bucket.counts.get_mut(val) {
+                    *count = count.saturating_add(1);
+                } else {
+                    if bucket.counts.len() >= self.max_categories {
+                        return Err(DeidError::CategoricalCardinalityExceeded {
+                            column: column.to_owned(),
+                            max_categories: self.max_categories,
+                        });
+                    }
+                    bucket.counts.insert(val.to_owned(), 1);
+                }
+            }
+            return Ok(());
+        }
+
+        let key_cols: Vec<PartitionKeyColumn<'_>> = partition_arrays
+            .iter()
+            .map(|a| PartitionKeyColumn::new(*a))
+            .collect::<Result<Vec<_>>>()?;
+        let mut key_buf = Vec::new();
+        let mut scratch = String::new();
+
+        for i in 0..arr.len() {
+            encode_partition_key_into(&key_cols, i, &mut key_buf, &mut scratch)?;
+            if !self.partitions.contains_key(key_buf.as_slice()) {
+                if self.partitions.len() >= self.max_partitions {
+                    return Err(DeidError::CategoricalPartitionLimitExceeded {
                         column: column.to_owned(),
-                        max_categories: self.max_categories,
+                        max_partitions: self.max_partitions,
                     });
                 }
-                self.counts.insert(val.to_owned(), 1);
+                self.partitions
+                    .insert(key_buf.clone(), PartitionAccumulator::default());
+            }
+            if let Some(bucket) = self.partitions.get_mut(key_buf.as_slice()) {
+                bucket.row_count = bucket.row_count.saturating_add(1);
+                if arr.is_null(i) {
+                    continue;
+                }
+                let val = arr.value(i);
+                if let Some(count) = bucket.counts.get_mut(val) {
+                    *count = count.saturating_add(1);
+                } else {
+                    if bucket.counts.len() >= self.max_categories {
+                        return Err(DeidError::CategoricalCardinalityExceeded {
+                            column: column.to_owned(),
+                            max_categories: self.max_categories,
+                        });
+                    }
+                    bucket.counts.insert(val.to_owned(), 1);
+                }
             }
         }
         Ok(())
@@ -114,58 +315,64 @@ impl CategoricalProfiler {
     /// Finalize accumulated counts into an immutable [`CategoricalProfile`] for Pass 2 resampling.
     #[must_use]
     pub fn finish(self) -> CategoricalProfile {
-        let mut entries: Vec<(String, u64)> = self
-            .counts
-            .into_iter()
-            .filter(|&(_, count)| count > 0)
-            .collect();
-        entries.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
-        let mut values = Vec::with_capacity(entries.len());
-        let mut cumulative_weights = Vec::with_capacity(entries.len());
-        let mut running: u64 = 0;
-        for (val, count) in entries {
-            running = running.saturating_add(count);
-            values.push(val);
-            cumulative_weights.push(running);
+        let observed_partitions = self.partitions.len();
+        let mut largest_group_size: u64 = 0;
+        let mut smallest_group_size: u64 = u64::MAX;
+        let mut finalized = HashMap::with_capacity(observed_partitions);
+
+        for (part_key, acc) in self.partitions {
+            largest_group_size = largest_group_size.max(acc.row_count);
+            smallest_group_size = smallest_group_size.min(acc.row_count);
+
+            let mut entries: Vec<(String, u64)> = acc
+                .counts
+                .into_iter()
+                .filter(|&(_, count)| count > 0)
+                .collect();
+            entries.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+            let mut values = Vec::with_capacity(entries.len());
+            let mut cumulative_weights = Vec::with_capacity(entries.len());
+            let mut running: u64 = 0;
+            for (val, count) in entries {
+                running = running.saturating_add(count);
+                values.push(val);
+                cumulative_weights.push(running);
+            }
+            finalized.insert(
+                part_key,
+                SinglePartitionProfile {
+                    values,
+                    cumulative_weights,
+                    total_weight: running,
+                },
+            );
         }
+
+        if observed_partitions == 0 {
+            smallest_group_size = 0;
+        }
+
         CategoricalProfile {
-            values,
-            cumulative_weights,
-            total_weight: running,
+            partitions: finalized,
+            stats: CategoricalPartitionStats {
+                observed_partitions,
+                largest_group_size,
+                smallest_group_size,
+            },
         }
     }
 }
 
-/// Immutable frequency distribution profile produced by [`CategoricalProfiler::finish`].
-///
-/// Entries are canonically ordered by UTF-8 value so identical source distributions always yield
-/// identical cumulative-weight lookup tables regardless of batch arrival order.
 #[derive(Clone, PartialEq, Eq)]
-pub struct CategoricalProfile {
+struct SinglePartitionProfile {
     values: Vec<String>,
     cumulative_weights: Vec<u64>,
     total_weight: u64,
 }
 
-impl fmt::Debug for CategoricalProfile {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CategoricalProfile")
-            .field("distinct_count", &self.values.len())
-            .field("total_weight", &self.total_weight)
-            .finish_non_exhaustive()
-    }
-}
-
-impl CategoricalProfile {
-    /// Total non-null rows profiled.
+impl SinglePartitionProfile {
     #[must_use]
-    pub const fn total_weight(&self) -> u64 {
-        self.total_weight
-    }
-
-    /// Select a category given an unbiased draw in `0..self.total_weight`.
-    #[must_use]
-    pub fn pick(&self, draw: u64) -> Option<&str> {
+    fn pick(&self, draw: u64) -> Option<&str> {
         if self.total_weight == 0 || self.values.is_empty() {
             return None;
         }
@@ -174,6 +381,65 @@ impl CategoricalProfile {
             .get(idx)
             .or_else(|| self.values.last())
             .map(String::as_str)
+    }
+}
+
+/// Immutable frequency distribution profile produced by [`CategoricalProfiler::finish`].
+///
+/// Entries within each partition are canonically ordered by UTF-8 value so identical source
+/// distributions always yield identical cumulative-weight lookup tables regardless of batch
+/// arrival order.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CategoricalProfile {
+    partitions: HashMap<Vec<u8>, SinglePartitionProfile>,
+    stats: CategoricalPartitionStats,
+}
+
+impl fmt::Debug for CategoricalProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let distinct_count: usize = self.partitions.values().map(|p| p.values.len()).sum();
+        let total_weight: u64 = self.partitions.values().map(|p| p.total_weight).sum();
+        f.debug_struct("CategoricalProfile")
+            .field("partition_count", &self.partitions.len())
+            .field("distinct_count", &distinct_count)
+            .field("total_weight", &total_weight)
+            .finish_non_exhaustive()
+    }
+}
+
+impl CategoricalProfile {
+    /// Total non-null rows profiled in the unpartitioned (global) distribution.
+    #[must_use]
+    pub fn total_weight(&self) -> u64 {
+        self.partitions.get(&[][..]).map_or(0, |p| p.total_weight)
+    }
+
+    /// Select a category from the unpartitioned distribution given an unbiased draw in
+    /// `0..self.total_weight()`.
+    #[must_use]
+    pub fn pick(&self, draw: u64) -> Option<&str> {
+        self.pick_for_partition(&[], draw)
+    }
+
+    /// Total non-null rows profiled for a specific canonical partition key.
+    #[must_use]
+    pub fn partition_total_weight(&self, partition_key: &[u8]) -> u64 {
+        self.partitions
+            .get(partition_key)
+            .map_or(0, |p| p.total_weight)
+    }
+
+    /// Select a category for a specific canonical partition key given an unbiased draw in
+    /// `0..self.partition_total_weight(partition_key)`.
+    #[must_use]
+    pub fn pick_for_partition(&self, partition_key: &[u8], draw: u64) -> Option<&str> {
+        self.partitions.get(partition_key)?.pick(draw)
+    }
+
+    /// Return partition group summary statistics (counts only, never raw partition key values).
+    #[must_use]
+    pub const fn partition_stats(&self) -> CategoricalPartitionStats {
+        self.stats
     }
 }
 
@@ -360,6 +626,7 @@ pub(crate) fn categorical_array_with_profile(
     column: &str,
     array: &dyn Array,
     profile: &CategoricalProfile,
+    partition_arrays: &[&dyn Array],
     entity_type: &EntityType,
     entity_keys: Option<&EntityKeyColumn<'_>>,
     row_indices: Option<&[usize]>,
@@ -373,20 +640,81 @@ pub(crate) fn categorical_array_with_profile(
     } else {
         DOMAIN_CATEGORICAL
     };
-    resample_categorical_array(
-        column,
-        "categorical",
-        domain,
-        array,
-        profile.total_weight(),
-        |draw| profile.pick(draw).unwrap_or(""),
-        entity_type,
-        entity_keys,
-        row_indices,
-        key,
-        precompiled,
-        rng,
-    )
+    if partition_arrays.is_empty() {
+        return resample_categorical_array(
+            column,
+            "categorical",
+            domain,
+            array,
+            profile.total_weight(),
+            |draw| profile.pick(draw).unwrap_or(""),
+            entity_type,
+            entity_keys,
+            row_indices,
+            key,
+            precompiled,
+            rng,
+        );
+    }
+    if row_indices.is_none() {
+        if let Some(keys) = entity_keys {
+            keys.validate_len(column, array.len(), None)?;
+        }
+        for part_arr in partition_arrays {
+            if part_arr.len() != array.len() {
+                return Err(DeidError::LengthMismatch {
+                    column: column.to_owned(),
+                    expected: array.len(),
+                    actual: part_arr.len(),
+                });
+            }
+        }
+    }
+    let key_cols: Vec<PartitionKeyColumn<'_>> = partition_arrays
+        .iter()
+        .map(|a| PartitionKeyColumn::new(*a))
+        .collect::<Result<Vec<_>>>()?;
+    match array.data_type() {
+        DataType::Utf8 => {
+            let arr = downcast::<GenericStringArray<i32>>(array, column, "categorical")?;
+            let out = resample_partitioned_string_array::<i32>(
+                column,
+                domain,
+                arr,
+                profile,
+                &key_cols,
+                entity_type,
+                entity_keys,
+                row_indices,
+                key,
+                precompiled,
+                rng,
+            )?;
+            Ok(Arc::new(out))
+        }
+        DataType::LargeUtf8 => {
+            let arr = downcast::<GenericStringArray<i64>>(array, column, "categorical")?;
+            let out = resample_partitioned_string_array::<i64>(
+                column,
+                domain,
+                arr,
+                profile,
+                &key_cols,
+                entity_type,
+                entity_keys,
+                row_indices,
+                key,
+                precompiled,
+                rng,
+            )?;
+            Ok(Arc::new(out))
+        }
+        other => Err(DeidError::UnsupportedType {
+            column: column.to_owned(),
+            operation: "categorical",
+            data_type: format!("{other:?}"),
+        }),
+    }
 }
 
 /// Apply single-pass weighted sampling from a [`WeightedCategoryTable`] to an Arrow `Utf8` or
@@ -510,12 +838,31 @@ pub fn categorical_array(
     entity_keys: Option<&[Option<unbak_core::Sensitive<String>>]>,
     key: Option<&SecretBytes>,
 ) -> Result<ArrayRef> {
+    categorical_array_partitioned(column, array, profile, &[], entity_type, entity_keys, key)
+}
+
+/// Transform a `Utf8` or `LargeUtf8` array using a pre-computed partitioned [`CategoricalProfile`]
+/// and sibling partition arrays.
+///
+/// # Errors
+/// Returns [`DeidError::UnsupportedType`], [`DeidError::LengthMismatch`], or
+/// [`DeidError::RngFailed`].
+pub fn categorical_array_partitioned(
+    column: &str,
+    array: &dyn Array,
+    profile: &CategoricalProfile,
+    partition_arrays: &[&dyn Array],
+    entity_type: &EntityType,
+    entity_keys: Option<&[Option<unbak_core::Sensitive<String>>]>,
+    key: Option<&SecretBytes>,
+) -> Result<ArrayRef> {
     let ek_col = entity_keys.map(EntityKeyColumn::from_slice);
     let mut rng = CsprngStream::default();
     categorical_array_with_profile(
         column,
         array,
         profile,
+        partition_arrays,
         entity_type,
         ek_col.as_ref(),
         None,
@@ -625,6 +972,98 @@ where
             }
             let draw = sample_uniform_u64(rng, total_weight, column, operation)?;
             builder.append_value(pick_fn(draw));
+        }
+    }
+
+    Ok(builder.finish())
+}
+
+#[expect(clippy::too_many_arguments)]
+fn resample_partitioned_string_array<O: OffsetSizeTrait>(
+    column: &str,
+    domain: &[u8],
+    arr: &GenericStringArray<O>,
+    profile: &CategoricalProfile,
+    key_cols: &[PartitionKeyColumn<'_>],
+    entity_type: &EntityType,
+    entity_keys: Option<&EntityKeyColumn<'_>>,
+    row_indices: Option<&[usize]>,
+    key: Option<&SecretBytes>,
+    precompiled: Option<&CompiledCategoricalPrefixes>,
+    rng: &mut CsprngStream,
+) -> Result<GenericStringArray<O>> {
+    let len = arr.len();
+    let mut builder = GenericStringBuilder::<O>::with_capacity(len, arr.value_data().len());
+    let mut key_buf = Vec::new();
+    let mut scratch = String::new();
+
+    if let Some(secret) = key {
+        let col_bytes = column.as_bytes();
+        let owned_prefixes;
+        let prefixes = if let Some(compiled) = precompiled {
+            compiled
+        } else {
+            owned_prefixes =
+                CompiledCategoricalPrefixes::compile(column, domain, entity_type, secret);
+            &owned_prefixes
+        };
+
+        for i in 0..len {
+            if arr.is_null(i) {
+                builder.append_null();
+                continue;
+            }
+            let row_idx = row_indices.map_or(i, |idxs| idxs[i]);
+            encode_partition_key_into(key_cols, row_idx, &mut key_buf, &mut scratch)?;
+            let Some(part) = profile.partitions.get(key_buf.as_slice()) else {
+                builder.append_null();
+                continue;
+            };
+            if part.total_weight == 0 {
+                builder.append_null();
+                continue;
+            }
+            let seed = if let Some(keys) = entity_keys {
+                match keys.get(row_idx) {
+                    Some(ekey) => prefixes
+                        .present_prefix
+                        .finalize_with(&[ekey.as_bytes(), col_bytes]),
+                    None => *prefixes.absent_seed,
+                }
+            } else {
+                prefixes
+                    .present_prefix
+                    .finalize_with(&[arr.value(i).as_bytes(), col_bytes])
+            };
+            let draw = uniform_u64_from_seed(&seed, part.total_weight);
+            if let Some(val) = part.pick(draw) {
+                builder.append_value(val);
+            } else {
+                builder.append_null();
+            }
+        }
+    } else {
+        for i in 0..len {
+            if arr.is_null(i) {
+                builder.append_null();
+                continue;
+            }
+            let row_idx = row_indices.map_or(i, |idxs| idxs[i]);
+            encode_partition_key_into(key_cols, row_idx, &mut key_buf, &mut scratch)?;
+            let Some(part) = profile.partitions.get(key_buf.as_slice()) else {
+                builder.append_null();
+                continue;
+            };
+            if part.total_weight == 0 {
+                builder.append_null();
+                continue;
+            }
+            let draw = sample_uniform_u64(rng, part.total_weight, column, "categorical")?;
+            if let Some(val) = part.pick(draw) {
+                builder.append_value(val);
+            } else {
+                builder.append_null();
+            }
         }
     }
 
@@ -745,6 +1184,8 @@ mod tests {
                             key_ref: Some("cat_key".into()),
                             max_categories: None,
                             consistent_with: None,
+                            partition_by: Vec::new(),
+                            max_partitions: None,
                         },
                     ),
                 ],
@@ -758,6 +1199,7 @@ mod tests {
                 extra_entity_keys: BTreeMap::new(),
                 incremental: None,
             }],
+            virtual_foreign_keys: Vec::new(),
         };
         let classifications = BTreeMap::from([
             ("patient_id".to_owned(), ClassificationLabel::Public),
@@ -987,8 +1429,9 @@ mod tests {
         let prof1 = p1.finish();
         let prof2 = p2.finish();
         assert_eq!(prof1, prof2);
-        assert_eq!(prof1.values, vec!["Alpha", "Bravo", "Mike", "Zulu"]);
-        assert_eq!(prof1.cumulative_weights, vec![2, 3, 4, 7]);
+        let global = prof1.partitions.get(&[][..]).expect("global partition");
+        assert_eq!(global.values, vec!["Alpha", "Bravo", "Mike", "Zulu"]);
+        assert_eq!(global.cumulative_weights, vec![2, 3, 4, 7]);
         assert_eq!(prof1.total_weight(), 7);
     }
 
@@ -1070,6 +1513,7 @@ mod tests {
             "tier",
             &arr,
             &profile,
+            &[],
             &EntityType::Patient,
             None,
             None,
@@ -1099,5 +1543,139 @@ mod tests {
             1,
             "reusing one stream across both columns must only seed once"
         );
+    }
+
+    #[test]
+    fn partitioned_categorical_separates_groups_and_preserves_nulls() {
+        let diag: ArrayRef = Arc::new(StringArray::from(vec![
+            Some("I10"),
+            Some("I20"),
+            None,
+            Some("I10"),
+            Some("C50"),
+            Some("C51"),
+            Some("C50"),
+            None,
+        ]));
+        let dept: ArrayRef = Arc::new(StringArray::from(vec![
+            Some("Cardiology"),
+            Some("Cardiology"),
+            Some("Cardiology"),
+            Some("Cardiology"),
+            Some("Oncology"),
+            Some("Oncology"),
+            Some("Oncology"),
+            None,
+        ]));
+        let keys: Vec<&dyn Array> = vec![dept.as_ref()];
+
+        let mut profiler = CategoricalProfiler::new_partitioned(64, 16);
+        profiler
+            .observe_array_with_partitions("diagnosis_code", diag.as_ref(), &keys)
+            .expect("observe");
+        let profile = profiler.finish();
+        assert_eq!(profile.partition_stats().observed_partitions, 3);
+
+        let out = categorical_array_partitioned(
+            "diagnosis_code",
+            &diag,
+            &profile,
+            &keys,
+            &EntityType::Patient,
+            None,
+            None,
+        )
+        .expect("partitioned categorical");
+        let out_str = out
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("StringArray");
+
+        assert_eq!(out_str.len(), 8);
+        // NULL inputs remain NULL.
+        assert!(out_str.is_null(2));
+        assert!(out_str.is_null(7));
+        // Cardiology rows only receive Cardiology diagnoses.
+        for idx in [0usize, 1, 3] {
+            let val = out_str.value(idx);
+            assert!(
+                val == "I10" || val == "I20",
+                "Cardiology row {idx} got non-Cardiology value {val}"
+            );
+        }
+        // Oncology rows only receive Oncology diagnoses.
+        for idx in [4usize, 5, 6] {
+            let val = out_str.value(idx);
+            assert!(
+                val == "C50" || val == "C51",
+                "Oncology row {idx} got non-Oncology value {val}"
+            );
+        }
+    }
+
+    #[test]
+    fn partitioned_key_encoding_prevents_delimiter_collisions_and_distinguishes_nulls() {
+        let target: ArrayRef = Arc::new(StringArray::from(vec![
+            Some("V1"),
+            Some("V2"),
+            Some("V3"),
+            Some("V4"),
+        ]));
+        let p1: ArrayRef = Arc::new(StringArray::from(vec![
+            Some("a|b"),
+            Some("a"),
+            None,
+            Some(""),
+        ]));
+        let p2: ArrayRef = Arc::new(StringArray::from(vec![
+            Some("c"),
+            Some("b|c"),
+            Some("x"),
+            Some("x"),
+        ]));
+
+        let mut profiler = CategoricalProfiler::new_partitioned(64, 16);
+        profiler
+            .observe_array_with_partitions("target", target.as_ref(), &[p1.as_ref(), p2.as_ref()])
+            .expect("observe");
+        let profile = profiler.finish();
+        let stats = profile.partition_stats();
+        // All 4 tuples are distinct: ("a|b","c"), ("a","b|c"), (NULL,"x"), ("","x").
+        assert_eq!(stats.observed_partitions, 4);
+        assert_eq!(stats.largest_group_size, 1);
+        assert_eq!(stats.smallest_group_size, 1);
+    }
+
+    #[test]
+    fn partitioned_profiler_enforces_max_partitions_with_scrubbed_error() {
+        let target: ArrayRef = Arc::new(StringArray::from(vec![
+            Some("DX_SECRET_1"),
+            Some("DX_SECRET_2"),
+            Some("DX_SECRET_3"),
+        ]));
+        let dept: ArrayRef = Arc::new(StringArray::from(vec![
+            Some("SENSITIVE_DEPT_A"),
+            Some("SENSITIVE_DEPT_B"),
+            Some("SENSITIVE_DEPT_C"),
+        ]));
+
+        let mut profiler = CategoricalProfiler::new_partitioned(64, 2);
+        let err = profiler
+            .observe_array_with_partitions("diagnosis_code", target.as_ref(), &[dept.as_ref()])
+            .expect_err("must reject 3rd partition when max_partitions = 2");
+
+        assert!(
+            matches!(
+                err,
+                DeidError::CategoricalPartitionLimitExceeded {
+                    ref column,
+                    max_partitions: 2,
+                } if column == "diagnosis_code"
+            ),
+            "unexpected error: {err:?}"
+        );
+        let rendered = err.to_string();
+        assert!(!rendered.contains("SENSITIVE_DEPT"));
+        assert!(!rendered.contains("DX_SECRET"));
     }
 }

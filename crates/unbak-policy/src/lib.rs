@@ -7,6 +7,7 @@
 pub mod compiler;
 pub mod constant_literal;
 pub mod error;
+pub mod fk_propagation;
 pub mod model;
 pub mod path;
 pub mod predicate;
@@ -21,14 +22,17 @@ pub use compiler::{
 };
 pub use constant_literal::{ParsedConstant, parse_constant_literal};
 pub use error::{PolicyError, Result};
+pub use fk_propagation::{ResolvedFkInheritance, is_propagatable_pk_rule};
 pub use model::{
     ClassificationLabel, ColumnPolicy, ColumnRule, CustomCategoryValue, CycleBreakEdge,
-    DEFAULT_MAX_CATEGORICAL_DISTINCT, EntityBinding, EntityType, EnvironmentTag, FakeKind,
-    FiniteF64, GeneralizeMode, IncrementalTableConfig, IncrementalWriteStrategy, LookupTableMode,
-    MAX_CATEGORICAL_DISTINCT_LIMIT, MAX_CUSTOM_CATEGORIES, MAX_LINK_GROUP_LEN, NoMatchFallback,
+    DEFAULT_MAX_CATEGORICAL_DISTINCT, DEFAULT_MAX_CATEGORICAL_PARTITIONS, EntityBinding,
+    EntityType, EnvironmentTag, FakeKind, FiniteF64, GeneralizeMode, IncrementalTableConfig,
+    IncrementalWriteStrategy, LookupTableMode, MAX_CATEGORICAL_DISTINCT_LIMIT,
+    MAX_CATEGORICAL_PARTITIONS_LIMIT, MAX_CUSTOM_CATEGORIES, MAX_LINK_GROUP_LEN, NoMatchFallback,
     NoiseMode, OutOfSubsetTableMode, ParseErrorFallback, PathMaskRule, PolicySpec, PolicyState,
     RegexMaskRule, RowRule, SubsetTarget, SubsettingConfig, TableMode, TablePolicy,
     VirtualForeignKey, validate_custom_categories, validate_link_group, validate_max_categories,
+    validate_max_partitions,
 };
 pub use path::{
     JsonPath, JsonPathSegment, MAX_PATH_EXPRESSION_BYTES, MAX_PATH_RULES, MAX_PATH_SEGMENTS,

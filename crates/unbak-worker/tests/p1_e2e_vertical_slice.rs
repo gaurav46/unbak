@@ -561,6 +561,7 @@ fn build_patients_policy(keep_ssn: bool, state: PolicyState) -> PolicySpec {
             extra_entity_keys,
             incremental: None,
         }],
+        virtual_foreign_keys: Vec::new(),
     }
 }
 

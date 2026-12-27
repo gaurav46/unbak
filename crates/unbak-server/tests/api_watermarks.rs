@@ -209,6 +209,7 @@ async fn incremental_policy_validation_and_pipeline_watermark_api_lifecycle() {
                     comment: None,
                     preset_id: None,
                     entity_type: None,
+                    fk_override: false,
                 },
                 PolicyColumnRule {
                     column: "updated_at".to_owned(),
@@ -219,11 +220,13 @@ async fn incremental_policy_validation_and_pipeline_watermark_api_lifecycle() {
                     comment: None,
                     preset_id: None,
                     entity_type: None,
+                    fk_override: false,
                 },
             ],
             rows: vec![],
         }],
         subsetting: None,
+        virtual_foreign_keys: Vec::new(),
     };
     let (st, err_body) = send_json(
         &app,

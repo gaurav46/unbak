@@ -198,6 +198,7 @@ async fn build_transform(
 ) -> DeidTransform {
     let table_id = meta.id.clone();
     let policy = PolicySpec {
+        virtual_foreign_keys: Vec::new(),
         subsetting: None,
         id: "pol-bench-clinical".to_owned(),
         version: 1,
@@ -501,6 +502,7 @@ async fn build_semi_structured_transform(
     };
 
     let policy = PolicySpec {
+        virtual_foreign_keys: Vec::new(),
         subsetting: None,
         id: "pol-bench-semi-structured".to_owned(),
         version: 1,
@@ -642,6 +644,7 @@ fn build_leaf_rules_batch(rows: usize) -> (TableMeta, RecordBatch) {
 async fn build_leaf_rules_transform(meta: &TableMeta, keys: &EnvelopeKeyProvider) -> DeidTransform {
     let table_id = meta.id.clone();
     let policy = PolicySpec {
+        virtual_foreign_keys: Vec::new(),
         subsetting: None,
         id: "pol-bench-leaf-rules".to_owned(),
         version: 1,
@@ -845,6 +848,7 @@ async fn build_json_wildcard_array_transform(
     let table_id = meta.id.clone();
     let policy = PolicySpec {
         subsetting: None,
+        virtual_foreign_keys: Vec::new(),
         id: "pol-bench-json-wildcard-arrays".to_owned(),
         version: 1,
         state: PolicyState::Approved,
@@ -1055,6 +1059,7 @@ async fn build_linked_fake_transform(
     }
 
     let policy = PolicySpec {
+        virtual_foreign_keys: Vec::new(),
         subsetting: None,
         id: "pol-bench-linked-fake".to_owned(),
         version: 1,
@@ -1168,6 +1173,7 @@ async fn build_wide_table_transform(
     }
 
     let policy = PolicySpec {
+        virtual_foreign_keys: Vec::new(),
         subsetting: None,
         id: "pol-bench-wide-table".to_owned(),
         version: 1,
@@ -1261,6 +1267,7 @@ async fn build_regex_mask_transform(
 ) -> DeidTransform {
     let table_id = meta.id.clone();
     let policy = PolicySpec {
+        virtual_foreign_keys: Vec::new(),
         subsetting: None,
         id: "pol-bench-regex-mask".to_owned(),
         version: 1,
@@ -1375,6 +1382,7 @@ async fn build_regex_mask_multi_rule_transform(
         }]
     };
     let policy = PolicySpec {
+        virtual_foreign_keys: Vec::new(),
         subsetting: None,
         id: "pol-bench-regex-mask-multi-rule".to_owned(),
         version: 1,
@@ -1530,6 +1538,7 @@ async fn build_multi_override_transform(
     }
 
     let policy = PolicySpec {
+        virtual_foreign_keys: Vec::new(),
         subsetting: None,
         id: format!(
             "pol-bench-multi-override-{}-{override_count}",
@@ -1740,6 +1749,7 @@ async fn build_multi_rule_semi_transform(
         }
     };
     let policy = PolicySpec {
+        virtual_foreign_keys: Vec::new(),
         subsetting: None,
         id: format!("pol-bench-multi-{col_name}-{rule_count}"),
         version: 1,
@@ -1911,6 +1921,7 @@ async fn build_sparse_semi_transform(
         )
     };
     let policy = PolicySpec {
+        virtual_foreign_keys: Vec::new(),
         subsetting: None,
         id: format!("pol-bench-sparse-{col_name}"),
         version: 1,
@@ -2101,6 +2112,7 @@ async fn build_unkeyed_categorical_transform(
     max_categories: usize,
 ) -> DeidTransform {
     let policy = PolicySpec {
+        virtual_foreign_keys: Vec::new(),
         subsetting: None,
         id: "pol-bench-categorical".to_owned(),
         version: 1,
@@ -2119,6 +2131,8 @@ async fn build_unkeyed_categorical_transform(
                         key_ref: None,
                         max_categories: Some(max_categories),
                         consistent_with: None,
+                        partition_by: Vec::new(),
+                        max_partitions: None,
                     },
                 ),
             ],
@@ -2149,6 +2163,7 @@ async fn build_unkeyed_custom_categorical_transform(
         })
         .collect();
     let policy = PolicySpec {
+        virtual_foreign_keys: Vec::new(),
         subsetting: None,
         id: "pol-bench-custom-categorical".to_owned(),
         version: 1,
@@ -2231,6 +2246,7 @@ async fn build_json_custom_categorical_leaf_transform(
         consistent_with: None,
     };
     let policy = PolicySpec {
+        virtual_foreign_keys: Vec::new(),
         subsetting: None,
         id: "pol-bench-json-custom-cat".to_owned(),
         version: 1,
@@ -2387,6 +2403,7 @@ async fn build_constant_transform(
     preserve_nulls: bool,
 ) -> DeidTransform {
     let policy = PolicySpec {
+        virtual_foreign_keys: Vec::new(),
         subsetting: None,
         id: format!("pol-bench-constant-preserve-{preserve_nulls}"),
         version: 1,
@@ -2624,6 +2641,8 @@ async fn build_wide_small_batch_keyed_hmac_transform(
                 key_ref: Some(KEY_FAKE.to_owned()),
                 max_categories: Some(16),
                 consistent_with: None,
+                partition_by: Vec::new(),
+                max_partitions: None,
             },
         ));
         columns.push(ColumnPolicy::new(
@@ -2650,6 +2669,7 @@ async fn build_wide_small_batch_keyed_hmac_transform(
     }
 
     let policy = PolicySpec {
+        virtual_foreign_keys: Vec::new(),
         subsetting: None,
         id: "pol-bench-wide-small-keyed-hmac".to_owned(),
         version: 1,
@@ -2740,6 +2760,7 @@ async fn build_wide_small_batch_unkeyed_scramble_transform(
         classifications.insert(name, ClassificationLabel::Public);
     }
     let policy = PolicySpec {
+        virtual_foreign_keys: Vec::new(),
         subsetting: None,
         id: "pol-bench-wide-small-unkeyed-scramble".to_owned(),
         version: 1,
@@ -2792,6 +2813,7 @@ async fn build_linked_member_transform(
 ) -> DeidTransform {
     let table_id = meta.id.clone();
     let policy = PolicySpec {
+        virtual_foreign_keys: Vec::new(),
         subsetting: None,
         id: "pol-bench-linked-member".to_owned(),
         version: 1,
@@ -2974,6 +2996,7 @@ fn main() {
 
         let build_keep_exclude_transform = |policy_id: &str, row_rules: Vec<RowRule>| {
             let policy = PolicySpec {
+                virtual_foreign_keys: Vec::new(),
                 subsetting: None,
                 id: policy_id.to_owned(),
                 version: 1,

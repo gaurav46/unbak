@@ -6,6 +6,7 @@ import type {
   PolicyRowRule,
   PolicySubsettingConfig,
   PolicyTableRule,
+  PolicyVirtualForeignKey,
   TransformParams,
 } from '../api/types';
 import {
@@ -119,10 +120,24 @@ function describeColumnWithoutPathRules(c: PolicyColumnRule): string {
   const parts = [formatColumnAction(c.action), formatClassificationLabel(c.classification)];
   if (c.entity_type) parts.push(`entity=${c.entity_type}`);
   if (c.key_name) parts.push(`key=${c.key_name}`);
+  if (c.fk_override) parts.push('fk_override=true');
   parts.push(...formatTransformParamsForDiff(stripPathRules(c.transform_params)));
   const comment = c.comment?.trim();
   if (comment) parts.push(`comment=${JSON.stringify(comment)}`);
   return parts.join(' · ');
+}
+
+function describeVirtualForeignKeys(
+  vfks: readonly PolicyVirtualForeignKey[] | null | undefined,
+): string | null {
+  if (!vfks || vfks.length === 0) return null;
+  return vfks
+    .map(
+      (v) =>
+        `${v.name}:${v.child_schema}.${v.child_table}(${v.child_columns.join(',')})->${v.parent_schema}.${v.parent_table}(${v.parent_columns.join(',')})`,
+    )
+    .sort()
+    .join('; ');
 }
 
 function describeSubsetting(s: PolicySubsettingConfig | null | undefined): string | null {
@@ -161,6 +176,7 @@ function describeColumn(c: PolicyColumnRule): string {
   const parts = [formatColumnAction(c.action), formatClassificationLabel(c.classification)];
   if (c.entity_type) parts.push(`entity=${c.entity_type}`);
   if (c.key_name) parts.push(`key=${c.key_name}`);
+  if (c.fk_override) parts.push('fk_override=true');
   parts.push(...formatTransformParamsForDiff(c.transform_params));
   const comment = c.comment?.trim();
   if (comment) parts.push(`comment=${JSON.stringify(comment)}`);
@@ -230,6 +246,19 @@ export function diffPolicyDefinitions(
       target: 'subsetting',
       before: beforeSub,
       after: afterSub,
+    });
+  }
+
+  const beforePolicyVfks = describeVirtualForeignKeys(before?.virtual_foreign_keys);
+  const afterPolicyVfks = describeVirtualForeignKeys(after.virtual_foreign_keys);
+  if (beforePolicyVfks !== afterPolicyVfks) {
+    entries.push({
+      changeType:
+        beforePolicyVfks && afterPolicyVfks ? 'changed' : afterPolicyVfks ? 'added' : 'removed',
+      table: '(policy)',
+      target: 'virtual foreign keys',
+      before: beforePolicyVfks,
+      after: afterPolicyVfks,
     });
   }
 

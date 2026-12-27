@@ -6,6 +6,7 @@ use unbak_core::{Catalog, ForeignKeyMeta, TableId, TableMeta};
 
 use crate::compiler::{CompiledTablePlan, PolicyCompiler};
 use crate::error::{PolicyError, Result};
+use crate::fk_propagation::{ResolvedFkInheritance, propagate_fk_rules};
 use crate::model::{
     ClassificationLabel, CycleBreakEdge, EnvironmentTag, LookupTableMode, OutOfSubsetTableMode,
     PolicySpec, PolicyState, SubsetTarget, SubsettingConfig, TableMode, TablePolicy,
@@ -117,6 +118,8 @@ pub struct CompiledPolicyPlan {
     pub tables: BTreeMap<TableId, CompiledTablePlan>,
     /// Ordered topological execution waves.
     pub waves: Vec<ExecutionWave>,
+    /// Resolved foreign-key generator inheritance provenance keyed by `(child_table, child_column)`.
+    pub fk_inheritance: BTreeMap<(TableId, String), ResolvedFkInheritance>,
 }
 
 type TableColumnCache<'a> = HashMap<&'a TableId, HashSet<&'a str>>;
@@ -174,12 +177,39 @@ pub(crate) fn compile_policy_inner(
     }
 
     let empty_cls = BTreeMap::new();
+    let mut table_column_cache: TableColumnCache<'_> = HashMap::new();
+
+    // Validate all policy-level and legacy subsetting virtual foreign keys regardless of whether
+    // subsetting is enabled.
+    let effective_vfks = policy.effective_virtual_foreign_keys();
+    let mut seen_vfk_names: BTreeSet<&str> = BTreeSet::new();
+    for vfk in &effective_vfks {
+        validate_virtual_foreign_key(
+            vfk,
+            &mut seen_vfk_names,
+            &policy_tables,
+            &catalog_map,
+            &mut table_column_cache,
+        )?;
+    }
+
+    let break_set: BTreeSet<(&TableId, &str)> = policy.subsetting.as_ref().map_or_default(|s| {
+        s.cycle_break_edges
+            .iter()
+            .map(|e| (&e.from_table, e.constraint_name.as_str()))
+            .collect()
+    });
+
+    // Propagate deterministic PK rules across physical and virtual FKs for all active
+    // `DeIdentify` tables, regardless of whether percentage subsetting is configured.
+    let fk_propagation =
+        propagate_fk_rules(&policy_tables, &catalog_map, &effective_vfks, &break_set)?;
 
     // If no subsetting is configured, compile all tables in Wave 0.
     let Some(subsetting) = policy.subsetting.as_ref() else {
         let mut compiled_tables = BTreeMap::new();
         let mut wave_steps = Vec::with_capacity(policy_tables.len());
-        for (table_id, table_policy) in &policy_tables {
+        for (table_id, table_policy) in &fk_propagation.effective_tables {
             let catalog_table = catalog_map[table_id];
             let cls = classifications.get(table_id).unwrap_or(&empty_cls);
             let plan = PolicyCompiler::compile_table_with_helpers(
@@ -217,10 +247,10 @@ pub(crate) fn compile_policy_inner(
             environment: policy.environment,
             tables: compiled_tables,
             waves,
+            fk_inheritance: fk_propagation.inheritance,
         });
     };
 
-    let mut table_column_cache: TableColumnCache<'_> = HashMap::new();
     validate_subsetting_config(
         subsetting,
         &policy_tables,
@@ -242,16 +272,9 @@ pub(crate) fn compile_policy_inner(
         .map(|(id, _)| id.clone())
         .collect();
 
-    let break_set: BTreeSet<(&TableId, &str)> = subsetting
-        .cycle_break_edges
-        .iter()
-        .map(|e| (&e.from_table, e.constraint_name.as_str()))
-        .collect();
-
     // Materialize active policy-scoped virtual foreign keys as ForeignKeyMeta values so they
     // participate identically alongside physical catalog foreign keys.
-    let virtual_fk_metas: Vec<(&TableId, ForeignKeyMeta)> = subsetting
-        .virtual_foreign_keys
+    let virtual_fk_metas: Vec<(&TableId, ForeignKeyMeta)> = effective_vfks
         .iter()
         .filter(|vfk| {
             active_tables.contains(&vfk.child_table) && active_tables.contains(&vfk.parent_table)
@@ -428,7 +451,7 @@ pub(crate) fn compile_policy_inner(
     let mut compiled_tables = BTreeMap::new();
     let mut roles: BTreeMap<TableId, SubsetTableRole> = BTreeMap::new();
 
-    for (table_id, table_policy) in &policy_tables {
+    for (table_id, table_policy) in &fk_propagation.effective_tables {
         let catalog_table = catalog_map[table_id];
         let cls = classifications.get(table_id).unwrap_or(&empty_cls);
         let mut helpers = BTreeSet::new();
@@ -525,6 +548,7 @@ pub(crate) fn compile_policy_inner(
         environment: policy.environment,
         tables: compiled_tables,
         waves,
+        fk_inheritance: fk_propagation.inheritance,
     })
 }
 
@@ -602,16 +626,6 @@ fn validate_subsetting_config<'c>(
     }
     for edge in &subsetting.cycle_break_edges {
         validate_cycle_break_edge(edge, policy_tables, catalog_map)?;
-    }
-    let mut seen_vfk_names: BTreeSet<&str> = BTreeSet::new();
-    for vfk in &subsetting.virtual_foreign_keys {
-        validate_virtual_foreign_key(
-            vfk,
-            &mut seen_vfk_names,
-            policy_tables,
-            catalog_map,
-            column_cache,
-        )?;
     }
     Ok(())
 }

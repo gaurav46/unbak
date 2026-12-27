@@ -1,8 +1,8 @@
--- Migration 0026: Persist committed per-pipeline, per-table watermarks for
+-- Migration 0027: Persist committed per-pipeline, per-table watermarks for
 -- incremental table sync mode.
 -- Watermark state lives per pipeline binding so resetting a watermark triggers
 -- a fresh full load without mutating or re-approving the immutable policy version.
--- Reversible via 0026_table_watermarks.down.sql.
+-- Reversible via 0027_table_watermarks.down.sql.
 
 CREATE TABLE IF NOT EXISTS pipeline_table_watermarks (
     pipeline_id UUID NOT NULL REFERENCES pipelines(id) ON DELETE CASCADE,

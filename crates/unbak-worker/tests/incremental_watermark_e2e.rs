@@ -319,6 +319,7 @@ async fn incremental_watermark_full_lifecycle_pushdown_failure_safety_and_reset(
             row_rules: vec![],
         }],
         subsetting: None,
+        virtual_foreign_keys: Vec::new(),
     };
 
     let mut cls = BTreeMap::new();
