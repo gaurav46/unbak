@@ -318,6 +318,12 @@ export function UsersTab({
     return filteredUsers;
   }, [isEditingHiddenByFilter, isEditingUserDeletedByOtherAdmin, editingUser, filteredUsers]);
 
+  // Keep `useFilteredResultAnnouncement` declared before the pinned-row `useEffect` below:
+  // React runs effects in declaration order, so on `'immediate'` discrete filter changes that
+  // hide a dirty editor, `formatMessage` merges the pinned notice atomically and sets
+  // `announcedPinnedRef.current = true` before the standalone pinned effect runs. On `'debounced'`
+  // search changes, this hook only schedules a timer, letting the standalone effect announce
+  // pinning right away while the debounced count follows with `baseMessage` alone.
   const { notifyFilterChange } = useFilteredResultAnnouncement({
     filteredCount: filteredUsers.length,
     totalCount: users.length,

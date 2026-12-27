@@ -526,6 +526,12 @@ export function SchemaChangesPanel({
     },
   });
 
+  useEffect(() => {
+    if (changesQuery.isError) {
+      pendingPrunedAnnouncementRef.current = null;
+    }
+  }, [changesQuery.isError]);
+
   const applyFilterChange = (
     nextPatch: Partial<SchemaChangeFilters>,
     mode: FilterAnnouncementMode = 'immediate',

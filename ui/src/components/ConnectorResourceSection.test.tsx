@@ -78,6 +78,8 @@ function SectionHarness({
   canManageKeys,
   canRegister = true,
   items = [PG_CONNECTION],
+  resourcePluralLabel = 'source connections',
+  resourceSingularLabel,
   selectedItemId,
   getPipelineUsageCount,
   onOpenPipelines,
@@ -92,6 +94,8 @@ function SectionHarness({
   canManageKeys: boolean;
   canRegister?: boolean;
   items?: readonly Connection[];
+  resourcePluralLabel?: string;
+  resourceSingularLabel?: string;
   selectedItemId?: string | null;
   getPipelineUsageCount?: (item: Connection) => number | null | undefined;
   onOpenPipelines?: (item: Connection) => void;
@@ -178,7 +182,8 @@ function SectionHarness({
           rowIcon={Database}
           kindBadgeClassName="bg-indigo-50 text-indigo-700"
           configSummaryClassName="text-slate-500"
-          resourcePluralLabel="source connections"
+          resourcePluralLabel={resourcePluralLabel}
+          resourceSingularLabel={resourceSingularLabel}
           addButtonLabel="Add Source"
           addFormAriaLabel="Register source connection"
           editFormAriaLabel="Edit source connection"
@@ -828,5 +833,27 @@ describe('ConnectorResourceSection', () => {
     await user.click(screen.getByRole('button', { name: 'Clear filters' }));
     expect(announcer).toHaveTextContent('Showing 2 of 2 source connections.');
     expect(searchInput).toHaveFocus();
+  });
+
+  it('uses explicit resourceSingularLabel for irregular plurals when announcing a single item', async () => {
+    const user = userEvent.setup();
+
+    render(
+      <SectionHarness
+        canManageKeys={true}
+        items={[PG_CONNECTION]}
+        resourcePluralLabel="target proxies"
+        resourceSingularLabel="target proxy"
+        onUpdate={vi.fn()}
+      />,
+    );
+
+    const announcer = screen.getByTestId('live-announcer');
+    const searchInput = screen.getByRole('searchbox', { name: 'Search target proxies' });
+    await user.type(searchInput, 'clinical');
+
+    await waitFor(() => {
+      expect(announcer).toHaveTextContent('Showing 1 of 1 target proxy.');
+    });
   });
 });

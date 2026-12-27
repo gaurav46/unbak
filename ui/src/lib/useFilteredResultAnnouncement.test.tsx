@@ -159,6 +159,33 @@ describe('useFilteredResultAnnouncement', () => {
     expect(announcer).toHaveTextContent('Showing 1 of 3 records.');
   });
 
+  it('cancels a pending debounced announcement when the consuming component unmounts', () => {
+    vi.useFakeTimers();
+    const formatMessage = vi.fn(
+      ({ filteredCount, totalCount }: { filteredCount: number; totalCount?: number }) =>
+        `Showing ${filteredCount} of ${totalCount ?? '?'} records.`,
+    );
+
+    const { rerender } = render(
+      <LiveAnnouncerProvider>
+        <FilterAnnouncementHarness items={['Alpha', 'Beta']} formatMessage={formatMessage} />
+      </LiveAnnouncerProvider>,
+    );
+
+    const announcer = screen.getByTestId('live-announcer');
+    fireEvent.change(screen.getByLabelText('Search records'), { target: { value: 'al' } });
+
+    // Unmount the consumer while keeping LiveAnnouncerProvider mounted to observe stray timers.
+    rerender(<LiveAnnouncerProvider>{null}</LiveAnnouncerProvider>);
+
+    act(() => {
+      vi.advanceTimersByTime(DEFAULT_FILTER_ANNOUNCE_DEBOUNCE_MS + 100);
+    });
+
+    expect(formatMessage).not.toHaveBeenCalled();
+    expect(announcer).toHaveTextContent('');
+  });
+
   it('announces discrete filter changes and clear actions immediately and cancels pending debounce', () => {
     vi.useFakeTimers();
 

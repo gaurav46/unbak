@@ -91,6 +91,8 @@ export interface ConnectorResourceSectionProps<
   kindBadgeClassName: string;
   configSummaryClassName: string;
   resourcePluralLabel: string;
+  /** Singular noun for accessibility announcements; defaults to stripping a trailing `s` from `resourcePluralLabel`. Pass explicitly for irregular plurals (e.g. `"delivery"` for `"deliveries"`). */
+  resourceSingularLabel?: string;
   addButtonLabel: string;
   addFormAriaLabel: string;
   editFormAriaLabel: string;
@@ -540,6 +542,7 @@ export function ConnectorResourceSection<
   kindBadgeClassName,
   configSummaryClassName,
   resourcePluralLabel,
+  resourceSingularLabel,
   addButtonLabel,
   addFormAriaLabel,
   editFormAriaLabel,
@@ -628,14 +631,14 @@ export function ConnectorResourceSection<
     normalizedQuery,
   ]);
 
-  const resourceSingularLabel = resourcePluralLabel.endsWith('s')
-    ? resourcePluralLabel.slice(0, -1)
-    : resourcePluralLabel;
+  const resolvedSingularLabel =
+    resourceSingularLabel ??
+    (resourcePluralLabel.endsWith('s') ? resourcePluralLabel.slice(0, -1) : resourcePluralLabel);
 
   const { notifyFilterChange } = useFilteredResultAnnouncement({
     filteredCount: filteredItems.length,
     totalCount: items.length,
-    singularLabel: resourceSingularLabel,
+    singularLabel: resolvedSingularLabel,
     pluralLabel: resourcePluralLabel,
     emptyMessage: `No ${resourcePluralLabel} match the current filter.`,
     isLoading,
