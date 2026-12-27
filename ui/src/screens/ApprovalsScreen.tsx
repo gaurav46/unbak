@@ -73,6 +73,7 @@ import { buildDefaultScreenAction } from '../lib/screenAccess';
 import type { ScreenId } from '../lib/screenMeta';
 import { formatTransformParamsForDiff } from '../lib/transformParams';
 import { useCopyFeedback } from '../lib/useCopyFeedback';
+import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 import { useFocusHandoff } from '../lib/useFocusHandoff';
 import { observeElementRectWithFallback } from '../lib/virtualizer';
 
@@ -621,6 +622,8 @@ const ApprovalCard = memo(function ApprovalCard({
   const cardRef = useRef<HTMLElement | null>(null);
   const changesTabRef = useRef<HTMLButtonElement | null>(null);
   const fullTabRef = useRef<HTMLButtonElement | null>(null);
+  const activePanelRef = useRef<HTMLDivElement | null>(null);
+  const lazyLoadPlaceholderRef = useRef<HTMLDivElement | null>(null);
 
   const { policy, current, previous } = entry;
   const version = current.version;
@@ -628,27 +631,6 @@ const ApprovalCard = memo(function ApprovalCard({
   const needsApprovedBaselineExport = previous != null && previous.version.definition == null;
   const needsAnyExport = needsCurrentExport || needsApprovedBaselineExport;
   const isCardActive = highlighted || isInViewport || userExpanded;
-
-  useEffect(() => {
-    if (!needsAnyExport || typeof IntersectionObserver === 'undefined') {
-      return;
-    }
-    const node = cardRef.current;
-    if (!node) return;
-    const observer = new IntersectionObserver(
-      (observerEntries) => {
-        const hit = observerEntries[0];
-        if (hit) {
-          setIsInViewport(hit.isIntersecting);
-        }
-      },
-      { rootMargin: '200px 0px' },
-    );
-    observer.observe(node);
-    return () => {
-      observer.disconnect();
-    };
-  }, [needsAnyExport]);
 
   const currentExportQuery = usePolicyVersion(
     policy.id,
@@ -746,6 +728,38 @@ const ApprovalCard = memo(function ApprovalCard({
   const diffError = currentExportError ?? previousBaselineError ?? approvedBaselineError;
   const isWaitingForViewport =
     needsAnyExport && !isCardActive && !exportAuthorized && currentDefinition === null;
+  const armLazyLoadFocusRestore = useDismissFocusRestore({
+    isVisible: isWaitingForViewport,
+    returnFocusRef: activePanelRef,
+    fallbackRef: activeTab === 'changes' ? changesTabRef : fullTabRef,
+  });
+
+  useEffect(() => {
+    if (!needsAnyExport || typeof IntersectionObserver === 'undefined') {
+      return;
+    }
+    const node = cardRef.current;
+    if (!node) return;
+    const observer = new IntersectionObserver(
+      (observerEntries) => {
+        const hit = observerEntries[0];
+        if (hit) {
+          if (
+            hit.isIntersecting &&
+            lazyLoadPlaceholderRef.current?.contains(document.activeElement)
+          ) {
+            armLazyLoadFocusRestore();
+          }
+          setIsInViewport(hit.isIntersecting);
+        }
+      },
+      { rootMargin: '200px 0px' },
+    );
+    observer.observe(node);
+    return () => {
+      observer.disconnect();
+    };
+  }, [needsAnyExport, armLazyLoadFocusRestore]);
   const activeBaseline = isPreviousBaselineMode ? immediatePriorQuery.data : previous;
   const activeBaselineIsApproved = baselineIsApproved && !isPreviousBaselineMode;
   const shareUrl = buildAbsoluteRouteUrl({
@@ -1076,11 +1090,28 @@ const ApprovalCard = memo(function ApprovalCard({
         </div>
 
         {activeTab === 'changes' ? (
-          <div id={changesPanelId} role="tabpanel" aria-labelledby={changesTabId}>
+          <div
+            ref={activePanelRef}
+            id={changesPanelId}
+            role="tabpanel"
+            aria-labelledby={changesTabId}
+            tabIndex={-1}
+            className="focus-ring-visible"
+          >
             {isWaitingForViewport ? (
-              <div className="flex items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-600">
+              <div
+                ref={lazyLoadPlaceholderRef}
+                className="flex items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-600"
+              >
                 <span>Policy rules load automatically when this card enters view.</span>
-                <OutlinedButton type="button" onClick={() => setUserExpanded(true)} size="sm">
+                <OutlinedButton
+                  type="button"
+                  onClick={() => {
+                    armLazyLoadFocusRestore();
+                    setUserExpanded(true);
+                  }}
+                  size="sm"
+                >
                   Load policy diff
                 </OutlinedButton>
               </div>
@@ -1127,11 +1158,28 @@ const ApprovalCard = memo(function ApprovalCard({
             )}
           </div>
         ) : (
-          <div id={fullPanelId} role="tabpanel" aria-labelledby={fullTabId} className="space-y-3">
+          <div
+            ref={activePanelRef}
+            id={fullPanelId}
+            role="tabpanel"
+            aria-labelledby={fullTabId}
+            tabIndex={-1}
+            className="space-y-3 focus-ring-visible"
+          >
             {isWaitingForViewport ? (
-              <div className="flex items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-600">
+              <div
+                ref={lazyLoadPlaceholderRef}
+                className="flex items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-600"
+              >
                 <span>Full policy definition loads automatically when this card enters view.</span>
-                <OutlinedButton type="button" onClick={() => setUserExpanded(true)} size="sm">
+                <OutlinedButton
+                  type="button"
+                  onClick={() => {
+                    armLazyLoadFocusRestore();
+                    setUserExpanded(true);
+                  }}
+                  size="sm"
+                >
                   Load full policy
                 </OutlinedButton>
               </div>

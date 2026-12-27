@@ -2020,4 +2020,200 @@ describe('ApprovalsScreen', () => {
     expect(fourEyesStatus.isConnected).toBe(true);
     expect(fourEyesStatus).toBeEmptyDOMElement();
   });
+
+  it('restores focus to the active tabpanel when lazy-load placeholders unmount via Enter, Space, or IntersectionObserver without stealing focus', async () => {
+    const user = userEvent.setup();
+    const observed = new Map<Element, IntersectionObserverCallback>();
+    const originalIO = globalThis.IntersectionObserver;
+
+    class MockIntersectionObserver implements IntersectionObserver {
+      readonly root = null;
+      readonly rootMargin = '200px 0px';
+      readonly thresholds = [0];
+      private readonly cb: IntersectionObserverCallback;
+      constructor(cb: IntersectionObserverCallback) {
+        this.cb = cb;
+      }
+      observe(target: Element) {
+        observed.set(target, this.cb);
+      }
+      unobserve(target: Element) {
+        observed.delete(target);
+      }
+      disconnect() {
+        for (const [el, fn] of observed.entries()) {
+          if (fn === this.cb) observed.delete(el);
+        }
+      }
+      takeRecords(): IntersectionObserverEntry[] {
+        return [];
+      }
+    }
+    vi.stubGlobal('IntersectionObserver', MockIntersectionObserver);
+
+    const makeLazyPolicy = (index: number) => {
+      const id = `00000000-0000-4000-8008-00000000070${index}`;
+      const v1Id = `00000000-0000-4000-8009-0000000007${index}1`;
+      const policy = {
+        id,
+        name: `Focus Lazy Policy ${index}`,
+        description: '',
+        environment: 'lower-env' as const,
+        target_mode: 'lake' as const,
+        connection_id: '00000000-0000-4000-8002-000000000001',
+        sink_id: '00000000-0000-4000-8003-000000000001',
+        latest_version: 1,
+        latest_version_state: 'in_review' as const,
+        latest_approved_version: null,
+        created_by: '00000000-0000-4000-8001-000000000002',
+        created_at: '2026-12-01T09:00:00Z',
+      };
+      const versionMeta = {
+        id: v1Id,
+        policy_id: id,
+        version: 1,
+        state: 'in_review' as const,
+        author_id: '00000000-0000-4000-8001-000000000002',
+        author_display_name: 'Alex Chen',
+        author_username: 'alex.steward',
+        definition_hash: `sha256:focus-lazy-${index}-v1`,
+        created_at: '2026-12-02T09:00:00Z',
+        submitted_at: '2026-12-02T10:00:00Z',
+        finalized_at: null,
+      };
+      return {
+        id,
+        policy,
+        summary: {
+          policy,
+          current: {
+            export_version: '1',
+            version: versionMeta,
+            approvals: [],
+            table_count: 1,
+          },
+          previous: null,
+        },
+        fullExport: {
+          export_version: '1',
+          policy,
+          version: {
+            ...versionMeta,
+            definition: {
+              tables: [
+                {
+                  schema_name: 'dbo',
+                  table_name: `FocusLazyTable_${index}`,
+                  columns: [
+                    { column: 'id', classification: 'public' as const, action: 'keep' as const },
+                  ],
+                  rows: [],
+                },
+              ],
+            },
+          },
+          approvals: [],
+        },
+      };
+    };
+
+    const items = [1, 2, 3, 4].map(makeLazyPolicy);
+    const exportsByPolicy = new Map(items.map((item) => [item.id, item.fullExport]));
+
+    server.use(
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json(items.map((item) => item.policy))),
+      http.get(`${API_BASE}/approvals/queue`, () =>
+        HttpResponse.json(items.map((item) => item.summary)),
+      ),
+      http.get(`${API_BASE}/policies/:id/export`, ({ params }) => {
+        const found = exportsByPolicy.get(String(params.id));
+        return found ? HttpResponse.json(found) : new HttpResponse(null, { status: 404 });
+      }),
+    );
+
+    try {
+      renderAppAs('morgan.approver', 'approvals');
+      const card1 = await screen.findByRole('article', {
+        name: /approval review for Focus Lazy Policy 1 version 1/i,
+      });
+      const card2 = await screen.findByRole('article', {
+        name: /approval review for Focus Lazy Policy 2 version 1/i,
+      });
+      const card3 = await screen.findByRole('article', {
+        name: /approval review for Focus Lazy Policy 3 version 1/i,
+      });
+      const card4 = await screen.findByRole('article', {
+        name: /approval review for Focus Lazy Policy 4 version 1/i,
+      });
+
+      // 1. Enter on "Load policy diff" moves focus to the active changes tabpanel.
+      const card1Panel = within(card1).getByRole('tabpanel');
+      const loadDiffBtn1 = within(card1).getByRole('button', { name: /load policy diff/i });
+      loadDiffBtn1.focus();
+      expect(document.activeElement).toBe(loadDiffBtn1);
+      await user.keyboard('{Enter}');
+      expect(document.activeElement).toBe(card1Panel);
+      expect(document.activeElement).not.toBe(document.body);
+      expect((await within(card1).findAllByText(/dbo\.FocusLazyTable_1/i)).length).toBeGreaterThan(
+        0,
+      );
+
+      // 2. Space on "Load full policy" (reached via ArrowRight on tabs) moves focus to the full tabpanel.
+      const card2ChangesTab = within(card2).getByRole('tab', { name: /changes/i });
+      card2ChangesTab.focus();
+      await user.keyboard('{ArrowRight}');
+      const card2Panel = within(card2).getByRole('tabpanel');
+      const loadFullBtn2 = within(card2).getByRole('button', { name: /load full policy/i });
+      loadFullBtn2.focus();
+      expect(document.activeElement).toBe(loadFullBtn2);
+      await user.keyboard(' ');
+      expect(document.activeElement).toBe(card2Panel);
+      expect(document.activeElement).not.toBe(document.body);
+      expect((await within(card2).findAllByText(/dbo\.FocusLazyTable_2/i)).length).toBeGreaterThan(
+        0,
+      );
+
+      // 3. IntersectionObserver firing while "Load policy diff" has focus moves focus to the active tabpanel.
+      const card3Panel = within(card3).getByRole('tabpanel');
+      const loadDiffBtn3 = within(card3).getByRole('button', { name: /load policy diff/i });
+      loadDiffBtn3.focus();
+      expect(document.activeElement).toBe(loadDiffBtn3);
+      const cb3 = observed.get(card3);
+      expect(cb3).toBeDefined();
+      act(() => {
+        cb3?.(
+          [{ target: card3, isIntersecting: true } as unknown as IntersectionObserverEntry],
+          {} as IntersectionObserver,
+        );
+      });
+      expect(document.activeElement).toBe(card3Panel);
+      expect(document.activeElement).not.toBe(document.body);
+      expect((await within(card3).findAllByText(/dbo\.FocusLazyTable_3/i)).length).toBeGreaterThan(
+        0,
+      );
+
+      // 4. IntersectionObserver firing for an unfocused card does not steal focus from another control.
+      const card3FullTab = within(card3).getByRole('tab', { name: /full policy/i });
+      card3FullTab.focus();
+      expect(document.activeElement).toBe(card3FullTab);
+      const cb4 = observed.get(card4);
+      expect(cb4).toBeDefined();
+      act(() => {
+        cb4?.(
+          [{ target: card4, isIntersecting: true } as unknown as IntersectionObserverEntry],
+          {} as IntersectionObserver,
+        );
+      });
+      expect(document.activeElement).toBe(card3FullTab);
+      expect((await within(card4).findAllByText(/dbo\.FocusLazyTable_4/i)).length).toBeGreaterThan(
+        0,
+      );
+    } finally {
+      if (originalIO === undefined) {
+        vi.unstubAllGlobals();
+      } else {
+        vi.stubGlobal('IntersectionObserver', originalIO);
+      }
+    }
+  });
 });
