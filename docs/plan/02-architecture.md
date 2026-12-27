@@ -37,7 +37,7 @@ crates/
   unbak-deid/          tokenize (HMAC-SHA256, 8-round mixed-radix Feistel FPE), fakers, date shift, generalize
   unbak-keys/          envelope encryption (AES-256-GCM + ML-KEM-768/ML-DSA-65 PQC): file KEK provider, DEK wrap/unwrap, safe zeroizing SecretBytes (#![forbid(unsafe_code)])
   unbak-classify/      name/type rules, value profilers (regex, Luhn, NPI, SSN, MRN, DOB…), scoring
-  source-mssql-bak/    container (MSSQLBAK/MTF), XPRESS/ZSTD, pages, records, catalog, LOB, PAGE, columnstore
+  source-mssql-bak/    container (MSSQLBAK/MTF), XPRESS/ZSTD, pages, records, catalog, LOB, PAGE
   source-postgres/     PostgreSQL streaming PGCOPY binary codec (`PgCopyStreamDecoder`), projection/predicate pushdown, key-range partitioning
   sink-clickhouse/     Native format encoder, HTTP/TCP insert, stage + swap, dedup tokens, shard-aware writers
   sink-iceberg/        custom pure-Rust Iceberg v2 metadata & ZSTD Parquet writer (local PathBuf warehouse_root), LakeCatalog trait with InMemorySqlCatalog + canonical Postgres SQL queries, coordinator commit

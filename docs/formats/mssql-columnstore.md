@@ -7,7 +7,9 @@
 - Microsoft SQL Server Documentation: *Columnstore Indexes — Data Loading Guidance* (rowgroup
   sizing up to `1,048,576` rows, column segments, primary/local dictionaries, min/max segment
   elimination).
-- Clean-room implementation in `crates/source-mssql-bak/src/columnstore.rs` (ADR 0007).
+- Clean-room format specification (ADR 0007). *(The unwired prototype implementation previously in
+  `crates/source-mssql-bak` was removed until production wiring into `MssqlBakSource` is scheduled;
+  `MssqlBakSource::capabilities()` currently reports `columnstore: false`.)*
 
 ## 1. Logical Architecture
 
