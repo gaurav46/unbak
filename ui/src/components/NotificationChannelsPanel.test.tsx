@@ -3558,4 +3558,314 @@ describe('AlertsScreen — Alert Channels & Webhooks', () => {
       expect(within(channelsRegion).queryByText('Slack Gamma')).not.toBeInTheDocument();
     });
   });
+
+  it('blocks SMTP modal dismissal and concurrent or duplicate mutations while saving, and re-enables controls on failure', async () => {
+    const user = userEvent.setup();
+    let putCount = 0;
+    let deleteCount = 0;
+    let resolvePut: (() => void) | null = null;
+
+    server.use(
+      http.put(`${API_BASE}/notifications/smtp`, async () => {
+        putCount += 1;
+        await new Promise<void>((resolve) => {
+          resolvePut = resolve;
+        });
+        return HttpResponse.json(
+          { error: { code: 'internal_error', message: 'smtp relay save timed out' } },
+          { status: 500 },
+        );
+      }),
+      http.delete(`${API_BASE}/notifications/smtp`, () => {
+        deleteCount += 1;
+        return new HttpResponse(null, { status: 204 });
+      }),
+    );
+
+    renderAppAs('casey.admin', 'alerts');
+    const smtpRegion = await screen.findByRole('region', { name: /workspace smtp relay/i });
+    await within(smtpRegion).findByText(/^configured$/i);
+
+    const configureBtn = within(smtpRegion).getByRole('button', { name: /configure smtp/i });
+    await user.click(configureBtn);
+    const modal = await screen.findByRole('dialog', { name: /configure workspace smtp relay/i });
+
+    // Open inline clear confirmation before save starts to verify concurrent clear is also blocked.
+    await user.click(within(modal).getByRole('button', { name: /clear smtp/i }));
+    const confirmGroup = within(modal).getByRole('group', {
+      name: /confirm clear workspace smtp relay/i,
+    });
+
+    const hostInput = within(modal).getByLabelText(/smtp host/i);
+    await user.click(hostInput);
+    await user.keyboard('{Enter}');
+
+    await waitFor(() => {
+      expect(within(modal).getByRole('button', { name: /saving…/i })).toBeDisabled();
+    });
+    expect(putCount).toBe(1);
+
+    const headerCloseBtn = within(modal).getByRole('button', {
+      name: /close smtp settings dialog/i,
+    });
+    const footerCancelBtn = within(modal)
+      .getAllByRole('button', { name: /^cancel$/i })
+      .find((btn) => !confirmGroup.contains(btn))!;
+
+    expect(headerCloseBtn).toBeDisabled();
+    expect(footerCancelBtn).toBeDisabled();
+    expect(within(modal).getByRole('button', { name: /test smtp/i })).toBeDisabled();
+
+    // Backdrop click and Escape must not dismiss the modal while saving.
+    await user.click(modal.parentElement!);
+    expect(
+      screen.getByRole('dialog', { name: /configure workspace smtp relay/i }),
+    ).toBeInTheDocument();
+
+    // Pressing Enter again while saving must not trigger a duplicate PUT request.
+    await user.click(hostInput);
+    await user.keyboard('{Enter}');
+    expect(putCount).toBe(1);
+
+    // Confirming an already-open inline clear while saving must not fire DELETE.
+    await user.click(within(confirmGroup).getByRole('button', { name: /confirm clear/i }));
+    expect(deleteCount).toBe(0);
+
+    // Escape stays blocked even after the inline confirm group closes.
+    await user.keyboard('{Escape}');
+    expect(
+      screen.getByRole('dialog', { name: /configure workspace smtp relay/i }),
+    ).toBeInTheDocument();
+
+    // When save fails, error feedback is shown and controls re-enable.
+    resolvePut!();
+    expect(await within(modal).findByText(/smtp relay save timed out/i)).toBeInTheDocument();
+    expect(
+      screen.getByRole('dialog', { name: /configure workspace smtp relay/i }),
+    ).toBeInTheDocument();
+
+    await waitFor(() => {
+      expect(headerCloseBtn).toBeEnabled();
+      expect(footerCancelBtn).toBeEnabled();
+      expect(within(modal).getByRole('button', { name: /save smtp settings/i })).toBeEnabled();
+      expect(within(modal).getByRole('button', { name: /test smtp/i })).toBeEnabled();
+      expect(within(modal).getByRole('button', { name: /clear smtp/i })).toBeEnabled();
+    });
+
+    // Normal dismissal works again and restores focus.
+    await user.keyboard('{Escape}');
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('dialog', { name: /configure workspace smtp relay/i }),
+      ).not.toBeInTheDocument();
+    });
+    expect(configureBtn).toHaveFocus();
+  });
+
+  it('blocks SMTP modal dismissal, disables Clear SMTP, and blocks concurrent Enter saves while testing draft SMTP', async () => {
+    const user = userEvent.setup();
+    let testCount = 0;
+    let putCount = 0;
+    let resolveTest: (() => void) | null = null;
+
+    server.use(
+      http.post(`${API_BASE}/notifications/smtp/test`, async () => {
+        testCount += 1;
+        await new Promise<void>((resolve) => {
+          resolveTest = resolve;
+        });
+        return HttpResponse.json({
+          status: 'delivered',
+          mode: 'handshake',
+          smtp_status: 250,
+          latency_ms: 42,
+          detail: 'STARTTLS handshake succeeded',
+        });
+      }),
+      http.put(`${API_BASE}/notifications/smtp`, () => {
+        putCount += 1;
+        return HttpResponse.json({
+          configured: true,
+          host: 'smtp.corp.example.com',
+          port: 587,
+          tls_mode: 'starttls',
+          from_address: 'alerts@unbak.example.com',
+          username: 'alerts-relay',
+          secret_id: null,
+        });
+      }),
+    );
+
+    renderAppAs('casey.admin', 'alerts');
+    const smtpRegion = await screen.findByRole('region', { name: /workspace smtp relay/i });
+    await within(smtpRegion).findByText(/^configured$/i);
+
+    await user.click(within(smtpRegion).getByRole('button', { name: /configure smtp/i }));
+    const modal = await screen.findByRole('dialog', { name: /configure workspace smtp relay/i });
+
+    await user.click(within(modal).getByRole('button', { name: /test smtp/i }));
+    await waitFor(() => {
+      expect(within(modal).getByRole('button', { name: /testing…/i })).toBeDisabled();
+    });
+    expect(testCount).toBe(1);
+
+    const headerCloseBtn = within(modal).getByRole('button', {
+      name: /close smtp settings dialog/i,
+    });
+    const cancelBtn = within(modal).getByRole('button', { name: /^cancel$/i });
+    const clearBtn = within(modal).getByRole('button', { name: /clear smtp/i });
+    const saveBtn = within(modal).getByRole('button', { name: /save smtp settings/i });
+
+    expect(headerCloseBtn).toBeDisabled();
+    expect(cancelBtn).toBeDisabled();
+    expect(clearBtn).toBeDisabled();
+    expect(saveBtn).toBeDisabled();
+
+    // Backdrop click and Escape must not dismiss the modal while testing.
+    await user.click(modal.parentElement!);
+    await user.keyboard('{Escape}');
+    expect(
+      screen.getByRole('dialog', { name: /configure workspace smtp relay/i }),
+    ).toBeInTheDocument();
+
+    // Pressing Enter in an input while testing must not fire a concurrent save.
+    const hostInput = within(modal).getByLabelText(/smtp host/i);
+    await user.click(hostInput);
+    await user.keyboard('{Enter}');
+    expect(putCount).toBe(0);
+    expect(testCount).toBe(1);
+
+    resolveTest!();
+    expect(await within(modal).findByText(/smtp relay verified/i)).toBeInTheDocument();
+
+    await waitFor(() => {
+      expect(headerCloseBtn).toBeEnabled();
+      expect(cancelBtn).toBeEnabled();
+      expect(clearBtn).toBeEnabled();
+      expect(saveBtn).toBeEnabled();
+      expect(within(modal).getByRole('button', { name: /test smtp/i })).toBeEnabled();
+    });
+
+    await user.click(cancelBtn);
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('dialog', { name: /configure workspace smtp relay/i }),
+      ).not.toBeInTheDocument();
+    });
+  });
+
+  it('blocks SMTP modal dismissal and concurrent Enter saves while clearing SMTP settings, and recovers on failure', async () => {
+    const user = userEvent.setup();
+    let deleteCount = 0;
+    let putCount = 0;
+    let shouldFailDelete = true;
+    let resolveDelete: (() => void) | null = null;
+
+    server.use(
+      http.delete(`${API_BASE}/notifications/smtp`, async () => {
+        deleteCount += 1;
+        await new Promise<void>((resolve) => {
+          resolveDelete = resolve;
+        });
+        if (shouldFailDelete) {
+          return HttpResponse.json(
+            { error: { code: 'internal_error', message: 'smtp clear rejected' } },
+            { status: 500 },
+          );
+        }
+        return new HttpResponse(null, { status: 204 });
+      }),
+      http.put(`${API_BASE}/notifications/smtp`, () => {
+        putCount += 1;
+        return HttpResponse.json({
+          configured: true,
+          host: 'smtp.corp.example.com',
+          port: 587,
+          tls_mode: 'starttls',
+          from_address: 'alerts@unbak.example.com',
+          username: 'alerts-relay',
+          secret_id: null,
+        });
+      }),
+    );
+
+    renderAppAs('casey.admin', 'alerts');
+    const smtpRegion = await screen.findByRole('region', { name: /workspace smtp relay/i });
+    await within(smtpRegion).findByText(/^configured$/i);
+
+    await user.click(within(smtpRegion).getByRole('button', { name: /configure smtp/i }));
+    const modal = await screen.findByRole('dialog', { name: /configure workspace smtp relay/i });
+
+    await user.click(within(modal).getByRole('button', { name: /clear smtp/i }));
+    const confirmGroup = within(modal).getByRole('group', {
+      name: /confirm clear workspace smtp relay/i,
+    });
+    await user.click(within(confirmGroup).getByRole('button', { name: /confirm clear/i }));
+
+    await waitFor(() => {
+      expect(within(confirmGroup).getByRole('button', { name: /clearing…/i })).toHaveAttribute(
+        'aria-busy',
+        'true',
+      );
+    });
+    expect(deleteCount).toBe(1);
+
+    const headerCloseBtn = within(modal).getByRole('button', {
+      name: /close smtp settings dialog/i,
+    });
+    const footerCancelBtn = within(modal)
+      .getAllByRole('button', { name: /^cancel$/i })
+      .find((btn) => !confirmGroup.contains(btn))!;
+
+    expect(headerCloseBtn).toBeDisabled();
+    expect(footerCancelBtn).toBeDisabled();
+    expect(within(modal).getByRole('button', { name: /test smtp/i })).toBeDisabled();
+    expect(within(modal).getByRole('button', { name: /save smtp settings/i })).toBeDisabled();
+
+    // Backdrop click and Escape must not dismiss the modal while clearing.
+    await user.click(modal.parentElement!);
+    await user.keyboard('{Escape}');
+    expect(
+      screen.getByRole('dialog', { name: /configure workspace smtp relay/i }),
+    ).toBeInTheDocument();
+
+    // Pressing Enter while clearing must not fire a concurrent save.
+    const hostInput = within(modal).getByLabelText(/smtp host/i);
+    await user.click(hostInput);
+    await user.keyboard('{Enter}');
+    expect(putCount).toBe(0);
+    expect(deleteCount).toBe(1);
+
+    // Fail the first clear attempt and verify error feedback + control recovery.
+    resolveDelete!();
+    expect(await within(modal).findByText(/smtp clear rejected/i)).toBeInTheDocument();
+    expect(
+      screen.getByRole('dialog', { name: /configure workspace smtp relay/i }),
+    ).toBeInTheDocument();
+
+    await waitFor(() => {
+      expect(headerCloseBtn).toBeEnabled();
+      expect(footerCancelBtn).toBeEnabled();
+      expect(within(modal).getByRole('button', { name: /test smtp/i })).toBeEnabled();
+      expect(within(modal).getByRole('button', { name: /save smtp settings/i })).toBeEnabled();
+    });
+
+    // Retrying clear succeeds and closes the modal.
+    shouldFailDelete = false;
+    await user.click(within(modal).getByRole('button', { name: /clear smtp/i }));
+    const confirmGroupRetry = within(modal).getByRole('group', {
+      name: /confirm clear workspace smtp relay/i,
+    });
+    await user.click(within(confirmGroupRetry).getByRole('button', { name: /confirm clear/i }));
+    await waitFor(() => {
+      expect(deleteCount).toBe(2);
+    });
+    resolveDelete!();
+
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('dialog', { name: /configure workspace smtp relay/i }),
+      ).not.toBeInTheDocument();
+    });
+  });
 });
