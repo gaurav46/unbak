@@ -274,6 +274,37 @@ describe('TemplateEditorDrawer', () => {
     expect(editor).toHaveFocus();
   });
 
+  it('closes only the popover when pressing Escape while focus stays on Insert column or Filters triggers', async () => {
+    const user = userEvent.setup();
+    const onClose = vi.fn();
+    renderDrawer({ onClose });
+
+    const insertBtn = screen.getByRole('button', { name: /Insert column/i });
+    const filtersBtn = screen.getByRole('button', { name: /Filters \(19\)/i });
+
+    // Open column listbox via click/Enter and press Escape while focus remains on Insert column
+    await user.click(insertBtn);
+    expect(
+      screen.getByRole('listbox', { name: /Sibling column suggestions/i }),
+    ).toBeInTheDocument();
+    expect(insertBtn).toHaveFocus();
+    await user.keyboard('{Escape}');
+    expect(
+      screen.queryByRole('listbox', { name: /Sibling column suggestions/i }),
+    ).not.toBeInTheDocument();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(insertBtn).toHaveFocus();
+
+    // Open filter picker via click/Enter and press Escape while focus remains on Filters
+    await user.click(filtersBtn);
+    expect(screen.getByRole('region', { name: /Liquid filter picker/i })).toBeInTheDocument();
+    expect(filtersBtn).toHaveFocus();
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('region', { name: /Liquid filter picker/i })).not.toBeInTheDocument();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(filtersBtn).toHaveFocus();
+  });
+
   it('restores focus to the template editor when Reset unmounts', async () => {
     const user = userEvent.setup();
     renderDrawer();

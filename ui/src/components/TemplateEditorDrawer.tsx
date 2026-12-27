@@ -79,6 +79,7 @@ export function TemplateEditorDrawer({
   const filtersButtonRef = useRef<HTMLButtonElement | null>(null);
   const filterPickerRef = useRef<HTMLDivElement | null>(null);
   const applyButtonRef = useRef<HTMLButtonElement | null>(null);
+  const focusRafRef = useRef<number | null>(null);
 
   const initialTemplate = columnRule.transform_params?.template ?? 'REDACTED';
   const initialPreserveNulls = columnRule.transform_params?.preserve_nulls !== false;
@@ -185,6 +186,28 @@ export function TemplateEditorDrawer({
     fallbackRef: applyButtonRef,
     fallbackToMainContent: false,
   });
+
+  useEffect(() => {
+    return () => {
+      if (focusRafRef.current !== null) {
+        window.cancelAnimationFrame(focusRafRef.current);
+        focusRafRef.current = null;
+      }
+    };
+  }, []);
+
+  const scheduleTextareaFocus = (el: HTMLTextAreaElement | null, caretPos: number) => {
+    if (focusRafRef.current !== null) {
+      window.cancelAnimationFrame(focusRafRef.current);
+    }
+    focusRafRef.current = window.requestAnimationFrame(() => {
+      focusRafRef.current = null;
+      if (el?.isConnected) {
+        el.focus();
+        el.setSelectionRange(caretPos, caretPos);
+      }
+    });
+  };
 
   useEffect(() => {
     if (!isFilterPickerVisible) return;
@@ -311,13 +334,7 @@ export function TemplateEditorDrawer({
     setColMenuOpen(false);
     setAutocompleteReplaceStart(null);
     setColFilter('');
-    window.requestAnimationFrame(() => {
-      if (el) {
-        const nextPos = before.length + snippet.length;
-        el.focus();
-        el.setSelectionRange(nextPos, nextPos);
-      }
-    });
+    scheduleTextareaFocus(el, before.length + snippet.length);
   };
 
   const insertLiquidFilter = (filter: LiquidFilterSpec) => {
@@ -346,13 +363,7 @@ export function TemplateEditorDrawer({
     setTemplateExpr(next);
     setFilterPickerOpen(false);
     setFilterQuery('');
-    window.requestAnimationFrame(() => {
-      if (el) {
-        const nextPos = prefix.length + filter.insertSnippet.length;
-        el.focus();
-        el.setSelectionRange(nextPos, nextPos);
-      }
-    });
+    scheduleTextareaFocus(el, prefix.length + filter.insertSnippet.length);
   };
 
   const closeFilterPicker = () => {
@@ -535,6 +546,14 @@ export function TemplateEditorDrawer({
                 setColMenuOpen((prev) => !prev);
                 setFilterPickerOpen(false);
               }}
+              onKeyDown={(e) => {
+                if (isColMenuVisible && e.key === 'Escape' && !e.defaultPrevented) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setColMenuOpen(false);
+                  setAutocompleteReplaceStart(null);
+                }
+              }}
               className="inline-flex items-center gap-1 rounded-md border border-outline bg-white px-2.5 py-1 text-xs font-medium text-ink shadow-xs transition-colors hover:bg-surface-subtle disabled:cursor-not-allowed disabled:opacity-50"
             >
               <Sparkles className="h-3.5 w-3.5 text-emerald-600" aria-hidden="true" />
@@ -549,6 +568,13 @@ export function TemplateEditorDrawer({
               onClick={() => {
                 setFilterPickerOpen((prev) => !prev);
                 setColMenuOpen(false);
+              }}
+              onKeyDown={(e) => {
+                if (isFilterPickerVisible && e.key === 'Escape' && !e.defaultPrevented) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setFilterPickerOpen(false);
+                }
               }}
               className="inline-flex items-center gap-1 rounded-md border border-outline bg-white px-2.5 py-1 text-xs font-medium text-ink shadow-xs transition-colors hover:bg-surface-subtle disabled:cursor-not-allowed disabled:opacity-50"
             >
@@ -724,7 +750,6 @@ export function TemplateEditorDrawer({
           message={validBannerMessage}
           tone="success"
           variant="banner"
-          className="rounded-md bg-emerald-50/70 px-3 py-2 text-xs font-normal text-emerald-800"
           fallbackToMainContent={false}
         />
         {!validation.valid && (
