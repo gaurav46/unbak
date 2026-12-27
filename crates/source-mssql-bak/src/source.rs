@@ -3362,6 +3362,9 @@ impl<'a> SelectiveV2Source<'a> {
         end_idx: usize,
         ctx: &DecodeContext,
     ) -> BakResult<SelectiveV2Plan> {
+        if ctx.cancel.is_cancelled() {
+            return Err(BakError::Core(CoreError::Cancelled));
+        }
         let _ = self
             .core
             .plan_scratch
@@ -13934,6 +13937,83 @@ mod tests {
                 opt_calls,
                 ref_elapsed.as_micros(),
                 opt_elapsed.as_micros()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn selective_v2_shrink_loops_respect_cancellation() {
+        let reader = BakReader::from_bytes(Arc::from(&[][..]));
+        let chunk_len = 64 * 1024usize;
+        let num_chunks = 140usize;
+        let chunks: Vec<CompressedChunkDesc> = (0..num_chunks)
+            .map(|i| CompressedChunkDesc {
+                index: i,
+                kind: ChunkKind::Compressed,
+                payload_offset: i * (16 * 1024 + 28),
+                payload_len: 16 * 1024,
+                uncompressed_offset: (i as u64) * (chunk_len as u64),
+                uncompressed_len: chunk_len,
+            })
+            .collect();
+        let meta = build_synthetic_v2_plan_meta(chunks, Vec::new());
+
+        let avail = 16 * 1024 * 1024;
+        let max_window_bytes = DEFAULT_STREAMING_WINDOW_BYTES;
+
+        for runs_monotonic in [true, false] {
+            let pages: Vec<SelectiveTargetPage> = (0..num_chunks)
+                .map(|i| SelectiveTargetPage {
+                    mtf_off: (i as u64) * (chunk_len as u64),
+                    chunk_range: i..(i + 1),
+                })
+                .collect();
+            let ctx = build_synthetic_selective_decode_ctx(avail);
+            let mut src = build_synthetic_selective_v2_source(
+                &reader,
+                &meta,
+                pages,
+                avail,
+                0,
+                0,
+                max_window_bytes,
+            );
+            src.core.plan_scratch.reset_window();
+            for i in 0..num_chunks {
+                if i > 0 {
+                    src.core.plan_scratch.chunk_boundaries.push(i);
+                }
+                src.core.plan_scratch.insert_range(i..(i + 1));
+            }
+            let initial_runs = src.core.plan_scratch.seen_runs.clone();
+            let initial_plan = src
+                .build_window_plan(initial_runs, &ctx)
+                .expect("initial oversized plan");
+            assert!(
+                src.window_exceeds_budget(&initial_plan, max_window_bytes)
+                    .expect("budget check"),
+                "initial plan should exceed max_window_bytes to enter shrink loop"
+            );
+            src.plan_build_calls = 0;
+
+            ctx.cancel.cancel();
+            let Err(err) = src.shrink_window_to_budget(
+                0,
+                num_chunks,
+                initial_plan,
+                max_window_bytes,
+                runs_monotonic,
+                &ctx,
+            ) else {
+                panic!("shrink loop should abort on cancellation");
+            };
+            assert!(
+                matches!(err, BakError::Core(CoreError::Cancelled)),
+                "expected CoreError::Cancelled for runs_monotonic={runs_monotonic}, got {err:?}"
+            );
+            assert_eq!(
+                src.plan_build_calls, 0,
+                "cancelled shrink probe should return before building a plan"
             );
         }
     }
