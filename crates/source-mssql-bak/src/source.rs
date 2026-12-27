@@ -6878,7 +6878,7 @@ impl Source for MssqlBakSource {
             predicate_pushdown: false,
             partitionable: true,
             selective_read: true,
-            columnstore: true,
+            columnstore: false,
             incremental: false,
         }
     }

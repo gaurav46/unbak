@@ -12,9 +12,9 @@
 //!   [`BakError::UnsupportedFeature`].
 //! - Uncompressed (`NONE`), `ROW`-compressed (`CD`), and `PAGE`-compressed (`CI` Anchor + Column
 //!   Prefix + Page Dictionary) SQL Server data records.
-//! - Columnstore segment & dictionary reader (RLE and bit-packed) with bounded row-slice Arrow
-//!   decoding under [`unbak_core::ByteBudget`] and deterministic `PartitionSpec::Columnstore`
-//!   rowgroup partitioning.
+//! - Columnstore segment decoding is not currently wired into `source-mssql-bak`;
+//!   [`MssqlBakSource`] reports `columnstore: false` in [`unbak_core::Source::capabilities`] and
+//!   rejects `PartitionSpec::Columnstore`.
 //! - Projected row-overflow and in-row LOB fragment reassembly with cycle detection and bomb caps.
 //! - `IAM` (`m_type == 10`) / `PFS` (`m_type == 11`) selective mode with compressed-chunk skipping.
 //! - Fuzzy-backup page-LSN measurement for compliance reporting.
@@ -33,7 +33,6 @@
 
 pub mod arrow_builder;
 pub mod catalog;
-pub mod columnstore;
 pub mod container;
 pub mod error;
 pub mod fuzzy;
@@ -52,11 +51,6 @@ pub mod zstd_codec;
 
 pub use catalog::{
     CatalogAccumulator, DiscoveredBackup, PhysicalColumn, TablePhysicalLayout, discover_catalog,
-};
-pub use columnstore::{
-    ColumnstoreColumnData, ColumnstoreDictionary, ColumnstoreEncoding, ColumnstoreRowgroup,
-    ColumnstoreSegment, ColumnstoreSegmentHeader, MAX_DICTIONARY_BYTES, MAX_DICTIONARY_ENTRIES,
-    MAX_RLE_RUNS, MAX_ROWGROUP_ROWS, RowgroupMeta, RowgroupPartitionSpec, plan_rowgroup_partitions,
 };
 pub use container::{
     BakContainer, CONTAINER_HEADER_READ_BUF_BYTES, CompressedChunkDesc, CompressionAlgorithm,

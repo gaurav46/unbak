@@ -21,9 +21,9 @@ streams without restoring the backup to a running SQL Server instance:
   `arrow_builder`): 8 KiB page headers, reverse slot arrays, uncompressed (`NONE`), `ROW` (`CD`),
   and `PAGE` (`CI` Anchor + Column Prefix + Page Dictionary `0xB`) data records, and all
   P0–P3 SQL Server types.
-- **Columnstore segments & dictionaries** (`columnstore`): clean-room `CSSG` / `CSDC` segment and
-  dictionary reader supporting RLE and bit-packed encodings, decoded in bounded row slices under
-  `ByteBudget` with deterministic `PartitionSpec::Columnstore` rowgroup partitioning.
+- **Columnstore status**: columnstore segment decoding is not currently wired into
+  `source-mssql-bak`; `MssqlBakSource::capabilities()` reports `columnstore: false` and
+  `MssqlBakSource::read()` rejects `PartitionSpec::Columnstore`.
 - **Row-overflow & in-row LOBs** (`lob`, `source`): 24-byte `RowOverflowPointer` and `InRowLobRoot`
   multi-chunk reassembly over `TextMix` (`3`) / `TextTree` (`4`) pages with cycle detection,
   bomb caps, `ByteBudget` reservation, zero fetches for unselected columns, and on-demand
