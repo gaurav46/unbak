@@ -4204,13 +4204,19 @@ export function NotificationChannelsPanel({
               </OutlinedButton>
               <OutlinedButton
                 onClick={() => void handleTestDraftSmtp()}
-                disabled={isSmtpMutationPending}
+                pending={testSmtpSettings.isPending}
+                disabled={updateSmtpSettings.isPending || clearSmtpSettings.isPending}
               >
                 <Send className="h-3.5 w-3.5" aria-hidden="true" />
                 {testSmtpSettings.isPending ? 'Testing…' : 'Test SMTP'}
               </OutlinedButton>
-              <ActionButton type="submit" disabled={isSmtpMutationPending}>
-                {updateSmtpSettings.isPending ? 'Saving…' : 'Save SMTP settings'}
+              <ActionButton
+                type="submit"
+                pending={updateSmtpSettings.isPending}
+                pendingLabel="Saving…"
+                disabled={clearSmtpSettings.isPending || testSmtpSettings.isPending}
+              >
+                Save SMTP settings
               </ActionButton>
             </div>
           </div>

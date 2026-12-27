@@ -3601,7 +3601,10 @@ describe('AlertsScreen — Alert Channels & Webhooks', () => {
     await user.keyboard('{Enter}');
 
     await waitFor(() => {
-      expect(within(modal).getByRole('button', { name: /saving…/i })).toBeDisabled();
+      const savingBtn = within(modal).getByRole('button', { name: /saving…/i });
+      expect(savingBtn).toHaveAttribute('aria-disabled', 'true');
+      expect(savingBtn).toHaveAttribute('aria-busy', 'true');
+      expect(savingBtn).not.toBeDisabled();
     });
     expect(putCount).toBe(1);
 
@@ -3645,9 +3648,12 @@ describe('AlertsScreen — Alert Channels & Webhooks', () => {
     ).toBeInTheDocument();
 
     await waitFor(() => {
+      const saveBtn = within(modal).getByRole('button', { name: /save smtp settings/i });
       expect(headerCloseBtn).toBeEnabled();
       expect(footerCancelBtn).toBeEnabled();
-      expect(within(modal).getByRole('button', { name: /save smtp settings/i })).toBeEnabled();
+      expect(saveBtn).toBeEnabled();
+      expect(saveBtn).not.toHaveAttribute('aria-disabled');
+      expect(saveBtn).not.toHaveAttribute('aria-busy');
       expect(within(modal).getByRole('button', { name: /test smtp/i })).toBeEnabled();
       expect(within(modal).getByRole('button', { name: /clear smtp/i })).toBeEnabled();
     });
@@ -3705,7 +3711,10 @@ describe('AlertsScreen — Alert Channels & Webhooks', () => {
 
     await user.click(within(modal).getByRole('button', { name: /test smtp/i }));
     await waitFor(() => {
-      expect(within(modal).getByRole('button', { name: /testing…/i })).toBeDisabled();
+      const testingBtn = within(modal).getByRole('button', { name: /testing…/i });
+      expect(testingBtn).toHaveAttribute('aria-disabled', 'true');
+      expect(testingBtn).toHaveAttribute('aria-busy', 'true');
+      expect(testingBtn).not.toBeDisabled();
     });
     expect(testCount).toBe(1);
 
@@ -3739,11 +3748,14 @@ describe('AlertsScreen — Alert Channels & Webhooks', () => {
     expect(await within(modal).findByText(/smtp relay verified/i)).toBeInTheDocument();
 
     await waitFor(() => {
+      const testBtn = within(modal).getByRole('button', { name: /test smtp/i });
       expect(headerCloseBtn).toBeEnabled();
       expect(cancelBtn).toBeEnabled();
       expect(clearBtn).toBeEnabled();
       expect(saveBtn).toBeEnabled();
-      expect(within(modal).getByRole('button', { name: /test smtp/i })).toBeEnabled();
+      expect(testBtn).toBeEnabled();
+      expect(testBtn).not.toHaveAttribute('aria-disabled');
+      expect(testBtn).not.toHaveAttribute('aria-busy');
     });
 
     await user.click(cancelBtn);
