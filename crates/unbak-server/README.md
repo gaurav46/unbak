@@ -332,10 +332,8 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   `sink_id`, and `target_mode` to match the bound policy.
 - **Lineage edge deduplication:** lineage edges are deduplicated per run on
   `(run_id, source_table, source_column, rule, dest_table, dest_column)` via
-  `insert_lineage_edge_if_absent` (keyed by `LineageEdgeKey`) in `InMemoryStore` and
-  `INSERT_LINEAGE_EDGE_SQL`
-  (`ON CONFLICT (run_id, source_table, source_column, rule, dest_table, dest_column) DO NOTHING`)
-  in Postgres SQL.
+  `insert_lineage_edge_if_absent` (keyed by `LineageEdgeKey`) in `InMemoryStore`, matching the
+  unique index defined in `migrations/0004_lineage_edges_unique_index.up.sql`.
 - **Immutable policy versions:** once approved, policy versions cannot be mutated.
   - `GET /api/policies/{id}/versions` (`catalog:read`) lists versions for a policy ordered by
     `version DESC` as `PolicyVersionSummary` records, with an optional `state` filter (`draft`,

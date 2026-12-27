@@ -936,7 +936,10 @@ pub fn sanitize_discovery_error(err: &WorkerError) -> String {
             format!("control-plane {context} lease lost (HTTP {status}): {detail}")
         }
         WorkerError::TaskJoin(_) => "discovery worker task failed unexpectedly".to_owned(),
-        WorkerError::Core(core_err) => match core_err {
+        WorkerError::Core(core_err)
+        | WorkerError::Stage {
+            source: core_err, ..
+        } => match core_err {
             unbak_core::Error::Cancelled => "discovery scan cancelled".to_owned(),
             unbak_core::Error::BudgetExceeded { .. } => {
                 "discovery scan exceeded worker memory budget".to_owned()

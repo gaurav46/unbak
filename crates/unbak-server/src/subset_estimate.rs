@@ -298,6 +298,7 @@ fn compile_subset_plan(
                     rule: ColumnRule::Keep,
                     entity_override: None,
                     comment: None,
+                    fk_override: false,
                 }],
                 row_rules: Vec::new(),
             });
@@ -321,6 +322,7 @@ fn compile_subset_plan(
                 rule: ColumnRule::Keep,
                 entity_override: None,
                 comment: None,
+                fk_override: false,
             }],
             row_rules: Vec::new(),
         });
@@ -360,21 +362,24 @@ fn compile_subset_plan(
                         constraint_name: e.constraint_name.clone(),
                     })
                     .collect(),
-                virtual_foreign_keys: cfg
-                    .virtual_foreign_keys
-                    .iter()
-                    .map(|vfk| VirtualForeignKey {
-                        name: vfk.name.clone(),
-                        child_table: TableId::new(&vfk.child_schema, &vfk.child_table),
-                        child_columns: vfk.child_columns.clone(),
-                        parent_table: TableId::new(&vfk.parent_schema, &vfk.parent_table),
-                        parent_columns: vfk.parent_columns.clone(),
-                    })
-                    .collect(),
+                virtual_foreign_keys: Vec::new(),
             })
         }
         None => None,
     };
+
+    let virtual_foreign_keys: Vec<VirtualForeignKey> = input
+        .definition
+        .effective_virtual_foreign_keys()
+        .into_iter()
+        .map(|vfk| VirtualForeignKey {
+            name: vfk.name.clone(),
+            child_table: TableId::new(&vfk.child_schema, &vfk.child_table),
+            child_columns: vfk.child_columns.clone(),
+            parent_table: TableId::new(&vfk.parent_schema, &vfk.parent_table),
+            parent_columns: vfk.parent_columns.clone(),
+        })
+        .collect();
 
     let catalog = Catalog {
         source_kind: "subset_estimate".to_owned(),
@@ -389,6 +394,7 @@ fn compile_subset_plan(
         state: PolicyState::Draft,
         tables: policy_tables,
         subsetting,
+        virtual_foreign_keys,
     };
 
     // Populate Public classification labels for all catalog columns so PolicyCompiler focuses
@@ -895,6 +901,7 @@ mod tests {
                 transform_params: None,
                 preset_id: None,
                 comment: None,
+                fk_override: false,
             }],
             rows: Vec::new(),
         }
@@ -924,6 +931,7 @@ mod tests {
                 cycle_break_edges: Vec::new(),
                 virtual_foreign_keys: Vec::new(),
             }),
+            virtual_foreign_keys: Vec::new(),
         };
 
         let est = compute_policy_subset_estimate(&PolicySubsetEstimateInput {
@@ -997,6 +1005,7 @@ mod tests {
                 cycle_break_edges: Vec::new(),
                 virtual_foreign_keys: Vec::new(),
             }),
+            virtual_foreign_keys: Vec::new(),
         };
 
         let est = compute_policy_subset_estimate(&PolicySubsetEstimateInput {
@@ -1044,6 +1053,7 @@ mod tests {
                 cycle_break_edges: Vec::new(),
                 virtual_foreign_keys: Vec::new(),
             }),
+            virtual_foreign_keys: Vec::new(),
         };
 
         let run_id = Uuid::new_v4();
@@ -1118,6 +1128,7 @@ mod tests {
                 rule("Encounters", "encounter_id", ServerTableMode::DeIdentify),
             ],
             subsetting: None,
+            virtual_foreign_keys: Vec::new(),
         };
 
         let est = compute_policy_subset_estimate(&PolicySubsetEstimateInput {
@@ -1173,6 +1184,7 @@ mod tests {
                 cycle_break_edges: Vec::new(),
                 virtual_foreign_keys: Vec::new(),
             }),
+            virtual_foreign_keys: Vec::new(),
         };
 
         // Heuristic estimate for 0.25% of 500_000 Patients = 1_250 rows,
@@ -1268,6 +1280,7 @@ mod tests {
                 cycle_break_edges: Vec::new(),
                 virtual_foreign_keys: Vec::new(),
             }),
+            virtual_foreign_keys: Vec::new(),
         };
 
         let est = compute_policy_subset_estimate(&PolicySubsetEstimateInput {

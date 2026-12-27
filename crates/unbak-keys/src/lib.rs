@@ -1,5 +1,9 @@
-//! Envelope-encrypted key store (AES-256-GCM DEK/KEK) and [`unbak_core::KeyProvider`]
-//! implementation for unbak (ADR 0008).
+//! Envelope-encrypted key store (AES-256-GCM DEK/KEK) and post-quantum primitives for unbak
+//! (ADR 0008).
+//!
+//! Enable the `test-support` Cargo feature for the in-memory `EnvelopeKeyProvider`
+//! ([`unbak_core::KeyProvider`] implementation) and batched `EnvelopeCipher::rewrap_deks`
+//! helper used by workspace tests and benchmarks.
 //!
 //! # Security design
 //!
@@ -21,6 +25,7 @@ pub mod envelope;
 pub mod error;
 pub mod kek;
 pub mod pqc;
+#[cfg(feature = "test-support")]
 pub mod provider;
 
 pub use envelope::{
@@ -39,4 +44,5 @@ pub use pqc::{
     PQC_TOKEN_SIG_CONTEXT, PqcEncryptedEnvelope, decapsulate_open, derive_hybrid_kek,
     encapsulate_seal, encapsulate_seal_deterministic,
 };
+#[cfg(feature = "test-support")]
 pub use provider::EnvelopeKeyProvider;

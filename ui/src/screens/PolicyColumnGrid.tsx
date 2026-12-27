@@ -12,15 +12,20 @@ import { createPortal } from 'react-dom';
 import { useVirtualizer, type Rect } from '@tanstack/react-virtual';
 import {
   KeyRound,
+  LinkHorizontal,
   LoaderCircle,
   Lock,
   MessageSquare,
   MessageSquareText,
+  RotateCcw,
   Search,
+  SlidersHorizontal,
+  TriangleExclamationPoint,
 } from 'lucide-react';
 import type {
   ClassificationLabel,
   ColumnAction,
+  ColumnFkInheritanceDto,
   PolicyColumnRule,
   PolicyEnvironment,
   SchemaChange,
@@ -37,6 +42,7 @@ import { ScrollableRegion } from '../components/ScrollableRegion';
 import { SimilarColumnsPopover } from '../components/SimilarColumnsPopover';
 import { ClassificationBadge } from '../components/StatusBadge';
 import type { RowSimilarityInfo } from '../lib/columnSimilarity';
+import type { ColumnKeyRole } from '../lib/fkInheritance';
 import { trapTabFocus } from '../lib/focusTrap';
 import {
   asLabel,
@@ -214,6 +220,8 @@ export interface PolicyColumnGridRow {
   isConfiguring: boolean;
   allowDisabledTitle?: string;
   similarity?: RowSimilarityInfo;
+  fkInheritance?: ColumnFkInheritanceDto;
+  keyRole?: ColumnKeyRole;
 }
 
 interface PolicyColumnGridProps {
@@ -248,6 +256,12 @@ interface PolicyColumnGridProps {
   onConfigureColumn?: (tableKey: string, columnName: string, trigger: HTMLButtonElement) => void;
   onPreviewColumn?: (tableKey: string, columnName: string) => void;
   onFilterSimilarColumns?: (similarity: RowSimilarityInfo) => void;
+  onOverrideFkInheritance?: (
+    tableKey: string,
+    columnName: string,
+    inheritance: ColumnFkInheritanceDto,
+  ) => void;
+  onRevertFkInheritance?: (tableKey: string, columnName: string) => void;
 }
 
 const GRID_LAYOUTS = {
@@ -520,6 +534,8 @@ export function PolicyColumnGrid({
   onConfigureColumn,
   onPreviewColumn,
   onFilterSimilarColumns,
+  onOverrideFkInheritance,
+  onRevertFkInheritance,
 }: PolicyColumnGridProps) {
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const [activeCommentTarget, setActiveCommentTarget] = useState<ActiveCommentPopoverState | null>(
@@ -756,10 +772,15 @@ export function PolicyColumnGrid({
                   isConfiguring,
                   allowDisabledTitle,
                   similarity,
+                  fkInheritance,
+                  keyRole,
                 } = row;
                 const isRowPreserved = Boolean(tablePreserved);
+                const isFkInherited = Boolean(col && fkInheritance?.status === 'inherited');
+                const isFkOverridden = Boolean(col && fkInheritance?.status === 'overridden');
+                const isFkConflict = Boolean(col && fkInheritance?.status === 'conflict');
                 const rowEditable = editable && !isRowPreserved;
-                const rowParametersDisabled = parametersDisabled || isRowPreserved;
+                const rowParametersDisabled = parametersDisabled || isRowPreserved || isFkInherited;
                 const preservedControlTitle = isRowPreserved
                   ? `${tKey} is in Preserve destination mode. Saved column rules are read-only until you switch table mode.`
                   : undefined;
@@ -767,7 +788,13 @@ export function PolicyColumnGrid({
                   ? getLowerEnvForbiddenActions(environment, col.classification)
                   : [];
                 const forbiddenSet = new Set<ColumnAction>(forbiddenActions);
-                const isCurrentActionForbidden = Boolean(col && forbiddenSet.has(col.action));
+                const effectiveActionForGuardrail =
+                  isFkInherited && fkInheritance ? fkInheritance.inherited_action : col?.action;
+                const isCurrentActionForbidden = Boolean(
+                  col &&
+                  effectiveActionForGuardrail &&
+                  forbiddenSet.has(effectiveActionForGuardrail),
+                );
                 const safeReplacementAction = col
                   ? getLowerEnvRecommendedSafeAction(col.classification)
                   : 'tokenize';
@@ -865,7 +892,7 @@ export function PolicyColumnGrid({
                     <div
                       role="cell"
                       aria-colindex={columnColIndex}
-                      className={`pr-2 min-w-0 flex items-center gap-1.5 ${
+                      className={`pr-2 min-w-0 flex flex-col justify-center gap-0.5 ${
                         isPreviewing || isConfiguring
                           ? 'font-semibold text-indigo-900'
                           : isRowPreserved
@@ -873,18 +900,99 @@ export function PolicyColumnGrid({
                             : ''
                       }`}
                     >
-                      <span className="font-mono truncate" title={name}>
-                        {name}
-                      </span>
-                      {similarity && similarity.similarColumns.length > 0 ? (
-                        <SimilarColumnsPopover
-                          similarity={similarity}
-                          ariaLabelName={ariaLabelName}
-                          onFilterSimilarColumns={onFilterSimilarColumns}
-                          scrollContainerRef={scrollContainerRef}
-                        />
-                      ) : null}
-                      {drift ? <SchemaDriftInlineBadge change={drift} /> : null}
+                      <div className="min-w-0 flex items-center gap-1.5">
+                        <span className="font-mono truncate" title={name}>
+                          {name}
+                        </span>
+                        {keyRole?.isPrimaryKey && (
+                          <span
+                            title="Primary key column"
+                            className="inline-flex shrink-0 items-center rounded border border-indigo-200 bg-indigo-50 px-1 py-0.5 text-[10px] font-semibold leading-none text-indigo-800"
+                          >
+                            PK
+                          </span>
+                        )}
+                        {keyRole?.isVirtualFk ? (
+                          <span
+                            title={
+                              keyRole.virtualFkName
+                                ? `Virtual foreign key (${keyRole.virtualFkName})`
+                                : 'Virtual foreign key column'
+                            }
+                            className="inline-flex shrink-0 items-center rounded border border-emerald-200 bg-emerald-50 px-1 py-0.5 text-[10px] font-semibold leading-none text-emerald-800"
+                          >
+                            Virtual FK
+                          </span>
+                        ) : keyRole?.isPhysicalFk ? (
+                          <span
+                            title={
+                              keyRole.physicalFkTarget
+                                ? `Foreign key referencing ${keyRole.physicalFkTarget}`
+                                : 'Foreign key column'
+                            }
+                            className="inline-flex shrink-0 items-center rounded border border-slate-200 bg-slate-100 px-1 py-0.5 text-[10px] font-semibold leading-none text-slate-700"
+                          >
+                            FK
+                          </span>
+                        ) : null}
+                        {similarity && similarity.similarColumns.length > 0 ? (
+                          <SimilarColumnsPopover
+                            similarity={similarity}
+                            ariaLabelName={ariaLabelName}
+                            onFilterSimilarColumns={onFilterSimilarColumns}
+                            scrollContainerRef={scrollContainerRef}
+                          />
+                        ) : null}
+                        {drift ? <SchemaDriftInlineBadge change={drift} /> : null}
+                      </div>
+                      {isFkInherited && fkInheritance && (
+                        <div className="min-w-0 flex items-center">
+                          <span
+                            data-testid={`fk-inherited-badge-${tKey}-${name}`}
+                            title={`Inherits ${fkInheritance.inherited_action} from ${fkInheritance.source_table_ref}.${fkInheritance.source_column} via ${fkInheritance.is_virtual ? 'virtual FK' : 'FK'} ${fkInheritance.constraint_name}`}
+                            className="inline-flex max-w-full items-center gap-1 truncate rounded-full border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium leading-none text-emerald-800"
+                          >
+                            <LinkHorizontal className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
+                            <span className="truncate">
+                              Inherited from {fkInheritance.source_table_ref}.
+                              {fkInheritance.source_column}
+                            </span>
+                          </span>
+                        </div>
+                      )}
+                      {isFkOverridden && fkInheritance && (
+                        <div className="min-w-0 flex items-center">
+                          <span
+                            data-testid={`fk-overridden-badge-${tKey}-${name}`}
+                            title={`Custom override — breaks inheritance from ${fkInheritance.source_table_ref}.${fkInheritance.source_column} (${fkInheritance.inherited_action})`}
+                            className="inline-flex max-w-full items-center gap-1 truncate rounded-full border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium leading-none text-amber-900"
+                          >
+                            <SlidersHorizontal
+                              className="h-2.5 w-2.5 shrink-0"
+                              aria-hidden="true"
+                            />
+                            <span className="truncate">Custom override</span>
+                          </span>
+                        </div>
+                      )}
+                      {isFkConflict && fkInheritance && (
+                        <div className="min-w-0 flex items-center">
+                          <span
+                            data-testid={`fk-conflict-badge-${tKey}-${name}`}
+                            title={
+                              fkInheritance.conflict_reason ??
+                              `Conflicts with inherited rule from ${fkInheritance.source_table_ref}.${fkInheritance.source_column}`
+                            }
+                            className="inline-flex max-w-full items-center gap-1 truncate rounded-full border border-rose-200 bg-rose-50 px-1.5 py-0.5 text-[10px] font-medium leading-none text-rose-800"
+                          >
+                            <TriangleExclamationPoint
+                              className="h-2.5 w-2.5 shrink-0"
+                              aria-hidden="true"
+                            />
+                            <span className="truncate">FK conflict</span>
+                          </span>
+                        </div>
+                      )}
                     </div>
                     <div
                       role="cell"
@@ -979,45 +1087,112 @@ export function PolicyColumnGrid({
                     </div>
                     <div role="cell" aria-colindex={actionColIndex} className="pr-2 min-w-0">
                       {col ? (
-                        <ActionGuardrailField
-                          ariaLabel={`Action for ${ariaLabelName}`}
-                          value={col.action}
-                          actions={POLICY_COLUMN_ACTIONS}
-                          forbiddenSet={forbiddenSet}
-                          isCurrentActionForbidden={isCurrentActionForbidden}
-                          disabled={!rowEditable}
-                          title={preservedControlTitle}
-                          onChange={(nextValue) => {
-                            const nextAction = nextValue as ColumnAction;
-                            onPatchColumn(
-                              tKey,
-                              name,
-                              applyRuleActionChange(col, nextAction, {
-                                environment,
-                                classification: col.classification,
-                              }),
-                            );
-                          }}
-                          safeReplacementAction={safeReplacementAction}
-                          showQuickFix={rowEditable}
-                          onApplySafeReplacement={(safeAction) =>
-                            onPatchColumn(
-                              tKey,
-                              name,
-                              applyRuleActionChange(col, safeAction, {
-                                environment,
-                                classification: col.classification,
-                              }),
-                            )
-                          }
-                          forbiddenReason={forbiddenReason}
-                          blockedHint={blockedHint}
-                          truncateNotice
-                          containerClassName="flex flex-col gap-1"
-                          controlRowClassName="flex items-center gap-1.5 min-w-0"
-                          selectClassName="min-w-0 flex-1 rounded-md px-2 py-1 text-xs"
-                          quickFixButtonClassName="px-2 py-1 text-[11px]"
-                        />
+                        isFkInherited && fkInheritance ? (
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <span
+                              title={`Synced with ${fkInheritance.source_table_ref}.${fkInheritance.source_column}`}
+                              className="inline-flex min-w-0 items-center gap-1 truncate rounded-md border border-emerald-200 bg-emerald-50/80 px-2 py-1 font-mono text-xs font-medium text-emerald-900"
+                            >
+                              <LinkHorizontal
+                                className="h-3 w-3 shrink-0 text-emerald-700"
+                                aria-hidden="true"
+                              />
+                              <span className="truncate">{fkInheritance.inherited_action}</span>
+                            </span>
+                            {rowEditable && onOverrideFkInheritance && (
+                              <button
+                                type="button"
+                                aria-label={`Override inherited FK rule for ${ariaLabelName}`}
+                                onClick={() => onOverrideFkInheritance(tKey, name, fkInheritance)}
+                                className="shrink-0 rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:border-amber-300 hover:bg-amber-50 hover:text-amber-900 transition-colors"
+                              >
+                                Override
+                              </button>
+                            )}
+                          </div>
+                        ) : (
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <div className="min-w-0 flex-1">
+                              <ActionGuardrailField
+                                ariaLabel={`Action for ${ariaLabelName}`}
+                                value={col.action}
+                                actions={POLICY_COLUMN_ACTIONS}
+                                forbiddenSet={forbiddenSet}
+                                isCurrentActionForbidden={isCurrentActionForbidden}
+                                disabled={!rowEditable}
+                                title={preservedControlTitle}
+                                onChange={(nextValue) => {
+                                  const nextAction = nextValue as ColumnAction;
+                                  onPatchColumn(
+                                    tKey,
+                                    name,
+                                    applyRuleActionChange(col, nextAction, {
+                                      environment,
+                                      classification: col.classification,
+                                    }),
+                                  );
+                                }}
+                                safeReplacementAction={safeReplacementAction}
+                                showQuickFix={rowEditable}
+                                onApplySafeReplacement={(safeAction) =>
+                                  onPatchColumn(
+                                    tKey,
+                                    name,
+                                    applyRuleActionChange(col, safeAction, {
+                                      environment,
+                                      classification: col.classification,
+                                    }),
+                                  )
+                                }
+                                forbiddenReason={forbiddenReason}
+                                blockedHint={blockedHint}
+                                truncateNotice
+                                containerClassName="flex flex-col gap-1"
+                                controlRowClassName="flex items-center gap-1.5 min-w-0"
+                                selectClassName="min-w-0 flex-1 rounded-md px-2 py-1 text-xs"
+                                quickFixButtonClassName="px-2 py-1 text-[11px]"
+                              />
+                            </div>
+                            {rowEditable && isFkOverridden && onRevertFkInheritance && (
+                              <button
+                                type="button"
+                                aria-label={`Revert ${ariaLabelName} to inherited FK rule`}
+                                title="Revert to inherited parent PK rule"
+                                onClick={() => onRevertFkInheritance(tKey, name)}
+                                className="inline-flex shrink-0 items-center gap-1 rounded-md border border-emerald-200 bg-emerald-50 px-1.5 py-1 text-[11px] font-medium text-emerald-800 hover:bg-emerald-100 transition-colors"
+                              >
+                                <RotateCcw className="h-3 w-3" aria-hidden="true" />
+                                Revert
+                              </button>
+                            )}
+                            {rowEditable && isFkConflict && fkInheritance && (
+                              <div className="flex shrink-0 items-center gap-1">
+                                {onOverrideFkInheritance && (
+                                  <button
+                                    type="button"
+                                    aria-label={`Override inherited FK rule for ${ariaLabelName}`}
+                                    title="Mark current rule as intentional FK override"
+                                    onClick={() => onPatchColumn(tKey, name, { fk_override: true })}
+                                    className="rounded-md border border-amber-300 bg-amber-50 px-1.5 py-1 text-[11px] font-medium text-amber-900 hover:bg-amber-100 transition-colors"
+                                  >
+                                    Override
+                                  </button>
+                                )}
+                                {onRevertFkInheritance && (
+                                  <button
+                                    type="button"
+                                    aria-label={`Revert ${ariaLabelName} to inherited FK rule`}
+                                    title="Revert to inherited parent PK rule"
+                                    onClick={() => onRevertFkInheritance(tKey, name)}
+                                    className="rounded-md border border-emerald-200 bg-emerald-50 px-1.5 py-1 text-[11px] font-medium text-emerald-800 hover:bg-emerald-100 transition-colors"
+                                  >
+                                    Revert
+                                  </button>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        )
                       ) : (
                         <span className="text-slate-500">
                           {tableIncluded ? 'denied' : 'table excluded'}
@@ -1026,7 +1201,18 @@ export function PolicyColumnGrid({
                     </div>
                     {keyNameColumn && (
                       <div role="cell" aria-colindex={keyNameColIndex} className="pr-2 min-w-0">
-                        {col && actionSupportsKeyName(col.action, col.transform_params) ? (
+                        {isFkInherited && fkInheritance ? (
+                          <span
+                            title={
+                              fkInheritance.inherited_key_name
+                                ? `Inherited key: ${fkInheritance.inherited_key_name}`
+                                : 'Synced from parent PK'
+                            }
+                            className="inline-block max-w-full truncate font-mono text-xs text-emerald-800"
+                          >
+                            {fkInheritance.inherited_key_name ?? '—'}
+                          </span>
+                        ) : col && actionSupportsKeyName(col.action, col.transform_params) ? (
                           !keyNameColumn.canReadKeys || (!keysLoading && Boolean(keysError)) ? (
                             <TextInput
                               aria-label={`Key name for ${ariaLabelName}`}
@@ -1094,26 +1280,35 @@ export function PolicyColumnGrid({
                     )}
                     <div role="cell" aria-colindex={parametersColIndex} className="pr-2 min-w-0">
                       {col ? (
-                        (() => {
-                          const paramsSummary = summarizeColumnParams(col, presetsById);
-                          return (
-                            <button
-                              type="button"
-                              aria-label={`Configure parameters for ${ariaLabelName}: ${paramsSummary}`}
-                              aria-pressed={isConfiguring}
-                              disabled={rowParametersDisabled}
-                              title={isRowPreserved ? preservedControlTitle : paramsSummary}
-                              onClick={(e) => onConfigureColumn?.(tKey, name, e.currentTarget)}
-                              className={`inline-flex max-w-full items-center truncate rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${
-                                isConfiguring
-                                  ? 'border-primary bg-indigo-100 text-indigo-950'
-                                  : 'border-outline bg-slate-100 text-slate-700 hover:border-primary hover:bg-indigo-50 hover:text-indigo-900'
-                              }`}
-                            >
-                              <span className="truncate">{paramsSummary}</span>
-                            </button>
-                          );
-                        })()
+                        isFkInherited && fkInheritance ? (
+                          <span
+                            title={`Parameters synced from ${fkInheritance.source_table_ref}.${fkInheritance.source_column}`}
+                            className="inline-flex max-w-full items-center truncate rounded-md border border-emerald-200/80 bg-emerald-50/60 px-2 py-0.5 text-[11px] font-medium text-emerald-800"
+                          >
+                            <span className="truncate">Synced from parent PK</span>
+                          </span>
+                        ) : (
+                          (() => {
+                            const paramsSummary = summarizeColumnParams(col, presetsById);
+                            return (
+                              <button
+                                type="button"
+                                aria-label={`Configure parameters for ${ariaLabelName}: ${paramsSummary}`}
+                                aria-pressed={isConfiguring}
+                                disabled={rowParametersDisabled}
+                                title={isRowPreserved ? preservedControlTitle : paramsSummary}
+                                onClick={(e) => onConfigureColumn?.(tKey, name, e.currentTarget)}
+                                className={`inline-flex max-w-full items-center truncate rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${
+                                  isConfiguring
+                                    ? 'border-primary bg-indigo-100 text-indigo-950'
+                                    : 'border-outline bg-slate-100 text-slate-700 hover:border-primary hover:bg-indigo-50 hover:text-indigo-900'
+                                }`}
+                              >
+                                <span className="truncate">{paramsSummary}</span>
+                              </button>
+                            );
+                          })()
+                        )
                       ) : (
                         <span className="text-slate-500" aria-hidden="true">
                           —
