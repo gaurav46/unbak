@@ -417,4 +417,60 @@ describe('ErrorBoundary', () => {
     expect(screen.getByText('Recovered content')).toBeInTheDocument();
     expect(document.activeElement).toBe(outsideButton);
   });
+
+  it('disconnects the recovery observer after its bounded timeout when recovered content has no focusable descendants', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    vi.useFakeTimers();
+
+    try {
+      function Harness() {
+        const [shouldThrow, setShouldThrow] = useState(true);
+        const [showLateControl, setShowLateControl] = useState(false);
+        return (
+          <div>
+            <ErrorBoundary
+              title="Unable to display static section."
+              onReset={() => setShouldThrow(false)}
+            >
+              {shouldThrow ? (
+                <ThrowingChild shouldThrow />
+              ) : (
+                <div>
+                  <p>Recovered static content</p>
+                  {showLateControl && <button type="button">Late action</button>}
+                </div>
+              )}
+            </ErrorBoundary>
+            <button type="button" onClick={() => setShowLateControl(true)}>
+              Append late control
+            </button>
+          </div>
+        );
+      }
+
+      render(<Harness />);
+
+      const retryButton = screen.getByRole('button', { name: 'Try again' });
+      const wrapper = retryButton.closest<HTMLElement>('[tabindex="-1"]');
+      expect(wrapper).not.toBeNull();
+
+      retryButton.focus();
+      fireEvent.click(retryButton);
+
+      expect(screen.getByText('Recovered static content')).toBeInTheDocument();
+      expect(document.activeElement).toBe(wrapper);
+
+      // Advance past the bounded recovery observer timeout while focus remains on the wrapper.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10_000);
+      });
+
+      // Later DOM mutations inside the boundary must not hijack focus once the observer has stopped.
+      fireEvent.click(screen.getByRole('button', { name: 'Append late control' }));
+      expect(screen.getByRole('button', { name: 'Late action' })).toBeInTheDocument();
+      expect(document.activeElement).toBe(wrapper);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

@@ -8,6 +8,8 @@ const ERROR_ACTION_BUTTON_BASE =
 const FOCUSABLE_HEADING_SELECTOR =
   'h1[tabindex], h2[tabindex], h3[tabindex], h4[tabindex], h5[tabindex], h6[tabindex]';
 
+const RECOVERY_OBSERVER_TIMEOUT_MS = 10_000;
+
 export interface ErrorBoundaryProps {
   children: ReactNode;
   /** Heading shown in the recovery panel. */
@@ -86,6 +88,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
   private containerRef = createRef<HTMLDivElement>();
   private pendingFocusRecovery = false;
   private recoveryObserver: MutationObserver | null = null;
+  private recoveryObserverTimeout: number | null = null;
   private observedContainer: HTMLDivElement | null = null;
 
   constructor(props: ErrorBoundaryProps) {
@@ -126,6 +129,10 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
   };
 
   private stopRecoveryObserver(): void {
+    if (this.recoveryObserverTimeout !== null) {
+      window.clearTimeout(this.recoveryObserverTimeout);
+      this.recoveryObserverTimeout = null;
+    }
     if (this.recoveryObserver) {
       this.recoveryObserver.disconnect();
       this.recoveryObserver = null;
@@ -187,6 +194,9 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
 
     observer.observe(container, { childList: true, subtree: true });
     this.recoveryObserver = observer;
+    this.recoveryObserverTimeout = window.setTimeout(() => {
+      this.stopRecoveryObserver();
+    }, RECOVERY_OBSERVER_TIMEOUT_MS);
   }
 
   private handleReset = (): void => {
