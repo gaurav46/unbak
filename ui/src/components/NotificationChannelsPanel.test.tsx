@@ -2549,7 +2549,7 @@ describe('AlertsScreen — Alert Channels & Webhooks', () => {
 
     // Uncheck default events so both name and events fail save validation
     await user.click(within(formRegion).getByLabelText(/run failed/i));
-    await user.click(within(formRegion).getByLabelText(/schema drift detected/i));
+    await user.click(within(formRegion).getByLabelText(/^breaking schema drift/i));
 
     // Trigger save validation with empty name, empty URL, and no events
     await user.click(within(formRegion).getByRole('button', { name: /save channel/i }));
@@ -2614,7 +2614,7 @@ describe('AlertsScreen — Alert Channels & Webhooks', () => {
     const eventsGroup = within(formRegion).getByRole('group', { name: /^events$/i });
     const runFailed = within(eventsGroup).getByRole('checkbox', { name: /run failed/i });
     const schemaDrift = within(eventsGroup).getByRole('checkbox', {
-      name: /schema drift detected/i,
+      name: /^breaking schema drift/i,
     });
     await user.click(runFailed);
     await user.click(schemaDrift);
@@ -3183,5 +3183,73 @@ describe('AlertsScreen — Alert Channels & Webhooks', () => {
     await waitFor(() => {
       expect(refreshBtn).not.toHaveAttribute('aria-busy');
     });
+  });
+
+  it('splits breaking and non-breaking drift checkboxes, defaults to breaking drift, updates routing preview, and preserves legacy schema_drift_detected', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'alerts');
+
+    const formRegion = await screen.findByRole('region', { name: /new alert channel/i });
+    const eventsGroup = within(formRegion).getByRole('group', { name: /^events$/i });
+
+    const runFailedCb = within(eventsGroup).getByRole('checkbox', { name: /run failed/i });
+    const breakingCb = within(eventsGroup).getByRole('checkbox', {
+      name: /^breaking schema drift/i,
+    });
+    const nonBreakingCb = within(eventsGroup).getByRole('checkbox', {
+      name: /^non-breaking schema drift/i,
+    });
+
+    // New channels default to run_failed + schema_drift_breaking (actionable breaking alerts only).
+    expect(runFailedCb).toBeChecked();
+    expect(breakingCb).toBeChecked();
+    expect(nonBreakingCb).not.toBeChecked();
+    expect(within(eventsGroup).getByText('Action required')).toBeInTheDocument();
+
+    const preview = within(eventsGroup).getByTestId('drift-routing-preview');
+    expect(preview).toHaveTextContent(
+      /breaking drift alerts enabled · non-breaking additions muted for this channel\./i,
+    );
+
+    // Enabling non-breaking drift alongside breaking drift routes both.
+    await user.click(nonBreakingCb);
+    expect(preview).toHaveTextContent(
+      /breaking and non-breaking drift alerts enabled for this channel\./i,
+    );
+
+    // Unchecking breaking drift leaves non-breaking-only routing.
+    await user.click(breakingCb);
+    expect(preview).toHaveTextContent(
+      /non-breaking drift alerts enabled · breaking drift alerts muted for this channel\./i,
+    );
+
+    // Unchecking non-breaking drift mutes all schema drift alerts.
+    await user.click(nonBreakingCb);
+    expect(preview).toHaveTextContent(/schema drift alerts muted for this channel\./i);
+
+    // Re-checking breaking drift restores the clean default selection.
+    await user.click(breakingCb);
+    expect(preview).toHaveTextContent(
+      /breaking drift alerts enabled · non-breaking additions muted for this channel\./i,
+    );
+
+    // Editing a legacy channel with schema_drift_detected keeps it visible under Other subscribed events.
+    const channelsRegion = screen.getByRole('region', {
+      name: /configured alert channels/i,
+    });
+    expect(await within(channelsRegion).findByText('Slack #data-platform-ops')).toBeInTheDocument();
+    await user.click(
+      within(channelsRegion).getByRole('button', { name: /edit slack #data-platform-ops/i }),
+    );
+
+    const editRegion = await screen.findByRole('region', { name: /edit alert channel/i });
+    const editEventsGroup = within(editRegion).getByRole('group', { name: /^events$/i });
+    expect(within(editEventsGroup).getByText(/other subscribed events \(1\)/i)).toBeInTheDocument();
+    expect(
+      within(editEventsGroup).getByRole('checkbox', { name: /schema drift detected/i }),
+    ).toBeChecked();
+    expect(within(editEventsGroup).getByTestId('drift-routing-preview')).toHaveTextContent(
+      /breaking and non-breaking drift alerts enabled \(via legacy schema_drift_detected subscription\)\./i,
+    );
   });
 });
