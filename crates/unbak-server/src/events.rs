@@ -866,6 +866,7 @@ impl EventHub {
 
     /// Override the maximum number of simultaneous authenticated WebSocket connections accepted by
     /// this hub.
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn with_max_connections(mut self, max_connections: usize) -> Self {
         let capped = max_connections.max(1);
@@ -876,6 +877,7 @@ impl EventHub {
 
     /// Override the maximum number of simultaneous unauthenticated WebSocket handshakes awaiting
     /// in-band authentication.
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn with_max_pre_auth_connections(mut self, max_pre_auth_connections: usize) -> Self {
         let capped = max_pre_auth_connections.max(1);
@@ -885,6 +887,7 @@ impl EventHub {
     }
 
     /// Override the maximum number of simultaneous authenticated WebSocket connections per user.
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn with_max_connections_per_user(mut self, max_connections_per_user: usize) -> Self {
         self.max_connections_per_user = max_connections_per_user.max(1);
@@ -899,6 +902,7 @@ impl EventHub {
     }
 
     /// Override the periodic server-side token expiry/revocation re-validation interval.
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn with_auth_recheck_interval(mut self, interval: Duration) -> Self {
         self.auth_recheck_interval = interval.max(Duration::from_millis(10));
@@ -1024,6 +1028,7 @@ impl EventHub {
     }
 
     /// Current number of active authenticated WebSocket connections held by `user_id`.
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn active_connections_for_user(&self, user_id: Uuid) -> usize {
         self.user_connections

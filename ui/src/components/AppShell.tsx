@@ -72,9 +72,16 @@ function writeEphemeralBannerDismissed(): void {
   }
 }
 
+interface NavigatorWithUserAgentData extends Navigator {
+  readonly userAgentData?: {
+    readonly platform?: string;
+  };
+}
+
 function isMacPlatform(): boolean {
   if (typeof navigator === 'undefined') return false;
-  return /mac|iphone|ipad|ipod/i.test(navigator.platform || navigator.userAgent);
+  const nav: NavigatorWithUserAgentData = navigator;
+  return /mac|iphone|ipad|ipod/i.test(nav.userAgentData?.platform || nav.userAgent);
 }
 
 interface NavItem {
