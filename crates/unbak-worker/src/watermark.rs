@@ -7,11 +7,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use arrow_array::builder::BooleanBufferBuilder;
-use arrow_array::{
-    Array, ArrowPrimitiveType, BooleanArray, Date32Array, Int8Array, Int16Array, Int32Array,
-    Int64Array, PrimitiveArray, RecordBatch, TimestampMicrosecondArray, TimestampNanosecondArray,
-    UInt8Array,
+use arrow_array::types::{
+    Date32Type, Int8Type, Int16Type, Int32Type, Int64Type, TimestampMicrosecondType,
+    TimestampNanosecondType, UInt8Type,
 };
+use arrow_array::{Array, ArrowPrimitiveType, BooleanArray, PrimitiveArray, RecordBatch};
 use arrow_schema::{DataType, SchemaRef, TimeUnit};
 use arrow_select::filter::filter_record_batch;
 use async_trait::async_trait;
@@ -370,6 +370,17 @@ impl Transform for WatermarkFilterAndTrackTransform {
     }
 }
 
+fn downcast_primitive<'a, T: ArrowPrimitiveType>(
+    array: &'a dyn Array,
+    op: &'static str,
+    array_name: &str,
+) -> CoreResult<&'a PrimitiveArray<T>> {
+    array
+        .as_any()
+        .downcast_ref::<PrimitiveArray<T>>()
+        .ok_or_else(|| Error::data(op, format!("failed to downcast {array_name}")))
+}
+
 #[derive(Debug)]
 enum WatermarkEvalOutcome {
     AllMatch {
@@ -570,23 +581,55 @@ where
 }
 
 fn eval_primitive_array<P, V>(
-    arr: &PrimitiveArray<P>,
+    array: &dyn Array,
+    array_name: &str,
     threshold: V,
     inclusive: bool,
-    to_comparable: impl Fn(P::Native) -> V,
     wrap: impl Fn(V) -> WatermarkValue,
-) -> WatermarkEvalOutcome
+) -> CoreResult<WatermarkEvalOutcome>
 where
     P: ArrowPrimitiveType,
-    V: Copy + Ord,
+    V: From<P::Native> + Copy + Ord,
 {
+    let arr = downcast_primitive::<P>(array, "evaluate_watermark_mask", array_name)?;
     if arr.is_empty() || arr.null_count() == arr.len() {
-        return WatermarkEvalOutcome::NoneMatch;
+        return Ok(WatermarkEvalOutcome::NoneMatch);
     }
     if arr.null_count() == 0 {
-        eval_primitive_slice(arr.values(), threshold, inclusive, to_comparable, wrap)
+        Ok(eval_primitive_slice(
+            arr.values(),
+            threshold,
+            inclusive,
+            V::from,
+            wrap,
+        ))
     } else {
-        eval_primitive_with_nulls(arr.iter(), threshold, inclusive, to_comparable, wrap)
+        Ok(eval_primitive_with_nulls(
+            arr.iter(),
+            threshold,
+            inclusive,
+            V::from,
+            wrap,
+        ))
+    }
+}
+
+fn max_primitive_value<T>(array: &dyn Array, array_name: &str) -> CoreResult<Option<T::Native>>
+where
+    T: ArrowPrimitiveType,
+    T::Native: Ord,
+{
+    let arr = downcast_primitive::<T>(array, "extract_max_watermark", array_name)?;
+    if arr.is_empty() || arr.null_count() == arr.len() {
+        return Ok(None);
+    }
+    if arr.null_count() == 0 {
+        let values = arr.values();
+        Ok(values
+            .split_first()
+            .map(|(&first, rest)| rest.iter().copied().fold(first, Ord::max)))
+    } else {
+        Ok(arr.iter().flatten().max())
     }
 }
 
@@ -597,116 +640,65 @@ fn evaluate_watermark_and_max(
     inclusive: bool,
 ) -> CoreResult<WatermarkEvalOutcome> {
     match (array.data_type(), threshold) {
-        (DataType::Int8, WatermarkValue::Int(t)) => {
-            let arr = array.as_any().downcast_ref::<Int8Array>().ok_or_else(|| {
-                Error::data("evaluate_watermark_mask", "failed to downcast Int8Array")
-            })?;
-            Ok(eval_primitive_array(
-                arr,
-                t,
-                inclusive,
-                i64::from,
-                WatermarkValue::Int,
-            ))
-        }
-        (DataType::Int16, WatermarkValue::Int(t)) => {
-            let arr = array.as_any().downcast_ref::<Int16Array>().ok_or_else(|| {
-                Error::data("evaluate_watermark_mask", "failed to downcast Int16Array")
-            })?;
-            Ok(eval_primitive_array(
-                arr,
-                t,
-                inclusive,
-                i64::from,
-                WatermarkValue::Int,
-            ))
-        }
-        (DataType::Int32, WatermarkValue::Int(t)) => {
-            let arr = array.as_any().downcast_ref::<Int32Array>().ok_or_else(|| {
-                Error::data("evaluate_watermark_mask", "failed to downcast Int32Array")
-            })?;
-            Ok(eval_primitive_array(
-                arr,
-                t,
-                inclusive,
-                i64::from,
-                WatermarkValue::Int,
-            ))
-        }
-        (DataType::Int64, WatermarkValue::Int(t)) => {
-            let arr = array.as_any().downcast_ref::<Int64Array>().ok_or_else(|| {
-                Error::data("evaluate_watermark_mask", "failed to downcast Int64Array")
-            })?;
-            Ok(eval_primitive_array(
-                arr,
-                t,
-                inclusive,
-                |v| v,
-                WatermarkValue::Int,
-            ))
-        }
-        (DataType::UInt8, WatermarkValue::Int(t)) => {
-            let arr = array.as_any().downcast_ref::<UInt8Array>().ok_or_else(|| {
-                Error::data("evaluate_watermark_mask", "failed to downcast UInt8Array")
-            })?;
-            Ok(eval_primitive_array(
-                arr,
-                t,
-                inclusive,
-                i64::from,
-                WatermarkValue::Int,
-            ))
-        }
-        (DataType::Date32, WatermarkValue::DateDays(t)) => {
-            let arr = array
-                .as_any()
-                .downcast_ref::<Date32Array>()
-                .ok_or_else(|| {
-                    Error::data("evaluate_watermark_mask", "failed to downcast Date32Array")
-                })?;
-            Ok(eval_primitive_array(
-                arr,
-                t,
-                inclusive,
-                |v| v,
-                WatermarkValue::DateDays,
-            ))
-        }
+        (DataType::Int8, WatermarkValue::Int(t)) => eval_primitive_array::<Int8Type, _>(
+            array,
+            "Int8Array",
+            t,
+            inclusive,
+            WatermarkValue::Int,
+        ),
+        (DataType::Int16, WatermarkValue::Int(t)) => eval_primitive_array::<Int16Type, _>(
+            array,
+            "Int16Array",
+            t,
+            inclusive,
+            WatermarkValue::Int,
+        ),
+        (DataType::Int32, WatermarkValue::Int(t)) => eval_primitive_array::<Int32Type, _>(
+            array,
+            "Int32Array",
+            t,
+            inclusive,
+            WatermarkValue::Int,
+        ),
+        (DataType::Int64, WatermarkValue::Int(t)) => eval_primitive_array::<Int64Type, _>(
+            array,
+            "Int64Array",
+            t,
+            inclusive,
+            WatermarkValue::Int,
+        ),
+        (DataType::UInt8, WatermarkValue::Int(t)) => eval_primitive_array::<UInt8Type, _>(
+            array,
+            "UInt8Array",
+            t,
+            inclusive,
+            WatermarkValue::Int,
+        ),
+        (DataType::Date32, WatermarkValue::DateDays(t)) => eval_primitive_array::<Date32Type, _>(
+            array,
+            "Date32Array",
+            t,
+            inclusive,
+            WatermarkValue::DateDays,
+        ),
         (DataType::Timestamp(TimeUnit::Microsecond, _), WatermarkValue::TimestampMicros(t)) => {
-            let arr = array
-                .as_any()
-                .downcast_ref::<TimestampMicrosecondArray>()
-                .ok_or_else(|| {
-                    Error::data(
-                        "evaluate_watermark_mask",
-                        "failed to downcast TimestampMicrosecondArray",
-                    )
-                })?;
-            Ok(eval_primitive_array(
-                arr,
+            eval_primitive_array::<TimestampMicrosecondType, _>(
+                array,
+                "TimestampMicrosecondArray",
                 t,
                 inclusive,
-                |v| v,
                 WatermarkValue::TimestampMicros,
-            ))
+            )
         }
         (DataType::Timestamp(TimeUnit::Nanosecond, _), WatermarkValue::TimestampNanos(t)) => {
-            let arr = array
-                .as_any()
-                .downcast_ref::<TimestampNanosecondArray>()
-                .ok_or_else(|| {
-                    Error::data(
-                        "evaluate_watermark_mask",
-                        "failed to downcast TimestampNanosecondArray",
-                    )
-                })?;
-            Ok(eval_primitive_array(
-                arr,
+            eval_primitive_array::<TimestampNanosecondType, _>(
+                array,
+                "TimestampNanosecondArray",
                 t,
                 inclusive,
-                |v| v,
                 WatermarkValue::TimestampNanos,
-            ))
+            )
         }
         (other, _) => Err(Error::data(
             "evaluate_watermark_mask",
@@ -717,103 +709,41 @@ fn evaluate_watermark_and_max(
     }
 }
 
-fn extract_max_primitive<P>(
-    arr: &PrimitiveArray<P>,
-    wrap: impl Fn(P::Native) -> WatermarkValue,
-) -> Option<WatermarkValue>
-where
-    P: ArrowPrimitiveType,
-    P::Native: Ord,
-{
-    if arr.is_empty() || arr.null_count() == arr.len() {
-        return None;
-    }
-    let max_raw = if arr.null_count() == 0 {
-        let values = arr.values();
-        values
-            .split_first()
-            .map(|(&first, rest)| rest.iter().copied().fold(first, Ord::max))
-    } else {
-        arr.iter().flatten().max()
-    };
-    max_raw.map(wrap)
-}
-
 fn extract_max_watermark(
     array: &dyn Array,
     column_name: &str,
 ) -> CoreResult<Option<WatermarkValue>> {
     match array.data_type() {
-        DataType::Int8 => {
-            let arr = array.as_any().downcast_ref::<Int8Array>().ok_or_else(|| {
-                Error::data("extract_max_watermark", "failed to downcast Int8Array")
-            })?;
-            Ok(extract_max_primitive(arr, |v| {
-                WatermarkValue::Int(i64::from(v))
-            }))
-        }
-        DataType::Int16 => {
-            let arr = array.as_any().downcast_ref::<Int16Array>().ok_or_else(|| {
-                Error::data("extract_max_watermark", "failed to downcast Int16Array")
-            })?;
-            Ok(extract_max_primitive(arr, |v| {
-                WatermarkValue::Int(i64::from(v))
-            }))
-        }
-        DataType::Int32 => {
-            let arr = array.as_any().downcast_ref::<Int32Array>().ok_or_else(|| {
-                Error::data("extract_max_watermark", "failed to downcast Int32Array")
-            })?;
-            Ok(extract_max_primitive(arr, |v| {
-                WatermarkValue::Int(i64::from(v))
-            }))
-        }
+        DataType::Int8 => Ok(max_primitive_value::<Int8Type>(array, "Int8Array")?
+            .map(i64::from)
+            .map(WatermarkValue::Int)),
+        DataType::Int16 => Ok(max_primitive_value::<Int16Type>(array, "Int16Array")?
+            .map(i64::from)
+            .map(WatermarkValue::Int)),
+        DataType::Int32 => Ok(max_primitive_value::<Int32Type>(array, "Int32Array")?
+            .map(i64::from)
+            .map(WatermarkValue::Int)),
         DataType::Int64 => {
-            let arr = array.as_any().downcast_ref::<Int64Array>().ok_or_else(|| {
-                Error::data("extract_max_watermark", "failed to downcast Int64Array")
-            })?;
-            Ok(extract_max_primitive(arr, WatermarkValue::Int))
+            Ok(max_primitive_value::<Int64Type>(array, "Int64Array")?.map(WatermarkValue::Int))
         }
-        DataType::UInt8 => {
-            let arr = array.as_any().downcast_ref::<UInt8Array>().ok_or_else(|| {
-                Error::data("extract_max_watermark", "failed to downcast UInt8Array")
-            })?;
-            Ok(extract_max_primitive(arr, |v| {
-                WatermarkValue::Int(i64::from(v))
-            }))
-        }
+        DataType::UInt8 => Ok(max_primitive_value::<UInt8Type>(array, "UInt8Array")?
+            .map(i64::from)
+            .map(WatermarkValue::Int)),
         DataType::Date32 => {
-            let arr = array
-                .as_any()
-                .downcast_ref::<Date32Array>()
-                .ok_or_else(|| {
-                    Error::data("extract_max_watermark", "failed to downcast Date32Array")
-                })?;
-            Ok(extract_max_primitive(arr, WatermarkValue::DateDays))
+            Ok(max_primitive_value::<Date32Type>(array, "Date32Array")?
+                .map(WatermarkValue::DateDays))
         }
-        DataType::Timestamp(TimeUnit::Microsecond, _) => {
-            let arr = array
-                .as_any()
-                .downcast_ref::<TimestampMicrosecondArray>()
-                .ok_or_else(|| {
-                    Error::data(
-                        "extract_max_watermark",
-                        "failed to downcast TimestampMicrosecondArray",
-                    )
-                })?;
-            Ok(extract_max_primitive(arr, WatermarkValue::TimestampMicros))
-        }
+        DataType::Timestamp(TimeUnit::Microsecond, _) => Ok(max_primitive_value::<
+            TimestampMicrosecondType,
+        >(
+            array, "TimestampMicrosecondArray"
+        )?
+        .map(WatermarkValue::TimestampMicros)),
         DataType::Timestamp(TimeUnit::Nanosecond, _) => {
-            let arr = array
-                .as_any()
-                .downcast_ref::<TimestampNanosecondArray>()
-                .ok_or_else(|| {
-                    Error::data(
-                        "extract_max_watermark",
-                        "failed to downcast TimestampNanosecondArray",
-                    )
-                })?;
-            Ok(extract_max_primitive(arr, WatermarkValue::TimestampNanos))
+            Ok(
+                max_primitive_value::<TimestampNanosecondType>(array, "TimestampNanosecondArray")?
+                    .map(WatermarkValue::TimestampNanos),
+            )
         }
         other => Err(Error::data(
             "extract_max_watermark",
@@ -916,7 +846,10 @@ impl WatermarkStore for InMemoryWatermarkStore {
 
 #[cfg(test)]
 mod tests {
-    use arrow_array::{ArrayRef, StringArray};
+    use arrow_array::{
+        ArrayRef, Date32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array,
+        StringArray, TimestampMicrosecondArray, TimestampNanosecondArray, UInt8Array,
+    };
     use arrow_schema::{Field, Schema};
 
     use super::*;
@@ -942,6 +875,22 @@ mod tests {
         arr.iter()
             .map(|opt| opt.expect("non-null payload").to_owned())
             .collect()
+    }
+
+    fn assert_mask_exact(mask: &BooleanArray, expected: &[bool]) {
+        assert_eq!(mask.len(), expected.len());
+        assert_eq!(
+            mask.null_count(),
+            0,
+            "null cells must map to non-null Some(false)"
+        );
+        let actual: Vec<bool> = (0..mask.len())
+            .map(|i| {
+                assert!(mask.is_valid(i), "mask entry {i} must be non-null");
+                mask.value(i)
+            })
+            .collect();
+        assert_eq!(actual, expected);
     }
 
     #[test]
@@ -1562,5 +1511,353 @@ mod tests {
         assert_eq!(payload_values(&out_partial), vec!["i"]);
         assert_eq!(tx.filter_call_count(), 1);
         assert_eq!(tracker.max_observed(), Some(WatermarkValue::Int(150)));
+    }
+
+    #[test]
+    fn evaluate_watermark_and_max_all_eight_primitive_types_bounds_and_nulls() {
+        let cases: Vec<(Arc<dyn Array>, WatermarkValue, WatermarkValue)> = vec![
+            (
+                Arc::new(Int8Array::from(vec![Some(-5), None, Some(10), Some(20)])),
+                WatermarkValue::Int(10),
+                WatermarkValue::Int(20),
+            ),
+            (
+                Arc::new(Int16Array::from(vec![
+                    Some(-500),
+                    None,
+                    Some(100),
+                    Some(200),
+                ])),
+                WatermarkValue::Int(100),
+                WatermarkValue::Int(200),
+            ),
+            (
+                Arc::new(Int32Array::from(vec![
+                    Some(-10_000),
+                    None,
+                    Some(1_000),
+                    Some(2_000),
+                ])),
+                WatermarkValue::Int(1_000),
+                WatermarkValue::Int(2_000),
+            ),
+            (
+                Arc::new(Int64Array::from(vec![
+                    Some(-1_000_000),
+                    None,
+                    Some(42),
+                    Some(99),
+                ])),
+                WatermarkValue::Int(42),
+                WatermarkValue::Int(99),
+            ),
+            (
+                Arc::new(UInt8Array::from(vec![Some(1), None, Some(10), Some(250)])),
+                WatermarkValue::Int(10),
+                WatermarkValue::Int(250),
+            ),
+            (
+                Arc::new(Date32Array::from(vec![
+                    Some(19_000),
+                    None,
+                    Some(20_000),
+                    Some(20_001),
+                ])),
+                WatermarkValue::DateDays(20_000),
+                WatermarkValue::DateDays(20_001),
+            ),
+            (
+                Arc::new(TimestampMicrosecondArray::from(vec![
+                    Some(999),
+                    None,
+                    Some(1_000),
+                    Some(1_001),
+                ])),
+                WatermarkValue::TimestampMicros(1_000),
+                WatermarkValue::TimestampMicros(1_001),
+            ),
+            (
+                Arc::new(
+                    TimestampMicrosecondArray::from(vec![
+                        Some(999),
+                        None,
+                        Some(1_000),
+                        Some(1_001),
+                    ])
+                    .with_timezone("UTC"),
+                ),
+                WatermarkValue::TimestampMicros(1_000),
+                WatermarkValue::TimestampMicros(1_001),
+            ),
+            (
+                Arc::new(TimestampNanosecondArray::from(vec![
+                    Some(999),
+                    None,
+                    Some(1_000),
+                    Some(1_001),
+                ])),
+                WatermarkValue::TimestampNanos(1_000),
+                WatermarkValue::TimestampNanos(1_001),
+            ),
+            (
+                Arc::new(
+                    TimestampNanosecondArray::from(vec![Some(999), None, Some(1_000), Some(1_001)])
+                        .with_timezone("America/New_York"),
+                ),
+                WatermarkValue::TimestampNanos(1_000),
+                WatermarkValue::TimestampNanos(1_001),
+            ),
+        ];
+
+        for (array, threshold, expected_max) in cases {
+            let exclusive = evaluate_watermark_and_max(array.as_ref(), "wm", threshold, false)
+                .expect("exclusive evaluation must succeed");
+            match exclusive {
+                WatermarkEvalOutcome::Partial {
+                    mask,
+                    max_watermark,
+                } => {
+                    assert_mask_exact(&mask, &[false, false, false, true]);
+                    assert_eq!(max_watermark, Some(expected_max));
+                }
+                other => panic!("expected Partial for exclusive case, got {other:?}"),
+            }
+
+            let inclusive = evaluate_watermark_and_max(array.as_ref(), "wm", threshold, true)
+                .expect("inclusive evaluation must succeed");
+            match inclusive {
+                WatermarkEvalOutcome::Partial {
+                    mask,
+                    max_watermark,
+                } => {
+                    assert_mask_exact(&mask, &[false, false, true, true]);
+                    assert_eq!(max_watermark, Some(expected_max));
+                }
+                other => panic!("expected Partial for inclusive case, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn evaluate_watermark_and_max_handles_empty_arrays() {
+        let cases: Vec<(Arc<dyn Array>, WatermarkValue)> = vec![
+            (
+                Arc::new(Int8Array::from(Vec::<Option<i8>>::new())),
+                WatermarkValue::Int(0),
+            ),
+            (
+                Arc::new(Int16Array::from(Vec::<Option<i16>>::new())),
+                WatermarkValue::Int(0),
+            ),
+            (
+                Arc::new(Int32Array::from(Vec::<Option<i32>>::new())),
+                WatermarkValue::Int(0),
+            ),
+            (
+                Arc::new(Int64Array::from(Vec::<Option<i64>>::new())),
+                WatermarkValue::Int(0),
+            ),
+            (
+                Arc::new(UInt8Array::from(Vec::<Option<u8>>::new())),
+                WatermarkValue::Int(0),
+            ),
+            (
+                Arc::new(Date32Array::from(Vec::<Option<i32>>::new())),
+                WatermarkValue::DateDays(0),
+            ),
+            (
+                Arc::new(TimestampMicrosecondArray::from(Vec::<Option<i64>>::new())),
+                WatermarkValue::TimestampMicros(0),
+            ),
+            (
+                Arc::new(TimestampNanosecondArray::from(Vec::<Option<i64>>::new())),
+                WatermarkValue::TimestampNanos(0),
+            ),
+        ];
+
+        for (array, threshold) in cases {
+            let outcome = evaluate_watermark_and_max(array.as_ref(), "wm", threshold, true)
+                .expect("empty array evaluation must succeed");
+            assert!(
+                matches!(outcome, WatermarkEvalOutcome::NoneMatch),
+                "expected NoneMatch for empty array, got {outcome:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn evaluate_watermark_and_max_rejects_type_mismatches() {
+        let int_arr = Int64Array::from(vec![Some(1), Some(2)]);
+        let err = evaluate_watermark_and_max(&int_arr, "id", WatermarkValue::DateDays(1), false)
+            .expect_err("Int64 array with DateDays threshold must fail");
+        assert!(err.to_string().contains(
+            "watermark column `id` Arrow type `Int64` does not match watermark threshold type"
+        ));
+
+        let str_arr = StringArray::from(vec![Some("a")]);
+        let err = evaluate_watermark_and_max(&str_arr, "label", WatermarkValue::Int(1), true)
+            .expect_err("Utf8 array must fail");
+        assert!(err.to_string().contains(
+            "watermark column `label` Arrow type `Utf8` does not match watermark threshold type"
+        ));
+    }
+
+    #[test]
+    fn extract_max_watermark_all_eight_primitive_types_and_timezones() {
+        let cases: Vec<(Arc<dyn Array>, WatermarkValue)> = vec![
+            (
+                Arc::new(Int8Array::from(vec![None, Some(-10), Some(127), Some(5)])),
+                WatermarkValue::Int(127),
+            ),
+            (
+                Arc::new(Int16Array::from(vec![Some(-20), Some(300), None, Some(42)])),
+                WatermarkValue::Int(300),
+            ),
+            (
+                Arc::new(Int32Array::from(vec![Some(-5), Some(99_999), None])),
+                WatermarkValue::Int(99_999),
+            ),
+            (
+                Arc::new(Int64Array::from(vec![None, Some(-1), Some(i64::MAX)])),
+                WatermarkValue::Int(i64::MAX),
+            ),
+            (
+                Arc::new(UInt8Array::from(vec![Some(0), None, Some(255), Some(12)])),
+                WatermarkValue::Int(255),
+            ),
+            (
+                Arc::new(Date32Array::from(vec![Some(19_000), None, Some(20_500)])),
+                WatermarkValue::DateDays(20_500),
+            ),
+            (
+                Arc::new(TimestampMicrosecondArray::from(vec![
+                    Some(10),
+                    None,
+                    Some(500),
+                ])),
+                WatermarkValue::TimestampMicros(500),
+            ),
+            (
+                Arc::new(
+                    TimestampMicrosecondArray::from(vec![Some(10), None, Some(500)])
+                        .with_timezone("UTC"),
+                ),
+                WatermarkValue::TimestampMicros(500),
+            ),
+            (
+                Arc::new(TimestampNanosecondArray::from(vec![
+                    Some(10),
+                    None,
+                    Some(9_000),
+                ])),
+                WatermarkValue::TimestampNanos(9_000),
+            ),
+            (
+                Arc::new(
+                    TimestampNanosecondArray::from(vec![Some(10), None, Some(9_000)])
+                        .with_timezone("+02:00"),
+                ),
+                WatermarkValue::TimestampNanos(9_000),
+            ),
+        ];
+
+        for (array, expected) in cases {
+            let max = extract_max_watermark(array.as_ref(), "wm")
+                .expect("extract_max_watermark must succeed");
+            assert_eq!(max, Some(expected));
+        }
+    }
+
+    #[test]
+    fn extract_max_watermark_returns_none_for_empty_and_all_null_arrays() {
+        let arrays: Vec<Arc<dyn Array>> = vec![
+            Arc::new(Int8Array::from(Vec::<Option<i8>>::new())),
+            Arc::new(Int8Array::from(vec![None, None])),
+            Arc::new(Int16Array::from(Vec::<Option<i16>>::new())),
+            Arc::new(Int16Array::from(vec![None])),
+            Arc::new(Int32Array::from(Vec::<Option<i32>>::new())),
+            Arc::new(Int32Array::from(vec![None])),
+            Arc::new(Int64Array::from(Vec::<Option<i64>>::new())),
+            Arc::new(Int64Array::from(vec![None])),
+            Arc::new(UInt8Array::from(Vec::<Option<u8>>::new())),
+            Arc::new(UInt8Array::from(vec![None])),
+            Arc::new(Date32Array::from(Vec::<Option<i32>>::new())),
+            Arc::new(Date32Array::from(vec![None])),
+            Arc::new(TimestampMicrosecondArray::from(Vec::<Option<i64>>::new())),
+            Arc::new(TimestampMicrosecondArray::from(vec![None]).with_timezone("UTC")),
+            Arc::new(TimestampNanosecondArray::from(Vec::<Option<i64>>::new())),
+            Arc::new(TimestampNanosecondArray::from(vec![None]).with_timezone("UTC")),
+        ];
+
+        for array in arrays {
+            let max = extract_max_watermark(array.as_ref(), "wm")
+                .expect("empty/all-null array must return Ok(None)");
+            assert_eq!(max, None);
+        }
+    }
+
+    #[test]
+    fn extract_max_watermark_rejects_unsupported_arrow_type() {
+        let arr = Float64Array::from(vec![Some(1.5), Some(2.5)]);
+        let err = extract_max_watermark(&arr, "score").expect_err("Float64 array must be rejected");
+        assert!(
+            err.to_string()
+                .contains("watermark column `score` has unsupported Arrow type `Float64`")
+        );
+    }
+
+    #[test]
+    fn primitive_helpers_preserve_downcast_error_messages() {
+        let wrong = Int64Array::from(vec![Some(1)]);
+        let mask_err = eval_primitive_array::<Int8Type, i64>(
+            &wrong,
+            "Int8Array",
+            0,
+            false,
+            WatermarkValue::Int,
+        )
+        .expect_err("mismatched downcast must fail");
+        assert!(
+            mask_err
+                .to_string()
+                .contains("failed to downcast Int8Array")
+        );
+
+        let max_err = max_primitive_value::<Date32Type>(&wrong, "Date32Array")
+            .expect_err("mismatched downcast must fail");
+        assert!(
+            max_err
+                .to_string()
+                .contains("failed to downcast Date32Array")
+        );
+    }
+
+    #[test]
+    fn watermark_transform_filters_nulls_and_tracks_max_for_date32() {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "event_date",
+            DataType::Date32,
+            true,
+        )]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(Date32Array::from(vec![
+                Some(100),
+                None,
+                Some(200),
+                Some(300),
+            ]))],
+        )
+        .expect("valid batch");
+
+        let tracker = WatermarkTracker::new();
+        let transform = WatermarkFilterAndTrackTransform::new(
+            "event_date".to_owned(),
+            Some((WatermarkValue::DateDays(200), false)),
+            tracker.clone(),
+        );
+        let filtered = transform.apply(batch).expect("transform must succeed");
+        assert_eq!(filtered.num_rows(), 1);
+        assert_eq!(tracker.max_observed(), Some(WatermarkValue::DateDays(300)));
     }
 }

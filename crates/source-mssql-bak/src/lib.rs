@@ -67,10 +67,12 @@ pub use fuzzy::{FuzzyBackupReport, StreamingFuzzyLsnAccumulator};
 #[cfg(any(test, feature = "test-support"))]
 pub use fuzzy::{FuzzyLsnTracker, measure_fuzzy_backup};
 pub use lob::{
-    BlobFragmentType, DEFAULT_MAX_LOB_BYTES, InRowLobRoot, LobAddress, LobChildLink, LobPageStore,
+    BlobFragmentType, DEFAULT_MAX_LOB_BYTES, InRowLobRoot, LobAddress, LobChildLink,
     MAX_LOB_CHAIN_NODES, MAX_LOB_TREE_DEPTH, ParsedComplexPointer, ROW_OVERFLOW_POINTER_SIZE,
-    ReassembledLob, RowOverflowPointer, parse_complex_pointer, parse_row_overflow_pointer,
+    RowOverflowPointer, parse_complex_pointer, parse_row_overflow_pointer,
 };
+#[cfg(any(test, feature = "test-support"))]
+pub use lob::{LobPageStore, ReassembledLob};
 pub use mtf::{
     MTF_CARRY_BUFFER_BYTES, MtfBlockHeader, MtfStreamHeader, MtfStreamParser, extract_mqda_pages,
     iter_mqda_pages,

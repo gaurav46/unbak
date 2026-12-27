@@ -44,8 +44,7 @@ Apache Iceberg v2 lake destination connector for unbak implementing `unbak_core:
   `with_max_snapshots_retained`, `with_max_snapshot_log_entries`), plus opt-in
   `duckdb_post_job_enabled` (default `false`) and optional `duckdb_binary_path`; when disabled,
   `IcebergSink::execute_post_commit_sql` returns a data error, and when enabled it renders views
-  from the catalog and runs the post-commit SQL script via an installed `DuckDbSqlExecutor` or
-  `CliDuckDbExecutor`.
+  from the catalog and runs the post-commit SQL script via `CliDuckDbExecutor`.
 - **DuckDB View Generator & Post-Job Executor (`duckdb.rs`):** renders safe
   `CREATE OR REPLACE VIEW "<ns>_<table>" AS SELECT * FROM iceberg_scan('<current_metadata_json>');`
   SQL scripts with strict identifier validation and single-quote escaping, and defines the

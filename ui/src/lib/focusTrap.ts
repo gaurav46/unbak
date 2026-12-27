@@ -1,6 +1,6 @@
 /** Selector matching natively tabbable and explicitly focusable interactive elements. */
 export const FOCUSABLE_SELECTOR =
-  'a[href], area[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), iframe, [contenteditable]:not([contenteditable="false"]), [tabindex]:not([tabindex="-1"])';
+  'a[href]:not([tabindex="-1"]), area[href]:not([tabindex="-1"]), button:not([disabled]):not([tabindex="-1"]), input:not([disabled]):not([type="hidden"]):not([tabindex="-1"]), select:not([disabled]):not([tabindex="-1"]), textarea:not([disabled]):not([tabindex="-1"]), iframe:not([tabindex="-1"]), [contenteditable]:not([contenteditable="false"]):not([tabindex="-1"]), [tabindex]:not([tabindex="-1"])';
 
 /**
  * Returns `true` when `el` is enabled and visible within `boundary` (not disabled,
@@ -27,10 +27,20 @@ export function isElementFocusable(el: HTMLElement, boundary: HTMLElement): bool
   return true;
 }
 
+function isSequentiallyTabbable(el: HTMLElement): boolean {
+  if (el.hasAttribute('tabindex')) {
+    return el.tabIndex >= 0;
+  }
+  if (el.hasAttribute('contenteditable') && el.getAttribute('contenteditable') !== 'false') {
+    return true;
+  }
+  return el.tabIndex >= 0;
+}
+
 /** Returns all currently focusable descendants of `container` in document order. */
 export function getFocusableElements(container: HTMLElement): HTMLElement[] {
-  return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter((el) =>
-    isElementFocusable(el, container),
+  return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
+    (el) => isSequentiallyTabbable(el) && isElementFocusable(el, container),
   );
 }
 

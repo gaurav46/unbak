@@ -3438,6 +3438,18 @@ pub enum TableMode {
     Incremental,
 }
 
+impl TableMode {
+    /// Returns `true` when this table mode reads and emits source rows
+    /// ([`Self::DeIdentify`] or [`Self::Incremental`]).
+    #[must_use]
+    pub const fn emits_source_rows(self) -> bool {
+        match self {
+            Self::DeIdentify | Self::Incremental => true,
+            Self::Truncate | Self::PreserveDestination => false,
+        }
+    }
+}
+
 /// Incremental watermark synchronization configuration on a [`PolicyTableRule`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PolicyIncrementalConfig {

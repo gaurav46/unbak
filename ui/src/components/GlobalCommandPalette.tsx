@@ -23,6 +23,7 @@ import type { AppRoute } from '../lib/router';
 import { canAccessScreen } from '../lib/screenAccess';
 import { getScreenMeta, NAV_SCREEN_META, type ScreenId, type ScreenMeta } from '../lib/screenMeta';
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
+import { OutlinedButton } from './FormControls';
 import { ModalDialog } from './ModalDialog';
 
 export const COMMAND_PALETTE_DIALOG_ID = 'global-command-palette';
@@ -247,30 +248,14 @@ function PaletteCategoryErrorRow({
   onRetry,
   inputRef,
 }: PaletteCategoryErrorRowProps) {
-  const retryButtonRef = useRef<HTMLButtonElement | null>(null);
-  const wasFetchingRef = useRef(isFetching);
-  const retryInitiatedRef = useRef(false);
   const armFocusRestore = useDismissFocusRestore({
     returnFocusRef: inputRef,
     fallbackToMainContent: false,
     restoreOnUnmount: true,
   });
 
-  useEffect(() => {
-    const wasFetching = wasFetchingRef.current;
-    wasFetchingRef.current = isFetching;
-    if (wasFetching && !isFetching && retryInitiatedRef.current) {
-      retryInitiatedRef.current = false;
-      const active = document.activeElement;
-      if (active === null || active === document.body) {
-        retryButtonRef.current?.focus();
-      }
-    }
-  }, [isFetching]);
-
   const handleRetryClick = () => {
     if (isFetching) return;
-    retryInitiatedRef.current = true;
     armFocusRestore();
     onRetry();
   };
@@ -284,19 +269,18 @@ function PaletteCategoryErrorRow({
         <CircleExclamationPoint className="h-4 w-4 shrink-0 text-rose-600" aria-hidden="true" />
         <span className="min-w-0 font-medium wrap-break-word">{message}</span>
       </div>
-      <button
-        ref={retryButtonRef}
-        type="button"
-        disabled={isFetching}
-        aria-busy={isFetching || undefined}
+      <OutlinedButton
+        tone="danger"
+        size="sm"
+        pending={isFetching}
         onClick={handleRetryClick}
-        className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-rose-600 bg-white px-2.5 py-1 text-xs font-medium text-rose-900 transition-colors hover:bg-rose-100 disabled:cursor-not-allowed disabled:opacity-60"
+        className="shrink-0"
       >
         {isFetching && <RefreshCw className="h-3 w-3 animate-spin" aria-hidden="true" />}
         <span>
           {isFetching ? 'Retrying…' : 'Retry'} <span className="sr-only">{categoryLabel}</span>
         </span>
-      </button>
+      </OutlinedButton>
     </div>
   );
 }
@@ -514,7 +498,19 @@ function CommandPaletteDialogContent({
     sinksLoading,
   ]);
 
-  const flatItems = useMemo(() => sections.flatMap((section) => section.items), [sections]);
+  const optionSections = useMemo(
+    () => sections.filter((section) => section.items.length > 0),
+    [sections],
+  );
+  const statusSections = useMemo(
+    () => sections.filter((section) => section.status.kind !== 'idle'),
+    [sections],
+  );
+  const flatItems = useMemo(
+    () => optionSections.flatMap((section) => section.items),
+    [optionSections],
+  );
+  const hasOptions = flatItems.length > 0;
 
   const activeIndex = flatItems.length === 0 ? -1 : Math.min(rawActiveIndex, flatItems.length - 1);
   const activeOption = activeIndex >= 0 ? flatItems[activeIndex] : undefined;
@@ -593,8 +589,8 @@ function CommandPaletteDialogContent({
           id={COMMAND_PALETTE_INPUT_ID}
           type="text"
           role="combobox"
-          aria-expanded={open}
-          aria-controls={open ? COMMAND_PALETTE_LISTBOX_ID : undefined}
+          aria-expanded={open && hasOptions}
+          aria-controls={open && hasOptions ? COMMAND_PALETTE_LISTBOX_ID : undefined}
           aria-autocomplete="list"
           aria-activedescendant={activeOption?.optionId}
           value={query}
@@ -673,14 +669,44 @@ function CommandPaletteDialogContent({
       <div role="status" aria-live="polite" aria-atomic="true" className="sr-only">
         {liveAnnouncement}
       </div>
-      <div
-        id={COMMAND_PALETTE_LISTBOX_ID}
-        role="listbox"
-        aria-label="Command palette results"
-        className="divide-y divide-outline-variant/40"
-      >
-        {sections.length > 0 ? (
-          sections.map((section) => {
+      {statusSections.length > 0 && (
+        <div
+          className={
+            optionSections.length > 0 ? 'border-b border-outline-variant/40 pb-1.5' : 'py-1.5'
+          }
+        >
+          {statusSections.map((section) => {
+            if (section.status.kind === 'error') {
+              return (
+                <PaletteCategoryErrorRow
+                  key={section.kind}
+                  message={section.status.message}
+                  categoryLabel={section.status.categoryLabel}
+                  isFetching={section.status.isFetching}
+                  onRetry={section.status.onRetry}
+                  inputRef={inputRef}
+                />
+              );
+            }
+            if (section.status.kind === 'loading') {
+              return (
+                <p key={section.kind} className="px-4 py-1.5 text-xs text-on-surface-variant">
+                  {section.status.message}
+                </p>
+              );
+            }
+            return null;
+          })}
+        </div>
+      )}
+      {optionSections.length > 0 ? (
+        <div
+          id={COMMAND_PALETTE_LISTBOX_ID}
+          role="listbox"
+          aria-label="Command palette results"
+          className="divide-y divide-outline-variant/40"
+        >
+          {optionSections.map((section) => {
             const Icon = SECTION_ICONS[section.kind];
             return (
               <div
@@ -745,31 +771,17 @@ function CommandPaletteDialogContent({
                     </button>
                   );
                 })}
-                {section.status.kind === 'error' && (
-                  <PaletteCategoryErrorRow
-                    message={section.status.message}
-                    categoryLabel={section.status.categoryLabel}
-                    isFetching={section.status.isFetching}
-                    onRetry={section.status.onRetry}
-                    inputRef={inputRef}
-                  />
-                )}
-                {section.status.kind === 'loading' && (
-                  <p className="px-4 py-1.5 text-xs text-on-surface-variant">
-                    {section.status.message}
-                  </p>
-                )}
               </div>
             );
-          })
-        ) : (
-          <div className="px-4 py-8 text-center text-sm text-on-surface-variant">
-            {hasAnyLoading
-              ? 'Loading workspace resources…'
-              : `No matching commands or resources for "${trimmedQuery}".`}
-          </div>
-        )}
-      </div>
+          })}
+        </div>
+      ) : statusSections.length === 0 ? (
+        <div className="px-4 py-8 text-center text-sm text-on-surface-variant">
+          {hasAnyLoading
+            ? 'Loading workspace resources…'
+            : `No matching commands or resources for "${trimmedQuery}".`}
+        </div>
+      ) : null}
     </ModalDialog>
   );
 }

@@ -6,9 +6,10 @@ use std::collections::BTreeMap;
 
 use unbak_core::{Catalog, ColumnMeta, ForeignKeyMeta, TableId, TableMeta};
 use unbak_policy::{
-    ClassificationLabel, ColumnPolicy, ColumnRule, EnvironmentTag, LookupTableMode,
-    OutOfSubsetTableMode, PolicyCompiler, PolicyError, PolicySpec, PolicyState, SubsetTarget,
-    SubsettingConfig, TableMode, TablePolicy, VirtualForeignKey,
+    ClassificationLabel, ColumnPolicy, ColumnRule, EnvironmentTag, IncrementalTableConfig,
+    IncrementalWriteStrategy, LookupTableMode, OutOfSubsetTableMode, PolicyCompiler, PolicyError,
+    PolicySpec, PolicyState, SubsetTarget, SubsettingConfig, TableMode, TablePolicy,
+    VirtualForeignKey,
 };
 use unbak_types::{LogicalType, NativeType};
 
@@ -717,5 +718,267 @@ fn truncate_and_preserve_destination_excluded_and_existing_identical_rules_pass(
     assert_eq!(
         find_col_rule(&plan, &TableId::new("dbo", "claims"), "patient_id"),
         &ColumnRule::Keep
+    );
+}
+
+fn incremental_clinical_catalog() -> Catalog {
+    let patients = TableMeta {
+        id: TableId::new("dbo", "patients"),
+        columns: vec![
+            col("patient_id", 0, LogicalType::Utf8, true),
+            col("mrn", 1, LogicalType::Utf8, false),
+            col("updated_at", 2, LogicalType::Int64, false),
+        ],
+        primary_key: vec!["patient_id".to_owned()],
+        foreign_keys: vec![],
+        estimated_rows: Some(100),
+        estimated_bytes: None,
+    };
+    let encounters = TableMeta {
+        id: TableId::new("dbo", "encounters"),
+        columns: vec![
+            col("encounter_id", 0, LogicalType::Utf8, true),
+            col("patient_id", 1, LogicalType::Utf8, false),
+            col("updated_at", 2, LogicalType::Int64, false),
+        ],
+        primary_key: vec!["encounter_id".to_owned()],
+        foreign_keys: vec![ForeignKeyMeta {
+            name: "fk_encounters_patients".to_owned(),
+            columns: vec!["patient_id".to_owned()],
+            referenced_table: TableId::new("dbo", "patients"),
+            referenced_columns: vec!["patient_id".to_owned()],
+        }],
+        estimated_rows: Some(500),
+        estimated_bytes: None,
+    };
+    Catalog {
+        source_kind: "mssql-bak".to_owned(),
+        database_name: Some("clinical".to_owned()),
+        snapshot_id: Some("snap-inc-1".to_owned()),
+        tables: vec![patients, encounters],
+    }
+}
+
+fn incremental_clinical_classifications() -> BTreeMap<TableId, BTreeMap<String, ClassificationLabel>>
+{
+    let mut cls = BTreeMap::new();
+    cls.insert(
+        TableId::new("dbo", "patients"),
+        BTreeMap::from([
+            ("patient_id".to_owned(), ClassificationLabel::PhiDirect),
+            ("mrn".to_owned(), ClassificationLabel::PhiDirect),
+            ("updated_at".to_owned(), ClassificationLabel::Public),
+        ]),
+    );
+    cls.insert(
+        TableId::new("dbo", "encounters"),
+        BTreeMap::from([
+            ("encounter_id".to_owned(), ClassificationLabel::PhiDirect),
+            ("patient_id".to_owned(), ClassificationLabel::PhiDirect),
+            ("updated_at".to_owned(), ClassificationLabel::Public),
+        ]),
+    );
+    cls
+}
+
+fn inc_cfg(mode: TableMode) -> Option<IncrementalTableConfig> {
+    (mode == TableMode::Incremental).then(|| IncrementalTableConfig {
+        watermark_column: "updated_at".to_owned(),
+        write_strategy: IncrementalWriteStrategy::Upsert,
+        lookback_seconds: 0,
+    })
+}
+
+#[test]
+fn table_mode_emits_source_rows_matches_row_emitting_variants() {
+    assert!(TableMode::DeIdentify.emits_source_rows());
+    assert!(TableMode::Incremental.emits_source_rows());
+    assert!(!TableMode::Truncate.emits_source_rows());
+    assert!(!TableMode::PreserveDestination.emits_source_rows());
+}
+
+#[test]
+fn incremental_tables_participate_in_fk_propagation_across_all_row_emitting_pairs() {
+    let catalog = incremental_clinical_catalog();
+    let cls = incremental_clinical_classifications();
+    let patient_tokenize = ColumnRule::Tokenize {
+        key_ref: "patient_hmac_v1".to_owned(),
+        format_preserving: true,
+    };
+
+    for (parent_mode, child_mode) in [
+        (TableMode::DeIdentify, TableMode::Incremental),
+        (TableMode::Incremental, TableMode::DeIdentify),
+        (TableMode::Incremental, TableMode::Incremental),
+    ] {
+        let policy = PolicySpec {
+            id: format!("inc-fk-{parent_mode}-{child_mode}"),
+            version: 1,
+            state: PolicyState::Approved,
+            environment: EnvironmentTag::LowerEnv,
+            tables: vec![
+                TablePolicy {
+                    table: TableId::new("dbo", "patients"),
+                    mode: parent_mode,
+                    columns: vec![
+                        ColumnPolicy::new("patient_id", patient_tokenize.clone()),
+                        ColumnPolicy::new("mrn", ColumnRule::Null),
+                        ColumnPolicy::new("updated_at", ColumnRule::Keep),
+                    ],
+                    row_rules: vec![],
+                    entity_binding: None,
+                    extra_entity_keys: BTreeMap::new(),
+                    incremental: inc_cfg(parent_mode),
+                },
+                TablePolicy {
+                    table: TableId::new("dbo", "encounters"),
+                    mode: child_mode,
+                    columns: vec![
+                        ColumnPolicy::new("encounter_id", ColumnRule::Null),
+                        // Unmasked child FK must inherit parent's Tokenize rule.
+                        ColumnPolicy::new("patient_id", ColumnRule::Keep),
+                        ColumnPolicy::new("updated_at", ColumnRule::Keep),
+                    ],
+                    row_rules: vec![],
+                    entity_binding: None,
+                    extra_entity_keys: BTreeMap::new(),
+                    incremental: inc_cfg(child_mode),
+                },
+            ],
+            subsetting: None,
+            virtual_foreign_keys: vec![],
+        };
+
+        let plan = PolicyCompiler::compile_policy(&policy, &catalog, &cls)
+            .expect("compile_policy should propagate FK rule for incremental tables");
+        assert_eq!(
+            find_col_rule(&plan, &TableId::new("dbo", "encounters"), "patient_id"),
+            &patient_tokenize,
+            "failed for parent={parent_mode}, child={child_mode}"
+        );
+        let inh = plan
+            .fk_inheritance
+            .get(&(TableId::new("dbo", "encounters"), "patient_id".to_owned()))
+            .expect("fk_inheritance provenance recorded");
+        assert_eq!(inh.source_table, TableId::new("dbo", "patients"));
+        assert_eq!(inh.source_column, "patient_id");
+        assert_eq!(inh.rule, patient_tokenize);
+
+        let mut draft_policy = policy.clone();
+        draft_policy.state = PolicyState::Draft;
+        let preview_plan = PolicyCompiler::compile_policy_preview(&draft_policy, &catalog, &cls)
+            .expect("compile_policy_preview should propagate FK rule for incremental tables");
+        assert_eq!(
+            find_col_rule(
+                &preview_plan,
+                &TableId::new("dbo", "encounters"),
+                "patient_id"
+            ),
+            &patient_tokenize,
+            "preview failed for parent={parent_mode}, child={child_mode}"
+        );
+    }
+}
+
+#[test]
+fn incremental_child_fk_override_opts_out_and_incompatible_rule_conflicts() {
+    let catalog = incremental_clinical_catalog();
+    let cls = incremental_clinical_classifications();
+    let patient_tokenize = ColumnRule::Tokenize {
+        key_ref: "patient_hmac_v1".to_owned(),
+        format_preserving: true,
+    };
+
+    // 1. Explicit fk_override: true opts out of inherited generator on Incremental child.
+    let override_policy = PolicySpec {
+        id: "inc-fk-override".to_owned(),
+        version: 1,
+        state: PolicyState::Approved,
+        environment: EnvironmentTag::ProdAnalytics,
+        tables: vec![
+            TablePolicy {
+                table: TableId::new("dbo", "patients"),
+                mode: TableMode::DeIdentify,
+                columns: vec![
+                    ColumnPolicy::new("patient_id", patient_tokenize.clone()),
+                    ColumnPolicy::new("mrn", ColumnRule::Null),
+                ],
+                row_rules: vec![],
+                entity_binding: None,
+                extra_entity_keys: BTreeMap::new(),
+                incremental: None,
+            },
+            TablePolicy {
+                table: TableId::new("dbo", "encounters"),
+                mode: TableMode::Incremental,
+                columns: vec![
+                    ColumnPolicy::new("encounter_id", ColumnRule::Null),
+                    ColumnPolicy::new("patient_id", ColumnRule::Null).with_fk_override(true),
+                    ColumnPolicy::new("updated_at", ColumnRule::Keep),
+                ],
+                row_rules: vec![],
+                entity_binding: None,
+                extra_entity_keys: BTreeMap::new(),
+                incremental: inc_cfg(TableMode::Incremental),
+            },
+        ],
+        subsetting: None,
+        virtual_foreign_keys: vec![],
+    };
+
+    let plan = PolicyCompiler::compile_policy(&override_policy, &catalog, &cls)
+        .expect("fk_override should allow explicit child rule on incremental table");
+    assert_eq!(
+        find_col_rule(&plan, &TableId::new("dbo", "encounters"), "patient_id"),
+        &ColumnRule::Null
+    );
+    assert!(
+        !plan
+            .fk_inheritance
+            .contains_key(&(TableId::new("dbo", "encounters"), "patient_id".to_owned()))
+    );
+
+    // 2. Incompatible explicit child rule without fk_override raises ForeignKeyRuleConflict.
+    let conflict_policy = PolicySpec {
+        id: "inc-fk-conflict".to_owned(),
+        version: 1,
+        state: PolicyState::Approved,
+        environment: EnvironmentTag::ProdAnalytics,
+        tables: vec![
+            TablePolicy {
+                table: TableId::new("dbo", "patients"),
+                mode: TableMode::DeIdentify,
+                columns: vec![
+                    ColumnPolicy::new("patient_id", patient_tokenize),
+                    ColumnPolicy::new("mrn", ColumnRule::Null),
+                ],
+                row_rules: vec![],
+                entity_binding: None,
+                extra_entity_keys: BTreeMap::new(),
+                incremental: None,
+            },
+            TablePolicy {
+                table: TableId::new("dbo", "encounters"),
+                mode: TableMode::Incremental,
+                columns: vec![
+                    ColumnPolicy::new("encounter_id", ColumnRule::Null),
+                    ColumnPolicy::new("patient_id", ColumnRule::Null),
+                    ColumnPolicy::new("updated_at", ColumnRule::Keep),
+                ],
+                row_rules: vec![],
+                entity_binding: None,
+                extra_entity_keys: BTreeMap::new(),
+                incremental: inc_cfg(TableMode::Incremental),
+            },
+        ],
+        subsetting: None,
+        virtual_foreign_keys: vec![],
+    };
+
+    let err = PolicyCompiler::compile_policy(&conflict_policy, &catalog, &cls)
+        .expect_err("incompatible explicit rule on incremental child must conflict");
+    assert!(
+        matches!(err, PolicyError::ForeignKeyRuleConflict { .. }),
+        "expected ForeignKeyRuleConflict, got {err:?}"
     );
 }

@@ -922,6 +922,18 @@ pub enum TableMode {
     PreserveDestination,
 }
 
+impl TableMode {
+    /// Returns `true` when this table mode reads and emits source rows
+    /// ([`Self::DeIdentify`] or [`Self::Incremental`]).
+    #[must_use]
+    pub const fn emits_source_rows(self) -> bool {
+        match self {
+            Self::DeIdentify | Self::Incremental => true,
+            Self::Truncate | Self::PreserveDestination => false,
+        }
+    }
+}
+
 impl fmt::Display for TableMode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

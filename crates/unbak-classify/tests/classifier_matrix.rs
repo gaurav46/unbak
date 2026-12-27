@@ -99,10 +99,7 @@ fn p0_synthetic_patients_oracle_classification_and_zero_canary_leaks() {
     let repeat = classifier.classify_table(&table, std::slice::from_ref(oracle.batch()));
     assert_eq!(suggestions, repeat);
     assert!(
-        suggestions
-            .windows(2)
-            .all(|w| (w[0].table.as_str(), w[0].column.as_str())
-                <= (w[1].table.as_str(), w[1].column.as_str())),
+        suggestions.is_sorted_by_key(|s| (s.table.as_str(), s.column.as_str())),
         "suggestions must be deterministically sorted by (table, column)"
     );
 
