@@ -137,6 +137,7 @@ fn build_multi_key_plan(
             entity_binding: None,
             extra_entity_keys: BTreeMap::new(),
         }],
+        virtual_foreign_keys: Vec::new(),
     };
 
     let plan = PolicyCompiler::compile(&spec, &table_meta, &classifications).expect("compile plan");

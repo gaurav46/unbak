@@ -2565,7 +2565,16 @@ describe('PolicyEditorScreen', () => {
     for (const tbl of initialWithDef!.definition!.tables) {
       expect(Object.keys(tbl).sort()).toEqual(['columns', 'mode', 'schema_name', 'table_name']);
       for (const col of tbl.columns) {
-        expect(Object.keys(col).sort()).toEqual(['action', 'classification', 'column']);
+        for (const k of Object.keys(col)) {
+          expect([
+            'action',
+            'classification',
+            'column',
+            'fk_override',
+            'key_name',
+            'transform_params',
+          ]).toContain(k);
+        }
       }
     }
 

@@ -900,6 +900,53 @@ fn parse_yyyy_mm_dd(s: &str) -> Option<(i32, u32, u32)> {
     Some((y, m, d))
 }
 
+fn parse_iso_time_suffix(rest: &str) -> Option<(char, u32, u32, u32, &str)> {
+    let mut chars = rest.chars();
+    let sep = chars.next()?;
+    if sep != 'T' && sep != ' ' {
+        return None;
+    }
+    let after_sep = chars.as_str();
+    let bytes = after_sep.as_bytes();
+    if bytes.len() < 5 || bytes.get(2) != Some(&b':') {
+        return None;
+    }
+    let hour: u32 = after_sep.get(0..2)?.parse().ok()?;
+    let minute: u32 = after_sep.get(3..5)?.parse().ok()?;
+    if hour >= 24 || minute >= 60 {
+        return None;
+    }
+    let mut idx = 5;
+    let second = if bytes.get(idx) == Some(&b':') {
+        if bytes.len() < idx + 3 {
+            return None;
+        }
+        let sec: u32 = after_sep.get(idx + 1..idx + 3)?.parse().ok()?;
+        if sec >= 60 {
+            return None;
+        }
+        idx += 3;
+        sec
+    } else {
+        0
+    };
+    if bytes.get(idx) == Some(&b'.') {
+        idx += 1;
+        let frac_start = idx;
+        while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+            idx += 1;
+        }
+        if idx == frac_start {
+            return None;
+        }
+    }
+    let tz = after_sep.get(idx..)?;
+    if !(tz.is_empty() || tz == "Z" || tz.starts_with('+') || tz.starts_with('-')) {
+        return None;
+    }
+    Some((sep, hour, minute, second, tz))
+}
+
 fn generalize_leaf_into(raw: &str, mode: GeneralizeMode, out: &mut String) {
     match mode {
         GeneralizeMode::Zip3SafeHarbor => {
@@ -907,12 +954,52 @@ fn generalize_leaf_into(raw: &str, mode: GeneralizeMode, out: &mut String) {
             out.clear();
             out.push_str(std::str::from_utf8(&zip3).unwrap_or("000"));
         }
-        GeneralizeMode::YearOnly => {
+        GeneralizeMode::YearOnly | GeneralizeMode::MonthOnly | GeneralizeMode::DayOnly => {
             if let Some((date_part, _)) = split_iso_date_prefix(raw.trim())
-                && let Some((year, _, _)) = parse_yyyy_mm_dd(date_part)
+                && let Some((year, month, day)) = parse_yyyy_mm_dd(date_part)
             {
                 out.clear();
-                let _ = write!(out, "{year:04}-01-01");
+                match mode {
+                    GeneralizeMode::YearOnly => {
+                        let _ = write!(out, "{year:04}-01-01");
+                    }
+                    GeneralizeMode::MonthOnly => {
+                        let _ = write!(out, "{year:04}-{month:02}-01");
+                    }
+                    GeneralizeMode::DayOnly => {
+                        let _ = write!(out, "{year:04}-{month:02}-{day:02}");
+                    }
+                    _ => unreachable!(),
+                }
+            } else {
+                redact_str_into(raw, '*', 0, out);
+            }
+        }
+        GeneralizeMode::HourOnly | GeneralizeMode::MinuteOnly | GeneralizeMode::SecondOnly => {
+            if let Some((date_part, rest)) = split_iso_date_prefix(raw.trim())
+                && let Some((year, month, day)) = parse_yyyy_mm_dd(date_part)
+                && let Some((sep, hour, minute, second, tz)) = parse_iso_time_suffix(rest)
+            {
+                out.clear();
+                match mode {
+                    GeneralizeMode::HourOnly => {
+                        let _ =
+                            write!(out, "{year:04}-{month:02}-{day:02}{sep}{hour:02}:00:00{tz}");
+                    }
+                    GeneralizeMode::MinuteOnly => {
+                        let _ = write!(
+                            out,
+                            "{year:04}-{month:02}-{day:02}{sep}{hour:02}:{minute:02}:00{tz}"
+                        );
+                    }
+                    GeneralizeMode::SecondOnly => {
+                        let _ = write!(
+                            out,
+                            "{year:04}-{month:02}-{day:02}{sep}{hour:02}:{minute:02}:{second:02}{tz}"
+                        );
+                    }
+                    _ => unreachable!(),
+                }
             } else {
                 redact_str_into(raw, '*', 0, out);
             }

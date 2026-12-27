@@ -422,6 +422,7 @@ async fn build_deid_transform() -> Arc<dyn Transform> {
             }),
             extra_entity_keys: BTreeMap::new(),
         }],
+        virtual_foreign_keys: Vec::new(),
     };
 
     let mut classifications = BTreeMap::new();

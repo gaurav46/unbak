@@ -68,6 +68,8 @@ async fn run_benchmark() {
                 write_manifest: None,
                 error_kind: None,
                 error_detail: None,
+                failure_origin: None,
+                error_category: None,
                 started_at: None,
                 finished_at: None,
                 wave_index: None,
@@ -85,6 +87,9 @@ async fn run_benchmark() {
                 id: hist_run_id,
                 pipeline_id: Some(pipe_id),
                 pipeline_name: Some(pipeline.name.clone()),
+                connection_id: None,
+                sink_id: None,
+                policy_id: None,
                 snapshot_id: None,
                 policy_version_id: sample_run.policy_version_id,
                 status: RunStatus::Committed,
@@ -114,6 +119,7 @@ async fn run_benchmark() {
                 selected_tables: None,
                 policy_tables_total: None,
                 clear_only: false,
+                failure_reason: None,
             })
             .expect("seed historical run");
     }
@@ -252,6 +258,9 @@ async fn run_high_history_benchmark() {
                 id: hist_run_id,
                 pipeline_id: Some(pipeline.id),
                 pipeline_name: Some(pipeline.name.clone()),
+                connection_id: None,
+                sink_id: None,
+                policy_id: None,
                 snapshot_id: None,
                 policy_version_id: sample_run.policy_version_id,
                 status,
@@ -281,6 +290,7 @@ async fn run_high_history_benchmark() {
                 selected_tables: None,
                 policy_tables_total: None,
                 clear_only: false,
+                failure_reason: None,
             })
             .expect("seed high-history run");
     }

@@ -16,6 +16,7 @@ pub enum KeyError {
     },
 
     /// Requested secret identifier is not present in the key store.
+    #[cfg(feature = "test-support")]
     #[error("secret `{secret_id}` not found")]
     SecretNotFound {
         /// Missing secret identifier.
@@ -112,6 +113,7 @@ pub enum KeyError {
     RngFailed,
 
     /// Internal lock was poisoned.
+    #[cfg(feature = "test-support")]
     #[error("key store lock poisoned")]
     LockPoisoned,
 
@@ -141,8 +143,10 @@ pub type Result<T> = std::result::Result<T, KeyError>;
 impl From<KeyError> for unbak_core::Error {
     fn from(err: KeyError) -> Self {
         match err {
+            #[cfg(feature = "test-support")]
             KeyError::SecretNotFound { secret_id } => Self::KeyNotFound { key_id: secret_id },
             KeyError::Io { source, .. } => Self::Io(source),
+            #[cfg(feature = "test-support")]
             KeyError::LockPoisoned => Self::bug("key store lock poisoned"),
             other => Self::data("unbak-keys", other.to_string()),
         }
