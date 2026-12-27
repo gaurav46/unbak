@@ -215,8 +215,6 @@ impl Error {
             Self::Transient { detail, .. } => {
                 if detail_indicates_rate_limit(detail) {
                     "rate_limit"
-                } else if detail_indicates_auth(detail) {
-                    "auth"
                 } else {
                     "transient"
                 }
@@ -316,9 +314,39 @@ fn origin_from_context(context: &str) -> FailureOrigin {
     }
 }
 
+fn contains_http_status(lower: &str, code: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let needle = code.as_bytes();
+    let mut start = 0;
+    while let Some(rel) = lower[start..].find(code) {
+        let idx = start + rel;
+        let end = idx + needle.len();
+        let before = idx.checked_sub(1).and_then(|i| bytes.get(i)).copied();
+        let after = bytes.get(end).copied();
+        let prefix = lower[..idx].trim_end();
+        let has_http_context = prefix.ends_with("http")
+            || prefix.ends_with("status")
+            || prefix.ends_with("status:")
+            || prefix.ends_with("status=")
+            || prefix.ends_with("code")
+            || prefix.ends_with("code:")
+            || prefix.ends_with("code=")
+            || prefix.ends_with("error")
+            || prefix.ends_with("error:");
+        let boundary_ok =
+            !matches!(before, Some(b'0'..=b'9')) && !matches!(after, Some(b'0'..=b'9'));
+        if boundary_ok && (has_http_context || matches!((before, after), (Some(b'('), Some(b')'))))
+        {
+            return true;
+        }
+        start = end;
+    }
+    false
+}
+
 fn detail_indicates_rate_limit(detail: &str) -> bool {
     let lower = detail.to_ascii_lowercase();
-    lower.contains("429")
+    contains_http_status(&lower, "429")
         || lower.contains("rate limit")
         || lower.contains("rate_limit")
         || lower.contains("too many requests")
@@ -327,8 +355,8 @@ fn detail_indicates_rate_limit(detail: &str) -> bool {
 
 fn detail_indicates_auth(detail: &str) -> bool {
     let lower = detail.to_ascii_lowercase();
-    lower.contains("401")
-        || lower.contains("403")
+    contains_http_status(&lower, "401")
+        || contains_http_status(&lower, "403")
         || lower.contains("unauthorized")
         || lower.contains("forbidden")
         || lower.contains("authentication")

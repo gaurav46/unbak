@@ -1736,8 +1736,8 @@ fn compute_column_eval_order(
     let n = plan.output_columns.len();
     let mut deps: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut has_any_dep = false;
-    for (idx, col_plan) in plan.output_columns.iter().enumerate() {
-        if let ColumnRule::Categorical { partition_by, .. } = &col_plan.rule {
+    let mut add_deps_for = |idx: usize, rule: &ColumnRule| {
+        if let ColumnRule::Categorical { partition_by, .. } = rule {
             for part_col in partition_by {
                 if let Some(&dep_idx) = output_col_indices.get(part_col.as_str())
                     && dep_idx != idx
@@ -1746,6 +1746,14 @@ fn compute_column_eval_order(
                     has_any_dep = true;
                 }
             }
+        }
+    };
+    for (idx, col_plan) in plan.output_columns.iter().enumerate() {
+        add_deps_for(idx, &col_plan.rule);
+    }
+    for cond in &plan.conditional_rules {
+        if let Some(&idx) = output_col_indices.get(cond.column.as_str()) {
+            add_deps_for(idx, &cond.rule);
         }
     }
     if !has_any_dep {
@@ -4267,6 +4275,10 @@ mod tests {
         );
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end batch predicate binding regression test"
+    )]
     #[tokio::test]
     async fn deid_transform_binds_predicates_once_per_schema_across_batches() {
         let col = |name: &str, ordinal: u32, logical_type: LogicalType, pk: bool| ColumnMeta {
@@ -6687,6 +6699,7 @@ mod tests {
         };
         let spec = PolicySpec {
             subsetting: None,
+            virtual_foreign_keys: Vec::new(),
             id: "partitioned-categorical".into(),
             version: 1,
             state: PolicyState::Approved,
@@ -6840,6 +6853,7 @@ mod tests {
         };
         let spec = PolicySpec {
             subsetting: None,
+            virtual_foreign_keys: Vec::new(),
             id: "partitioned-cap".into(),
             version: 1,
             state: PolicyState::Approved,

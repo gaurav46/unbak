@@ -1573,6 +1573,7 @@ fn generalize_temporal_granularities_compile_and_reject_date32_subday() {
     let cls = rich_classifications();
     let make_policy = |cols: Vec<ColumnPolicy>| PolicySpec {
         subsetting: None,
+        virtual_foreign_keys: Vec::new(),
         id: "temporal-gen-pol".to_owned(),
         version: 1,
         state: PolicyState::Approved,
@@ -1727,6 +1728,7 @@ fn partitioned_categorical_validation_hidden_helpers_and_cycles() {
     ]);
     let policy_with_cols = |columns: Vec<ColumnPolicy>| PolicySpec {
         id: "pol-part".to_owned(),
+        virtual_foreign_keys: Vec::new(),
         version: 1,
         environment: EnvironmentTag::LowerEnv,
         state: PolicyState::Approved,

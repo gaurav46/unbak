@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { ArrowRight, Link2, Plus, Trash2 } from 'lucide-react';
+import { ArrowRight, LinkHorizontal, Plus, Trash } from 'lucide-react';
 import type { CatalogTable, PolicyVirtualForeignKey } from '../api/types';
 import { Select, TextInput } from './FormControls';
 import { ModalDialog } from './ModalDialog';
@@ -146,7 +146,10 @@ export function PolicyVirtualForeignKeysModal({
                 >
                   <div className="min-w-0 space-y-0.5">
                     <div className="flex items-center gap-1.5 font-medium text-slate-900">
-                      <Link2 className="h-3.5 w-3.5 shrink-0 text-emerald-700" aria-hidden="true" />
+                      <LinkHorizontal
+                        className="h-3.5 w-3.5 shrink-0 text-emerald-700"
+                        aria-hidden="true"
+                      />
                       <span className="truncate font-mono">{vfk.name}</span>
                     </div>
                     <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px] text-slate-600">
@@ -166,7 +169,7 @@ export function PolicyVirtualForeignKeysModal({
                       aria-label={`Remove virtual foreign key ${vfk.name}`}
                       className="inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-rose-700 hover:bg-rose-50"
                     >
-                      <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                      <Trash className="h-3.5 w-3.5" aria-hidden="true" />
                       Remove
                     </button>
                   )}

@@ -1685,6 +1685,7 @@ async fn generalize_temporal_granularities_arrow_and_semi_structured() {
         let tid = TableId::new("dbo", "events");
         let policy = PolicySpec {
             subsetting: None,
+            virtual_foreign_keys: Vec::new(),
             id: "semi-temporal".to_owned(),
             version: 1,
             state: PolicyState::Approved,

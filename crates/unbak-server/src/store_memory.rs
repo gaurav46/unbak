@@ -13372,6 +13372,47 @@ impl MetadataStore for InMemoryStore {
                     guard.set_run_status(run_id, RunStatus::Failed);
                     guard.deactivate_run_indexes(run_id);
 
+                    let sibling_ids: Vec<Uuid> = guard
+                        .partitions_by_run
+                        .get(&run_id)
+                        .map(|entries| entries.iter().map(|&(_, id)| id).collect())
+                        .unwrap_or_default();
+                    for sibling_id in sibling_ids {
+                        if sibling_id == part_row_id {
+                            continue;
+                        }
+                        let sibling_exp = guard.partitions.get_mut(&sibling_id).and_then(|part| {
+                            if part.status != PartitionStatus::Leased {
+                                return None;
+                            }
+                            let exp = part.lease_expires_at;
+                            close_active_attempt_interval(
+                                &mut part.attempt_history,
+                                now,
+                                PartitionAttemptOutcome::Failed,
+                                Some("timeout".to_owned()),
+                            );
+                            part.status = PartitionStatus::Failed;
+                            part.lease_owner = None;
+                            part.lease_expires_at = None;
+                            part.next_attempt_at = None;
+                            part.error_kind = Some("timeout".to_owned());
+                            part.error_detail = Some(reason.clone());
+                            part.finished_at.get_or_insert(now);
+                            Some(exp)
+                        });
+                        if let Some(exp) = sibling_exp {
+                            guard.record_partition_status_transition(
+                                run_id,
+                                Some(PartitionStatus::Leased),
+                                PartitionStatus::Failed,
+                            );
+                            if let Some(exp_ts) = exp {
+                                guard.lease_expiries.remove(&(exp_ts, sibling_id));
+                            }
+                        }
+                    }
+
                     if let Some(pid) = transitioned_pid {
                         pipeline_alert = guard
                             .mutate_pipeline(pid, |pipeline| {
@@ -22251,6 +22292,7 @@ impl MetadataStore for InMemoryStore {
 
                 if let Some(run) = guard.runs.get_mut(&run_id) {
                     run.finished_at = None;
+                    run.failure_reason = None;
                 }
                 guard.set_run_status(run_id, RunStatus::Running);
 
@@ -22552,12 +22594,29 @@ impl MetadataStore for InMemoryStore {
                     .failure_origin
                     .as_deref()
                     .map(crate::store::sanitize_error_detail)
-                    .filter(|value| !value.is_empty());
+                    .filter(|value| {
+                        matches!(
+                            value.as_str(),
+                            "source" | "sink" | "policy" | "worker" | "control_plane"
+                        )
+                    });
                 part.error_category = req
                     .error_category
                     .as_deref()
                     .map(crate::store::sanitize_error_detail)
-                    .filter(|value| !value.is_empty());
+                    .filter(|value| {
+                        matches!(
+                            value.as_str(),
+                            "auth"
+                                | "config"
+                                | "rate_limit"
+                                | "transient"
+                                | "data"
+                                | "lease_lost"
+                                | "bug"
+                                | "timeout"
+                        )
+                    });
                 if !can_retry {
                     part.next_attempt_at = None;
                     part.finished_at.get_or_insert(now);
@@ -58836,6 +58895,7 @@ mod tests {
                     definition: PolicyDefinition {
                         tables: simple_public_table_rules(),
                         subsetting: None,
+                        virtual_foreign_keys: Vec::new(),
                     },
                 },
             )
@@ -58890,6 +58950,9 @@ mod tests {
                     retry_initial_delay_secs: None,
                     retry_max_delay_secs: None,
                     retry_backoff_multiplier: None,
+                    max_concurrent_partitions: None,
+                    run_timeout_secs: None,
+                    partition_timeout_secs: None,
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
@@ -58932,6 +58995,8 @@ mod tests {
                     error_kind: "synthetic_error".to_owned(),
                     error_detail: "synthetic failure".to_owned(),
                     retryable: false,
+                    failure_origin: None,
+                    error_category: None,
                     log_entries: Vec::new(),
                 },
                 t0 + SignedDuration::from_secs(1),

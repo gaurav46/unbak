@@ -1884,7 +1884,7 @@ export function LeafTransformParamsEditor({
                         type="button"
                         onClick={() => handleRemovePartitionColumn(colName)}
                         aria-label={`Remove partition column ${colName}`}
-                        className="ml-0.5 inline-flex h-4 w-4 items-center justify-center rounded text-indigo-600 hover:bg-indigo-100 hover:text-indigo-900 focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                        className="ml-0.5 inline-flex h-4 w-4 items-center justify-center rounded text-indigo-600 hover:bg-indigo-100 hover:text-indigo-900 focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-indigo-500"
                       >
                         ×
                       </button>

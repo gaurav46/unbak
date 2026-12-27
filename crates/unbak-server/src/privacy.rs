@@ -766,7 +766,8 @@ fn propagatable_signature(rule: &PolicyColumnRule) -> Option<PropagatableSignatu
         }),
         ColumnAction::CharacterScramble => {
             let params = rule.transform_params.as_ref()?;
-            if params.consistent == Some(true)
+            if key_name.is_some()
+                && params.consistent == Some(true)
                 && params
                     .consistent_with
                     .as_deref()
@@ -865,6 +866,13 @@ fn resolve_policy_fk_inheritance<'a>(
         let child_key = (vfk.child_schema.as_str(), vfk.child_table.as_str());
         let parent_key = (vfk.parent_schema.as_str(), vfk.parent_table.as_str());
         if !active_tables.contains_key(&child_key) || !active_tables.contains_key(&parent_key) {
+            continue;
+        }
+        if cycle_breaks.contains(&(
+            vfk.child_schema.as_str(),
+            vfk.child_table.as_str(),
+            vfk.name.as_str(),
+        )) {
             continue;
         }
         let column_pairs = vfk

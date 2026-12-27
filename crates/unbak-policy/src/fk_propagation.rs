@@ -104,6 +104,9 @@ fn collect_propagation_edges(
         if !active_tables.contains(&vfk.child_table) || !active_tables.contains(&vfk.parent_table) {
             continue;
         }
+        if cycle_break_set.contains(&(&vfk.child_table, vfk.name.as_str())) {
+            continue;
+        }
         let column_pairs = vfk
             .child_columns
             .iter()

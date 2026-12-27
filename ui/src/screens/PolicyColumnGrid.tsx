@@ -985,7 +985,10 @@ export function PolicyColumnGrid({
                             }
                             className="inline-flex max-w-full items-center gap-1 truncate rounded-full border border-rose-200 bg-rose-50 px-1.5 py-0.5 text-[10px] font-medium leading-none text-rose-800"
                           >
-                            <TriangleExclamationPoint className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
+                            <TriangleExclamationPoint
+                              className="h-2.5 w-2.5 shrink-0"
+                              aria-hidden="true"
+                            />
                             <span className="truncate">FK conflict</span>
                           </span>
                         </div>

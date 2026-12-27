@@ -12875,6 +12875,7 @@ describe('PipelinesRunsScreen', () => {
     expect(within(form).queryByText(/is retired/i)).not.toBeInTheDocument();
     expect(versionSelect).not.toHaveAttribute('aria-describedby');
     expect(saveBtn).toBeDisabled();
+  });
 
   it('renders rose remediation banner, filters partitions by origin and category in By table and All partitions views, and navigates to source connection', async () => {
     const user = userEvent.setup();

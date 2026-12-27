@@ -6482,6 +6482,8 @@ mod tests {
                 key_ref: Some("key_categorical_excluded".to_owned()),
                 consistent_with: None,
                 max_categories: None,
+                partition_by: Vec::new(),
+                max_partitions: None,
             },
         ];
 
@@ -6611,6 +6613,7 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     },
                     PolicyColumnRule {
                         column: "diagnosis_code".to_owned(),
@@ -6625,6 +6628,7 @@ mod tests {
                         }),
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     },
                 ],
                 rows: Vec::new(),

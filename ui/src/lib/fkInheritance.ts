@@ -50,7 +50,7 @@ export function buildFkInheritanceMap(
   summary: PolicyPrivacySummaryResponse | null | undefined,
 ): Map<string, ColumnFkInheritanceDto> {
   const map = new Map<string, ColumnFkInheritanceDto>();
-  if (!summary) return map;
+  if (!summary || !Array.isArray(summary.columns)) return map;
   for (const col of summary.columns) {
     if (col.fk_inheritance) {
       map.set(fkColumnKey(col.table_ref, col.column_name), col.fk_inheritance);

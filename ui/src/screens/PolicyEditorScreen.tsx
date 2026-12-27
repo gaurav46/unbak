@@ -21,7 +21,7 @@ import {
   Download,
   GitCompare,
   Info,
-  Link2,
+  LinkHorizontal,
   Lock,
   Pencil,
   Plus,
@@ -3626,7 +3626,7 @@ function PolicyVersionEditor({
                 tone={effectiveVirtualFks.length > 0 ? 'primary' : 'neutral'}
                 onClick={() => setVirtualFksModalOpen(true)}
               >
-                <Link2 className="h-3.5 w-3.5" aria-hidden="true" />
+                <LinkHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
                 Foreign keys ({policyFkStats.totalFkCount + effectiveVirtualFks.length})
               </OutlinedButton>
               <OutlinedButton disabled={!versionQuery.data} onClick={exportPolicyJson}>

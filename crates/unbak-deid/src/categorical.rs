@@ -73,14 +73,14 @@ impl<'a> PartitionKeyColumn<'a> {
                 if arr.is_null(row) {
                     buf.push(PARTITION_VALUE_NULL_TAG);
                 } else {
-                    append_framed_bytes(buf, arr.value(row).as_bytes());
+                    append_framed_bytes(buf, arr.value(row).as_bytes())?;
                 }
             }
             Self::LargeUtf8(arr) => {
                 if arr.is_null(row) {
                     buf.push(PARTITION_VALUE_NULL_TAG);
                 } else {
-                    append_framed_bytes(buf, arr.value(row).as_bytes());
+                    append_framed_bytes(buf, arr.value(row).as_bytes())?;
                 }
             }
             Self::Formatted { array, formatter } => {
@@ -92,7 +92,7 @@ impl<'a> PartitionKeyColumn<'a> {
                         context: "categorical_partition_format_row",
                         kind: "format",
                     })?;
-                    append_framed_bytes(buf, scratch.as_bytes());
+                    append_framed_bytes(buf, scratch.as_bytes())?;
                 }
             }
         }
@@ -100,11 +100,17 @@ impl<'a> PartitionKeyColumn<'a> {
     }
 }
 
-fn append_framed_bytes(buf: &mut Vec<u8>, bytes: &[u8]) {
+fn append_framed_bytes(buf: &mut Vec<u8>, bytes: &[u8]) -> Result<()> {
+    let len = u32::try_from(bytes.len()).map_err(|_| {
+        DeidError::Core(unbak_core::Error::data(
+            "categorical_partition_key",
+            "partition key component exceeds 4 GiB framing limit",
+        ))
+    })?;
     buf.push(PARTITION_VALUE_PRESENT_TAG);
-    let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
     buf.extend_from_slice(&len.to_be_bytes());
     buf.extend_from_slice(bytes);
+    Ok(())
 }
 
 fn encode_partition_key_into(

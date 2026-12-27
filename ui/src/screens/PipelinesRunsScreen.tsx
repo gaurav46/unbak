@@ -19,6 +19,7 @@ import {
   ChevronDown,
   ChevronRight,
   ChevronUp,
+  CircleExclamationPoint,
   CirclePlay,
   Clock,
   Copy,
@@ -8184,7 +8185,7 @@ function RunDetail({
 
   const resolvedParentPipeline = useMemo(
     () => (run?.pipeline_id ? pipelines.find((p) => p.id === run.pipeline_id) : undefined),
-    [pipelines, run?.pipeline_id],
+    [pipelines, run],
   );
 
   const resolvedConnectionId = run?.connection_id ?? resolvedParentPipeline?.connection_id ?? null;
@@ -8768,7 +8769,10 @@ function RunDetail({
             data-testid="run-detail-failure-reason"
             className="flex items-start gap-2.5 rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-950"
           >
-            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-700" aria-hidden="true" />
+            <TriangleExclamationPoint
+              className="mt-0.5 h-4 w-4 shrink-0 text-rose-700"
+              aria-hidden="true"
+            />
             <div>
               <p className="font-semibold">Run failed</p>
               <p className="mt-0.5 text-rose-900">{run.failure_reason}</p>
