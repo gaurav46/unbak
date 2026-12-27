@@ -1326,6 +1326,381 @@ impl PipelineScalarScheduleSnapshot {
 
 const MAX_PIPELINE_MUTATION_PRECOMPUTE_RETRIES: usize = 3;
 
+enum PipelineCommitOutcome<T> {
+    Committed(Box<T>),
+    Retry,
+}
+
+struct PrecomputedUpdatePipeline {
+    resolved_schedule: ResolvedSchedule,
+    validated_incoming_scripts: Option<Vec<PostJobScript>>,
+    naming: DestinationNamingConfig,
+    next_schedules: Vec<PipelineScheduleEntry>,
+    cleared_to_manual: bool,
+    clear_pending_freshness: bool,
+}
+
+struct UpdatePipelinePrecomputeInput<'a> {
+    sink: &'a PipelineSinkValidationSnapshot,
+    tables: &'a [(String, String)],
+    incoming_post_job_scripts: Option<&'a [PostJobScriptInput]>,
+    existing_scripts_for_sink_change: Option<&'a [(String, String)]>,
+    next_mode: DestinationNamespaceMode,
+    next_format: Option<String>,
+    next_prefix: Option<String>,
+    existing_schedules: &'a [PipelineScheduleEntry],
+    existing_scalar: &'a PipelineScalarScheduleSnapshot,
+    existing_last_scheduled_at: Option<Timestamp>,
+    next_pre_run_freshness_check_enabled: bool,
+    incoming_schedules: Option<&'a [PipelineScheduleEntryInput]>,
+    parsed_incoming_cron: Option<Option<CronSchedule>>,
+    parsed_incoming_tz: Option<Option<(String, TimeZone)>>,
+    schedule_fields_updated: bool,
+    now: Timestamp,
+}
+
+fn precompute_update_pipeline_from_snapshot(
+    input: UpdatePipelinePrecomputeInput<'_>,
+) -> Result<PrecomputedUpdatePipeline> {
+    let resolved_schedule = if input.incoming_schedules.is_some() || !input.schedule_fields_updated
+    {
+        ResolvedSchedule {
+            cron: input.existing_scalar.schedule_cron.clone(),
+            timezone: input.existing_scalar.schedule_timezone.clone(),
+            enabled: input.existing_scalar.schedule_enabled,
+            next_run_at: input.existing_scalar.next_run_at,
+        }
+    } else {
+        resolve_pipeline_schedule_from_snapshot(
+            Some(input.existing_scalar),
+            input.parsed_incoming_cron,
+            input.parsed_incoming_tz,
+            ScheduleEnablePolicy::InheritOrOverride(None),
+            false,
+            input.now,
+        )?
+    };
+
+    let validated_incoming_scripts = match input.incoming_post_job_scripts {
+        Some(scripts) => Some(validate_and_normalize_post_job_scripts_for_sink(
+            scripts, input.sink,
+        )?),
+        None => {
+            if let Some(existing_scripts) = input.existing_scripts_for_sink_change {
+                for (script_name, script_sql) in existing_scripts {
+                    validate_clickhouse_post_job_script_sql_for_sink(
+                        script_name,
+                        script_sql,
+                        input.sink,
+                    )?;
+                }
+            }
+            None
+        }
+    };
+
+    let naming = validate_and_normalize_pipeline_naming_from_snapshot(
+        input.sink,
+        input.tables,
+        Some(input.next_mode),
+        input.next_format,
+        input.next_prefix,
+    )?;
+
+    let (next_schedules, cleared_to_manual, clear_pending_freshness) =
+        if let Some(inputs) = input.incoming_schedules {
+            let entries =
+                validate_and_resolve_schedule_entries(inputs, input.existing_schedules, input.now)?;
+            let cleared = entries.is_empty();
+            let any_enabled = entries.iter().any(|entry| entry.enabled);
+            let clear_freshness =
+                cleared || !any_enabled || !input.next_pre_run_freshness_check_enabled;
+            (entries, cleared, clear_freshness)
+        } else if !input.schedule_fields_updated {
+            let cleared = input.existing_schedules.is_empty()
+                && input.existing_scalar.schedule_cron.is_none();
+            let clear_freshness = cleared
+                || !input.existing_scalar.schedule_enabled
+                || !input.next_pre_run_freshness_check_enabled;
+            (input.existing_schedules.to_vec(), cleared, clear_freshness)
+        } else {
+            let cleared = resolved_schedule.cron.is_none();
+            let entries = apply_scalar_schedule_update(
+                input.existing_schedules,
+                &resolved_schedule,
+                cleared,
+                input.existing_last_scheduled_at,
+            )?;
+            let any_enabled = entries.iter().any(|entry| entry.enabled);
+            let clear_freshness =
+                cleared || !any_enabled || !input.next_pre_run_freshness_check_enabled;
+            (entries, cleared, clear_freshness)
+        };
+
+    Ok(PrecomputedUpdatePipeline {
+        resolved_schedule,
+        validated_incoming_scripts,
+        naming,
+        next_schedules,
+        cleared_to_manual,
+        clear_pending_freshness,
+    })
+}
+
+fn resolve_cloned_pipeline_schedules(
+    incoming_schedules: Option<&[PipelineScheduleEntryInput]>,
+    source_schedules: &[PipelineScheduleEntry],
+    source_scalar: &PipelineScalarScheduleSnapshot,
+    parsed_incoming_cron: Option<Option<CronSchedule>>,
+    parsed_incoming_tz: Option<Option<(String, TimeZone)>>,
+    clone_enabled: bool,
+    now: Timestamp,
+) -> Result<Vec<PipelineScheduleEntry>> {
+    if let Some(inputs) = incoming_schedules {
+        if inputs.is_empty() && clone_enabled {
+            return Err(ServerError::BadRequest(
+                "cannot enable schedule without a cron expression".to_owned(),
+            ));
+        }
+        let any_input_enabled = inputs.iter().any(|input| input.enabled);
+        let normalized_inputs: Vec<PipelineScheduleEntryInput> = inputs
+            .iter()
+            .map(|input| PipelineScheduleEntryInput {
+                id: None,
+                label: input.label.clone(),
+                cron: input.cron.clone(),
+                timezone: input.timezone.clone(),
+                enabled: if clone_enabled {
+                    if any_input_enabled {
+                        input.enabled
+                    } else {
+                        true
+                    }
+                } else {
+                    false
+                },
+            })
+            .collect();
+        validate_and_resolve_schedule_entries(&normalized_inputs, &[], now)
+    } else if parsed_incoming_cron.is_none()
+        && parsed_incoming_tz.is_none()
+        && !source_schedules.is_empty()
+    {
+        let mut entries = Vec::with_capacity(source_schedules.len());
+        for entry in source_schedules {
+            let next_run_at = if clone_enabled {
+                Some(
+                    compute_next_run_in_tz(&entry.cron, entry.timezone.as_deref(), now)
+                        .map_err(|err| ServerError::BadRequest(err.to_string()))?,
+                )
+            } else {
+                None
+            };
+            entries.push(PipelineScheduleEntry {
+                id: Uuid::new_v4(),
+                label: entry.label.clone(),
+                cron: entry.cron.clone(),
+                timezone: entry.timezone.clone(),
+                enabled: clone_enabled,
+                next_run_at,
+                last_scheduled_at: None,
+            });
+        }
+        Ok(entries)
+    } else {
+        resolve_pipeline_schedule_from_snapshot(
+            Some(source_scalar),
+            parsed_incoming_cron,
+            parsed_incoming_tz,
+            ScheduleEnablePolicy::Force(clone_enabled),
+            true,
+            now,
+        )
+        .map(|resolved_schedule| {
+            resolved_schedule
+                .cron
+                .map(|cron| {
+                    vec![PipelineScheduleEntry {
+                        id: Uuid::new_v4(),
+                        label: None,
+                        cron,
+                        timezone: resolved_schedule.timezone,
+                        enabled: resolved_schedule.enabled,
+                        next_run_at: resolved_schedule.next_run_at,
+                        last_scheduled_at: None,
+                    }]
+                })
+                .unwrap_or_default()
+        })
+    }
+}
+
+struct UpdatePipelineScheduleSnapshot {
+    schedules: Vec<PipelineScheduleEntry>,
+    scalar: PipelineScalarScheduleSnapshot,
+    last_scheduled_at: Option<Timestamp>,
+}
+
+impl UpdatePipelineScheduleSnapshot {
+    fn from_pipeline(pipeline: &Pipeline) -> Self {
+        Self {
+            schedules: pipeline.schedules.clone(),
+            scalar: PipelineScalarScheduleSnapshot::from_pipeline(pipeline),
+            last_scheduled_at: pipeline.last_scheduled_at,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PipelineSchedulePolicyOverrides {
+    failure_warning_count: Option<Option<u32>>,
+    failure_warning_window_hours: Option<u32>,
+    failure_auto_disable_count: Option<Option<u32>>,
+    failure_auto_disable_window_hours: Option<u32>,
+    retry_max_attempts: Option<u32>,
+    retry_initial_delay_secs: Option<u32>,
+    retry_max_delay_secs: Option<u32>,
+    retry_backoff_multiplier: Option<f64>,
+    max_concurrent_partitions: Option<Option<u32>>,
+    run_timeout_secs: Option<Option<u32>>,
+    partition_timeout_secs: Option<Option<u32>>,
+}
+
+struct ValidatedPipelineSchedulePolicies {
+    failure_warning_count: Option<u32>,
+    failure_warning_window_hours: u32,
+    failure_auto_disable_count: Option<u32>,
+    failure_auto_disable_window_hours: u32,
+    retry_policy: ResolvedRetryPolicy,
+    execution_limits: ResolvedExecutionLimits,
+}
+
+fn validate_pipeline_schedule_policies(
+    pipeline: &Pipeline,
+    overrides: &PipelineSchedulePolicyOverrides,
+) -> Result<ValidatedPipelineSchedulePolicies> {
+    let failure_warning_count = match overrides.failure_warning_count {
+        Some(v) => v,
+        None => pipeline.failure_warning_count,
+    };
+    let failure_warning_window_hours = overrides
+        .failure_warning_window_hours
+        .unwrap_or(pipeline.failure_warning_window_hours);
+    let failure_auto_disable_count = match overrides.failure_auto_disable_count {
+        Some(v) => v,
+        None => pipeline.failure_auto_disable_count,
+    };
+    let failure_auto_disable_window_hours = overrides
+        .failure_auto_disable_window_hours
+        .unwrap_or(pipeline.failure_auto_disable_window_hours);
+
+    if let Some(warn) = failure_warning_count
+        && warn < 1
+    {
+        return Err(ServerError::Validation(
+            "failure_warning_count must be at least 1".to_owned(),
+        ));
+    }
+    if let Some(disable) = failure_auto_disable_count
+        && disable < 1
+    {
+        return Err(ServerError::Validation(
+            "failure_auto_disable_count must be at least 1".to_owned(),
+        ));
+    }
+    if let (Some(warn), Some(disable)) = (failure_warning_count, failure_auto_disable_count)
+        && warn >= disable
+    {
+        return Err(ServerError::Validation(
+            "failure_warning_count must be strictly less than failure_auto_disable_count"
+                .to_owned(),
+        ));
+    }
+    if failure_warning_window_hours < 1 {
+        return Err(ServerError::Validation(
+            "failure_warning_window_hours must be at least 1".to_owned(),
+        ));
+    }
+    if failure_auto_disable_window_hours < 1 {
+        return Err(ServerError::Validation(
+            "failure_auto_disable_window_hours must be at least 1".to_owned(),
+        ));
+    }
+
+    let retry_policy = resolve_retry_policy(
+        overrides.retry_max_attempts,
+        overrides.retry_initial_delay_secs,
+        overrides.retry_max_delay_secs,
+        overrides.retry_backoff_multiplier,
+        Some(pipeline),
+    )?;
+    let execution_limits = resolve_execution_limits(
+        overrides.max_concurrent_partitions,
+        overrides.run_timeout_secs,
+        overrides.partition_timeout_secs,
+        Some(pipeline),
+    )?;
+
+    Ok(ValidatedPipelineSchedulePolicies {
+        failure_warning_count,
+        failure_warning_window_hours,
+        failure_auto_disable_count,
+        failure_auto_disable_window_hours,
+        retry_policy,
+        execution_limits,
+    })
+}
+
+fn resolve_updated_pipeline_schedules(
+    existing: &UpdatePipelineScheduleSnapshot,
+    incoming_schedules: Option<&[PipelineScheduleEntryInput]>,
+    parsed_incoming: Option<Option<CronSchedule>>,
+    parsed_incoming_tz: Option<Option<(String, TimeZone)>>,
+    req_schedule_enabled: Option<bool>,
+    now: Timestamp,
+) -> Result<(Vec<PipelineScheduleEntry>, bool)> {
+    if let Some(inputs) = incoming_schedules {
+        let entries = validate_and_resolve_schedule_entries(inputs, &existing.schedules, now)?;
+        let cleared = entries.is_empty();
+        Ok((entries, cleared))
+    } else if parsed_incoming.is_none()
+        && parsed_incoming_tz.is_none()
+        && let Some(desired_enabled) = req_schedule_enabled
+        && existing.schedules.len() > 1
+    {
+        let mut entries = existing.schedules.clone();
+        for entry in &mut entries {
+            entry.enabled = desired_enabled;
+            entry.next_run_at = if desired_enabled {
+                Some(
+                    compute_next_run_in_tz(&entry.cron, entry.timezone.as_deref(), now)
+                        .map_err(|err| ServerError::BadRequest(err.to_string()))?,
+                )
+            } else {
+                None
+            };
+        }
+        Ok((entries, false))
+    } else {
+        let clearing = matches!(parsed_incoming, Some(None));
+        let resolved_schedule = resolve_pipeline_schedule_from_snapshot(
+            Some(&existing.scalar),
+            parsed_incoming,
+            parsed_incoming_tz,
+            ScheduleEnablePolicy::InheritOrOverride(req_schedule_enabled),
+            true,
+            now,
+        )?;
+        let entries = apply_scalar_schedule_update(
+            &existing.schedules,
+            &resolved_schedule,
+            clearing,
+            existing.last_scheduled_at,
+        )?;
+        Ok((entries, clearing))
+    }
+}
+
 fn normalize_optional_naming_string(raw: Option<String>) -> Option<String> {
     raw.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
 }
@@ -5538,6 +5913,29 @@ impl StoreInner {
         Ok(policy)
     }
 
+    fn lookup_pipeline_sink_and_policy_version(
+        &self,
+        sink_id: Uuid,
+        policy_id: Uuid,
+        policy_version: u32,
+    ) -> Result<(&SinkRecord, &PolicyVersion)> {
+        let sink = self
+            .sinks
+            .get(&sink_id)
+            .ok_or_else(|| ServerError::NotFound {
+                resource: "sink",
+                id: sink_id.to_string(),
+            })?;
+        let pv = self
+            .policy_versions
+            .get(&(policy_id, policy_version))
+            .ok_or_else(|| ServerError::NotFound {
+                resource: "policy_version",
+                id: format!("{policy_id}:v{policy_version}"),
+            })?;
+        Ok((sink, pv))
+    }
+
     fn resolve_pipeline_execution_context(
         &self,
         pipeline_id: Uuid,
@@ -9533,6 +9931,66 @@ impl InMemoryStore {
     ) {
         if let Ok(mut slot) = self.pipeline_validation_blocking_gate.lock() {
             *slot = gate;
+        }
+    }
+
+    async fn run_pipeline_mutation_with_precompute<
+        TSnapshot,
+        TPrecomputed,
+        TOutput,
+        FPhase1,
+        FBuildPhase2,
+        FPhase2,
+        FPhase3,
+        FutPhase3,
+    >(
+        &self,
+        task_label: &'static str,
+        mut phase1: FPhase1,
+        mut build_phase2: FBuildPhase2,
+        mut phase3: FPhase3,
+    ) -> Result<TOutput>
+    where
+        TPrecomputed: Send + 'static,
+        FPhase1: FnMut(&StoreInner) -> Result<TSnapshot>,
+        FBuildPhase2: FnMut(&TSnapshot) -> FPhase2,
+        FPhase2: FnOnce() -> Result<TPrecomputed> + Send + 'static,
+        FPhase3: FnMut(usize, TSnapshot, TPrecomputed) -> FutPhase3,
+        FutPhase3: std::future::Future<Output = Result<PipelineCommitOutcome<TOutput>>>,
+    {
+        let mut attempt = 0usize;
+        loop {
+            let snapshot = {
+                let guard = self.read()?;
+                phase1(&guard)?
+            };
+            let phase2_job = build_phase2(&snapshot);
+
+            #[cfg(test)]
+            let precompute_gate = self
+                .pipeline_validation_blocking_gate
+                .lock()
+                .ok()
+                .and_then(|slot| slot.clone());
+
+            let precomputed = tokio::task::spawn_blocking(move || -> Result<TPrecomputed> {
+                #[cfg(test)]
+                if let Some((entered, release)) = precompute_gate {
+                    entered.wait();
+                    release.wait();
+                }
+
+                phase2_job()
+            })
+            .await
+            .map_err(|err| ServerError::Internal(format!("{task_label}: {err}")))??;
+
+            match phase3(attempt, snapshot, precomputed).await? {
+                PipelineCommitOutcome::Committed(output) => return Ok(*output),
+                PipelineCommitOutcome::Retry => {
+                    attempt += 1;
+                }
+            }
         }
     }
 
@@ -20538,7 +20996,7 @@ impl MetadataStore for InMemoryStore {
         let max_audit_events = 1 + post_job_scripts_input
             .len()
             .min(MAX_POST_JOB_SCRIPTS_PER_PIPELINE);
-        let pipeline_name = req.name;
+        let pipeline_name = &req.name;
         let connection_id = req.connection_id;
         let sink_id = req.sink_id;
         let policy_id = req.policy_id;
@@ -20548,274 +21006,228 @@ impl MetadataStore for InMemoryStore {
         let req_pre_run_freshness_check_enabled = req.pre_run_freshness_check_enabled;
         let req_pre_run_freshness_limit_secs = req.pre_run_freshness_limit_secs;
         let req_destination_namespace_mode = req.destination_namespace_mode;
-        let req_destination_namespace_format = req.destination_namespace_format;
-        let req_destination_table_prefix = req.destination_table_prefix;
-        let req_tag_ids = req.tag_ids;
+        let req_destination_namespace_format = &req.destination_namespace_format;
+        let req_destination_table_prefix = &req.destination_table_prefix;
+        let req_tag_ids = &req.tag_ids;
+        let post_job_scripts_ref = &post_job_scripts_input;
+        let schedules_ref = &schedules;
 
-        enum CreatePipelineCommitOutcome {
-            Committed(Box<Pipeline>),
-            Retry,
-        }
-
-        let mut attempt = 0usize;
-        let pipeline = loop {
-            // Phase 1: Snapshot minimal sink and policy-version validation inputs under a short
-            // read lock.
-            let (sink_snapshot, pv_snapshot) = {
-                let guard = self.read()?;
-                guard.validate_pipeline_write_bindings(
-                    connection_id,
-                    sink_id,
-                    policy_id,
-                    policy_version,
-                    target_mode,
-                )?;
-                let sink = guard
-                    .sinks
-                    .get(&sink_id)
-                    .ok_or_else(|| ServerError::NotFound {
-                        resource: "sink",
-                        id: sink_id.to_string(),
-                    })?;
-                let pv = guard
-                    .policy_versions
-                    .get(&(policy_id, policy_version))
-                    .ok_or_else(|| ServerError::NotFound {
-                        resource: "policy_version",
-                        id: format!("{policy_id}:v{policy_version}"),
-                    })?;
-                (
-                    PipelineSinkValidationSnapshot::from_sink(sink),
-                    PipelinePolicyVersionTablesSnapshot::from_policy_version(pv),
-                )
-            };
-
-            let sink_for_blocking = sink_snapshot.clone();
-            let tables_for_blocking = pv_snapshot.tables.clone();
-            let scripts_for_blocking = Arc::clone(&post_job_scripts_input);
-            let format_for_blocking = req_destination_namespace_format.clone();
-            let prefix_for_blocking = req_destination_table_prefix.clone();
-
-            #[cfg(test)]
-            let precompute_gate = self
-                .pipeline_validation_blocking_gate
-                .lock()
-                .ok()
-                .and_then(|slot| slot.clone());
-
-            // Phase 2: Run CPU-bound post-job SQL validation and destination naming resolution
-            // off-lock in `spawn_blocking`.
-            let (precomputed_scripts, precomputed_naming_result) =
-                tokio::task::spawn_blocking(move || -> Result<_> {
-                    #[cfg(test)]
-                    if let Some((entered, release)) = precompute_gate {
-                        entered.wait();
-                        release.wait();
-                    }
-
-                    let scripts = validate_and_normalize_post_job_scripts_for_sink(
-                        &scripts_for_blocking,
-                        &sink_for_blocking,
-                    )?;
-                    let naming_result = validate_and_normalize_pipeline_naming_from_snapshot(
-                        &sink_for_blocking,
-                        &tables_for_blocking,
-                        req_destination_namespace_mode,
-                        format_for_blocking,
-                        prefix_for_blocking,
-                    );
-                    Ok((scripts, naming_result))
-                })
-                .await
-                .map_err(|err| {
-                    ServerError::Internal(format!("create_pipeline validation task failed: {err}"))
-                })??;
-
-            // Phase 3: Re-verify bindings, freshness, name uniqueness, and commit atomically.
-            let mut precomputed_slot = Some((precomputed_scripts, precomputed_naming_result));
-            let outcome = self
-                .audited_write_many(max_audit_events, |guard| {
-                    let policy = guard.validate_pipeline_write_bindings(
+        let pipeline = self
+            .run_pipeline_mutation_with_precompute(
+                "create_pipeline validation task failed",
+                // Phase 1: Snapshot minimal sink and policy-version validation inputs under a
+                // short read lock.
+                |guard| {
+                    guard.validate_pipeline_write_bindings(
                         connection_id,
                         sink_id,
                         policy_id,
                         policy_version,
                         target_mode,
                     )?;
-                    let policy_env = policy.environment;
-                    let sink =
-                        guard
-                            .sinks
-                            .get(&sink_id)
-                            .ok_or_else(|| ServerError::NotFound {
-                                resource: "sink",
-                                id: sink_id.to_string(),
-                            })?;
-                    let pv = guard
-                        .policy_versions
-                        .get(&(policy_id, policy_version))
-                        .ok_or_else(|| ServerError::NotFound {
-                            resource: "policy_version",
-                            id: format!("{policy_id}:v{policy_version}"),
-                        })?;
-
-                    let is_fresh = PipelineSinkValidationSnapshot::from_sink(sink)
-                        == sink_snapshot
-                        && pv_snapshot.matches_policy_version(pv);
-
-                    let (post_job_scripts, naming_result) = if is_fresh {
-                        precomputed_slot.take().ok_or_else(|| {
-                            ServerError::Internal(
-                                "missing precomputed create_pipeline validation".to_owned(),
-                            )
-                        })?
-                    } else if attempt < MAX_PIPELINE_MUTATION_PRECOMPUTE_RETRIES {
-                        return Ok((CreatePipelineCommitOutcome::Retry, Vec::new()));
-                    } else {
-                        let scripts = validate_and_normalize_post_job_scripts(
-                            &post_job_scripts_input,
-                            sink,
-                        )?;
-                        let naming = validate_and_normalize_pipeline_naming(
-                            sink,
-                            pv,
-                            req_destination_namespace_mode,
-                            req_destination_namespace_format.clone(),
-                            req_destination_table_prefix.clone(),
-                        );
-                        (scripts, naming)
-                    };
-
-                    if guard.pipelines.values().any(|p| p.name == pipeline_name) {
-                        return Err(ServerError::Conflict(format!(
-                            "pipeline `{pipeline_name}` already exists"
-                        )));
-                    }
-
-                    let drift_policy = req_drift_policy.unwrap_or_else(|| {
-                        if policy_env == PolicyEnvironment::LowerEnv {
-                            DriftPolicy::BlockBreaking
-                        } else {
-                            DriftPolicy::Warn
-                        }
-                    });
-                    let pre_run_freshness_check_enabled = req_pre_run_freshness_check_enabled
-                        .unwrap_or_else(|| {
-                            default_pre_run_freshness_enabled_for_drift(drift_policy)
-                        });
-                    let pre_run_freshness_limit_secs = req_pre_run_freshness_limit_secs
-                        .unwrap_or(DEFAULT_PRE_RUN_FRESHNESS_LIMIT_SECS);
-                    validate_pre_run_freshness_limit_secs(pre_run_freshness_limit_secs)?;
-
-                    let naming = naming_result?;
-                    let (assigned_tag_ids, resolved_tags) =
-                        validate_and_resolve_pipeline_tags(guard, &req_tag_ids)?;
-
-                    let mut pipeline = Pipeline {
-                        id: Uuid::new_v4(),
-                        name: pipeline_name.clone(),
-                        connection_id,
+                    let (sink, pv) = guard.lookup_pipeline_sink_and_policy_version(
                         sink_id,
                         policy_id,
                         policy_version,
-                        target_mode,
-                        drift_policy,
-                        pre_run_freshness_check_enabled,
-                        pre_run_freshness_limit_secs,
-                        pending_freshness_discovery_job_id: None,
-                        pending_freshness_scheduled_for: None,
-                        pending_freshness_snapshot_at: None,
-                        schedule_cron: None,
-                        schedule_timezone: None,
-                        schedule_enabled: false,
-                        next_run_at: None,
-                        last_scheduled_at: None,
-                        schedules: schedules.clone(),
-                        consecutive_failures: 0,
-                        first_failure_at: None,
-                        failure_warning_sent_at: None,
-                        auto_disabled_at: None,
-                        auto_disable_reason: None,
-                        failure_warning_count: Some(DEFAULT_FAILURE_WARNING_COUNT),
-                        failure_warning_window_hours: DEFAULT_FAILURE_WARNING_WINDOW_HOURS,
-                        failure_auto_disable_count: Some(DEFAULT_FAILURE_AUTO_DISABLE_COUNT),
-                        failure_auto_disable_window_hours:
-                            DEFAULT_FAILURE_AUTO_DISABLE_WINDOW_HOURS,
-                        retry_max_attempts: retry_policy.max_attempts,
-                        retry_initial_delay_secs: retry_policy.initial_delay_secs,
-                        retry_max_delay_secs: retry_policy.max_delay_secs,
-                        retry_backoff_multiplier: retry_policy.backoff_multiplier,
-                        max_concurrent_partitions: execution_limits.max_concurrent_partitions,
-                        run_timeout_secs: execution_limits.run_timeout_secs,
-                        partition_timeout_secs: execution_limits.partition_timeout_secs,
-                        destination_namespace_mode: naming.namespace_mode,
-                        destination_namespace_format: naming.namespace_format,
-                        destination_table_prefix: naming.table_prefix,
-                        post_job_scripts,
-                        tags: resolved_tags,
-                        created_by: actor.id(),
-                        created_at: now,
-                    };
-                    sync_pipeline_schedule_projections(&mut pipeline);
-                    guard.index_pipeline(&pipeline);
-                    if !assigned_tag_ids.is_empty() {
-                        guard
-                            .pipeline_tag_assignments
-                            .insert(pipeline.id, assigned_tag_ids);
-                    }
-                    guard.pipelines.insert(pipeline.id, pipeline.clone());
-                    let audit_event = AuditEvent {
-                        actor_id: Some(actor.id()),
-                        actor_role: actor.primary_role_label(),
-                        action: "pipeline.create".to_owned(),
-                        resource_kind: "pipeline".to_owned(),
-                        resource_id: pipeline.id.to_string(),
-                        metadata: json!({
-                            "name": pipeline.name,
-                            "policy_id": pipeline.policy_id,
-                            "policy_version": pipeline.policy_version,
-                            "drift_policy": pipeline.drift_policy.as_str(),
-                            "schedule_cron": pipeline.schedule_cron,
-                            "schedule_timezone": pipeline.schedule_timezone,
-                            "schedule_enabled": pipeline.schedule_enabled,
-                            "next_run_at": pipeline.next_run_at,
-                            "retry_max_attempts": pipeline.retry_max_attempts,
-                            "retry_initial_delay_secs": pipeline.retry_initial_delay_secs,
-                            "retry_max_delay_secs": pipeline.retry_max_delay_secs,
-                            "retry_backoff_multiplier": pipeline.retry_backoff_multiplier,
-                            "max_concurrent_partitions": pipeline.max_concurrent_partitions,
-                            "run_timeout_secs": pipeline.run_timeout_secs,
-                            "partition_timeout_secs": pipeline.partition_timeout_secs,
-                            "destination_namespace_mode": pipeline.destination_namespace_mode.as_str(),
-                            "destination_namespace_format": pipeline.destination_namespace_format,
-                            "destination_table_prefix": pipeline.destination_table_prefix,
-                            "post_job_script_count": pipeline.post_job_scripts.len(),
-                        }),
-                        ..Default::default()
-                    };
-                    let script_events = diff_post_job_script_audit_events(
-                        actor,
-                        pipeline.id,
-                        &[],
-                        &pipeline.post_job_scripts,
-                    );
-                    let mut audit_events = Vec::with_capacity(1 + script_events.len());
-                    audit_events.push(audit_event);
-                    audit_events.extend(script_events);
+                    )?;
                     Ok((
-                        CreatePipelineCommitOutcome::Committed(Box::new(pipeline)),
-                        audit_events,
+                        PipelineSinkValidationSnapshot::from_sink(sink),
+                        PipelinePolicyVersionTablesSnapshot::from_policy_version(pv),
                     ))
-                })
-                .await?;
+                },
+                // Phase 2: Run CPU-bound post-job SQL validation and destination naming
+                // resolution off-lock in `spawn_blocking`.
+                |(sink_snapshot, pv_snapshot)| {
+                    let sink_for_blocking = sink_snapshot.clone();
+                    let tables_for_blocking = pv_snapshot.tables.clone();
+                    let scripts_for_blocking = Arc::clone(post_job_scripts_ref);
+                    let format_for_blocking = req_destination_namespace_format.clone();
+                    let prefix_for_blocking = req_destination_table_prefix.clone();
+                    move || {
+                        let scripts = validate_and_normalize_post_job_scripts_for_sink(
+                            &scripts_for_blocking,
+                            &sink_for_blocking,
+                        )?;
+                        let naming_result = validate_and_normalize_pipeline_naming_from_snapshot(
+                            &sink_for_blocking,
+                            &tables_for_blocking,
+                            req_destination_namespace_mode,
+                            format_for_blocking,
+                            prefix_for_blocking,
+                        );
+                        Ok((scripts, naming_result))
+                    }
+                },
+                // Phase 3: Re-verify bindings, freshness, name uniqueness, and commit atomically.
+                |attempt, (sink_snapshot, pv_snapshot), precomputed| async move {
+                    let mut precomputed_slot = Some(precomputed);
+                    self.audited_write_many(max_audit_events, |guard| {
+                        let policy = guard.validate_pipeline_write_bindings(
+                            connection_id,
+                            sink_id,
+                            policy_id,
+                            policy_version,
+                            target_mode,
+                        )?;
+                        let policy_env = policy.environment;
+                        let (sink, pv) = guard.lookup_pipeline_sink_and_policy_version(
+                            sink_id,
+                            policy_id,
+                            policy_version,
+                        )?;
 
-            match outcome {
-                CreatePipelineCommitOutcome::Committed(pipeline) => break *pipeline,
-                CreatePipelineCommitOutcome::Retry => {
-                    attempt += 1;
-                }
-            }
-        };
+                        let is_fresh = PipelineSinkValidationSnapshot::from_sink(sink)
+                            == sink_snapshot
+                            && pv_snapshot.matches_policy_version(pv);
+
+                        let (post_job_scripts, naming_result) = if is_fresh {
+                            precomputed_slot.take().ok_or_else(|| {
+                                ServerError::Internal(
+                                    "missing precomputed create_pipeline validation".to_owned(),
+                                )
+                            })?
+                        } else if attempt < MAX_PIPELINE_MUTATION_PRECOMPUTE_RETRIES {
+                            return Ok((PipelineCommitOutcome::Retry, Vec::new()));
+                        } else {
+                            let scripts = validate_and_normalize_post_job_scripts(
+                                post_job_scripts_ref,
+                                sink,
+                            )?;
+                            let naming = validate_and_normalize_pipeline_naming(
+                                sink,
+                                pv,
+                                req_destination_namespace_mode,
+                                req_destination_namespace_format.clone(),
+                                req_destination_table_prefix.clone(),
+                            );
+                            (scripts, naming)
+                        };
+
+                        if guard.pipelines.values().any(|p| p.name == *pipeline_name) {
+                            return Err(ServerError::Conflict(format!(
+                                "pipeline `{pipeline_name}` already exists"
+                            )));
+                        }
+
+                        let drift_policy = req_drift_policy.unwrap_or_else(|| {
+                            if policy_env == PolicyEnvironment::LowerEnv {
+                                DriftPolicy::BlockBreaking
+                            } else {
+                                DriftPolicy::Warn
+                            }
+                        });
+                        let pre_run_freshness_check_enabled = req_pre_run_freshness_check_enabled
+                            .unwrap_or_else(|| {
+                                default_pre_run_freshness_enabled_for_drift(drift_policy)
+                            });
+                        let pre_run_freshness_limit_secs = req_pre_run_freshness_limit_secs
+                            .unwrap_or(DEFAULT_PRE_RUN_FRESHNESS_LIMIT_SECS);
+                        validate_pre_run_freshness_limit_secs(pre_run_freshness_limit_secs)?;
+
+                        let naming = naming_result?;
+                        let (assigned_tag_ids, resolved_tags) =
+                            validate_and_resolve_pipeline_tags(guard, req_tag_ids)?;
+
+                        let mut pipeline = Pipeline {
+                            id: Uuid::new_v4(),
+                            name: pipeline_name.clone(),
+                            connection_id,
+                            sink_id,
+                            policy_id,
+                            policy_version,
+                            target_mode,
+                            drift_policy,
+                            pre_run_freshness_check_enabled,
+                            pre_run_freshness_limit_secs,
+                            pending_freshness_discovery_job_id: None,
+                            pending_freshness_scheduled_for: None,
+                            pending_freshness_snapshot_at: None,
+                            schedule_cron: None,
+                            schedule_timezone: None,
+                            schedule_enabled: false,
+                            next_run_at: None,
+                            last_scheduled_at: None,
+                            schedules: schedules_ref.clone(),
+                            consecutive_failures: 0,
+                            first_failure_at: None,
+                            failure_warning_sent_at: None,
+                            auto_disabled_at: None,
+                            auto_disable_reason: None,
+                            failure_warning_count: Some(DEFAULT_FAILURE_WARNING_COUNT),
+                            failure_warning_window_hours: DEFAULT_FAILURE_WARNING_WINDOW_HOURS,
+                            failure_auto_disable_count: Some(DEFAULT_FAILURE_AUTO_DISABLE_COUNT),
+                            failure_auto_disable_window_hours:
+                                DEFAULT_FAILURE_AUTO_DISABLE_WINDOW_HOURS,
+                            retry_max_attempts: retry_policy.max_attempts,
+                            retry_initial_delay_secs: retry_policy.initial_delay_secs,
+                            retry_max_delay_secs: retry_policy.max_delay_secs,
+                            retry_backoff_multiplier: retry_policy.backoff_multiplier,
+                            max_concurrent_partitions: execution_limits.max_concurrent_partitions,
+                            run_timeout_secs: execution_limits.run_timeout_secs,
+                            partition_timeout_secs: execution_limits.partition_timeout_secs,
+                            destination_namespace_mode: naming.namespace_mode,
+                            destination_namespace_format: naming.namespace_format,
+                            destination_table_prefix: naming.table_prefix,
+                            post_job_scripts,
+                            tags: resolved_tags,
+                            created_by: actor.id(),
+                            created_at: now,
+                        };
+                        sync_pipeline_schedule_projections(&mut pipeline);
+                        guard.index_pipeline(&pipeline);
+                        if !assigned_tag_ids.is_empty() {
+                            guard
+                                .pipeline_tag_assignments
+                                .insert(pipeline.id, assigned_tag_ids);
+                        }
+                        guard.pipelines.insert(pipeline.id, pipeline.clone());
+                        let audit_event = AuditEvent {
+                            actor_id: Some(actor.id()),
+                            actor_role: actor.primary_role_label(),
+                            action: "pipeline.create".to_owned(),
+                            resource_kind: "pipeline".to_owned(),
+                            resource_id: pipeline.id.to_string(),
+                            metadata: json!({
+                                "name": pipeline.name,
+                                "policy_id": pipeline.policy_id,
+                                "policy_version": pipeline.policy_version,
+                                "drift_policy": pipeline.drift_policy.as_str(),
+                                "schedule_cron": pipeline.schedule_cron,
+                                "schedule_timezone": pipeline.schedule_timezone,
+                                "schedule_enabled": pipeline.schedule_enabled,
+                                "next_run_at": pipeline.next_run_at,
+                                "retry_max_attempts": pipeline.retry_max_attempts,
+                                "retry_initial_delay_secs": pipeline.retry_initial_delay_secs,
+                                "retry_max_delay_secs": pipeline.retry_max_delay_secs,
+                                "retry_backoff_multiplier": pipeline.retry_backoff_multiplier,
+                                "max_concurrent_partitions": pipeline.max_concurrent_partitions,
+                                "run_timeout_secs": pipeline.run_timeout_secs,
+                                "partition_timeout_secs": pipeline.partition_timeout_secs,
+                                "destination_namespace_mode": pipeline.destination_namespace_mode.as_str(),
+                                "destination_namespace_format": pipeline.destination_namespace_format,
+                                "destination_table_prefix": pipeline.destination_table_prefix,
+                                "post_job_script_count": pipeline.post_job_scripts.len(),
+                            }),
+                            ..Default::default()
+                        };
+                        let script_events = diff_post_job_script_audit_events(
+                            actor,
+                            pipeline.id,
+                            &[],
+                            &pipeline.post_job_scripts,
+                        );
+                        let mut audit_events = Vec::with_capacity(1 + script_events.len());
+                        audit_events.push(audit_event);
+                        audit_events.extend(script_events);
+                        Ok((
+                            PipelineCommitOutcome::Committed(Box::new(pipeline)),
+                            audit_events,
+                        ))
+                    })
+                    .await
+                },
+            )
+            .await?;
 
         Ok(pipeline)
     }
@@ -20860,17 +21272,28 @@ impl MetadataStore for InMemoryStore {
             source_scalar: PipelineScalarScheduleSnapshot,
         }
 
-        enum ClonePipelineCommitOutcome {
-            Committed(Box<Pipeline>),
-            Retry,
-        }
+        let trimmed_name_ref = &trimmed_name;
+        let incoming_schedules_ref = &incoming_schedules;
+        let parsed_incoming_cron_ref = &parsed_incoming_cron;
+        let parsed_incoming_tz_ref = &parsed_incoming_tz;
+        let req_connection_id = req.connection_id;
+        let req_sink_id = req.sink_id;
+        let req_policy_id = req.policy_id;
+        let req_policy_version = req.policy_version;
+        let req_target_mode = req.target_mode;
+        let req_drift_policy = req.drift_policy;
+        let req_pre_run_freshness_check_enabled = req.pre_run_freshness_check_enabled;
+        let req_pre_run_freshness_limit_secs = req.pre_run_freshness_limit_secs;
+        let req_destination_namespace_mode = req.destination_namespace_mode;
+        let req_destination_namespace_format = &req.destination_namespace_format;
+        let req_destination_table_prefix = &req.destination_table_prefix;
+        let req_tag_ids = &req.tag_ids;
 
-        let mut attempt = 0usize;
-        loop {
+        self.run_pipeline_mutation_with_precompute(
+            "clone_pipeline validation task failed",
             // Phase 1: Snapshot source pipeline validation inputs, target sink, and policy
             // version under a short read lock.
-            let snapshot = {
-                let guard = self.read()?;
+            |guard| {
                 let source =
                     guard
                         .pipelines
@@ -20879,13 +21302,12 @@ impl MetadataStore for InMemoryStore {
                             resource: "pipeline",
                             id: source_pipeline_id.to_string(),
                         })?;
-                let connection_id = req.connection_id.unwrap_or(source.connection_id);
-                let sink_id = req.sink_id.unwrap_or(source.sink_id);
-                let policy_id = req.policy_id.unwrap_or(source.policy_id);
-                let policy_version = req.policy_version.unwrap_or(source.policy_version);
-                let target_mode = req.target_mode.unwrap_or(source.target_mode);
-                let pre_run_freshness_limit_secs = req
-                    .pre_run_freshness_limit_secs
+                let connection_id = req_connection_id.unwrap_or(source.connection_id);
+                let sink_id = req_sink_id.unwrap_or(source.sink_id);
+                let policy_id = req_policy_id.unwrap_or(source.policy_id);
+                let policy_version = req_policy_version.unwrap_or(source.policy_version);
+                let target_mode = req_target_mode.unwrap_or(source.target_mode);
+                let pre_run_freshness_limit_secs = req_pre_run_freshness_limit_secs
                     .unwrap_or(source.pre_run_freshness_limit_secs);
                 validate_pre_run_freshness_limit_secs(pre_run_freshness_limit_secs)?;
                 guard.validate_pipeline_write_bindings(
@@ -20895,32 +21317,22 @@ impl MetadataStore for InMemoryStore {
                     policy_version,
                     target_mode,
                 )?;
-                let sink = guard
-                    .sinks
-                    .get(&sink_id)
-                    .ok_or_else(|| ServerError::NotFound {
-                        resource: "sink",
-                        id: sink_id.to_string(),
-                    })?;
-                let pv = guard
-                    .policy_versions
-                    .get(&(policy_id, policy_version))
-                    .ok_or_else(|| ServerError::NotFound {
-                        resource: "policy_version",
-                        id: format!("{policy_id}:v{policy_version}"),
-                    })?;
-                let next_mode = req
-                    .destination_namespace_mode
-                    .unwrap_or(source.destination_namespace_mode);
-                let next_format = match req.destination_namespace_format {
-                    Some(ref override_val) => override_val.clone(),
+                let (sink, pv) = guard.lookup_pipeline_sink_and_policy_version(
+                    sink_id,
+                    policy_id,
+                    policy_version,
+                )?;
+                let next_mode =
+                    req_destination_namespace_mode.unwrap_or(source.destination_namespace_mode);
+                let next_format = match req_destination_namespace_format {
+                    Some(override_val) => override_val.clone(),
                     None => source.destination_namespace_format.clone(),
                 };
-                let next_prefix = match req.destination_table_prefix {
-                    Some(ref override_val) => override_val.clone(),
+                let next_prefix = match req_destination_table_prefix {
+                    Some(override_val) => override_val.clone(),
                     None => source.destination_table_prefix.clone(),
                 };
-                ClonePipelineSnapshot {
+                Ok(ClonePipelineSnapshot {
                     sink_id,
                     policy_id,
                     policy_version,
@@ -20936,38 +21348,23 @@ impl MetadataStore for InMemoryStore {
                     next_prefix,
                     source_schedules: source.schedules.clone(),
                     source_scalar: PipelineScalarScheduleSnapshot::from_pipeline(source),
-                }
-            };
-
-            let sink_for_blocking = snapshot.sink.clone();
-            let tables_for_blocking = snapshot.pv.tables.clone();
-            let scripts_for_blocking = snapshot.source_scripts.clone();
-            let next_mode_for_blocking = snapshot.next_mode;
-            let next_format_for_blocking = snapshot.next_format.clone();
-            let next_prefix_for_blocking = snapshot.next_prefix.clone();
-            let source_schedules_for_blocking = snapshot.source_schedules.clone();
-            let source_scalar_for_blocking = snapshot.source_scalar.clone();
-            let incoming_schedules_for_blocking = incoming_schedules.clone();
-            let parsed_cron_for_blocking = parsed_incoming_cron.clone();
-            let parsed_tz_for_blocking = parsed_incoming_tz.clone();
-
-            #[cfg(test)]
-            let precompute_gate = self
-                .pipeline_validation_blocking_gate
-                .lock()
-                .ok()
-                .and_then(|slot| slot.clone());
-
+                })
+            },
             // Phase 2: Validate ClickHouse post-job SQL, destination naming, and schedule
             // resolution off-lock in `spawn_blocking`.
-            let (precomputed_naming_result, precomputed_schedules_result) =
-                tokio::task::spawn_blocking(move || -> Result<_> {
-                    #[cfg(test)]
-                    if let Some((entered, release)) = precompute_gate {
-                        entered.wait();
-                        release.wait();
-                    }
-
+            |snapshot| {
+                let sink_for_blocking = snapshot.sink.clone();
+                let tables_for_blocking = snapshot.pv.tables.clone();
+                let scripts_for_blocking = snapshot.source_scripts.clone();
+                let next_mode_for_blocking = snapshot.next_mode;
+                let next_format_for_blocking = snapshot.next_format.clone();
+                let next_prefix_for_blocking = snapshot.next_prefix.clone();
+                let source_schedules_for_blocking = snapshot.source_schedules.clone();
+                let source_scalar_for_blocking = snapshot.source_scalar.clone();
+                let incoming_schedules_for_blocking = incoming_schedules_ref.clone();
+                let parsed_cron_for_blocking = parsed_incoming_cron_ref.clone();
+                let parsed_tz_for_blocking = parsed_incoming_tz_ref.clone();
+                move || {
                     for (script_name, script_sql) in &scripts_for_blocking {
                         validate_clickhouse_post_job_script_sql_for_sink(
                             script_name,
@@ -20983,114 +21380,24 @@ impl MetadataStore for InMemoryStore {
                         next_format_for_blocking,
                         next_prefix_for_blocking,
                     );
-
-                    let schedules_result: Result<Vec<PipelineScheduleEntry>> =
-                        if let Some(ref inputs) = incoming_schedules_for_blocking {
-                            if inputs.is_empty() && clone_enabled {
-                                Err(ServerError::BadRequest(
-                                    "cannot enable schedule without a cron expression".to_owned(),
-                                ))
-                            } else {
-                                let any_input_enabled = inputs.iter().any(|input| input.enabled);
-                                let normalized_inputs: Vec<PipelineScheduleEntryInput> = inputs
-                                    .iter()
-                                    .map(|input| PipelineScheduleEntryInput {
-                                        id: None,
-                                        label: input.label.clone(),
-                                        cron: input.cron.clone(),
-                                        timezone: input.timezone.clone(),
-                                        enabled: if clone_enabled {
-                                            if any_input_enabled {
-                                                input.enabled
-                                            } else {
-                                                true
-                                            }
-                                        } else {
-                                            false
-                                        },
-                                    })
-                                    .collect();
-                                validate_and_resolve_schedule_entries(&normalized_inputs, &[], now)
-                            }
-                        } else if parsed_cron_for_blocking.is_none()
-                            && parsed_tz_for_blocking.is_none()
-                            && !source_schedules_for_blocking.is_empty()
-                        {
-                            let mut entries =
-                                Vec::with_capacity(source_schedules_for_blocking.len());
-                            let mut err_slot = None;
-                            for entry in &source_schedules_for_blocking {
-                                let next_run_at = if clone_enabled {
-                                    match compute_next_run_in_tz(
-                                        &entry.cron,
-                                        entry.timezone.as_deref(),
-                                        now,
-                                    ) {
-                                        Ok(ts) => Some(ts),
-                                        Err(err) => {
-                                            err_slot =
-                                                Some(ServerError::BadRequest(err.to_string()));
-                                            break;
-                                        }
-                                    }
-                                } else {
-                                    None
-                                };
-                                entries.push(PipelineScheduleEntry {
-                                    id: Uuid::new_v4(),
-                                    label: entry.label.clone(),
-                                    cron: entry.cron.clone(),
-                                    timezone: entry.timezone.clone(),
-                                    enabled: clone_enabled,
-                                    next_run_at,
-                                    last_scheduled_at: None,
-                                });
-                            }
-                            if let Some(err) = err_slot {
-                                Err(err)
-                            } else {
-                                Ok(entries)
-                            }
-                        } else {
-                            resolve_pipeline_schedule_from_snapshot(
-                                Some(&source_scalar_for_blocking),
-                                parsed_cron_for_blocking,
-                                parsed_tz_for_blocking,
-                                ScheduleEnablePolicy::Force(clone_enabled),
-                                true,
-                                now,
-                            )
-                            .map(|resolved_schedule| {
-                                resolved_schedule
-                                    .cron
-                                    .map(|cron| {
-                                        vec![PipelineScheduleEntry {
-                                            id: Uuid::new_v4(),
-                                            label: None,
-                                            cron,
-                                            timezone: resolved_schedule.timezone,
-                                            enabled: resolved_schedule.enabled,
-                                            next_run_at: resolved_schedule.next_run_at,
-                                            last_scheduled_at: None,
-                                        }]
-                                    })
-                                    .unwrap_or_default()
-                            })
-                        };
+                    let schedules_result = resolve_cloned_pipeline_schedules(
+                        incoming_schedules_for_blocking.as_deref(),
+                        &source_schedules_for_blocking,
+                        &source_scalar_for_blocking,
+                        parsed_cron_for_blocking,
+                        parsed_tz_for_blocking,
+                        clone_enabled,
+                        now,
+                    );
 
                     Ok((naming_result, schedules_result))
-                })
-                .await
-                .map_err(|err| {
-                    ServerError::Internal(format!("clone_pipeline validation task failed: {err}"))
-                })??;
-
+                }
+            },
             // Phase 3: Re-verify source pipeline, bindings, freshness, name uniqueness, and
             // commit atomically.
-            let mut precomputed_slot =
-                Some((precomputed_naming_result, precomputed_schedules_result));
-            let outcome = self
-                .audited_write_optional(|guard| {
+            |attempt, snapshot, precomputed| async move {
+                let mut precomputed_slot = Some(precomputed);
+                self.audited_write_optional(|guard| {
                     let source = guard
                         .pipelines
                         .get(&source_pipeline_id)
@@ -21100,17 +21407,15 @@ impl MetadataStore for InMemoryStore {
                             id: source_pipeline_id.to_string(),
                         })?;
 
-                    let connection_id = req.connection_id.unwrap_or(source.connection_id);
-                    let sink_id = req.sink_id.unwrap_or(source.sink_id);
-                    let policy_id = req.policy_id.unwrap_or(source.policy_id);
-                    let policy_version = req.policy_version.unwrap_or(source.policy_version);
-                    let target_mode = req.target_mode.unwrap_or(source.target_mode);
-                    let drift_policy = req.drift_policy.unwrap_or(source.drift_policy);
-                    let pre_run_freshness_check_enabled = req
-                        .pre_run_freshness_check_enabled
+                    let connection_id = req_connection_id.unwrap_or(source.connection_id);
+                    let sink_id = req_sink_id.unwrap_or(source.sink_id);
+                    let policy_id = req_policy_id.unwrap_or(source.policy_id);
+                    let policy_version = req_policy_version.unwrap_or(source.policy_version);
+                    let target_mode = req_target_mode.unwrap_or(source.target_mode);
+                    let drift_policy = req_drift_policy.unwrap_or(source.drift_policy);
+                    let pre_run_freshness_check_enabled = req_pre_run_freshness_check_enabled
                         .unwrap_or(source.pre_run_freshness_check_enabled);
-                    let pre_run_freshness_limit_secs = req
-                        .pre_run_freshness_limit_secs
+                    let pre_run_freshness_limit_secs = req_pre_run_freshness_limit_secs
                         .unwrap_or(source.pre_run_freshness_limit_secs);
                     validate_pre_run_freshness_limit_secs(pre_run_freshness_limit_secs)?;
 
@@ -21121,30 +21426,19 @@ impl MetadataStore for InMemoryStore {
                         policy_version,
                         target_mode,
                     )?;
-                    let sink =
-                        guard
-                            .sinks
-                            .get(&sink_id)
-                            .ok_or_else(|| ServerError::NotFound {
-                                resource: "sink",
-                                id: sink_id.to_string(),
-                            })?;
-                    let pv = guard
-                        .policy_versions
-                        .get(&(policy_id, policy_version))
-                        .ok_or_else(|| ServerError::NotFound {
-                            resource: "policy_version",
-                            id: format!("{policy_id}:v{policy_version}"),
-                        })?;
-                    let next_mode = req
-                        .destination_namespace_mode
-                        .unwrap_or(source.destination_namespace_mode);
-                    let next_format = match req.destination_namespace_format {
-                        Some(ref override_val) => override_val.clone(),
+                    let (sink, pv) = guard.lookup_pipeline_sink_and_policy_version(
+                        sink_id,
+                        policy_id,
+                        policy_version,
+                    )?;
+                    let next_mode =
+                        req_destination_namespace_mode.unwrap_or(source.destination_namespace_mode);
+                    let next_format = match req_destination_namespace_format {
+                        Some(override_val) => override_val.clone(),
                         None => source.destination_namespace_format.clone(),
                     };
-                    let next_prefix = match req.destination_table_prefix {
-                        Some(ref override_val) => override_val.clone(),
+                    let next_prefix = match req_destination_table_prefix {
+                        Some(override_val) => override_val.clone(),
                         None => source.destination_table_prefix.clone(),
                     };
 
@@ -21167,9 +21461,13 @@ impl MetadataStore for InMemoryStore {
                             == snapshot.source_scalar;
 
                     let (naming, cloned_schedules) = if is_fresh {
-                        if guard.pipelines.values().any(|p| p.name == trimmed_name) {
+                        if guard
+                            .pipelines
+                            .values()
+                            .any(|p| p.name == *trimmed_name_ref)
+                        {
                             return Err(ServerError::Conflict(format!(
-                                "pipeline `{trimmed_name}` already exists"
+                                "pipeline `{trimmed_name_ref}` already exists"
                             )));
                         }
                         let (naming_res, schedules_res) =
@@ -21180,7 +21478,7 @@ impl MetadataStore for InMemoryStore {
                             })?;
                         (naming_res?, schedules_res?)
                     } else if attempt < MAX_PIPELINE_MUTATION_PRECOMPUTE_RETRIES {
-                        return Ok((ClonePipelineCommitOutcome::Retry, None));
+                        return Ok((PipelineCommitOutcome::Retry, None));
                     } else {
                         for script in &source.post_job_scripts {
                             validate_clickhouse_post_job_script_sql(
@@ -21189,9 +21487,13 @@ impl MetadataStore for InMemoryStore {
                                 sink,
                             )?;
                         }
-                        if guard.pipelines.values().any(|p| p.name == trimmed_name) {
+                        if guard
+                            .pipelines
+                            .values()
+                            .any(|p| p.name == *trimmed_name_ref)
+                        {
                             return Err(ServerError::Conflict(format!(
-                                "pipeline `{trimmed_name}` already exists"
+                                "pipeline `{trimmed_name_ref}` already exists"
                             )));
                         }
                         let naming = validate_and_normalize_pipeline_naming(
@@ -21201,92 +21503,21 @@ impl MetadataStore for InMemoryStore {
                             next_format,
                             next_prefix,
                         )?;
-                        let cloned_schedules = if let Some(ref inputs) = incoming_schedules {
-                            if inputs.is_empty() && clone_enabled {
-                                return Err(ServerError::BadRequest(
-                                    "cannot enable schedule without a cron expression".to_owned(),
-                                ));
-                            }
-                            let any_input_enabled = inputs.iter().any(|input| input.enabled);
-                            let normalized_inputs: Vec<PipelineScheduleEntryInput> = inputs
-                                .iter()
-                                .map(|input| PipelineScheduleEntryInput {
-                                    id: None,
-                                    label: input.label.clone(),
-                                    cron: input.cron.clone(),
-                                    timezone: input.timezone.clone(),
-                                    enabled: if clone_enabled {
-                                        if any_input_enabled {
-                                            input.enabled
-                                        } else {
-                                            true
-                                        }
-                                    } else {
-                                        false
-                                    },
-                                })
-                                .collect();
-                            validate_and_resolve_schedule_entries(&normalized_inputs, &[], now)?
-                        } else if parsed_incoming_cron.is_none()
-                            && parsed_incoming_tz.is_none()
-                            && !source.schedules.is_empty()
-                        {
-                            let mut entries = Vec::with_capacity(source.schedules.len());
-                            for entry in &source.schedules {
-                                let next_run_at = if clone_enabled {
-                                    Some(
-                                        compute_next_run_in_tz(
-                                            &entry.cron,
-                                            entry.timezone.as_deref(),
-                                            now,
-                                        )
-                                        .map_err(|err| {
-                                            ServerError::BadRequest(err.to_string())
-                                        })?,
-                                    )
-                                } else {
-                                    None
-                                };
-                                entries.push(PipelineScheduleEntry {
-                                    id: Uuid::new_v4(),
-                                    label: entry.label.clone(),
-                                    cron: entry.cron.clone(),
-                                    timezone: entry.timezone.clone(),
-                                    enabled: clone_enabled,
-                                    next_run_at,
-                                    last_scheduled_at: None,
-                                });
-                            }
-                            entries
-                        } else {
-                            let resolved_schedule = resolve_pipeline_schedule(
-                                Some(&source),
-                                parsed_incoming_cron.clone(),
-                                parsed_incoming_tz.clone(),
-                                ScheduleEnablePolicy::Force(clone_enabled),
-                                true,
-                                now,
-                            )?;
-                            resolved_schedule
-                                .cron
-                                .map(|cron| {
-                                    vec![PipelineScheduleEntry {
-                                        id: Uuid::new_v4(),
-                                        label: None,
-                                        cron,
-                                        timezone: resolved_schedule.timezone,
-                                        enabled: resolved_schedule.enabled,
-                                        next_run_at: resolved_schedule.next_run_at,
-                                        last_scheduled_at: None,
-                                    }]
-                                })
-                                .unwrap_or_default()
-                        };
+                        let source_scalar = PipelineScalarScheduleSnapshot::from_pipeline(&source);
+                        let cloned_schedules = resolve_cloned_pipeline_schedules(
+                            incoming_schedules_ref.as_deref(),
+                            &source.schedules,
+                            &source_scalar,
+                            parsed_incoming_cron_ref.clone(),
+                            parsed_incoming_tz_ref.clone(),
+                            clone_enabled,
+                            now,
+                        )?;
                         (naming, cloned_schedules)
                     };
 
-                    let next_tag_ids: Vec<Uuid> = match req.tag_ids {
-                        Some(ref ids) => ids.clone(),
+                    let next_tag_ids: Vec<Uuid> = match req_tag_ids {
+                        Some(ids) => ids.clone(),
                         None => source.tags.iter().map(|t| t.id).collect(),
                     };
                     let (assigned_tag_ids, resolved_tags) =
@@ -21294,7 +21525,7 @@ impl MetadataStore for InMemoryStore {
 
                     let mut pipeline = Pipeline {
                         id: Uuid::new_v4(),
-                        name: trimmed_name.clone(),
+                        name: trimmed_name_ref.clone(),
                         connection_id,
                         sink_id,
                         policy_id,
@@ -21368,19 +21599,14 @@ impl MetadataStore for InMemoryStore {
                         ..Default::default()
                     };
                     Ok((
-                        ClonePipelineCommitOutcome::Committed(Box::new(pipeline)),
+                        PipelineCommitOutcome::Committed(Box::new(pipeline)),
                         Some(audit_event),
                     ))
                 })
-                .await?;
-
-            match outcome {
-                ClonePipelineCommitOutcome::Committed(pipeline) => return Ok(*pipeline),
-                ClonePipelineCommitOutcome::Retry => {
-                    attempt += 1;
-                }
-            }
-        }
+                .await
+            },
+        )
+        .await
     }
 
     async fn update_pipeline(
@@ -21442,20 +21668,6 @@ impl MetadataStore for InMemoryStore {
             next_pre_run_freshness_check_enabled: bool,
         }
 
-        struct PrecomputedUpdatePipeline {
-            resolved_schedule: ResolvedSchedule,
-            validated_incoming_scripts: Option<Vec<PostJobScript>>,
-            naming: DestinationNamingConfig,
-            next_schedules: Vec<PipelineScheduleEntry>,
-            cleared_to_manual: bool,
-            clear_pending_freshness: bool,
-        }
-
-        enum UpdatePipelineCommitOutcome {
-            Committed(Box<Pipeline>),
-            Retry,
-        }
-
         let max_audit_events = match incoming_post_job_scripts.as_ref() {
             Some(scripts) => {
                 1 + MAX_POST_JOB_SCRIPTS_PER_PIPELINE
@@ -21464,101 +21676,103 @@ impl MetadataStore for InMemoryStore {
             None => 1,
         };
 
-        let mut attempt = 0usize;
-        let updated = loop {
-            // Phase 1: Snapshot existing pipeline, target sink, and policy version validation
-            // inputs under a short read lock.
-            let snapshot = {
-                let guard = self.read()?;
-                let existing =
-                    guard
-                        .pipelines
-                        .get(&pipeline_id)
-                        .ok_or_else(|| ServerError::NotFound {
-                            resource: "pipeline",
-                            id: pipeline_id.to_string(),
-                        })?;
-                if let Some(active_run) = guard.find_blocking_active_run(pipeline_id) {
-                    return Err(ServerError::Conflict(format!(
-                        "pipeline `{}` cannot be updated while run `{}` is {}",
-                        existing.name,
-                        active_run.id,
-                        run_status_label(active_run.status)
-                    )));
-                }
-                if let Some(ref name) = req_name {
-                    let trimmed = name.trim();
-                    if trimmed.is_empty() {
-                        return Err(ServerError::Validation(
-                            "pipeline name must be non-empty".to_owned(),
-                        ));
-                    }
-                    if guard
-                        .pipelines
-                        .values()
-                        .any(|p| p.id != pipeline_id && p.name == trimmed)
-                    {
+        let incoming_schedules_ref = &incoming_schedules;
+        let parsed_incoming_cron_ref = &parsed_incoming_cron;
+        let parsed_incoming_tz_ref = &parsed_incoming_tz;
+        let incoming_post_job_scripts_ref = &incoming_post_job_scripts;
+        let req_name_ref = &req_name;
+        let req_destination_namespace_format_ref = &req_destination_namespace_format;
+        let req_destination_table_prefix_ref = &req_destination_table_prefix;
+        let req_tag_ids_ref = &req_tag_ids;
+
+        let updated = self
+            .run_pipeline_mutation_with_precompute(
+                "update_pipeline validation task failed",
+                // Phase 1: Snapshot existing pipeline, target sink, and policy version validation
+                // inputs under a short read lock.
+                |guard| {
+                    let existing =
+                        guard
+                            .pipelines
+                            .get(&pipeline_id)
+                            .ok_or_else(|| ServerError::NotFound {
+                                resource: "pipeline",
+                                id: pipeline_id.to_string(),
+                            })?;
+                    if let Some(active_run) = guard.find_blocking_active_run(pipeline_id) {
                         return Err(ServerError::Conflict(format!(
-                            "pipeline `{trimmed}` already exists"
+                            "pipeline `{}` cannot be updated while run `{}` is {}",
+                            existing.name,
+                            active_run.id,
+                            run_status_label(active_run.status)
                         )));
                     }
-                }
-                let next_connection_id = req_connection_id.unwrap_or(existing.connection_id);
-                let next_sink_id = req_sink_id.unwrap_or(existing.sink_id);
-                let next_policy_id = req_policy_id.unwrap_or(existing.policy_id);
-                let next_policy_version = req_policy_version.unwrap_or(existing.policy_version);
-                let next_target_mode = req_target_mode.unwrap_or(existing.target_mode);
-                let next_pre_run_freshness_check_enabled = req_pre_run_freshness_check_enabled
-                    .unwrap_or(existing.pre_run_freshness_check_enabled);
-                let next_pre_run_freshness_limit_secs = req_pre_run_freshness_limit_secs
-                    .unwrap_or(existing.pre_run_freshness_limit_secs);
-                validate_pre_run_freshness_limit_secs(next_pre_run_freshness_limit_secs)?;
-                guard.validate_pipeline_write_bindings(
-                    next_connection_id,
-                    next_sink_id,
-                    next_policy_id,
-                    next_policy_version,
-                    next_target_mode,
-                )?;
-                let _ = resolve_retry_policy(
-                    req_retry_max_attempts,
-                    req_retry_initial_delay_secs,
-                    req_retry_max_delay_secs,
-                    req_retry_backoff_multiplier,
-                    Some(existing),
-                )?;
-                let _ = resolve_execution_limits(
-                    req_max_concurrent_partitions,
-                    req_run_timeout_secs,
-                    req_partition_timeout_secs,
-                    Some(existing),
-                )?;
-                let sink = guard
-                    .sinks
-                    .get(&next_sink_id)
-                    .ok_or_else(|| ServerError::NotFound {
-                        resource: "sink",
-                        id: next_sink_id.to_string(),
-                    })?;
-                let pv = guard
-                    .policy_versions
-                    .get(&(next_policy_id, next_policy_version))
-                    .ok_or_else(|| ServerError::NotFound {
-                        resource: "policy_version",
-                        id: format!("{next_policy_id}:v{next_policy_version}"),
-                    })?;
-                let next_mode =
-                    req_destination_namespace_mode.unwrap_or(existing.destination_namespace_mode);
-                let next_format = match req_destination_namespace_format {
-                    Some(ref override_val) => override_val.clone(),
-                    None => existing.destination_namespace_format.clone(),
-                };
-                let next_prefix = match req_destination_table_prefix {
-                    Some(ref override_val) => override_val.clone(),
-                    None => existing.destination_table_prefix.clone(),
-                };
-                let existing_scripts_for_sink_change =
-                    if incoming_post_job_scripts.is_none() && next_sink_id != existing.sink_id {
+                    if let Some(name) = req_name_ref {
+                        let trimmed = name.trim();
+                        if trimmed.is_empty() {
+                            return Err(ServerError::Validation(
+                                "pipeline name must be non-empty".to_owned(),
+                            ));
+                        }
+                        if guard
+                            .pipelines
+                            .values()
+                            .any(|p| p.id != pipeline_id && p.name == trimmed)
+                        {
+                            return Err(ServerError::Conflict(format!(
+                                "pipeline `{trimmed}` already exists"
+                            )));
+                        }
+                    }
+                    let next_connection_id = req_connection_id.unwrap_or(existing.connection_id);
+                    let next_sink_id = req_sink_id.unwrap_or(existing.sink_id);
+                    let next_policy_id = req_policy_id.unwrap_or(existing.policy_id);
+                    let next_policy_version = req_policy_version.unwrap_or(existing.policy_version);
+                    let next_target_mode = req_target_mode.unwrap_or(existing.target_mode);
+                    let next_pre_run_freshness_check_enabled = req_pre_run_freshness_check_enabled
+                        .unwrap_or(existing.pre_run_freshness_check_enabled);
+                    let next_pre_run_freshness_limit_secs = req_pre_run_freshness_limit_secs
+                        .unwrap_or(existing.pre_run_freshness_limit_secs);
+                    validate_pre_run_freshness_limit_secs(next_pre_run_freshness_limit_secs)?;
+                    guard.validate_pipeline_write_bindings(
+                        next_connection_id,
+                        next_sink_id,
+                        next_policy_id,
+                        next_policy_version,
+                        next_target_mode,
+                    )?;
+                    let _ = resolve_retry_policy(
+                        req_retry_max_attempts,
+                        req_retry_initial_delay_secs,
+                        req_retry_max_delay_secs,
+                        req_retry_backoff_multiplier,
+                        Some(existing),
+                    )?;
+                    let _ = resolve_execution_limits(
+                        req_max_concurrent_partitions,
+                        req_run_timeout_secs,
+                        req_partition_timeout_secs,
+                        Some(existing),
+                    )?;
+                    let (sink, pv) = guard.lookup_pipeline_sink_and_policy_version(
+                        next_sink_id,
+                        next_policy_id,
+                        next_policy_version,
+                    )?;
+                    let next_mode = req_destination_namespace_mode
+                        .unwrap_or(existing.destination_namespace_mode);
+                    let next_format = match req_destination_namespace_format_ref {
+                        Some(override_val) => override_val.clone(),
+                        None => existing.destination_namespace_format.clone(),
+                    };
+                    let next_prefix = match req_destination_table_prefix_ref {
+                        Some(override_val) => override_val.clone(),
+                        None => existing.destination_table_prefix.clone(),
+                    };
+                    let existing_scripts_for_sink_change = if incoming_post_job_scripts_ref
+                        .is_none()
+                        && next_sink_id != existing.sink_id
+                    {
                         Some(
                             existing
                                 .post_job_scripts
@@ -21569,516 +21783,384 @@ impl MetadataStore for InMemoryStore {
                     } else {
                         None
                     };
-                UpdatePipelineSnapshot {
-                    existing_sink_id: existing.sink_id,
-                    next_sink_id,
-                    next_policy_id,
-                    next_policy_version,
-                    sink: PipelineSinkValidationSnapshot::from_sink(sink),
-                    pv: PipelinePolicyVersionTablesSnapshot::from_policy_version(pv),
-                    existing_scripts_for_sink_change,
-                    next_mode,
-                    next_format,
-                    next_prefix,
-                    existing_schedules: existing.schedules.clone(),
-                    existing_scalar: PipelineScalarScheduleSnapshot::from_pipeline(existing),
-                    existing_last_scheduled_at: existing.last_scheduled_at,
-                    next_pre_run_freshness_check_enabled,
-                }
-            };
-
-            let sink_for_blocking = snapshot.sink.clone();
-            let tables_for_blocking = snapshot.pv.tables.clone();
-            let incoming_scripts_for_blocking = incoming_post_job_scripts.as_ref().map(Arc::clone);
-            let existing_scripts_for_blocking = snapshot.existing_scripts_for_sink_change.clone();
-            let next_mode_for_blocking = snapshot.next_mode;
-            let next_format_for_blocking = snapshot.next_format.clone();
-            let next_prefix_for_blocking = snapshot.next_prefix.clone();
-            let existing_schedules_for_blocking = snapshot.existing_schedules.clone();
-            let existing_scalar_for_blocking = snapshot.existing_scalar.clone();
-            let existing_last_scheduled_at_for_blocking = snapshot.existing_last_scheduled_at;
-            let next_freshness_enabled_for_blocking = snapshot.next_pre_run_freshness_check_enabled;
-            let incoming_schedules_for_blocking = incoming_schedules.clone();
-            let parsed_cron_for_blocking = parsed_incoming_cron.clone();
-            let parsed_tz_for_blocking = parsed_incoming_tz.clone();
-
-            #[cfg(test)]
-            let precompute_gate = self
-                .pipeline_validation_blocking_gate
-                .lock()
-                .ok()
-                .and_then(|slot| slot.clone());
-
-            // Phase 2: Run SQL, destination naming, and schedule validation off-lock in
-            // `spawn_blocking`.
-            let precomputed = tokio::task::spawn_blocking(move || -> Result<_> {
-                #[cfg(test)]
-                if let Some((entered, release)) = precompute_gate {
-                    entered.wait();
-                    release.wait();
-                }
-
-                let resolved_schedule =
-                    if incoming_schedules_for_blocking.is_some() || !schedule_fields_updated {
-                        ResolvedSchedule {
-                            cron: existing_scalar_for_blocking.schedule_cron.clone(),
-                            timezone: existing_scalar_for_blocking.schedule_timezone.clone(),
-                            enabled: existing_scalar_for_blocking.schedule_enabled,
-                            next_run_at: existing_scalar_for_blocking.next_run_at,
-                        }
-                    } else {
-                        resolve_pipeline_schedule_from_snapshot(
-                            Some(&existing_scalar_for_blocking),
-                            parsed_cron_for_blocking,
-                            parsed_tz_for_blocking,
-                            ScheduleEnablePolicy::InheritOrOverride(None),
-                            false,
-                            now,
-                        )?
-                    };
-
-                let validated_incoming_scripts = match incoming_scripts_for_blocking {
-                    Some(ref scripts) => Some(validate_and_normalize_post_job_scripts_for_sink(
-                        scripts,
-                        &sink_for_blocking,
-                    )?),
-                    None => {
-                        if let Some(ref existing_scripts) = existing_scripts_for_blocking {
-                            for (script_name, script_sql) in existing_scripts {
-                                validate_clickhouse_post_job_script_sql_for_sink(
-                                    script_name,
-                                    script_sql,
-                                    &sink_for_blocking,
-                                )?;
-                            }
-                        }
-                        None
-                    }
-                };
-
-                let naming = validate_and_normalize_pipeline_naming_from_snapshot(
-                    &sink_for_blocking,
-                    &tables_for_blocking,
-                    Some(next_mode_for_blocking),
-                    next_format_for_blocking,
-                    next_prefix_for_blocking,
-                )?;
-
-                let (next_schedules, cleared_to_manual, clear_pending_freshness) =
-                    if let Some(ref inputs) = incoming_schedules_for_blocking {
-                        let entries = validate_and_resolve_schedule_entries(
-                            inputs,
-                            &existing_schedules_for_blocking,
-                            now,
-                        )?;
-                        let cleared = entries.is_empty();
-                        let any_enabled = entries.iter().any(|entry| entry.enabled);
-                        let clear_freshness =
-                            cleared || !any_enabled || !next_freshness_enabled_for_blocking;
-                        (entries, cleared, clear_freshness)
-                    } else if !schedule_fields_updated {
-                        let cleared = existing_schedules_for_blocking.is_empty()
-                            && existing_scalar_for_blocking.schedule_cron.is_none();
-                        let clear_freshness = cleared
-                            || !existing_scalar_for_blocking.schedule_enabled
-                            || !next_freshness_enabled_for_blocking;
-                        (existing_schedules_for_blocking, cleared, clear_freshness)
-                    } else {
-                        let cleared = resolved_schedule.cron.is_none();
-                        let entries = apply_scalar_schedule_update(
-                            &existing_schedules_for_blocking,
-                            &resolved_schedule,
-                            cleared,
-                            existing_last_scheduled_at_for_blocking,
-                        )?;
-                        let any_enabled = entries.iter().any(|entry| entry.enabled);
-                        let clear_freshness =
-                            cleared || !any_enabled || !next_freshness_enabled_for_blocking;
-                        (entries, cleared, clear_freshness)
-                    };
-
-                Ok(PrecomputedUpdatePipeline {
-                    resolved_schedule,
-                    validated_incoming_scripts,
-                    naming,
-                    next_schedules,
-                    cleared_to_manual,
-                    clear_pending_freshness,
-                })
-            })
-            .await
-            .map_err(|err| {
-                ServerError::Internal(format!("update_pipeline validation task failed: {err}"))
-            })??;
-
-            // Phase 3: Re-verify active run, name uniqueness, bindings, freshness, and commit
-            // atomically.
-            let mut precomputed_slot = Some(precomputed);
-            let outcome = self
-                .audited_write_many(max_audit_events, |guard| {
-                    let existing = guard.pipelines.get(&pipeline_id).cloned().ok_or_else(|| {
-                        ServerError::NotFound {
-                            resource: "pipeline",
-                            id: pipeline_id.to_string(),
-                        }
-                    })?;
-
-                    if let Some(active_run) = guard.find_blocking_active_run(pipeline_id) {
-                        return Err(ServerError::Conflict(format!(
-                            "pipeline `{}` cannot be updated while run `{}` is {}",
-                            existing.name,
-                            active_run.id,
-                            run_status_label(active_run.status)
-                        )));
-                    }
-
-                    let next_name = match req_name {
-                        Some(ref name) => {
-                            let trimmed = name.trim();
-                            if trimmed.is_empty() {
-                                return Err(ServerError::Validation(
-                                    "pipeline name must be non-empty".to_owned(),
-                                ));
-                            }
-                            if guard
-                                .pipelines
-                                .values()
-                                .any(|p| p.id != pipeline_id && p.name == trimmed)
-                            {
-                                return Err(ServerError::Conflict(format!(
-                                    "pipeline `{trimmed}` already exists"
-                                )));
-                            }
-                            trimmed.to_owned()
-                        }
-                        None => existing.name.clone(),
-                    };
-                    let next_connection_id = req_connection_id.unwrap_or(existing.connection_id);
-                    let next_sink_id = req_sink_id.unwrap_or(existing.sink_id);
-                    let next_policy_id = req_policy_id.unwrap_or(existing.policy_id);
-                    let next_policy_version = req_policy_version.unwrap_or(existing.policy_version);
-                    let next_target_mode = req_target_mode.unwrap_or(existing.target_mode);
-                    let next_drift_policy = req_drift_policy.unwrap_or(existing.drift_policy);
-                    let next_pre_run_freshness_check_enabled = req_pre_run_freshness_check_enabled
-                        .unwrap_or(existing.pre_run_freshness_check_enabled);
-                    let next_pre_run_freshness_limit_secs = req_pre_run_freshness_limit_secs
-                        .unwrap_or(existing.pre_run_freshness_limit_secs);
-                    validate_pre_run_freshness_limit_secs(next_pre_run_freshness_limit_secs)?;
-
-                    guard.validate_pipeline_write_bindings(
-                        next_connection_id,
+                    Ok(UpdatePipelineSnapshot {
+                        existing_sink_id: existing.sink_id,
                         next_sink_id,
                         next_policy_id,
                         next_policy_version,
-                        next_target_mode,
-                    )?;
-                    let retry_policy = resolve_retry_policy(
-                        req_retry_max_attempts,
-                        req_retry_initial_delay_secs,
-                        req_retry_max_delay_secs,
-                        req_retry_backoff_multiplier,
-                        Some(&existing),
-                    )?;
-                    let execution_limits = resolve_execution_limits(
-                        req_max_concurrent_partitions,
-                        req_run_timeout_secs,
-                        req_partition_timeout_secs,
-                        Some(&existing),
-                    )?;
-                    let sink =
-                        guard
-                            .sinks
-                            .get(&next_sink_id)
-                            .ok_or_else(|| ServerError::NotFound {
-                                resource: "sink",
-                                id: next_sink_id.to_string(),
-                            })?;
-                    let pv = guard
-                        .policy_versions
-                        .get(&(next_policy_id, next_policy_version))
-                        .ok_or_else(|| ServerError::NotFound {
-                            resource: "policy_version",
-                            id: format!("{next_policy_id}:v{next_policy_version}"),
-                        })?;
-                    let next_mode = req_destination_namespace_mode
-                        .unwrap_or(existing.destination_namespace_mode);
-                    let next_format = match req_destination_namespace_format {
-                        Some(ref override_val) => override_val.clone(),
-                        None => existing.destination_namespace_format.clone(),
-                    };
-                    let next_prefix = match req_destination_table_prefix {
-                        Some(ref override_val) => override_val.clone(),
-                        None => existing.destination_table_prefix.clone(),
-                    };
-
-                    let scripts_fresh = match snapshot.existing_scripts_for_sink_change {
-                        Some(ref snap_scripts) => {
-                            existing.post_job_scripts.len() == snap_scripts.len()
-                                && existing
-                                    .post_job_scripts
-                                    .iter()
-                                    .zip(snap_scripts)
-                                    .all(|(s, (n, sql))| s.name == *n && s.sql == *sql)
-                        }
-                        None => {
-                            incoming_post_job_scripts.is_some() || next_sink_id == existing.sink_id
-                        }
-                    };
-                    let is_fresh = existing.sink_id == snapshot.existing_sink_id
-                        && next_sink_id == snapshot.next_sink_id
-                        && next_policy_id == snapshot.next_policy_id
-                        && next_policy_version == snapshot.next_policy_version
-                        && PipelineSinkValidationSnapshot::from_sink(sink) == snapshot.sink
-                        && snapshot.pv.matches_policy_version(pv)
-                        && scripts_fresh
-                        && next_mode == snapshot.next_mode
-                        && next_format == snapshot.next_format
-                        && next_prefix == snapshot.next_prefix
-                        && existing.schedules == snapshot.existing_schedules
-                        && PipelineScalarScheduleSnapshot::from_pipeline(&existing)
-                            == snapshot.existing_scalar
-                        && existing.last_scheduled_at == snapshot.existing_last_scheduled_at
-                        && next_pre_run_freshness_check_enabled
-                            == snapshot.next_pre_run_freshness_check_enabled;
-
-                    let ready = if is_fresh {
-                        precomputed_slot.take().ok_or_else(|| {
-                            ServerError::Internal(
-                                "missing precomputed update_pipeline validation".to_owned(),
-                            )
-                        })?
-                    } else if attempt < MAX_PIPELINE_MUTATION_PRECOMPUTE_RETRIES {
-                        return Ok((UpdatePipelineCommitOutcome::Retry, Vec::new()));
-                    } else {
-                        let resolved_schedule =
-                            if incoming_schedules.is_some() || !schedule_fields_updated {
-                                ResolvedSchedule {
-                                    cron: existing.schedule_cron.clone(),
-                                    timezone: existing.schedule_timezone.clone(),
-                                    enabled: existing.schedule_enabled,
-                                    next_run_at: existing.next_run_at,
+                        sink: PipelineSinkValidationSnapshot::from_sink(sink),
+                        pv: PipelinePolicyVersionTablesSnapshot::from_policy_version(pv),
+                        existing_scripts_for_sink_change,
+                        next_mode,
+                        next_format,
+                        next_prefix,
+                        existing_schedules: existing.schedules.clone(),
+                        existing_scalar: PipelineScalarScheduleSnapshot::from_pipeline(existing),
+                        existing_last_scheduled_at: existing.last_scheduled_at,
+                        next_pre_run_freshness_check_enabled,
+                    })
+                },
+                // Phase 2: Run SQL, destination naming, and schedule validation off-lock in
+                // `spawn_blocking`.
+                |snapshot| {
+                    let sink_for_blocking = snapshot.sink.clone();
+                    let tables_for_blocking = snapshot.pv.tables.clone();
+                    let incoming_scripts_for_blocking =
+                        incoming_post_job_scripts_ref.as_ref().map(Arc::clone);
+                    let existing_scripts_for_blocking =
+                        snapshot.existing_scripts_for_sink_change.clone();
+                    let next_mode_for_blocking = snapshot.next_mode;
+                    let next_format_for_blocking = snapshot.next_format.clone();
+                    let next_prefix_for_blocking = snapshot.next_prefix.clone();
+                    let existing_schedules_for_blocking = snapshot.existing_schedules.clone();
+                    let existing_scalar_for_blocking = snapshot.existing_scalar.clone();
+                    let existing_last_scheduled_at_for_blocking =
+                        snapshot.existing_last_scheduled_at;
+                    let next_freshness_enabled_for_blocking =
+                        snapshot.next_pre_run_freshness_check_enabled;
+                    let incoming_schedules_for_blocking = incoming_schedules_ref.clone();
+                    let parsed_cron_for_blocking = parsed_incoming_cron_ref.clone();
+                    let parsed_tz_for_blocking = parsed_incoming_tz_ref.clone();
+                    move || {
+                        precompute_update_pipeline_from_snapshot(UpdatePipelinePrecomputeInput {
+                            sink: &sink_for_blocking,
+                            tables: &tables_for_blocking,
+                            incoming_post_job_scripts: incoming_scripts_for_blocking
+                                .as_deref()
+                                .map(Vec::as_slice),
+                            existing_scripts_for_sink_change: existing_scripts_for_blocking
+                                .as_deref(),
+                            next_mode: next_mode_for_blocking,
+                            next_format: next_format_for_blocking,
+                            next_prefix: next_prefix_for_blocking,
+                            existing_schedules: &existing_schedules_for_blocking,
+                            existing_scalar: &existing_scalar_for_blocking,
+                            existing_last_scheduled_at: existing_last_scheduled_at_for_blocking,
+                            next_pre_run_freshness_check_enabled:
+                                next_freshness_enabled_for_blocking,
+                            incoming_schedules: incoming_schedules_for_blocking.as_deref(),
+                            parsed_incoming_cron: parsed_cron_for_blocking,
+                            parsed_incoming_tz: parsed_tz_for_blocking,
+                            schedule_fields_updated,
+                            now,
+                        })
+                    }
+                },
+                // Phase 3: Re-verify active run, name uniqueness, bindings, freshness, and commit
+                // atomically.
+                |attempt, snapshot, precomputed| async move {
+                    let mut precomputed_slot = Some(precomputed);
+                    self.audited_write_many(max_audit_events, |guard| {
+                        let existing =
+                            guard.pipelines.get(&pipeline_id).cloned().ok_or_else(|| {
+                                ServerError::NotFound {
+                                    resource: "pipeline",
+                                    id: pipeline_id.to_string(),
                                 }
-                            } else {
-                                resolve_pipeline_schedule(
-                                    Some(&existing),
-                                    parsed_incoming_cron.clone(),
-                                    parsed_incoming_tz.clone(),
-                                    ScheduleEnablePolicy::InheritOrOverride(None),
-                                    false,
-                                    now,
-                                )?
-                            };
-                        let validated_incoming_scripts = match incoming_post_job_scripts {
-                            Some(ref scripts) => {
-                                Some(validate_and_normalize_post_job_scripts(scripts, sink)?)
+                            })?;
+
+                        if let Some(active_run) = guard.find_blocking_active_run(pipeline_id) {
+                            return Err(ServerError::Conflict(format!(
+                                "pipeline `{}` cannot be updated while run `{}` is {}",
+                                existing.name,
+                                active_run.id,
+                                run_status_label(active_run.status)
+                            )));
+                        }
+
+                        let next_name = match req_name_ref {
+                            Some(name) => {
+                                let trimmed = name.trim();
+                                if trimmed.is_empty() {
+                                    return Err(ServerError::Validation(
+                                        "pipeline name must be non-empty".to_owned(),
+                                    ));
+                                }
+                                if guard
+                                    .pipelines
+                                    .values()
+                                    .any(|p| p.id != pipeline_id && p.name == trimmed)
+                                {
+                                    return Err(ServerError::Conflict(format!(
+                                        "pipeline `{trimmed}` already exists"
+                                    )));
+                                }
+                                trimmed.to_owned()
+                            }
+                            None => existing.name.clone(),
+                        };
+                        let next_connection_id =
+                            req_connection_id.unwrap_or(existing.connection_id);
+                        let next_sink_id = req_sink_id.unwrap_or(existing.sink_id);
+                        let next_policy_id = req_policy_id.unwrap_or(existing.policy_id);
+                        let next_policy_version =
+                            req_policy_version.unwrap_or(existing.policy_version);
+                        let next_target_mode = req_target_mode.unwrap_or(existing.target_mode);
+                        let next_drift_policy = req_drift_policy.unwrap_or(existing.drift_policy);
+                        let next_pre_run_freshness_check_enabled =
+                            req_pre_run_freshness_check_enabled
+                                .unwrap_or(existing.pre_run_freshness_check_enabled);
+                        let next_pre_run_freshness_limit_secs = req_pre_run_freshness_limit_secs
+                            .unwrap_or(existing.pre_run_freshness_limit_secs);
+                        validate_pre_run_freshness_limit_secs(next_pre_run_freshness_limit_secs)?;
+
+                        guard.validate_pipeline_write_bindings(
+                            next_connection_id,
+                            next_sink_id,
+                            next_policy_id,
+                            next_policy_version,
+                            next_target_mode,
+                        )?;
+                        let retry_policy = resolve_retry_policy(
+                            req_retry_max_attempts,
+                            req_retry_initial_delay_secs,
+                            req_retry_max_delay_secs,
+                            req_retry_backoff_multiplier,
+                            Some(&existing),
+                        )?;
+                        let execution_limits = resolve_execution_limits(
+                            req_max_concurrent_partitions,
+                            req_run_timeout_secs,
+                            req_partition_timeout_secs,
+                            Some(&existing),
+                        )?;
+                        let (sink, pv) = guard.lookup_pipeline_sink_and_policy_version(
+                            next_sink_id,
+                            next_policy_id,
+                            next_policy_version,
+                        )?;
+                        let next_mode = req_destination_namespace_mode
+                            .unwrap_or(existing.destination_namespace_mode);
+                        let next_format = match req_destination_namespace_format_ref {
+                            Some(override_val) => override_val.clone(),
+                            None => existing.destination_namespace_format.clone(),
+                        };
+                        let next_prefix = match req_destination_table_prefix_ref {
+                            Some(override_val) => override_val.clone(),
+                            None => existing.destination_table_prefix.clone(),
+                        };
+
+                        let scripts_fresh = match snapshot.existing_scripts_for_sink_change {
+                            Some(ref snap_scripts) => {
+                                existing.post_job_scripts.len() == snap_scripts.len()
+                                    && existing
+                                        .post_job_scripts
+                                        .iter()
+                                        .zip(snap_scripts)
+                                        .all(|(s, (n, sql))| s.name == *n && s.sql == *sql)
                             }
                             None => {
-                                if next_sink_id != existing.sink_id {
-                                    for script in &existing.post_job_scripts {
-                                        validate_clickhouse_post_job_script_sql(
-                                            &script.name,
-                                            &script.sql,
-                                            sink,
-                                        )?;
-                                    }
-                                }
-                                None
+                                incoming_post_job_scripts_ref.is_some()
+                                    || next_sink_id == existing.sink_id
                             }
                         };
-                        let naming = validate_and_normalize_pipeline_naming(
-                            sink,
-                            pv,
-                            Some(next_mode),
-                            next_format,
-                            next_prefix,
-                        )?;
-                        let (next_schedules, cleared_to_manual, clear_pending_freshness) =
-                            if let Some(ref inputs) = incoming_schedules {
-                                let entries = validate_and_resolve_schedule_entries(
-                                    inputs,
-                                    &existing.schedules,
+                        let current_sink_snapshot = PipelineSinkValidationSnapshot::from_sink(sink);
+                        let current_scalar_snapshot =
+                            PipelineScalarScheduleSnapshot::from_pipeline(&existing);
+                        let is_fresh = existing.sink_id == snapshot.existing_sink_id
+                            && next_sink_id == snapshot.next_sink_id
+                            && next_policy_id == snapshot.next_policy_id
+                            && next_policy_version == snapshot.next_policy_version
+                            && current_sink_snapshot == snapshot.sink
+                            && snapshot.pv.matches_policy_version(pv)
+                            && scripts_fresh
+                            && next_mode == snapshot.next_mode
+                            && next_format == snapshot.next_format
+                            && next_prefix == snapshot.next_prefix
+                            && existing.schedules == snapshot.existing_schedules
+                            && current_scalar_snapshot == snapshot.existing_scalar
+                            && existing.last_scheduled_at == snapshot.existing_last_scheduled_at
+                            && next_pre_run_freshness_check_enabled
+                                == snapshot.next_pre_run_freshness_check_enabled;
+
+                        let ready = if is_fresh {
+                            precomputed_slot.take().ok_or_else(|| {
+                                ServerError::Internal(
+                                    "missing precomputed update_pipeline validation".to_owned(),
+                                )
+                            })?
+                        } else if attempt < MAX_PIPELINE_MUTATION_PRECOMPUTE_RETRIES {
+                            return Ok((PipelineCommitOutcome::Retry, Vec::new()));
+                        } else {
+                            let current_pv_snapshot =
+                                PipelinePolicyVersionTablesSnapshot::from_policy_version(pv);
+                            let existing_scripts_for_sink_change: Option<Vec<(String, String)>> =
+                                if incoming_post_job_scripts_ref.is_none()
+                                    && next_sink_id != existing.sink_id
+                                {
+                                    Some(
+                                        existing
+                                            .post_job_scripts
+                                            .iter()
+                                            .map(|s| (s.name.clone(), s.sql.clone()))
+                                            .collect(),
+                                    )
+                                } else {
+                                    None
+                                };
+                            precompute_update_pipeline_from_snapshot(
+                                UpdatePipelinePrecomputeInput {
+                                    sink: &current_sink_snapshot,
+                                    tables: &current_pv_snapshot.tables,
+                                    incoming_post_job_scripts: incoming_post_job_scripts_ref
+                                        .as_deref()
+                                        .map(Vec::as_slice),
+                                    existing_scripts_for_sink_change:
+                                        existing_scripts_for_sink_change.as_deref(),
+                                    next_mode,
+                                    next_format,
+                                    next_prefix,
+                                    existing_schedules: &existing.schedules,
+                                    existing_scalar: &current_scalar_snapshot,
+                                    existing_last_scheduled_at: existing.last_scheduled_at,
+                                    next_pre_run_freshness_check_enabled,
+                                    incoming_schedules: incoming_schedules_ref.as_deref(),
+                                    parsed_incoming_cron: parsed_incoming_cron_ref.clone(),
+                                    parsed_incoming_tz: parsed_incoming_tz_ref.clone(),
+                                    schedule_fields_updated,
                                     now,
-                                )?;
-                                let cleared = entries.is_empty();
-                                let any_enabled = entries.iter().any(|entry| entry.enabled);
-                                let clear_freshness = cleared
-                                    || !any_enabled
-                                    || !next_pre_run_freshness_check_enabled;
-                                (entries, cleared, clear_freshness)
-                            } else if !schedule_fields_updated {
-                                let cleared = existing.schedules.is_empty()
-                                    && existing.schedule_cron.is_none();
-                                let clear_freshness = cleared
-                                    || !existing.schedule_enabled
-                                    || !next_pre_run_freshness_check_enabled;
-                                (existing.schedules.clone(), cleared, clear_freshness)
+                                },
+                            )?
+                        };
+
+                        let next_post_job_scripts = ready
+                            .validated_incoming_scripts
+                            .clone()
+                            .unwrap_or_else(|| existing.post_job_scripts.clone());
+                        let script_audit_events = if ready.validated_incoming_scripts.is_some() {
+                            diff_post_job_script_audit_events(
+                                actor,
+                                existing.id,
+                                &existing.post_job_scripts,
+                                &next_post_job_scripts,
+                            )
+                        } else {
+                            Vec::new()
+                        };
+
+                        let (next_assigned_tag_ids, next_tags) = match req_tag_ids_ref {
+                            Some(ids) => {
+                                let (set, tags) = validate_and_resolve_pipeline_tags(guard, ids)?;
+                                (Some(set), tags)
+                            }
+                            None => (None, existing.tags.clone()),
+                        };
+
+                        let mut updated = Pipeline {
+                            id: existing.id,
+                            name: next_name,
+                            connection_id: next_connection_id,
+                            sink_id: next_sink_id,
+                            policy_id: next_policy_id,
+                            policy_version: next_policy_version,
+                            target_mode: next_target_mode,
+                            drift_policy: next_drift_policy,
+                            pre_run_freshness_check_enabled: next_pre_run_freshness_check_enabled,
+                            pre_run_freshness_limit_secs: next_pre_run_freshness_limit_secs,
+                            pending_freshness_discovery_job_id: if ready.clear_pending_freshness {
+                                None
                             } else {
-                                let cleared = resolved_schedule.cron.is_none();
-                                let entries = apply_scalar_schedule_update(
-                                    &existing.schedules,
-                                    &resolved_schedule,
-                                    cleared,
-                                    existing.last_scheduled_at,
-                                )?;
-                                let any_enabled = entries.iter().any(|entry| entry.enabled);
-                                let clear_freshness = cleared
-                                    || !any_enabled
-                                    || !next_pre_run_freshness_check_enabled;
-                                (entries, cleared, clear_freshness)
-                            };
-                        PrecomputedUpdatePipeline {
-                            resolved_schedule,
-                            validated_incoming_scripts,
-                            naming,
-                            next_schedules,
-                            cleared_to_manual,
-                            clear_pending_freshness,
+                                existing.pending_freshness_discovery_job_id
+                            },
+                            pending_freshness_scheduled_for: if ready.clear_pending_freshness {
+                                None
+                            } else {
+                                existing.pending_freshness_scheduled_for
+                            },
+                            pending_freshness_snapshot_at: if ready.clear_pending_freshness {
+                                None
+                            } else {
+                                existing.pending_freshness_snapshot_at
+                            },
+                            schedule_cron: ready.resolved_schedule.cron,
+                            schedule_timezone: ready.resolved_schedule.timezone,
+                            schedule_enabled: ready.resolved_schedule.enabled,
+                            next_run_at: ready.resolved_schedule.next_run_at,
+                            last_scheduled_at: existing.last_scheduled_at,
+                            schedules: ready.next_schedules,
+                            consecutive_failures: existing.consecutive_failures,
+                            first_failure_at: existing.first_failure_at,
+                            failure_warning_sent_at: existing.failure_warning_sent_at,
+                            auto_disabled_at: if ready.cleared_to_manual {
+                                None
+                            } else {
+                                existing.auto_disabled_at
+                            },
+                            auto_disable_reason: if ready.cleared_to_manual {
+                                None
+                            } else {
+                                existing.auto_disable_reason.clone()
+                            },
+                            failure_warning_count: existing.failure_warning_count,
+                            failure_warning_window_hours: existing.failure_warning_window_hours,
+                            failure_auto_disable_count: existing.failure_auto_disable_count,
+                            failure_auto_disable_window_hours: existing
+                                .failure_auto_disable_window_hours,
+                            retry_max_attempts: retry_policy.max_attempts,
+                            retry_initial_delay_secs: retry_policy.initial_delay_secs,
+                            retry_max_delay_secs: retry_policy.max_delay_secs,
+                            retry_backoff_multiplier: retry_policy.backoff_multiplier,
+                            max_concurrent_partitions: execution_limits.max_concurrent_partitions,
+                            run_timeout_secs: execution_limits.run_timeout_secs,
+                            partition_timeout_secs: execution_limits.partition_timeout_secs,
+                            destination_namespace_mode: ready.naming.namespace_mode,
+                            destination_namespace_format: ready.naming.namespace_format,
+                            destination_table_prefix: ready.naming.table_prefix,
+                            post_job_scripts: next_post_job_scripts,
+                            tags: next_tags,
+                            created_by: existing.created_by,
+                            created_at: existing.created_at,
+                        };
+                        sync_pipeline_schedule_projections(&mut updated);
+                        if let Some(tag_set) = next_assigned_tag_ids {
+                            if tag_set.is_empty() {
+                                guard.pipeline_tag_assignments.remove(&updated.id);
+                            } else {
+                                guard.pipeline_tag_assignments.insert(updated.id, tag_set);
+                            }
                         }
-                    };
-
-                    let next_post_job_scripts = ready
-                        .validated_incoming_scripts
-                        .clone()
-                        .unwrap_or_else(|| existing.post_job_scripts.clone());
-                    let script_audit_events = if ready.validated_incoming_scripts.is_some() {
-                        diff_post_job_script_audit_events(
-                            actor,
-                            existing.id,
-                            &existing.post_job_scripts,
-                            &next_post_job_scripts,
-                        )
-                    } else {
-                        Vec::new()
-                    };
-
-                    let (next_assigned_tag_ids, next_tags) = match req_tag_ids {
-                        Some(ref ids) => {
-                            let (set, tags) = validate_and_resolve_pipeline_tags(guard, ids)?;
-                            (Some(set), tags)
-                        }
-                        None => (None, existing.tags.clone()),
-                    };
-
-                    let mut updated = Pipeline {
-                        id: existing.id,
-                        name: next_name,
-                        connection_id: next_connection_id,
-                        sink_id: next_sink_id,
-                        policy_id: next_policy_id,
-                        policy_version: next_policy_version,
-                        target_mode: next_target_mode,
-                        drift_policy: next_drift_policy,
-                        pre_run_freshness_check_enabled: next_pre_run_freshness_check_enabled,
-                        pre_run_freshness_limit_secs: next_pre_run_freshness_limit_secs,
-                        pending_freshness_discovery_job_id: if ready.clear_pending_freshness {
-                            None
-                        } else {
-                            existing.pending_freshness_discovery_job_id
-                        },
-                        pending_freshness_scheduled_for: if ready.clear_pending_freshness {
-                            None
-                        } else {
-                            existing.pending_freshness_scheduled_for
-                        },
-                        pending_freshness_snapshot_at: if ready.clear_pending_freshness {
-                            None
-                        } else {
-                            existing.pending_freshness_snapshot_at
-                        },
-                        schedule_cron: ready.resolved_schedule.cron,
-                        schedule_timezone: ready.resolved_schedule.timezone,
-                        schedule_enabled: ready.resolved_schedule.enabled,
-                        next_run_at: ready.resolved_schedule.next_run_at,
-                        last_scheduled_at: existing.last_scheduled_at,
-                        schedules: ready.next_schedules,
-                        consecutive_failures: existing.consecutive_failures,
-                        first_failure_at: existing.first_failure_at,
-                        failure_warning_sent_at: existing.failure_warning_sent_at,
-                        auto_disabled_at: if ready.cleared_to_manual {
-                            None
-                        } else {
-                            existing.auto_disabled_at
-                        },
-                        auto_disable_reason: if ready.cleared_to_manual {
-                            None
-                        } else {
-                            existing.auto_disable_reason.clone()
-                        },
-                        failure_warning_count: existing.failure_warning_count,
-                        failure_warning_window_hours: existing.failure_warning_window_hours,
-                        failure_auto_disable_count: existing.failure_auto_disable_count,
-                        failure_auto_disable_window_hours: existing
-                            .failure_auto_disable_window_hours,
-                        retry_max_attempts: retry_policy.max_attempts,
-                        retry_initial_delay_secs: retry_policy.initial_delay_secs,
-                        retry_max_delay_secs: retry_policy.max_delay_secs,
-                        retry_backoff_multiplier: retry_policy.backoff_multiplier,
-                        max_concurrent_partitions: execution_limits.max_concurrent_partitions,
-                        run_timeout_secs: execution_limits.run_timeout_secs,
-                        partition_timeout_secs: execution_limits.partition_timeout_secs,
-                        destination_namespace_mode: ready.naming.namespace_mode,
-                        destination_namespace_format: ready.naming.namespace_format,
-                        destination_table_prefix: ready.naming.table_prefix,
-                        post_job_scripts: next_post_job_scripts,
-                        tags: next_tags,
-                        created_by: existing.created_by,
-                        created_at: existing.created_at,
-                    };
-                    sync_pipeline_schedule_projections(&mut updated);
-                    if let Some(tag_set) = next_assigned_tag_ids {
-                        if tag_set.is_empty() {
-                            guard.pipeline_tag_assignments.remove(&updated.id);
-                        } else {
-                            guard.pipeline_tag_assignments.insert(updated.id, tag_set);
-                        }
-                    }
-                    guard.replace_pipeline(updated.clone());
-                    let audit_event = AuditEvent {
-                        actor_id: Some(actor.id()),
-                        actor_role: actor.primary_role_label(),
-                        action: "pipeline.update".to_owned(),
-                        resource_kind: "pipeline".to_owned(),
-                        resource_id: updated.id.to_string(),
-                        metadata: json!({
-                            "name": updated.name,
-                            "policy_id": updated.policy_id,
-                            "policy_version": updated.policy_version,
-                            "connection_id": updated.connection_id,
-                            "sink_id": updated.sink_id,
-                            "target_mode": target_mode_label(updated.target_mode),
-                            "drift_policy": updated.drift_policy.as_str(),
-                            "schedule_cron": updated.schedule_cron,
-                            "schedule_timezone": updated.schedule_timezone,
-                            "schedule_enabled": updated.schedule_enabled,
-                            "next_run_at": updated.next_run_at,
-                            "retry_max_attempts": updated.retry_max_attempts,
-                            "retry_initial_delay_secs": updated.retry_initial_delay_secs,
-                            "retry_max_delay_secs": updated.retry_max_delay_secs,
-                            "retry_backoff_multiplier": updated.retry_backoff_multiplier,
-                            "max_concurrent_partitions": updated.max_concurrent_partitions,
-                            "run_timeout_secs": updated.run_timeout_secs,
-                            "partition_timeout_secs": updated.partition_timeout_secs,
-                            "post_job_script_count": updated.post_job_scripts.len(),
-                        }),
-                        ..Default::default()
-                    };
-                    let mut audit_events = Vec::with_capacity(1 + script_audit_events.len());
-                    audit_events.push(audit_event);
-                    audit_events.extend(script_audit_events);
-                    Ok((
-                        UpdatePipelineCommitOutcome::Committed(Box::new(updated)),
-                        audit_events,
-                    ))
-                })
-                .await?;
-
-            match outcome {
-                UpdatePipelineCommitOutcome::Committed(updated) => break *updated,
-                UpdatePipelineCommitOutcome::Retry => {
-                    attempt += 1;
-                }
-            }
-        };
+                        guard.replace_pipeline(updated.clone());
+                        let audit_event = AuditEvent {
+                            actor_id: Some(actor.id()),
+                            actor_role: actor.primary_role_label(),
+                            action: "pipeline.update".to_owned(),
+                            resource_kind: "pipeline".to_owned(),
+                            resource_id: updated.id.to_string(),
+                            metadata: json!({
+                                "name": updated.name,
+                                "policy_id": updated.policy_id,
+                                "policy_version": updated.policy_version,
+                                "connection_id": updated.connection_id,
+                                "sink_id": updated.sink_id,
+                                "target_mode": target_mode_label(updated.target_mode),
+                                "drift_policy": updated.drift_policy.as_str(),
+                                "schedule_cron": updated.schedule_cron,
+                                "schedule_timezone": updated.schedule_timezone,
+                                "schedule_enabled": updated.schedule_enabled,
+                                "next_run_at": updated.next_run_at,
+                                "retry_max_attempts": updated.retry_max_attempts,
+                                "retry_initial_delay_secs": updated.retry_initial_delay_secs,
+                                "retry_max_delay_secs": updated.retry_max_delay_secs,
+                                "retry_backoff_multiplier": updated.retry_backoff_multiplier,
+                                "max_concurrent_partitions": updated.max_concurrent_partitions,
+                                "run_timeout_secs": updated.run_timeout_secs,
+                                "partition_timeout_secs": updated.partition_timeout_secs,
+                                "post_job_script_count": updated.post_job_scripts.len(),
+                            }),
+                            ..Default::default()
+                        };
+                        let mut audit_events = Vec::with_capacity(1 + script_audit_events.len());
+                        audit_events.push(audit_event);
+                        audit_events.extend(script_audit_events);
+                        Ok((
+                            PipelineCommitOutcome::Committed(Box::new(updated)),
+                            audit_events,
+                        ))
+                    })
+                    .await
+                },
+            )
+            .await?;
 
         Ok(updated)
     }
@@ -22344,7 +22426,7 @@ impl MetadataStore for InMemoryStore {
             })??;
 
         let post_job_scripts_input = Arc::new(cfg.post_job_scripts);
-        let export_version = req.export.export_version;
+        let export_version = req.export.export_version.as_str();
         let import_mode = req.mode;
         let target_pipeline_id = req.target_pipeline_id;
         let cfg_target_mode = cfg.target_mode;
@@ -22356,13 +22438,12 @@ impl MetadataStore for InMemoryStore {
         let cfg_failure_auto_disable_count = cfg.failure_auto_disable_count;
         let cfg_failure_auto_disable_window_hours = cfg.failure_auto_disable_window_hours;
         let cfg_destination_namespace_mode = cfg.destination_namespace_mode;
-        let cfg_destination_namespace_format = cfg.destination_namespace_format;
-        let cfg_destination_table_prefix = cfg.destination_table_prefix;
-
-        enum ImportPipelineCommitOutcome {
-            Committed(Box<Pipeline>),
-            Retry,
-        }
+        let cfg_destination_namespace_format = &cfg.destination_namespace_format;
+        let cfg_destination_table_prefix = &cfg.destination_table_prefix;
+        let post_job_scripts_ref = &post_job_scripts_input;
+        let next_name_ref = &next_name;
+        let next_tag_ids_ref = &next_tag_ids;
+        let resolved_schedules_ref = &resolved_schedules;
 
         let max_audit_events = match import_mode {
             PipelineImportMode::Create => {
@@ -22378,120 +22459,13 @@ impl MetadataStore for InMemoryStore {
             }
         };
 
-        let mut attempt = 0usize;
-        let result_pipeline = loop {
-            // Phase 1: Snapshot minimal sink and policy-version validation inputs under a short
-            // read lock.
-            let (sink_snapshot, pv_snapshot) = {
-                let guard = self.read()?;
-                let exclude_id = match import_mode {
-                    PipelineImportMode::Create => None,
-                    PipelineImportMode::Update => {
-                        let target_id = target_pipeline_id.ok_or_else(|| {
-                            ServerError::BadRequest(
-                                "target_pipeline_id: required when mode is `update`".to_owned(),
-                            )
-                        })?;
-                        let found = guard.pipelines.get(&target_id).ok_or_else(|| {
-                            ServerError::NotFound {
-                                resource: "pipeline",
-                                id: target_id.to_string(),
-                            }
-                        })?;
-                        if let Some(active_run) = guard.find_blocking_active_run(target_id) {
-                            return Err(ServerError::Conflict(format!(
-                                "pipeline `{}` cannot be updated while run `{}` is {}",
-                                found.name,
-                                active_run.id,
-                                run_status_label(active_run.status)
-                            )));
-                        }
-                        Some(found.id)
-                    }
-                };
-                if guard
-                    .pipelines
-                    .values()
-                    .any(|p| Some(p.id) != exclude_id && p.name == next_name)
-                {
-                    return Err(ServerError::Conflict(format!(
-                        "pipeline `{next_name}` already exists"
-                    )));
-                }
-                guard.validate_pipeline_write_bindings(
-                    next_connection_id,
-                    next_sink_id,
-                    next_policy_id,
-                    next_policy_version,
-                    cfg_target_mode,
-                )?;
-                let sink = guard
-                    .sinks
-                    .get(&next_sink_id)
-                    .ok_or_else(|| ServerError::NotFound {
-                        resource: "sink",
-                        id: next_sink_id.to_string(),
-                    })?;
-                let pv = guard
-                    .policy_versions
-                    .get(&(next_policy_id, next_policy_version))
-                    .ok_or_else(|| ServerError::NotFound {
-                        resource: "policy_version",
-                        id: format!("{next_policy_id}:v{next_policy_version}"),
-                    })?;
-                (
-                    PipelineSinkValidationSnapshot::from_sink(sink),
-                    PipelinePolicyVersionTablesSnapshot::from_policy_version(pv),
-                )
-            };
-
-            let sink_for_blocking = sink_snapshot.clone();
-            let tables_for_blocking = pv_snapshot.tables.clone();
-            let scripts_for_blocking = Arc::clone(&post_job_scripts_input);
-            let format_for_blocking = cfg_destination_namespace_format.clone();
-            let prefix_for_blocking = cfg_destination_table_prefix.clone();
-
-            #[cfg(test)]
-            let precompute_gate = self
-                .pipeline_validation_blocking_gate
-                .lock()
-                .ok()
-                .and_then(|slot| slot.clone());
-
-            // Phase 2: Run post-job SQL validation and destination naming resolution off-lock
-            // in `spawn_blocking`.
-            let (precomputed_scripts, precomputed_naming) =
-                tokio::task::spawn_blocking(move || -> Result<_> {
-                    #[cfg(test)]
-                    if let Some((entered, release)) = precompute_gate {
-                        entered.wait();
-                        release.wait();
-                    }
-
-                    let post_job_scripts = validate_and_normalize_post_job_scripts_for_sink(
-                        &scripts_for_blocking,
-                        &sink_for_blocking,
-                    )?;
-                    let naming = validate_and_normalize_pipeline_naming_from_snapshot(
-                        &sink_for_blocking,
-                        &tables_for_blocking,
-                        Some(cfg_destination_namespace_mode),
-                        format_for_blocking,
-                        prefix_for_blocking,
-                    )?;
-                    Ok((post_job_scripts, naming))
-                })
-                .await
-                .map_err(|err| {
-                    ServerError::Internal(format!("import_pipeline validation task failed: {err}"))
-                })??;
-
-            // Phase 3: Re-verify target pipeline, active run, name uniqueness, bindings,
-            // freshness, and commit atomically.
-            let mut precomputed_slot = Some((precomputed_scripts, precomputed_naming));
-            let outcome = self
-                .audited_write_many(max_audit_events, |guard| {
-                    let existing = match import_mode {
+        let result_pipeline = self
+            .run_pipeline_mutation_with_precompute(
+                "import_pipeline validation task failed",
+                // Phase 1: Snapshot minimal sink and policy-version validation inputs under a
+                // short read lock.
+                |guard| {
+                    let exclude_id = match import_mode {
                         PipelineImportMode::Create => None,
                         PipelineImportMode::Update => {
                             let target_id = target_pipeline_id.ok_or_else(|| {
@@ -22499,13 +22473,12 @@ impl MetadataStore for InMemoryStore {
                                     "target_pipeline_id: required when mode is `update`".to_owned(),
                                 )
                             })?;
-                            let found =
-                                guard.pipelines.get(&target_id).cloned().ok_or_else(|| {
-                                    ServerError::NotFound {
-                                        resource: "pipeline",
-                                        id: target_id.to_string(),
-                                    }
-                                })?;
+                            let found = guard.pipelines.get(&target_id).ok_or_else(|| {
+                                ServerError::NotFound {
+                                    resource: "pipeline",
+                                    id: target_id.to_string(),
+                                }
+                            })?;
                             if let Some(active_run) = guard.find_blocking_active_run(target_id) {
                                 return Err(ServerError::Conflict(format!(
                                     "pipeline `{}` cannot be updated while run `{}` is {}",
@@ -22514,21 +22487,18 @@ impl MetadataStore for InMemoryStore {
                                     run_status_label(active_run.status)
                                 )));
                             }
-                            Some(found)
+                            Some(found.id)
                         }
                     };
-
-                    let exclude_id = existing.as_ref().map(|p| p.id);
                     if guard
                         .pipelines
                         .values()
-                        .any(|p| Some(p.id) != exclude_id && p.name == next_name)
+                        .any(|p| Some(p.id) != exclude_id && p.name == *next_name_ref)
                     {
                         return Err(ServerError::Conflict(format!(
-                            "pipeline `{next_name}` already exists"
+                            "pipeline `{next_name_ref}` already exists"
                         )));
                     }
-
                     guard.validate_pipeline_write_bindings(
                         next_connection_id,
                         next_sink_id,
@@ -22536,247 +22506,323 @@ impl MetadataStore for InMemoryStore {
                         next_policy_version,
                         cfg_target_mode,
                     )?;
-                    let sink =
-                        guard
-                            .sinks
-                            .get(&next_sink_id)
-                            .ok_or_else(|| ServerError::NotFound {
-                                resource: "sink",
-                                id: next_sink_id.to_string(),
-                            })?;
-                    let pv = guard
-                        .policy_versions
-                        .get(&(next_policy_id, next_policy_version))
-                        .ok_or_else(|| ServerError::NotFound {
-                            resource: "policy_version",
-                            id: format!("{next_policy_id}:v{next_policy_version}"),
-                        })?;
-
-                    let is_fresh = PipelineSinkValidationSnapshot::from_sink(sink) == sink_snapshot
-                        && pv_snapshot.matches_policy_version(pv);
-
-                    let (post_job_scripts, naming) = if is_fresh {
-                        precomputed_slot.take().ok_or_else(|| {
-                            ServerError::Internal(
-                                "missing precomputed import_pipeline validation".to_owned(),
-                            )
-                        })?
-                    } else if attempt < MAX_PIPELINE_MUTATION_PRECOMPUTE_RETRIES {
-                        return Ok((ImportPipelineCommitOutcome::Retry, Vec::new()));
-                    } else {
-                        let scripts =
-                            validate_and_normalize_post_job_scripts(&post_job_scripts_input, sink)?;
-                        let naming = validate_and_normalize_pipeline_naming(
-                            sink,
-                            pv,
-                            Some(cfg_destination_namespace_mode),
-                            cfg_destination_namespace_format.clone(),
-                            cfg_destination_table_prefix.clone(),
-                        )?;
-                        (scripts, naming)
-                    };
-
-                    let (assigned_tag_ids, resolved_tags) =
-                        validate_and_resolve_pipeline_tags(guard, &next_tag_ids)?;
-
-                    let cleared_to_manual = resolved_schedules.is_empty();
-                    let any_schedule_enabled = resolved_schedules.iter().any(|entry| entry.enabled);
-                    let clear_pending_freshness = cleared_to_manual
-                        || !any_schedule_enabled
-                        || !cfg_pre_run_freshness_check_enabled;
-
-                    let (pipeline, prev_scripts) = match existing {
-                        Some(prev) => {
-                            let mut updated = Pipeline {
-                                id: prev.id,
-                                name: next_name.clone(),
-                                connection_id: next_connection_id,
-                                sink_id: next_sink_id,
-                                policy_id: next_policy_id,
-                                policy_version: next_policy_version,
-                                target_mode: cfg_target_mode,
-                                drift_policy: cfg_drift_policy,
-                                pre_run_freshness_check_enabled:
-                                    cfg_pre_run_freshness_check_enabled,
-                                pre_run_freshness_limit_secs: cfg_pre_run_freshness_limit_secs,
-                                pending_freshness_discovery_job_id: if clear_pending_freshness {
-                                    None
-                                } else {
-                                    prev.pending_freshness_discovery_job_id
-                                },
-                                pending_freshness_scheduled_for: if clear_pending_freshness {
-                                    None
-                                } else {
-                                    prev.pending_freshness_scheduled_for
-                                },
-                                pending_freshness_snapshot_at: if clear_pending_freshness {
-                                    None
-                                } else {
-                                    prev.pending_freshness_snapshot_at
-                                },
-                                schedule_cron: None,
-                                schedule_timezone: None,
-                                schedule_enabled: false,
-                                next_run_at: None,
-                                last_scheduled_at: prev.last_scheduled_at,
-                                schedules: resolved_schedules.clone(),
-                                consecutive_failures: prev.consecutive_failures,
-                                first_failure_at: prev.first_failure_at,
-                                failure_warning_sent_at: prev.failure_warning_sent_at,
-                                auto_disabled_at: if cleared_to_manual || any_schedule_enabled {
-                                    None
-                                } else {
-                                    prev.auto_disabled_at
-                                },
-                                auto_disable_reason: if cleared_to_manual || any_schedule_enabled {
-                                    None
-                                } else {
-                                    prev.auto_disable_reason.clone()
-                                },
-                                failure_warning_count: cfg_failure_warning_count,
-                                failure_warning_window_hours: cfg_failure_warning_window_hours,
-                                failure_auto_disable_count: cfg_failure_auto_disable_count,
-                                failure_auto_disable_window_hours:
-                                    cfg_failure_auto_disable_window_hours,
-                                post_job_scripts,
-                                retry_max_attempts: retry_policy.max_attempts,
-                                retry_initial_delay_secs: retry_policy.initial_delay_secs,
-                                retry_max_delay_secs: retry_policy.max_delay_secs,
-                                retry_backoff_multiplier: retry_policy.backoff_multiplier,
-                                max_concurrent_partitions: execution_limits
-                                    .max_concurrent_partitions,
-                                run_timeout_secs: execution_limits.run_timeout_secs,
-                                partition_timeout_secs: execution_limits.partition_timeout_secs,
-                                destination_namespace_mode: naming.namespace_mode,
-                                destination_namespace_format: naming.namespace_format,
-                                destination_table_prefix: naming.table_prefix,
-                                tags: resolved_tags,
-                                created_by: prev.created_by,
-                                created_at: prev.created_at,
-                            };
-                            sync_pipeline_schedule_projections(&mut updated);
-                            if assigned_tag_ids.is_empty() {
-                                guard.pipeline_tag_assignments.remove(&updated.id);
-                            } else {
-                                guard
-                                    .pipeline_tag_assignments
-                                    .insert(updated.id, assigned_tag_ids);
-                            }
-                            guard.replace_pipeline(updated.clone());
-                            (updated, prev.post_job_scripts)
-                        }
-                        None => {
-                            let mut created = Pipeline {
-                                id: Uuid::new_v4(),
-                                name: next_name.clone(),
-                                connection_id: next_connection_id,
-                                sink_id: next_sink_id,
-                                policy_id: next_policy_id,
-                                policy_version: next_policy_version,
-                                target_mode: cfg_target_mode,
-                                drift_policy: cfg_drift_policy,
-                                pre_run_freshness_check_enabled:
-                                    cfg_pre_run_freshness_check_enabled,
-                                pre_run_freshness_limit_secs: cfg_pre_run_freshness_limit_secs,
-                                pending_freshness_discovery_job_id: None,
-                                pending_freshness_scheduled_for: None,
-                                pending_freshness_snapshot_at: None,
-                                schedule_cron: None,
-                                schedule_timezone: None,
-                                schedule_enabled: false,
-                                next_run_at: None,
-                                last_scheduled_at: None,
-                                schedules: resolved_schedules.clone(),
-                                consecutive_failures: 0,
-                                first_failure_at: None,
-                                failure_warning_sent_at: None,
-                                auto_disabled_at: None,
-                                auto_disable_reason: None,
-                                failure_warning_count: cfg_failure_warning_count,
-                                failure_warning_window_hours: cfg_failure_warning_window_hours,
-                                failure_auto_disable_count: cfg_failure_auto_disable_count,
-                                failure_auto_disable_window_hours:
-                                    cfg_failure_auto_disable_window_hours,
-                                post_job_scripts,
-                                retry_max_attempts: retry_policy.max_attempts,
-                                retry_initial_delay_secs: retry_policy.initial_delay_secs,
-                                retry_max_delay_secs: retry_policy.max_delay_secs,
-                                retry_backoff_multiplier: retry_policy.backoff_multiplier,
-                                max_concurrent_partitions: execution_limits
-                                    .max_concurrent_partitions,
-                                run_timeout_secs: execution_limits.run_timeout_secs,
-                                partition_timeout_secs: execution_limits.partition_timeout_secs,
-                                destination_namespace_mode: naming.namespace_mode,
-                                destination_namespace_format: naming.namespace_format,
-                                destination_table_prefix: naming.table_prefix,
-                                tags: resolved_tags,
-                                created_by: actor.id(),
-                                created_at: now,
-                            };
-                            sync_pipeline_schedule_projections(&mut created);
-                            guard.index_pipeline(&created);
-                            if !assigned_tag_ids.is_empty() {
-                                guard
-                                    .pipeline_tag_assignments
-                                    .insert(created.id, assigned_tag_ids);
-                            }
-                            guard.pipelines.insert(created.id, created.clone());
-                            (created, Vec::new())
-                        }
-                    };
-
-                    let script_events = diff_post_job_script_audit_events(
-                        actor,
-                        pipeline.id,
-                        &prev_scripts,
-                        &pipeline.post_job_scripts,
-                    );
-                    let mode_label = match import_mode {
-                        PipelineImportMode::Create => "create",
-                        PipelineImportMode::Update => "update",
-                    };
-                    let audit_event = AuditEvent {
-                        actor_id: Some(actor.id()),
-                        actor_role: actor.primary_role_label(),
-                        action: "pipeline.import".to_owned(),
-                        resource_kind: "pipeline".to_owned(),
-                        resource_id: pipeline.id.to_string(),
-                        metadata: json!({
-                            "mode": mode_label,
-                            "export_version": export_version,
-                            "name": pipeline.name,
-                            "connection_id": pipeline.connection_id,
-                            "sink_id": pipeline.sink_id,
-                            "policy_id": pipeline.policy_id,
-                            "policy_version": pipeline.policy_version,
-                            "target_mode": target_mode_label(pipeline.target_mode),
-                            "drift_policy": pipeline.drift_policy.as_str(),
-                            "schedule_cron": pipeline.schedule_cron,
-                            "schedule_timezone": pipeline.schedule_timezone,
-                            "schedule_enabled": pipeline.schedule_enabled,
-                            "next_run_at": pipeline.next_run_at,
-                            "overrides_applied": overrides_applied,
-                            "post_job_script_count": pipeline.post_job_scripts.len(),
-                        }),
-                        ..Default::default()
-                    };
-                    let mut audit_events = Vec::with_capacity(1 + script_events.len());
-                    audit_events.push(audit_event);
-                    audit_events.extend(script_events);
+                    let (sink, pv) = guard.lookup_pipeline_sink_and_policy_version(
+                        next_sink_id,
+                        next_policy_id,
+                        next_policy_version,
+                    )?;
                     Ok((
-                        ImportPipelineCommitOutcome::Committed(Box::new(pipeline)),
-                        audit_events,
+                        PipelineSinkValidationSnapshot::from_sink(sink),
+                        PipelinePolicyVersionTablesSnapshot::from_policy_version(pv),
                     ))
-                })
-                .await?;
+                },
+                // Phase 2: Run post-job SQL validation and destination naming resolution off-lock
+                // in `spawn_blocking`.
+                |(sink_snapshot, pv_snapshot)| {
+                    let sink_for_blocking = sink_snapshot.clone();
+                    let tables_for_blocking = pv_snapshot.tables.clone();
+                    let scripts_for_blocking = Arc::clone(post_job_scripts_ref);
+                    let format_for_blocking = cfg_destination_namespace_format.clone();
+                    let prefix_for_blocking = cfg_destination_table_prefix.clone();
+                    move || {
+                        let post_job_scripts = validate_and_normalize_post_job_scripts_for_sink(
+                            &scripts_for_blocking,
+                            &sink_for_blocking,
+                        )?;
+                        let naming = validate_and_normalize_pipeline_naming_from_snapshot(
+                            &sink_for_blocking,
+                            &tables_for_blocking,
+                            Some(cfg_destination_namespace_mode),
+                            format_for_blocking,
+                            prefix_for_blocking,
+                        )?;
+                        Ok((post_job_scripts, naming))
+                    }
+                },
+                // Phase 3: Re-verify target pipeline, active run, name uniqueness, bindings,
+                // freshness, and commit atomically.
+                |attempt, (sink_snapshot, pv_snapshot), precomputed| async move {
+                    let mut precomputed_slot = Some(precomputed);
+                    self.audited_write_many(max_audit_events, |guard| {
+                        let existing = match import_mode {
+                            PipelineImportMode::Create => None,
+                            PipelineImportMode::Update => {
+                                let target_id = target_pipeline_id.ok_or_else(|| {
+                                    ServerError::BadRequest(
+                                        "target_pipeline_id: required when mode is `update`"
+                                            .to_owned(),
+                                    )
+                                })?;
+                                let found =
+                                    guard.pipelines.get(&target_id).cloned().ok_or_else(|| {
+                                        ServerError::NotFound {
+                                            resource: "pipeline",
+                                            id: target_id.to_string(),
+                                        }
+                                    })?;
+                                if let Some(active_run) = guard.find_blocking_active_run(target_id)
+                                {
+                                    return Err(ServerError::Conflict(format!(
+                                        "pipeline `{}` cannot be updated while run `{}` is {}",
+                                        found.name,
+                                        active_run.id,
+                                        run_status_label(active_run.status)
+                                    )));
+                                }
+                                Some(found)
+                            }
+                        };
 
-            match outcome {
-                ImportPipelineCommitOutcome::Committed(pipeline) => break *pipeline,
-                ImportPipelineCommitOutcome::Retry => {
-                    attempt += 1;
-                }
-            }
-        };
+                        let exclude_id = existing.as_ref().map(|p| p.id);
+                        if guard
+                            .pipelines
+                            .values()
+                            .any(|p| Some(p.id) != exclude_id && p.name == *next_name_ref)
+                        {
+                            return Err(ServerError::Conflict(format!(
+                                "pipeline `{next_name_ref}` already exists"
+                            )));
+                        }
+
+                        guard.validate_pipeline_write_bindings(
+                            next_connection_id,
+                            next_sink_id,
+                            next_policy_id,
+                            next_policy_version,
+                            cfg_target_mode,
+                        )?;
+                        let (sink, pv) = guard.lookup_pipeline_sink_and_policy_version(
+                            next_sink_id,
+                            next_policy_id,
+                            next_policy_version,
+                        )?;
+
+                        let is_fresh = PipelineSinkValidationSnapshot::from_sink(sink)
+                            == sink_snapshot
+                            && pv_snapshot.matches_policy_version(pv);
+
+                        let (post_job_scripts, naming) = if is_fresh {
+                            precomputed_slot.take().ok_or_else(|| {
+                                ServerError::Internal(
+                                    "missing precomputed import_pipeline validation".to_owned(),
+                                )
+                            })?
+                        } else if attempt < MAX_PIPELINE_MUTATION_PRECOMPUTE_RETRIES {
+                            return Ok((PipelineCommitOutcome::Retry, Vec::new()));
+                        } else {
+                            let scripts = validate_and_normalize_post_job_scripts(
+                                post_job_scripts_ref,
+                                sink,
+                            )?;
+                            let naming = validate_and_normalize_pipeline_naming(
+                                sink,
+                                pv,
+                                Some(cfg_destination_namespace_mode),
+                                cfg_destination_namespace_format.clone(),
+                                cfg_destination_table_prefix.clone(),
+                            )?;
+                            (scripts, naming)
+                        };
+
+                        let (assigned_tag_ids, resolved_tags) =
+                            validate_and_resolve_pipeline_tags(guard, next_tag_ids_ref)?;
+
+                        let cleared_to_manual = resolved_schedules_ref.is_empty();
+                        let any_schedule_enabled =
+                            resolved_schedules_ref.iter().any(|entry| entry.enabled);
+                        let clear_pending_freshness = cleared_to_manual
+                            || !any_schedule_enabled
+                            || !cfg_pre_run_freshness_check_enabled;
+
+                        let (pipeline, prev_scripts) = match existing {
+                            Some(prev) => {
+                                let mut updated = Pipeline {
+                                    id: prev.id,
+                                    name: next_name_ref.clone(),
+                                    connection_id: next_connection_id,
+                                    sink_id: next_sink_id,
+                                    policy_id: next_policy_id,
+                                    policy_version: next_policy_version,
+                                    target_mode: cfg_target_mode,
+                                    drift_policy: cfg_drift_policy,
+                                    pre_run_freshness_check_enabled:
+                                        cfg_pre_run_freshness_check_enabled,
+                                    pre_run_freshness_limit_secs: cfg_pre_run_freshness_limit_secs,
+                                    pending_freshness_discovery_job_id: if clear_pending_freshness {
+                                        None
+                                    } else {
+                                        prev.pending_freshness_discovery_job_id
+                                    },
+                                    pending_freshness_scheduled_for: if clear_pending_freshness {
+                                        None
+                                    } else {
+                                        prev.pending_freshness_scheduled_for
+                                    },
+                                    pending_freshness_snapshot_at: if clear_pending_freshness {
+                                        None
+                                    } else {
+                                        prev.pending_freshness_snapshot_at
+                                    },
+                                    schedule_cron: None,
+                                    schedule_timezone: None,
+                                    schedule_enabled: false,
+                                    next_run_at: None,
+                                    last_scheduled_at: prev.last_scheduled_at,
+                                    schedules: resolved_schedules_ref.clone(),
+                                    consecutive_failures: prev.consecutive_failures,
+                                    first_failure_at: prev.first_failure_at,
+                                    failure_warning_sent_at: prev.failure_warning_sent_at,
+                                    auto_disabled_at: if cleared_to_manual || any_schedule_enabled {
+                                        None
+                                    } else {
+                                        prev.auto_disabled_at
+                                    },
+                                    auto_disable_reason: if cleared_to_manual
+                                        || any_schedule_enabled
+                                    {
+                                        None
+                                    } else {
+                                        prev.auto_disable_reason.clone()
+                                    },
+                                    failure_warning_count: cfg_failure_warning_count,
+                                    failure_warning_window_hours: cfg_failure_warning_window_hours,
+                                    failure_auto_disable_count: cfg_failure_auto_disable_count,
+                                    failure_auto_disable_window_hours:
+                                        cfg_failure_auto_disable_window_hours,
+                                    post_job_scripts,
+                                    retry_max_attempts: retry_policy.max_attempts,
+                                    retry_initial_delay_secs: retry_policy.initial_delay_secs,
+                                    retry_max_delay_secs: retry_policy.max_delay_secs,
+                                    retry_backoff_multiplier: retry_policy.backoff_multiplier,
+                                    max_concurrent_partitions: execution_limits
+                                        .max_concurrent_partitions,
+                                    run_timeout_secs: execution_limits.run_timeout_secs,
+                                    partition_timeout_secs: execution_limits.partition_timeout_secs,
+                                    destination_namespace_mode: naming.namespace_mode,
+                                    destination_namespace_format: naming.namespace_format,
+                                    destination_table_prefix: naming.table_prefix,
+                                    tags: resolved_tags,
+                                    created_by: prev.created_by,
+                                    created_at: prev.created_at,
+                                };
+                                sync_pipeline_schedule_projections(&mut updated);
+                                if assigned_tag_ids.is_empty() {
+                                    guard.pipeline_tag_assignments.remove(&updated.id);
+                                } else {
+                                    guard
+                                        .pipeline_tag_assignments
+                                        .insert(updated.id, assigned_tag_ids);
+                                }
+                                guard.replace_pipeline(updated.clone());
+                                (updated, prev.post_job_scripts)
+                            }
+                            None => {
+                                let mut created = Pipeline {
+                                    id: Uuid::new_v4(),
+                                    name: next_name_ref.clone(),
+                                    connection_id: next_connection_id,
+                                    sink_id: next_sink_id,
+                                    policy_id: next_policy_id,
+                                    policy_version: next_policy_version,
+                                    target_mode: cfg_target_mode,
+                                    drift_policy: cfg_drift_policy,
+                                    pre_run_freshness_check_enabled:
+                                        cfg_pre_run_freshness_check_enabled,
+                                    pre_run_freshness_limit_secs: cfg_pre_run_freshness_limit_secs,
+                                    pending_freshness_discovery_job_id: None,
+                                    pending_freshness_scheduled_for: None,
+                                    pending_freshness_snapshot_at: None,
+                                    schedule_cron: None,
+                                    schedule_timezone: None,
+                                    schedule_enabled: false,
+                                    next_run_at: None,
+                                    last_scheduled_at: None,
+                                    schedules: resolved_schedules_ref.clone(),
+                                    consecutive_failures: 0,
+                                    first_failure_at: None,
+                                    failure_warning_sent_at: None,
+                                    auto_disabled_at: None,
+                                    auto_disable_reason: None,
+                                    failure_warning_count: cfg_failure_warning_count,
+                                    failure_warning_window_hours: cfg_failure_warning_window_hours,
+                                    failure_auto_disable_count: cfg_failure_auto_disable_count,
+                                    failure_auto_disable_window_hours:
+                                        cfg_failure_auto_disable_window_hours,
+                                    post_job_scripts,
+                                    retry_max_attempts: retry_policy.max_attempts,
+                                    retry_initial_delay_secs: retry_policy.initial_delay_secs,
+                                    retry_max_delay_secs: retry_policy.max_delay_secs,
+                                    retry_backoff_multiplier: retry_policy.backoff_multiplier,
+                                    max_concurrent_partitions: execution_limits
+                                        .max_concurrent_partitions,
+                                    run_timeout_secs: execution_limits.run_timeout_secs,
+                                    partition_timeout_secs: execution_limits.partition_timeout_secs,
+                                    destination_namespace_mode: naming.namespace_mode,
+                                    destination_namespace_format: naming.namespace_format,
+                                    destination_table_prefix: naming.table_prefix,
+                                    tags: resolved_tags,
+                                    created_by: actor.id(),
+                                    created_at: now,
+                                };
+                                sync_pipeline_schedule_projections(&mut created);
+                                guard.index_pipeline(&created);
+                                if !assigned_tag_ids.is_empty() {
+                                    guard
+                                        .pipeline_tag_assignments
+                                        .insert(created.id, assigned_tag_ids);
+                                }
+                                guard.pipelines.insert(created.id, created.clone());
+                                (created, Vec::new())
+                            }
+                        };
+
+                        let script_events = diff_post_job_script_audit_events(
+                            actor,
+                            pipeline.id,
+                            &prev_scripts,
+                            &pipeline.post_job_scripts,
+                        );
+                        let mode_label = match import_mode {
+                            PipelineImportMode::Create => "create",
+                            PipelineImportMode::Update => "update",
+                        };
+                        let audit_event = AuditEvent {
+                            actor_id: Some(actor.id()),
+                            actor_role: actor.primary_role_label(),
+                            action: "pipeline.import".to_owned(),
+                            resource_kind: "pipeline".to_owned(),
+                            resource_id: pipeline.id.to_string(),
+                            metadata: json!({
+                                "mode": mode_label,
+                                "export_version": export_version,
+                                "name": pipeline.name,
+                                "connection_id": pipeline.connection_id,
+                                "sink_id": pipeline.sink_id,
+                                "policy_id": pipeline.policy_id,
+                                "policy_version": pipeline.policy_version,
+                                "target_mode": target_mode_label(pipeline.target_mode),
+                                "drift_policy": pipeline.drift_policy.as_str(),
+                                "schedule_cron": pipeline.schedule_cron,
+                                "schedule_timezone": pipeline.schedule_timezone,
+                                "schedule_enabled": pipeline.schedule_enabled,
+                                "next_run_at": pipeline.next_run_at,
+                                "overrides_applied": overrides_applied,
+                                "post_job_script_count": pipeline.post_job_scripts.len(),
+                            }),
+                            ..Default::default()
+                        };
+                        let mut audit_events = Vec::with_capacity(1 + script_events.len());
+                        audit_events.push(audit_event);
+                        audit_events.extend(script_events);
+                        Ok((
+                            PipelineCommitOutcome::Committed(Box::new(pipeline)),
+                            audit_events,
+                        ))
+                    })
+                    .await
+                },
+            )
+            .await?;
 
         Ok(result_pipeline)
     }
@@ -22865,181 +22911,66 @@ impl MetadataStore for InMemoryStore {
 
         let now = Timestamp::now();
         let req_schedule_enabled = req.schedule_enabled;
+        let policy_overrides = PipelineSchedulePolicyOverrides {
+            failure_warning_count: req.failure_warning_count,
+            failure_warning_window_hours: req.failure_warning_window_hours,
+            failure_auto_disable_count: req.failure_auto_disable_count,
+            failure_auto_disable_window_hours: req.failure_auto_disable_window_hours,
+            retry_max_attempts: req.retry_max_attempts,
+            retry_initial_delay_secs: req.retry_initial_delay_secs,
+            retry_max_delay_secs: req.retry_max_delay_secs,
+            retry_backoff_multiplier: req.retry_backoff_multiplier,
+            max_concurrent_partitions: req.max_concurrent_partitions,
+            run_timeout_secs: req.run_timeout_secs,
+            partition_timeout_secs: req.partition_timeout_secs,
+        };
+        let incoming_schedules_ref = &incoming_schedules;
+        let parsed_incoming_ref = &parsed_incoming;
+        let parsed_incoming_tz_ref = &parsed_incoming_tz;
 
-        struct UpdatePipelineScheduleSnapshot {
-            schedules: Vec<PipelineScheduleEntry>,
-            scalar: PipelineScalarScheduleSnapshot,
-            last_scheduled_at: Option<Timestamp>,
-        }
-
-        enum UpdatePipelineScheduleCommitOutcome {
-            Committed(Box<Pipeline>),
-            Retry,
-        }
-
-        let mut attempt = 0usize;
-        loop {
+        self.run_pipeline_mutation_with_precompute(
+            "update_pipeline_schedule validation task failed",
             // Phase 1: Validate failure thresholds, retry/execution limits, and snapshot existing
             // pipeline schedule state under a short read lock.
-            let snapshot = {
-                let guard = self.read()?;
-                let pipeline = guard
-                    .pipelines
-                    .get(&pipeline_id)
-                    .ok_or(ServerError::NotFound {
-                        resource: "pipeline",
-                        id: pipeline_id.to_string(),
-                    })?;
-
-                let next_warn_count = match req.failure_warning_count {
-                    Some(v) => v,
-                    None => pipeline.failure_warning_count,
-                };
-                let next_warn_window_hours = req
-                    .failure_warning_window_hours
-                    .unwrap_or(pipeline.failure_warning_window_hours);
-                let next_auto_disable_count = match req.failure_auto_disable_count {
-                    Some(v) => v,
-                    None => pipeline.failure_auto_disable_count,
-                };
-                let next_auto_disable_window_hours = req
-                    .failure_auto_disable_window_hours
-                    .unwrap_or(pipeline.failure_auto_disable_window_hours);
-
-                if let Some(warn) = next_warn_count
-                    && warn < 1
-                {
-                    return Err(ServerError::Validation(
-                        "failure_warning_count must be at least 1".to_owned(),
-                    ));
-                }
-                if let Some(disable) = next_auto_disable_count
-                    && disable < 1
-                {
-                    return Err(ServerError::Validation(
-                        "failure_auto_disable_count must be at least 1".to_owned(),
-                    ));
-                }
-                if let (Some(warn), Some(disable)) = (next_warn_count, next_auto_disable_count)
-                    && warn >= disable
-                {
-                    return Err(ServerError::Validation(
-                        "failure_warning_count must be strictly less than failure_auto_disable_count"
-                            .to_owned(),
-                    ));
-                }
-                if next_warn_window_hours < 1 {
-                    return Err(ServerError::Validation(
-                        "failure_warning_window_hours must be at least 1".to_owned(),
-                    ));
-                }
-                if next_auto_disable_window_hours < 1 {
-                    return Err(ServerError::Validation(
-                        "failure_auto_disable_window_hours must be at least 1".to_owned(),
-                    ));
-                }
-
-                let _ = resolve_retry_policy(
-                    req.retry_max_attempts,
-                    req.retry_initial_delay_secs,
-                    req.retry_max_delay_secs,
-                    req.retry_backoff_multiplier,
-                    Some(pipeline),
-                )?;
-                let _ = resolve_execution_limits(
-                    req.max_concurrent_partitions,
-                    req.run_timeout_secs,
-                    req.partition_timeout_secs,
-                    Some(pipeline),
-                )?;
-
-                UpdatePipelineScheduleSnapshot {
-                    schedules: pipeline.schedules.clone(),
-                    scalar: PipelineScalarScheduleSnapshot::from_pipeline(pipeline),
-                    last_scheduled_at: pipeline.last_scheduled_at,
-                }
-            };
-
-            let incoming_schedules_for_blocking = incoming_schedules.clone();
-            let parsed_incoming_for_blocking = parsed_incoming.clone();
-            let parsed_tz_for_blocking = parsed_incoming_tz.clone();
-            let existing_schedules_for_blocking = snapshot.schedules.clone();
-            let existing_scalar_for_blocking = snapshot.scalar.clone();
-            let existing_last_scheduled_at = snapshot.last_scheduled_at;
-
-            #[cfg(test)]
-            let precompute_gate = self
-                .pipeline_validation_blocking_gate
-                .lock()
-                .ok()
-                .and_then(|slot| slot.clone());
-
+            |guard| {
+                let pipeline =
+                    guard
+                        .pipelines
+                        .get(&pipeline_id)
+                        .ok_or(ServerError::NotFound {
+                            resource: "pipeline",
+                            id: pipeline_id.to_string(),
+                        })?;
+                let _ = validate_pipeline_schedule_policies(pipeline, &policy_overrides)?;
+                Ok(UpdatePipelineScheduleSnapshot::from_pipeline(pipeline))
+            },
             // Phase 2: Run cron parsing and timezone next-run calculation off-lock in
             // `spawn_blocking`.
-            let precomputed = tokio::task::spawn_blocking(move || -> Result<_> {
-                #[cfg(test)]
-                if let Some((entered, release)) = precompute_gate {
-                    entered.wait();
-                    release.wait();
-                }
-
-                if let Some(ref inputs) = incoming_schedules_for_blocking {
-                    let entries = validate_and_resolve_schedule_entries(
-                        inputs,
-                        &existing_schedules_for_blocking,
-                        now,
-                    )?;
-                    let cleared = entries.is_empty();
-                    Ok((entries, cleared))
-                } else if parsed_incoming_for_blocking.is_none()
-                    && parsed_tz_for_blocking.is_none()
-                    && let Some(desired_enabled) = req_schedule_enabled
-                    && existing_schedules_for_blocking.len() > 1
-                {
-                    let mut entries = existing_schedules_for_blocking;
-                    for entry in &mut entries {
-                        entry.enabled = desired_enabled;
-                        entry.next_run_at = if desired_enabled {
-                            Some(
-                                compute_next_run_in_tz(&entry.cron, entry.timezone.as_deref(), now)
-                                    .map_err(|err| ServerError::BadRequest(err.to_string()))?,
-                            )
-                        } else {
-                            None
-                        };
-                    }
-                    Ok((entries, false))
-                } else {
-                    let clearing = matches!(parsed_incoming_for_blocking, Some(None));
-                    let resolved_schedule = resolve_pipeline_schedule_from_snapshot(
-                        Some(&existing_scalar_for_blocking),
+            |snapshot| {
+                let incoming_schedules_for_blocking = incoming_schedules_ref.clone();
+                let parsed_incoming_for_blocking = parsed_incoming_ref.clone();
+                let parsed_tz_for_blocking = parsed_incoming_tz_ref.clone();
+                let existing_snapshot_for_blocking = UpdatePipelineScheduleSnapshot {
+                    schedules: snapshot.schedules.clone(),
+                    scalar: snapshot.scalar.clone(),
+                    last_scheduled_at: snapshot.last_scheduled_at,
+                };
+                move || {
+                    resolve_updated_pipeline_schedules(
+                        &existing_snapshot_for_blocking,
+                        incoming_schedules_for_blocking.as_deref(),
                         parsed_incoming_for_blocking,
                         parsed_tz_for_blocking,
-                        ScheduleEnablePolicy::InheritOrOverride(req_schedule_enabled),
-                        true,
+                        req_schedule_enabled,
                         now,
-                    )?;
-                    let entries = apply_scalar_schedule_update(
-                        &existing_schedules_for_blocking,
-                        &resolved_schedule,
-                        clearing,
-                        existing_last_scheduled_at,
-                    )?;
-                    Ok((entries, clearing))
+                    )
                 }
-            })
-            .await
-            .map_err(|err| {
-                ServerError::Internal(format!(
-                    "update_pipeline_schedule validation task failed: {err}"
-                ))
-            })??;
-
+            },
             // Phase 3: Re-verify pipeline existence, thresholds, schedule freshness, and commit
             // atomically.
-            let mut precomputed_slot = Some(precomputed);
-            let outcome = self
-                .audited_write_optional(|guard| {
+            |attempt, snapshot, precomputed| async move {
+                let mut precomputed_slot = Some(precomputed);
+                self.audited_write_optional(|guard| {
                     let pipeline =
                         guard
                             .pipelines
@@ -23049,68 +22980,8 @@ impl MetadataStore for InMemoryStore {
                                 id: pipeline_id.to_string(),
                             })?;
 
-                    let next_warn_count = match req.failure_warning_count {
-                        Some(v) => v,
-                        None => pipeline.failure_warning_count,
-                    };
-                    let next_warn_window_hours = req
-                        .failure_warning_window_hours
-                        .unwrap_or(pipeline.failure_warning_window_hours);
-                    let next_auto_disable_count = match req.failure_auto_disable_count {
-                        Some(v) => v,
-                        None => pipeline.failure_auto_disable_count,
-                    };
-                    let next_auto_disable_window_hours = req
-                        .failure_auto_disable_window_hours
-                        .unwrap_or(pipeline.failure_auto_disable_window_hours);
-
-                    if let Some(warn) = next_warn_count
-                        && warn < 1
-                    {
-                        return Err(ServerError::Validation(
-                            "failure_warning_count must be at least 1".to_owned(),
-                        ));
-                    }
-                    if let Some(disable) = next_auto_disable_count
-                        && disable < 1
-                    {
-                        return Err(ServerError::Validation(
-                            "failure_auto_disable_count must be at least 1".to_owned(),
-                        ));
-                    }
-                    if let (Some(warn), Some(disable)) =
-                        (next_warn_count, next_auto_disable_count)
-                        && warn >= disable
-                    {
-                        return Err(ServerError::Validation(
-                            "failure_warning_count must be strictly less than failure_auto_disable_count"
-                                .to_owned(),
-                        ));
-                    }
-                    if next_warn_window_hours < 1 {
-                        return Err(ServerError::Validation(
-                            "failure_warning_window_hours must be at least 1".to_owned(),
-                        ));
-                    }
-                    if next_auto_disable_window_hours < 1 {
-                        return Err(ServerError::Validation(
-                            "failure_auto_disable_window_hours must be at least 1".to_owned(),
-                        ));
-                    }
-
-                    let retry_policy = resolve_retry_policy(
-                        req.retry_max_attempts,
-                        req.retry_initial_delay_secs,
-                        req.retry_max_delay_secs,
-                        req.retry_backoff_multiplier,
-                        Some(pipeline),
-                    )?;
-                    let execution_limits = resolve_execution_limits(
-                        req.max_concurrent_partitions,
-                        req.run_timeout_secs,
-                        req.partition_timeout_secs,
-                        Some(pipeline),
-                    )?;
+                    let policies =
+                        validate_pipeline_schedule_policies(pipeline, &policy_overrides)?;
 
                     let is_fresh = pipeline.schedules == snapshot.schedules
                         && PipelineScalarScheduleSnapshot::from_pipeline(pipeline)
@@ -23125,54 +22996,18 @@ impl MetadataStore for InMemoryStore {
                             )
                         })?
                     } else if attempt < MAX_PIPELINE_MUTATION_PRECOMPUTE_RETRIES {
-                        return Ok((UpdatePipelineScheduleCommitOutcome::Retry, None));
-                    } else if let Some(ref inputs) = incoming_schedules {
-                        let entries = validate_and_resolve_schedule_entries(
-                            inputs,
-                            &pipeline.schedules,
-                            now,
-                        )?;
-                        let cleared = entries.is_empty();
-                        (entries, cleared)
-                    } else if parsed_incoming.is_none()
-                        && parsed_incoming_tz.is_none()
-                        && let Some(desired_enabled) = req_schedule_enabled
-                        && pipeline.schedules.len() > 1
-                    {
-                        let mut entries = pipeline.schedules.clone();
-                        for entry in &mut entries {
-                            entry.enabled = desired_enabled;
-                            entry.next_run_at = if desired_enabled {
-                                Some(
-                                    compute_next_run_in_tz(
-                                        &entry.cron,
-                                        entry.timezone.as_deref(),
-                                        now,
-                                    )
-                                    .map_err(|err| ServerError::BadRequest(err.to_string()))?,
-                                )
-                            } else {
-                                None
-                            };
-                        }
-                        (entries, false)
+                        return Ok((PipelineCommitOutcome::Retry, None));
                     } else {
-                        let clearing = matches!(parsed_incoming, Some(None));
-                        let resolved_schedule = resolve_pipeline_schedule(
-                            Some(pipeline),
-                            parsed_incoming.clone(),
-                            parsed_incoming_tz.clone(),
-                            ScheduleEnablePolicy::InheritOrOverride(req_schedule_enabled),
-                            true,
+                        let current_snapshot =
+                            UpdatePipelineScheduleSnapshot::from_pipeline(pipeline);
+                        resolve_updated_pipeline_schedules(
+                            &current_snapshot,
+                            incoming_schedules_ref.as_deref(),
+                            parsed_incoming_ref.clone(),
+                            parsed_incoming_tz_ref.clone(),
+                            req_schedule_enabled,
                             now,
-                        )?;
-                        let entries = apply_scalar_schedule_update(
-                            &pipeline.schedules,
-                            &resolved_schedule,
-                            clearing,
-                            pipeline.last_scheduled_at,
-                        )?;
-                        (entries, clearing)
+                        )?
                     };
 
                     let was_enabled = pipeline.schedule_enabled;
@@ -23192,20 +23027,24 @@ impl MetadataStore for InMemoryStore {
                                 pipeline.auto_disable_reason = None;
                             }
 
-                            pipeline.failure_warning_count = next_warn_count;
-                            pipeline.failure_warning_window_hours = next_warn_window_hours;
-                            pipeline.failure_auto_disable_count = next_auto_disable_count;
+                            pipeline.failure_warning_count = policies.failure_warning_count;
+                            pipeline.failure_warning_window_hours =
+                                policies.failure_warning_window_hours;
+                            pipeline.failure_auto_disable_count =
+                                policies.failure_auto_disable_count;
                             pipeline.failure_auto_disable_window_hours =
-                                next_auto_disable_window_hours;
-                            pipeline.retry_max_attempts = retry_policy.max_attempts;
-                            pipeline.retry_initial_delay_secs = retry_policy.initial_delay_secs;
-                            pipeline.retry_max_delay_secs = retry_policy.max_delay_secs;
-                            pipeline.retry_backoff_multiplier = retry_policy.backoff_multiplier;
+                                policies.failure_auto_disable_window_hours;
+                            pipeline.retry_max_attempts = policies.retry_policy.max_attempts;
+                            pipeline.retry_initial_delay_secs =
+                                policies.retry_policy.initial_delay_secs;
+                            pipeline.retry_max_delay_secs = policies.retry_policy.max_delay_secs;
+                            pipeline.retry_backoff_multiplier =
+                                policies.retry_policy.backoff_multiplier;
                             pipeline.max_concurrent_partitions =
-                                execution_limits.max_concurrent_partitions;
-                            pipeline.run_timeout_secs = execution_limits.run_timeout_secs;
+                                policies.execution_limits.max_concurrent_partitions;
+                            pipeline.run_timeout_secs = policies.execution_limits.run_timeout_secs;
                             pipeline.partition_timeout_secs =
-                                execution_limits.partition_timeout_secs;
+                                policies.execution_limits.partition_timeout_secs;
 
                             if pipeline.schedule_enabled && (!was_enabled || was_auto_disabled) {
                                 pipeline.consecutive_failures = 0;
@@ -23249,19 +23088,14 @@ impl MetadataStore for InMemoryStore {
                         ..Default::default()
                     };
                     Ok((
-                        UpdatePipelineScheduleCommitOutcome::Committed(Box::new(updated)),
+                        PipelineCommitOutcome::Committed(Box::new(updated)),
                         Some(audit_event),
                     ))
                 })
-                .await?;
-
-            match outcome {
-                UpdatePipelineScheduleCommitOutcome::Committed(updated) => return Ok(*updated),
-                UpdatePipelineScheduleCommitOutcome::Retry => {
-                    attempt += 1;
-                }
-            }
-        }
+                .await
+            },
+        )
+        .await
     }
 
     async fn bulk_update_pipeline_schedule(
@@ -30079,25 +29913,6 @@ fn resolve_pipeline_schedule_from_snapshot(
         enabled,
         next_run_at,
     })
-}
-
-fn resolve_pipeline_schedule(
-    existing: Option<&Pipeline>,
-    parsed_incoming_cron: Option<Option<CronSchedule>>,
-    parsed_incoming_tz: Option<Option<(String, TimeZone)>>,
-    enable_policy: ScheduleEnablePolicy,
-    recompute_unchanged_active: bool,
-    now: Timestamp,
-) -> Result<ResolvedSchedule> {
-    let snapshot = existing.map(PipelineScalarScheduleSnapshot::from_pipeline);
-    resolve_pipeline_schedule_from_snapshot(
-        snapshot.as_ref(),
-        parsed_incoming_cron,
-        parsed_incoming_tz,
-        enable_policy,
-        recompute_unchanged_active,
-        now,
-    )
 }
 
 fn format_auto_disable_reason(
