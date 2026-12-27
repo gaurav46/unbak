@@ -1091,7 +1091,7 @@ async fn unwrap_and_parse_probe_secret<T, H: Into<String>>(
     d: &ProbeSecretDescriptor,
     parse: impl FnOnce(&SecretBytes) -> std::result::Result<T, (String, H)>,
 ) -> std::result::Result<Option<T>, ProbeStepResult> {
-    let fail = |m: String, h: &str| fatal_step(d.step_name, started, m, Some(h.to_owned()));
+    let fail = |m: String, h: String| fatal_step(d.step_name, started, m, Some(h));
     let wrapped = match (wrapped, secret_id) {
         (Some(w), _) => w,
         (None, Some(id)) => {
@@ -1100,23 +1100,23 @@ async fn unwrap_and_parse_probe_secret<T, H: Into<String>>(
                     "{} `{id}` does not have a KEK-wrapped envelope available for worker unwrapping",
                     d.missing_subject
                 ),
-                d.missing_hint,
+                d.missing_hint.into(),
             ));
         }
         (None, None) => return Ok(None),
     };
     if !(d.is_allowed_purpose)(&wrapped.purpose) {
-        return Err(fail(d.purpose_msg.into(), d.purpose_hint));
+        return Err(fail(d.purpose_msg.into(), d.purpose_hint.into()));
     }
     let Some(kek) = runtime.kek_provider.as_ref() else {
-        return Err(fail(d.no_kek_msg.into(), d.no_kek_hint));
+        return Err(fail(d.no_kek_msg.into(), d.no_kek_hint.into()));
     };
     let secret_bytes = unwrap_wrapped_secret(kek, wrapped)
         .await
-        .map_err(|e| fail(format!("{}: {e}", d.unwrap_prefix), d.unwrap_hint))?;
+        .map_err(|e| fail(format!("{}: {e}", d.unwrap_prefix), d.unwrap_hint.into()))?;
     let parsed = parse(&secret_bytes);
     drop(secret_bytes);
-    parsed.map(Some).map_err(|(m, h)| fail(m, &h.into()))
+    parsed.map(Some).map_err(|(m, h)| fail(m, h.into()))
 }
 
 async fn unwrap_lease_credentials(
