@@ -34,7 +34,7 @@ import type {
 } from '../api/types';
 import { ActionGuardrailField } from '../components/ActionGuardrailField';
 import { ActionButton, Checkbox, Select, TextArea, TextInput } from '../components/FormControls';
-import { LoadingStatus } from '../components/LiveStatusRegion';
+import { LiveStatusRegion, LoadingStatus } from '../components/LiveStatusRegion';
 import type { PickerQueryStatus } from '../components/PickerQueryState';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import { SchemaDriftInlineBadge } from '../components/SchemaChangesPanel';
@@ -74,6 +74,62 @@ import {
 import { observeElementRectWithFallback } from '../lib/virtualizer';
 import { restoreFocusOrFallback, useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 import { useDismissiblePopover } from '../lib/useDismissiblePopover';
+import { useFocusHandoff, type FocusHandoff } from '../lib/useFocusHandoff';
+
+function fkOverrideTargetKey(rowKey: string): string {
+  return `fk-override:${rowKey}`;
+}
+
+function fkConflictOverrideTargetKey(rowKey: string): string {
+  return `fk-conflict-override:${rowKey}`;
+}
+
+function fkRevertTargetKey(rowKey: string): string {
+  return `fk-revert:${rowKey}`;
+}
+
+function fkConflictRevertTargetKey(rowKey: string): string {
+  return `fk-conflict-revert:${rowKey}`;
+}
+
+function fkSelectTargetKey(rowKey: string): string {
+  return `fk-select:${rowKey}`;
+}
+
+/**
+ * Adapts `useFocusHandoff.register` callback refs to `RefObject<HTMLSelectElement | null>`
+ * instances compatible with `ActionGuardrailField.selectRef`.
+ */
+function useSelectFocusRefRegistry(
+  register: FocusHandoff['register'],
+): (rowKey: string) => RefObject<HTMLSelectElement | null> {
+  const selectRefsRef = useRef<Map<string, RefObject<HTMLSelectElement | null>>>(new Map());
+
+  return useCallback(
+    (rowKey: string): RefObject<HTMLSelectElement | null> => {
+      let refObj = selectRefsRef.current.get(rowKey);
+      if (!refObj) {
+        let currentNode: HTMLSelectElement | null = null;
+        const targetKey = fkSelectTargetKey(rowKey);
+        refObj = {
+          get current() {
+            return currentNode;
+          },
+          set current(node: HTMLSelectElement | null) {
+            currentNode = node;
+            register(targetKey)(node);
+            if (!node) {
+              selectRefsRef.current.delete(rowKey);
+            }
+          },
+        };
+        selectRefsRef.current.set(rowKey, refObj);
+      }
+      return refObj;
+    },
+    [register],
+  );
+}
 
 export function defaultColumnAction(
   label: ClassificationLabel | null,
@@ -262,6 +318,12 @@ interface PolicyColumnGridProps {
     inheritance: ColumnFkInheritanceDto,
   ) => void;
   onRevertFkInheritance?: (tableKey: string, columnName: string) => void;
+  /**
+   * Whether `PolicyColumnGrid` should announce FK Override/Revert transitions in its own
+   * visually hidden `LiveStatusRegion`. Set to `false` when the parent screen already announces
+   * those transitions in a persistent screen-level `LiveStatusRegion`. Defaults to `true`.
+   */
+  announceFkStatus?: boolean;
 }
 
 const GRID_LAYOUTS = {
@@ -536,8 +598,12 @@ export function PolicyColumnGrid({
   onFilterSimilarColumns,
   onOverrideFkInheritance,
   onRevertFkInheritance,
+  announceFkStatus = true,
 }: PolicyColumnGridProps) {
   const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const [fkStatusMessage, setFkStatusMessage] = useState<string | null>(null);
+  const fkFocusHandoff = useFocusHandoff([rowHeightDataKey ?? getRow, rowCount]);
+  const getActionSelectRef = useSelectFocusRefRegistry(fkFocusHandoff.register);
   const [activeCommentTarget, setActiveCommentTarget] = useState<ActiveCommentPopoverState | null>(
     null,
   );
@@ -1101,9 +1167,21 @@ export function PolicyColumnGrid({
                             </span>
                             {rowEditable && onOverrideFkInheritance && (
                               <button
+                                ref={fkFocusHandoff.register(fkOverrideTargetKey(rowKey))}
                                 type="button"
                                 aria-label={`Override inherited FK rule for ${ariaLabelName}`}
-                                onClick={() => onOverrideFkInheritance(tKey, name, fkInheritance)}
+                                onClick={() => {
+                                  fkFocusHandoff.requestFocus(
+                                    [fkSelectTargetKey(rowKey), fkRevertTargetKey(rowKey)],
+                                    { waitForRemoval: [fkOverrideTargetKey(rowKey)] },
+                                  );
+                                  if (announceFkStatus) {
+                                    setFkStatusMessage(
+                                      `Overrode inherited FK rule for ${ariaLabelName}.`,
+                                    );
+                                  }
+                                  onOverrideFkInheritance(tKey, name, fkInheritance);
+                                }}
                                 className="shrink-0 rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:border-amber-300 hover:bg-amber-50 hover:text-amber-900 transition-colors"
                               >
                                 Override
@@ -1114,6 +1192,7 @@ export function PolicyColumnGrid({
                           <div className="flex items-center gap-1.5 min-w-0">
                             <div className="min-w-0 flex-1">
                               <ActionGuardrailField
+                                selectRef={getActionSelectRef(rowKey)}
                                 ariaLabel={`Action for ${ariaLabelName}`}
                                 value={col.action}
                                 actions={POLICY_COLUMN_ACTIONS}
@@ -1155,10 +1234,21 @@ export function PolicyColumnGrid({
                             </div>
                             {rowEditable && isFkOverridden && onRevertFkInheritance && (
                               <button
+                                ref={fkFocusHandoff.register(fkRevertTargetKey(rowKey))}
                                 type="button"
                                 aria-label={`Revert ${ariaLabelName} to inherited FK rule`}
                                 title="Revert to inherited parent PK rule"
-                                onClick={() => onRevertFkInheritance(tKey, name)}
+                                onClick={() => {
+                                  fkFocusHandoff.requestFocus([fkOverrideTargetKey(rowKey)], {
+                                    waitForRemoval: [fkRevertTargetKey(rowKey)],
+                                  });
+                                  if (announceFkStatus) {
+                                    setFkStatusMessage(
+                                      `Reverted ${ariaLabelName} to inherited FK rule.`,
+                                    );
+                                  }
+                                  onRevertFkInheritance(tKey, name);
+                                }}
                                 className="inline-flex shrink-0 items-center gap-1 rounded-md border border-emerald-200 bg-emerald-50 px-1.5 py-1 text-[11px] font-medium text-emerald-800 hover:bg-emerald-100 transition-colors"
                               >
                                 <RotateCcw className="h-3 w-3" aria-hidden="true" />
@@ -1169,10 +1259,24 @@ export function PolicyColumnGrid({
                               <div className="flex shrink-0 items-center gap-1">
                                 {onOverrideFkInheritance && (
                                   <button
+                                    ref={fkFocusHandoff.register(
+                                      fkConflictOverrideTargetKey(rowKey),
+                                    )}
                                     type="button"
                                     aria-label={`Override inherited FK rule for ${ariaLabelName}`}
                                     title="Mark current rule as intentional FK override"
-                                    onClick={() => onPatchColumn(tKey, name, { fk_override: true })}
+                                    onClick={() => {
+                                      fkFocusHandoff.requestFocus(
+                                        [fkSelectTargetKey(rowKey), fkRevertTargetKey(rowKey)],
+                                        { waitForRemoval: [fkConflictOverrideTargetKey(rowKey)] },
+                                      );
+                                      if (announceFkStatus) {
+                                        setFkStatusMessage(
+                                          `Overrode inherited FK rule for ${ariaLabelName}.`,
+                                        );
+                                      }
+                                      onOverrideFkInheritance(tKey, name, fkInheritance);
+                                    }}
                                     className="rounded-md border border-amber-300 bg-amber-50 px-1.5 py-1 text-[11px] font-medium text-amber-900 hover:bg-amber-100 transition-colors"
                                   >
                                     Override
@@ -1180,10 +1284,21 @@ export function PolicyColumnGrid({
                                 )}
                                 {onRevertFkInheritance && (
                                   <button
+                                    ref={fkFocusHandoff.register(fkConflictRevertTargetKey(rowKey))}
                                     type="button"
                                     aria-label={`Revert ${ariaLabelName} to inherited FK rule`}
                                     title="Revert to inherited parent PK rule"
-                                    onClick={() => onRevertFkInheritance(tKey, name)}
+                                    onClick={() => {
+                                      fkFocusHandoff.requestFocus([fkOverrideTargetKey(rowKey)], {
+                                        waitForRemoval: [fkConflictRevertTargetKey(rowKey)],
+                                      });
+                                      if (announceFkStatus) {
+                                        setFkStatusMessage(
+                                          `Reverted ${ariaLabelName} to inherited FK rule.`,
+                                        );
+                                      }
+                                      onRevertFkInheritance(tKey, name);
+                                    }}
                                     className="rounded-md border border-emerald-200 bg-emerald-50 px-1.5 py-1 text-[11px] font-medium text-emerald-800 hover:bg-emerald-100 transition-colors"
                                   >
                                     Revert
@@ -1363,6 +1478,15 @@ export function PolicyColumnGrid({
           />
         )}
       </ScrollableRegion>
+      {announceFkStatus && (
+        <LiveStatusRegion
+          message={fkStatusMessage}
+          tone="info"
+          variant="inline"
+          testId="fk-inheritance-status"
+          className="sr-only"
+        />
+      )}
     </>
   );
 }

@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { fireEvent, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
-import type { PolicyColumnRule, PolicyEnvironment } from '../api/types';
+import type { ColumnFkInheritanceDto, PolicyColumnRule, PolicyEnvironment } from '../api/types';
 import { filterColumnRows, type ColumnRowView } from '../lib/policyColumnRows';
 import {
   PolicyColumnFilterBar,
@@ -737,5 +737,201 @@ describe('PolicyColumnGrid keyNameColumn query status states', () => {
     expect(
       within(legacySelect).getByRole('option', { name: 'legacy-missing-key (unregistered)' }),
     ).toBeInTheDocument();
+  });
+});
+
+interface FkHarnessProps {
+  initialStatus: ColumnFkInheritanceDto['status'];
+  initialAction?: PolicyColumnRule['action'];
+  onOverrideSpy?: (
+    tableKey: string,
+    columnName: string,
+    inheritance: ColumnFkInheritanceDto,
+  ) => void;
+  onRevertSpy?: (tableKey: string, columnName: string) => void;
+}
+
+function FkInheritanceGridHarness({
+  initialStatus,
+  initialAction = initialStatus === 'inherited' ? 'keep' : 'redact',
+  onOverrideSpy,
+  onRevertSpy,
+}: FkHarnessProps) {
+  const [status, setStatus] = useState<ColumnFkInheritanceDto['status']>(initialStatus);
+  const [rule, setRule] = useState<PolicyColumnRule>({
+    column: 'patient_id',
+    action: initialAction,
+    classification: 'phi.direct',
+    fk_override: initialStatus === 'overridden',
+  });
+
+  const fkInheritance: ColumnFkInheritanceDto = {
+    constraint_name: 'fk_encounters_patient',
+    is_virtual: false,
+    source_schema: 'dbo',
+    source_table: 'Patients',
+    source_table_ref: 'dbo.Patients',
+    source_column: 'patient_id',
+    inherited_action: 'tokenize',
+    inherited_key_name: 'patient-token-key',
+    status,
+  };
+
+  return (
+    <div>
+      <h2 id="fk-grid-heading">FK Columns</h2>
+      <PolicyColumnGrid
+        scrollContainerTestId="fk-column-grid"
+        scrollContainerAriaLabel="FK test columns"
+        scrollContainerClassName="h-[240px]"
+        tableAriaLabelledBy="fk-grid-heading"
+        rowCount={1}
+        estimateRowHeight={56}
+        initialRect={{ width: 960, height: 240 }}
+        rowHeightDataKey={`${status}:${rule.action}`}
+        getRow={(index): PolicyColumnGridRow | undefined => {
+          if (index !== 0) return undefined;
+          return {
+            rowKey: 'dbo.Encounters.patient_id',
+            tableKey: 'dbo.Encounters',
+            name: 'patient_id',
+            ariaLabelName: 'dbo.Encounters.patient_id',
+            catalogLabel: 'phi.direct',
+            rule,
+            tableIncluded: true,
+            selected: false,
+            isPreviewing: false,
+            isConfiguring: false,
+            fkInheritance,
+          };
+        }}
+        allVisibleSelected={false}
+        someVisibleSelected={false}
+        onToggleSelectAllVisible={() => {}}
+        editable
+        environment="lower-env"
+        canPreview={false}
+        presetsById={new Map()}
+        onToggleSelectRow={() => {}}
+        onSetColumn={() => {}}
+        onPatchColumn={(_tKey, _col, patch) => setRule((prev) => ({ ...prev, ...patch }))}
+        onOverrideFkInheritance={(tKey, colName, inheritance) => {
+          onOverrideSpy?.(tKey, colName, inheritance);
+          setRule((prev) => ({
+            ...prev,
+            fk_override: true,
+            action: prev.action === 'keep' ? inheritance.inherited_action : prev.action,
+          }));
+          setStatus('overridden');
+        }}
+        onRevertFkInheritance={(tKey, colName) => {
+          onRevertSpy?.(tKey, colName);
+          setRule((prev) => ({
+            ...prev,
+            fk_override: false,
+            action: 'keep',
+          }));
+          setStatus('inherited');
+        }}
+      />
+    </div>
+  );
+}
+
+describe('PolicyColumnGrid FK Override and Revert focus handoff and live status', () => {
+  it('keeps focus inside the Action cell and announces status across inherited -> Override -> Revert', async () => {
+    const user = userEvent.setup();
+    render(<FkInheritanceGridHarness initialStatus="inherited" />);
+
+    const statusRegion = screen.getByTestId('fk-inheritance-status');
+    expect(statusRegion).toHaveAttribute('role', 'status');
+    expect(statusRegion).toHaveAttribute('aria-live', 'polite');
+    expect(statusRegion).toBeEmptyDOMElement();
+
+    const overrideBtn = screen.getByRole('button', {
+      name: 'Override inherited FK rule for dbo.Encounters.patient_id',
+    });
+    overrideBtn.focus();
+    expect(document.activeElement).toBe(overrideBtn);
+
+    await user.keyboard('{Enter}');
+
+    const actionSelect = screen.getByLabelText('Action for dbo.Encounters.patient_id');
+    expect(document.activeElement).toBe(actionSelect);
+    expect(statusRegion).toHaveTextContent(
+      'Overrode inherited FK rule for dbo.Encounters.patient_id.',
+    );
+
+    const revertBtn = screen.getByRole('button', {
+      name: 'Revert dbo.Encounters.patient_id to inherited FK rule',
+    });
+    revertBtn.focus();
+    await user.keyboard('{Enter}');
+
+    const restoredOverrideBtn = screen.getByRole('button', {
+      name: 'Override inherited FK rule for dbo.Encounters.patient_id',
+    });
+    expect(document.activeElement).toBe(restoredOverrideBtn);
+    expect(statusRegion).toHaveTextContent(
+      'Reverted dbo.Encounters.patient_id to inherited FK rule.',
+    );
+  });
+
+  it('routes conflict Override through onOverrideFkInheritance, preserves focus, and announces status', async () => {
+    const user = userEvent.setup();
+    const onOverrideSpy = vi.fn();
+    render(
+      <FkInheritanceGridHarness
+        initialStatus="conflict"
+        initialAction="redact"
+        onOverrideSpy={onOverrideSpy}
+      />,
+    );
+
+    const statusRegion = screen.getByTestId('fk-inheritance-status');
+    expect(statusRegion).toHaveAttribute('role', 'status');
+
+    const conflictOverrideBtn = screen.getByRole('button', {
+      name: 'Override inherited FK rule for dbo.Encounters.patient_id',
+    });
+    conflictOverrideBtn.focus();
+    await user.keyboard('{Enter}');
+
+    expect(onOverrideSpy).toHaveBeenCalledTimes(1);
+    const actionSelect = screen.getByLabelText('Action for dbo.Encounters.patient_id');
+    expect(document.activeElement).toBe(actionSelect);
+    expect(document.activeElement).not.toBe(document.body);
+    expect(statusRegion).toHaveTextContent(
+      'Overrode inherited FK rule for dbo.Encounters.patient_id.',
+    );
+  });
+
+  it('moves focus to Override and announces status when reverting a conflict row', async () => {
+    const user = userEvent.setup();
+    const onRevertSpy = vi.fn();
+    render(
+      <FkInheritanceGridHarness
+        initialStatus="conflict"
+        initialAction="redact"
+        onRevertSpy={onRevertSpy}
+      />,
+    );
+
+    const statusRegion = screen.getByTestId('fk-inheritance-status');
+    const conflictRevertBtn = screen.getByRole('button', {
+      name: 'Revert dbo.Encounters.patient_id to inherited FK rule',
+    });
+    conflictRevertBtn.focus();
+    await user.keyboard('{Enter}');
+
+    expect(onRevertSpy).toHaveBeenCalledTimes(1);
+    const overrideBtn = screen.getByRole('button', {
+      name: 'Override inherited FK rule for dbo.Encounters.patient_id',
+    });
+    expect(document.activeElement).toBe(overrideBtn);
+    expect(document.activeElement).not.toBe(document.body);
+    expect(statusRegion).toHaveTextContent(
+      'Reverted dbo.Encounters.patient_id to inherited FK rule.',
+    );
   });
 });
