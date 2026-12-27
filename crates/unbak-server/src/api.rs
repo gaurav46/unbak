@@ -261,6 +261,7 @@ impl AppState {
 
     /// Override the bounded long-poll timeout used by connection and sink test endpoints when
     /// waiting for an active worker to complete a dispatched probe job.
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn with_probe_long_poll_timeout(mut self, timeout: Duration) -> Self {
         self.probe_long_poll_timeout = timeout;
@@ -278,6 +279,7 @@ impl AppState {
 
     /// Override the outbound notification / SMTP delivery configuration (used by integration tests
     /// targeting ephemeral localhost SMTP servers).
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn with_notification_config(mut self, config: NotificationDispatcherConfig) -> Self {
         self.notification_config = config;
@@ -294,6 +296,7 @@ impl AppState {
 
     /// Override the maximum number of simultaneous in-flight worker-dispatched test probe requests
     /// allowed before excess requests are rejected with HTTP 429 (`too_many_requests`).
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn with_probe_concurrency_limit(mut self, limit: usize) -> Self {
         let cap = limit.max(1);
@@ -302,6 +305,7 @@ impl AppState {
     }
 
     /// Access the test probe concurrency semaphore (for diagnostics and tests).
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn probe_semaphore(&self) -> Arc<Semaphore> {
         Arc::clone(&self.probe_semaphore)
@@ -309,6 +313,7 @@ impl AppState {
 
     /// Override the maximum number of simultaneous in-flight `POST /api/auth/login` requests
     /// allowed before excess requests are shed with HTTP 429 (`too_many_requests`).
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn with_login_concurrency_limit(mut self, limit: usize) -> Self {
         let cap = limit.max(1);
@@ -319,6 +324,7 @@ impl AppState {
 
     /// Override the maximum number of simultaneous in-flight `GET /api/audit/export` requests
     /// allowed before excess requests are shed with HTTP 429 (`too_many_requests`).
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn with_audit_export_concurrency_limit(mut self, limit: usize) -> Self {
         let cap = limit.max(1);
@@ -327,6 +333,7 @@ impl AppState {
     }
 
     /// Override the maximum serialized response byte budget enforced by `GET /api/audit/export`.
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn with_audit_export_max_bytes(mut self, max_bytes: usize) -> Self {
         self.audit_export_max_bytes = max_bytes.max(1);
@@ -334,6 +341,7 @@ impl AppState {
     }
 
     /// Override the end-to-end request timeout enforced on `POST /api/auth/login`.
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn with_login_request_timeout(mut self, timeout: Duration) -> Self {
         self.login_request_timeout = timeout;
@@ -341,6 +349,7 @@ impl AppState {
     }
 
     /// Override the end-to-end request timeout enforced on non-WebSocket HTTP routes.
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
         self.request_timeout = timeout;
