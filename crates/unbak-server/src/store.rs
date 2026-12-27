@@ -1951,8 +1951,7 @@ fn sanitize_header_text(raw: &str, max_len: usize) -> String {
 }
 
 fn extract_product_major(ua: &str, marker: &str) -> Option<String> {
-    let idx = ua.find(marker)?;
-    let rest = &ua[idx + marker.len()..];
+    let (_, rest) = ua.split_once(marker)?;
     let digits: String = rest
         .chars()
         .take_while(char::is_ascii_digit)
@@ -1966,8 +1965,7 @@ fn extract_product_major(ua: &str, marker: &str) -> Option<String> {
 }
 
 fn extract_product_version(ua: &str, marker: &str) -> Option<String> {
-    let idx = ua.find(marker)?;
-    let rest = &ua[idx + marker.len()..];
+    let (_, rest) = ua.split_once(marker)?;
     let ver: String = rest
         .chars()
         .take_while(|c| c.is_ascii_digit() || *c == '.')
@@ -5738,15 +5736,14 @@ fn validate_mssql_bak_location(
         )));
     }
 
-    let (is_file_uri, local_raw) = if let Some(idx) = trimmed.find("://") {
+    let (is_file_uri, local_raw) = if let Some((scheme_raw, rest)) = trimmed.split_once("://") {
         if field_name == "path" {
             return Err(ServerError::Validation(
                 "mssql-bak config `path` must be a local filesystem path without a URI scheme"
                     .to_owned(),
             ));
         }
-        let scheme = trimmed[..idx].to_ascii_lowercase();
-        let rest = &trimmed[idx + 3..];
+        let scheme = scheme_raw.to_ascii_lowercase();
         if scheme == "file" {
             if rest.contains('?') || rest.contains('#') {
                 return Err(ServerError::Validation(
@@ -6308,9 +6305,9 @@ fn scrub_uri_credentials(input: &str) -> String {
         if uri_tail.starts_with('/') || uri_tail.starts_with('?') {
             let frag_start = uri_tail.find('#').unwrap_or(uri_tail.len());
             let before_frag = &uri_tail[..frag_start];
-            if let Some(q_idx) = before_frag.find('?') {
-                let query_val = &before_frag[q_idx + 1..];
-                out.push_str(&before_frag[..=q_idx]);
+            if let Some((prefix, query_val)) = before_frag.split_once('?') {
+                out.push_str(prefix);
+                out.push('?');
                 if !query_val.is_empty() {
                     out.push_str(REDACTED_ERROR_PLACEHOLDER);
                 }

@@ -324,22 +324,21 @@ fn apply_replace_first_bounded(
     replacement: &str,
     max_bytes: usize,
 ) -> std::result::Result<String, OutputLimitExceeded> {
-    let Some(start) = s.find(target) else {
+    let Some((before, after)) = s.split_once(target) else {
         return Ok(s.to_owned());
     };
-    let end = start + target.len();
-    let new_len = s
+    let new_len = before
         .len()
-        .checked_sub(target.len())
-        .and_then(|n| n.checked_add(replacement.len()))
+        .checked_add(replacement.len())
+        .and_then(|n| n.checked_add(after.len()))
         .ok_or(OutputLimitExceeded)?;
     if new_len > max_bytes {
         return Err(OutputLimitExceeded);
     }
     let mut out = String::with_capacity(new_len);
-    out.push_str(&s[..start]);
+    out.push_str(before);
     out.push_str(replacement);
-    out.push_str(&s[end..]);
+    out.push_str(after);
     Ok(out)
 }
 
