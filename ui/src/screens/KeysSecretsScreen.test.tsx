@@ -490,6 +490,335 @@ describe('KeysSecretsScreen', () => {
     );
   });
 
+  it('preserves the post-creation banner and shows a role="alert" error when clipboard copy rejects, then clears on retry', async () => {
+    const originalClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    const originalExecCommand = Object.getOwnPropertyDescriptor(document, 'execCommand');
+    const user = userEvent.setup();
+    const writeText = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('Clipboard write denied'))
+      .mockResolvedValueOnce(undefined);
+
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+    delete (document as Partial<Document>).execCommand;
+
+    try {
+      const createdId = '00000000-0000-4000-8014-000000000101';
+      server.use(
+        http.post(`${API_BASE}/keys`, async ({ request }) => {
+          const body = (await request.json()) as Record<string, unknown>;
+          return HttpResponse.json(
+            {
+              id: createdId,
+              name: String(body.name),
+              purpose: String(body.purpose),
+              kek_id: String(body.kek_id),
+              algorithm: 'AES-256-GCM',
+              version: 1,
+              created_by: 'u-admin',
+              created_at: new Date().toISOString(),
+              rotated_at: null,
+            },
+            { status: 201 },
+          );
+        }),
+      );
+
+      renderAppAs('casey.admin', 'keys');
+      expect(await screen.findByText('pg-claims-readonly-cred')).toBeInTheDocument();
+
+      await user.click(screen.getByRole('button', { name: /new key \/ secret/i }));
+      const dialog = await screen.findByRole('dialog');
+      const nameInput = within(dialog).getByLabelText(/secret name/i);
+      await user.click(nameInput);
+      await user.paste('retry-copy-key');
+      await user.click(within(dialog).getByRole('button', { name: /generate key/i }));
+      await waitFor(() => {
+        expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      });
+
+      const bannerCopyBtn = screen.getByRole('button', { name: /^copy id$/i });
+      await user.click(bannerCopyBtn);
+
+      const alert = await screen.findByRole('alert');
+      expect(alert).toHaveTextContent(
+        new RegExp(`unable to copy secret id for "retry-copy-key" \\(${createdId}\\)`, 'i'),
+      );
+      expect(alert).toHaveTextContent(/copy it manually or try again/i);
+      expect(screen.getByTestId('keys-status-region')).toHaveTextContent('');
+      // Banner Copy ID action stays available so the operator can retry.
+      const retryCopyBtn = within(alert).getByRole('button', { name: /^copy id$/i });
+
+      await user.click(retryCopyBtn);
+      await waitFor(() => {
+        expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+      });
+      expect(writeText).toHaveBeenCalledTimes(2);
+      expect(writeText).toHaveBeenLastCalledWith(createdId);
+      expect(screen.getByTestId('keys-status-region')).toHaveTextContent(
+        new RegExp(`copied secret id for "retry-copy-key" \\(${createdId}\\)`, 'i'),
+      );
+      expect(screen.queryByRole('button', { name: /^copy id$/i })).not.toBeInTheDocument();
+    } finally {
+      if (originalClipboard) {
+        Object.defineProperty(navigator, 'clipboard', originalClipboard);
+      } else {
+        Reflect.deleteProperty(navigator, 'clipboard');
+      }
+      if (originalExecCommand) {
+        Object.defineProperty(document, 'execCommand', originalExecCommand);
+      } else {
+        delete (document as Partial<Document>).execCommand;
+      }
+    }
+  });
+
+  it('reports a role="alert" error and preserves an open creation banner when per-row Copy ID fails without clipboard support', async () => {
+    const originalClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    const originalExecCommand = Object.getOwnPropertyDescriptor(document, 'execCommand');
+    const user = userEvent.setup();
+    const execCommand = vi.fn().mockReturnValue(false);
+
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: undefined,
+    });
+    Object.defineProperty(document, 'execCommand', {
+      configurable: true,
+      writable: true,
+      value: execCommand,
+    });
+
+    try {
+      const createdId = '00000000-0000-4000-8014-000000000102';
+      server.use(
+        http.post(`${API_BASE}/keys`, async ({ request }) => {
+          const body = (await request.json()) as Record<string, unknown>;
+          return HttpResponse.json(
+            {
+              id: createdId,
+              name: String(body.name),
+              purpose: String(body.purpose),
+              kek_id: String(body.kek_id),
+              algorithm: 'AES-256-GCM',
+              version: 1,
+              created_by: 'u-admin',
+              created_at: new Date().toISOString(),
+              rotated_at: null,
+            },
+            { status: 201 },
+          );
+        }),
+      );
+
+      renderAppAs('casey.admin', 'keys');
+      expect(await screen.findByText('pg-claims-readonly-cred')).toBeInTheDocument();
+
+      // Open a post-creation banner first so we verify row copy failure preserves it.
+      await user.click(screen.getByRole('button', { name: /new key \/ secret/i }));
+      const dialog = await screen.findByRole('dialog');
+      const nameInput = within(dialog).getByLabelText(/secret name/i);
+      await user.click(nameInput);
+      await user.paste('keep-banner-key');
+      await user.click(within(dialog).getByRole('button', { name: /generate key/i }));
+      await waitFor(() => {
+        expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      });
+
+      const copyRowBtn = screen.getByRole('button', {
+        name: /^copy id for secret pg-claims-readonly-cred$/i,
+      });
+      const row = copyRowBtn.closest('tr')!;
+      const fullRowId = within(row)
+        .getByTitle(/^[0-9a-f-]{36}$/i)
+        .getAttribute('title')!;
+
+      await user.click(copyRowBtn);
+      expect(execCommand).toHaveBeenCalledWith('copy');
+
+      const alert = await screen.findByRole('alert');
+      expect(alert).toHaveTextContent(
+        new RegExp(
+          `unable to copy secret id for "pg-claims-readonly-cred" \\(${fullRowId}\\)`,
+          'i',
+        ),
+      );
+      expect(alert).toHaveTextContent(/copy it manually or try again/i);
+      expect(copyRowBtn).toHaveTextContent(/^copy id$/i);
+      // Creation banner Copy ID action remains intact.
+      expect(within(alert).getByRole('button', { name: /^copy id$/i })).toBeInTheDocument();
+
+      // A subsequent create resets statusTone back to success (role="status").
+      await user.click(screen.getByRole('button', { name: /new key \/ secret/i }));
+      const secondDialog = await screen.findByRole('dialog');
+      const secondNameInput = within(secondDialog).getByLabelText(/secret name/i);
+      await user.click(secondNameInput);
+      await user.paste('reset-tone-key');
+      await user.click(within(secondDialog).getByRole('button', { name: /generate key/i }));
+      await waitFor(() => {
+        expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      });
+
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+      expect(screen.getByTestId('keys-status-region')).toHaveTextContent(createdId);
+    } finally {
+      if (originalClipboard) {
+        Object.defineProperty(navigator, 'clipboard', originalClipboard);
+      } else {
+        Reflect.deleteProperty(navigator, 'clipboard');
+      }
+      if (originalExecCommand) {
+        Object.defineProperty(document, 'execCommand', originalExecCommand);
+      } else {
+        delete (document as Partial<Document>).execCommand;
+      }
+    }
+  });
+
+  it('falls back to document.execCommand("copy") for row and banner Copy ID when navigator.clipboard is unavailable or rejects', async () => {
+    const originalClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    const originalExecCommand = Object.getOwnPropertyDescriptor(document, 'execCommand');
+    const user = userEvent.setup();
+    const execCommand = vi.fn().mockReturnValue(true);
+
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: undefined,
+    });
+    Object.defineProperty(document, 'execCommand', {
+      configurable: true,
+      writable: true,
+      value: execCommand,
+    });
+
+    try {
+      const createdId = '00000000-0000-4000-8014-000000000103';
+      server.use(
+        http.post(`${API_BASE}/keys`, async ({ request }) => {
+          const body = (await request.json()) as Record<string, unknown>;
+          return HttpResponse.json(
+            {
+              id: createdId,
+              name: String(body.name),
+              purpose: String(body.purpose),
+              kek_id: String(body.kek_id),
+              algorithm: 'AES-256-GCM',
+              version: 1,
+              created_by: 'u-admin',
+              created_at: new Date().toISOString(),
+              rotated_at: null,
+            },
+            { status: 201 },
+          );
+        }),
+      );
+
+      renderAppAs('casey.admin', 'keys');
+      expect(await screen.findByText('pg-claims-readonly-cred')).toBeInTheDocument();
+
+      // 1. Per-row Copy ID succeeds via execCommand when navigator.clipboard is undefined.
+      const copyRowBtn = screen.getByRole('button', {
+        name: /^copy id for secret pg-claims-readonly-cred$/i,
+      });
+      const row = copyRowBtn.closest('tr')!;
+      const fullRowId = within(row)
+        .getByTitle(/^[0-9a-f-]{36}$/i)
+        .getAttribute('title')!;
+
+      await user.click(copyRowBtn);
+      expect(execCommand).toHaveBeenCalledWith('copy');
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+      expect(screen.getByTestId('keys-status-region')).toHaveTextContent(
+        new RegExp(`copied secret id for "pg-claims-readonly-cred" \\(${fullRowId}\\)`, 'i'),
+      );
+      expect(
+        screen.getByRole('button', { name: /^copied id for secret pg-claims-readonly-cred$/i }),
+      ).toBeInTheDocument();
+
+      // 2. Banner Copy ID succeeds via execCommand when navigator.clipboard.writeText rejects.
+      const writeText = vi.fn().mockRejectedValue(new Error('NotAllowedError'));
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: { writeText },
+      });
+
+      await user.click(screen.getByRole('button', { name: /new key \/ secret/i }));
+      const dialog = await screen.findByRole('dialog');
+      const nameInput = within(dialog).getByLabelText(/secret name/i);
+      await user.click(nameInput);
+      await user.paste('fallback-banner-key');
+      await user.click(within(dialog).getByRole('button', { name: /generate key/i }));
+      await waitFor(() => {
+        expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      });
+
+      const bannerCopyBtn = screen.getByRole('button', { name: /^copy id$/i });
+      await user.click(bannerCopyBtn);
+      expect(writeText).toHaveBeenCalledWith(createdId);
+      expect(execCommand).toHaveBeenCalledTimes(2);
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+      expect(screen.getByTestId('keys-status-region')).toHaveTextContent(
+        new RegExp(`copied secret id for "fallback-banner-key" \\(${createdId}\\)`, 'i'),
+      );
+      expect(screen.queryByRole('button', { name: /^copy id$/i })).not.toBeInTheDocument();
+    } finally {
+      if (originalClipboard) {
+        Object.defineProperty(navigator, 'clipboard', originalClipboard);
+      } else {
+        Reflect.deleteProperty(navigator, 'clipboard');
+      }
+      if (originalExecCommand) {
+        Object.defineProperty(document, 'execCommand', originalExecCommand);
+      } else {
+        delete (document as Partial<Document>).execCommand;
+      }
+    }
+  });
+
+  it('ignores pending clipboard writes cleanly if KeysSecretsScreen unmounts before resolution', async () => {
+    const originalClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    const user = userEvent.setup();
+    let resolveClipboard: (() => void) | undefined;
+    const writeText = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveClipboard = resolve;
+        }),
+    );
+
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+
+    try {
+      const rendered = renderAppAs('casey.admin', 'keys');
+      expect(await screen.findByText('pg-claims-readonly-cred')).toBeInTheDocument();
+
+      const copyRowBtn = screen.getByRole('button', {
+        name: /^copy id for secret pg-claims-readonly-cred$/i,
+      });
+      await user.click(copyRowBtn);
+      expect(writeText).toHaveBeenCalledTimes(1);
+
+      rendered.unmount();
+
+      await act(async () => {
+        resolveClipboard?.();
+        await Promise.resolve();
+      });
+    } finally {
+      if (originalClipboard) {
+        Object.defineProperty(navigator, 'clipboard', originalClipboard);
+      } else {
+        Reflect.deleteProperty(navigator, 'clipboard');
+      }
+    }
+  });
+
   it('renders Used By chips, edits credentials with ML-KEM-768, renames tokenization keys, shows Rotate impact, and enforces safe Delete', async () => {
     const user = userEvent.setup();
     renderAppAs('casey.admin', 'keys');
