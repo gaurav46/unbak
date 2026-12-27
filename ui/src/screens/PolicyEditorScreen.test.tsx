@@ -1526,6 +1526,54 @@ describe('PolicyEditorScreen', () => {
     expect(banner).toHaveTextContent(/2026-12-04 15:30:00 UTC/i);
   });
 
+  it('displays Former user in decision banners when approver profile fields are absent and formats policy metadata labels', async () => {
+    const stewardSession = issueMockSession('alex.steward');
+    const policyId = '00000000-0000-4000-8008-000000000001';
+    const deletedApproverId = '00000000-0000-4000-8001-000000000099';
+    const exportRes = await fetch(`${API_BASE}/policies/${policyId}/export?version=3`, {
+      headers: { Authorization: `Bearer ${stewardSession.accessToken}` },
+    });
+    const exportBody = (await exportRes.json()) as PolicyExport;
+    exportBody.approvals = [
+      {
+        id: '00000000-0000-4000-800a-000000000098',
+        policy_version_id: exportBody.version.id,
+        approver_id: deletedApproverId,
+        approver_display_name: null,
+        approver_username: null,
+        decision: 'approved',
+        comment: 'Verified column masking rules for staging.',
+        created_at: '2026-12-04T15:30:00Z',
+      },
+    ];
+
+    server.use(
+      http.get(`${API_BASE}/policies/:id/export`, ({ params }) => {
+        if (params.id === policyId) {
+          return HttpResponse.json(exportBody);
+        }
+        return undefined;
+      }),
+    );
+
+    renderAppAs('alex.steward', 'policies');
+
+    const banner = await screen.findByTestId('policy-decision-banner');
+    expect(banner).toHaveTextContent(/Former user/);
+    expect(banner).not.toHaveTextContent(deletedApproverId);
+
+    // Sidebar and header render plain-language environment and target mode labels.
+    expect(screen.getAllByText(/Lower environment/).length).toBeGreaterThan(0);
+    expect(screen.getAllByText(/Raw target/).length).toBeGreaterThan(0);
+    expect(screen.getAllByText(/Production analytics/).length).toBeGreaterThan(0);
+    expect(screen.getAllByText(/Lakehouse/).length).toBeGreaterThan(0);
+
+    // Version picker displays formatted PolicyVersionState labels matching PolicyStateBadge.
+    const versionSelect = await screen.findByLabelText(/policy version/i);
+    expect(versionSelect).toHaveTextContent(/v3 · In Review \(latest\)/);
+    expect(versionSelect).toHaveTextContent(/v2 · Approved/);
+  });
+
   it('expands the approved-baseline comparison panel and labels Initial version when no approved version exists', async () => {
     const user = userEvent.setup();
     renderAppAs('alex.steward', 'policies');

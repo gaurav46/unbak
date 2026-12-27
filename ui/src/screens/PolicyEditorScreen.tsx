@@ -201,7 +201,13 @@ import {
   POLICY_ROW_OVERRIDE_ACTIONS,
   policyExportFilename,
 } from '../lib/policyJson';
-import { formatActorName, formatClassificationLabel } from '../lib/presentation';
+import {
+  formatActorName,
+  formatClassificationLabel,
+  formatPolicyEnvironment,
+  formatPolicyVersionState,
+  formatTargetMode,
+} from '../lib/presentation';
 import {
   formatPrivacySummaryVersionLabel,
   hashPolicyPrivacySummaryRequest,
@@ -600,7 +606,8 @@ export function PolicyEditorScreen({
                         )}
                       </div>
                       <div className="text-[11px] text-slate-500">
-                        {p.environment} · {p.target_mode} · v{p.latest_version}
+                        {formatPolicyEnvironment(p.environment)} · {formatTargetMode(p.target_mode)}{' '}
+                        · v{p.latest_version}
                       </div>
                     </button>
                   </li>
@@ -833,8 +840,8 @@ function CreatePolicyForm({
           onChange={(e) => setEnvironment(e.target.value as PolicyEnvironment)}
           className="mt-1 w-full rounded-md px-2 py-1 text-xs"
         >
-          <option value="lower-env">lower-env</option>
-          <option value="prod-analytics">prod-analytics</option>
+          <option value="lower-env">{formatPolicyEnvironment('lower-env')}</option>
+          <option value="prod-analytics">{formatPolicyEnvironment('prod-analytics')}</option>
         </Select>
       </label>
       <label className="block">
@@ -844,8 +851,8 @@ function CreatePolicyForm({
           onChange={(e) => setTargetMode(e.target.value as TargetMode)}
           className="mt-1 w-full rounded-md px-2 py-1 text-xs"
         >
-          <option value="raw">raw</option>
-          <option value="lake">lake</option>
+          <option value="raw">{formatTargetMode('raw')}</option>
+          <option value="lake">{formatTargetMode('lake')}</option>
         </Select>
       </label>
       {depsLoading && (
@@ -3433,8 +3440,9 @@ function PolicyVersionEditor({
               )}
             </div>
             <p className="text-xs text-slate-600">
-              {policy.description || 'No description'} · {policy.environment} · target{' '}
-              {policy.target_mode}
+              {policy.description || 'No description'} ·{' '}
+              {formatPolicyEnvironment(policy.environment)} · target{' '}
+              {formatTargetMode(policy.target_mode)}
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2 text-xs">
@@ -3462,7 +3470,7 @@ function PolicyVersionEditor({
                 >
                   {versions.map((v) => (
                     <option key={v.id} value={String(v.version)}>
-                      v{v.version} · {v.state.replace('_', ' ')}
+                      v{v.version} · {formatPolicyVersionState(v.state)}
                       {v.version === policy.latest_version ? ' (latest)' : ''}
                     </option>
                   ))}
@@ -3769,8 +3777,10 @@ function PolicyVersionEditor({
                         onChange={(e) => setEditEnvironment(e.target.value as PolicyEnvironment)}
                         className="mt-1 w-full bg-white text-xs"
                       >
-                        <option value="lower-env">lower-env</option>
-                        <option value="prod-analytics">prod-analytics</option>
+                        <option value="lower-env">{formatPolicyEnvironment('lower-env')}</option>
+                        <option value="prod-analytics">
+                          {formatPolicyEnvironment('prod-analytics')}
+                        </option>
                       </Select>
                     </label>
                     <label className="block text-[11px] font-medium text-slate-600">
@@ -3794,8 +3804,8 @@ function PolicyVersionEditor({
                         onChange={(e) => setEditTargetMode(e.target.value as TargetMode)}
                         className="mt-1 w-full bg-white text-xs"
                       >
-                        <option value="raw">raw</option>
-                        <option value="lake">lake</option>
+                        <option value="raw">{formatTargetMode('raw')}</option>
+                        <option value="lake">{formatTargetMode('lake')}</option>
                       </Select>
                     </label>
                   </>
@@ -3954,8 +3964,10 @@ function PolicyVersionEditor({
                       onChange={(e) => setCloneEnvironment(e.target.value as PolicyEnvironment)}
                       className="mt-1 w-full bg-white text-xs"
                     >
-                      <option value="lower-env">lower-env</option>
-                      <option value="prod-analytics">prod-analytics</option>
+                      <option value="lower-env">{formatPolicyEnvironment('lower-env')}</option>
+                      <option value="prod-analytics">
+                        {formatPolicyEnvironment('prod-analytics')}
+                      </option>
                     </Select>
                   </label>
                   <label className="block text-[11px] font-medium text-slate-600">
@@ -4252,19 +4264,14 @@ function PolicyVersionEditor({
         >
           {viewedApprovals.map((approval) => {
             const isRejected = approval.decision === 'rejected';
-            const reviewerLabel =
-              approval.approver_display_name?.trim() || approval.approver_username?.trim()
-                ? formatActorName(
-                    {
-                      id: approval.approver_id,
-                      displayName: approval.approver_display_name,
-                      username: approval.approver_username,
-                    },
-                    user.id,
-                  )
-                : approval.approver_id === user.id
-                  ? 'you'
-                  : approval.approver_id;
+            const reviewerLabel = formatActorName(
+              {
+                id: approval.approver_id,
+                displayName: approval.approver_display_name,
+                username: approval.approver_username,
+              },
+              user.id,
+            );
             return (
               <div
                 key={approval.id}
