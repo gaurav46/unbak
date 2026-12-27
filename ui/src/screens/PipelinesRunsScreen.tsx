@@ -3443,6 +3443,18 @@ function RunOptionsModal({
     return policyTableNames.filter((name) => name.toLowerCase().includes(normalizedSearch));
   }, [policyTableNames, normalizedSearch]);
 
+  const debouncedTableSearch = useDebouncedValue(tableSearch, {
+    flushImmediately: (value) => value.trim().length === 0,
+  });
+  const trimmedDebouncedTableSearch = debouncedTableSearch.trim();
+  const normalizedDebouncedTableSearch = trimmedDebouncedTableSearch.toLowerCase();
+  const debouncedFilteredTableCount = useMemo(() => {
+    if (!normalizedDebouncedTableSearch) return policyTableNames.length;
+    return policyTableNames.filter((name) =>
+      name.toLowerCase().includes(normalizedDebouncedTableSearch),
+    ).length;
+  }, [policyTableNames, normalizedDebouncedTableSearch]);
+
   const snapshotsBannerError =
     snapshotsQuery.error ?? (snapshotsQuery.isFetching ? retryingSnapshotsError : null);
   const policyBannerError =
@@ -3462,6 +3474,13 @@ function RunOptionsModal({
   const hasSelectableSnapshot = hasSnapshots || hasMissingInitialSnapshot;
   const snapshotSelectDisabled = snapshotsQuery.isLoading || !hasSelectableSnapshot;
   const totalTableCount = policyTableNames.length;
+  const tableFilterStatusMessage = !trimmedDebouncedTableSearch
+    ? null
+    : debouncedFilteredTableCount === 0
+      ? `No tables match “${trimmedDebouncedTableSearch}”.`
+      : `${debouncedFilteredTableCount} of ${totalTableCount} ${
+          totalTableCount === 1 ? 'table' : 'tables'
+        } matching “${trimmedDebouncedTableSearch}”`;
   const selectedCount = effectiveSelectedTables.size;
   const hasLoadedTables =
     !policyVersionQuery.isLoading && !policyVersionQuery.isError && totalTableCount > 0;
@@ -3587,7 +3606,9 @@ function RunOptionsModal({
               ))}
             </Select>
             {snapshotsQuery.isLoading && !snapshotsBannerError && (
-              <p className="text-[11px] text-slate-500">Loading snapshots…</p>
+              <LoadingStatus as="p" className="text-[11px] text-slate-500">
+                Loading snapshots…
+              </LoadingStatus>
             )}
             {!snapshotsQuery.isLoading && !snapshotsBannerError && !hasSnapshots && (
               <p className="text-[11px] text-slate-500">
@@ -3698,7 +3719,9 @@ function RunOptionsModal({
             )}
 
             {policyVersionQuery.isLoading && !policyBannerError && (
-              <p className="text-[11px] text-slate-500">Loading policy tables…</p>
+              <LoadingStatus as="p" className="text-[11px] text-slate-500">
+                Loading policy tables…
+              </LoadingStatus>
             )}
 
             {Boolean(policyBannerError) &&
@@ -3791,54 +3814,66 @@ function RunOptionsModal({
                   />
                 </div>
 
-                <div
-                  role="group"
-                  aria-label="Policy tables checklist"
-                  className="max-h-[212px] overflow-y-auto divide-y divide-slate-200 rounded-lg border border-slate-200 bg-white"
-                >
-                  {filteredTables.length === 0 ? (
-                    <p className="px-3 py-4 text-center text-[11px] text-slate-500">
-                      No tables match “{tableSearch.trim()}”.
-                    </p>
-                  ) : (
-                    filteredTables.map((tableName) => {
-                      const isChecked = effectiveSelectedTables.has(tableName);
-                      return (
-                        <label
-                          key={tableName}
-                          className={`flex items-center justify-between gap-3 px-3 py-2 cursor-pointer transition-colors ${
-                            isChecked ? 'bg-indigo-50/70 hover:bg-indigo-50' : 'hover:bg-slate-50'
-                          }`}
-                        >
-                          <span className="flex items-center gap-2.5 min-w-0">
-                            <input
-                              type="checkbox"
-                              checked={isChecked}
-                              disabled={isSubmitting}
-                              onChange={() => toggleTable(tableName)}
-                              className="h-4 w-4 rounded border-outline text-indigo-600 focus:ring-indigo-600"
-                            />
-                            <span className="font-mono text-xs text-slate-900 truncate">
-                              {tableName}
-                            </span>
-                          </span>
-                          {isChecked && (
-                            <span className="shrink-0 text-[11px] font-medium text-indigo-700 tabular-nums">
-                              {effectivePartitionCount}{' '}
-                              {effectivePartitionCount === 1 ? 'partition' : 'partitions'}
-                            </span>
-                          )}
-                        </label>
-                      );
-                    })
-                  )}
-                </div>
+                <LiveStatusRegion
+                  message={tableFilterStatusMessage}
+                  variant="inline"
+                  tone="info"
+                  className="sr-only"
+                  testId="run-options-table-filter-status"
+                />
 
-                {noTablesSelected && (
-                  <p role="alert" className="text-[11px] text-rose-700">
-                    Select at least one table to start a run.
-                  </p>
-                )}
+                <CheckboxGroup
+                  legend="Policy tables checklist"
+                  srOnlyLegend
+                  error={noTablesSelected ? 'Select at least one table to start a run.' : null}
+                  errorId="run-options-tables-error"
+                  errorLive="polite"
+                >
+                  <div
+                    data-testid="run-options-table-list"
+                    className={`max-h-[212px] overflow-y-auto divide-y divide-slate-200 rounded-lg border bg-white ${
+                      noTablesSelected
+                        ? 'border-rose-600 ring-2 ring-rose-600/20'
+                        : 'border-slate-200'
+                    }`}
+                  >
+                    {filteredTables.length === 0 ? (
+                      <p className="px-3 py-4 text-center text-[11px] text-slate-500">
+                        No tables match “{tableSearch.trim()}”.
+                      </p>
+                    ) : (
+                      filteredTables.map((tableName) => {
+                        const isChecked = effectiveSelectedTables.has(tableName);
+                        return (
+                          <label
+                            key={tableName}
+                            className={`flex items-center justify-between gap-3 px-3 py-2 cursor-pointer transition-colors ${
+                              isChecked ? 'bg-indigo-50/70 hover:bg-indigo-50' : 'hover:bg-slate-50'
+                            }`}
+                          >
+                            <span className="flex items-center gap-2.5 min-w-0">
+                              <Checkbox
+                                checked={isChecked}
+                                disabled={isSubmitting}
+                                onChange={() => toggleTable(tableName)}
+                                className="shrink-0"
+                              />
+                              <span className="font-mono text-xs text-slate-900 truncate">
+                                {tableName}
+                              </span>
+                            </span>
+                            {isChecked && (
+                              <span className="shrink-0 text-[11px] font-medium text-indigo-700 tabular-nums">
+                                {effectivePartitionCount}{' '}
+                                {effectivePartitionCount === 1 ? 'partition' : 'partitions'}
+                              </span>
+                            )}
+                          </label>
+                        );
+                      })
+                    )}
+                  </div>
+                </CheckboxGroup>
               </>
             )}
           </div>

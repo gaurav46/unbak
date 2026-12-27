@@ -9463,10 +9463,13 @@ describe('PipelinesRunsScreen', () => {
     expect(within(checklist).getByRole('checkbox', { name: /^users/i })).toBeChecked();
     expect(within(checklist).getByRole('checkbox', { name: /dbo\.Patients/i })).not.toBeChecked();
     expect(within(dialog).queryByTestId('run-options-missing-tables-warning')).toBeNull();
-    const emptyStatusRegion = within(dialog).getByRole('status');
-    expect(emptyStatusRegion).toHaveAttribute('aria-live', 'polite');
-    expect(emptyStatusRegion).toHaveAttribute('aria-atomic', 'true');
-    expect(emptyStatusRegion).toBeEmptyDOMElement();
+    const emptyStatusRegions = within(dialog).getAllByRole('status');
+    expect(emptyStatusRegions).toHaveLength(2);
+    for (const emptyStatusRegion of emptyStatusRegions) {
+      expect(emptyStatusRegion).toHaveAttribute('aria-live', 'polite');
+      expect(emptyStatusRegion).toHaveAttribute('aria-atomic', 'true');
+      expect(emptyStatusRegion).toBeEmptyDOMElement();
+    }
 
     await user.click(within(dialog).getByRole('button', { name: /start selective run/i }));
     await waitFor(() => {
@@ -12236,6 +12239,160 @@ describe('PipelinesRunsScreen', () => {
       expect(within(dialog).getByText(/active run already in progress/i)).toBeInTheDocument();
       expect(submitBtn).not.toHaveAttribute('aria-busy');
       expect(document.activeElement).toBe(submitBtn);
+    });
+  });
+
+  it('links table validation errors to checkboxes via CheckboxGroup without aria-invalid on fieldset in RunOptionsModal', async () => {
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+
+    await user.click(
+      screen.getByRole('button', { name: /run with options clinical-lowerenv-to-clickhouse/i }),
+    );
+    const dialog = await screen.findByRole('dialog', { name: /run with options/i });
+
+    const tableList = await within(dialog).findByTestId('run-options-table-list');
+    const tableCheckboxes = await within(tableList).findAllByRole('checkbox');
+    expect(tableCheckboxes.length).toBeGreaterThan(0);
+
+    const groupFieldset = tableList.closest('fieldset');
+    expect(groupFieldset).not.toBeNull();
+    expect(within(dialog).getByRole('group', { name: /policy tables checklist/i })).toBe(
+      groupFieldset,
+    );
+    const legend = groupFieldset?.querySelector('legend');
+    expect(legend).not.toBeNull();
+    expect(legend).toHaveClass('sr-only');
+    expect(legend).toHaveTextContent('Policy tables checklist');
+    expect(groupFieldset).not.toHaveAttribute('aria-invalid');
+    expect(groupFieldset).not.toHaveAttribute('aria-describedby');
+
+    const errorEl = dialog.querySelector('#run-options-tables-error');
+    expect(errorEl).not.toBeNull();
+    expect(errorEl).toHaveAttribute('aria-live', 'polite');
+    expect(errorEl).toHaveTextContent('');
+
+    // Clear all selected tables to trigger the CheckboxGroup validation error.
+    await user.click(within(dialog).getByRole('button', { name: /^clear$/i }));
+
+    expect(errorEl).toHaveTextContent('Select at least one table to start a run.');
+    expect(tableList).toHaveClass('border-rose-600', 'ring-2');
+    expect(groupFieldset).not.toHaveAttribute('aria-invalid');
+    expect(groupFieldset).toHaveAttribute('aria-describedby', 'run-options-tables-error');
+    for (const checkbox of tableCheckboxes) {
+      expect(checkbox).toHaveAttribute('aria-invalid', 'true');
+      expect(checkbox).toHaveAttribute('aria-describedby', 'run-options-tables-error');
+    }
+
+    // Re-selecting a table clears error attributes while keeping the polite live region mounted.
+    const firstCheckbox = tableCheckboxes[0];
+    if (!firstCheckbox) {
+      throw new Error('Expected at least one table checkbox');
+    }
+    await user.click(firstCheckbox);
+    expect(errorEl).toHaveTextContent('');
+    expect(tableList).not.toHaveClass('border-rose-600');
+    expect(groupFieldset).not.toHaveAttribute('aria-invalid');
+    expect(groupFieldset).not.toHaveAttribute('aria-describedby');
+    for (const checkbox of tableCheckboxes) {
+      expect(checkbox).not.toHaveAttribute('aria-invalid');
+      expect(checkbox).not.toHaveAttribute('aria-describedby');
+    }
+  });
+
+  it('announces loading states and debounced table filter status via polite live regions in RunOptionsModal', async () => {
+    const user = userEvent.setup();
+    let resolveSnapshots: () => void = () => {};
+    let resolvePolicy: () => void = () => {};
+
+    server.use(
+      http.get(`${API_BASE}/connections/:id/snapshots`, async () => {
+        await new Promise<void>((resolve) => {
+          resolveSnapshots = resolve;
+        });
+        return HttpResponse.json([
+          {
+            id: '00000000-0000-4000-8004-000000000199',
+            connection_id: '00000000-0000-4000-8002-000000000001',
+            snapshot_key: 'ClinicalDW_live.bak',
+            database_name: 'ClinicalDW',
+            backup_lsn: null,
+            content_hash: null,
+            discovered_at: '2026-12-06T01:00:00Z',
+          },
+        ]);
+      }),
+      http.get(`${API_BASE}/policies/:id/export`, async ({ params, request }) => {
+        await new Promise<void>((resolve) => {
+          resolvePolicy = resolve;
+        });
+        const version = Number(new URL(request.url).searchParams.get('version') ?? '1');
+        return HttpResponse.json({
+          policy_id: String(params.id),
+          version: {
+            id: '00000000-0000-4000-8003-000000000002',
+            policy_id: String(params.id),
+            version,
+            state: 'approved',
+            author_id: '00000000-0000-4000-8000-000000000001',
+            approver_id: '00000000-0000-4000-8000-000000000002',
+            approval_comment: 'ok',
+            created_at: '2026-04-01T00:00:00Z',
+            approved_at: '2026-04-01T00:00:00Z',
+            definition: {
+              tables: [
+                { schema_name: 'dbo', table_name: 'Patients', columns: [], rows: [] },
+                { schema_name: 'dbo', table_name: 'Encounters', columns: [], rows: [] },
+              ],
+            },
+          },
+        });
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+
+    await user.click(
+      screen.getByRole('button', { name: /run with options clinical-lowerenv-to-clickhouse/i }),
+    );
+    const dialog = await screen.findByRole('dialog', { name: /run with options/i });
+
+    const snapshotsLoading = await within(dialog).findByText('Loading snapshots…');
+    expect(snapshotsLoading.tagName).toBe('P');
+    expect(snapshotsLoading).toHaveAttribute('role', 'status');
+    expect(snapshotsLoading).toHaveAttribute('aria-live', 'polite');
+    expect(snapshotsLoading).toHaveAttribute('aria-atomic', 'true');
+
+    const tablesLoading = await within(dialog).findByText('Loading policy tables…');
+    expect(tablesLoading.tagName).toBe('P');
+    expect(tablesLoading).toHaveAttribute('role', 'status');
+    expect(tablesLoading).toHaveAttribute('aria-live', 'polite');
+    expect(tablesLoading).toHaveAttribute('aria-atomic', 'true');
+
+    resolveSnapshots();
+    resolvePolicy();
+
+    const filterStatus = await within(dialog).findByTestId('run-options-table-filter-status');
+    expect(filterStatus).toHaveAttribute('role', 'status');
+    expect(filterStatus).toHaveAttribute('aria-live', 'polite');
+    expect(filterStatus).toHaveAttribute('aria-atomic', 'true');
+    expect(filterStatus).toHaveClass('sr-only');
+    expect(filterStatus).toHaveTextContent('');
+
+    const filterInput = within(dialog).getByLabelText(/filter tables by schema or name/i);
+    await user.type(filterInput, 'Patients');
+    await waitFor(() => {
+      expect(filterStatus).toHaveTextContent('1 of 2 tables matching “Patients”');
+    });
+
+    await user.clear(filterInput);
+    expect(filterStatus).toHaveTextContent('');
+
+    await user.type(filterInput, 'nonexistent');
+    await waitFor(() => {
+      expect(filterStatus).toHaveTextContent('No tables match “nonexistent”.');
     });
   });
 
