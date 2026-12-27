@@ -357,6 +357,7 @@ where
 ///
 /// # Errors
 /// Returns [`BakError`] if the MTF structure is corrupt, truncated, or exceeds loop caps.
+#[cfg(any(test, feature = "test-support"))]
 pub fn iter_mqda_pages<'a, F>(mtf_bytes: &'a [u8], mut on_page: F) -> BakResult<()>
 where
     F: FnMut(&'a [u8]) -> BakResult<()>,
@@ -372,6 +373,7 @@ where
 ///
 /// # Errors
 /// Returns [`BakError`] if the MTF stream is malformed or truncated.
+#[cfg(any(test, feature = "test-support"))]
 pub fn extract_mqda_pages(mtf_bytes: &[u8]) -> BakResult<Vec<&[u8]>> {
     let mut pages = Vec::new();
     iter_mqda_pages(mtf_bytes, |page| {
