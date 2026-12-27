@@ -824,6 +824,7 @@ async fn store_load_policy_preview_context_enforces_rbac_and_deterministic_sugge
         snapshot_id: Some(h.snapshot_id),
         table_rule: unbak_server::models::PolicyTableRule {
             mode: unbak_server::models::TableMode::DeIdentify,
+            incremental: None,
             schema_name: "dbo".to_owned(),
             table_name: "Patients".to_owned(),
             entity_type: None,

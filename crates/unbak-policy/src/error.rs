@@ -150,6 +150,16 @@ pub enum PolicyError {
         reason: String,
     },
 
+    /// Incremental table mode configuration is missing or invalid (for example missing watermark
+    /// column, non-orderable column type, or `upsert` on a table without a primary key).
+    #[error("invalid incremental configuration for table `{table}`: {reason}")]
+    InvalidIncrementalConfig {
+        /// Target table identifier.
+        table: String,
+        /// Value-free validation detail.
+        reason: String,
+    },
+
     /// Active tables form an unresolved foreign-key cycle that blocks topological subsetting.
     #[error(
         "unresolved foreign-key cycle detected ({path}); mark a cycle-breaking edge or set one table to truncate",

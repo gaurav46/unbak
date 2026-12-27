@@ -2276,6 +2276,7 @@ mod tests {
                 schema_name: "dbo".to_owned(),
                 table_name: "patients".to_owned(),
                 mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
                 entity_type: None,
                 entity_key_column: None,
                 columns: vec![
@@ -2489,6 +2490,7 @@ mod tests {
                 schema_name: "dbo".to_owned(),
                 table_name: "zeta_patients".to_owned(),
                 mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
                 entity_type: None,
                 entity_key_column: None,
                 columns: vec![
@@ -2655,6 +2657,7 @@ mod tests {
                 schema_name: "dbo".to_owned(),
                 table_name: "Patients".to_owned(),
                 mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
                 entity_type: None,
                 entity_key_column: None,
                 columns: vec![
@@ -2899,6 +2902,7 @@ mod tests {
                     schema_name: "public".to_owned(),
                     table_name: "patients".to_owned(),
                     mode: crate::models::TableMode::default(),
+                    incremental: None,
                     entity_type: None,
                     entity_key_column: None,
                     columns: vec![PolicyColumnRule {
@@ -2918,6 +2922,7 @@ mod tests {
                     schema_name: "public".to_owned(),
                     table_name: "orders".to_owned(),
                     mode: crate::models::TableMode::default(),
+                    incremental: None,
                     entity_type: None,
                     entity_key_column: None,
                     columns: vec![PolicyColumnRule {
@@ -3578,6 +3583,7 @@ mod tests {
                     schema_name: "dbo".to_owned(),
                     table_name: "staging_events".to_owned(),
                     mode: TableMode::Truncate,
+                    incremental: None,
                     entity_type: None,
                     entity_key_column: None,
                     columns: vec![PolicyColumnRule {
@@ -3597,6 +3603,7 @@ mod tests {
                     schema_name: "dbo".to_owned(),
                     table_name: "audit_logs".to_owned(),
                     mode: TableMode::PreserveDestination,
+                    incremental: None,
                     entity_type: None,
                     entity_key_column: None,
                     columns: vec![PolicyColumnRule {
@@ -3731,6 +3738,7 @@ mod tests {
                 schema_name: "dbo".to_owned(),
                 table_name: "patients".to_owned(),
                 mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
                 entity_type: None,
                 entity_key_column: None,
                 columns: vec![
@@ -4051,6 +4059,7 @@ mod tests {
                 schema_name: "dbo".to_owned(),
                 table_name: "Patients".to_owned(),
                 mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
                 entity_type: None,
                 entity_key_column: None,
                 columns: Vec::new(),
@@ -4298,6 +4307,7 @@ mod tests {
                 schema_name: "dbo".to_owned(),
                 table_name: "Patients".to_owned(),
                 mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
                 entity_type: None,
                 entity_key_column: None,
                 columns: Vec::new(),
@@ -4464,6 +4474,7 @@ mod tests {
                     schema_name: "dbo".to_owned(),
                     table_name: "patients".to_owned(),
                     mode: crate::models::TableMode::DeIdentify,
+                    incremental: None,
                     entity_type: None,
                     entity_key_column: None,
                     columns: vec![PolicyColumnRule {
@@ -4483,6 +4494,7 @@ mod tests {
                     schema_name: "dbo".to_owned(),
                     table_name: "encounters".to_owned(),
                     mode: crate::models::TableMode::DeIdentify,
+                    incremental: None,
                     entity_type: None,
                     entity_key_column: None,
                     columns: vec![

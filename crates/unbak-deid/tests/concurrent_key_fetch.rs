@@ -136,6 +136,7 @@ fn build_multi_key_plan(
             row_rules: Vec::new(),
             entity_binding: None,
             extra_entity_keys: BTreeMap::new(),
+            incremental: None,
         }],
         virtual_foreign_keys: Vec::new(),
     };

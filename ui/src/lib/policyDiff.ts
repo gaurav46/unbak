@@ -2,6 +2,7 @@ import type {
   PathRuleParam,
   PolicyColumnRule,
   PolicyDefinition,
+  PolicyIncrementalConfig,
   PolicyRowRule,
   PolicySubsettingConfig,
   PolicyTableRule,
@@ -11,6 +12,7 @@ import type {
 import {
   formatClassificationLabel,
   formatColumnAction,
+  formatIncrementalWriteStrategy,
   formatLookupTableMode,
   formatOutOfSubsetTableMode,
   formatTableMode,
@@ -196,6 +198,24 @@ export function describeEntityBinding(t: PolicyTableRule): string | null {
     : null;
 }
 
+export function describeIncrementalConfig(
+  cfg: PolicyIncrementalConfig | null | undefined,
+): string | null {
+  if (!cfg) return null;
+  const parts = [
+    `watermark=${cfg.watermark_column}`,
+    `strategy=${formatIncrementalWriteStrategy(cfg.write_strategy)}`,
+  ];
+  if (
+    cfg.lookback_seconds !== undefined &&
+    cfg.lookback_seconds !== null &&
+    cfg.lookback_seconds > 0
+  ) {
+    parts.push(`lookback=${cfg.lookback_seconds}s`);
+  }
+  return parts.join(' · ');
+}
+
 /** Diff two policy definitions; `before` is undefined for a policy's first version. */
 export function diffPolicyDefinitions(
   before: PolicyDefinition | undefined,
@@ -273,6 +293,19 @@ export function diffPolicyDefinitions(
           after: formatTableMode(nextMode),
         });
       }
+    }
+
+    const prevIncremental = prev ? describeIncrementalConfig(prev.incremental) : null;
+    const nextIncremental = describeIncrementalConfig(t.incremental);
+    if (prevIncremental !== nextIncremental) {
+      entries.push({
+        changeType:
+          prevIncremental && nextIncremental ? 'changed' : nextIncremental ? 'added' : 'removed',
+        table: name,
+        target: 'incremental config',
+        before: prevIncremental,
+        after: nextIncremental,
+      });
     }
 
     const prevCols = new Map((prev?.columns ?? []).map((c) => [c.column, c]));

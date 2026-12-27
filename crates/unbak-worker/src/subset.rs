@@ -44,6 +44,10 @@ use crate::error::{Result, WorkerError};
 use crate::lineage::PartitionExecutionReport;
 use crate::post_job::{PostJobExecutionSummary, PostJobScriptSpec, execute_post_job_scripts};
 use crate::runner::{WorkerConfig, WorkerRunner};
+use crate::watermark::{
+    TableWatermarkState, WatermarkFilterAndTrackTransform, WatermarkStore, WatermarkTracker,
+    WatermarkValue, compose_watermark_predicate,
+};
 
 /// Default in-memory byte budget for [`KeptKeyStore`] before spilling sorted keyed-digest chunks
 /// to disk (16 MiB).
@@ -2744,7 +2748,7 @@ pub struct TableExecutionReport {
     pub table: TableId,
     /// Resolved destination `(namespace, table)` identifier reported by the sink stage handle.
     pub destination_table: TableId,
-    /// Execution mode (`DeIdentify`, `Truncate`, or `PreserveDestination`).
+    /// Execution mode (`DeIdentify`, `Incremental`, `Truncate`, or `PreserveDestination`).
     pub mode: TableMode,
     /// Wave index in which this table executed.
     pub wave_index: usize,
@@ -2752,6 +2756,8 @@ pub struct TableExecutionReport {
     pub commit_info: CommitInfo,
     /// Per-partition execution reports (empty for `Truncate` and `PreserveDestination` tables).
     pub partition_reports: Vec<PartitionExecutionReport>,
+    /// Canonical watermark value committed for [`TableMode::Incremental`] tables, if any.
+    pub committed_watermark: Option<String>,
 }
 
 /// Execution report for a complete multi-table [`CompiledPolicyPlan`] run.
@@ -2767,6 +2773,12 @@ pub struct MultiTableExecutionReport {
     pub post_job: PostJobExecutionSummary,
 }
 
+struct IncrementalStepContext {
+    watermark_column: String,
+    tracker: WatermarkTracker,
+    prior_watermark: Option<TableWatermarkState>,
+}
+
 enum ValidatedWaveStep {
     Truncate {
         table: TableId,
@@ -2777,19 +2789,24 @@ enum ValidatedWaveStep {
     },
     DeIdentify {
         table: TableId,
+        mode: TableMode,
         selection: Selection,
         target_schema: TargetSchema,
+        write_mode_override: Option<WriteMode>,
         transforms: Arc<Vec<Arc<dyn Transform>>>,
         emit_key_sets: Vec<KeySetId>,
+        incremental: Option<Box<IncrementalStepContext>>,
     },
 }
 
 struct PreparedDeIdentifyTable {
     table: TableId,
+    mode: TableMode,
     stage: StageHandle,
     transforms: Arc<Vec<Arc<dyn Transform>>>,
     emit_key_sets: Vec<KeySetId>,
     partitions: Vec<Partition>,
+    incremental: Option<IncrementalStepContext>,
 }
 
 enum PrepareStepOutcome {
@@ -2811,7 +2828,8 @@ struct WavePartitionTask {
     partition: Partition,
 }
 
-fn validate_wave_steps(
+#[expect(clippy::too_many_arguments)]
+async fn validate_wave_steps(
     plan: &CompiledPolicyPlan,
     wave: &unbak_policy::ExecutionWave,
     table_transforms: &BTreeMap<TableId, Vec<Arc<dyn Transform>>>,
@@ -2819,6 +2837,7 @@ fn validate_wave_steps(
     destination_naming: Option<&DestinationNamingConfig>,
     clear_only: bool,
     selected_tables: Option<&std::collections::HashSet<TableId>>,
+    watermark_context: Option<(Uuid, &Arc<dyn WatermarkStore>)>,
 ) -> Result<Vec<ValidatedWaveStep>> {
     if let Some(naming) = destination_naming {
         validate_destination_naming_config(naming).map_err(WorkerError::Core)?;
@@ -2842,7 +2861,11 @@ fn validate_wave_steps(
         let target_schema = TargetSchema {
             table: step.table.clone(),
             arrow_schema: output_schema,
-            primary_key: Vec::new(),
+            primary_key: if step.mode == TableMode::Incremental {
+                table_plan.primary_key.clone()
+            } else {
+                Vec::new()
+            },
             destination_naming: destination_naming.cloned(),
         };
 
@@ -2861,7 +2884,65 @@ fn validate_wave_steps(
             continue;
         }
 
+        let mut selection = table_plan.selection.clone();
         let mut chain: Vec<Arc<dyn Transform>> = Vec::new();
+        let mut write_mode_override: Option<WriteMode> = None;
+        let mut incremental_ctx: Option<IncrementalStepContext> = None;
+
+        if step.mode == TableMode::Incremental {
+            let inc_cfg = table_plan.incremental.as_ref().ok_or_else(|| {
+                WorkerError::InvalidConfig(format!(
+                    "incremental table `{}` missing compiled incremental configuration",
+                    step.table
+                ))
+            })?;
+            let wm_type = table_plan.watermark_column_type.as_ref().ok_or_else(|| {
+                WorkerError::InvalidConfig(format!(
+                    "incremental table `{}` missing watermark column type",
+                    step.table
+                ))
+            })?;
+            let prior_watermark = if let Some((pipeline_id, store)) = watermark_context {
+                store.get_watermark(pipeline_id, &step.table).await?
+            } else {
+                None
+            };
+            let tracker = WatermarkTracker::new();
+            let filter_threshold = match prior_watermark.as_ref() {
+                Some(state) if state.watermark_column == inc_cfg.watermark_column => {
+                    let parsed = WatermarkValue::parse(&state.watermark_value, wm_type)?;
+                    let threshold = parsed.subtract_lookback_seconds(inc_cfg.lookback_seconds);
+                    let inclusive = inc_cfg.lookback_seconds > 0;
+                    let (combined_pred, _direct_pred) = compose_watermark_predicate(
+                        selection.row_predicate.as_deref(),
+                        &inc_cfg.watermark_column,
+                        threshold,
+                        inclusive,
+                    )?;
+                    selection.row_predicate = Some(combined_pred);
+                    write_mode_override = Some(WriteMode::Incremental);
+                    Some((threshold, inclusive))
+                }
+                _ => {
+                    // Initial load or post-reset full backfill: read all source rows and prepare
+                    // a ReplacingMergeTree(_version) / Lake target so subsequent delta runs can
+                    // append/upsert cleanly.
+                    write_mode_override = Some(WriteMode::Lake);
+                    None
+                }
+            };
+            chain.push(Arc::new(WatermarkFilterAndTrackTransform::new(
+                inc_cfg.watermark_column.clone(),
+                filter_threshold,
+                tracker.clone(),
+            )));
+            incremental_ctx = Some(IncrementalStepContext {
+                watermark_column: inc_cfg.watermark_column.clone(),
+                tracker,
+                prior_watermark,
+            });
+        }
+
         match &step.role {
             SubsetTableRole::Root {
                 sample_percent,
@@ -2903,6 +2984,7 @@ fn validate_wave_steps(
                 )));
             }
             SubsetTableRole::Full
+            | SubsetTableRole::Incremental
             | SubsetTableRole::Truncate
             | SubsetTableRole::PreserveDestination => {}
         }
@@ -2920,10 +3002,13 @@ fn validate_wave_steps(
 
         validated.push(ValidatedWaveStep::DeIdentify {
             table: step.table.clone(),
-            selection: table_plan.selection.clone(),
+            mode: step.mode,
+            selection,
             target_schema,
+            write_mode_override,
             transforms: Arc::new(chain),
             emit_key_sets: step.emit_key_sets.iter().map(|e| e.id.clone()).collect(),
+            incremental: incremental_ctx.map(Box::new),
         });
     }
     Ok(validated)
@@ -3086,6 +3171,7 @@ async fn prepare_wave_steps(
                             wave_index,
                             commit_info,
                             partition_reports: Vec::new(),
+                            committed_watermark: None,
                         }));
                     }
                     ValidatedWaveStep::PreserveDestination { table } => {
@@ -3101,20 +3187,27 @@ async fn prepare_wave_steps(
                                 total_bytes: 0,
                             },
                             partition_reports: Vec::new(),
+                            committed_watermark: None,
                         }));
                     }
                     ValidatedWaveStep::DeIdentify {
                         table,
+                        mode,
                         selection,
                         target_schema,
+                        write_mode_override,
                         transforms,
                         emit_key_sets,
+                        incremental,
                     } => {
                         let read_plan = source.plan(&task_ctx, &selection).await?;
                         if task_ctx.is_cancelled() {
                             return Err(WorkerError::Core(Error::Cancelled));
                         }
-                        let stage = sink.prepare(&task_ctx, &target_schema, write_mode).await?;
+                        let effective_write_mode = write_mode_override.unwrap_or(write_mode);
+                        let stage = sink
+                            .prepare(&task_ctx, &target_schema, effective_write_mode)
+                            .await?;
                         record_uncommitted_stage(&uncommitted_stages, &table, &stage)?;
                         if task_ctx.is_cancelled() {
                             return Err(WorkerError::Core(Error::Cancelled));
@@ -3123,10 +3216,12 @@ async fn prepare_wave_steps(
                             step_idx,
                             prepared: PreparedDeIdentifyTable {
                                 table,
+                                mode,
                                 stage,
                                 transforms,
                                 emit_key_sets,
                                 partitions: read_plan.partitions,
+                                incremental: incremental.map(|ctx| *ctx),
                             },
                         });
                     }
@@ -3310,6 +3405,7 @@ async fn commit_wave_tables(
     prepared_tables: Vec<PreparedDeIdentifyTable>,
     reports_by_table: Vec<Vec<PartitionExecutionReport>>,
     uncommitted_stages: &Arc<Mutex<BTreeMap<TableId, StageHandle>>>,
+    watermark_context: Option<(Uuid, Arc<dyn WatermarkStore>)>,
 ) -> Result<(Vec<TableExecutionReport>, BTreeSet<KeySetId>)> {
     let mut exported_key_sets = BTreeSet::new();
     let mut commit_jobs = VecDeque::with_capacity(prepared_tables.len());
@@ -3317,7 +3413,14 @@ async fn commit_wave_tables(
         exported_key_sets.extend(table.emit_key_sets);
         let writes: Vec<PartitionWrite> =
             partition_reports.iter().map(|r| r.write.clone()).collect();
-        commit_jobs.push_back((table.table, table.stage, writes, partition_reports));
+        commit_jobs.push_back((
+            table.table,
+            table.mode,
+            table.stage,
+            writes,
+            partition_reports,
+            table.incremental,
+        ));
     }
 
     if commit_jobs.is_empty() {
@@ -3337,22 +3440,59 @@ async fn commit_wave_tables(
             wave_cancel.child_token(),
         );
         let uncommitted_stages = Arc::clone(uncommitted_stages);
+        let wm_ctx = watermark_context
+            .as_ref()
+            .map(|(pid, store)| (*pid, Arc::clone(store)));
 
         join_set.spawn(async move {
             let mut committed = Vec::new();
-            while let Some((table, stage, writes, partition_reports)) =
+            while let Some((table, mode, stage, writes, partition_reports, incremental)) =
                 pop_wave_queue_item(task_ctx.cancel(), &queue, "wave commit queue lock poisoned")?
             {
                 let destination_table = stage.target_table.clone();
                 let commit_info = sink.commit(&task_ctx, stage, writes).await?;
                 remove_uncommitted_stage(&uncommitted_stages, &table)?;
+
+                // Advance the control-plane watermark strictly after `sink.commit` succeeds
+                // (ADR 0010). If `upsert_watermark` fails after `sink.commit` already succeeded,
+                // the next run replays from the prior watermark (at-least-once): ClickHouse
+                // `ReplacingMergeTree(_version)` deduplicates overlapping keys on merge, while
+                // Iceberg appends a new Parquet snapshot that may contain duplicate rows until
+                // downstream deduplication/compaction.
+                let committed_watermark = if let Some(inc_ctx) = incremental {
+                    if let Some(max_val) = inc_ctx.tracker.max_observed() {
+                        let canonical = max_val.to_canonical_string();
+                        if let Some((pipeline_id, ref store)) = wm_ctx {
+                            store
+                                .upsert_watermark(
+                                    pipeline_id,
+                                    &table,
+                                    TableWatermarkState {
+                                        watermark_column: inc_ctx.watermark_column,
+                                        watermark_value: canonical.clone(),
+                                        watermark_type: max_val.type_name().to_owned(),
+                                        last_run_id: Some(task_ctx.run_id().to_string()),
+                                        last_delta_rows: commit_info.total_rows,
+                                    },
+                                )
+                                .await?;
+                        }
+                        Some(canonical)
+                    } else {
+                        inc_ctx.prior_watermark.map(|p| p.watermark_value)
+                    }
+                } else {
+                    None
+                };
+
                 committed.push(TableExecutionReport {
                     table,
                     destination_table,
-                    mode: TableMode::DeIdentify,
+                    mode,
                     wave_index,
                     commit_info,
                     partition_reports,
+                    committed_watermark,
                 });
             }
             Ok(committed)
@@ -3467,6 +3607,52 @@ impl WorkerRunner {
             None,
             false,
             None,
+            None,
+        )
+        .await
+    }
+
+    /// Execute a compiled multi-table [`CompiledPolicyPlan`] with control-plane watermark
+    /// persistence for [`TableMode::Incremental`] tables.
+    ///
+    /// - When a stored watermark exists for `(pipeline_id, table)`, composes a validated
+    ///   watermark predicate onto `Selection::row_predicate`, filters non-pushdown sources in
+    ///   Arrow, and prepares the sink with [`WriteMode::Incremental`].
+    /// - When no watermark exists (first run or after reset), falls back to a full load and
+    ///   persists the maximum observed source watermark atomically after `Sink::commit` succeeds.
+    /// - On failure or cancellation before commit, the stored watermark remains unchanged.
+    ///
+    /// # Errors
+    /// Returns [`WorkerError`] on configuration, watermark, source, transform, spill, or sink failure.
+    #[expect(clippy::too_many_arguments)]
+    pub async fn run_policy_plan_with_watermarks(
+        ctx: &Ctx,
+        worker_count: usize,
+        per_worker_budget_bytes: usize,
+        kept_key_memory_budget_bytes: usize,
+        source: Arc<dyn Source>,
+        sink: Arc<dyn Sink>,
+        plan: &CompiledPolicyPlan,
+        write_mode: WriteMode,
+        table_transforms: &BTreeMap<TableId, Vec<Arc<dyn Transform>>>,
+        pipeline_id: Uuid,
+        watermark_store: Arc<dyn WatermarkStore>,
+    ) -> Result<MultiTableExecutionReport> {
+        Self::run_policy_plan_inner(
+            ctx,
+            worker_count,
+            per_worker_budget_bytes,
+            kept_key_memory_budget_bytes,
+            source,
+            sink,
+            plan,
+            write_mode,
+            table_transforms,
+            &[],
+            None,
+            false,
+            None,
+            Some((pipeline_id, watermark_store)),
         )
         .await
     }
@@ -3510,6 +3696,7 @@ impl WorkerRunner {
             destination_naming,
             true,
             selected_tables,
+            None,
         )
         .await
     }
@@ -3529,6 +3716,7 @@ impl WorkerRunner {
         destination_naming: Option<&DestinationNamingConfig>,
         clear_only: bool,
         selected_tables: Option<&std::collections::HashSet<TableId>>,
+        watermark_context: Option<(Uuid, Arc<dyn WatermarkStore>)>,
     ) -> Result<MultiTableExecutionReport> {
         if worker_count == 0 {
             return Err(WorkerError::InvalidConfig(
@@ -3564,7 +3752,9 @@ impl WorkerRunner {
                 destination_naming,
                 clear_only,
                 selected_tables,
-            )?;
+                watermark_context.as_ref().map(|(pid, store)| (*pid, store)),
+            )
+            .await?;
 
             let wave_cancel = ctx.cancel().child_token();
             let wave_ctx = Ctx::new(
@@ -3615,6 +3805,9 @@ impl WorkerRunner {
                 prepared_tables,
                 reports_by_table,
                 &uncommitted_stages,
+                watermark_context
+                    .as_ref()
+                    .map(|(pid, store)| (*pid, Arc::clone(store))),
             )
             .await?;
 
@@ -3873,6 +4066,9 @@ mod tests {
             environment: EnvironmentTag::LowerEnv,
             table: table.clone(),
             mode: TableMode::DeIdentify,
+            primary_key: Vec::new(),
+            incremental: None,
+            watermark_column_type: None,
             selection: Selection::new(table.clone(), proj),
             output_columns: vec![CompiledColumnPlan {
                 name: "order_id".to_owned(),

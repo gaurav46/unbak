@@ -126,6 +126,16 @@ pub enum WriteMode {
     /// Lake mode: analytics/lake-friendly schema (for example Iceberg Parquet or ClickHouse
     /// Nullable non-PK columns with `_version`).
     Lake,
+    /// Incremental delta mode: uses lake-compatible schema (`ReplacingMergeTree(_version)` in
+    /// ClickHouse, appended Parquet snapshots in Iceberg) and appends delta batches without
+    /// overwriting prior committed rows.
+    ///
+    /// Delivery is at-least-once if a crash or control-plane write failure occurs after
+    /// `Sink::commit` succeeds and before the watermark is persisted: on replay, ClickHouse
+    /// `ReplacingMergeTree(_version)` deduplicates overlapping primary keys on merge, whereas
+    /// Iceberg appends a new Parquet snapshot that may contain duplicate rows until downstream
+    /// compaction or query-time deduplication.
+    Incremental,
 }
 
 /// Target table definition passed to [`crate::Sink::prepare`].

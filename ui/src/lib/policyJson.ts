@@ -4,6 +4,7 @@ import type {
   CustomCategoryValue,
   FakeKind,
   GeneralizeMode,
+  IncrementalWriteStrategy,
   LogicalTypeParam,
   NoiseMode,
   NoMatchFallback,
@@ -12,6 +13,7 @@ import type {
   PolicyColumnRule,
   PolicyDefinition,
   PolicyExport,
+  PolicyIncrementalConfig,
   PolicyRowRule,
   PolicyTableRule,
   RegexCaptureGroupParam,
@@ -1120,13 +1122,73 @@ function validateTableRule(
   const mode =
     raw.mode === undefined
       ? undefined
-      : raw.mode === 'de_identify' || raw.mode === 'truncate' || raw.mode === 'preserve_destination'
+      : raw.mode === 'de_identify' ||
+          raw.mode === 'truncate' ||
+          raw.mode === 'preserve_destination' ||
+          raw.mode === 'incremental'
         ? raw.mode
         : null;
   if (mode === null) {
     return {
       ok: false,
-      error: `Invalid mode for table ${key}: expected "de_identify", "truncate", or "preserve_destination".`,
+      error: `Invalid mode for table ${key}: expected "de_identify", "truncate", "preserve_destination", or "incremental".`,
+    };
+  }
+
+  let incremental: PolicyIncrementalConfig | null | undefined;
+  if (raw.incremental !== undefined && raw.incremental !== null) {
+    if (!isRecord(raw.incremental)) {
+      return {
+        ok: false,
+        error: `Invalid incremental config for table ${key}: expected an object or null.`,
+      };
+    }
+    if (!isNonEmptyString(raw.incremental.watermark_column)) {
+      return {
+        ok: false,
+        error: `Invalid incremental.watermark_column for table ${key}: must be a non-empty string.`,
+      };
+    }
+    const writeStrategy: IncrementalWriteStrategy | null =
+      raw.incremental.write_strategy === undefined
+        ? 'upsert'
+        : raw.incremental.write_strategy === 'upsert' ||
+            raw.incremental.write_strategy === 'append_only'
+          ? raw.incremental.write_strategy
+          : null;
+    if (writeStrategy === null) {
+      return {
+        ok: false,
+        error: `Invalid incremental.write_strategy for table ${key}: expected "upsert" or "append_only".`,
+      };
+    }
+    let lookbackSeconds: number | null | undefined;
+    if (
+      raw.incremental.lookback_seconds !== undefined &&
+      raw.incremental.lookback_seconds !== null
+    ) {
+      if (
+        typeof raw.incremental.lookback_seconds !== 'number' ||
+        !Number.isInteger(raw.incremental.lookback_seconds) ||
+        raw.incremental.lookback_seconds < 0
+      ) {
+        return {
+          ok: false,
+          error: `Invalid incremental.lookback_seconds for table ${key}: expected a non-negative integer.`,
+        };
+      }
+      lookbackSeconds = raw.incremental.lookback_seconds;
+    }
+    incremental = {
+      watermark_column: raw.incremental.watermark_column.trim(),
+      write_strategy: writeStrategy,
+      ...(lookbackSeconds !== undefined ? { lookback_seconds: lookbackSeconds } : {}),
+    };
+  }
+  if (mode === 'incremental' && !incremental) {
+    return {
+      ok: false,
+      error: `Table ${key} uses "incremental" mode and requires an incremental configuration with watermark_column.`,
     };
   }
 
@@ -1134,6 +1196,7 @@ function validateTableRule(
     schema_name: schemaName,
     table_name: tableName,
     ...(mode !== undefined ? { mode } : {}),
+    ...(incremental !== undefined ? { incremental } : {}),
     ...(raw.entity_type !== undefined ? { entity_type: raw.entity_type } : {}),
     ...(raw.entity_key_column !== undefined ? { entity_key_column: raw.entity_key_column } : {}),
     columns,

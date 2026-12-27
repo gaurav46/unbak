@@ -2277,6 +2277,7 @@ mod tests {
                     link_entity: None,
                 }),
                 extra_entity_keys: BTreeMap::new(),
+                incremental: None,
             }],
             virtual_foreign_keys: Vec::new(),
         };
@@ -2471,6 +2472,7 @@ mod tests {
                     link_entity: None,
                 }),
                 extra_entity_keys: BTreeMap::new(),
+                incremental: None,
             }],
             virtual_foreign_keys: Vec::new(),
         };
@@ -2726,6 +2728,7 @@ mod tests {
                     link_entity: None,
                 }),
                 extra_entity_keys: BTreeMap::new(),
+                incremental: None,
             }],
             virtual_foreign_keys: Vec::new(),
         };
@@ -2876,6 +2879,7 @@ mod tests {
                     link_entity: None,
                 }),
                 extra_entity_keys: BTreeMap::new(),
+                incremental: None,
             }],
             virtual_foreign_keys: Vec::new(),
         };
@@ -2997,6 +3001,9 @@ mod tests {
                 environment: EnvironmentTag::LowerEnv,
                 table: table.clone(),
                 mode: TableMode::DeIdentify,
+                primary_key: vec![],
+                incremental: None,
+                watermark_column_type: None,
                 selection: Selection {
                     table: table.clone(),
                     projection: Projection::new(vec!["doc".to_owned()]).expect("projection"),
@@ -3254,6 +3261,7 @@ mod tests {
                     link_entity: None,
                 }),
                 extra_entity_keys: BTreeMap::new(),
+                incremental: None,
             }],
             virtual_foreign_keys: Vec::new(),
         };
@@ -3516,6 +3524,9 @@ mod tests {
             environment: EnvironmentTag::LowerEnv,
             table: table.clone(),
             mode: TableMode::DeIdentify,
+            primary_key: vec![],
+            incremental: None,
+            watermark_column_type: None,
             selection: Selection {
                 table: table.clone(),
                 projection: Projection::new(vec![
@@ -3808,6 +3819,7 @@ mod tests {
                 row_rules: vec![],
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
+                incremental: None,
             }],
             virtual_foreign_keys: Vec::new(),
         };
@@ -3963,6 +3975,7 @@ mod tests {
                 ],
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
+                incremental: None,
             }],
             virtual_foreign_keys: Vec::new(),
         };
@@ -4056,6 +4069,7 @@ mod tests {
                 row_rules: vec![],
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
+                incremental: None,
             }],
             virtual_foreign_keys: Vec::new(),
         };
@@ -4130,6 +4144,7 @@ mod tests {
                 row_rules: vec![],
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
+                incremental: None,
             }],
             virtual_foreign_keys: Vec::new(),
         };
@@ -4194,6 +4209,9 @@ mod tests {
             environment: EnvironmentTag::LowerEnv,
             table: table.clone(),
             mode: TableMode::PreserveDestination,
+            primary_key: vec![],
+            incremental: None,
+            watermark_column_type: None,
             selection: Selection {
                 table,
                 projection: Projection::new(vec!["invoice_id".to_owned()]).expect("projection"),
@@ -4274,6 +4292,7 @@ mod tests {
                     .collect(),
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
+                incremental: None,
             }],
             virtual_foreign_keys: Vec::new(),
         };
@@ -4455,6 +4474,7 @@ mod tests {
                 ],
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
+                incremental: None,
             }],
             virtual_foreign_keys: Vec::new(),
         };
@@ -4621,6 +4641,7 @@ mod tests {
                     link_entity: None,
                 }),
                 extra_entity_keys: BTreeMap::new(),
+                incremental: None,
             }],
             virtual_foreign_keys: Vec::new(),
         };
@@ -5154,6 +5175,7 @@ mod tests {
                 row_rules: vec![],
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
+                incremental: None,
             }],
             virtual_foreign_keys: Vec::new(),
         };
@@ -5333,6 +5355,7 @@ mod tests {
                     ),
                 ],
                 row_rules: vec![],
+                incremental: None,
             }],
             subsetting: None,
             virtual_foreign_keys: Vec::new(),
@@ -5574,6 +5597,7 @@ mod tests {
                     ),
                 ],
                 row_rules: vec![],
+                incremental: None,
             }],
             subsetting: None,
             virtual_foreign_keys: Vec::new(),
@@ -5661,6 +5685,7 @@ mod tests {
                 }],
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
+                incremental: None,
             }],
             virtual_foreign_keys: Vec::new(),
         };
@@ -5754,6 +5779,7 @@ mod tests {
                 row_rules: vec![],
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
+                incremental: None,
             }],
             virtual_foreign_keys: Vec::new(),
         };
@@ -5826,6 +5852,7 @@ mod tests {
                 }],
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
+                incremental: None,
             }],
             virtual_foreign_keys: Vec::new(),
         };
@@ -5980,6 +6007,7 @@ mod tests {
                 row_rules: vec![],
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
+                incremental: None,
             }],
             virtual_foreign_keys: Vec::new(),
         };
@@ -6212,6 +6240,7 @@ mod tests {
                     link_entity: None,
                 }),
                 extra_entity_keys: BTreeMap::new(),
+                incremental: None,
             }],
             virtual_foreign_keys: Vec::new(),
         };
@@ -6707,6 +6736,7 @@ mod tests {
                 }],
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
+                incremental: None,
             }],
             virtual_foreign_keys: Vec::new(),
         };
@@ -6860,6 +6890,7 @@ mod tests {
                 row_rules: Vec::new(),
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
+                incremental: None,
             }],
         };
 
@@ -7004,6 +7035,7 @@ mod tests {
                 row_rules: Vec::new(),
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
+                incremental: None,
             }],
         };
         let cls = BTreeMap::from([
@@ -7078,6 +7110,7 @@ mod tests {
             environment: EnvironmentTag::LowerEnv,
             tables: vec![TablePolicy {
                 mode: unbak_policy::TableMode::DeIdentify,
+                incremental: None,
                 table: table.clone(),
                 columns: vec![
                     ColumnPolicy::new("employee_id", ColumnRule::Drop),

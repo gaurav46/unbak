@@ -527,6 +527,7 @@ mod tests {
                 extra_entity_keys: BTreeMap::new(),
                 columns: vec![ColumnPolicy::new(col_name, rule)],
                 row_rules: vec![],
+                incremental: None,
             }],
             subsetting: None,
             virtual_foreign_keys: Vec::new(),

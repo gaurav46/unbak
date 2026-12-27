@@ -54,11 +54,11 @@ use crate::models::{
     AbortRunRequest, ActiveSessionSummary, ApiTokenStatus, ApiTokenSummary,
     ApplyDriftColumnOverride, ApplySchemaChangesToDraftRequest, ApplySchemaChangesToDraftResponse,
     ApprovalDecision, ApprovalDecisionRequest, ApprovalQueueEntry, ApprovalRecord, AuditEntry,
-    AuditListResponse, AuditVerifyResponse, BulkPipelineScheduleError, BulkPipelineScheduleRequest,
-    BulkPipelineScheduleResponse, BulkPipelineScheduleSkipped, CatalogResponse, CatalogTableDto,
-    ClassificationLabel, ClassificationListResponse, ClassificationRecord,
-    ClassificationRulePackRecord, ClassificationSuggestion, ClearPipelineRequest,
-    ClonePipelineRequest, ClonePolicyRequest, ColumnAction, CommitRunRequest,
+    AuditListResponse, AuditStatus, AuditVerifyResponse, BulkPipelineScheduleError,
+    BulkPipelineScheduleRequest, BulkPipelineScheduleResponse, BulkPipelineScheduleSkipped,
+    CatalogResponse, CatalogTableDto, ClassificationLabel, ClassificationListResponse,
+    ClassificationRecord, ClassificationRulePackRecord, ClassificationSuggestion,
+    ClearPipelineRequest, ClonePipelineRequest, ClonePolicyRequest, ColumnAction, CommitRunRequest,
     CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse, CompletePartitionRequest,
     CompleteProbeJobRequest, ComplianceColumnSummary, ComplianceReport,
     ConfirmPasswordResetResponse, Connection, ConnectionOverview, CreateApiTokenRequest,
@@ -107,14 +107,15 @@ use crate::models::{
     PropagatePolicyDraftResult, PropagateTransformPresetRequest, PropagateTransformPresetResponse,
     PushPartitionLogItem, PushPartitionLogsRequest, PushPartitionLogsResponse,
     RecordPostJobResultRequest, ReportProbeProgressRequest, ReportedLineageEdge,
-    ResolveSchemaChangeRequest, RetryFailedPartitionsRequest, ReviewClassificationRequest,
-    ReviewDecision, RevokeApiTokenResponse, RevokeSessionResponse, RevokeSessionsResponse, Role,
-    RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, RowColumnOverride, RulePack, Run,
-    RunDestinationTarget, RunListResponse, RunLogEntry, RunLogsResponse, RunPartition, RunStatus,
-    ScheduledTickOutcome, SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus,
-    SchemaChangesSummary, SecretRef, SecretUsageRef, SeedSampleDatasetResponse,
-    SinkPolicyTablesEntry, SinkRecord, SourceSnapshot, StartPostJobRequest, StartRunRequest,
-    SuggestionStatus, TableMode, TableSyncStatus, TargetMode, TimeoutWatchdogOutcome,
+    ResetTableWatermarkResponse, ResolveSchemaChangeRequest, RetryFailedPartitionsRequest,
+    ReviewClassificationRequest, ReviewDecision, RevokeApiTokenResponse, RevokeSessionResponse,
+    RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest,
+    RowColumnOverride, RulePack, Run, RunDestinationTarget, RunListResponse, RunLogEntry,
+    RunLogsResponse, RunPartition, RunStatus, ScheduledTickOutcome, SchemaChange, SchemaChangeKind,
+    SchemaChangeSeverity, SchemaChangeStatus, SchemaChangesSummary, SecretRef, SecretUsageRef,
+    SeedSampleDatasetResponse, SinkPolicyTablesEntry, SinkRecord, SourceSnapshot,
+    StartPostJobRequest, StartRunRequest, SuggestionStatus, TableMode, TableSyncStatus,
+    TableWatermark, TableWatermarkListResponse, TargetMode, TimeoutWatchdogOutcome,
     TransformParams, TransformPresetExportBundle, TransformPresetOccurrence, TransformPresetRecord,
     TransformPresetUsage, UnmaskSampleRequest, UnmaskSampleResponse,
     UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
@@ -1478,6 +1479,11 @@ fn matches_audit_filters(entry: &AuditEntry, params: &AuditListParams) -> bool {
     }
     if let Some(to) = params.to
         && entry.occurred_at > to
+    {
+        return false;
+    }
+    if let Some(status) = params.status
+        && entry.status != status
     {
         return false;
     }
@@ -3152,6 +3158,7 @@ struct StoreInner {
     indexed_presets_by_policy: HashMap<Uuid, Vec<Uuid>>,
     approvals: BTreeMap<Uuid, Vec<ApprovalRecord>>,
     pipelines: BTreeMap<Uuid, Pipeline>,
+    pipeline_table_watermarks: BTreeMap<(Uuid, String, String), TableWatermark>,
     pipeline_tags: BTreeMap<Uuid, PipelineTag>,
     pipeline_tag_assignments: BTreeMap<Uuid, BTreeSet<Uuid>>,
     pipelines_by_policy: BTreeMap<Uuid, BTreeSet<Uuid>>,
@@ -3520,6 +3527,7 @@ impl StoreInner {
             indexed_presets_by_policy: HashMap::new(),
             approvals: BTreeMap::new(),
             pipelines: BTreeMap::new(),
+            pipeline_table_watermarks: BTreeMap::new(),
             pipeline_tags: BTreeMap::new(),
             pipeline_tag_assignments: BTreeMap::new(),
             pipelines_by_policy: BTreeMap::new(),
@@ -3706,6 +3714,7 @@ impl StoreInner {
                         "error_kind": error_kind,
                         "reason": pipeline.auto_disable_reason,
                     }),
+                    ..Default::default()
                 })
             } else {
                 None
@@ -3731,6 +3740,8 @@ impl StoreInner {
         // drop the pipeline's secondary-index buckets while preserving the snapshotted
         // `pipeline_name`, compliance reports, and lineage.
         self.active_runs_by_pipeline.remove(&pipeline_id);
+        self.pipeline_table_watermarks
+            .retain(|(pid, _, _), _| *pid != pipeline_id);
         if let Some(run_keys) = self.runs_by_pipeline.remove(&pipeline_id) {
             for (_, run_id) in run_keys {
                 let status = if let Some(run) = self.runs.get_mut(&run_id) {
@@ -5759,6 +5770,7 @@ impl StoreInner {
             resource_kind: "run".to_owned(),
             resource_id: run_id.to_string(),
             metadata,
+            ..Default::default()
         };
         Ok((run, audit_event))
     }
@@ -5868,6 +5880,7 @@ impl StoreInner {
             resource_kind: "pipeline".to_owned(),
             resource_id: pipeline_id.to_string(),
             metadata,
+            ..Default::default()
         };
         let audit_rx = audit_permit.enqueue(audit_event);
         Some((
@@ -5917,6 +5930,7 @@ impl StoreInner {
             resource_kind: "pipeline".to_owned(),
             resource_id: pipeline_id.to_string(),
             metadata,
+            ..Default::default()
         };
         let audit_rx = audit_permit.enqueue(audit_event);
         Some((
@@ -6040,6 +6054,7 @@ impl StoreInner {
                 "scheduled_for": scheduled_for,
                 "next_run_at": next_slot,
             }),
+            ..Default::default()
         };
         let audit_rx = audit_permit.enqueue(audit_event);
         Ok(Some((
@@ -7489,6 +7504,7 @@ struct AuditLogState {
     by_actor_id: HashMap<Uuid, Vec<usize>>,
     by_actor_role: HashMap<String, Vec<usize>>,
     by_action: BTreeMap<String, Vec<usize>>,
+    by_status: HashMap<AuditStatus, Vec<usize>>,
     by_resource_kind: HashMap<String, Vec<usize>>,
     by_resource_id: HashMap<String, Vec<usize>>,
     by_pipeline_id: HashMap<Uuid, Vec<usize>>,
@@ -7518,6 +7534,7 @@ impl AuditLogState {
             .entry(entry.action.clone())
             .or_default()
             .push(idx);
+        self.by_status.entry(entry.status).or_default().push(idx);
         self.by_resource_kind
             .entry(entry.resource_kind.to_ascii_lowercase())
             .or_default()
@@ -7671,6 +7688,12 @@ impl AuditLogState {
         if let Some(ref resource_id) = params.resource_id {
             let key = resource_id.to_ascii_lowercase();
             let slice = self.by_resource_id.get(&key).map_or(&[][..], Vec::as_slice);
+            if Self::update_exact_candidate(&mut best, slice) {
+                return best;
+            }
+        }
+        if let Some(status) = params.status {
+            let slice = self.by_status.get(&status).map_or(&[][..], Vec::as_slice);
             if Self::update_exact_candidate(&mut best, slice) {
                 return best;
             }
@@ -8912,6 +8935,7 @@ impl InMemoryStore {
                 schema_name: "dbo".to_owned(),
                 table_name: "items".to_owned(),
                 mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
                 entity_type: None,
                 entity_key_column: None,
                 columns: vec![PolicyColumnRule {
@@ -9524,12 +9548,15 @@ impl InMemoryStore {
                             "worker_id": worker_id,
                             "status": status_label,
                         }),
+                        ..Default::default()
                     }
                 }
                 ProbeTerminalOutcome::Failed { error_detail } => AuditEvent {
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
                     action: "probe.fail".to_owned(),
+                    status: AuditStatus::Failed,
+                    error_message: Some(error_detail.clone()),
                     resource_kind: "probe_job".to_owned(),
                     resource_id: job.id.to_string(),
                     metadata: json!({
@@ -10494,6 +10521,7 @@ fn commit_precomputed_preset_propagation(
             "total_columns_updated": response.total_columns_updated,
             "policy_count": response.policies.len(),
         }),
+        ..Default::default()
     };
 
     (response, audit_event)
@@ -10873,6 +10901,7 @@ impl InMemoryStore {
                             "schema_changes_detected": schema_changes_detected,
                             "breaking_changes_detected": breaking_changes_detected,
                         }),
+                        ..Default::default()
                     };
 
                     Ok((
@@ -11179,6 +11208,7 @@ impl InMemoryStore {
                 resource_kind: "policy_version".to_owned(),
                 resource_id: pv_id.to_string(),
                 metadata: json!({"policy_id": policy_id, "version": next_ver, "definition_hash": pv_hash}),
+                ..Default::default()
             };
             Ok((enriched_pv, audit_event))
         }
@@ -11765,6 +11795,7 @@ impl InMemoryStore {
                 schema_name: String,
                 table_name: String,
                 mode: TableMode,
+                incremental: Option<crate::models::PolicyIncrementalConfig>,
                 entity_type: Option<String>,
                 entity_key_column: Option<String>,
                 columns: DraftTableColumns,
@@ -11777,6 +11808,7 @@ impl InMemoryStore {
                         schema_name: table.schema_name,
                         table_name: table.table_name,
                         mode: table.mode,
+                        incremental: table.incremental,
                         entity_type: table.entity_type,
                         entity_key_column: table.entity_key_column,
                         columns: DraftTableColumns::Plain(table.columns),
@@ -11820,6 +11852,7 @@ impl InMemoryStore {
                         schema_name: self.schema_name,
                         table_name: self.table_name,
                         mode: self.mode,
+                        incremental: self.incremental,
                         entity_type: self.entity_type,
                         entity_key_column: self.entity_key_column,
                         columns: self.columns.into_vec(),
@@ -11864,6 +11897,7 @@ impl InMemoryStore {
                                     schema_name: change.schema_name.clone(),
                                     table_name: change.table_name.clone(),
                                     mode: TableMode::DeIdentify,
+                                    incremental: None,
                                     entity_type: None,
                                     entity_key_column: None,
                                     columns: vec![new_rule],
@@ -11932,6 +11966,7 @@ impl InMemoryStore {
                                     schema_name: change.schema_name.clone(),
                                     table_name: change.table_name.clone(),
                                     mode: TableMode::DeIdentify,
+                                    incremental: None,
                                     entity_type: None,
                                     entity_key_column: None,
                                     columns: new_cols,
@@ -12150,6 +12185,7 @@ impl InMemoryStore {
                     "definition_hash": pv_hash,
                     "schema_change_ids": deduped_ids,
                 }),
+                ..Default::default()
             };
 
             Ok((
@@ -12588,6 +12624,7 @@ impl InMemoryStore {
                     "source_version": copied_from_version,
                     "copy_rules": req.copy_rules,
                 }),
+                ..Default::default()
             };
             (cloned, audit_event)
         }
@@ -12863,6 +12900,7 @@ impl InMemoryStore {
                     "approval_id": approval.id,
                     "auto_resolved_schema_changes": auto_resolved_drift_ids,
                 }),
+                ..Default::default()
             };
             Ok((
                 PolicyDecisionResponse {
@@ -13483,6 +13521,7 @@ impl MetadataStore for InMemoryStore {
                 resource_kind: "connection".to_owned(),
                 resource_id: conn.id.to_string(),
                 metadata: json!({"name": conn.name, "kind": conn.kind}),
+                ..Default::default()
             };
             Ok((conn, audit_event))
         })
@@ -13607,6 +13646,7 @@ impl MetadataStore for InMemoryStore {
                 resource_kind: "connection".to_owned(),
                 resource_id: hydrated.id.to_string(),
                 metadata: json!({"name": hydrated.name, "kind": hydrated.kind}),
+                ..Default::default()
             };
             Ok((hydrated, audit_event))
         })
@@ -13701,6 +13741,7 @@ impl MetadataStore for InMemoryStore {
                 resource_kind: "connection".to_owned(),
                 resource_id: connection_id.to_string(),
                 metadata: json!({"name": existing.name, "kind": existing.kind}),
+                ..Default::default()
             };
             Ok((
                 DeleteConnectionResponse {
@@ -13786,6 +13827,7 @@ impl MetadataStore for InMemoryStore {
                 resource_kind: "sink".to_owned(),
                 resource_id: sink.id.to_string(),
                 metadata: json!({"name": sink.name, "kind": sink.kind}),
+                ..Default::default()
             };
             Ok((sink, audit_event))
         })
@@ -13901,6 +13943,7 @@ impl MetadataStore for InMemoryStore {
                 resource_kind: "sink".to_owned(),
                 resource_id: updated.id.to_string(),
                 metadata: json!({"name": updated.name, "kind": updated.kind}),
+                ..Default::default()
             };
             Ok((updated, audit_event))
         })
@@ -13948,6 +13991,7 @@ impl MetadataStore for InMemoryStore {
                 resource_kind: "sink".to_owned(),
                 resource_id: sink_id.to_string(),
                 metadata: json!({"name": existing.name, "kind": existing.kind}),
+                ..Default::default()
             };
             Ok((
                 DeleteSinkResponse {
@@ -14111,6 +14155,7 @@ impl MetadataStore for InMemoryStore {
                         "tables_count": SAMPLE_TABLES_COUNT,
                         "suggestions_count": SAMPLE_SUGGESTIONS_COUNT,
                     }),
+                    ..Default::default()
                 })
             } else {
                 None
@@ -14415,6 +14460,7 @@ impl MetadataStore for InMemoryStore {
                     resource_kind: "sample_dataset".to_owned(),
                     resource_id: SAMPLE_CONNECTION_ID.to_string(),
                     metadata,
+                    ..Default::default()
                 })
             } else {
                 None
@@ -14585,6 +14631,7 @@ impl MetadataStore for InMemoryStore {
                     resource_kind: "secret".to_owned(),
                     resource_id: meta.id.to_string(),
                     metadata: json!({"name": meta.name, "purpose": meta.purpose, "kek_id": meta.kek_id, "version": meta.version}),
+                    ..Default::default()
                 };
                 Ok((meta, audit_event))
 }).await
@@ -14858,6 +14905,7 @@ impl MetadataStore for InMemoryStore {
                     "value_updated": value_updated,
                     "reason": reason,
                 }),
+                ..Default::default()
             };
             Ok((updated, audit_event))
         })
@@ -14925,6 +14973,7 @@ impl MetadataStore for InMemoryStore {
                     "kek_id": existing.kek_id,
                     "version": existing.version,
                 }),
+                ..Default::default()
             };
             Ok((
                 DeleteSecretResponse {
@@ -15006,6 +15055,7 @@ impl MetadataStore for InMemoryStore {
                 resource_kind: "secret".to_owned(),
                 resource_id: updated.id.to_string(),
                 metadata: json!({"name": updated.name, "kek_id": updated.kek_id, "version": updated.version, "reason": req.reason}),
+                ..Default::default()
             };
             Ok((updated, audit_event))
         })
@@ -15110,6 +15160,7 @@ impl MetadataStore for InMemoryStore {
                     "connection_id": connection_id,
                     "connection_name": connection_name,
                 }),
+                ..Default::default()
             };
             Ok((job, audit_event))
         })
@@ -15193,6 +15244,7 @@ impl MetadataStore for InMemoryStore {
                     "previous_status": previous_status,
                     "lease_owner": lease_owner,
                 }),
+                ..Default::default()
             };
             Ok((job, audit_event))
         })
@@ -15370,6 +15422,8 @@ impl MetadataStore for InMemoryStore {
                     actor_id: None,
                     actor_role: "system:scheduler".to_owned(),
                     action: "run.timeout".to_owned(),
+                    status: AuditStatus::Failed,
+                    error_message: Some(reason.clone()),
                     resource_kind: "run".to_owned(),
                     resource_id: run_id.to_string(),
                     metadata: json!({
@@ -15607,6 +15661,8 @@ impl MetadataStore for InMemoryStore {
                     actor_id: None,
                     actor_role: "system:scheduler".to_owned(),
                     action: "partition.timeout".to_owned(),
+                    status: AuditStatus::Failed,
+                    error_message: Some(reason.clone()),
                     resource_kind: "run_partition".to_owned(),
                     resource_id: part_row_id.to_string(),
                     metadata: json!({
@@ -15795,6 +15851,8 @@ impl MetadataStore for InMemoryStore {
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "discovery.fail".to_owned(),
+                status: AuditStatus::Failed,
+                error_message: Some(sanitized.clone()),
                 resource_kind: "discovery_job".to_owned(),
                 resource_id: job.id.to_string(),
                 metadata: json!({
@@ -16119,6 +16177,7 @@ impl MetadataStore for InMemoryStore {
                     "status": updated.status.as_str(),
                     "note": clean_note,
                 }),
+                ..Default::default()
             };
             Ok((updated, Some(audit_event)))
         })
@@ -16473,6 +16532,7 @@ impl MetadataStore for InMemoryStore {
                 .to_owned(),
                 resource_id: entry.object_ref.clone(),
                 metadata: json!({"doc_id": entry.id, "tags": entry.tags}),
+                ..Default::default()
             };
             Ok((entry, audit_event))
         })
@@ -16761,6 +16821,7 @@ impl MetadataStore for InMemoryStore {
                     "label": record.label.as_str(),
                     "version": record.version
                 }),
+                ..Default::default()
             };
             Ok((record, audit_event))
         })
@@ -16817,6 +16878,7 @@ impl MetadataStore for InMemoryStore {
                     "sample_count": samples.len(),
                     "reason": req.reason
                 }),
+                ..Default::default()
             })
             .await?;
 
@@ -16929,6 +16991,7 @@ impl MetadataStore for InMemoryStore {
                     "rule_count": record.rules.len(),
                     "enabled": record.enabled,
                 }),
+                ..Default::default()
             };
             Ok((record, audit_event))
         })
@@ -17033,6 +17096,7 @@ impl MetadataStore for InMemoryStore {
                     "rule_count": updated.rules.len(),
                     "enabled": updated.enabled,
                 }),
+                ..Default::default()
             };
             Ok((updated, audit_event))
         })
@@ -17069,6 +17133,7 @@ impl MetadataStore for InMemoryStore {
                     "name": removed.name,
                     "version": removed.version,
                 }),
+                ..Default::default()
             };
             Ok(((), audit_event))
         })
@@ -17159,6 +17224,7 @@ impl MetadataStore for InMemoryStore {
                     "action": record.action.as_str(),
                     "has_key_name": record.key_name.is_some(),
                 }),
+                ..Default::default()
             };
             let audit_rx = audit_permit.enqueue(audit_event);
             (record, audit_rx)
@@ -17283,6 +17349,7 @@ impl MetadataStore for InMemoryStore {
                     "action": updated.action.as_str(),
                     "has_key_name": updated.key_name.is_some(),
                 }),
+                ..Default::default()
             };
             Ok((updated, audit_event))
         })
@@ -17321,6 +17388,7 @@ impl MetadataStore for InMemoryStore {
                     "name": removed.name,
                     "action": removed.action.as_str(),
                 }),
+                ..Default::default()
             };
             audit_permit.enqueue(audit_event)
         };
@@ -17742,6 +17810,7 @@ impl MetadataStore for InMemoryStore {
                     "skipped_count": response.skipped_count,
                     "error_count": response.error_count,
                 }),
+                ..Default::default()
             };
             Ok((response, audit_event))
         })
@@ -17821,6 +17890,7 @@ impl MetadataStore for InMemoryStore {
                 resource_kind: "policy".to_owned(),
                 resource_id: policy.id.to_string(),
                 metadata: json!({"name": policy.name, "environment": policy.environment}),
+                ..Default::default()
             };
             Ok((policy, audit_event))
         })
@@ -17936,6 +18006,7 @@ impl MetadataStore for InMemoryStore {
                         "environment": updated.environment,
                         "bindings_changed": bindings_changed,
                     }),
+                    ..Default::default()
                 };
                 Ok((updated, audit_event))
 }).await
@@ -18012,6 +18083,7 @@ impl MetadataStore for InMemoryStore {
                 resource_kind: "policy".to_owned(),
                 resource_id: policy_id.to_string(),
                 metadata: json!({"name": archived.name}),
+                ..Default::default()
             };
             Ok((archived, audit_event))
         })
@@ -18058,6 +18130,7 @@ impl MetadataStore for InMemoryStore {
                     resource_kind: "policy".to_owned(),
                     resource_id: policy_id.to_string(),
                     metadata: json!({"name": restored.name}),
+                    ..Default::default()
                 };
                 Ok((restored, audit_event))
 }).await
@@ -18116,6 +18189,7 @@ impl MetadataStore for InMemoryStore {
                 resource_kind: "policy_version".to_owned(),
                 resource_id: updated.id.to_string(),
                 metadata: json!({"policy_id": policy_id, "version": version}),
+                ..Default::default()
             };
             Ok((enriched_updated, audit_event))
         })
@@ -18193,6 +18267,12 @@ impl MetadataStore for InMemoryStore {
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "policy.version.reject".to_owned(),
+                status: AuditStatus::Failed,
+                error_message: Some(if approval.comment.trim().is_empty() {
+                    "policy version rejected".to_owned()
+                } else {
+                    approval.comment.clone()
+                }),
                 resource_kind: "policy_version".to_owned(),
                 resource_id: updated.id.to_string(),
                 metadata: json!({
@@ -18587,6 +18667,7 @@ impl MetadataStore for InMemoryStore {
                         "sample_count": total_samples,
                         "reason": reason,
                     }),
+                    ..Default::default()
                 })
                 .await?;
 
@@ -18779,6 +18860,7 @@ impl MetadataStore for InMemoryStore {
                     "name": tag.name,
                     "color": tag.color.as_str(),
                 }),
+                ..Default::default()
             };
             Ok((tag, audit_event))
         })
@@ -18839,6 +18921,7 @@ impl MetadataStore for InMemoryStore {
                     "name": updated.name,
                     "color": updated.color.as_str(),
                 }),
+                ..Default::default()
             };
             Ok((updated, audit_event))
         })
@@ -18880,6 +18963,7 @@ impl MetadataStore for InMemoryStore {
                     "name": existing.name,
                     "color": existing.color.as_str(),
                 }),
+                ..Default::default()
             };
             Ok((
                 DeletePipelineTagResponse {
@@ -19223,6 +19307,7 @@ impl MetadataStore for InMemoryStore {
                         "destination_table_prefix": pipeline.destination_table_prefix,
                         "post_job_script_count": pipeline.post_job_scripts.len(),
                     }),
+                    ..Default::default()
                 };
                 Ok((pipeline, audit_event))
             })
@@ -19504,6 +19589,7 @@ impl MetadataStore for InMemoryStore {
                     "destination_namespace_format": pipeline.destination_namespace_format,
                     "destination_table_prefix": pipeline.destination_table_prefix,
                 }),
+                ..Default::default()
             };
             Ok((pipeline, audit_event))
         })
@@ -19835,6 +19921,7 @@ impl MetadataStore for InMemoryStore {
                         "partition_timeout_secs": updated.partition_timeout_secs,
                         "post_job_script_count": updated.post_job_scripts.len(),
                     }),
+                    ..Default::default()
                 };
                 Ok(((updated, script_audit_events), audit_event))
             })
@@ -20337,6 +20424,7 @@ impl MetadataStore for InMemoryStore {
                         "overrides_applied": overrides_applied,
                         "post_job_script_count": pipeline.post_job_scripts.len(),
                     }),
+                    ..Default::default()
                 };
                 Ok(((pipeline, script_events), audit_event))
             })
@@ -20397,6 +20485,7 @@ impl MetadataStore for InMemoryStore {
                 resource_kind: "pipeline".to_owned(),
                 resource_id: pipeline_id.to_string(),
                 metadata,
+                ..Default::default()
             };
             Ok((
                 DeletePipelineResponse {
@@ -20611,6 +20700,7 @@ impl MetadataStore for InMemoryStore {
                     "run_timeout_secs": updated.run_timeout_secs,
                     "partition_timeout_secs": updated.partition_timeout_secs,
                 }),
+                ..Default::default()
             };
             Ok((updated, audit_event))
         })
@@ -20826,6 +20916,7 @@ impl MetadataStore for InMemoryStore {
                         "skipped_count": skipped.len(),
                         "error_count": errors.len(),
                     }),
+                    ..Default::default()
                 })
             } else {
                 None
@@ -22471,6 +22562,156 @@ impl MetadataStore for InMemoryStore {
         })
     }
 
+    async fn list_pipeline_watermarks(
+        &self,
+        pipeline_id: Uuid,
+    ) -> Result<TableWatermarkListResponse> {
+        let guard = self.read()?;
+        if !guard.pipelines.contains_key(&pipeline_id) {
+            return Err(ServerError::NotFound {
+                resource: "pipeline",
+                id: pipeline_id.to_string(),
+            });
+        }
+        let items = guard
+            .pipeline_table_watermarks
+            .range(
+                (pipeline_id, String::new(), String::new())
+                    ..=(
+                        pipeline_id,
+                        "\u{10FFFF}".to_owned(),
+                        "\u{10FFFF}".to_owned(),
+                    ),
+            )
+            .map(|(_, wm)| wm.clone())
+            .collect();
+        Ok(TableWatermarkListResponse { pipeline_id, items })
+    }
+
+    async fn get_pipeline_table_watermark(
+        &self,
+        pipeline_id: Uuid,
+        schema_name: &str,
+        table_name: &str,
+    ) -> Result<Option<TableWatermark>> {
+        let guard = self.read()?;
+        if !guard.pipelines.contains_key(&pipeline_id) {
+            return Err(ServerError::NotFound {
+                resource: "pipeline",
+                id: pipeline_id.to_string(),
+            });
+        }
+        Ok(guard
+            .pipeline_table_watermarks
+            .get(&(pipeline_id, schema_name.to_owned(), table_name.to_owned()))
+            .cloned())
+    }
+
+    async fn upsert_pipeline_table_watermark(
+        &self,
+        pipeline_id: Uuid,
+        schema_name: &str,
+        table_name: &str,
+        watermark_column: &str,
+        watermark_value: &str,
+        watermark_type: &str,
+        last_run_id: Option<Uuid>,
+        last_delta_rows: u64,
+    ) -> Result<TableWatermark> {
+        if schema_name.trim().is_empty()
+            || table_name.trim().is_empty()
+            || watermark_column.trim().is_empty()
+            || watermark_value.trim().is_empty()
+            || watermark_type.trim().is_empty()
+        {
+            return Err(ServerError::Validation(
+                "schema_name, table_name, watermark_column, watermark_value, and watermark_type must be non-empty".to_owned(),
+            ));
+        }
+        let mut guard = self.write()?;
+        if !guard.pipelines.contains_key(&pipeline_id) {
+            return Err(ServerError::NotFound {
+                resource: "pipeline",
+                id: pipeline_id.to_string(),
+            });
+        }
+        let wm = TableWatermark {
+            pipeline_id,
+            schema_name: schema_name.to_owned(),
+            table_name: table_name.to_owned(),
+            watermark_column: watermark_column.to_owned(),
+            watermark_value: watermark_value.to_owned(),
+            watermark_type: watermark_type.to_owned(),
+            last_run_id,
+            last_delta_rows,
+            updated_at: Timestamp::now(),
+            reset_at: None,
+            reset_by: None,
+        };
+        guard.pipeline_table_watermarks.insert(
+            (pipeline_id, schema_name.to_owned(), table_name.to_owned()),
+            wm.clone(),
+        );
+        Ok(wm)
+    }
+
+    async fn reset_pipeline_table_watermark(
+        &self,
+        actor: &AuthUser,
+        pipeline_id: Uuid,
+        schema_name: &str,
+        table_name: &str,
+    ) -> Result<ResetTableWatermarkResponse> {
+        if schema_name.trim().is_empty() || table_name.trim().is_empty() {
+            return Err(ServerError::Validation(
+                "schema_name and table_name must be non-empty".to_owned(),
+            ));
+        }
+        let schema_owned = schema_name.to_owned();
+        let table_owned = table_name.to_owned();
+        self.audited_write(|guard| {
+            let Some(pipeline) = guard.pipelines.get(&pipeline_id) else {
+                return Err(ServerError::NotFound {
+                    resource: "pipeline",
+                    id: pipeline_id.to_string(),
+                });
+            };
+            let pipeline_name = pipeline.name.clone();
+            let removed = guard.pipeline_table_watermarks.remove(&(
+                pipeline_id,
+                schema_owned.clone(),
+                table_owned.clone(),
+            ));
+            let reset_at = Timestamp::now();
+            let cleared = removed.is_some();
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "pipeline.watermark_reset".to_owned(),
+                resource_kind: "pipeline_table_watermark".to_owned(),
+                resource_id: format!("{pipeline_id}:{schema_owned}.{table_owned}"),
+                metadata: json!({
+                    "pipeline_id": pipeline_id,
+                    "pipeline_name": pipeline_name,
+                    "schema_name": schema_owned,
+                    "table_name": table_owned,
+                    "cleared": cleared,
+                    "previous_watermark": removed.as_ref().map(|w| &w.watermark_value),
+                }),
+                ..Default::default()
+            };
+            let resp = ResetTableWatermarkResponse {
+                pipeline_id,
+                schema_name: schema_owned,
+                table_name: table_owned,
+                cleared,
+                reset_at,
+            };
+            Ok((resp, audit_event))
+        })
+        .await
+    }
+
     async fn start_run(
         &self,
         actor: &AuthUser,
@@ -22834,6 +23075,8 @@ impl MetadataStore for InMemoryStore {
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
                     action: "run.commit_rejected".to_owned(),
+                    status: AuditStatus::Failed,
+                    error_message: Some("canary leak scan failed".to_owned()),
                     resource_kind: "run".to_owned(),
                     resource_id: run_id.to_string(),
                     metadata: json!({
@@ -23043,6 +23286,7 @@ impl MetadataStore for InMemoryStore {
                         "final_status": final_run.status,
                         "post_job_script_count": final_run.post_job_results.len()
                     }),
+                    ..Default::default()
                 };
                 let audit_rx = audit_permit.enqueue(audit_event);
                 Ok((final_run, audit_rx, post_job_audit_events))
@@ -23141,6 +23385,7 @@ impl MetadataStore for InMemoryStore {
                     "commit_id": req.commit_id,
                     "data_committed": true
                 }),
+                ..Default::default()
             };
             Ok((final_run, audit_event))
         })
@@ -23260,6 +23505,12 @@ impl MetadataStore for InMemoryStore {
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "run.abort".to_owned(),
+                status: AuditStatus::Failed,
+                error_message: Some(if req.reason.trim().is_empty() {
+                    "run aborted".to_owned()
+                } else {
+                    req.reason.clone()
+                }),
                 resource_kind: "run".to_owned(),
                 resource_id: run_id.to_string(),
                 metadata: json!({"reason": req.reason}),
@@ -23555,6 +23806,11 @@ impl MetadataStore for InMemoryStore {
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
                     action: "run.retry_failed".to_owned(),
+                    status: AuditStatus::Failed,
+                    error_message: Some(format!(
+                        "retrying {} failed partition(s)",
+                        retried_partition_ids.len()
+                    )),
                     resource_kind: "run".to_owned(),
                     resource_id: run_id.to_string(),
                     metadata: json!({
@@ -23654,6 +23910,7 @@ impl MetadataStore for InMemoryStore {
                     "partition_row_id": target_row_id,
                     "had_checkpoint": had_checkpoint,
                 }),
+                ..Default::default()
             };
             Ok((updated_run, audit_event))
         })
@@ -24699,6 +24956,7 @@ impl MetadataStore for InMemoryStore {
                     "session_id": session_id,
                     "device": device
                 }),
+                ..Default::default()
             };
             Ok((
                 RevokeSessionResponse {
@@ -24757,6 +25015,7 @@ impl MetadataStore for InMemoryStore {
                     "username": actor.profile.username,
                     "revoked_count": revoked_count
                 }),
+                ..Default::default()
             };
             Ok((LogoutOtherSessionsResponse { revoked_count }, audit_event))
         })
@@ -24854,6 +25113,7 @@ impl MetadataStore for InMemoryStore {
                         "pqc_key_id": summary.pqc_key_id,
                         "token_signature_algorithm": PQC_SIG_ALGORITHM,
                     }),
+                    ..Default::default()
                 };
                 Ok((summary, audit_event))
             })
@@ -24953,6 +25213,7 @@ impl MetadataStore for InMemoryStore {
                         "name": response.name,
                         "expires_at": expires_at,
                     }),
+                    ..Default::default()
                 };
                 Ok((response, Some(audit_event)))
             }
@@ -25097,6 +25358,7 @@ impl MetadataStore for InMemoryStore {
                     "token_signing_key_id": summary.token_signing.key_id,
                     "high_risk": true
                 }),
+                ..Default::default()
             });
             (summary, audit_rx)
         };
@@ -25209,6 +25471,7 @@ impl MetadataStore for InMemoryStore {
                     "transport_crypto": pqc_transport,
                     "high_risk": high_risk
                 }),
+                ..Default::default()
             };
             Ok((profile, audit_event))
         })
@@ -25338,6 +25601,7 @@ impl MetadataStore for InMemoryStore {
                         "expires_in_hours": expiry_hours,
                         "high_risk": high_risk,
                     }),
+                    ..Default::default()
                 };
                 Ok((public_inv, audit_event))
             })
@@ -25451,6 +25715,7 @@ impl MetadataStore for InMemoryStore {
                         "username": public_inv.username,
                         "roles": public_inv.roles,
                     }),
+                    ..Default::default()
                 };
                 Ok((public_inv, audit_event))
             })
@@ -25496,6 +25761,7 @@ impl MetadataStore for InMemoryStore {
                 metadata: json!({
                     "username": public_inv.username,
                 }),
+                ..Default::default()
             };
             Ok((public_inv, audit_event))
         })
@@ -25596,6 +25862,7 @@ impl MetadataStore for InMemoryStore {
                         "transport_crypto": pqc_transport,
                         "high_risk": high_risk,
                     }),
+                    ..Default::default()
                 };
                 Ok((profile, audit_event))
             })
@@ -25700,6 +25967,7 @@ impl MetadataStore for InMemoryStore {
                         "reset_id": reset_id,
                         "username": username,
                     }),
+                    ..Default::default()
                 };
                 Ok((Some((email, username, display_name)), Some(audit_event)))
             })
@@ -25783,6 +26051,7 @@ impl MetadataStore for InMemoryStore {
                     "revoked_sessions": revoked_sessions,
                     "transport_crypto": pqc_transport,
                 }),
+                ..Default::default()
             };
             Ok((response, audit_event))
         })
@@ -25968,6 +26237,7 @@ impl MetadataStore for InMemoryStore {
                         "revoked_sessions": revoked_sessions,
                         "high_risk": high_risk
                     }),
+                    ..Default::default()
                 };
                 Ok((updated, audit_event))
 }).await
@@ -26013,6 +26283,7 @@ impl MetadataStore for InMemoryStore {
                         "transport_crypto": pqc_transport,
                         "high_risk": true
                     }),
+                    ..Default::default()
                 };
                 Ok((
                     RevokeSessionsResponse {
@@ -26056,6 +26327,7 @@ impl MetadataStore for InMemoryStore {
                         "revoked_count": revoked_count,
                         "high_risk": high_risk
                     }),
+                    ..Default::default()
                 };
                 Ok((
                     RevokeSessionsResponse {
@@ -26155,6 +26427,7 @@ impl MetadataStore for InMemoryStore {
                     "transport_crypto": pqc_transport,
                     "token_signature_algorithm": PQC_SIG_ALGORITHM
                 }),
+                ..Default::default()
             };
             Ok((revoked, audit_event))
         })
@@ -26177,6 +26450,7 @@ impl MetadataStore for InMemoryStore {
                 metadata: json!({
                     "username": actor.profile.username
                 }),
+                ..Default::default()
             };
             Ok(((), audit_event))
         })
@@ -26226,6 +26500,7 @@ impl MetadataStore for InMemoryStore {
                     "revoked_sessions": revoked,
                     "high_risk": true
                 }),
+                ..Default::default()
             };
             Ok((
                 DeleteUserResponse {
@@ -26314,6 +26589,7 @@ impl MetadataStore for InMemoryStore {
                         "permissions": record.permissions,
                         "high_risk": high_risk
                     }),
+                    ..Default::default()
                 };
                 Ok((record, audit_event))
 }).await
@@ -26449,6 +26725,7 @@ impl MetadataStore for InMemoryStore {
                         "revoked_sessions": revoked_sessions_total,
                         "high_risk": newly_granted_high_risk
                     }),
+                    ..Default::default()
                 };
                 Ok((updated, audit_event))
 }).await
@@ -26491,6 +26768,7 @@ impl MetadataStore for InMemoryStore {
                     metadata: json!({
                         "name": role_name
                     }),
+                    ..Default::default()
                 };
                 Ok((
                     DeleteRoleResponse {
@@ -26640,6 +26918,7 @@ impl MetadataStore for InMemoryStore {
                     "secret_headers_count": secret_headers_count,
                     "custom_payload_properties_count": channel.payload_properties.len(),
                 }),
+                ..Default::default()
             };
             Ok((channel, audit_event))
         })
@@ -26840,6 +27119,7 @@ impl MetadataStore for InMemoryStore {
                     "secret_headers_count": secret_headers_count,
                     "custom_payload_properties_count": updated.payload_properties.len(),
                 }),
+                ..Default::default()
             };
             Ok((updated, audit_event))
         })
@@ -26870,6 +27150,7 @@ impl MetadataStore for InMemoryStore {
                     "name": removed.name,
                     "kind": removed.kind,
                 }),
+                ..Default::default()
             };
             Ok((
                 DeleteNotificationChannelResponse {
@@ -27034,6 +27315,7 @@ impl MetadataStore for InMemoryStore {
                     "has_username": updated.username.is_some(),
                     "has_secret": updated.secret_id.is_some(),
                 }),
+                ..Default::default()
             };
             Ok((updated, audit_event))
         })
@@ -27051,6 +27333,7 @@ impl MetadataStore for InMemoryStore {
                 resource_kind: "smtp_settings".to_owned(),
                 resource_id: "workspace".to_owned(),
                 metadata: json!({ "configured": false }),
+                ..Default::default()
             };
             Ok((cleared, audit_event))
         })
@@ -28209,6 +28492,7 @@ fn diff_post_job_script_audit_events(
                         "timeout_secs": script.timeout_secs,
                         "on_failure": script.on_failure.as_str(),
                     }),
+                    ..Default::default()
                 });
             }
             Some(&(prev_idx, prev)) if prev_idx != idx || prev != script => {
@@ -28227,6 +28511,7 @@ fn diff_post_job_script_audit_events(
                         "timeout_secs": script.timeout_secs,
                         "on_failure": script.on_failure.as_str(),
                     }),
+                    ..Default::default()
                 });
             }
             _ => {}
@@ -28246,6 +28531,7 @@ fn diff_post_job_script_audit_events(
                     "script_id": prev.id,
                     "script_name": prev.name,
                 }),
+                ..Default::default()
             });
         }
     }
@@ -28310,6 +28596,7 @@ fn post_job_execution_audit_event(
             "on_failure": execution.on_failure.as_str(),
             "duration_ms": execution.duration_ms,
         }),
+        ..Default::default()
     }
 }
 
@@ -28396,6 +28683,7 @@ mod tests {
                         subsetting: None,
                         tables: vec![PolicyTableRule {
                             mode: crate::models::TableMode::DeIdentify,
+                            incremental: None,
                             schema_name: "dbo".to_owned(),
                             table_name: "patients".to_owned(),
                             entity_type: Some("patient".to_owned()),
@@ -28639,6 +28927,7 @@ mod tests {
                     resource_kind: "seed".to_owned(),
                     resource_id: format!("seed-{i}"),
                     metadata: json!({"i": i}),
+                    ..Default::default()
                 })
                 .await
                 .expect("seed audit");
@@ -29300,6 +29589,7 @@ mod tests {
                     resource_kind: "policy".to_owned(),
                     resource_id: format!("pol-{idx}"),
                     metadata: json!({ "idx": idx }),
+                    ..Default::default()
                 })
                 .await
                 .expect("append audit entry");
@@ -29378,6 +29668,7 @@ mod tests {
                 resource_kind: "policy".to_owned(),
                 resource_id: "pol-1".to_owned(),
                 metadata: json!({"version": 1}),
+                ..Default::default()
             })
             .await
             .expect("append e1");
@@ -29389,6 +29680,7 @@ mod tests {
                 resource_kind: "doc".to_owned(),
                 resource_id: "dbo.patients".to_owned(),
                 metadata: json!({}),
+                ..Default::default()
             })
             .await
             .expect("append e2");
@@ -29400,6 +29692,7 @@ mod tests {
                 resource_kind: "policy".to_owned(),
                 resource_id: "pol-2".to_owned(),
                 metadata: json!({}),
+                ..Default::default()
             })
             .await
             .expect("append e3");
@@ -29427,6 +29720,7 @@ mod tests {
                 resource_id: None,
                 from: Some(e1.occurred_at),
                 to: Some(e3.occurred_at),
+                status: None,
             })
             .await
             .expect("filtered list");
@@ -29540,6 +29834,7 @@ mod tests {
                     resource_kind: "policy".to_owned(),
                     resource_id: format!("pol-{idx}"),
                     metadata: json!({ "idx": idx }),
+                    ..Default::default()
                 })
                 .await
                 .expect("append audit");
@@ -29750,6 +30045,8 @@ mod tests {
                     actor_id,
                     actor_role: role.to_owned(),
                     action: action.to_owned(),
+                    status: AuditStatus::Succeeded,
+                    error_message: None,
                     resource_kind: kind.to_owned(),
                     resource_id: res_id.to_owned(),
                     metadata: json!({ "seq": seq }),
@@ -29970,6 +30267,7 @@ mod tests {
                 resource_kind: "policy".to_owned(),
                 resource_id: "pol-1".to_owned(),
                 metadata: json!({}),
+                ..Default::default()
             })
             .await
             .expect("append e1");
@@ -29981,6 +30279,7 @@ mod tests {
                 resource_kind: "policy".to_owned(),
                 resource_id: "pol-2".to_owned(),
                 metadata: json!({}),
+                ..Default::default()
             })
             .await
             .expect("append e2");
@@ -30383,6 +30682,7 @@ mod tests {
                         subsetting: None,
                         tables: vec![PolicyTableRule {
                             mode: crate::models::TableMode::DeIdentify,
+                            incremental: None,
                             schema_name: "dbo".to_owned(),
                             table_name: "patients".to_owned(),
                             entity_type: None,
@@ -30584,6 +30884,7 @@ mod tests {
                 .iter()
                 .map(|(schema, table)| PolicyTableRule {
                     mode: crate::models::TableMode::DeIdentify,
+                    incremental: None,
                     schema_name: (*schema).to_owned(),
                     table_name: (*table).to_owned(),
                     entity_type: None,
@@ -31719,6 +32020,7 @@ mod tests {
             &store,
             vec![PolicyTableRule {
                 mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
                 schema_name: "dbo".to_owned(),
                 table_name: "patients".to_owned(),
                 entity_type: None,
@@ -31891,6 +32193,7 @@ mod tests {
             vec![
                 PolicyTableRule {
                     mode: crate::models::TableMode::DeIdentify,
+                    incremental: None,
                     schema_name: "dbo".to_owned(),
                     table_name: "visits".to_owned(),
                     entity_type: None,
@@ -31934,6 +32237,7 @@ mod tests {
                 },
                 PolicyTableRule {
                     mode: crate::models::TableMode::DeIdentify,
+                    incremental: None,
                     schema_name: "dbo".to_owned(),
                     table_name: "accounts".to_owned(),
                     entity_type: None,
@@ -32120,6 +32424,7 @@ mod tests {
     fn simple_public_table_rules() -> Vec<PolicyTableRule> {
         vec![PolicyTableRule {
             mode: crate::models::TableMode::DeIdentify,
+            incremental: None,
             schema_name: "dbo".to_owned(),
             table_name: "events".to_owned(),
             entity_type: None,
@@ -33293,6 +33598,7 @@ mod tests {
             subsetting: None,
             tables: vec![PolicyTableRule {
                 mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
                 schema_name: schema_name.to_owned(),
                 table_name: table_name.to_owned(),
                 entity_type: None,
@@ -36144,6 +36450,7 @@ mod tests {
             snapshot_id: None,
             table_rule: PolicyTableRule {
                 mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
                 schema_name: "dbo".to_owned(),
                 table_name: "patients".to_owned(),
                 entity_type: None,
@@ -36607,6 +36914,7 @@ mod tests {
             snapshot_id: None,
             table_rule: PolicyTableRule {
                 mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
                 schema_name: "dbo".to_owned(),
                 table_name: "patients".to_owned(),
                 entity_type: None,
@@ -39265,6 +39573,7 @@ mod tests {
             subsetting: None,
             tables: vec![PolicyTableRule {
                 mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
                 schema_name: "dbo".to_owned(),
                 table_name: "patients".to_owned(),
                 entity_type: None,
@@ -39971,6 +40280,7 @@ mod tests {
                             schema_name: "dbo".to_owned(),
                             table_name: "patients".to_owned(),
                             mode: TableMode::DeIdentify,
+                            incremental: None,
                             entity_type: None,
                             entity_key_column: None,
                             columns: vec![PolicyColumnRule {
@@ -42043,6 +42353,7 @@ mod tests {
                     schema_name: "dbo".to_owned(),
                     table_name: "patients".to_owned(),
                     mode: crate::models::TableMode::DeIdentify,
+                    incremental: None,
                     entity_type: None,
                     entity_key_column: None,
                     columns: vec![PolicyColumnRule {
@@ -42137,6 +42448,7 @@ mod tests {
                 schema_name: "dbo".to_owned(),
                 table_name: "patients".to_owned(),
                 mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
                 entity_type: None,
                 entity_key_column: None,
                 columns: vec![PolicyColumnRule {
@@ -42471,6 +42783,7 @@ mod tests {
             subsetting: None,
             tables: vec![PolicyTableRule {
                 mode: TableMode::DeIdentify,
+                incremental: None,
                 schema_name: "dbo".to_owned(),
                 table_name: "patients".to_owned(),
                 entity_type: None,
@@ -42797,6 +43110,7 @@ mod tests {
                                 .collect();
                             PolicyTableRule {
                                 mode: TableMode::DeIdentify,
+                                incremental: None,
                                 schema_name: "dbo".to_owned(),
                                 table_name: format!("table_{t_idx}"),
                                 entity_type: None,
@@ -42953,6 +43267,7 @@ mod tests {
                 subsetting: None,
                 tables: vec![PolicyTableRule {
                     mode: TableMode::DeIdentify,
+                    incremental: None,
                     schema_name: "dbo".to_owned(),
                     table_name: "records".to_owned(),
                     entity_type: None,
@@ -43293,6 +43608,7 @@ mod tests {
                             schema_name: "dbo".to_owned(),
                             table_name: "users".to_owned(),
                             mode: TableMode::DeIdentify,
+                            incremental: None,
                             entity_type: None,
                             entity_key_column: None,
                             columns: vec![PolicyColumnRule {
@@ -43350,6 +43666,7 @@ mod tests {
                             schema_name: "dbo".to_owned(),
                             table_name: "users".to_owned(),
                             mode: TableMode::DeIdentify,
+                            incremental: None,
                             entity_type: None,
                             entity_key_column: None,
                             columns: vec![PolicyColumnRule {
@@ -43545,6 +43862,7 @@ mod tests {
                             schema_name: "dbo".to_owned(),
                             table_name: "sample_tbl".to_owned(),
                             mode: TableMode::DeIdentify,
+                            incremental: None,
                             entity_type: None,
                             entity_key_column: None,
                             columns: vec![PolicyColumnRule {
@@ -43736,6 +44054,7 @@ mod tests {
                             schema_name: "dbo".to_owned(),
                             table_name: "visits".to_owned(),
                             mode: TableMode::DeIdentify,
+                            incremental: None,
                             entity_type: None,
                             entity_key_column: None,
                             columns: vec![
@@ -44189,6 +44508,7 @@ mod tests {
                                 .collect();
                             PolicyTableRule {
                                 mode: TableMode::DeIdentify,
+                                incremental: None,
                                 schema_name: "dbo".to_owned(),
                                 table_name: format!("table_{t_idx}"),
                                 entity_type: None,
@@ -44378,6 +44698,7 @@ mod tests {
                 schema_name: "dbo".to_owned(),
                 table_name: "patients".to_owned(),
                 mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
                 entity_type: None,
                 entity_key_column: None,
                 columns: vec![PolicyColumnRule {
@@ -44556,6 +44877,7 @@ mod tests {
                 schema_name: "dbo".to_owned(),
                 table_name: "records".to_owned(),
                 mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
                 entity_type: None,
                 entity_key_column: None,
                 columns: vec![PolicyColumnRule {
@@ -48349,6 +48671,7 @@ mod tests {
         let tables = (0..num_tables)
             .map(|t| PolicyTableRule {
                 mode: TableMode::DeIdentify,
+                incremental: None,
                 schema_name: "dbo".to_owned(),
                 table_name: format!("tbl_{t:04}"),
                 entity_type: None,
@@ -48449,6 +48772,7 @@ mod tests {
             tables: vec![
                 PolicyTableRule {
                     mode: TableMode::DeIdentify,
+                    incremental: None,
                     schema_name: "dbo".to_owned(),
                     table_name: "patients".to_owned(),
                     entity_type: None,
@@ -48469,6 +48793,7 @@ mod tests {
                 // Duplicate (schema, table) entry with a disjoint column.
                 PolicyTableRule {
                     mode: TableMode::DeIdentify,
+                    incremental: None,
                     schema_name: "dbo".to_owned(),
                     table_name: "patients".to_owned(),
                     entity_type: None,
@@ -48489,6 +48814,7 @@ mod tests {
                 // Table rule with empty columns list.
                 PolicyTableRule {
                     mode: TableMode::DeIdentify,
+                    incremental: None,
                     schema_name: "analytics".to_owned(),
                     table_name: "empty_cols".to_owned(),
                     entity_type: None,
@@ -49603,6 +49929,7 @@ mod tests {
                     let tables = (0..4usize)
                         .map(|t_idx| PolicyTableRule {
                             mode: TableMode::DeIdentify,
+                            incremental: None,
                             schema_name: "dbo".to_owned(),
                             table_name: format!("table_{t_idx}"),
                             entity_type: None,
@@ -50109,6 +50436,7 @@ mod tests {
             subsetting: None,
             tables: vec![PolicyTableRule {
                 mode: TableMode::DeIdentify,
+                incremental: None,
                 schema_name: "dbo".to_owned(),
                 table_name: "orders".to_owned(),
                 entity_type: None,
@@ -50563,6 +50891,7 @@ mod tests {
                     subsetting: None,
                     tables: vec![PolicyTableRule {
                         mode: TableMode::DeIdentify,
+                        incremental: None,
                         schema_name: "dbo".to_owned(),
                         table_name: "orders".to_owned(),
                         entity_type: None,
@@ -55174,6 +55503,7 @@ mod tests {
             snapshot_id: Some(snap.id),
             table_rule: PolicyTableRule {
                 mode: TableMode::DeIdentify,
+                incremental: None,
                 schema_name: "dbo".to_owned(),
                 table_name: "Patients".to_owned(),
                 entity_type: Some("patient".to_owned()),
@@ -55811,6 +56141,7 @@ mod tests {
                                 }],
                                 rows: Vec::new(),
                                 mode: TableMode::DeIdentify,
+                                incremental: None,
                             },
                             PolicyTableRule {
                                 schema_name: "public".to_owned(),
@@ -55843,6 +56174,7 @@ mod tests {
                                 ],
                                 rows: Vec::new(),
                                 mode: TableMode::DeIdentify,
+                                incremental: None,
                             },
                         ],
                         subsetting: Some(PolicySubsettingConfig {
@@ -56405,6 +56737,7 @@ mod tests {
                         schema_name: "dbo".to_owned(),
                         table_name: "patients".to_owned(),
                         mode: TableMode::DeIdentify,
+                        incremental: None,
                         entity_type: None,
                         entity_key_column: None,
                         columns: vec![
@@ -56459,6 +56792,7 @@ mod tests {
                         schema_name: "dbo".to_owned(),
                         table_name: "unselected_tbl".to_owned(),
                         mode: TableMode::DeIdentify,
+                        incremental: None,
                         entity_type: None,
                         entity_key_column: None,
                         columns: vec![PolicyColumnRule {
@@ -56615,6 +56949,7 @@ mod tests {
                 schema_name: "dbo".to_owned(),
                 table_name: format!("tbl_{t:03}"),
                 mode: TableMode::DeIdentify,
+                incremental: None,
                 entity_type: None,
                 entity_key_column: None,
                 columns,
@@ -57283,6 +57618,8 @@ mod tests {
                     actor_id,
                     actor_role: actor_role.to_owned(),
                     action: action.to_owned(),
+                    status: AuditStatus::Succeeded,
+                    error_message: None,
                     resource_kind: resource_kind.to_owned(),
                     resource_id,
                     metadata,
@@ -57687,6 +58024,8 @@ mod tests {
                     actor_id: Some(op.id()),
                     actor_role: "operator".to_owned(),
                     action: "pipeline.update".to_owned(),
+                    status: AuditStatus::Succeeded,
+                    error_message: None,
                     resource_kind: "pipeline".to_owned(),
                     resource_id: unrelated_pid.clone(),
                     metadata: json!({ "name": "other-pipe" }),
@@ -57721,6 +58060,8 @@ mod tests {
                         actor_id: Some(op.id()),
                         actor_role: "operator".to_owned(),
                         action: action.to_owned(),
+                        status: AuditStatus::Succeeded,
+                        error_message: None,
                         resource_kind: "run".to_owned(),
                         resource_id: run_id.to_string(),
                         metadata,
@@ -58668,6 +59009,7 @@ mod tests {
                 schema_name: "dbo".to_owned(),
                 table_name: "patients".to_owned(),
                 mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
                 entity_type: None,
                 entity_key_column: None,
                 columns: vec![PolicyColumnRule {
@@ -58786,6 +59128,7 @@ mod tests {
                 schema_name: "dbo".to_owned(),
                 table_name: "patients".to_owned(),
                 mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
                 entity_type: None,
                 entity_key_column: None,
                 columns: vec![PolicyColumnRule {
@@ -59154,6 +59497,7 @@ mod tests {
                 schema_name: "dbo".to_owned(),
                 table_name: "patients".to_owned(),
                 mode: TableMode::DeIdentify,
+                incremental: None,
                 entity_type: None,
                 entity_key_column: None,
                 columns: vec![
@@ -59683,6 +60027,7 @@ mod tests {
                 schema_name: "dbo".to_owned(),
                 table_name: "patients".to_owned(),
                 mode: TableMode::DeIdentify,
+                incremental: None,
                 entity_type: None,
                 entity_key_column: None,
                 columns: vec![
@@ -61346,6 +61691,7 @@ mod tests {
             schema_name: "dbo".to_owned(),
             table_name: "events".to_owned(),
             mode: TableMode::DeIdentify,
+            incremental: None,
             entity_type: None,
             entity_key_column: None,
             columns: vec![PolicyColumnRule {
@@ -61753,6 +62099,7 @@ mod tests {
                             schema_name: "dbo".to_owned(),
                             table_name: "events".to_owned(),
                             mode: TableMode::DeIdentify,
+                            incremental: None,
                             entity_type: None,
                             entity_key_column: None,
                             columns: vec![PolicyColumnRule {
@@ -62011,6 +62358,7 @@ mod tests {
                             schema_name: "dbo".to_owned(),
                             table_name: "events".to_owned(),
                             mode: TableMode::DeIdentify,
+                            incremental: None,
                             entity_type: None,
                             entity_key_column: None,
                             columns: vec![PolicyColumnRule {
@@ -62771,6 +63119,7 @@ mod tests {
                 schema_name: "dbo".to_owned(),
                 table_name: "patients".to_owned(),
                 mode: TableMode::DeIdentify,
+                incremental: None,
                 entity_type: None,
                 entity_key_column: None,
                 columns: vec![PolicyColumnRule {

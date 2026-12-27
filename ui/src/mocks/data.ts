@@ -39,6 +39,7 @@ import type {
   SecretRef,
   SinkRecord,
   SourceSnapshot,
+  TableWatermark,
   TransformParams,
   TransformPresetRecord,
   UserInvitation,
@@ -588,6 +589,8 @@ async function appendMockAuditEntryWithPqc(
     actor_id: string | null;
     actor_role: string;
     action: string;
+    status?: 'succeeded' | 'failed';
+    error_message?: string | null;
     resource_kind: string;
     resource_id: string;
     metadata: Record<string, unknown>;
@@ -597,6 +600,8 @@ async function appendMockAuditEntryWithPqc(
   const id = nextAuditId(state);
   const occurred_at = new Date().toISOString();
   const prev_hash = state.auditEntries.at(-1)?.entry_hash ?? GENESIS_AUDIT_HASH;
+  const status = event.status ?? 'succeeded';
+  const error_message = event.error_message?.trim() || undefined;
   const canonicalPayload = JSON.stringify({
     seq,
     id,
@@ -604,6 +609,8 @@ async function appendMockAuditEntryWithPqc(
     actor_id: event.actor_id,
     actor_role: event.actor_role,
     action: event.action,
+    status,
+    error_message: error_message ?? null,
     resource_kind: event.resource_kind,
     resource_id: event.resource_id,
     metadata: event.metadata,
@@ -618,6 +625,8 @@ async function appendMockAuditEntryWithPqc(
     actor_id: event.actor_id,
     actor_role: event.actor_role,
     action: event.action,
+    status,
+    ...(error_message ? { error_message } : {}),
     resource_kind: event.resource_kind,
     resource_id: event.resource_id,
     metadata: event.metadata,
@@ -637,6 +646,8 @@ export async function appendMockAuditEntry(
     actor_id: string | null;
     actor_role: string;
     action: string;
+    status?: 'succeeded' | 'failed';
+    error_message?: string | null;
     resource_kind: string;
     resource_id: string;
     metadata: Record<string, unknown>;
@@ -1189,6 +1200,7 @@ export interface MockState {
   approvals: ApprovalRecord[];
   pipelineTags: PipelineTag[];
   pipelines: Pipeline[];
+  tableWatermarks: TableWatermark[];
   runs: Run[];
   runLogs: Map<
     string,
@@ -2952,6 +2964,21 @@ export function createInitialMockState(): MockState {
     approvals,
     pipelineTags,
     pipelines,
+    tableWatermarks: [
+      {
+        pipeline_id: PIPELINE_CLINICAL,
+        schema_name: 'dbo',
+        table_name: 'Encounters',
+        watermark_column: 'admit_date',
+        watermark_value: '2026-12-26T18:40:00Z',
+        watermark_type: 'timestamp_microsecond',
+        last_run_id: null,
+        last_delta_rows: 14280,
+        updated_at: '2026-12-26T18:40:12Z',
+        reset_at: null,
+        reset_by: null,
+      },
+    ],
     runs: [],
     runLogs: new Map(),
     reports: [],

@@ -2884,4 +2884,167 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
       anchorClickSpy.mockRestore();
     }
   });
+
+  it('filters audit records by status, renders status badges and error callout in drawer, forwards status to exports, and resets cleanly', async () => {
+    const user = userEvent.setup();
+    const seenAuditStatuses: Array<string | null> = [];
+    const seenExportRequests: Array<{ format: string | null; status: string | null }> = [];
+    const createObjectUrlSpy = vi
+      .spyOn(URL, 'createObjectURL')
+      .mockReturnValue('blob:mock-status-export');
+    const revokeObjectUrlSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+    const anchorClickSpy = vi
+      .spyOn(HTMLAnchorElement.prototype, 'click')
+      .mockImplementation(() => {});
+
+    const allEntries = [
+      {
+        id: 'audit-status-2',
+        seq: 2,
+        actor_id: '00000000-0000-4000-8000-000000000111',
+        actor_role: 'operator',
+        action: 'run.commit_rejected',
+        resource_kind: 'run',
+        resource_id: 'run_4812_failed',
+        status: 'failed' as const,
+        error_message: 'Canary scanner detected unmasked value in column ssn',
+        metadata: { gate: 'canary', table: 'dbo.patients' },
+        prev_hash: '1'.repeat(64),
+        entry_hash: '2'.repeat(64),
+        pqc_key_id: 'pqc-audit-v1',
+        pqc_algorithm: 'ML-DSA-65',
+        pqc_signature_b64: null,
+        occurred_at: '2026-12-07T10:05:00Z',
+      },
+      {
+        id: 'audit-status-1',
+        seq: 1,
+        actor_id: '00000000-0000-4000-8000-000000000222',
+        actor_role: 'admin',
+        action: 'policy.version.approve',
+        resource_kind: 'policy_version',
+        resource_id: 'pol_v2_approved',
+        status: 'succeeded' as const,
+        error_message: null,
+        metadata: { comment: 'Approved for staging' },
+        prev_hash: '0'.repeat(64),
+        entry_hash: '1'.repeat(64),
+        pqc_key_id: 'pqc-audit-v1',
+        pqc_algorithm: 'ML-DSA-65',
+        pqc_signature_b64: null,
+        occurred_at: '2026-12-07T09:00:00Z',
+      },
+    ];
+
+    try {
+      server.use(
+        http.get(`${API_BASE}/audit`, ({ request }) => {
+          const url = new URL(request.url);
+          const status = url.searchParams.get('status');
+          seenAuditStatuses.push(status);
+          const filtered = status ? allEntries.filter((e) => e.status === status) : allEntries;
+          return HttpResponse.json({
+            chain_valid: true,
+            pqc_verified: true,
+            entries: filtered,
+            total: filtered.length,
+            limit: 100,
+            offset: 0,
+            has_more: false,
+          });
+        }),
+        http.get(`${API_BASE}/audit/export`, ({ request }) => {
+          const url = new URL(request.url);
+          const format = url.searchParams.get('format');
+          seenExportRequests.push({
+            format,
+            status: url.searchParams.get('status'),
+          });
+          return new HttpResponse(
+            format === 'json' ? '[]' : 'seq,action,status,error_message\r\n',
+            {
+              status: 200,
+              headers: {
+                'Content-Type': format === 'json' ? 'application/json' : 'text/csv; charset=utf-8',
+                'Content-Disposition': `attachment; filename="audit.${format ?? 'csv'}"`,
+              },
+            },
+          );
+        }),
+      );
+
+      renderAppAs('casey.admin', 'security');
+      const auditSection = await screen.findByRole('region', {
+        name: /post-quantum signed audit log/i,
+      });
+
+      const failedRow = await within(auditSection).findByRole('button', {
+        name: /run\.commit_rejected/i,
+      });
+      const succeededRow = within(auditSection).getByRole('button', {
+        name: /policy\.version\.approve/i,
+      });
+
+      // Row badges reflect entry status.
+      expect(within(failedRow).getByText('Failed')).toBeInTheDocument();
+      expect(within(succeededRow).getByText('Succeeded')).toBeInTheDocument();
+
+      // Opening the failed row shows Status and rose Error message callout in the drawer.
+      await user.click(failedRow);
+      const failedDrawer = await within(auditSection).findByTestId('audit-event-detail-drawer');
+      expect(within(failedDrawer).getByText('Failed')).toBeInTheDocument();
+      expect(within(failedDrawer).getByTestId('audit-detail-error-message')).toHaveTextContent(
+        'Canary scanner detected unmasked value in column ssn',
+      );
+
+      // Opening the succeeded row shows Succeeded status and omits the error callout.
+      await user.click(succeededRow);
+      const succeededDrawer = await within(auditSection).findByTestId('audit-event-detail-drawer');
+      expect(within(succeededDrawer).getByText('Succeeded')).toBeInTheDocument();
+      expect(
+        within(succeededDrawer).queryByTestId('audit-detail-error-message'),
+      ).not.toBeInTheDocument();
+
+      // Filtering by Status = Failed queries ?status=failed, closes drawer, and forwards to exports.
+      const statusSelect = within(auditSection).getByLabelText(/^status$/i);
+      await user.selectOptions(statusSelect, 'failed');
+
+      await waitFor(() => {
+        expect(seenAuditStatuses).toContain('failed');
+      });
+      expect(
+        within(auditSection).queryByTestId('audit-event-detail-drawer'),
+      ).not.toBeInTheDocument();
+      await waitFor(() => {
+        expect(
+          within(auditSection).queryByRole('button', { name: /policy\.version\.approve/i }),
+        ).not.toBeInTheDocument();
+      });
+      expect(
+        within(auditSection).getByRole('button', { name: /run\.commit_rejected/i }),
+      ).toBeInTheDocument();
+
+      await user.click(within(auditSection).getByRole('button', { name: /export csv/i }));
+      await user.click(within(auditSection).getByRole('button', { name: /export json/i }));
+
+      await waitFor(() => {
+        expect(seenExportRequests).toContainEqual({ format: 'csv', status: 'failed' });
+        expect(seenExportRequests).toContainEqual({ format: 'json', status: 'failed' });
+      });
+
+      // Reset filters clears Status back to All statuses and restores both entries.
+      await user.click(within(auditSection).getByRole('button', { name: /reset filters/i }));
+      expect(statusSelect).toHaveValue('');
+      expect(
+        await within(auditSection).findByRole('button', { name: /policy\.version\.approve/i }),
+      ).toBeInTheDocument();
+      expect(
+        within(auditSection).getByRole('button', { name: /run\.commit_rejected/i }),
+      ).toBeInTheDocument();
+    } finally {
+      createObjectUrlSpy.mockRestore();
+      revokeObjectUrlSpy.mockRestore();
+      anchorClickSpy.mockRestore();
+    }
+  });
 });

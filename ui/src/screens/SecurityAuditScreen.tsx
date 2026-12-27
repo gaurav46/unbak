@@ -31,6 +31,7 @@ import {
   useUsers,
   useVerifyAuditLog,
   type AuditSortOrder,
+  type AuditStatus,
 } from '../api/hooks';
 import type { AuditEntry, UserProfile } from '../api/types';
 import { AsyncSection } from '../components/AsyncSection';
@@ -286,6 +287,7 @@ export function SecurityAuditScreen({ onSelectScreen }: SecurityAuditScreenProps
   const [sortOrder, setSortOrder] = useState<AuditSortOrder>('desc');
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
+  const [statusFilter, setStatusFilter] = useState<'' | AuditStatus>('');
   const [actionFilter, setActionFilter] = useState('');
   const [resourceFilter, setResourceFilter] = useState('');
   const [actorRoleFilter, setActorRoleFilter] = useState('');
@@ -321,6 +323,7 @@ export function SecurityAuditScreen({ onSelectScreen }: SecurityAuditScreenProps
     () => ({
       actor_id: !actorIdInvalid && trimmedActorId ? trimmedActorId : undefined,
       action: trimmedActionFilter || undefined,
+      status: statusFilter || undefined,
       resource_kind: resourceFilter || undefined,
       resource_id: trimmedResourceIdFilter || undefined,
       actor_role: actorRoleFilter || undefined,
@@ -331,6 +334,7 @@ export function SecurityAuditScreen({ onSelectScreen }: SecurityAuditScreenProps
       actorIdInvalid,
       trimmedActorId,
       trimmedActionFilter,
+      statusFilter,
       resourceFilter,
       trimmedResourceIdFilter,
       actorRoleFilter,
@@ -349,6 +353,7 @@ export function SecurityAuditScreen({ onSelectScreen }: SecurityAuditScreenProps
   const hasActiveFilters = Boolean(
     startDate ||
     endDate ||
+    statusFilter ||
     trimmedActionFilter ||
     resourceFilter ||
     actorRoleFilter ||
@@ -401,6 +406,7 @@ export function SecurityAuditScreen({ onSelectScreen }: SecurityAuditScreenProps
     abortClientVerify();
     setStartDate('');
     setEndDate('');
+    setStatusFilter('');
     setActionFilter('');
     setResourceFilter('');
     setActorRoleFilter('');
@@ -773,8 +779,8 @@ export function SecurityAuditScreen({ onSelectScreen }: SecurityAuditScreenProps
             aria-label="Filter audit log"
             className="rounded-xl border border-slate-200 bg-slate-50/80 p-3.5 space-y-3"
           >
-            {/* Row 1: Start date, End date, Action, Resource */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+            {/* Row 1: Start date, End date, Status, Action, Resource */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
               <div>
                 <label
                   htmlFor="audit-filter-start-date"
@@ -808,6 +814,26 @@ export function SecurityAuditScreen({ onSelectScreen }: SecurityAuditScreenProps
                   onChange={(e) => updateFilter(setEndDate)(e.target.value)}
                   className="h-9 w-full rounded-lg px-2.5 py-1 text-xs"
                 />
+              </div>
+              <div>
+                <label
+                  htmlFor="audit-filter-status"
+                  className="block text-[11px] font-medium text-slate-600 mb-1"
+                >
+                  Status
+                </label>
+                <Select
+                  id="audit-filter-status"
+                  value={statusFilter}
+                  onChange={(e) =>
+                    updateFilter((v) => setStatusFilter(v as '' | AuditStatus))(e.target.value)
+                  }
+                  className="h-9 w-full rounded-lg px-2.5 py-1 text-xs"
+                >
+                  <option value="">All statuses</option>
+                  <option value="succeeded">Succeeded</option>
+                  <option value="failed">Failed</option>
+                </Select>
               </div>
               <div>
                 <label
@@ -1439,6 +1465,23 @@ const VirtualizedAuditEntriesList = memo(function VirtualizedAuditEntriesList({
   );
 });
 
+function AuditStatusBadge({ status }: { status?: AuditStatus }) {
+  if (status === 'failed') {
+    return (
+      <span className="inline-flex items-center gap-1 rounded-full bg-rose-50 border border-rose-200 px-2 py-0.5 text-[11px] font-semibold text-rose-800">
+        <CircleExclamationPoint className="h-3 w-3 shrink-0" aria-hidden="true" />
+        Failed
+      </span>
+    );
+  }
+  return (
+    <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 border border-emerald-200 px-2 py-0.5 text-[11px] font-semibold text-emerald-900">
+      <CircleCheck className="h-3 w-3 shrink-0" aria-hidden="true" />
+      Succeeded
+    </span>
+  );
+}
+
 const AuditEntryRow = memo(function AuditEntryRow({
   entry,
   actorUsername,
@@ -1486,6 +1529,7 @@ const AuditEntryRow = memo(function AuditEntryRow({
           >
             {entry.action}
           </span>
+          <AuditStatusBadge status={entry.status} />
           <span className="rounded-full bg-slate-100 border border-slate-200 px-2 py-0.5 text-[11px] font-medium text-slate-700">
             {formatRoleLabel(entry.actor_role)}
           </span>
@@ -1665,6 +1709,28 @@ function AuditEventDetailDrawer({
             </span>
             <span className="text-[11px] text-slate-500">{formatTimestamp(entry.occurred_at)}</span>
           </div>
+
+          <div className="flex items-center justify-between gap-3">
+            <span className="text-slate-500 shrink-0">Status</span>
+            <AuditStatusBadge status={entry.status} />
+          </div>
+
+          {entry.error_message && (
+            <div
+              role="note"
+              aria-label="Error message"
+              data-testid="audit-detail-error-message"
+              className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2.5 space-y-1"
+            >
+              <div className="flex items-center gap-1.5 text-[11px] font-semibold text-rose-900">
+                <TriangleExclamationPoint className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span>Error message</span>
+              </div>
+              <p className="text-xs text-rose-950 leading-relaxed wrap-break-word">
+                {entry.error_message}
+              </p>
+            </div>
+          )}
 
           <dl className="space-y-2">
             <div className="flex items-start justify-between gap-3">

@@ -200,6 +200,7 @@ async fn seed_workspace(dense: bool) -> (Arc<InMemoryStore>, AuthUser, Vec<Uuid>
                 schema_name: "dbo".to_owned(),
                 table_name: format!("table_{t_idx:02}"),
                 mode: TableMode::DeIdentify,
+                incremental: None,
                 entity_type: None,
                 entity_key_column: None,
                 columns,

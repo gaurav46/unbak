@@ -15,10 +15,14 @@ use unbak_keys::{MlDsa65Keypair, MlDsa65VerifyingKey, PQC_AUDIT_SIG_CONTEXT, PQC
 use uuid::Uuid;
 
 use crate::error::{Result, ServerError};
-use crate::models::{AuditEntry, AuditVerifyResponse};
+use crate::models::{AuditEntry, AuditStatus, AuditVerifyResponse};
+use crate::store::sanitize_error_detail;
 
-/// Domain-separation prefix for canonical audit log hashing (`v1`).
-const AUDIT_DOMAIN: &[u8] = b"unbak:audit:v1\0";
+/// Legacy domain-separation prefix for historical canonical audit log hashing (`v1`).
+const AUDIT_DOMAIN_V1: &[u8] = b"unbak:audit:v1\0";
+
+/// Domain-separation prefix for canonical audit log hashing (`v2`, committing `status` and `error_message`).
+const AUDIT_DOMAIN_V2: &[u8] = b"unbak:audit:v2\0";
 
 /// Previous hash used by the first entry (`seq == 1`) in an audit chain.
 pub const GENESIS_PREV_HASH: &str =
@@ -33,6 +37,10 @@ pub struct AuditEvent {
     pub actor_role: String,
     /// Action name (for example `"policy.approve"`, `"sample.unmask"`).
     pub action: String,
+    /// Structured operation outcome (defaults to [`AuditStatus::Succeeded`]).
+    pub status: AuditStatus,
+    /// Optional failure reason (sanitized and length-bounded at the audit boundary).
+    pub error_message: Option<String>,
     /// Target resource kind.
     pub resource_kind: String,
     /// Target resource identifier.
@@ -41,9 +49,40 @@ pub struct AuditEvent {
     pub metadata: serde_json::Value,
 }
 
-/// Compute the deterministic canonical SHA-256 hex digest for an audit entry.
+impl Default for AuditEvent {
+    fn default() -> Self {
+        Self {
+            actor_id: None,
+            actor_role: String::new(),
+            action: String::new(),
+            status: AuditStatus::Succeeded,
+            error_message: None,
+            resource_kind: String::new(),
+            resource_id: String::new(),
+            metadata: serde_json::Value::Object(serde_json::Map::new()),
+        }
+    }
+}
+
+/// Sanitize and length-bound an audit `error_message` at the audit boundary, scrubbing
+/// credentials, tokens, URI userinfo/queries, and control characters. Empty/whitespace-only
+/// strings collapse to `None`.
+#[must_use]
+pub fn sanitize_audit_error_message(raw: Option<&str>) -> Option<String> {
+    let raw = raw?;
+    let sanitized = sanitize_error_detail(raw);
+    let trimmed = sanitized.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+/// Compute the legacy `v1` deterministic canonical SHA-256 hex digest for historical audit entries
+/// written prior to first-class `status` and `error_message` columns.
 #[expect(clippy::too_many_arguments)]
-pub fn compute_entry_hash(
+pub fn compute_entry_hash_v1(
     seq: u64,
     id: Uuid,
     occurred_at: Timestamp,
@@ -56,7 +95,7 @@ pub fn compute_entry_hash(
     prev_hash: &str,
 ) -> Result<String> {
     let mut meta_buf = Vec::new();
-    compute_entry_hash_with_buf(
+    compute_entry_hash_v1_with_buf(
         seq,
         id,
         occurred_at,
@@ -72,7 +111,7 @@ pub fn compute_entry_hash(
 }
 
 #[expect(clippy::too_many_arguments)]
-fn compute_entry_hash_with_buf(
+fn compute_entry_hash_v1_with_buf(
     seq: u64,
     id: Uuid,
     occurred_at: Timestamp,
@@ -86,7 +125,7 @@ fn compute_entry_hash_with_buf(
     meta_buf: &mut Vec<u8>,
 ) -> Result<String> {
     let mut hasher = Sha256::new();
-    hasher.update(AUDIT_DOMAIN);
+    hasher.update(AUDIT_DOMAIN_V1);
     hasher.update(seq.to_be_bytes());
     hasher.update(id.as_bytes());
     hasher.update(occurred_at.as_nanosecond().to_be_bytes());
@@ -114,10 +153,99 @@ fn compute_entry_hash_with_buf(
     Ok(hex::encode(hasher.finalize()))
 }
 
+/// Compute the deterministic canonical SHA-256 hex digest (`v2`) for an audit entry,
+/// committing `status` and optional `error_message` alongside all canonical fields.
+#[expect(clippy::too_many_arguments)]
+pub fn compute_entry_hash(
+    seq: u64,
+    id: Uuid,
+    occurred_at: Timestamp,
+    actor_id: Option<Uuid>,
+    actor_role: &str,
+    action: &str,
+    status: AuditStatus,
+    error_message: Option<&str>,
+    resource_kind: &str,
+    resource_id: &str,
+    metadata: &serde_json::Value,
+    prev_hash: &str,
+) -> Result<String> {
+    let mut meta_buf = Vec::new();
+    compute_entry_hash_with_buf(
+        seq,
+        id,
+        occurred_at,
+        actor_id,
+        actor_role,
+        action,
+        status,
+        error_message,
+        resource_kind,
+        resource_id,
+        metadata,
+        prev_hash,
+        &mut meta_buf,
+    )
+}
+
+#[expect(clippy::too_many_arguments)]
+fn compute_entry_hash_with_buf(
+    seq: u64,
+    id: Uuid,
+    occurred_at: Timestamp,
+    actor_id: Option<Uuid>,
+    actor_role: &str,
+    action: &str,
+    status: AuditStatus,
+    error_message: Option<&str>,
+    resource_kind: &str,
+    resource_id: &str,
+    metadata: &serde_json::Value,
+    prev_hash: &str,
+    meta_buf: &mut Vec<u8>,
+) -> Result<String> {
+    let mut hasher = Sha256::new();
+    hasher.update(AUDIT_DOMAIN_V2);
+    hasher.update(seq.to_be_bytes());
+    hasher.update(id.as_bytes());
+    hasher.update(occurred_at.as_nanosecond().to_be_bytes());
+
+    match actor_id {
+        Some(uid) => {
+            hasher.update([1u8]);
+            hasher.update(uid.as_bytes());
+        }
+        None => hasher.update([0u8]),
+    }
+
+    hash_str(&mut hasher, actor_role);
+    hash_str(&mut hasher, action);
+    hash_str(&mut hasher, status.as_str());
+    match error_message {
+        Some(msg) => {
+            hasher.update([1u8]);
+            hash_str(&mut hasher, msg);
+        }
+        None => hasher.update([0u8]),
+    }
+    hash_str(&mut hasher, resource_kind);
+    hash_str(&mut hasher, resource_id);
+
+    meta_buf.clear();
+    write_canonical_json(meta_buf, metadata)?;
+    let meta_len = u32::try_from(meta_buf.len()).unwrap_or(u32::MAX);
+    hasher.update(meta_len.to_be_bytes());
+    hasher.update(meta_buf.as_slice());
+
+    hash_str(&mut hasher, prev_hash);
+    Ok(hex::encode(hasher.finalize()))
+}
+
 /// Construct a SHA-256 hash-chained [`AuditEntry`] without a PQC signature.
 pub fn build_entry(seq: u64, prev_hash: &str, event: AuditEvent) -> Result<AuditEntry> {
     let id = Uuid::new_v4();
     let occurred_at = Timestamp::now();
+    let error_message = sanitize_audit_error_message(event.error_message.as_deref());
     let entry_hash = compute_entry_hash(
         seq,
         id,
@@ -125,6 +253,8 @@ pub fn build_entry(seq: u64, prev_hash: &str, event: AuditEvent) -> Result<Audit
         event.actor_id,
         &event.actor_role,
         &event.action,
+        event.status,
+        error_message.as_deref(),
         &event.resource_kind,
         &event.resource_id,
         &event.metadata,
@@ -138,6 +268,8 @@ pub fn build_entry(seq: u64, prev_hash: &str, event: AuditEvent) -> Result<Audit
         actor_id: event.actor_id,
         actor_role: event.actor_role,
         action: event.action,
+        status: event.status,
+        error_message,
         resource_kind: event.resource_kind,
         resource_id: event.resource_id,
         metadata: event.metadata,
@@ -311,13 +443,15 @@ fn verify_chain_from_entries<E: Borrow<AuditEntry>>(
             });
         }
 
-        let recomputed = compute_entry_hash_with_buf(
+        let recomputed_v2 = compute_entry_hash_with_buf(
             entry.seq,
             entry.id,
             entry.occurred_at,
             entry.actor_id,
             &entry.actor_role,
             &entry.action,
+            entry.status,
+            entry.error_message.as_deref(),
             &entry.resource_kind,
             &entry.resource_id,
             &entry.metadata,
@@ -325,7 +459,29 @@ fn verify_chain_from_entries<E: Borrow<AuditEntry>>(
             &mut meta_buf,
         )?;
 
-        if recomputed != entry.entry_hash {
+        let matches_hash = if recomputed_v2 == entry.entry_hash {
+            true
+        } else if entry.status == AuditStatus::Succeeded && entry.error_message.is_none() {
+            // Fall back to legacy `unbak:audit:v1` only for pre-migration default entries.
+            let recomputed_v1 = compute_entry_hash_v1_with_buf(
+                entry.seq,
+                entry.id,
+                entry.occurred_at,
+                entry.actor_id,
+                &entry.actor_role,
+                &entry.action,
+                &entry.resource_kind,
+                &entry.resource_id,
+                &entry.metadata,
+                &entry.prev_hash,
+                &mut meta_buf,
+            )?;
+            recomputed_v1 == entry.entry_hash
+        } else {
+            false
+        };
+
+        if !matches_hash {
             return Err(ServerError::AuditIntegrity {
                 seq: entry.seq,
                 detail: "entry_hash does not match recomputed SHA-256 digest".to_owned(),
@@ -587,6 +743,7 @@ mod tests {
                 resource_kind: "connection".to_owned(),
                 resource_id: "conn-1".to_owned(),
                 metadata: json!({"kind": "mssql-bak"}),
+                ..Default::default()
             },
         )
         .expect("entry 1");
@@ -601,6 +758,7 @@ mod tests {
                 resource_kind: "policy_version".to_owned(),
                 resource_id: "pv-1".to_owned(),
                 metadata: json!({"version": 1}),
+                ..Default::default()
             },
         )
         .expect("entry 2");
@@ -639,6 +797,7 @@ mod tests {
                 resource_kind: "user".to_owned(),
                 resource_id: "u1".to_owned(),
                 metadata: json!({"roles": ["viewer"]}),
+                ..Default::default()
             },
             &kp1,
         )
@@ -654,6 +813,7 @@ mod tests {
                 resource_kind: "pqc_key".to_owned(),
                 resource_id: "audit-pqc-2".to_owned(),
                 metadata: json!({"reason": "scheduled"}),
+                ..Default::default()
             },
             &kp2,
         )
@@ -764,6 +924,7 @@ mod tests {
                     "b": [1, {"z": 2, "a": 3}],
                     "a": true
                 }),
+                ..Default::default()
             },
         )
         .expect("anon entry");
@@ -777,6 +938,8 @@ mod tests {
             anon.actor_id,
             &anon.actor_role,
             &anon.action,
+            anon.status,
+            anon.error_message.as_deref(),
             &anon.resource_kind,
             &anon.resource_id,
             &json!({"a": true, "b": [1, {"a": 3, "z": 2}]}),
@@ -813,6 +976,7 @@ mod tests {
             resource_kind: "run".to_owned(),
             resource_id: "single-0".to_owned(),
             metadata: json!({"idx": 0}),
+            ..Default::default()
         }];
         let single = build_signed_entries_batch(1, GENESIS_PREV_HASH, single_events, &kp)
             .expect("single batch");
@@ -832,6 +996,7 @@ mod tests {
                 resource_kind: "run".to_owned(),
                 resource_id: format!("batch-{i}"),
                 metadata: json!({"idx": i}),
+                ..Default::default()
             })
             .collect();
         let batch = build_signed_entries_batch(2, &single[0].entry_hash, batch_events, &kp)
@@ -862,6 +1027,116 @@ mod tests {
         );
         assert_eq!(report.entries_checked, 33);
         assert_eq!(report.signed_entries, 33);
+    }
+
+    #[test]
+    fn mixed_v1_and_v2_chain_verifies_and_detects_status_and_error_tampering() {
+        let kp = MlDsa65Keypair::from_seed("audit-mixed-v1-v2-key", &[0x2B; 32]);
+        let mut keys = BTreeMap::new();
+        keys.insert(kp.key_id().to_owned(), kp.verifying_key());
+
+        // Construct a legacy v1 entry signed with ML-DSA-65.
+        let v1_id = Uuid::new_v4();
+        let v1_ts = Timestamp::now();
+        let v1_meta = json!({"legacy": true});
+        let v1_hash = compute_entry_hash_v1(
+            1,
+            v1_id,
+            v1_ts,
+            None,
+            "admin",
+            "policy.approve",
+            "policy_version",
+            "pv-legacy",
+            &v1_meta,
+            GENESIS_PREV_HASH,
+        )
+        .expect("v1 hash");
+        let v1_sig = kp
+            .sign_with_context(PQC_AUDIT_SIG_CONTEXT, v1_hash.as_bytes())
+            .expect("v1 sig");
+        let v1_entry = AuditEntry {
+            seq: 1,
+            id: v1_id,
+            occurred_at: v1_ts,
+            actor_id: None,
+            actor_role: "admin".to_owned(),
+            action: "policy.approve".to_owned(),
+            status: AuditStatus::Succeeded,
+            error_message: None,
+            resource_kind: "policy_version".to_owned(),
+            resource_id: "pv-legacy".to_owned(),
+            metadata: v1_meta,
+            prev_hash: GENESIS_PREV_HASH.to_owned(),
+            entry_hash: v1_hash,
+            pqc_key_id: Some(kp.key_id().to_owned()),
+            pqc_algorithm: Some(PQC_SIG_ALGORITHM.to_owned()),
+            pqc_signature_b64: Some(v1_sig),
+        };
+
+        // Append a v2 failed entry whose error_message contains secrets that must be sanitized.
+        let v2_entry = build_signed_entry(
+            2,
+            &v1_entry.entry_hash,
+            AuditEvent {
+                actor_id: Some(Uuid::new_v4()),
+                actor_role: "operator".to_owned(),
+                action: "probe.fail".to_owned(),
+                status: AuditStatus::Failed,
+                error_message: Some(
+                    "connect failed for postgres://alice:supersecret@db.internal:5432/app?token=abc"
+                        .to_owned(),
+                ),
+                resource_kind: "probe_job".to_owned(),
+                resource_id: "probe-42".to_owned(),
+                metadata: json!({"connector_kind": "postgres"}),
+            },
+            &kp,
+        )
+        .expect("v2 failed entry");
+
+        assert_eq!(v2_entry.status, AuditStatus::Failed);
+        let sanitized_err = v2_entry
+            .error_message
+            .as_deref()
+            .expect("sanitized error_message");
+        assert!(
+            !sanitized_err.contains("supersecret") && !sanitized_err.contains("token=abc"),
+            "credentials must be scrubbed from audit error_message: {sanitized_err}"
+        );
+
+        // Mixed v1 + v2 chain verifies both SHA-256 and ML-DSA-65 cleanly.
+        let report = verify_chain_with_pqc_decoded(&[v1_entry.clone(), v2_entry.clone()], &keys);
+        assert!(report.chain_valid, "mixed chain failed: {:?}", report.error);
+        assert!(
+            report.pqc_signatures_valid,
+            "mixed PQC signatures failed: {:?}",
+            report.error
+        );
+
+        // Tampering with status on v1 entry is rejected (no v1 fallback for Failed).
+        let mut tampered_v1 = v1_entry.clone();
+        tampered_v1.status = AuditStatus::Failed;
+        assert!(matches!(
+            verify_chain(&[tampered_v1, v2_entry.clone()]),
+            Err(ServerError::AuditIntegrity { seq: 1, .. })
+        ));
+
+        // Tampering with status on v2 entry is rejected.
+        let mut tampered_v2_status = v2_entry.clone();
+        tampered_v2_status.status = AuditStatus::Succeeded;
+        assert!(matches!(
+            verify_chain(&[v1_entry.clone(), tampered_v2_status]),
+            Err(ServerError::AuditIntegrity { seq: 2, .. })
+        ));
+
+        // Tampering with error_message on v2 entry is rejected.
+        let mut tampered_v2_err = v2_entry;
+        tampered_v2_err.error_message = Some("tampered reason".to_owned());
+        assert!(matches!(
+            verify_chain(&[v1_entry, tampered_v2_err]),
+            Err(ServerError::AuditIntegrity { seq: 2, .. })
+        ));
     }
 
     #[test]
@@ -921,8 +1196,9 @@ mod tests {
                 "canonical bytes mismatch for case {idx}"
             );
 
-            let actual_hash = compute_entry_hash(
-                u64::try_from(idx + 1).expect("u64"),
+            let seq = u64::try_from(idx + 1).expect("u64");
+            let actual_v1_hash = compute_entry_hash_v1(
+                seq,
                 id,
                 occurred_at,
                 actor_id,
@@ -933,26 +1209,66 @@ mod tests {
                 metadata,
                 GENESIS_PREV_HASH,
             )
+            .expect("compute_entry_hash_v1");
+
+            let mut expected_v1_hasher = Sha256::new();
+            expected_v1_hasher.update(AUDIT_DOMAIN_V1);
+            expected_v1_hasher.update(seq.to_be_bytes());
+            expected_v1_hasher.update(id.as_bytes());
+            expected_v1_hasher.update(occurred_at.as_nanosecond().to_be_bytes());
+            expected_v1_hasher.update([1u8]);
+            expected_v1_hasher.update(actor_uuid.as_bytes());
+            hash_str(&mut expected_v1_hasher, "operator");
+            hash_str(&mut expected_v1_hasher, "policy.approve");
+            hash_str(&mut expected_v1_hasher, "policy");
+            hash_str(&mut expected_v1_hasher, "pol-1");
+            let meta_len = u32::try_from(legacy_bytes.len()).unwrap_or(u32::MAX);
+            expected_v1_hasher.update(meta_len.to_be_bytes());
+            expected_v1_hasher.update(&legacy_bytes);
+            hash_str(&mut expected_v1_hasher, GENESIS_PREV_HASH);
+            let expected_v1_hash = hex::encode(expected_v1_hasher.finalize());
+            assert_eq!(
+                actual_v1_hash, expected_v1_hash,
+                "v1 digest mismatch for case {idx}"
+            );
+
+            let actual_v2_hash = compute_entry_hash(
+                seq,
+                id,
+                occurred_at,
+                actor_id,
+                "operator",
+                "policy.approve",
+                AuditStatus::Succeeded,
+                None,
+                "policy",
+                "pol-1",
+                metadata,
+                GENESIS_PREV_HASH,
+            )
             .expect("compute_entry_hash");
 
-            let mut expected_hasher = Sha256::new();
-            expected_hasher.update(AUDIT_DOMAIN);
-            expected_hasher.update(u64::try_from(idx + 1).expect("u64").to_be_bytes());
-            expected_hasher.update(id.as_bytes());
-            expected_hasher.update(occurred_at.as_nanosecond().to_be_bytes());
-            expected_hasher.update([1u8]);
-            expected_hasher.update(actor_uuid.as_bytes());
-            hash_str(&mut expected_hasher, "operator");
-            hash_str(&mut expected_hasher, "policy.approve");
-            hash_str(&mut expected_hasher, "policy");
-            hash_str(&mut expected_hasher, "pol-1");
-            let meta_len = u32::try_from(legacy_bytes.len()).unwrap_or(u32::MAX);
-            expected_hasher.update(meta_len.to_be_bytes());
-            expected_hasher.update(&legacy_bytes);
-            hash_str(&mut expected_hasher, GENESIS_PREV_HASH);
-            let expected_hash = hex::encode(expected_hasher.finalize());
-
-            assert_eq!(actual_hash, expected_hash, "digest mismatch for case {idx}");
+            let mut expected_v2_hasher = Sha256::new();
+            expected_v2_hasher.update(AUDIT_DOMAIN_V2);
+            expected_v2_hasher.update(seq.to_be_bytes());
+            expected_v2_hasher.update(id.as_bytes());
+            expected_v2_hasher.update(occurred_at.as_nanosecond().to_be_bytes());
+            expected_v2_hasher.update([1u8]);
+            expected_v2_hasher.update(actor_uuid.as_bytes());
+            hash_str(&mut expected_v2_hasher, "operator");
+            hash_str(&mut expected_v2_hasher, "policy.approve");
+            hash_str(&mut expected_v2_hasher, AuditStatus::Succeeded.as_str());
+            expected_v2_hasher.update([0u8]);
+            hash_str(&mut expected_v2_hasher, "policy");
+            hash_str(&mut expected_v2_hasher, "pol-1");
+            expected_v2_hasher.update(meta_len.to_be_bytes());
+            expected_v2_hasher.update(&legacy_bytes);
+            hash_str(&mut expected_v2_hasher, GENESIS_PREV_HASH);
+            let expected_v2_hash = hex::encode(expected_v2_hasher.finalize());
+            assert_eq!(
+                actual_v2_hash, expected_v2_hash,
+                "v2 digest mismatch for case {idx}"
+            );
         }
     }
 
@@ -972,6 +1288,7 @@ mod tests {
                 resource_kind: "run".to_owned(),
                 resource_id: format!("parallel-{i}"),
                 metadata: json!({"seq_hint": i}),
+                ..Default::default()
             })
             .collect();
         let base_entries =

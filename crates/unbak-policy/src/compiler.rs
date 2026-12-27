@@ -11,9 +11,10 @@ use unbak_types::LogicalType;
 use crate::error::{PolicyError, Result};
 use crate::model::{
     ClassificationLabel, ColumnRule, EntityBinding, EntityType, EnvironmentTag, GeneralizeMode,
-    NoMatchFallback, NullReferenceBehavior, ParseErrorFallback, PathMaskRule, PolicySpec,
-    PolicyState, RegexMaskRule, RowRule, TableMode, TablePolicy, validate_custom_categories,
-    validate_link_group, validate_max_categories, validate_max_partitions,
+    IncrementalTableConfig, IncrementalWriteStrategy, NoMatchFallback, NullReferenceBehavior,
+    ParseErrorFallback, PathMaskRule, PolicySpec, PolicyState, RegexMaskRule, RowRule, TableMode,
+    TablePolicy, validate_custom_categories, validate_link_group, validate_max_categories,
+    validate_max_partitions,
 };
 use crate::predicate::RowPredicate;
 use crate::regex_mask::{
@@ -80,6 +81,23 @@ pub struct CompiledConditionalRule {
     pub consistency_key_column: Option<String>,
 }
 
+/// Returns `true` if `logical_type` is an orderable watermark type eligible for
+/// [`TableMode::Incremental`] tracking (integer, date, or timestamp).
+#[must_use]
+pub fn is_orderable_watermark_type(logical_type: &LogicalType) -> bool {
+    matches!(
+        logical_type,
+        LogicalType::Int8
+            | LogicalType::Int16
+            | LogicalType::Int32
+            | LogicalType::Int64
+            | LogicalType::UInt8
+            | LogicalType::Date32
+            | LogicalType::TimestampMicrosecond
+            | LogicalType::TimestampNanosecond
+    )
+}
+
 /// Compiled, validated execution plan for one allow-listed table.
 ///
 /// Enforces ADR 0006 deny-by-default:
@@ -97,7 +115,7 @@ pub struct CompiledTablePlan {
     pub environment: EnvironmentTag,
     /// Target table identifier.
     pub table: TableId,
-    /// Table execution mode (`DeIdentify` or `Truncate`).
+    /// Table execution mode (`DeIdentify`, `Incremental`, `Truncate`, or `PreserveDestination`).
     pub mode: TableMode,
     /// Minimal [`Selection`] handed to `Source::plan` / `Source::read`.
     pub selection: Selection,
@@ -116,6 +134,12 @@ pub struct CompiledTablePlan {
     pub entity_binding: Option<EntityBinding>,
     /// All distinct key references required by `Tokenize`, `Fake`, and `DateShift` rules.
     pub required_key_refs: BTreeSet<String>,
+    /// Catalog primary key columns preserved for sinks (such as `ReplacingMergeTree` upserts).
+    pub primary_key: Vec<String>,
+    /// Validated incremental refresh configuration when `mode == TableMode::Incremental`.
+    pub incremental: Option<IncrementalTableConfig>,
+    /// Source logical type of the configured watermark column when `mode == TableMode::Incremental`.
+    pub watermark_column_type: Option<LogicalType>,
 }
 
 impl CompiledTablePlan {
@@ -399,6 +423,90 @@ impl PolicyCompiler {
             return Err(PolicyError::EmptyOutput { table: table_name });
         }
 
+        // Validate incremental configuration against mode and catalog metadata.
+        let (validated_incremental, watermark_column_type) = if table_policy.mode
+            == TableMode::Incremental
+        {
+            let cfg = table_policy.incremental.as_ref().ok_or_else(|| {
+                    PolicyError::InvalidIncrementalConfig {
+                        table: table_name.clone(),
+                        reason: "incremental mode requires `incremental` configuration with a valid `watermark_column`"
+                            .to_owned(),
+                    }
+                })?;
+            let wm_col = cfg.watermark_column.trim();
+            if wm_col.is_empty() {
+                return Err(PolicyError::InvalidIncrementalConfig {
+                    table: table_name.clone(),
+                    reason: "`incremental.watermark_column` must be non-empty".to_owned(),
+                });
+            }
+            let wm_meta = catalog_cols.get(wm_col).copied().ok_or_else(|| {
+                PolicyError::InvalidIncrementalConfig {
+                    table: table_name.clone(),
+                    reason: format!(
+                        "watermark column `{wm_col}` does not exist in catalog table `{table_name}`"
+                    ),
+                }
+            })?;
+            if !is_orderable_watermark_type(&wm_meta.logical_type) {
+                return Err(PolicyError::InvalidIncrementalConfig {
+                    table: table_name.clone(),
+                    reason: format!(
+                        "watermark column `{wm_col}` has non-orderable type `{}` (expected integer, date, or timestamp)",
+                        wm_meta.logical_type
+                    ),
+                });
+            }
+            let wm_classification =
+                *classifications
+                    .get(wm_col)
+                    .ok_or_else(|| PolicyError::UnclassifiedColumn {
+                        table: table_name.clone(),
+                        column: wm_col.to_owned(),
+                    })?;
+            if matches!(
+                wm_classification,
+                ClassificationLabel::PhiDirect
+                    | ClassificationLabel::Pii
+                    | ClassificationLabel::Secret
+                    | ClassificationLabel::FreeTextPossiblePhi
+            ) {
+                return Err(PolicyError::InvalidIncrementalConfig {
+                    table: table_name.clone(),
+                    reason: format!(
+                        "watermark column `{wm_col}` has sensitive classification `{wm_classification}`; direct PHI/PII, secret, and free-text columns cannot be persisted as plaintext control-plane watermarks (ADR 0006/0008)"
+                    ),
+                });
+            }
+            if cfg.write_strategy == IncrementalWriteStrategy::Upsert
+                && catalog_table.primary_key.is_empty()
+            {
+                return Err(PolicyError::InvalidIncrementalConfig {
+                        table: table_name.clone(),
+                        reason: "incremental `upsert` write strategy requires catalog primary key columns; declare a primary key or switch to `append_only`"
+                            .to_owned(),
+                    });
+            }
+            let normalized = IncrementalTableConfig {
+                watermark_column: wm_col.to_owned(),
+                write_strategy: cfg.write_strategy,
+                lookback_seconds: cfg.lookback_seconds,
+            };
+            (Some(normalized), Some(wm_meta.logical_type.clone()))
+        } else {
+            if table_policy.incremental.is_some() {
+                return Err(PolicyError::InvalidIncrementalConfig {
+                    table: table_name.clone(),
+                    reason: format!(
+                        "`incremental` configuration is only valid when table mode is `incremental` (current mode: `{}`)",
+                        table_policy.mode
+                    ),
+                });
+            }
+            (None, None)
+        };
+
         // For Truncate and PreserveDestination modes, skip row-rule/FK helper columns: the worker
         // does not read source rows (Truncate emits an empty table; PreserveDestination skips both
         // source reads and sink writes).
@@ -426,7 +534,14 @@ impl PolicyCompiler {
                 conditional_rules: Vec::new(),
                 entity_binding: table_policy.entity_binding.clone(),
                 required_key_refs: BTreeSet::new(),
+                primary_key: catalog_table.primary_key.clone(),
+                incremental: None,
+                watermark_column_type: None,
             });
+        }
+
+        if let Some(ref inc) = validated_incremental {
+            helper_cols.insert(inc.watermark_column.clone());
         }
 
         for helper in extra_helpers {
@@ -639,6 +754,24 @@ impl PolicyCompiler {
             selection = selection.with_row_predicate(combined);
         }
 
+        let output_primary_key: Vec<String> = catalog_table
+            .primary_key
+            .iter()
+            .filter(|pk| output_name_set.contains(*pk))
+            .cloned()
+            .collect();
+
+        if let Some(ref inc) = validated_incremental
+            && inc.write_strategy == IncrementalWriteStrategy::Upsert
+            && output_primary_key.len() != catalog_table.primary_key.len()
+        {
+            return Err(PolicyError::InvalidIncrementalConfig {
+                table: table_name,
+                reason: "incremental `upsert` write strategy requires all primary key columns to be included in the table output (not dropped)"
+                    .to_owned(),
+            });
+        }
+
         Ok(CompiledTablePlan {
             policy_id: policy.id.clone(),
             policy_version: policy.version,
@@ -653,6 +786,9 @@ impl PolicyCompiler {
             conditional_rules,
             entity_binding: table_policy.entity_binding.clone(),
             required_key_refs,
+            primary_key: output_primary_key,
+            incremental: validated_incremental,
+            watermark_column_type,
         })
     }
 }
@@ -2617,6 +2753,7 @@ mod semi_structured_tests {
                     },
                 ],
                 row_rules: Vec::new(),
+                incremental: None,
             }],
             virtual_foreign_keys: Vec::new(),
         };
@@ -2944,6 +3081,7 @@ mod semi_structured_tests {
                             },
                         ],
                         row_rules: Vec::new(),
+                        incremental: None,
                     }],
                     virtual_foreign_keys: Vec::new(),
                 };
@@ -3197,6 +3335,7 @@ mod semi_structured_tests {
                 extra_entity_keys: BTreeMap::new(),
                 columns,
                 row_rules,
+                incremental: None,
             }],
             virtual_foreign_keys: Vec::new(),
         }
@@ -3478,6 +3617,7 @@ mod semi_structured_tests {
                 extra_entity_keys: BTreeMap::new(),
                 columns: cols,
                 row_rules: vec![],
+                incremental: None,
             }],
             subsetting: None,
             virtual_foreign_keys: Vec::new(),
@@ -3692,6 +3832,7 @@ mod semi_structured_tests {
                 environment: env,
                 tables: vec![TablePolicy {
                     mode: TableMode::DeIdentify,
+                    incremental: None,
                     table: table.clone(),
                     columns: cols,
                     row_rules,
@@ -3879,5 +4020,208 @@ mod semi_structured_tests {
         );
         let err = PolicyCompiler::compile(&unknown, &meta, &classifications).unwrap_err();
         assert!(err.to_string().contains("missing_col"));
+    }
+
+    #[test]
+    #[expect(clippy::too_many_lines)]
+    fn incremental_table_mode_validates_watermark_and_upsert_primary_key() {
+        let table_id = TableId::new("dbo", "Claims");
+        let meta = TableMeta {
+            id: table_id.clone(),
+            columns: vec![
+                ColumnMeta {
+                    name: "claim_id".to_owned(),
+                    logical_type: LogicalType::Int64,
+                    nullable: false,
+                    native_type: NativeType::new("bigint"),
+                    is_primary_key: true,
+                    ordinal: 0,
+                },
+                ColumnMeta {
+                    name: "updated_at".to_owned(),
+                    logical_type: LogicalType::TimestampMicrosecond,
+                    nullable: false,
+                    native_type: NativeType::new("datetime2"),
+                    is_primary_key: false,
+                    ordinal: 1,
+                },
+                ColumnMeta {
+                    name: "notes".to_owned(),
+                    logical_type: LogicalType::Utf8,
+                    nullable: true,
+                    native_type: NativeType::new("nvarchar"),
+                    is_primary_key: false,
+                    ordinal: 2,
+                },
+            ],
+            primary_key: vec!["claim_id".to_owned()],
+            foreign_keys: vec![],
+            estimated_rows: Some(100),
+            estimated_bytes: None,
+        };
+        let mut classifications = BTreeMap::new();
+        classifications.insert("claim_id".to_owned(), ClassificationLabel::Public);
+        classifications.insert("updated_at".to_owned(), ClassificationLabel::Public);
+        classifications.insert("notes".to_owned(), ClassificationLabel::Public);
+
+        let build = |mode: TableMode,
+                     inc: Option<IncrementalTableConfig>,
+                     cols: Vec<ColumnPolicy>| PolicySpec {
+            id: "pol-inc".to_owned(),
+            version: 1,
+            state: PolicyState::Approved,
+            environment: EnvironmentTag::LowerEnv,
+            tables: vec![TablePolicy {
+                table: table_id.clone(),
+                mode,
+                incremental: inc,
+                entity_binding: None,
+                extra_entity_keys: BTreeMap::new(),
+                columns: cols,
+                row_rules: vec![],
+            }],
+            subsetting: None,
+            virtual_foreign_keys: Vec::new(),
+        };
+
+        let base_cols = vec![
+            ColumnPolicy::new("claim_id", ColumnRule::Keep),
+            ColumnPolicy::new("updated_at", ColumnRule::Keep),
+        ];
+
+        // 1. Valid incremental upsert config compiles and populates metadata.
+        let valid = build(
+            TableMode::Incremental,
+            Some(IncrementalTableConfig {
+                watermark_column: "updated_at".to_owned(),
+                write_strategy: IncrementalWriteStrategy::Upsert,
+                lookback_seconds: 300,
+            }),
+            base_cols.clone(),
+        );
+        let plan = PolicyCompiler::compile(&valid, &meta, &classifications)
+            .expect("valid incremental policy must compile");
+        assert_eq!(plan.mode, TableMode::Incremental);
+        assert_eq!(plan.primary_key, vec!["claim_id".to_owned()]);
+        assert_eq!(
+            plan.watermark_column_type,
+            Some(LogicalType::TimestampMicrosecond)
+        );
+        assert_eq!(
+            plan.incremental.as_ref().map(|c| c.lookback_seconds),
+            Some(300)
+        );
+
+        // 2. Missing incremental config on Incremental mode fails.
+        let missing = build(TableMode::Incremental, None, base_cols.clone());
+        assert!(matches!(
+            PolicyCompiler::compile(&missing, &meta, &classifications),
+            Err(PolicyError::InvalidIncrementalConfig { .. })
+        ));
+
+        // 3. Incremental config on DeIdentify mode fails.
+        let unexpected = build(
+            TableMode::DeIdentify,
+            Some(IncrementalTableConfig {
+                watermark_column: "updated_at".to_owned(),
+                write_strategy: IncrementalWriteStrategy::Upsert,
+                lookback_seconds: 0,
+            }),
+            base_cols.clone(),
+        );
+        assert!(matches!(
+            PolicyCompiler::compile(&unexpected, &meta, &classifications),
+            Err(PolicyError::InvalidIncrementalConfig { .. })
+        ));
+
+        // 4. Non-orderable watermark column (Utf8) fails.
+        let non_orderable = build(
+            TableMode::Incremental,
+            Some(IncrementalTableConfig {
+                watermark_column: "notes".to_owned(),
+                write_strategy: IncrementalWriteStrategy::Upsert,
+                lookback_seconds: 0,
+            }),
+            base_cols.clone(),
+        );
+        assert!(matches!(
+            PolicyCompiler::compile(&non_orderable, &meta, &classifications),
+            Err(PolicyError::InvalidIncrementalConfig { .. })
+        ));
+
+        // 5. Upsert on keyless table fails, while AppendOnly succeeds.
+        let mut keyless_meta = meta.clone();
+        keyless_meta.primary_key.clear();
+        assert!(matches!(
+            PolicyCompiler::compile(&valid, &keyless_meta, &classifications),
+            Err(PolicyError::InvalidIncrementalConfig { .. })
+        ));
+        let append_only = build(
+            TableMode::Incremental,
+            Some(IncrementalTableConfig {
+                watermark_column: "updated_at".to_owned(),
+                write_strategy: IncrementalWriteStrategy::AppendOnly,
+                lookback_seconds: 0,
+            }),
+            base_cols.clone(),
+        );
+        PolicyCompiler::compile(&append_only, &keyless_meta, &classifications)
+            .expect("append_only on keyless table must compile");
+
+        // 6. Upsert with dropped primary key column fails.
+        let dropped_pk = build(
+            TableMode::Incremental,
+            Some(IncrementalTableConfig {
+                watermark_column: "updated_at".to_owned(),
+                write_strategy: IncrementalWriteStrategy::Upsert,
+                lookback_seconds: 0,
+            }),
+            vec![
+                ColumnPolicy::new("claim_id", ColumnRule::Drop),
+                ColumnPolicy::new("updated_at", ColumnRule::Keep),
+            ],
+        );
+        assert!(matches!(
+            PolicyCompiler::compile(&dropped_pk, &meta, &classifications),
+            Err(PolicyError::InvalidIncrementalConfig { .. })
+        ));
+
+        // 7. Sensitive classifications (PhiDirect, Pii, Secret, FreeTextPossiblePhi) and
+        // unclassified watermark columns are rejected even in ProdAnalytics (ADR 0006/0008).
+        let mut prod_valid = valid.clone();
+        prod_valid.environment = EnvironmentTag::ProdAnalytics;
+        for sensitive in [
+            ClassificationLabel::PhiDirect,
+            ClassificationLabel::Pii,
+            ClassificationLabel::Secret,
+            ClassificationLabel::FreeTextPossiblePhi,
+        ] {
+            let mut sensitive_cls = classifications.clone();
+            sensitive_cls.insert("updated_at".to_owned(), sensitive);
+            assert!(
+                matches!(
+                    PolicyCompiler::compile(&prod_valid, &meta, &sensitive_cls),
+                    Err(PolicyError::InvalidIncrementalConfig { .. })
+                ),
+                "expected sensitive watermark classification `{sensitive}` to be rejected"
+            );
+        }
+
+        // Unclassified helper watermark column (not in output_columns) is also rejected.
+        let mut missing_wm_cls = classifications.clone();
+        missing_wm_cls.remove("updated_at");
+        let helper_only_wm = build(
+            TableMode::Incremental,
+            Some(IncrementalTableConfig {
+                watermark_column: "updated_at".to_owned(),
+                write_strategy: IncrementalWriteStrategy::Upsert,
+                lookback_seconds: 0,
+            }),
+            vec![ColumnPolicy::new("claim_id", ColumnRule::Keep)],
+        );
+        assert!(matches!(
+            PolicyCompiler::compile(&helper_only_wm, &meta, &missing_wm_cls),
+            Err(PolicyError::UnclassifiedColumn { ref column, .. }) if column == "updated_at"
+        ));
     }
 }

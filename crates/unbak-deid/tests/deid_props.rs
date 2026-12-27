@@ -219,6 +219,7 @@ proptest! {
                 row_rules: vec![],
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
+                incremental: None,
             }],
             virtual_foreign_keys: Vec::new(),
         };
@@ -319,6 +320,7 @@ async fn date_shift_supports_patient_member_link_inheritance_and_dob_over_89_buc
                     link_entity: None,
                 }),
                 extra_entity_keys: BTreeMap::new(),
+                incremental: None,
             },
             TablePolicy {
                 mode: unbak_policy::TableMode::DeIdentify,
@@ -341,6 +343,7 @@ async fn date_shift_supports_patient_member_link_inheritance_and_dob_over_89_buc
                     link_entity: Some(EntityType::Patient),
                 }),
                 extra_entity_keys: BTreeMap::new(),
+                incremental: None,
             },
         ],
         virtual_foreign_keys: Vec::new(),
@@ -501,6 +504,7 @@ async fn row_exclusion_and_conditional_column_rules_work_end_to_end() {
             ],
             entity_binding: None,
             extra_entity_keys: BTreeMap::new(),
+            incremental: None,
         }],
         virtual_foreign_keys: Vec::new(),
     };
@@ -718,6 +722,7 @@ async fn p0_synthetic_patients_end_to_end_zero_canaries_and_fk_joins_preserved()
                 link_entity: None,
             }),
             extra_entity_keys: BTreeMap::from([(EntityType::Member, "member_id".to_owned())]),
+            incremental: None,
         }],
         virtual_foreign_keys: Vec::new(),
     };
@@ -837,6 +842,7 @@ async fn p0_synthetic_patients_end_to_end_zero_canaries_and_fk_joins_preserved()
                 link_entity: None,
             }),
             extra_entity_keys: BTreeMap::from([(EntityType::Member, "member_id".to_owned())]),
+            incremental: None,
         }],
         virtual_foreign_keys: Vec::new(),
     };

@@ -161,6 +161,7 @@ fn non_subsetted_policy_propagates_tokenize_across_physical_and_virtual_fks_tran
                 row_rules: vec![],
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
+                incremental: None,
             },
             TablePolicy {
                 table: TableId::new("dbo", "encounters"),
@@ -176,6 +177,7 @@ fn non_subsetted_policy_propagates_tokenize_across_physical_and_virtual_fks_tran
                 row_rules: vec![],
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
+                incremental: None,
             },
             TablePolicy {
                 table: TableId::new("dbo", "claims"),
@@ -190,6 +192,7 @@ fn non_subsetted_policy_propagates_tokenize_across_physical_and_virtual_fks_tran
                 row_rules: vec![],
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
+                incremental: None,
             },
         ],
         subsetting: None,
@@ -285,6 +288,7 @@ fn explicit_override_detaches_child_while_siblings_remain_inherited() {
                 row_rules: vec![],
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
+                incremental: None,
             },
             TablePolicy {
                 table: TableId::new("dbo", "encounters"),
@@ -298,6 +302,7 @@ fn explicit_override_detaches_child_while_siblings_remain_inherited() {
                 row_rules: vec![],
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
+                incremental: None,
             },
         ],
         subsetting: None,
@@ -349,6 +354,7 @@ fn unflagged_conflicting_child_rule_fails_with_typed_error() {
                 row_rules: vec![],
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
+                incremental: None,
             },
             TablePolicy {
                 table: TableId::new("dbo", "encounters"),
@@ -366,6 +372,7 @@ fn unflagged_conflicting_child_rule_fails_with_typed_error() {
                 row_rules: vec![],
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
+                incremental: None,
             },
         ],
         subsetting: None,
@@ -470,6 +477,7 @@ fn diamond_fk_conflict_fails_with_typed_error() {
                 row_rules: vec![],
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
+                incremental: None,
             },
             TablePolicy {
                 table: TableId::new("dbo", "parent_b"),
@@ -484,6 +492,7 @@ fn diamond_fk_conflict_fails_with_typed_error() {
                 row_rules: vec![],
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
+                incremental: None,
             },
             TablePolicy {
                 table: TableId::new("dbo", "child"),
@@ -492,6 +501,7 @@ fn diamond_fk_conflict_fails_with_typed_error() {
                 row_rules: vec![],
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
+                incremental: None,
             },
         ],
         subsetting: None,
@@ -595,6 +605,7 @@ fn positional_composite_keys_and_consistent_character_scramble_propagate() {
                 row_rules: vec![],
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
+                incremental: None,
             },
             TablePolicy {
                 table: TableId::new("dbo", "tenant_visits"),
@@ -607,6 +618,7 @@ fn positional_composite_keys_and_consistent_character_scramble_propagate() {
                 row_rules: vec![],
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
+                incremental: None,
             },
         ],
         subsetting: None,
@@ -653,6 +665,7 @@ fn truncate_and_preserve_destination_excluded_and_existing_identical_rules_pass(
                 row_rules: vec![],
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
+                incremental: None,
             },
             TablePolicy {
                 table: TableId::new("dbo", "encounters"),
@@ -665,6 +678,7 @@ fn truncate_and_preserve_destination_excluded_and_existing_identical_rules_pass(
                 row_rules: vec![],
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
+                incremental: None,
             },
             TablePolicy {
                 table: TableId::new("dbo", "claims"),
@@ -677,6 +691,7 @@ fn truncate_and_preserve_destination_excluded_and_existing_identical_rules_pass(
                 row_rules: vec![],
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
+                incremental: None,
             },
         ],
         subsetting: Some(SubsettingConfig {

@@ -184,6 +184,7 @@ async fn run_benchmark() {
                         schema_name: "dbo".to_owned(),
                         table_name: "events".to_owned(),
                         mode: TableMode::DeIdentify,
+                        incremental: None,
                         entity_type: None,
                         entity_key_column: None,
                         columns: vec![PolicyColumnRule {

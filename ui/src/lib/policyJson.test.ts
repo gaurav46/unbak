@@ -721,8 +721,75 @@ describe('parsePolicyImportJson', () => {
     expect(invalid.ok).toBe(false);
     if (!invalid.ok) {
       expect(invalid.error).toBe(
-        'Invalid mode for table dbo.billing_archive: expected "de_identify", "truncate", or "preserve_destination".',
+        'Invalid mode for table dbo.billing_archive: expected "de_identify", "truncate", "preserve_destination", or "incremental".',
       );
+    }
+  });
+
+  it('accepts incremental table mode with valid config and rejects missing or malformed incremental config', () => {
+    const valid = parsePolicyImportJson(
+      JSON.stringify({
+        tables: [
+          {
+            schema_name: 'dbo',
+            table_name: 'Claims',
+            mode: 'incremental',
+            incremental: {
+              watermark_column: 'updated_at',
+              write_strategy: 'upsert',
+              lookback_seconds: 300,
+            },
+            columns: [{ column: 'claim_id', action: 'keep' }],
+          },
+        ],
+      }),
+    );
+    expect(valid.ok).toBe(true);
+    if (valid.ok) {
+      expect(valid.definition.tables[0]?.mode).toBe('incremental');
+      expect(valid.definition.tables[0]?.incremental).toEqual({
+        watermark_column: 'updated_at',
+        write_strategy: 'upsert',
+        lookback_seconds: 300,
+      });
+    }
+
+    const missingConfig = parsePolicyImportJson(
+      JSON.stringify({
+        tables: [
+          {
+            schema_name: 'dbo',
+            table_name: 'Claims',
+            mode: 'incremental',
+            columns: [{ column: 'claim_id', action: 'keep' }],
+          },
+        ],
+      }),
+    );
+    expect(missingConfig.ok).toBe(false);
+    if (!missingConfig.ok) {
+      expect(missingConfig.error).toContain('requires an incremental configuration');
+    }
+
+    const badStrategy = parsePolicyImportJson(
+      JSON.stringify({
+        tables: [
+          {
+            schema_name: 'dbo',
+            table_name: 'Claims',
+            mode: 'incremental',
+            incremental: {
+              watermark_column: 'updated_at',
+              write_strategy: 'replace',
+            },
+            columns: [{ column: 'claim_id', action: 'keep' }],
+          },
+        ],
+      }),
+    );
+    expect(badStrategy.ok).toBe(false);
+    if (!badStrategy.ok) {
+      expect(badStrategy.error).toContain('write_strategy');
     }
   });
 

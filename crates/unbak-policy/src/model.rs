@@ -861,6 +861,8 @@ pub enum TableMode {
     /// Read, filter, and de-identify rows according to column and row rules (default).
     #[default]
     DeIdentify,
+    /// Process only source rows newer than the last committed control-plane watermark.
+    Incremental,
     /// Skip source row scanning and emit an empty output table with the compiled Arrow schema.
     Truncate,
     /// Skip source row scanning and sink writes, leaving existing destination rows untouched.
@@ -871,10 +873,50 @@ impl fmt::Display for TableMode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::DeIdentify => f.write_str("de_identify"),
+            Self::Incremental => f.write_str("incremental"),
             Self::Truncate => f.write_str("truncate"),
             Self::PreserveDestination => f.write_str("preserve_destination"),
         }
     }
+}
+
+/// Sink write strategy for [`TableMode::Incremental`] tables.
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum IncrementalWriteStrategy {
+    /// Merge delta rows into the destination by primary key (`ReplacingMergeTree(_version)` /
+    /// key-aware incremental snapshots). Requires catalog primary-key columns.
+    #[default]
+    Upsert,
+    /// Append delta rows directly without primary-key deduplication.
+    AppendOnly,
+}
+
+impl fmt::Display for IncrementalWriteStrategy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Upsert => f.write_str("upsert"),
+            Self::AppendOnly => f.write_str("append_only"),
+        }
+    }
+}
+
+/// Watermark-based incremental refresh configuration for a [`TablePolicy`] in
+/// [`TableMode::Incremental`] mode.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IncrementalTableConfig {
+    /// Source catalog column of an orderable type (timestamp, date, or integer) tracked as the
+    /// high-watermark in the control plane.
+    pub watermark_column: String,
+    /// How delta rows are written into the destination sink (`upsert` or `append_only`).
+    #[serde(default)]
+    pub write_strategy: IncrementalWriteStrategy,
+    /// Optional overlap window (in seconds) subtracted from the last committed watermark on
+    /// recurring runs to tolerate late-arriving transactions.
+    #[serde(default)]
+    pub lookback_seconds: u64,
 }
 
 /// Strategy for upstream lookup tables referenced by subsetted tables.
@@ -1070,6 +1112,9 @@ pub struct TablePolicy {
     /// (for example a claim table with both `patient_id` and `member_id`).
     #[serde(default)]
     pub extra_entity_keys: BTreeMap<EntityType, String>,
+    /// Optional watermark-based incremental configuration (required iff `mode == Incremental`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incremental: Option<IncrementalTableConfig>,
 }
 
 /// Versioned governance policy specification.

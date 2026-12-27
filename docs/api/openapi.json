@@ -385,6 +385,12 @@
           "entry_hash": {
             "type": "string"
           },
+          "error_message": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "id": {
             "format": "uuid",
             "type": "string"
@@ -424,6 +430,13 @@
           "seq": {
             "minimum": 1,
             "type": "integer"
+          },
+          "status": {
+            "enum": [
+              "succeeded",
+              "failed"
+            ],
+            "type": "string"
           }
         },
         "required": [
@@ -432,6 +445,7 @@
           "occurred_at",
           "actor_role",
           "action",
+          "status",
           "resource_kind",
           "resource_id",
           "metadata",
@@ -3703,6 +3717,13 @@
         ],
         "type": "object"
       },
+      "IncrementalWriteStrategy": {
+        "enum": [
+          "upsert",
+          "append_only"
+        ],
+        "type": "string"
+      },
       "InvitationDeliveryStatus": {
         "enum": [
           "email_sent",
@@ -5983,6 +6004,27 @@
         ],
         "type": "object"
       },
+      "PolicyIncrementalConfig": {
+        "properties": {
+          "lookback_seconds": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "watermark_column": {
+            "type": "string"
+          },
+          "write_strategy": {
+            "$ref": "#/components/schemas/IncrementalWriteStrategy"
+          }
+        },
+        "required": [
+          "watermark_column"
+        ],
+        "type": "object"
+      },
       "PolicyPreviewRequest": {
         "properties": {
           "column": {
@@ -6482,6 +6524,16 @@
             "type": [
               "string",
               "null"
+            ]
+          },
+          "incremental": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PolicyIncrementalConfig"
+              },
+              {
+                "type": "null"
+              }
             ]
           },
           "mode": {
@@ -8065,6 +8117,35 @@
         },
         "type": "object"
       },
+      "ResetTableWatermarkResponse": {
+        "properties": {
+          "cleared": {
+            "type": "boolean"
+          },
+          "pipeline_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "reset_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "schema_name": {
+            "type": "string"
+          },
+          "table_name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "pipeline_id",
+          "schema_name",
+          "table_name",
+          "cleared",
+          "reset_at"
+        ],
+        "type": "object"
+      },
       "ResolveSchemaChangeRequest": {
         "properties": {
           "note": {
@@ -9551,7 +9632,8 @@
           "upstream_lookup",
           "full",
           "truncate",
-          "preserve_destination"
+          "preserve_destination",
+          "incremental"
         ],
         "type": "string"
       },
@@ -9608,7 +9690,8 @@
         "enum": [
           "de_identify",
           "truncate",
-          "preserve_destination"
+          "preserve_destination",
+          "incremental"
         ],
         "type": "string"
       },
@@ -9745,6 +9828,87 @@
           "aborted"
         ],
         "type": "string"
+      },
+      "TableWatermark": {
+        "properties": {
+          "last_delta_rows": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "last_run_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pipeline_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "reset_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reset_by": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "schema_name": {
+            "type": "string"
+          },
+          "table_name": {
+            "type": "string"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "watermark_column": {
+            "type": "string"
+          },
+          "watermark_type": {
+            "type": "string"
+          },
+          "watermark_value": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "pipeline_id",
+          "schema_name",
+          "table_name",
+          "watermark_column",
+          "watermark_value",
+          "watermark_type",
+          "last_delta_rows",
+          "updated_at"
+        ],
+        "type": "object"
+      },
+      "TableWatermarkListResponse": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/TableWatermark"
+            },
+            "type": "array"
+          },
+          "pipeline_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "pipeline_id",
+          "items"
+        ],
+        "type": "object"
       },
       "TargetMode": {
         "enum": [
@@ -11912,6 +12076,19 @@
             }
           },
           {
+            "description": "Filter by operation outcome (`succeeded` or `failed`)",
+            "in": "query",
+            "name": "status",
+            "required": false,
+            "schema": {
+              "enum": [
+                "succeeded",
+                "failed"
+              ],
+              "type": "string"
+            }
+          },
+          {
             "description": "Filter by target resource kind (case-insensitive, e.g. policy, run)",
             "in": "query",
             "name": "resource_kind",
@@ -12100,6 +12277,19 @@
             "name": "action",
             "required": false,
             "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Filter by operation outcome (`succeeded` or `failed`)",
+            "in": "query",
+            "name": "status",
+            "required": false,
+            "schema": {
+              "enum": [
+                "succeeded",
+                "failed"
+              ],
               "type": "string"
             }
           },
@@ -19783,6 +19973,310 @@
           }
         ],
         "summary": "Return a normalized, newest-first timeline of pipeline runs, config/schedule edits, auto-pause events, and policy-scoped schema changes (catalog:read)",
+        "tags": [
+          "pipelines"
+        ]
+      }
+    },
+    "/api/pipelines/{id}/watermarks": {
+      "get": {
+        "operationId": "listPipelineWatermarks",
+        "parameters": [
+          {
+            "description": "Resource UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TableWatermarkListResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "List committed per-table incremental watermarks for a pipeline (catalog:read)",
+        "tags": [
+          "pipelines"
+        ]
+      }
+    },
+    "/api/pipelines/{id}/watermarks/{schema}/{table}": {
+      "delete": {
+        "operationId": "resetPipelineTableWatermark",
+        "parameters": [
+          {
+            "description": "Resource UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Source schema name",
+            "in": "path",
+            "name": "schema",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Source table name",
+            "in": "path",
+            "name": "table",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResetTableWatermarkResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Reset a table's committed incremental watermark so the next run performs a full load without re-approving the policy (pipelines:manage)",
+        "tags": [
+          "pipelines"
+        ]
+      },
+      "get": {
+        "operationId": "getPipelineTableWatermark",
+        "parameters": [
+          {
+            "description": "Resource UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Source schema name",
+            "in": "path",
+            "name": "schema",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Source table name",
+            "in": "path",
+            "name": "table",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TableWatermark"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Fetch the committed incremental watermark for a table in a pipeline (catalog:read)",
         "tags": [
           "pipelines"
         ]
