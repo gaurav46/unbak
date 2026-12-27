@@ -1,10 +1,13 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { http, HttpResponse } from 'msw';
 import { describe, expect, it, vi } from 'vitest';
+import { API_BASE } from '../api/client';
 import type { CatalogTable, PolicyTableRule } from '../api/types';
 import { SessionProvider } from '../context/SessionContext';
 import { issueMockSession } from '../mocks/handlers';
+import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
 import {
   defaultIncrementalConfig,
@@ -357,5 +360,510 @@ describe('IncrementalTableModeConfig validation ARIA associations and live annou
     const upsertBtn = screen.getByRole('button', { name: 'Upsert by primary key' });
     expect(writeStrategyGroup).toHaveAttribute('aria-describedby', alert.id);
     expect(upsertBtn).toHaveAttribute('aria-describedby', alert.id);
+  });
+});
+
+function createDeferred<T = void>() {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+const SAMPLE_INCREMENTAL_CATALOG: CatalogTable = {
+  id: 'tbl-encounters',
+  schema_name: 'dbo',
+  table_name: 'Encounters',
+  description: null,
+  estimated_rows: 1000,
+  estimated_bytes: 16384,
+  primary_key: ['encounter_id'],
+  foreign_keys: [],
+  columns: [
+    {
+      id: 'c1',
+      name: 'encounter_id',
+      ordinal: 1,
+      logical_type: 'int64',
+      native_type: 'bigint',
+      nullable: false,
+      is_primary_key: true,
+      classification_label: null,
+      description: null,
+      unsupported_reason: null,
+    },
+    {
+      id: 'c2',
+      name: 'admit_date',
+      ordinal: 2,
+      logical_type: 'timestamp_microsecond',
+      native_type: 'datetime2',
+      nullable: false,
+      is_primary_key: false,
+      classification_label: null,
+      description: null,
+      unsupported_reason: null,
+    },
+  ],
+};
+
+const SAMPLE_INCREMENTAL_RULE: PolicyTableRule = {
+  schema_name: 'dbo',
+  table_name: 'Encounters',
+  mode: 'incremental',
+  incremental: {
+    watermark_column: 'admit_date',
+    write_strategy: 'upsert',
+    lookback_seconds: 300,
+  },
+  columns: [],
+  rows: [],
+};
+
+function makeMockPipeline(id: string, name: string, policyId: string) {
+  return {
+    id,
+    name,
+    connection_id: 'conn-1',
+    sink_id: 'sink-1',
+    policy_id: policyId,
+    policy_version: 1,
+    schedule_cron: null,
+    schedule_timezone: null,
+    schedule_enabled: false,
+    next_run_at: null,
+    created_at: '2026-12-01T00:00:00Z',
+    updated_at: '2026-12-01T00:00:00Z',
+  };
+}
+
+function renderBoundIncrementalConfig(
+  policyId = 'policy-inc-1',
+  rule: PolicyTableRule = SAMPLE_INCREMENTAL_RULE,
+  catalog: CatalogTable = SAMPLE_INCREMENTAL_CATALOG,
+) {
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  const onChange = vi.fn();
+  const view = render(
+    <QueryClientProvider client={queryClient}>
+      <SessionProvider initialSession={issueMockSession('casey.admin')}>
+        <IncrementalTableModeConfig
+          policyId={policyId}
+          rule={rule}
+          catalog={catalog}
+          editable
+          onChange={onChange}
+        />
+      </SessionProvider>
+    </QueryClientProvider>,
+  );
+  return { ...view, queryClient, onChange };
+}
+
+describe('IncrementalTableModeConfig loading skeletons, retry alerts, and scoped reset state', () => {
+  it('renders a loading skeleton with role="status" while pipelinesQuery loads and hides unbound text', async () => {
+    const pipelinesDeferred = createDeferred<Response>();
+    server.use(
+      http.get(`${API_BASE}/pipelines`, () => pipelinesDeferred.promise),
+      http.get(`${API_BASE}/pipelines/pipe-1/watermarks`, () =>
+        HttpResponse.json({
+          pipeline_id: 'pipe-1',
+          items: [
+            {
+              schema_name: 'dbo',
+              table_name: 'Encounters',
+              watermark_column: 'admit_date',
+              watermark_value: '2026-12-26T18:40:00Z',
+              last_delta_rows: 420,
+              updated_at: '2026-12-26T18:40:00Z',
+            },
+          ],
+        }),
+      ),
+    );
+
+    renderBoundIncrementalConfig('policy-inc-1');
+
+    const statusStrip = screen.getByTestId('watermark-status-strip');
+    expect(within(statusStrip).getByTestId('watermark-status-loading')).toBeInTheDocument();
+    const loadingStatus = within(statusStrip)
+      .getAllByRole('status')
+      .find((el) => /loading bound pipelines/i.test(el.textContent ?? ''));
+    expect(loadingStatus).toBeDefined();
+    expect(statusStrip).not.toHaveTextContent(/no pipeline bound to this policy yet/i);
+    expect(
+      within(statusStrip).queryByRole('button', { name: 'Reset watermark' }),
+    ).not.toBeInTheDocument();
+
+    pipelinesDeferred.resolve(
+      HttpResponse.json([makeMockPipeline('pipe-1', 'nightly-incremental', 'policy-inc-1')]),
+    );
+
+    await waitFor(() => {
+      expect(statusStrip).toHaveTextContent(
+        'Last committed watermark: 2026-12-26 18:40:00 UTC · 420 delta rows on last run',
+      );
+    });
+  });
+
+  it('renders a compact QueryErrorBanner when pipelinesQuery fails, retries with busy state, and restores focus on recovery', async () => {
+    const user = userEvent.setup();
+    let attempts = 0;
+    const retryDeferred = createDeferred<Response>();
+
+    server.use(
+      http.get(`${API_BASE}/pipelines`, () => {
+        attempts += 1;
+        if (attempts === 1) {
+          return HttpResponse.json(
+            {
+              error: { code: 'unavailable', message: 'Pipelines service temporarily unavailable' },
+            },
+            { status: 503 },
+          );
+        }
+        return retryDeferred.promise;
+      }),
+      http.get(`${API_BASE}/pipelines/pipe-1/watermarks`, () =>
+        HttpResponse.json({
+          pipeline_id: 'pipe-1',
+          items: [
+            {
+              schema_name: 'dbo',
+              table_name: 'Encounters',
+              watermark_column: 'admit_date',
+              watermark_value: '2026-12-26T18:40:00Z',
+              last_delta_rows: 1250,
+              updated_at: '2026-12-26T18:40:00Z',
+            },
+          ],
+        }),
+      ),
+    );
+
+    renderBoundIncrementalConfig('policy-inc-1');
+
+    const statusStrip = screen.getByTestId('watermark-status-strip');
+    const alert = await within(statusStrip).findByRole('alert');
+    expect(alert).toHaveTextContent('Unable to load bound pipelines.');
+    expect(alert).toHaveTextContent('Pipelines service temporarily unavailable');
+    expect(statusStrip).not.toHaveTextContent(/no pipeline bound to this policy yet/i);
+    expect(
+      within(statusStrip).queryByRole('button', { name: 'Reset watermark' }),
+    ).not.toBeInTheDocument();
+
+    const retryButton = within(alert).getByRole('button', { name: 'Retry' });
+    await user.click(retryButton);
+
+    await waitFor(() => {
+      expect(attempts).toBe(2);
+      const retryingButton = within(alert).getByRole('button', { name: /retrying/i });
+      expect(retryingButton).toHaveAttribute('aria-busy', 'true');
+    });
+
+    retryDeferred.resolve(
+      HttpResponse.json([makeMockPipeline('pipe-1', 'nightly-incremental', 'policy-inc-1')]),
+    );
+
+    await waitFor(() => {
+      expect(within(statusStrip).queryByRole('alert')).not.toBeInTheDocument();
+      expect(statusStrip).toHaveTextContent(
+        'Last committed watermark: 2026-12-26 18:40:00 UTC · 1,250 delta rows on last run',
+      );
+    });
+    expect(document.activeElement).toBe(statusStrip);
+    expect(document.activeElement).not.toBe(document.body);
+  });
+
+  it('renders a loading skeleton with role="status" while watermarksQuery loads and hides Reset watermark', async () => {
+    const watermarksDeferred = createDeferred<Response>();
+
+    server.use(
+      http.get(`${API_BASE}/pipelines`, () =>
+        HttpResponse.json([makeMockPipeline('pipe-1', 'nightly-incremental', 'policy-inc-1')]),
+      ),
+      http.get(`${API_BASE}/pipelines/pipe-1/watermarks`, () => watermarksDeferred.promise),
+    );
+
+    renderBoundIncrementalConfig('policy-inc-1');
+
+    const statusStrip = screen.getByTestId('watermark-status-strip');
+    await waitFor(() => {
+      const loadingStatus = within(statusStrip)
+        .getAllByRole('status')
+        .find((el) => /loading committed watermark/i.test(el.textContent ?? ''));
+      expect(loadingStatus).toBeDefined();
+    });
+    expect(within(statusStrip).getByTestId('watermark-status-loading')).toBeInTheDocument();
+    expect(statusStrip).not.toHaveTextContent(/last committed watermark: none yet/i);
+    expect(
+      within(statusStrip).queryByRole('button', { name: 'Reset watermark' }),
+    ).not.toBeInTheDocument();
+
+    watermarksDeferred.resolve(
+      HttpResponse.json({
+        pipeline_id: 'pipe-1',
+        items: [
+          {
+            schema_name: 'dbo',
+            table_name: 'Encounters',
+            watermark_column: 'admit_date',
+            watermark_value: '2026-12-26T18:40:00Z',
+            last_delta_rows: 95,
+            updated_at: '2026-12-26T18:40:00Z',
+          },
+        ],
+      }),
+    );
+
+    await waitFor(() => {
+      expect(statusStrip).toHaveTextContent(
+        'Last committed watermark: 2026-12-26 18:40:00 UTC · 95 delta rows on last run',
+      );
+      expect(within(statusStrip).getByRole('button', { name: 'Reset watermark' })).toBeVisible();
+    });
+  });
+
+  it('renders a compact QueryErrorBanner when watermarksQuery fails without showing empty text, retries, and restores focus', async () => {
+    const user = userEvent.setup();
+    let watermarkAttempts = 0;
+    const retryDeferred = createDeferred<Response>();
+
+    server.use(
+      http.get(`${API_BASE}/pipelines`, () =>
+        HttpResponse.json([makeMockPipeline('pipe-1', 'nightly-incremental', 'policy-inc-1')]),
+      ),
+      http.get(`${API_BASE}/pipelines/pipe-1/watermarks`, () => {
+        watermarkAttempts += 1;
+        if (watermarkAttempts === 1) {
+          return HttpResponse.json(
+            { error: { code: 'internal', message: 'Watermark store timed out' } },
+            { status: 500 },
+          );
+        }
+        return retryDeferred.promise;
+      }),
+    );
+
+    renderBoundIncrementalConfig('policy-inc-1');
+
+    const statusStrip = screen.getByTestId('watermark-status-strip');
+    const alert = await within(statusStrip).findByRole('alert');
+    expect(alert).toHaveTextContent('Unable to load committed watermark.');
+    expect(alert).toHaveTextContent('Watermark store timed out');
+    expect(statusStrip).not.toHaveTextContent(/last committed watermark: none yet/i);
+    expect(
+      within(statusStrip).queryByRole('button', { name: 'Reset watermark' }),
+    ).not.toBeInTheDocument();
+
+    await user.click(within(alert).getByRole('button', { name: 'Retry' }));
+
+    await waitFor(() => {
+      expect(watermarkAttempts).toBe(2);
+      const retryingButton = within(alert).getByRole('button', { name: /retrying/i });
+      expect(retryingButton).toHaveAttribute('aria-busy', 'true');
+    });
+
+    retryDeferred.resolve(
+      HttpResponse.json({
+        pipeline_id: 'pipe-1',
+        items: [
+          {
+            schema_name: 'dbo',
+            table_name: 'Encounters',
+            watermark_column: 'admit_date',
+            watermark_value: '2026-12-26T18:40:00Z',
+            last_delta_rows: 310,
+            updated_at: '2026-12-26T18:40:00Z',
+          },
+        ],
+      }),
+    );
+
+    await waitFor(() => {
+      expect(within(statusStrip).queryByRole('alert')).not.toBeInTheDocument();
+      expect(statusStrip).toHaveTextContent(
+        'Last committed watermark: 2026-12-26 18:40:00 UTC · 310 delta rows on last run',
+      );
+      expect(within(statusStrip).getByRole('button', { name: 'Reset watermark' })).toBeVisible();
+    });
+    expect(document.activeElement).toBe(statusStrip);
+    expect(document.activeElement).not.toBe(document.body);
+  });
+
+  it('clears visible reset banner immediately when switching pipelines and discards in-flight reset results for a previous pipeline', async () => {
+    const user = userEvent.setup();
+    let deleteCallCount = 0;
+    const secondDeleteDeferred = createDeferred<Response>();
+
+    server.use(
+      http.get(`${API_BASE}/pipelines`, () =>
+        HttpResponse.json([
+          makeMockPipeline('pipe-a', 'pipeline-alpha', 'policy-inc-1'),
+          makeMockPipeline('pipe-b', 'pipeline-beta', 'policy-inc-1'),
+        ]),
+      ),
+      http.get(`${API_BASE}/pipelines/pipe-a/watermarks`, () =>
+        HttpResponse.json({
+          pipeline_id: 'pipe-a',
+          items: [
+            {
+              schema_name: 'dbo',
+              table_name: 'Encounters',
+              watermark_column: 'admit_date',
+              watermark_value: '2026-12-26T10:00:00Z',
+              last_delta_rows: 100,
+              updated_at: '2026-12-26T10:00:00Z',
+            },
+          ],
+        }),
+      ),
+      http.get(`${API_BASE}/pipelines/pipe-b/watermarks`, () =>
+        HttpResponse.json({
+          pipeline_id: 'pipe-b',
+          items: [
+            {
+              schema_name: 'dbo',
+              table_name: 'Encounters',
+              watermark_column: 'admit_date',
+              watermark_value: '2026-12-26T12:00:00Z',
+              last_delta_rows: 200,
+              updated_at: '2026-12-26T12:00:00Z',
+            },
+          ],
+        }),
+      ),
+      http.delete(`${API_BASE}/pipelines/:id/watermarks/:schema/:table`, () => {
+        deleteCallCount += 1;
+        if (deleteCallCount === 1) {
+          return new HttpResponse(null, { status: 204 });
+        }
+        return secondDeleteDeferred.promise;
+      }),
+    );
+
+    renderBoundIncrementalConfig('policy-inc-1');
+
+    const statusStrip = screen.getByTestId('watermark-status-strip');
+    const resetStatus = within(statusStrip).getByTestId('watermark-reset-status');
+    await waitFor(() => {
+      expect(statusStrip).toHaveTextContent(
+        'Last committed watermark: 2026-12-26 10:00:00 UTC · 100 delta rows on last run',
+      );
+    });
+
+    // Complete a reset on pipeline-alpha so the reset banner is visible.
+    await user.click(within(statusStrip).getByRole('button', { name: 'Reset watermark' }));
+    await user.click(within(statusStrip).getByRole('button', { name: 'Confirm reset' }));
+    await waitFor(() => {
+      expect(resetStatus).toHaveTextContent('Watermark cleared for dbo.Encounters');
+    });
+
+    // Switching to pipeline-beta clears the visible reset banner immediately.
+    const pipelineSelect = within(statusStrip).getByLabelText('Pipeline for watermark status');
+    await user.selectOptions(pipelineSelect, 'pipe-b');
+    expect(resetStatus).toBeEmptyDOMElement();
+    await waitFor(() => {
+      expect(statusStrip).toHaveTextContent(
+        'Last committed watermark: 2026-12-26 12:00:00 UTC · 200 delta rows on last run',
+      );
+    });
+
+    // Start an in-flight reset on pipeline-beta, then switch back to pipeline-alpha before completion.
+    await user.click(within(statusStrip).getByRole('button', { name: 'Reset watermark' }));
+    await user.click(within(statusStrip).getByRole('button', { name: 'Confirm reset' }));
+    await waitFor(() => {
+      expect(deleteCallCount).toBe(2);
+    });
+
+    await user.selectOptions(pipelineSelect, 'pipe-a');
+    expect(resetStatus).toBeEmptyDOMElement();
+
+    // Resolve the in-flight reset for pipeline-beta; pipeline-alpha must NOT display a stale banner.
+    secondDeleteDeferred.resolve(new HttpResponse(null, { status: 204 }));
+    await waitFor(() => {
+      expect(statusStrip).toHaveTextContent(
+        'Last committed watermark: 2026-12-26 10:00:00 UTC · 100 delta rows on last run',
+      );
+    });
+    expect(resetStatus).toBeEmptyDOMElement();
+  });
+
+  it('resets local status state when switching incremental tables in PolicyEditorScreen and discards in-flight resets', async () => {
+    const user = userEvent.setup();
+    let deleteCallCount = 0;
+    const inFlightDeleteDeferred = createDeferred<Response>();
+
+    server.use(
+      http.delete(`${API_BASE}/pipelines/:id/watermarks/:schema/:table`, () => {
+        deleteCallCount += 1;
+        if (deleteCallCount === 1) {
+          return new HttpResponse(null, { status: 204 });
+        }
+        return inFlightDeleteDeferred.promise;
+      }),
+    );
+
+    renderAppAs('casey.admin', 'policies');
+
+    // Configure dbo.Encounters as Incremental and complete a reset.
+    const encountersBtn = await screen.findByRole('button', { name: 'dbo.Encounters' });
+    await user.click(encountersBtn);
+    const encountersModeSelect = await screen.findByLabelText('Table mode for dbo.Encounters');
+    await user.selectOptions(encountersModeSelect, 'incremental');
+
+    const statusStrip = screen.getByTestId('watermark-status-strip');
+    await waitFor(() => {
+      expect(within(statusStrip).getByRole('button', { name: 'Reset watermark' })).toBeVisible();
+    });
+    await user.click(within(statusStrip).getByRole('button', { name: 'Reset watermark' }));
+    await user.click(within(statusStrip).getByRole('button', { name: 'Confirm reset' }));
+    await waitFor(() => {
+      expect(within(statusStrip).getByTestId('watermark-reset-status')).toHaveTextContent(
+        'Watermark cleared for dbo.Encounters',
+      );
+    });
+
+    // Switch to dbo.Patients and enable Incremental mode; the previous table's banner must not leak.
+    const patientsBtn = await screen.findByRole('button', { name: 'dbo.Patients' });
+    await user.click(patientsBtn);
+    const patientsModeSelect = await screen.findByLabelText('Table mode for dbo.Patients');
+    await user.selectOptions(patientsModeSelect, 'incremental');
+
+    const patientsStrip = screen.getByTestId('watermark-status-strip');
+    expect(within(patientsStrip).getByTestId('watermark-reset-status')).toBeEmptyDOMElement();
+
+    // Switch back to dbo.Encounters, start an in-flight reset, then switch away before it finishes.
+    await user.click(encountersBtn);
+    const encountersStripAgain = screen.getByTestId('watermark-status-strip');
+    await waitFor(() => {
+      expect(
+        within(encountersStripAgain).getByRole('button', { name: 'Reset watermark' }),
+      ).toBeVisible();
+    });
+    await user.click(within(encountersStripAgain).getByRole('button', { name: 'Reset watermark' }));
+    await user.click(within(encountersStripAgain).getByRole('button', { name: 'Confirm reset' }));
+    await waitFor(() => {
+      expect(deleteCallCount).toBe(2);
+    });
+
+    await user.click(patientsBtn);
+    const patientsStripAfterSwitch = screen.getByTestId('watermark-status-strip');
+    expect(
+      within(patientsStripAfterSwitch).getByTestId('watermark-reset-status'),
+    ).toBeEmptyDOMElement();
+
+    await act(async () => {
+      inFlightDeleteDeferred.resolve(new HttpResponse(null, { status: 204 }));
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+    expect(
+      within(patientsStripAfterSwitch).getByTestId('watermark-reset-status'),
+    ).toBeEmptyDOMElement();
   });
 });
