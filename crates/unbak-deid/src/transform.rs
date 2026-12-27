@@ -45,10 +45,14 @@ use crate::fake::{
     CompiledFakePrefixes, LinkedFakeSeedCache, LinkedFakeSeedCacheKey, fake_array_with_cache,
 };
 use crate::noise::{CompiledNoisePrefixes, NoiseScratch, noise_array_with_ref};
+use crate::random_number::{CompiledRandomNumberPrefixes, random_number_array_with_ref};
 use crate::redact::{cast_array, generalize_array, null_array, redact_array};
 use crate::regex_mask::{CompiledRegexMaskPlan, regex_mask_array_compiled};
 use crate::semi_structured::{
     CompiledSemiStructuredPlan, SemiStructuredFormat, mask_semi_structured_array_compiled,
+};
+use crate::sequential::{
+    SequentialCounter, sequential_integer_array, sequential_integer_array_with_counter,
 };
 use crate::tokenize::{CompiledTokenizePlan, tokenize_array, tokenize_array_compiled};
 
@@ -85,6 +89,7 @@ enum CompiledColumnRuleHmac {
     Categorical(CompiledCategoricalPrefixes),
     CustomCategorical(CompiledCategoricalPrefixes),
     CharacterScramble(CompiledCharacterScramblePrefixes),
+    RandomNumber(CompiledRandomNumberPrefixes),
 }
 
 struct BoundSchemaCache {
@@ -193,6 +198,8 @@ pub struct DeidTransform {
     conditional_tokenize: Vec<Option<CompiledTokenizePlan>>,
     base_column_hmac: Vec<Option<CompiledColumnRuleHmac>>,
     conditional_column_hmac: Vec<Option<CompiledColumnRuleHmac>>,
+    base_sequential_counters: Vec<Option<SequentialCounter>>,
+    conditional_sequential_counters: Vec<Option<SequentialCounter>>,
     conditional_rules_by_column: Vec<Vec<usize>>,
     bound_schema: RwLock<Option<Arc<BoundSchemaCache>>>,
     bound_excludes: RwLock<Option<Arc<BoundPredicateCache>>>,
@@ -248,6 +255,7 @@ impl DeidTransform {
             base_constant,
             base_tokenize,
             base_column_hmac,
+            base_sequential_counters,
         ) = compile_base_column_plans(&plan, &table_name, &keys, &mut categorical_profilers)?;
 
         let (
@@ -258,6 +266,7 @@ impl DeidTransform {
             conditional_constant,
             conditional_tokenize,
             conditional_column_hmac,
+            conditional_sequential_counters,
         ) = compile_conditional_rules(
             &plan,
             &table_name,
@@ -282,6 +291,8 @@ impl DeidTransform {
             conditional_tokenize,
             base_column_hmac,
             conditional_column_hmac,
+            base_sequential_counters,
+            conditional_sequential_counters,
             conditional_rules_by_column,
             bound_schema: RwLock::new(None),
             bound_excludes: RwLock::new(None),
@@ -550,6 +561,9 @@ impl DeidTransform {
                 self.conditional_column_hmac
                     .get(cond_idx)
                     .and_then(Option::as_ref),
+                self.conditional_sequential_counters
+                    .get(cond_idx)
+                    .and_then(Option::as_ref),
                 cond.entity_type.as_ref().or(col_plan.entity_type.as_ref()),
                 cond.entity_key_column
                     .as_deref()
@@ -573,6 +587,9 @@ impl DeidTransform {
                 self.base_constant.get(col_idx).and_then(Option::as_ref),
                 self.base_tokenize.get(col_idx).and_then(Option::as_ref),
                 self.base_column_hmac.get(col_idx).and_then(Option::as_ref),
+                self.base_sequential_counters
+                    .get(col_idx)
+                    .and_then(Option::as_ref),
                 col_plan.entity_type.as_ref(),
                 col_plan.entity_key_column.as_deref(),
                 col_plan.consistency_key_column.as_deref(),
@@ -959,6 +976,7 @@ impl DeidTransform {
         compiled_constant: Option<&'a ParsedConstant>,
         compiled_tokenize: Option<&'a CompiledTokenizePlan>,
         compiled_column_hmac: Option<&'a CompiledColumnRuleHmac>,
+        compiled_sequential_counter: Option<&'a SequentialCounter>,
         entity_type: Option<&'a EntityType>,
         entity_key_column: Option<&'a str>,
         consistency_key_column: Option<&'a str>,
@@ -1370,6 +1388,67 @@ impl DeidTransform {
                     key_ctx.use_ref_domain,
                 )
             }
+            ColumnRule::SequentialInteger {
+                start,
+                step,
+                preserve_nulls,
+            } => {
+                if let Some(counter) = compiled_sequential_counter {
+                    sequential_integer_array_with_counter(
+                        &col_plan.name,
+                        src_arr.as_ref(),
+                        counter,
+                        *preserve_nulls,
+                    )
+                } else {
+                    sequential_integer_array(
+                        &col_plan.name,
+                        src_arr.as_ref(),
+                        *start,
+                        *step,
+                        *preserve_nulls,
+                    )
+                }
+            }
+            ColumnRule::RandomNumber {
+                min,
+                max,
+                consistent,
+                key_ref,
+                preserve_nulls,
+                ..
+            } => {
+                let key_ctx = self.resolve_optional_consistent_key_context(
+                    *consistent,
+                    key_ref.as_deref(),
+                    entity_type,
+                    None,
+                    consistency_key_column,
+                    ctx.batch,
+                    &mut ctx.entity_keys,
+                )?;
+                let precompiled = match compiled_column_hmac {
+                    Some(CompiledColumnRuleHmac::RandomNumber(p)) => Some(p),
+                    _ => None,
+                };
+                #[cfg(test)]
+                if *consistent && precompiled.is_none() {
+                    ctx.stats.column_hmac_runtime_rebuilds += 1;
+                }
+                random_number_array_with_ref(
+                    &col_plan.name,
+                    src_arr.as_ref(),
+                    *min,
+                    *max,
+                    *preserve_nulls,
+                    key_ctx.entity_type,
+                    key_ctx.key,
+                    key_ctx.entity_keys,
+                    row_indices,
+                    precompiled,
+                    &mut ctx.categorical_rng,
+                )
+            }
         }
     }
 
@@ -1709,7 +1788,29 @@ fn compile_column_rule_hmac(
                 CompiledCharacterScramblePrefixes::compile(column, entity_type, key, cross_column),
             ))
         }
+        ColumnRule::RandomNumber {
+            consistent: true,
+            key_ref,
+            ..
+        } => {
+            let key = keys.get(key_ref.as_deref().unwrap_or(""))?;
+            Some(CompiledColumnRuleHmac::RandomNumber(
+                CompiledRandomNumberPrefixes::compile(column, entity_type, key, cross_column),
+            ))
+        }
         _ => None,
+    }
+}
+
+fn compile_sequential_counter_for_rule(
+    column: &str,
+    rule: &ColumnRule,
+) -> Result<Option<SequentialCounter>> {
+    match rule {
+        ColumnRule::SequentialInteger { start, step, .. } => {
+            SequentialCounter::new(column, *start, *step).map(Some)
+        }
+        _ => Ok(None),
     }
 }
 
@@ -1721,6 +1822,7 @@ type CompiledBasePlans<'a> = (
     Vec<Option<ParsedConstant>>,
     Vec<Option<CompiledTokenizePlan>>,
     Vec<Option<CompiledColumnRuleHmac>>,
+    Vec<Option<SequentialCounter>>,
 );
 
 fn compile_base_column_plans<'a>(
@@ -1737,6 +1839,7 @@ fn compile_base_column_plans<'a>(
     let mut base_constant = Vec::with_capacity(plan.output_columns.len());
     let mut base_tokenize = Vec::with_capacity(plan.output_columns.len());
     let mut base_column_hmac = Vec::with_capacity(plan.output_columns.len());
+    let mut base_sequential_counters = Vec::with_capacity(plan.output_columns.len());
 
     for (col_idx, col_plan) in plan.output_columns.iter().enumerate() {
         output_col_indices
@@ -1777,6 +1880,10 @@ fn compile_base_column_plans<'a>(
             col_plan.consistency_key_column.as_deref(),
             keys,
         ));
+        base_sequential_counters.push(compile_sequential_counter_for_rule(
+            &col_plan.name,
+            &col_plan.rule,
+        )?);
         register_categorical_profiler(categorical_profilers, &col_plan.name, &col_plan.rule);
     }
 
@@ -1788,6 +1895,7 @@ fn compile_base_column_plans<'a>(
         base_constant,
         base_tokenize,
         base_column_hmac,
+        base_sequential_counters,
     ))
 }
 
@@ -1799,6 +1907,7 @@ type CompiledConditionalPlans = (
     Vec<Option<ParsedConstant>>,
     Vec<Option<CompiledTokenizePlan>>,
     Vec<Option<CompiledColumnRuleHmac>>,
+    Vec<Option<SequentialCounter>>,
 );
 
 fn compile_conditional_rules(
@@ -1816,6 +1925,7 @@ fn compile_conditional_rules(
     let mut conditional_constant = Vec::with_capacity(plan.conditional_rules.len());
     let mut conditional_tokenize = Vec::with_capacity(plan.conditional_rules.len());
     let mut conditional_column_hmac = Vec::with_capacity(plan.conditional_rules.len());
+    let mut conditional_sequential_counters = Vec::with_capacity(plan.conditional_rules.len());
 
     for (cond_idx, cond) in plan.conditional_rules.iter().enumerate() {
         let base_col = output_col_indices
@@ -1865,6 +1975,10 @@ fn compile_conditional_rules(
             cond.consistency_key_column.as_deref(),
             keys,
         ));
+        conditional_sequential_counters.push(compile_sequential_counter_for_rule(
+            &cond.column,
+            &cond.rule,
+        )?);
         register_categorical_profiler(categorical_profilers, &cond.column, &cond.rule);
     }
 
@@ -1876,6 +1990,7 @@ fn compile_conditional_rules(
         conditional_constant,
         conditional_tokenize,
         conditional_column_hmac,
+        conditional_sequential_counters,
     ))
 }
 
@@ -6500,5 +6615,302 @@ mod tests {
         .unwrap();
         let (_out, null_stats) = transform.apply_inner_with_stats(&all_null_batch).unwrap();
         assert_eq!(null_stats.scramble_rng_seeds, 0);
+    }
+
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn sequential_integer_persists_counter_across_batches_and_fails_closed_on_overflow() {
+        let table = TableId::new("dbo", "Encounters");
+        let meta = TableMeta {
+            id: table.clone(),
+            columns: vec![
+                col_meta(0, "encounter_id", LogicalType::Int64, true),
+                col_meta(1, "fill_id", LogicalType::Int32, true),
+            ],
+            primary_key: vec![],
+            foreign_keys: vec![],
+            estimated_rows: None,
+            estimated_bytes: None,
+        };
+        let spec = PolicySpec {
+            subsetting: None,
+            id: "pol-seq".to_owned(),
+            version: 1,
+            state: PolicyState::Approved,
+            environment: EnvironmentTag::LowerEnv,
+            tables: vec![TablePolicy {
+                mode: TableMode::DeIdentify,
+                table,
+                columns: vec![
+                    ColumnPolicy::new(
+                        "encounter_id",
+                        ColumnRule::SequentialInteger {
+                            start: 1000,
+                            step: 5,
+                            preserve_nulls: true,
+                        },
+                    ),
+                    ColumnPolicy::new(
+                        "fill_id",
+                        ColumnRule::SequentialInteger {
+                            start: 1,
+                            step: 1,
+                            preserve_nulls: false,
+                        },
+                    ),
+                ],
+                row_rules: vec![],
+                entity_binding: None,
+                extra_entity_keys: BTreeMap::new(),
+            }],
+        };
+        let cls = BTreeMap::from([
+            ("encounter_id".to_owned(), ClassificationLabel::PhiDirect),
+            ("fill_id".to_owned(), ClassificationLabel::Secret),
+        ]);
+        let compiled = PolicyCompiler::compile(&spec, &meta, &cls).unwrap();
+        let keys = test_keys().await;
+        let transform = DeidTransform::from_plan(compiled, &keys).await.unwrap();
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("encounter_id", DataType::Int64, true),
+            Field::new("fill_id", DataType::Int32, true),
+        ]));
+
+        let batch1 = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![Some(1), None, Some(3)])),
+                Arc::new(arrow_array::Int32Array::from(vec![
+                    Some(10),
+                    None,
+                    Some(30),
+                ])),
+            ],
+        )
+        .unwrap();
+        let batch2 = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![Some(4), Some(5)])),
+                Arc::new(arrow_array::Int32Array::from(vec![None, Some(50)])),
+            ],
+        )
+        .unwrap();
+
+        let out1 = transform.apply(batch1).unwrap();
+        let out2 = transform.apply(batch2).unwrap();
+
+        let enc1 = out1
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let enc2 = out2
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        assert_eq!(enc1.value(0), 1000);
+        assert!(enc1.is_null(1));
+        assert_eq!(enc1.value(2), 1005);
+        assert_eq!(enc2.value(0), 1010);
+        assert_eq!(enc2.value(1), 1015);
+
+        let fill1 = out1
+            .column(1)
+            .as_any()
+            .downcast_ref::<arrow_array::Int32Array>()
+            .unwrap();
+        let fill2 = out2
+            .column(1)
+            .as_any()
+            .downcast_ref::<arrow_array::Int32Array>()
+            .unwrap();
+        assert_eq!(
+            (0..fill1.len()).map(|i| fill1.value(i)).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        assert_eq!(
+            (0..fill2.len()).map(|i| fill2.value(i)).collect::<Vec<_>>(),
+            vec![4, 5]
+        );
+
+        // Overflow must fail closed with DeidError::IntegerOverflow.
+        let ov_table = TableId::new("dbo", "Overflow");
+        let ov_meta = TableMeta {
+            id: ov_table.clone(),
+            columns: vec![col_meta(0, "tiny", LogicalType::Int8, false)],
+            primary_key: vec![],
+            foreign_keys: vec![],
+            estimated_rows: None,
+            estimated_bytes: None,
+        };
+        let ov_spec = PolicySpec {
+            subsetting: None,
+            id: "pol-seq-ov".to_owned(),
+            version: 1,
+            state: PolicyState::Approved,
+            environment: EnvironmentTag::LowerEnv,
+            tables: vec![TablePolicy {
+                mode: TableMode::DeIdentify,
+                table: ov_table,
+                columns: vec![ColumnPolicy::new(
+                    "tiny",
+                    ColumnRule::SequentialInteger {
+                        start: 126,
+                        step: 2,
+                        preserve_nulls: true,
+                    },
+                )],
+                row_rules: vec![],
+                entity_binding: None,
+                extra_entity_keys: BTreeMap::new(),
+            }],
+        };
+        let ov_cls = BTreeMap::from([("tiny".to_owned(), ClassificationLabel::Public)]);
+        let ov_compiled = PolicyCompiler::compile(&ov_spec, &ov_meta, &ov_cls).unwrap();
+        let overflow_transform = DeidTransform::from_plan(ov_compiled, &keys).await.unwrap();
+        let overflow_schema =
+            Arc::new(Schema::new(vec![Field::new("tiny", DataType::Int8, false)]));
+        let overflow_batch = RecordBatch::try_new(
+            overflow_schema,
+            vec![Arc::new(arrow_array::Int8Array::from(vec![1i8, 2]))],
+        )
+        .unwrap();
+        let err = overflow_transform
+            .apply(overflow_batch)
+            .expect_err("Int8 overflow must fail closed");
+        assert!(
+            err.to_string().contains("overflow"),
+            "expected integer overflow error, got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn random_number_adapts_types_and_supports_keyed_consistency() {
+        let table = TableId::new("dbo", "Scores");
+        let meta = TableMeta {
+            id: table.clone(),
+            columns: vec![
+                col_meta(0, "patient_key", LogicalType::Utf8, true),
+                col_meta(1, "risk_score", LogicalType::Float64, true),
+                col_meta(
+                    2,
+                    "billing_amount",
+                    LogicalType::Decimal {
+                        precision: 10,
+                        scale: 2,
+                    },
+                    true,
+                ),
+            ],
+            primary_key: vec![],
+            foreign_keys: vec![],
+            estimated_rows: None,
+            estimated_bytes: None,
+        };
+        let spec = PolicySpec {
+            subsetting: None,
+            id: "pol-rand".to_owned(),
+            version: 1,
+            state: PolicyState::Approved,
+            environment: EnvironmentTag::LowerEnv,
+            tables: vec![TablePolicy {
+                mode: TableMode::DeIdentify,
+                table,
+                columns: vec![
+                    ColumnPolicy::new("patient_key", ColumnRule::Keep),
+                    ColumnPolicy::new(
+                        "risk_score",
+                        ColumnRule::RandomNumber {
+                            min: unbak_policy::FiniteF64::new(0.0).unwrap(),
+                            max: unbak_policy::FiniteF64::new(100.0).unwrap(),
+                            consistent: true,
+                            key_ref: Some("k-fake".to_owned()),
+                            consistent_with: Some("patient_key".to_owned()),
+                            preserve_nulls: true,
+                        },
+                    ),
+                    ColumnPolicy::new(
+                        "billing_amount",
+                        ColumnRule::RandomNumber {
+                            min: unbak_policy::FiniteF64::new(10.0).unwrap(),
+                            max: unbak_policy::FiniteF64::new(50.0).unwrap(),
+                            consistent: false,
+                            key_ref: None,
+                            consistent_with: None,
+                            preserve_nulls: false,
+                        },
+                    ),
+                ],
+                row_rules: vec![],
+                entity_binding: None,
+                extra_entity_keys: BTreeMap::new(),
+            }],
+        };
+        let cls = BTreeMap::from([
+            ("patient_key".to_owned(), ClassificationLabel::Public),
+            ("risk_score".to_owned(), ClassificationLabel::PhiDirect),
+            ("billing_amount".to_owned(), ClassificationLabel::Secret),
+        ]);
+        let compiled = PolicyCompiler::compile(&spec, &meta, &cls).unwrap();
+        let keys = test_keys().await;
+        let transform = DeidTransform::from_plan(compiled, &keys).await.unwrap();
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("patient_key", DataType::Utf8, true),
+            Field::new("risk_score", DataType::Float64, true),
+            Field::new("billing_amount", DataType::Decimal128(10, 2), true),
+        ]));
+        let dec = arrow_array::Decimal128Array::from(vec![Some(1000i128), None, Some(2500)])
+            .with_precision_and_scale(10, 2)
+            .unwrap();
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec![Some("P1"), Some("P2"), Some("P1")])),
+                Arc::new(arrow_array::Float64Array::from(vec![
+                    Some(87.42),
+                    None,
+                    Some(12.05),
+                ])),
+                Arc::new(dec),
+            ],
+        )
+        .unwrap();
+
+        let out = transform.apply(batch).unwrap();
+        let scores = out
+            .column(1)
+            .as_any()
+            .downcast_ref::<arrow_array::Float64Array>()
+            .unwrap();
+        assert!((0.0..100.0).contains(&scores.value(0)));
+        assert!(scores.is_null(1));
+        assert_eq!(
+            scores.value(0),
+            scores.value(2),
+            "consistent_with patient_key must produce identical random_number for matching entity"
+        );
+
+        let billing = out
+            .column(2)
+            .as_any()
+            .downcast_ref::<arrow_array::Decimal128Array>()
+            .unwrap();
+        assert_eq!(
+            billing.null_count(),
+            0,
+            "preserve_nulls=false must fill NULLs"
+        );
+        for i in 0..billing.len() {
+            let v = billing.value(i);
+            assert!(
+                (1000..5000).contains(&v),
+                "Decimal128 scaled value {v} must be in [1000, 5000)"
+            );
+        }
     }
 }

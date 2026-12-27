@@ -20,7 +20,8 @@ use unbak_deid::{
     SemiStructuredFormat, cast_array, categorical_array, character_scramble_array, civil_from_days,
     constant_array, custom_categorical_array, date_shift_array, days_from_civil,
     fake_array_with_link_group, generalize_array, mask_semi_structured_array, noise_array,
-    null_array, redact_array, regex_mask_array, tokenize_array,
+    null_array, random_number_array, redact_array, regex_mask_array, sequential_integer_array,
+    tokenize_array,
 };
 use unbak_keys::derive_hybrid_kek;
 use unbak_policy::{
@@ -288,6 +289,10 @@ fn derive_sub_rule_preview_keys<'a>(
                 ..
             }
             | ColumnRule::CustomCategorical {
+                key_ref: Some(key_ref),
+                ..
+            }
+            | ColumnRule::RandomNumber {
                 key_ref: Some(key_ref),
                 ..
             } => Some(key_ref.as_str()),
@@ -1556,7 +1561,8 @@ fn effective_key_name_for_parts(
         ColumnAction::CharacterScramble
         | ColumnAction::Noise
         | ColumnAction::Categorical
-        | ColumnAction::CustomCategorical => params.and_then(|p| p.consistent).unwrap_or(false),
+        | ColumnAction::CustomCategorical
+        | ColumnAction::RandomNumber => params.and_then(|p| p.consistent).unwrap_or(false),
         _ => false,
     };
     if keyed {
@@ -1805,6 +1811,24 @@ fn to_policy_scalar_rule(
                 values: params.and_then(|p| p.values.clone()).unwrap_or_default(),
                 consistent,
                 key_ref: consistent.then_some(key_ref),
+                consistent_with: if consistent { consistent_with } else { None },
+            }
+        }
+        ColumnAction::SequentialInteger => ColumnRule::SequentialInteger {
+            start: params.and_then(|p| p.start).unwrap_or(0),
+            step: params.and_then(|p| p.step).unwrap_or(1),
+            preserve_nulls: params.and_then(|p| p.preserve_nulls).unwrap_or(true),
+        },
+        ColumnAction::RandomNumber => {
+            let consistent = params.and_then(|p| p.consistent).unwrap_or(false);
+            let default_min = FiniteF64::new(0.0).unwrap_or_else(|| unreachable!());
+            let default_max = FiniteF64::new(100.0).unwrap_or_else(|| unreachable!());
+            ColumnRule::RandomNumber {
+                min: params.and_then(|p| p.min).unwrap_or(default_min),
+                max: params.and_then(|p| p.max).unwrap_or(default_max),
+                consistent,
+                key_ref: consistent.then_some(key_ref),
+                preserve_nulls: params.and_then(|p| p.preserve_nulls).unwrap_or(true),
                 consistent_with: if consistent { consistent_with } else { None },
             }
         }
@@ -2715,6 +2739,48 @@ fn apply_preview_transform_with_entity_keys(
                 Ok(out) => Ok(pair_inputs_and_outputs(inputs, out.as_ref())),
                 Err(err) => {
                     warnings.push(format!("preview custom_categorical failed: {err}"));
+                    Ok(pair_inputs_with_null_outputs(inputs))
+                }
+            }
+        }
+        ColumnRule::SequentialInteger {
+            start,
+            step,
+            preserve_nulls,
+        } => {
+            let arr = build_typed_array_best_effort(inputs, logical_type);
+            match sequential_integer_array(column, arr.as_ref(), *start, *step, *preserve_nulls) {
+                Ok(out) => Ok(pair_inputs_and_outputs(inputs, out.as_ref())),
+                Err(err) => {
+                    warnings.push(format!("preview sequential_integer failed: {err}"));
+                    Ok(pair_inputs_with_null_outputs(inputs))
+                }
+            }
+        }
+        ColumnRule::RandomNumber {
+            min,
+            max,
+            consistent: _,
+            key_ref,
+            preserve_nulls,
+            ..
+        } => {
+            let key =
+                derive_optional_preview_key(policy_id, table_ref, column, key_ref.as_deref())?;
+            let arr = build_typed_array_best_effort(inputs, logical_type);
+            match random_number_array(
+                column,
+                arr.as_ref(),
+                *min,
+                *max,
+                *preserve_nulls,
+                entity_type,
+                key.as_ref(),
+                None,
+            ) {
+                Ok(out) => Ok(pair_inputs_and_outputs(inputs, out.as_ref())),
+                Err(err) => {
+                    warnings.push(format!("preview random_number failed: {err}"));
                     Ok(pair_inputs_with_null_outputs(inputs))
                 }
             }
@@ -6277,5 +6343,183 @@ mod tests {
             assert_eq!(&pair.input, expected_input);
             assert_eq!(pair.output, None);
         }
+    }
+
+    #[test]
+    fn preview_sequential_integer_and_random_number_stateless() {
+        use crate::models::TableMode;
+
+        let policy_id = Uuid::new_v4();
+        let table_rule = PolicyTableRule {
+            schema_name: "public".to_owned(),
+            table_name: "encounters".to_owned(),
+            mode: TableMode::DeIdentify,
+            entity_type: None,
+            entity_key_column: None,
+            columns: vec![
+                PolicyColumnRule {
+                    column: "encounter_id".to_owned(),
+                    action: ColumnAction::SequentialInteger,
+                    classification: Some(ClassificationLabel::PhiDirect),
+                    key_name: None,
+                    entity_type: None,
+                    comment: None,
+                    transform_params: Some(TransformParams {
+                        start: Some(1000),
+                        step: Some(5),
+                        preserve_nulls: Some(true),
+                        ..Default::default()
+                    }),
+                    preset_id: None,
+                },
+                PolicyColumnRule {
+                    column: "risk_score".to_owned(),
+                    action: ColumnAction::RandomNumber,
+                    classification: Some(ClassificationLabel::PhiDirect),
+                    key_name: Some("prod-phi-hmac-v2".to_owned()),
+                    entity_type: None,
+                    comment: None,
+                    transform_params: Some(TransformParams {
+                        min: Some(FiniteF64::new(0.0).unwrap()),
+                        max: Some(FiniteF64::new(100.0).unwrap()),
+                        consistent: Some(true),
+                        preserve_nulls: Some(true),
+                        ..Default::default()
+                    }),
+                    preset_id: None,
+                },
+            ],
+            rows: vec![],
+        };
+
+        let mut catalog_columns = BTreeMap::new();
+        catalog_columns.insert(
+            "encounter_id".to_owned(),
+            CatalogColumnDto {
+                id: Uuid::new_v4(),
+                ordinal: 0,
+                name: "encounter_id".to_owned(),
+                native_type: "bigint".to_owned(),
+                logical_type: "int64".to_owned(),
+                nullable: true,
+                is_primary_key: true,
+                unsupported_reason: None,
+                classification_label: Some("phi.direct".to_owned()),
+                description: None,
+            },
+        );
+        catalog_columns.insert(
+            "risk_score".to_owned(),
+            CatalogColumnDto {
+                id: Uuid::new_v4(),
+                ordinal: 1,
+                name: "risk_score".to_owned(),
+                native_type: "float".to_owned(),
+                logical_type: "float64".to_owned(),
+                nullable: true,
+                is_primary_key: false,
+                unsupported_reason: None,
+                classification_label: Some("phi.direct".to_owned()),
+                description: None,
+            },
+        );
+
+        let mut column_samples = BTreeMap::new();
+        column_samples.insert(
+            "encounter_id".to_owned(),
+            ColumnCachedSamples {
+                source: PreviewSampleSource::Synthetic,
+                values: Sensitive::new(Zeroizing::new(vec![
+                    "10".to_owned(),
+                    "20".to_owned(),
+                    "30".to_owned(),
+                ])),
+            },
+        );
+        column_samples.insert(
+            "risk_score".to_owned(),
+            ColumnCachedSamples {
+                source: PreviewSampleSource::Synthetic,
+                values: Sensitive::new(Zeroizing::new(vec![
+                    "87.42".to_owned(),
+                    "12.05".to_owned(),
+                    "87.42".to_owned(),
+                ])),
+            },
+        );
+
+        let ctx = PolicyPreviewContext {
+            policy_id,
+            environment: PolicyEnvironment::LowerEnv,
+            snapshot_id: None,
+            audit_entry_id: None,
+            catalog_columns,
+            catalog_classifications: BTreeMap::new(),
+            column_samples,
+            table_rows: None,
+        };
+
+        let req = PolicyPreviewRequest {
+            table_rule,
+            column: None,
+            row_rule_index: None,
+            row_filter: None,
+            snapshot_id: None,
+            use_unmasked: false,
+            reason: None,
+        };
+
+        let resp = execute_policy_preview(&req, &ctx).expect("preview must succeed");
+        let seq_col = resp
+            .columns
+            .iter()
+            .find(|c| c.column == "encounter_id")
+            .expect("encounter_id preview");
+        assert!(
+            seq_col.warnings.is_empty(),
+            "unexpected warnings: {:?}",
+            seq_col.warnings
+        );
+        let seq_outputs: Vec<Option<&str>> = seq_col
+            .samples
+            .iter()
+            .map(|p| p.output.as_deref())
+            .collect();
+        assert_eq!(seq_outputs, vec![Some("1000"), Some("1005"), Some("1010")]);
+
+        let rand_col = resp
+            .columns
+            .iter()
+            .find(|c| c.column == "risk_score")
+            .expect("risk_score preview");
+        assert!(
+            rand_col.warnings.is_empty(),
+            "unexpected warnings: {:?}",
+            rand_col.warnings
+        );
+        let v0: f64 = rand_col.samples[0]
+            .output
+            .as_deref()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let v1: f64 = rand_col.samples[1]
+            .output
+            .as_deref()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let v2: f64 = rand_col.samples[2]
+            .output
+            .as_deref()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((0.0..100.0).contains(&v0));
+        assert!((0.0..100.0).contains(&v1));
+        assert_eq!(
+            v0, v2,
+            "consistent=true preview must repeat identical output for identical input"
+        );
     }
 }

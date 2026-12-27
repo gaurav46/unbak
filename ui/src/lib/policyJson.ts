@@ -48,6 +48,8 @@ export const POLICY_COLUMN_ACTIONS: readonly ColumnAction[] = [
   'constant',
   'categorical',
   'custom_categorical',
+  'sequential_integer',
+  'random_number',
 ];
 
 export const POLICY_ROW_OVERRIDE_ACTIONS: readonly ColumnAction[] = POLICY_COLUMN_ACTIONS.filter(
@@ -107,6 +109,8 @@ const ALLOWED_TRANSFORM_PARAM_KEYS: ReadonlySet<string> = new Set([
   'preserve_nulls',
   'values',
   'max_categories',
+  'start',
+  'step',
 ]);
 const ALLOWED_ROW_OVERRIDE_KEYS: ReadonlySet<string> = new Set([
   'action',
@@ -615,6 +619,24 @@ function validateTransformParams(
       };
     }
     params.preserve_nulls = raw.preserve_nulls;
+  }
+  if (raw.start !== undefined && raw.start !== null) {
+    if (typeof raw.start !== 'number' || !Number.isInteger(raw.start)) {
+      return {
+        ok: false,
+        error: `Invalid transform_params.start for ${context}: expected an integer.`,
+      };
+    }
+    params.start = raw.start;
+  }
+  if (raw.step !== undefined && raw.step !== null) {
+    if (typeof raw.step !== 'number' || !Number.isInteger(raw.step) || raw.step < 1) {
+      return {
+        ok: false,
+        error: `Invalid transform_params.step for ${context}: expected a positive integer >= 1.`,
+      };
+    }
+    params.step = raw.step;
   }
   return { ok: true, value: Object.keys(params).length > 0 ? params : null };
 }

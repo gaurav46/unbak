@@ -79,6 +79,10 @@ pub enum SemiStructuredLeafAction {
     Categorical,
     /// Single-pass `custom_categorical` weighted sampling.
     CustomCategorical,
+    /// Monotonically increasing sequential integer generator (`sequential_integer`).
+    SequentialInteger,
+    /// Data-free bounded uniform random number generator (`random_number`).
+    RandomNumber,
 }
 
 impl SemiStructuredLeafAction {
@@ -103,6 +107,8 @@ impl SemiStructuredLeafAction {
             Self::RegexMask => "regex_mask",
             Self::Categorical => "categorical",
             Self::CustomCategorical => "custom_categorical",
+            Self::SequentialInteger => "sequential_integer",
+            Self::RandomNumber => "random_number",
         }
     }
 
@@ -140,6 +146,8 @@ impl From<&ColumnRule> for SemiStructuredLeafAction {
             ColumnRule::RegexMask { .. } => Self::RegexMask,
             ColumnRule::Categorical { .. } => Self::Categorical,
             ColumnRule::CustomCategorical { .. } => Self::CustomCategorical,
+            ColumnRule::SequentialInteger { .. } => Self::SequentialInteger,
+            ColumnRule::RandomNumber { .. } => Self::RandomNumber,
         }
     }
 }

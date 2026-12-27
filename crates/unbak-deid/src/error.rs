@@ -41,6 +41,15 @@ pub enum DeidError {
         column: String,
     },
 
+    /// Integer arithmetic overflowed during numeric sequence generation.
+    #[error("integer overflow during `{operation}` on column `{column}`")]
+    IntegerOverflow {
+        /// Column name.
+        column: String,
+        /// Static operation name.
+        operation: &'static str,
+    },
+
     /// Entity key slice length did not match target Arrow array length.
     #[error("entity key count ({actual}) does not match column `{column}` row count ({expected})")]
     LengthMismatch {

@@ -4125,6 +4125,7 @@ pub(crate) fn validate_policy_definition_with_lookup(
                     | ColumnAction::Noise
                     | ColumnAction::Categorical
                     | ColumnAction::CustomCategorical
+                    | ColumnAction::RandomNumber
             ) && let Some(key) = col.key_name.as_deref()
                 && !key.trim().is_empty()
                 && !action_supports_key_name_with_params(col.action, col.transform_params.as_ref())
@@ -4200,6 +4201,11 @@ pub(crate) fn validate_policy_definition_with_lookup(
             } else if col.action == ColumnAction::CustomCategorical {
                 return Err(ServerError::Validation(format!(
                     "column `{table_key}.{}` action `custom_categorical` requires `transform_params.values` with at least one category value",
+                    col.column
+                )));
+            } else if col.action == ColumnAction::RandomNumber {
+                return Err(ServerError::Validation(format!(
+                    "column `{table_key}.{}` action `random_number` requires `transform_params.min` and `transform_params.max` with min < max",
                     col.column
                 )));
             }
@@ -4278,6 +4284,10 @@ pub(crate) fn validate_policy_definition_with_lookup(
                 } else if override_action == ColumnAction::CustomCategorical {
                     return Err(ServerError::Validation(format!(
                         "row rule override `{table_key}.{col_name}` action `custom_categorical` requires `transform_params.values` with at least one category value"
+                    )));
+                } else if override_action == ColumnAction::RandomNumber {
+                    return Err(ServerError::Validation(format!(
+                        "row rule override `{table_key}.{col_name}` action `random_number` requires `transform_params.min` and `transform_params.max` with min < max"
                     )));
                 }
             }
@@ -4439,6 +4449,8 @@ pub fn validate_transform_params(
         Constant,
         Categorical,
         CustomCategorical,
+        SequentialInteger,
+        RandomNumber,
     }
 
     let allowed_group = match action {
@@ -4456,6 +4468,8 @@ pub fn validate_transform_params(
         ColumnAction::Constant => Some(ParamGroup::Constant),
         ColumnAction::Categorical => Some(ParamGroup::Categorical),
         ColumnAction::CustomCategorical => Some(ParamGroup::CustomCategorical),
+        ColumnAction::SequentialInteger => Some(ParamGroup::SequentialInteger),
+        ColumnAction::RandomNumber => Some(ParamGroup::RandomNumber),
     };
 
     let fake_field = match (params.kind.is_some(), params.link_group.is_some()) {
@@ -4464,7 +4478,7 @@ pub fn validate_transform_params(
         (false, true) => Some("link_group"),
         (false, false) => None,
     };
-    let set_groups: [(ParamGroup, Option<&'static str>); 13] = [
+    let set_groups: [(ParamGroup, Option<&'static str>); 14] = [
         (
             ParamGroup::Redact,
             (params.mask_char.is_some() || params.keep_last.is_some())
@@ -4509,11 +4523,7 @@ pub fn validate_transform_params(
         ),
         (
             ParamGroup::Noise,
-            (params.noise_mode.is_some()
-                || params.scale.is_some()
-                || params.min.is_some()
-                || params.max.is_some())
-            .then_some("noise_mode/scale/min/max"),
+            (params.noise_mode.is_some() || params.scale.is_some()).then_some("noise_mode/scale"),
         ),
         (
             ParamGroup::Constant,
@@ -4527,6 +4537,10 @@ pub fn validate_transform_params(
             ParamGroup::CustomCategorical,
             params.values.is_some().then_some("values"),
         ),
+        (
+            ParamGroup::SequentialInteger,
+            (params.start.is_some() || params.step.is_some()).then_some("start/step"),
+        ),
     ];
 
     let wrong_field = match allowed_group {
@@ -4535,6 +4549,11 @@ pub fn validate_transform_params(
             .into_iter()
             .find_map(|(group, field)| if group != allowed { field } else { None })
             .or_else(|| {
+                ((params.min.is_some() || params.max.is_some())
+                    && !matches!(allowed, ParamGroup::Noise | ParamGroup::RandomNumber))
+                .then_some("min/max")
+            })
+            .or_else(|| {
                 (params.consistent.is_some()
                     && !matches!(
                         allowed,
@@ -4542,6 +4561,7 @@ pub fn validate_transform_params(
                             | ParamGroup::Noise
                             | ParamGroup::Categorical
                             | ParamGroup::CustomCategorical
+                            | ParamGroup::RandomNumber
                     ))
                 .then_some("consistent")
             })
@@ -4553,6 +4573,7 @@ pub fn validate_transform_params(
                             | ParamGroup::Noise
                             | ParamGroup::Categorical
                             | ParamGroup::CustomCategorical
+                            | ParamGroup::RandomNumber
                             | ParamGroup::DateShift
                             | ParamGroup::Fake
                     ))
@@ -4560,7 +4581,13 @@ pub fn validate_transform_params(
             })
             .or_else(|| {
                 (params.preserve_nulls.is_some()
-                    && !matches!(allowed, ParamGroup::Noise | ParamGroup::Constant))
+                    && !matches!(
+                        allowed,
+                        ParamGroup::Noise
+                            | ParamGroup::Constant
+                            | ParamGroup::SequentialInteger
+                            | ParamGroup::RandomNumber
+                    ))
                 .then_some("preserve_nulls")
             }),
     };
@@ -4570,6 +4597,30 @@ pub fn validate_transform_params(
             "{target_desc} sets `{field}`, which is not valid for action `{}`",
             action.as_str()
         )));
+    }
+
+    if action == ColumnAction::SequentialInteger
+        && let Some(step) = params.step
+        && step <= 0
+    {
+        return Err(ServerError::Validation(format!(
+            "{target_desc} `sequential_integer` requires a strictly positive `step` (>= 1), got {step}"
+        )));
+    }
+
+    if action == ColumnAction::RandomNumber {
+        let (Some(min), Some(max)) = (params.min, params.max) else {
+            return Err(ServerError::Validation(format!(
+                "{target_desc} `random_number` requires both `min` and `max` bounds"
+            )));
+        };
+        if min.get() >= max.get() {
+            return Err(ServerError::Validation(format!(
+                "{target_desc} `random_number` requires `min` ({}) to be strictly less than `max` ({})",
+                min.get(),
+                max.get()
+            )));
+        }
     }
 
     if action == ColumnAction::Noise {
@@ -4652,6 +4703,7 @@ pub fn validate_transform_params(
                 | ColumnAction::Noise
                 | ColumnAction::Categorical
                 | ColumnAction::CustomCategorical
+                | ColumnAction::RandomNumber
         ) && params.consistent != Some(true)
         {
             return Err(ServerError::Validation(format!(
@@ -4752,6 +4804,10 @@ pub fn validate_transform_params(
                 return Err(ServerError::Validation(format!(
                     "{sub_desc} `custom_categorical` requires `transform_params.values` with at least one category value"
                 )));
+            } else if sub.action == ColumnAction::RandomNumber {
+                return Err(ServerError::Validation(format!(
+                    "{sub_desc} `random_number` requires `transform_params.min` and `transform_params.max` with min < max"
+                )));
             }
         }
     }
@@ -4826,6 +4882,10 @@ pub fn validate_transform_params(
                     return Err(ServerError::Validation(format!(
                         "{sub_desc} `custom_categorical` requires `transform_params.values` with at least one category value"
                     )));
+                } else if group.action == ColumnAction::RandomNumber {
+                    return Err(ServerError::Validation(format!(
+                        "{sub_desc} `random_number` requires `transform_params.min` and `transform_params.max` with min < max"
+                    )));
                 }
             }
         }
@@ -4869,6 +4929,8 @@ const fn semi_structured_leaf_action(
         ColumnAction::Constant => SemiStructuredLeafAction::Constant,
         ColumnAction::Categorical => SemiStructuredLeafAction::Categorical,
         ColumnAction::CustomCategorical => SemiStructuredLeafAction::CustomCategorical,
+        ColumnAction::SequentialInteger => SemiStructuredLeafAction::SequentialInteger,
+        ColumnAction::RandomNumber => SemiStructuredLeafAction::RandomNumber,
     }
 }
 
@@ -6749,7 +6811,7 @@ pub fn is_builtin_transform_preset_name(name: &str) -> bool {
         .any(|reserved| trimmed.eq_ignore_ascii_case(reserved))
 }
 
-const KEY_NAME_SUPPORTED_ACTIONS_DESC: &str = "`tokenize`, `fake`, `date_shift`, and `character_scramble`, `noise`, `categorical`, or `custom_categorical` with `consistent: true`";
+const KEY_NAME_SUPPORTED_ACTIONS_DESC: &str = "`tokenize`, `fake`, `date_shift`, and `character_scramble`, `noise`, `categorical`, `custom_categorical`, or `random_number` with `consistent: true`";
 
 fn unsupported_key_name_error(target_desc: &str, action: ColumnAction) -> ServerError {
     ServerError::Validation(format!(
@@ -6761,7 +6823,7 @@ fn unsupported_key_name_error(target_desc: &str, action: ColumnAction) -> Server
 /// Returns `true` when `(action, params)` accepts a logical `key_name` reference.
 ///
 /// In addition to `tokenize`, `fake`, and `date_shift`, `character_scramble`, `noise`,
-/// `categorical`, and `custom_categorical` accept a `key_name` only when
+/// `categorical`, `custom_categorical`, and `random_number` accept a `key_name` only when
 /// `transform_params.consistent == Some(true)`.
 #[must_use]
 pub const fn action_supports_key_name_with_params(
@@ -6773,7 +6835,8 @@ pub const fn action_supports_key_name_with_params(
         ColumnAction::CharacterScramble
         | ColumnAction::Noise
         | ColumnAction::Categorical
-        | ColumnAction::CustomCategorical => match params {
+        | ColumnAction::CustomCategorical
+        | ColumnAction::RandomNumber => match params {
             Some(p) => matches!(p.consistent, Some(true)),
             None => false,
         },
@@ -6951,7 +7014,8 @@ pub fn action_supports_consistent_with(
         ColumnAction::CharacterScramble
         | ColumnAction::Noise
         | ColumnAction::Categorical
-        | ColumnAction::CustomCategorical => params.is_some_and(|p| p.consistent == Some(true)),
+        | ColumnAction::CustomCategorical
+        | ColumnAction::RandomNumber => params.is_some_and(|p| p.consistent == Some(true)),
         _ => false,
     }
 }
@@ -7084,6 +7148,10 @@ pub fn validate_custom_transform_preset(
     } else if action == ColumnAction::CustomCategorical {
         return Err(ServerError::Validation(
             "transform preset action `custom_categorical` requires `transform_params.values` with at least one category value".to_owned(),
+        ));
+    } else if action == ColumnAction::RandomNumber {
+        return Err(ServerError::Validation(
+            "transform preset action `random_number` requires `transform_params.min` and `transform_params.max` with min < max".to_owned(),
         ));
     }
     Ok(())
@@ -9964,6 +10032,8 @@ mod tests {
             values: None,
             max_categories: None,
             consistent_with: None,
+            start: None,
+            step: None,
         };
 
         // For JsonMask, peel off each preceding disallowed group in exact precedence order.

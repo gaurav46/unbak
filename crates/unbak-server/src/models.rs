@@ -2660,11 +2660,15 @@ pub enum ColumnAction {
     Categorical,
     /// Single-pass deterministic weighted sampling from a steward-configured list of synthetic values.
     CustomCategorical,
+    /// Monotonically increasing sequential integer generator (`start`, `step`, `preserve_nulls`).
+    SequentialInteger,
+    /// Data-free bounded uniform random number generator (`min`, `max`, optional keyed consistency).
+    RandomNumber,
 }
 
 impl ColumnAction {
     /// Exhaustive, canonical ordering of all [`ColumnAction`] variants.
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 19] = [
         Self::Keep,
         Self::Drop,
         Self::Null,
@@ -2682,6 +2686,8 @@ impl ColumnAction {
         Self::Constant,
         Self::Categorical,
         Self::CustomCategorical,
+        Self::SequentialInteger,
+        Self::RandomNumber,
     ];
 
     /// Canonical snake_case wire representation.
@@ -2704,6 +2710,8 @@ impl ColumnAction {
             Self::Constant => "constant",
             Self::Categorical => "categorical",
             Self::CustomCategorical => "custom_categorical",
+            Self::SequentialInteger => "sequential_integer",
+            Self::RandomNumber => "random_number",
         }
     }
 }
@@ -2932,6 +2940,12 @@ pub struct TransformParams {
     /// Optional upper bound on distinct categories tracked during Pass 1 for `categorical` (default: `10_000`, max: `100_000`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_categories: Option<usize>,
+    /// Starting integer offset for `sequential_integer` (default: `0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<i64>,
+    /// Strictly positive increment for `sequential_integer` (default: `1`, must be `>= 1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<i64>,
 }
 
 impl TransformParams {
@@ -2963,6 +2977,8 @@ impl TransformParams {
             && self.preserve_nulls.is_none()
             && self.values.is_none()
             && self.max_categories.is_none()
+            && self.start.is_none()
+            && self.step.is_none()
     }
 }
 
@@ -7914,6 +7930,8 @@ mod tests {
                 ColumnAction::Constant => 14,
                 ColumnAction::Categorical => 15,
                 ColumnAction::CustomCategorical => 16,
+                ColumnAction::SequentialInteger => 17,
+                ColumnAction::RandomNumber => 18,
             }
         }
 

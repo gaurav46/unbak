@@ -29,6 +29,7 @@ import {
   inspectRegexPattern,
   isLowerEnvLeafActionBlocked,
   isRegexGroupActionBlockedInLowerEnv,
+  LEAF_COLUMN_ACTIONS,
   sanitizeTransformParamsForAction,
   seedTransformParamsForAction,
   stripConsistentWithFromParams,
@@ -1380,5 +1381,118 @@ describe('policyJson and policyDiff with transform_params', () => {
     expect(inspectRegexPattern('([0-9]+)[abc\\')).toMatchObject({ valid: false });
     expect(compileRustRegexForJs('abc\\')).toBeNull();
     expect(compileRustRegexForJs('[abc\\')).toBeNull();
+  });
+
+  it('supports sequential_integer and random_number labels, seeding, sanitization, summary, and validation', () => {
+    expect(LEAF_COLUMN_ACTIONS).toContain('sequential_integer');
+    expect(LEAF_COLUMN_ACTIONS).toContain('random_number');
+    expect(formatColumnActionLabel('sequential_integer')).toBe('Sequential integer');
+    expect(formatColumnActionLabel('random_number')).toBe('Random number');
+
+    expect(actionSupportsKeyName('sequential_integer')).toBe(false);
+    expect(actionSupportsKeyName('random_number')).toBe(false);
+    expect(actionSupportsKeyName('random_number', { consistent: true })).toBe(true);
+
+    expect(seedTransformParamsForAction('sequential_integer', null)).toEqual({
+      start: 0,
+      step: 1,
+      preserve_nulls: true,
+    });
+    expect(seedTransformParamsForAction('random_number', null)).toEqual({
+      min: 0,
+      max: 100,
+      preserve_nulls: true,
+    });
+
+    expect(
+      sanitizeTransformParamsForAction('sequential_integer', {
+        start: 1000,
+        step: 5,
+        preserve_nulls: false,
+        min: 0,
+      }),
+    ).toEqual({
+      start: 1000,
+      step: 5,
+      preserve_nulls: false,
+    });
+
+    expect(
+      sanitizeTransformParamsForAction('random_number', {
+        min: 0,
+        max: 100,
+        consistent: true,
+        consistent_with: '  patient_mrn  ',
+        preserve_nulls: true,
+        start: 10,
+      }),
+    ).toEqual({
+      min: 0,
+      max: 100,
+      consistent: true,
+      consistent_with: 'patient_mrn',
+      preserve_nulls: true,
+    });
+
+    expect(
+      summarizeColumnParams({
+        column: 'encounter_id',
+        action: 'sequential_integer',
+        transform_params: { start: 1000, step: 1, preserve_nulls: true },
+      }),
+    ).toBe('start: 1000, step: 1');
+
+    expect(
+      summarizeColumnParams({
+        column: 'risk_score',
+        action: 'random_number',
+        key_name: 'prod-phi-hmac-v2',
+        transform_params: {
+          min: 0,
+          max: 100,
+          consistent: true,
+          consistent_with: 'patient_mrn',
+          preserve_nulls: true,
+        },
+      }),
+    ).toBe('0..100, keyed · prod-phi-hmac-v2 · keyed by patient_mrn');
+
+    expect(
+      validateTransformParams(
+        'sequential_integer',
+        'lower-env',
+        'phi.direct',
+        { start: 0, step: 0 },
+        'encounter_id',
+      ),
+    ).toMatch(/step must be an integer >= 1/i);
+    expect(
+      validateTransformParams(
+        'sequential_integer',
+        'lower-env',
+        'phi.direct',
+        { start: 1000, step: 1, preserve_nulls: true },
+        'encounter_id',
+      ),
+    ).toBeNull();
+
+    expect(
+      validateTransformParams(
+        'random_number',
+        'lower-env',
+        'phi.direct',
+        { min: 100, max: 100 },
+        'risk_score',
+      ),
+    ).toMatch(/strictly less than max/i);
+    expect(
+      validateTransformParams(
+        'random_number',
+        'lower-env',
+        'secret',
+        { min: 0, max: 100, consistent: true, preserve_nulls: true },
+        'risk_score',
+      ),
+    ).toBeNull();
   });
 });
