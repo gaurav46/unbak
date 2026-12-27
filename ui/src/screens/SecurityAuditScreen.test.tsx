@@ -3375,4 +3375,69 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
       );
     });
   });
+
+  it('announces an empty page with total count when paginating past available entries', async () => {
+    const user = userEvent.setup();
+
+    server.use(
+      http.get(`${API_BASE}/audit`, ({ request }) => {
+        const url = new URL(request.url);
+        const limit = Number.parseInt(url.searchParams.get('limit') ?? '100', 10);
+        const offset = Number.parseInt(url.searchParams.get('offset') ?? '0', 10);
+
+        if (offset >= 100) {
+          return HttpResponse.json({
+            chain_valid: true,
+            pqc_verified: true,
+            entries: [],
+            total: 100,
+            limit,
+            offset,
+            has_more: false,
+          });
+        }
+
+        return HttpResponse.json({
+          chain_valid: true,
+          pqc_verified: true,
+          entries: [
+            {
+              id: 'audit-page-1-entry',
+              seq: 150,
+              actor_id: '11111111-1111-4111-8111-111111111111',
+              actor_role: 'admin',
+              action: 'audit.page_1.entry',
+              resource_kind: 'run',
+              resource_id: 'run-42',
+              metadata: {},
+              prev_hash: '0'.repeat(64),
+              entry_hash: 'a'.repeat(64),
+              pqc_key_id: null,
+              pqc_algorithm: null,
+              pqc_signature_b64: null,
+              occurred_at: '2026-12-07T09:00:00Z',
+            },
+          ],
+          total: 150,
+          limit,
+          offset: 0,
+          has_more: true,
+        });
+      }),
+    );
+
+    renderAppAs('morgan.approver', 'security');
+    expect(await screen.findByText('audit.page_1.entry')).toBeInTheDocument();
+
+    const liveAnnouncer = screen.getByTestId('live-announcer');
+    const paginationNav = screen.getByRole('navigation', { name: /audit log pagination/i });
+    await user.click(within(paginationNav).getByRole('button', { name: /^older$/i }));
+
+    expect(await screen.findByText(/no audit entries recorded yet/i)).toBeInTheDocument();
+    await waitFor(() => {
+      expect(liveAnnouncer).toHaveTextContent(
+        'No audit entries on page 2 (100 total), sorted newest first.',
+      );
+    });
+  });
 });

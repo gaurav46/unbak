@@ -293,6 +293,7 @@ function focusFirstEnabledElement(
 function formatAuditStatusAnnouncement(params: {
   readonly entryCount: number;
   readonly totalEntries: number;
+  readonly effectiveOffset: number;
   readonly hasActiveFilters: boolean;
   readonly isPartialPage: boolean;
   readonly rangeStart: number;
@@ -302,12 +303,15 @@ function formatAuditStatusAnnouncement(params: {
   readonly sortOrder: AuditSortOrder;
 }): string {
   const sortLabel = params.sortOrder === 'desc' ? 'newest first' : 'oldest first';
+  const filterPrefix = params.hasActiveFilters ? 'matching ' : '';
   if (params.entryCount === 0) {
+    if (params.effectiveOffset > 0 && params.totalEntries > 0) {
+      return `No ${filterPrefix}audit entries on page ${params.currentPage} (${params.totalEntries} total), sorted ${sortLabel}.`;
+    }
     return params.hasActiveFilters
       ? `No matching audit entries, sorted ${sortLabel}.`
       : `No audit entries, sorted ${sortLabel}.`;
   }
-  const filterPrefix = params.hasActiveFilters ? 'matching ' : '';
   const entryNoun = params.totalEntries === 1 ? 'entry' : 'entries';
   if (params.isPartialPage) {
     return `Showing ${params.rangeStart}–${params.rangeEnd} of ${params.totalEntries} ${filterPrefix}audit ${entryNoun}, page ${params.currentPage} of ${params.totalPages}, sorted ${sortLabel}.`;
@@ -813,6 +817,7 @@ export function SecurityAuditScreen({ onSelectScreen }: SecurityAuditScreenProps
       formatAuditStatusAnnouncement({
         entryCount: entries.length,
         totalEntries,
+        effectiveOffset,
         hasActiveFilters,
         isPartialPage,
         rangeStart,
@@ -834,6 +839,7 @@ export function SecurityAuditScreen({ onSelectScreen }: SecurityAuditScreenProps
     auditQuery.data,
     queryFilters,
     auditOffset,
+    effectiveOffset,
     sortOrder,
     entries.length,
     totalEntries,
