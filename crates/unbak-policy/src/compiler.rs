@@ -426,6 +426,27 @@ impl PolicyCompiler {
                     ),
                 });
             }
+            let wm_classification =
+                *classifications
+                    .get(wm_col)
+                    .ok_or_else(|| PolicyError::UnclassifiedColumn {
+                        table: table_name.clone(),
+                        column: wm_col.to_owned(),
+                    })?;
+            if matches!(
+                wm_classification,
+                ClassificationLabel::PhiDirect
+                    | ClassificationLabel::Pii
+                    | ClassificationLabel::Secret
+                    | ClassificationLabel::FreeTextPossiblePhi
+            ) {
+                return Err(PolicyError::InvalidIncrementalConfig {
+                    table: table_name.clone(),
+                    reason: format!(
+                        "watermark column `{wm_col}` has sensitive classification `{wm_classification}`; direct PHI/PII, secret, and free-text columns cannot be persisted as plaintext control-plane watermarks (ADR 0006/0008)"
+                    ),
+                });
+            }
             if cfg.write_strategy == IncrementalWriteStrategy::Upsert
                 && catalog_table.primary_key.is_empty()
             {
@@ -3404,6 +3425,44 @@ mod semi_structured_tests {
         assert!(matches!(
             PolicyCompiler::compile(&dropped_pk, &meta, &classifications),
             Err(PolicyError::InvalidIncrementalConfig { .. })
+        ));
+
+        // 7. Sensitive classifications (PhiDirect, Pii, Secret, FreeTextPossiblePhi) and
+        // unclassified watermark columns are rejected even in ProdAnalytics (ADR 0006/0008).
+        let mut prod_valid = valid.clone();
+        prod_valid.environment = EnvironmentTag::ProdAnalytics;
+        for sensitive in [
+            ClassificationLabel::PhiDirect,
+            ClassificationLabel::Pii,
+            ClassificationLabel::Secret,
+            ClassificationLabel::FreeTextPossiblePhi,
+        ] {
+            let mut sensitive_cls = classifications.clone();
+            sensitive_cls.insert("updated_at".to_owned(), sensitive);
+            assert!(
+                matches!(
+                    PolicyCompiler::compile(&prod_valid, &meta, &sensitive_cls),
+                    Err(PolicyError::InvalidIncrementalConfig { .. })
+                ),
+                "expected sensitive watermark classification `{sensitive}` to be rejected"
+            );
+        }
+
+        // Unclassified helper watermark column (not in output_columns) is also rejected.
+        let mut missing_wm_cls = classifications.clone();
+        missing_wm_cls.remove("updated_at");
+        let helper_only_wm = build(
+            TableMode::Incremental,
+            Some(IncrementalTableConfig {
+                watermark_column: "updated_at".to_owned(),
+                write_strategy: IncrementalWriteStrategy::Upsert,
+                lookback_seconds: 0,
+            }),
+            vec![ColumnPolicy::new("claim_id", ColumnRule::Keep)],
+        );
+        assert!(matches!(
+            PolicyCompiler::compile(&helper_only_wm, &meta, &missing_wm_cls),
+            Err(PolicyError::UnclassifiedColumn { ref column, .. }) if column == "updated_at"
         ));
     }
 }

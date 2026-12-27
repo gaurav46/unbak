@@ -154,13 +154,18 @@ fn parse_timestamp(trimmed: &str) -> Result<Timestamp> {
     if let Ok(ts) = trimmed.parse::<Timestamp>() {
         return Ok(ts);
     }
-    // Accept space-separated UTC timestamps without trailing `Z` (e.g. "2026-12-26 18:40:00").
-    let normalized = if trimmed.contains(' ') && !trimmed.ends_with('Z') && !trimmed.contains('+') {
-        format!("{}Z", trimmed.replace(' ', "T"))
-    } else if !trimmed.ends_with('Z') && !trimmed.contains('+') {
-        format!("{trimmed}Z")
+    // Accept space-separated timestamps (e.g. "2026-12-26 18:40:00", "2026-12-26 18:40:00-05:00",
+    // "2026-12-26 18:40:00+05:30") and naive UTC timestamps without a trailing `Z`.
+    let candidate = trimmed.replacen(' ', "T", 1);
+    let has_tz = candidate
+        .split_once(['T', 't'])
+        .is_some_and(|(_, time_part)| {
+            time_part.ends_with(['Z', 'z']) || time_part.contains(['+', '-'])
+        });
+    let normalized = if has_tz {
+        candidate
     } else {
-        trimmed.to_owned()
+        format!("{candidate}Z")
     };
     normalized.parse::<Timestamp>().map_err(|_| {
         WorkerError::InvalidConfig("stored timestamp watermark is malformed".to_owned())
@@ -623,5 +628,42 @@ impl WatermarkStore for InMemoryWatermarkStore {
             .map_err(|_| WorkerError::TaskJoin("watermark store lock poisoned".to_owned()))?;
         guard.remove(&(pipeline_id, table.clone()));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_timestamp_handles_space_separated_negative_and_positive_offsets() {
+        let neg = WatermarkValue::parse(
+            "2026-12-26 18:40:00-05:00",
+            &LogicalType::TimestampMicrosecond,
+        )
+        .expect("space-separated negative offset must parse");
+        assert_eq!(neg.to_canonical_string(), "2026-12-26T23:40:00Z");
+
+        let pos = WatermarkValue::parse(
+            "2026-12-26 18:40:00+05:30",
+            &LogicalType::TimestampMicrosecond,
+        )
+        .expect("space-separated positive offset must parse");
+        assert_eq!(pos.to_canonical_string(), "2026-12-26T13:10:00Z");
+
+        let naive_space =
+            WatermarkValue::parse("2026-12-26 18:40:00", &LogicalType::TimestampMicrosecond)
+                .expect("space-separated naive UTC must parse");
+        assert_eq!(naive_space.to_canonical_string(), "2026-12-26T18:40:00Z");
+
+        let naive_t =
+            WatermarkValue::parse("2026-12-26T18:40:00", &LogicalType::TimestampMicrosecond)
+                .expect("T-separated naive UTC must parse");
+        assert_eq!(naive_t.to_canonical_string(), "2026-12-26T18:40:00Z");
+
+        let lower_z =
+            WatermarkValue::parse("2026-12-26 18:40:00z", &LogicalType::TimestampMicrosecond)
+                .expect("space-separated lowercase z must parse");
+        assert_eq!(lower_z.to_canonical_string(), "2026-12-26T18:40:00Z");
     }
 }

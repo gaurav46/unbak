@@ -323,7 +323,7 @@ async fn incremental_watermark_full_lifecycle_pushdown_failure_safety_and_reset(
 
     let mut cls = BTreeMap::new();
     cls.insert("claim_id".to_owned(), ClassificationLabel::Public);
-    cls.insert("updated_at".to_owned(), ClassificationLabel::Pii);
+    cls.insert("updated_at".to_owned(), ClassificationLabel::PhiQuasi);
     let mut cls_by_table = BTreeMap::new();
     cls_by_table.insert(table_id.clone(), cls);
 

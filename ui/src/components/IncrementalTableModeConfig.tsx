@@ -309,7 +309,7 @@ export function IncrementalTableModeConfig({
               value={config.lookback_seconds ?? ''}
               placeholder="0"
               onChange={(e) => handleLookbackChange(e.target.value)}
-              className="w-full px-2.5 py-1.5 border-0 bg-transparent text-slate-900 font-mono text-xs focus:outline-none focus:ring-0 disabled:bg-slate-50 disabled:text-slate-500"
+              className="w-full px-2.5 py-1.5 border-0 bg-transparent text-slate-900 font-mono text-xs focus:outline-hidden focus:ring-0 disabled:bg-slate-50 disabled:text-slate-500"
             />
             <span className="px-2.5 py-1.5 bg-slate-50 border-l border-slate-200 font-mono text-[11px] text-slate-600">
               sec

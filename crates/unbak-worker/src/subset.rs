@@ -3453,6 +3453,12 @@ async fn commit_wave_tables(
                 let commit_info = sink.commit(&task_ctx, stage, writes).await?;
                 remove_uncommitted_stage(&uncommitted_stages, &table)?;
 
+                // Advance the control-plane watermark strictly after `sink.commit` succeeds
+                // (ADR 0010). If `upsert_watermark` fails after `sink.commit` already succeeded,
+                // the next run replays from the prior watermark (at-least-once): ClickHouse
+                // `ReplacingMergeTree(_version)` deduplicates overlapping keys on merge, while
+                // Iceberg appends a new Parquet snapshot that may contain duplicate rows until
+                // downstream deduplication/compaction.
                 let committed_watermark = if let Some(inc_ctx) = incremental {
                     if let Some(max_val) = inc_ctx.tracker.max_observed() {
                         let canonical = max_val.to_canonical_string();
