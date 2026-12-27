@@ -1417,3 +1417,190 @@ async fn execute_partition_attributes_source_policy_and_sink_failure_origins() {
     assert_eq!(err.error_category(), "rate_limit");
     assert!(err.is_retryable());
 }
+
+#[tokio::test]
+async fn execute_partition_enforces_ctx_budget_on_deid_template_transform() {
+    use std::collections::BTreeMap;
+
+    use arrow_array::StringArray;
+    use unbak_core::{ColumnMeta, KeyProvider, SecretBytes, TableMeta};
+    use unbak_deid::DeidTransform;
+    use unbak_policy::{
+        ClassificationLabel, ColumnPolicy, ColumnRule, EnvironmentTag, NullReferenceBehavior,
+        PolicyCompiler, PolicySpec, PolicyState, TableMode, TablePolicy,
+    };
+    use unbak_types::NativeType;
+
+    struct NoopKeyProvider;
+
+    #[async_trait]
+    impl KeyProvider for NoopKeyProvider {
+        async fn get_key(&self, key_id: &str) -> unbak_core::Result<SecretBytes> {
+            Err(Error::KeyNotFound {
+                key_id: key_id.to_owned(),
+            })
+        }
+    }
+
+    let table_id = TableId::new("dbo", "template_budget");
+    let table_meta = TableMeta {
+        id: table_id.clone(),
+        columns: vec![
+            ColumnMeta {
+                name: "seed".to_owned(),
+                ordinal: 0,
+                native_type: NativeType::new("nvarchar"),
+                logical_type: LogicalType::Utf8,
+                nullable: false,
+                is_primary_key: false,
+            },
+            ColumnMeta {
+                name: "expanded".to_owned(),
+                ordinal: 1,
+                native_type: NativeType::new("nvarchar"),
+                logical_type: LogicalType::Utf8,
+                nullable: false,
+                is_primary_key: false,
+            },
+        ],
+        primary_key: vec![],
+        foreign_keys: vec![],
+        estimated_rows: None,
+        estimated_bytes: None,
+    };
+
+    // Each row expands from 1 byte ("a") to 8_192 bytes via chained `replace` (well under the
+    // 65_536-byte per-row cap), so 16 rows allocate ~128 KiB of template output string data.
+    let expanded_rule = ColumnRule::Template {
+        template: "{{ seed | replace: 'a', 'aaaaaaaaaaaaaaaa' | replace: 'a', 'aaaaaaaaaaaaaaaa' | replace: 'a', 'aaaaaaaaaaaaaaaa' | replace: 'a', 'aa' }}".to_owned(),
+        preserve_nulls: false,
+        on_null_reference: NullReferenceBehavior::Empty,
+    };
+    let spec = PolicySpec {
+        subsetting: None,
+        virtual_foreign_keys: Vec::new(),
+        id: "template-budget-test".to_owned(),
+        version: 1,
+        environment: EnvironmentTag::LowerEnv,
+        state: PolicyState::Approved,
+        tables: vec![TablePolicy {
+            mode: TableMode::DeIdentify,
+            table: table_id.clone(),
+            columns: vec![
+                ColumnPolicy::new("seed", ColumnRule::Keep),
+                ColumnPolicy::new("expanded", expanded_rule),
+            ],
+            row_rules: Vec::new(),
+            entity_binding: None,
+            extra_entity_keys: BTreeMap::new(),
+        }],
+    };
+    let classifications = BTreeMap::from([
+        ("seed".to_owned(), ClassificationLabel::Public),
+        ("expanded".to_owned(), ClassificationLabel::Public),
+    ]);
+    let compiled =
+        PolicyCompiler::compile(&spec, &table_meta, &classifications).expect("compile plan");
+    let keys = NoopKeyProvider;
+    // Deliberately omit `.with_byte_budget(...)` to prove WorkerRunner enforces `ctx.budget()`.
+    let deid: Arc<dyn Transform> = Arc::new(
+        DeidTransform::from_plan(compiled, &keys)
+            .await
+            .expect("build DeidTransform"),
+    );
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("seed", DataType::Utf8, false),
+        Field::new("expanded", DataType::Utf8, false),
+    ]));
+    let rows = 16usize;
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(StringArray::from(vec!["a"; rows])),
+            Arc::new(StringArray::from(vec!["x"; rows])),
+        ],
+    )
+    .expect("batch");
+    let raw_bytes = batch.get_array_memory_size();
+
+    let proj = Projection::for_table(&table_id, vec!["seed".to_owned(), "expanded".to_owned()])
+        .expect("proj");
+    let part = Partition::new(
+        "test-src",
+        Selection::new(table_id.clone(), proj),
+        PartitionSpec::Range {
+            ordinal: 0,
+            start_offset: 0,
+            end_offset: rows as u64,
+        },
+        None,
+    );
+    let stage = StageHandle {
+        stage_id: "stage-template-budget".to_owned(),
+        target_table: table_id,
+        mode: WriteMode::Raw,
+    };
+    let runner = WorkerRunner::new(WorkerConfig::new("worker-template-budget")).expect("runner");
+
+    // 1. Tight budget: fits the raw input batch, but cannot fit the ~128 KiB template output.
+    let tight_budget = Arc::new(ByteBudget::new(raw_bytes + 4_096).expect("tight budget"));
+    let tight_ctx = Ctx::new(
+        RunId::new("run-template-tight"),
+        Arc::clone(&tight_budget),
+        CancellationToken::new(),
+    );
+    let src_tight = ConfigurableSource::new(SourceBehavior::Batches(vec![Ok(batch.clone())]));
+    let sink_tight = ConfigurableSink::new(false);
+    let err = runner
+        .execute_partition(
+            &tight_ctx,
+            &src_tight,
+            std::slice::from_ref(&deid),
+            &sink_tight,
+            &stage,
+            &part,
+        )
+        .await
+        .expect_err("tight budget must reject oversized template output");
+    assert_eq!(err.failure_origin(), FailureOrigin::Policy);
+    assert!(
+        matches!(
+            err,
+            WorkerError::Stage {
+                source: Error::BudgetExceeded { .. },
+                ..
+            }
+        ),
+        "expected BudgetExceeded stage error, got {err:?}"
+    );
+    assert_eq!(
+        tight_budget.stats().in_use,
+        0,
+        "all ByteBudget permits must be released on failure"
+    );
+
+    // 2. Generous budget: succeeds and releases all permits cleanly.
+    let wide_budget = Arc::new(ByteBudget::new(1024 * 1024).expect("wide budget"));
+    let wide_ctx = Ctx::new(
+        RunId::new("run-template-wide"),
+        Arc::clone(&wide_budget),
+        CancellationToken::new(),
+    );
+    let src_wide = ConfigurableSource::new(SourceBehavior::Batches(vec![Ok(batch)]));
+    let sink_wide = ConfigurableSink::new(false);
+    let report = runner
+        .execute_partition(
+            &wide_ctx,
+            &src_wide,
+            std::slice::from_ref(&deid),
+            &sink_wide,
+            &stage,
+            &part,
+        )
+        .await
+        .expect("wide budget must succeed");
+    assert_eq!(report.stats.rows_out, rows as u64);
+    assert!(wide_budget.stats().peak_in_use > raw_bytes);
+    assert_eq!(wide_budget.stats().in_use, 0);
+}

@@ -148,6 +148,7 @@ where
 struct BatchDeidContext<'a> {
     batch: &'a RecordBatch,
     out_slots: Vec<Option<ArrayRef>>,
+    byte_budget: Option<&'a ByteBudget>,
     entity_keys: BTreeMap<&'a str, EntityKeyColumn<'a>>,
     evaluated_outputs: BTreeMap<&'a str, ArrayRef>,
     date_offsets: BTreeMap<DateOffsetCacheKey<'a>, Zeroizing<Vec<i32>>>,
@@ -160,10 +161,20 @@ struct BatchDeidContext<'a> {
 }
 
 impl<'a> BatchDeidContext<'a> {
+    #[cfg(test)]
     fn new(batch: &'a RecordBatch, output_col_count: usize) -> Self {
+        Self::with_budget(batch, output_col_count, None)
+    }
+
+    fn with_budget(
+        batch: &'a RecordBatch,
+        output_col_count: usize,
+        byte_budget: Option<&'a ByteBudget>,
+    ) -> Self {
         Self {
             batch,
             out_slots: vec![None; output_col_count],
+            byte_budget,
             entity_keys: BTreeMap::new(),
             evaluated_outputs: BTreeMap::new(),
             date_offsets: BTreeMap::new(),
@@ -433,8 +444,17 @@ impl DeidTransform {
     }
 
     fn apply_inner(&self, batch: &RecordBatch) -> Result<RecordBatch> {
+        self.apply_inner_with_budget(batch, None)
+    }
+
+    fn apply_inner_with_budget(
+        &self,
+        batch: &RecordBatch,
+        budget: Option<&ByteBudget>,
+    ) -> Result<RecordBatch> {
         self.apply_inner_impl(
             batch,
+            budget,
             #[cfg(test)]
             None,
         )
@@ -443,13 +463,14 @@ impl DeidTransform {
     #[cfg(test)]
     fn apply_inner_with_stats(&self, batch: &RecordBatch) -> Result<(RecordBatch, BatchDeidStats)> {
         let mut stats = BatchDeidStats::default();
-        let out = self.apply_inner_impl(batch, Some(&mut stats))?;
+        let out = self.apply_inner_impl(batch, None, Some(&mut stats))?;
         Ok((out, stats))
     }
 
     fn apply_inner_impl(
         &self,
         batch: &RecordBatch,
+        caller_budget: Option<&ByteBudget>,
         #[cfg(test)] stats_out: Option<&mut BatchDeidStats>,
     ) -> Result<RecordBatch> {
         #[cfg(test)]
@@ -490,7 +511,12 @@ impl DeidTransform {
 
         // 2. Per-batch context holding lazily borrowed entity-key columns, date-shift caches,
         //    and pre-allocated output slots for topological template evaluation.
-        let mut ctx = BatchDeidContext::new(&filtered, self.plan.output_columns.len());
+        let effective_budget = self.byte_budget.as_deref().or(caller_budget);
+        let mut ctx = BatchDeidContext::with_budget(
+            &filtered,
+            self.plan.output_columns.len(),
+            effective_budget,
+        );
         #[cfg(test)]
         {
             ctx.stats = exclusion_stats;
@@ -1524,7 +1550,7 @@ impl DeidTransform {
                     *preserve_nulls,
                     *on_null_reference,
                     row_indices,
-                    self.byte_budget.as_deref(),
+                    ctx.byte_budget,
                 )
             }
         }
@@ -2160,6 +2186,15 @@ impl Transform for DeidTransform {
 
     fn apply(&self, batch: RecordBatch) -> unbak_core::Result<RecordBatch> {
         self.apply_inner(&batch).map_err(unbak_core::Error::from)
+    }
+
+    fn apply_with_budget(
+        &self,
+        batch: RecordBatch,
+        budget: Option<&ByteBudget>,
+    ) -> unbak_core::Result<RecordBatch> {
+        self.apply_inner_with_budget(&batch, budget)
+            .map_err(unbak_core::Error::from)
     }
 }
 

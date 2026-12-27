@@ -221,7 +221,7 @@ fn run_blocking_transform_worker(
                 let _ = tx.try_send(Err(Error::Cancelled));
                 return Err(WorkerError::Core(Error::Cancelled));
             }
-            current = match transform.apply(current) {
+            current = match transform.apply_with_budget(current, Some(budget)) {
                 Ok(transformed) => transformed,
                 Err(err) => {
                     drop(raw_permit);

@@ -10,6 +10,7 @@ use async_trait::async_trait;
 use futures::Stream;
 use unbak_types::TypeMapper;
 
+use crate::budget::ByteBudget;
 use crate::catalog::{Catalog, SourceCaps};
 use crate::ctx::Ctx;
 use crate::error::Result;
@@ -136,4 +137,19 @@ pub trait Transform: Send + Sync {
 
     /// Transform a single Arrow [`RecordBatch`].
     fn apply(&self, batch: RecordBatch) -> Result<RecordBatch>;
+
+    /// Transform a single Arrow [`RecordBatch`], optionally accounting internal output buffer
+    /// allocations against `budget`.
+    ///
+    /// Implementations that allocate variable-size output buffers (such as template generators)
+    /// override this method so live worker pipelines enforce [`Ctx::budget()`] automatically.
+    /// The default implementation delegates to [`Transform::apply`].
+    fn apply_with_budget(
+        &self,
+        batch: RecordBatch,
+        budget: Option<&ByteBudget>,
+    ) -> Result<RecordBatch> {
+        let _ = budget;
+        self.apply(batch)
+    }
 }
