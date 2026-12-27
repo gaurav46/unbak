@@ -13357,6 +13357,49 @@ impl MetadataStore for InMemoryStore {
                     guard.set_run_status(run_id, RunStatus::Failed);
                     guard.deactivate_run_indexes(run_id);
 
+                    let sibling_part_ids: Vec<Uuid> = guard
+                        .partitions_by_run
+                        .get(&run_id)
+                        .map(|entries| {
+                            entries
+                                .iter()
+                                .filter_map(|&(_, id)| (id != part_row_id).then_some(id))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    for sibling_id in sibling_part_ids {
+                        let transition = guard.partitions.get_mut(&sibling_id).and_then(|part| {
+                            if part.status != PartitionStatus::Leased {
+                                return None;
+                            }
+                            let old_exp = part.lease_expires_at;
+                            close_active_attempt_interval(
+                                &mut part.attempt_history,
+                                now,
+                                PartitionAttemptOutcome::Failed,
+                                Some("timeout".to_owned()),
+                            );
+                            part.status = PartitionStatus::Failed;
+                            part.lease_owner = None;
+                            part.lease_expires_at = None;
+                            part.next_attempt_at = None;
+                            part.error_kind = Some("timeout".to_owned());
+                            part.error_detail = Some(reason.clone());
+                            part.finished_at.get_or_insert(now);
+                            Some(old_exp)
+                        });
+                        if let Some(old_exp) = transition {
+                            guard.record_partition_status_transition(
+                                run_id,
+                                Some(PartitionStatus::Leased),
+                                PartitionStatus::Failed,
+                            );
+                            if let Some(exp) = old_exp {
+                                guard.lease_expiries.remove(&(exp, sibling_id));
+                            }
+                        }
+                    }
+
                     if let Some(pid) = transitioned_pid {
                         pipeline_alert = guard
                             .mutate_pipeline(pid, |pipeline| {
@@ -22218,6 +22261,7 @@ impl MetadataStore for InMemoryStore {
 
                 if let Some(run) = guard.runs.get_mut(&run_id) {
                     run.finished_at = None;
+                    run.failure_reason = None;
                 }
                 guard.set_run_status(run_id, RunStatus::Running);
 
@@ -22366,23 +22410,28 @@ impl MetadataStore for InMemoryStore {
             }
             (part.run_id, current_attempt_started_at(part))
         };
-        if let Some(run) = guard.runs.get(&run_id_check)
-            && let Some(pipeline) = run.pipeline_id.and_then(|pid| guard.pipelines.get(&pid))
-        {
-            if let Some(run_timeout) = pipeline.run_timeout_secs
-                && now >= run.started_at + SignedDuration::from_secs(i64::from(run_timeout))
-            {
+        if let Some(run) = guard.runs.get(&run_id_check) {
+            if !matches!(run.status, RunStatus::Planned | RunStatus::Running) {
                 return Err(ServerError::Conflict(
-                    "partition lease revoked: run execution timeout exceeded".to_owned(),
+                    "partition lease revoked: parent run is no longer active".to_owned(),
                 ));
             }
-            if let Some(part_timeout) = pipeline.partition_timeout_secs
-                && let Some(started) = attempt_started_at
-                && now >= started + SignedDuration::from_secs(i64::from(part_timeout))
-            {
-                return Err(ServerError::Conflict(
-                    "partition lease revoked: partition execution timeout exceeded".to_owned(),
-                ));
+            if let Some(pipeline) = run.pipeline_id.and_then(|pid| guard.pipelines.get(&pid)) {
+                if let Some(run_timeout) = pipeline.run_timeout_secs
+                    && now >= run.started_at + SignedDuration::from_secs(i64::from(run_timeout))
+                {
+                    return Err(ServerError::Conflict(
+                        "partition lease revoked: run execution timeout exceeded".to_owned(),
+                    ));
+                }
+                if let Some(part_timeout) = pipeline.partition_timeout_secs
+                    && let Some(started) = attempt_started_at
+                    && now >= started + SignedDuration::from_secs(i64::from(part_timeout))
+                {
+                    return Err(ServerError::Conflict(
+                        "partition lease revoked: partition execution timeout exceeded".to_owned(),
+                    ));
+                }
             }
         }
         let (run_id, old_exp, new_exp, can_reclaim, updated) = {

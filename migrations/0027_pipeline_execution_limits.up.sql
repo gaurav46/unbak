@@ -1,6 +1,13 @@
--- Migration 0026: Add per-pipeline concurrency caps, execution timeouts,
+-- Migration 0027: Add per-pipeline concurrency caps, execution timeouts,
 -- run failure_reason, and partition leased_at tracking.
--- Reversible via 0026_pipeline_execution_limits.down.sql.
+-- Reversible via 0027_pipeline_execution_limits.down.sql.
+--
+-- Note for Postgres storage wiring: under READ COMMITTED, enforcing
+-- pipelines.max_concurrent_partitions during partition leasing requires
+-- serializing per capped pipeline_id in the lease transaction (e.g.
+-- pg_advisory_xact_lock(hashtextextended(pipeline_id::text, 0)) or locking
+-- the parent pipelines row FOR UPDATE) before counting active leases so
+-- concurrent workers cannot both observe < max_concurrent_partitions.
 
 ALTER TABLE pipelines
     ADD COLUMN max_concurrent_partitions INTEGER

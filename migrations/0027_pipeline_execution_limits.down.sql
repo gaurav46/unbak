@@ -1,4 +1,4 @@
--- Rollback migration 0026: remove per-pipeline concurrency caps, execution timeouts,
+-- Rollback migration 0027: remove per-pipeline concurrency caps, execution timeouts,
 -- run failure_reason, and partition leased_at columns.
 
 ALTER TABLE run_partitions

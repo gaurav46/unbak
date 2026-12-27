@@ -1983,3 +1983,187 @@ async fn scheduler_timeout_watchdog_reaps_partitions_and_runs_and_rejects_heartb
         .expect("run_pipe present");
     assert_eq!(updated_run_pipe.consecutive_failures, 1);
 }
+
+#[tokio::test]
+async fn terminal_partition_timeout_cleans_up_sibling_leases_and_retry_clears_failure_reason() {
+    let fx = setup_fixture().await;
+
+    let (st, body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/pipelines",
+        Some(&fx.operator_tok),
+        Some(json!({
+            "name": "sibling-timeout-pipe",
+            "connection_id": fx.connection_id,
+            "sink_id": fx.sink_id,
+            "policy_id": fx.policy_id,
+            "policy_version": 1,
+            "target_mode": "lake",
+            "retry_max_attempts": 1,
+            "run_timeout_secs": 180,
+            "partition_timeout_secs": 60
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "body: {body}");
+    let pipe: Pipeline = serde_json::from_value(body).expect("pipe");
+
+    let (st, run_body) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/pipelines/{}/runs", pipe.id),
+        Some(&fx.operator_tok),
+        Some(json!({ "partition_count": 2 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "run: {run_body}");
+    let run: Run = serde_json::from_value(run_body).expect("run");
+
+    // Lease partition 0 at t0 and sibling partition 1 at t0 + 20s.
+    let t0 = run.started_at;
+    let part0 = fx
+        .store
+        .lease_next_partition(
+            LeasePartitionRequest {
+                worker_id: "worker-0".to_owned(),
+                run_id: Some(run.id),
+                lease_ttl_secs: Some(300),
+            },
+            t0,
+        )
+        .await
+        .expect("lease 0")
+        .expect("partition 0");
+    let t20 = t0 + jiff::SignedDuration::from_secs(20);
+    let part1 = fx
+        .store
+        .lease_next_partition(
+            LeasePartitionRequest {
+                worker_id: "worker-1".to_owned(),
+                run_id: Some(run.id),
+                lease_ttl_secs: Some(300),
+            },
+            t20,
+        )
+        .await
+        .expect("lease 1")
+        .expect("partition 1");
+
+    // Before watchdog tick: at t0 + 61s, part0 heartbeat fails (partition_timeout_secs=60),
+    // while sibling part1 (leased at t0 + 20s, elapsed 41s) still succeeds.
+    let t61 = t0 + jiff::SignedDuration::from_secs(61);
+    let hb0_err = fx
+        .store
+        .heartbeat_partition(
+            part0.id,
+            HeartbeatRequest {
+                worker_id: "worker-0".to_owned(),
+                lease_ttl_secs: Some(300),
+                checkpoint: None,
+            },
+            t61,
+        )
+        .await
+        .expect_err("part0 heartbeat past partition_timeout_secs must fail");
+    assert!(matches!(
+        hb0_err,
+        unbak_server::error::ServerError::Conflict(_)
+    ));
+
+    let hb1_ok = fx
+        .store
+        .heartbeat_partition(
+            part1.id,
+            HeartbeatRequest {
+                worker_id: "worker-1".to_owned(),
+                lease_ttl_secs: Some(300),
+                checkpoint: None,
+            },
+            t61,
+        )
+        .await;
+    assert!(
+        hb1_ok.is_ok(),
+        "sibling part1 within partition_timeout_secs must still heartbeat before watchdog tick"
+    );
+
+    // Also verify run_timeout_secs heartbeat rejection before any watchdog tick runs.
+    let t181 = t0 + jiff::SignedDuration::from_secs(181);
+    let hb1_run_timeout = fx
+        .store
+        .heartbeat_partition(
+            part1.id,
+            HeartbeatRequest {
+                worker_id: "worker-1".to_owned(),
+                lease_ttl_secs: Some(300),
+                checkpoint: None,
+            },
+            t181,
+        )
+        .await
+        .expect_err("heartbeat past run_timeout_secs must fail before watchdog tick");
+    assert!(matches!(
+        hb1_run_timeout,
+        unbak_server::error::ServerError::Conflict(_)
+    ));
+
+    // Watchdog tick at t61: part0 times out terminally (max_attempts=1), failing the run
+    // AND releasing/failing still-leased sibling part1 so no stale leases remain.
+    run_scheduler_tick(fx.store.as_ref(), &fx.events, t61)
+        .await
+        .expect("scheduler tick at t61");
+
+    let failed_run = fx.store.get_run(run.id).await.expect("get failed run");
+    assert_eq!(failed_run.status, RunStatus::Failed);
+    assert!(failed_run.failure_reason.is_some());
+    for p in &failed_run.partitions {
+        assert_eq!(
+            p.status,
+            PartitionStatus::Failed,
+            "sibling partition {} must not remain leased after terminal partition timeout",
+            p.partition_id
+        );
+        assert!(p.lease_owner.is_none());
+        assert!(p.lease_expires_at.is_none());
+        assert_eq!(p.error_kind.as_deref(), Some("timeout"));
+    }
+
+    // Sibling worker heartbeat is now rejected with Conflict.
+    let hb1_after_fail = fx
+        .store
+        .heartbeat_partition(
+            part1.id,
+            HeartbeatRequest {
+                worker_id: "worker-1".to_owned(),
+                lease_ttl_secs: Some(300),
+                checkpoint: None,
+            },
+            t61,
+        )
+        .await
+        .expect_err("sibling heartbeat after terminal partition timeout must fail");
+    assert!(matches!(
+        hb1_after_fail,
+        unbak_server::error::ServerError::Conflict(_)
+    ));
+
+    // Retrying the failed run clears stale run.failure_reason.
+    let (st, retried_body) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/runs/{}/retry-failed", run.id),
+        Some(&fx.operator_tok),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "retry-failed: {retried_body}");
+    let retried: Run = serde_json::from_value(retried_body).expect("retried run");
+    assert_eq!(retried.status, RunStatus::Running);
+    assert!(retried.finished_at.is_none());
+    assert!(
+        retried.failure_reason.is_none(),
+        "retrying a timed-out run must clear stale failure_reason, got {:?}",
+        retried.failure_reason
+    );
+}

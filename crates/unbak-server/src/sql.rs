@@ -262,13 +262,13 @@ pub const MIGRATION_0025_UP: &str =
 pub const MIGRATION_0025_DOWN: &str =
     include_str!("../../../migrations/0025_run_stage_timeline.down.sql");
 
-/// Embedded SQL for `migrations/0026_pipeline_execution_limits.up.sql`.
-pub const MIGRATION_0026_UP: &str =
-    include_str!("../../../migrations/0026_pipeline_execution_limits.up.sql");
+/// Embedded SQL for `migrations/0027_pipeline_execution_limits.up.sql`.
+pub const MIGRATION_0027_UP: &str =
+    include_str!("../../../migrations/0027_pipeline_execution_limits.up.sql");
 
-/// Embedded SQL for `migrations/0026_pipeline_execution_limits.down.sql`.
-pub const MIGRATION_0026_DOWN: &str =
-    include_str!("../../../migrations/0026_pipeline_execution_limits.down.sql");
+/// Embedded SQL for `migrations/0027_pipeline_execution_limits.down.sql`.
+pub const MIGRATION_0027_DOWN: &str =
+    include_str!("../../../migrations/0027_pipeline_execution_limits.down.sql");
 
 /// List all workspace-managed pipeline tags in deterministic case-insensitive name order.
 pub const LIST_PIPELINE_TAGS_SQL: &str = r#"
@@ -420,8 +420,28 @@ LIMIT $3
 OFFSET $4;
 "#;
 
+/// Acquire a transaction-scoped advisory lock for a capped pipeline before executing
+/// [`LEASE_NEXT_PARTITION_SQL`].
+///
+/// Under PostgreSQL `READ COMMITTED`, `FOR UPDATE OF rp SKIP LOCKED` locks only the candidate
+/// `run_partitions` row and not the parent `pipelines` row, so two concurrent workers could both
+/// observe `< p.max_concurrent_partitions` active leases and exceed the cap. Callers wiring
+/// PostgreSQL storage must serialize capped pipeline leasing in the same transaction via this
+/// advisory lock (or `SELECT 1 FROM pipelines WHERE id = $1 FOR UPDATE`) before running
+/// [`LEASE_NEXT_PARTITION_SQL`].
+///
+/// Parameters:
+/// - `$1`: `pipeline_id` (`UUID`)
+pub const LOCK_PIPELINE_CONCURRENCY_SQL: &str = r#"
+SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0));
+"#;
+
 /// Atomically lease the next pending or expired-lease partition using `FOR UPDATE SKIP LOCKED`,
 /// enforcing optional per-pipeline `max_concurrent_partitions` caps.
+///
+/// Callers enforcing `pipelines.max_concurrent_partitions` under PostgreSQL `READ COMMITTED` must
+/// first acquire [`LOCK_PIPELINE_CONCURRENCY_SQL`] (or lock the parent `pipelines` row `FOR UPDATE`)
+/// in the same transaction to prevent concurrent workers from racing past the cap.
 ///
 /// Parameters:
 /// - `$1`: `worker_id` (`TEXT`)
@@ -1325,19 +1345,20 @@ mod tests {
         assert!(MIGRATION_0025_DOWN.contains("DROP COLUMN IF EXISTS wave_order"));
         assert!(MIGRATION_0025_DOWN.contains("DROP COLUMN IF EXISTS commit_started_at"));
 
-        // Migration 0026: per-pipeline concurrency caps, execution timeouts, run failure_reason.
-        assert!(MIGRATION_0026_UP.contains("ADD COLUMN max_concurrent_partitions"));
-        assert!(MIGRATION_0026_UP.contains("ADD COLUMN run_timeout_secs"));
-        assert!(MIGRATION_0026_UP.contains("ADD COLUMN partition_timeout_secs"));
-        assert!(MIGRATION_0026_UP.contains("chk_pipelines_timeout_bounds"));
-        assert!(MIGRATION_0026_UP.contains("ADD COLUMN failure_reason TEXT"));
-        assert!(MIGRATION_0026_UP.contains("ADD COLUMN leased_at TIMESTAMPTZ"));
+        // Migration 0027: per-pipeline concurrency caps, execution timeouts, run failure_reason.
+        assert!(MIGRATION_0027_UP.contains("ADD COLUMN max_concurrent_partitions"));
+        assert!(MIGRATION_0027_UP.contains("ADD COLUMN run_timeout_secs"));
+        assert!(MIGRATION_0027_UP.contains("ADD COLUMN partition_timeout_secs"));
+        assert!(MIGRATION_0027_UP.contains("chk_pipelines_timeout_bounds"));
+        assert!(MIGRATION_0027_UP.contains("ADD COLUMN failure_reason TEXT"));
+        assert!(MIGRATION_0027_UP.contains("ADD COLUMN leased_at TIMESTAMPTZ"));
         assert!(
-            MIGRATION_0026_DOWN.contains("DROP CONSTRAINT IF EXISTS chk_pipelines_timeout_bounds")
+            MIGRATION_0027_DOWN.contains("DROP CONSTRAINT IF EXISTS chk_pipelines_timeout_bounds")
         );
-        assert!(MIGRATION_0026_DOWN.contains("DROP COLUMN IF EXISTS max_concurrent_partitions"));
-        assert!(MIGRATION_0026_DOWN.contains("DROP COLUMN IF EXISTS failure_reason"));
-        assert!(MIGRATION_0026_DOWN.contains("DROP COLUMN IF EXISTS leased_at"));
+        assert!(MIGRATION_0027_DOWN.contains("DROP COLUMN IF EXISTS max_concurrent_partitions"));
+        assert!(MIGRATION_0027_DOWN.contains("DROP COLUMN IF EXISTS failure_reason"));
+        assert!(MIGRATION_0027_DOWN.contains("DROP COLUMN IF EXISTS leased_at"));
+        assert!(LOCK_PIPELINE_CONCURRENCY_SQL.contains("pg_advisory_xact_lock"));
         assert!(LEASE_NEXT_PARTITION_SQL.contains("p.max_concurrent_partitions"));
         assert!(LEASE_NEXT_PARTITION_SQL.contains("FOR UPDATE OF rp SKIP LOCKED"));
         assert!(HEARTBEAT_PARTITION_SQL.contains("p.run_timeout_secs"));
