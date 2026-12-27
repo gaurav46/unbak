@@ -297,9 +297,8 @@ export function ModalDialog({
       recoveryHandle = null;
     };
     const isFocusLostOutsideDialog = (): boolean => {
-      if (!dialog) return false;
       const activeEl = document.activeElement;
-      return activeEl === null || activeEl === document.body || !dialog.contains(activeEl);
+      return activeEl === null || activeEl === document.body;
     };
     const isActiveElementUnfocusable = (): boolean => {
       if (!dialog) return false;
@@ -346,7 +345,7 @@ export function ModalDialog({
         childList: true,
         subtree: true,
         attributes: true,
-        attributeFilter: ['disabled', 'aria-disabled', 'inert'],
+        attributeFilter: ['disabled', 'inert'],
       });
     }
 

@@ -1376,4 +1376,38 @@ describe('ModalDialog', () => {
     await new Promise((resolveFrame) => window.setTimeout(resolveFrame, 40));
     expect(handoffInput).toHaveFocus();
   });
+
+  it('does not steal focus from an external portal or toast element when dialog controls become disabled', async () => {
+    function ExternalPortalHarness() {
+      const [disabled, setDisabled] = useState(false);
+
+      return (
+        <div>
+          <ModalDialog open onClose={() => {}} labelledBy="external-portal-title">
+            <h2 id="external-portal-title">External Portal Modal</h2>
+            <button type="button" disabled={disabled}>
+              Modal action
+            </button>
+          </ModalDialog>
+          <div role="status">
+            <button type="button" onClick={() => setDisabled(true)}>
+              Dismiss toast
+            </button>
+          </div>
+        </div>
+      );
+    }
+
+    render(<ExternalPortalHarness />);
+    const dismissToastBtn = screen.getByRole('button', { name: 'Dismiss toast' });
+    dismissToastBtn.focus();
+    expect(dismissToastBtn).toHaveFocus();
+
+    fireEvent.click(dismissToastBtn);
+    expect(screen.getByRole('button', { name: 'Modal action' })).toBeDisabled();
+
+    // Wait beyond one animation frame to confirm external portal/toast focus is preserved.
+    await new Promise((resolveFrame) => window.setTimeout(resolveFrame, 40));
+    expect(dismissToastBtn).toHaveFocus();
+  });
 });
