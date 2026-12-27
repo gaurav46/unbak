@@ -35,6 +35,7 @@ mod path_automaton;
 pub mod redact;
 pub mod regex_mask;
 pub mod semi_structured;
+pub mod template;
 pub mod tokenize;
 pub mod transform;
 
@@ -67,6 +68,9 @@ pub use redact::{
 pub use regex_mask::regex_mask_array;
 pub use semi_structured::{
     MAX_PATH_TRAVERSAL_STEPS, SemiStructuredFormat, mask_semi_structured_array,
+};
+pub use template::{
+    MAX_RENDERED_TEMPLATE_BYTES, MAX_SPLIT_PARTS, evaluate_template_array, evaluate_template_row,
 };
 pub use tokenize::{tokenize_array, tokenize_str};
 pub use transform::DeidTransform;

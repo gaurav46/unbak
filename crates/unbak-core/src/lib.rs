@@ -24,6 +24,7 @@ pub mod budget;
 pub mod calendar;
 pub mod catalog;
 pub mod channel;
+pub mod checkpoint;
 pub mod classification;
 pub mod ctx;
 pub mod error;
@@ -43,6 +44,10 @@ pub use catalog::{Catalog, ColumnMeta, ForeignKeyMeta, SourceCaps, TableId, Tabl
 pub use channel::{
     RecvOutcome, ReserveOutcome, SendOutcome, recv_cancellable, reserve_cancellable,
     send_cancellable, send_cancellable_blocking,
+};
+pub use checkpoint::{
+    CheckpointCursor, CheckpointTracker, MAX_CHECKPOINT_ARTIFACT_ID_LEN, MAX_CHECKPOINT_ARTIFACTS,
+    MAX_CHECKPOINT_TOTAL_ARTIFACT_BYTES, PartitionCheckpoint,
 };
 pub use classification::{ClassificationLabel, ParseClassificationLabelError};
 pub use ctx::{Ctx, KeyProvider, RunId};

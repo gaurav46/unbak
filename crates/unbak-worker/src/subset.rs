@@ -3886,6 +3886,7 @@ mod tests {
                 consistency_key_column: None,
                 link_group: None,
             }],
+            evaluation_order: vec![0],
             hidden_columns: vec!["hidden_customer_id".to_owned()],
             exclude_predicates: vec![],
             conditional_rules: vec![],

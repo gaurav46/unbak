@@ -95,6 +95,7 @@ import type { ScreenId } from '../components/AppShell';
 import { ActionGuardrailField, LowerEnvGuardrailNotice } from '../components/ActionGuardrailField';
 import { AsyncSection } from '../components/AsyncSection';
 import { ColumnPreviewDrawer } from '../components/ColumnPreviewDrawer';
+import { TemplateEditorDrawer } from '../components/TemplateEditorDrawer';
 import { TransformPresetDrawer } from '../components/TransformPresetDrawer';
 import { TransformPresetOptions } from '../components/TransformPresetOptions';
 import { EmptyState } from '../components/EmptyState';
@@ -4681,7 +4682,45 @@ function PolicyVersionEditor({
         />
       )}
 
-      {paramRule && activeParamColumn && (
+      {paramRule && activeParamColumn && activeParamColumn.action === 'template' && (
+        <TemplateEditorDrawer
+          key={`${policy.id}:${tableKey(paramRule)}:${activeParamColumn.column}:template`}
+          policyId={policy.id}
+          snapshotId={snapshot?.id ?? null}
+          environment={policy.environment}
+          tableRule={paramRule}
+          columnRule={activeParamColumn}
+          catalogClassifications={
+            new Map(
+              (catalogTableByKey.get(tableKey(paramRule))?.columns ?? [])
+                .filter((c) => Boolean(c.classification_label))
+                .map((c) => [c.name, c.classification_label as ClassificationLabel]),
+            )
+          }
+          editable={editable && paramRule.mode !== 'preserve_destination'}
+          canPreview={canPreview}
+          onApply={(patch) => {
+            if (!editable || paramRule.mode === 'preserve_destination') return;
+            const targetTableKey = tableKey(paramRule);
+            update((tables) =>
+              tables.map((t) =>
+                tableKey(t) === targetTableKey && t.mode !== 'preserve_destination'
+                  ? {
+                      ...t,
+                      columns: t.columns.map((c) =>
+                        c.column === activeParamColumn.column ? { ...c, ...patch } : c,
+                      ),
+                    }
+                  : t,
+              ),
+            );
+          }}
+          onClose={handleCloseParams}
+          returnFocusRef={paramTriggerRef}
+        />
+      )}
+
+      {paramRule && activeParamColumn && activeParamColumn.action !== 'template' && (
         <TransformPresetDrawer
           key={`${policy.id}:${tableKey(paramRule)}:${activeParamColumn.column}`}
           policyId={policy.id}
