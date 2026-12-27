@@ -2767,7 +2767,7 @@ export interface components {
             target_mode?: components["schemas"]["TargetMode"] | null;
         };
         /** @enum {string} */
-        ColumnAction: "keep" | "drop" | "null" | "redact" | "tokenize" | "fake" | "date_shift" | "generalize" | "cast" | "json_mask" | "xml_mask" | "character_scramble" | "regex_mask" | "noise" | "constant" | "categorical" | "custom_categorical" | "template";
+        ColumnAction: "keep" | "drop" | "null" | "redact" | "tokenize" | "fake" | "date_shift" | "generalize" | "cast" | "json_mask" | "xml_mask" | "character_scramble" | "regex_mask" | "noise" | "constant" | "categorical" | "custom_categorical" | "sequential_integer" | "random_number" | "template";
         ColumnFkInheritanceDto: {
             conflict_reason?: string | null;
             constraint_name: string;
@@ -4876,6 +4876,10 @@ export interface components {
             regex_rules?: components["schemas"]["RegexRuleParam"][] | null;
             replace_all?: boolean | null;
             scale?: number | null;
+            /** Format: int64 */
+            start?: number | null;
+            /** Format: int64 */
+            step?: number | null;
             target_type?: components["schemas"]["LogicalTypeParam"] | null;
             template?: string | null;
             value?: string | null;

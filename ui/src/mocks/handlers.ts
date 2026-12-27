@@ -14126,6 +14126,27 @@ function mockTransformSamples(
         }
         return { input, output: picked };
       }
+      case 'sequential_integer': {
+        const start = params?.start ?? 0;
+        const step = params?.step ?? 1;
+        return { input, output: String(start + idx * step) };
+      }
+      case 'random_number': {
+        const min = params?.min ?? 0;
+        const max = params?.max ?? 100;
+        if (!Number.isFinite(min) || !Number.isFinite(max) || min >= max) {
+          return { input, output: null };
+        }
+        const consistent = Boolean(params?.consistent);
+        const seed = consistent
+          ? `${policyId}|${keyName}|${tableRef}|${column}|${input}`
+          : `${policyId}|${tableRef}|${column}|${input}|row-${idx}`;
+        const u = Number.parseInt(deterministicHex(seed, 8), 16) / 0x100000000;
+        const rawVal = min + u * (max - min);
+        const decimals = input.includes('.') ? (input.split('.')[1]?.length ?? 2) : 0;
+        const formatted = decimals > 0 ? rawVal.toFixed(decimals) : String(Math.floor(rawVal));
+        return { input, output: formatted };
+      }
       case 'regex_mask': {
         const rules = params?.regex_rules ?? [];
         const replaceAll = params?.replace_all !== false;

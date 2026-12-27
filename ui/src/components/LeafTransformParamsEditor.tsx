@@ -264,7 +264,13 @@ const NOISE_MODE_OPTIONS = ['additive', 'multiplicative'] as const satisfies rea
 
 interface ConsistentWithSelectorProps {
   action:
-    'character_scramble' | 'noise' | 'categorical' | 'custom_categorical' | 'date_shift' | 'fake';
+    | 'character_scramble'
+    | 'noise'
+    | 'categorical'
+    | 'custom_categorical'
+    | 'random_number'
+    | 'date_shift'
+    | 'fake';
   value: string | null | undefined;
   tableColumns: readonly TableColumnOption[];
   currentColumnName?: string;
@@ -293,11 +299,13 @@ function ConsistentWithSelector({
   const outputNoun =
     action === 'noise'
       ? 'deterministic noise'
-      : action === 'date_shift'
-        ? 'deterministic date shift'
-        : action === 'fake'
-          ? 'deterministic fake values'
-          : 'deterministic output';
+      : action === 'random_number'
+        ? 'deterministic random numbers'
+        : action === 'date_shift'
+          ? 'deterministic date shift'
+          : action === 'fake'
+            ? 'deterministic fake values'
+            : 'deterministic output';
 
   return (
     <div
@@ -546,9 +554,15 @@ export function LeafTransformParamsEditor({
   const [maxCategoriesDraft, setMaxCategoriesDraft] = useState<NumericDraft | null>(null);
   const [maxPartitionsDraft, setMaxPartitionsDraft] = useState<NumericDraft | null>(null);
   const [categoryWeightDrafts, setCategoryWeightDrafts] = useState<IndexedDraftMap | null>(null);
+  const [seqStartDraft, setSeqStartDraft] = useState<NumericDraft | null>(null);
+  const [seqStepDraft, setSeqStepDraft] = useState<NumericDraft | null>(null);
+  const [randMinDraft, setRandMinDraft] = useState<NumericDraft | null>(null);
+  const [randMaxDraft, setRandMaxDraft] = useState<NumericDraft | null>(null);
   const editorIdPrefix = useId();
   const noiseModeLabelId = useId();
   const noiseBoundsErrorId = useId();
+  const seqErrorId = useId();
+  const randBoundsErrorId = useId();
   const noiseModeRadioRefs = useRef<Map<NoiseMode, HTMLButtonElement>>(new Map());
   const firstCategoryValueInputRef = useRef<HTMLInputElement | null>(null);
   const addCategoryValueBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -648,6 +662,30 @@ export function LeafTransformParamsEditor({
     categoryWeightDrafts && categoryWeightDrafts.source === fullDraftSourceKey
       ? categoryWeightDrafts.values
       : null;
+  const displayedSeqStart =
+    seqStartDraft && seqStartDraft.source === fullDraftSourceKey
+      ? seqStartDraft.value
+      : params?.start !== undefined && params?.start !== null
+        ? String(params.start)
+        : '0';
+  const displayedSeqStep =
+    seqStepDraft && seqStepDraft.source === fullDraftSourceKey
+      ? seqStepDraft.value
+      : params?.step !== undefined && params?.step !== null
+        ? String(params.step)
+        : '1';
+  const displayedRandMin =
+    randMinDraft && randMinDraft.source === fullDraftSourceKey
+      ? randMinDraft.value
+      : params?.min !== undefined && params?.min !== null
+        ? String(params.min)
+        : '';
+  const displayedRandMax =
+    randMaxDraft && randMaxDraft.source === fullDraftSourceKey
+      ? randMaxDraft.value
+      : params?.max !== undefined && params?.max !== null
+        ? String(params.max)
+        : '';
 
   useEffect(() => {
     if (!flushRef) return;
@@ -798,6 +836,36 @@ export function LeafTransformParamsEditor({
         }
       }
 
+      if (action === 'sequential_integer') {
+        if (seqStartDraft && seqStartDraft.source === fullDraftSourceKey) {
+          const parsed = parseIntegerDraft(seqStartDraft.value);
+          if (parsed !== null && parsed !== params?.start) {
+            nextParams = { ...nextParams, start: parsed };
+          }
+        }
+        if (seqStepDraft && seqStepDraft.source === fullDraftSourceKey) {
+          const parsed = parseIntegerDraft(seqStepDraft.value);
+          if (parsed !== null && parsed >= 1 && parsed !== params?.step) {
+            nextParams = { ...nextParams, step: parsed };
+          }
+        }
+      }
+
+      if (action === 'random_number') {
+        if (randMinDraft && randMinDraft.source === fullDraftSourceKey) {
+          const parsed = parseFiniteNumberDraft(randMinDraft.value);
+          if (parsed !== null && parsed !== params?.min) {
+            nextParams = { ...nextParams, min: parsed };
+          }
+        }
+        if (randMaxDraft && randMaxDraft.source === fullDraftSourceKey) {
+          const parsed = parseFiniteNumberDraft(randMaxDraft.value);
+          if (parsed !== null && parsed !== params?.max) {
+            nextParams = { ...nextParams, max: parsed };
+          }
+        }
+      }
+
       if (
         action === 'categorical' &&
         maxPartitionsDraft &&
@@ -828,6 +896,10 @@ export function LeafTransformParamsEditor({
       setMaxCategoriesDraft(null);
       setMaxPartitionsDraft(null);
       setCategoryWeightDrafts(null);
+      setSeqStartDraft(null);
+      setSeqStepDraft(null);
+      setRandMinDraft(null);
+      setRandMaxDraft(null);
 
       return nextParams;
     };
@@ -856,6 +928,10 @@ export function LeafTransformParamsEditor({
     noiseMinDraft,
     noiseMaxDraft,
     maxCategoriesDraft,
+    seqStartDraft,
+    seqStepDraft,
+    randMinDraft,
+    randMaxDraft,
     maxPartitionsDraft,
   ]);
 
@@ -2337,6 +2413,253 @@ export function LeafTransformParamsEditor({
         <p className="text-[11px] text-slate-500 leading-snug">
           Use action &apos;categorical&apos; to preserve observed column frequencies.
         </p>
+      </div>
+    );
+  }
+
+  if (action === 'sequential_integer') {
+    const parsedStart = parseIntegerDraft(displayedSeqStart);
+    const parsedStep = parseIntegerDraft(displayedSeqStep);
+    const startError =
+      displayedSeqStart.trim() === '' || parsedStart === null
+        ? 'Starting point must be an integer.'
+        : null;
+    const stepError =
+      displayedSeqStep.trim() === '' || parsedStep === null || parsedStep < 1
+        ? 'Step must be a positive integer (>= 1).'
+        : null;
+    const seqError = startError ?? stepError;
+
+    return (
+      <div className={compact ? 'space-y-2' : 'space-y-3'}>
+        {!compact && (
+          <div className="flex items-start gap-2 rounded-lg border border-emerald-200/80 bg-emerald-50/60 px-3 py-2 text-xs text-emerald-900">
+            <span aria-hidden="true" className="mt-0.5 text-emerald-600">
+              ✓
+            </span>
+            <span>Data-free generator permitted on sensitive lower-env columns.</span>
+          </div>
+        )}
+        <div className="space-y-1">
+          <div className="grid grid-cols-2 gap-2">
+            <label className={labelClass}>
+              Starting point
+              <TextInput
+                disabled={!editable}
+                invalid={Boolean(startError)}
+                aria-describedby={seqError ? seqErrorId : undefined}
+                type="number"
+                step={1}
+                placeholder="0"
+                value={displayedSeqStart}
+                onChange={(e) => {
+                  const raw = e.target.value;
+                  setSeqStartDraft({ source: fullDraftSourceKey, value: raw });
+                  const parsed = parseIntegerDraft(raw);
+                  if (parsed !== null && parsed !== params?.start) {
+                    onChange({
+                      ...params,
+                      start: parsed,
+                      step: params?.step ?? 1,
+                    });
+                  }
+                }}
+                onBlur={() => {
+                  const parsed = parseIntegerDraft(displayedSeqStart);
+                  if (parsed !== null) {
+                    setSeqStartDraft(null);
+                    if (parsed !== params?.start) {
+                      onChange({
+                        ...params,
+                        start: parsed,
+                        step: params?.step ?? 1,
+                      });
+                    }
+                  }
+                }}
+                className={inputClass}
+              />
+            </label>
+            <label className={labelClass}>
+              Step
+              <TextInput
+                disabled={!editable}
+                invalid={Boolean(stepError)}
+                aria-describedby={seqError ? seqErrorId : undefined}
+                type="number"
+                min={1}
+                step={1}
+                placeholder="1"
+                value={displayedSeqStep}
+                onChange={(e) => {
+                  const raw = e.target.value;
+                  setSeqStepDraft({ source: fullDraftSourceKey, value: raw });
+                  const parsed = parseIntegerDraft(raw);
+                  if (parsed !== null && parsed >= 1 && parsed !== params?.step) {
+                    onChange({
+                      ...params,
+                      start: params?.start ?? 0,
+                      step: parsed,
+                    });
+                  }
+                }}
+                onBlur={() => {
+                  const parsed = parseIntegerDraft(displayedSeqStep);
+                  if (parsed !== null && parsed >= 1) {
+                    setSeqStepDraft(null);
+                    if (parsed !== params?.step) {
+                      onChange({
+                        ...params,
+                        start: params?.start ?? 0,
+                        step: parsed,
+                      });
+                    }
+                  }
+                }}
+                className={inputClass}
+              />
+            </label>
+          </div>
+          <FieldError id={seqErrorId} error={seqError} live="polite" />
+        </div>
+        {!compact && (
+          <p className="text-[11px] text-slate-500 leading-snug">
+            Emits strictly increasing integers per partition (not globally unique across
+            multi-partition runs or retries); preserves source row order and fails closed on integer
+            overflow.
+          </p>
+        )}
+        <PreserveNullsCheckbox
+          params={params}
+          compact={compact}
+          editable={editable}
+          onChange={onChange}
+        />
+      </div>
+    );
+  }
+
+  if (action === 'random_number') {
+    const parsedMin = parseFiniteNumberDraft(displayedRandMin);
+    const parsedMax = parseFiniteNumberDraft(displayedRandMax);
+    let boundsError: string | null = null;
+    if (displayedRandMin.trim() === '' || parsedMin === null) {
+      boundsError = 'Min (inclusive) must be a finite number.';
+    } else if (displayedRandMax.trim() === '' || parsedMax === null) {
+      boundsError = 'Max (exclusive) must be a finite number.';
+    } else if (parsedMin >= parsedMax) {
+      boundsError = 'Min (inclusive) must be strictly less than Max (exclusive).';
+    }
+
+    return (
+      <div className={compact ? 'space-y-2' : 'space-y-3'}>
+        {!compact && (
+          <div className="flex items-start gap-2 rounded-lg border border-emerald-200/80 bg-emerald-50/60 px-3 py-2 text-xs text-emerald-900">
+            <span aria-hidden="true" className="mt-0.5 text-emerald-600">
+              ✓
+            </span>
+            <span>Data-free generator permitted on sensitive lower-env columns.</span>
+          </div>
+        )}
+        <div className="space-y-1">
+          <div className="grid grid-cols-2 gap-2">
+            <label className={labelClass}>
+              Min (inclusive)
+              <TextInput
+                disabled={!editable}
+                invalid={Boolean(boundsError)}
+                aria-describedby={boundsError ? randBoundsErrorId : undefined}
+                type="number"
+                step="any"
+                placeholder="0"
+                value={displayedRandMin}
+                onChange={(e) => {
+                  const raw = e.target.value;
+                  setRandMinDraft({ source: fullDraftSourceKey, value: raw });
+                  const parsed = parseFiniteNumberDraft(raw);
+                  if (parsed !== null && parsed !== params?.min) {
+                    onChange({
+                      ...params,
+                      min: parsed,
+                    });
+                  }
+                }}
+                onBlur={() => {
+                  const parsed = parseFiniteNumberDraft(displayedRandMin);
+                  if (parsed !== null) {
+                    setRandMinDraft(null);
+                    if (parsed !== params?.min) {
+                      onChange({
+                        ...params,
+                        min: parsed,
+                      });
+                    }
+                  }
+                }}
+                className={inputClass}
+              />
+            </label>
+            <label className={labelClass}>
+              Max (exclusive)
+              <TextInput
+                disabled={!editable}
+                invalid={Boolean(boundsError)}
+                aria-describedby={boundsError ? randBoundsErrorId : undefined}
+                type="number"
+                step="any"
+                placeholder="100"
+                value={displayedRandMax}
+                onChange={(e) => {
+                  const raw = e.target.value;
+                  setRandMaxDraft({ source: fullDraftSourceKey, value: raw });
+                  const parsed = parseFiniteNumberDraft(raw);
+                  if (parsed !== null && parsed !== params?.max) {
+                    onChange({
+                      ...params,
+                      max: parsed,
+                    });
+                  }
+                }}
+                onBlur={() => {
+                  const parsed = parseFiniteNumberDraft(displayedRandMax);
+                  if (parsed !== null) {
+                    setRandMaxDraft(null);
+                    if (parsed !== params?.max) {
+                      onChange({
+                        ...params,
+                        max: parsed,
+                      });
+                    }
+                  }
+                }}
+                className={inputClass}
+              />
+            </label>
+          </div>
+          <FieldError id={randBoundsErrorId} error={boundsError} live="polite" />
+        </div>
+        {!compact && (
+          <p className="text-[11px] text-slate-500 leading-snug">
+            Auto-adapts to integer, float, or decimal column precision.
+          </p>
+        )}
+        <ConsistentControlSection
+          action="random_number"
+          params={params}
+          compact={compact}
+          compactLabel="Consistent (keyed)"
+          fullLabel="Consistent output (keyed)"
+          tableColumns={tableColumns}
+          currentColumnName={currentColumnName}
+          editable={editable}
+          onChange={onChange}
+        />
+        <PreserveNullsCheckbox
+          params={params}
+          compact={compact}
+          editable={editable}
+          onChange={onChange}
+        />
       </div>
     );
   }

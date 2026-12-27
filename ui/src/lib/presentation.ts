@@ -41,6 +41,8 @@ const COLUMN_ACTION_LABELS: Record<ColumnAction, string> = {
   constant: 'Constant',
   categorical: 'Categorical',
   custom_categorical: 'Custom Categorical',
+  sequential_integer: 'Sequential Integer',
+  random_number: 'Random Number',
   template: 'Template',
 };
 

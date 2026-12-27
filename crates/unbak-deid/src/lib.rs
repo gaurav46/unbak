@@ -32,9 +32,11 @@ pub mod error;
 pub mod fake;
 pub mod noise;
 mod path_automaton;
+pub mod random_number;
 pub mod redact;
 pub mod regex_mask;
 pub mod semi_structured;
+pub mod sequential;
 pub mod template;
 pub mod tokenize;
 pub mod transform;
@@ -52,15 +54,16 @@ pub use date_shift::{
 };
 pub use entity::{
     DOMAIN_CATEGORICAL, DOMAIN_CHAR_SCRAMBLE, DOMAIN_CUSTOM_CATEGORICAL, DOMAIN_DATE_SHIFT,
-    DOMAIN_FAKE, DOMAIN_FAKE_LINKED, DOMAIN_FPE, DOMAIN_NOISE, DOMAIN_TOKENIZE,
-    ENTITY_KEY_ABSENT_TAG, ENTITY_KEY_PRESENT_TAG, EntityLinkMap, extract_entity_keys,
-    hmac_sha256_framed,
+    DOMAIN_FAKE, DOMAIN_FAKE_LINKED, DOMAIN_FPE, DOMAIN_NOISE, DOMAIN_RANDOM_NUMBER,
+    DOMAIN_RANDOM_NUMBER_REF, DOMAIN_TOKENIZE, ENTITY_KEY_ABSENT_TAG, ENTITY_KEY_PRESENT_TAG,
+    EntityLinkMap, extract_entity_keys, hmac_sha256_framed,
 };
 pub use error::{DeidError, Result};
 pub use fake::fake_array_with_link_group;
 #[cfg(any(test, feature = "test-support"))]
 pub use fake::{generate_fake, generate_fake_opt};
 pub use noise::noise_array;
+pub use random_number::random_number_array;
 pub use redact::{
     HIPAA_LOW_POP_ZIP3, cast_array, generalize_array, generalize_zip3_safe_harbor, null_array,
     redact_array, redact_str,
@@ -68,6 +71,9 @@ pub use redact::{
 pub use regex_mask::regex_mask_array;
 pub use semi_structured::{
     MAX_PATH_TRAVERSAL_STEPS, SemiStructuredFormat, mask_semi_structured_array,
+};
+pub use sequential::{
+    SequentialCounter, sequential_integer_array, sequential_integer_array_with_counter,
 };
 pub use template::{
     MAX_RENDERED_TEMPLATE_BYTES, MAX_SPLIT_PARTS, evaluate_template_array, evaluate_template_row,
