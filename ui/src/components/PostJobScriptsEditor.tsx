@@ -1,6 +1,4 @@
 import {
-  ArrowDown,
-  ArrowUp,
   ChevronDown,
   ChevronRight,
   CircleCheck,
@@ -33,13 +31,18 @@ import {
   type PostJobSqlValidationResult,
 } from '../lib/postJobSql';
 import { useDebouncedValue } from '../lib/useDebouncedValue';
-import { useListRemovalFocus } from '../lib/useDismissFocusRestore';
+import {
+  useListRemovalFocus,
+  useListReorderFocus,
+  type UseListReorderFocusResult,
+} from '../lib/useDismissFocusRestore';
 import {
   FieldError,
   focusFieldById,
   FormErrorSummary,
   FormField,
   OutlinedButton,
+  ReorderButtons,
   Select,
   Switch,
   TextInput,
@@ -361,6 +364,7 @@ interface PostJobScriptCardProps {
   allowedDatabase?: string | null;
   scriptErrors?: PostJobScriptFieldErrors;
   removeButtonRef: (el: HTMLButtonElement | null) => void;
+  reorderFocus: Pick<UseListReorderFocusResult, 'getButtonRef' | 'queueReorderFocus'>;
   onToggleExpanded: () => void;
   onUpdate: (patch: Partial<PostJobScriptDraft>) => void;
   onMove: (delta: -1 | 1) => void;
@@ -378,6 +382,7 @@ function PostJobScriptCard({
   allowedDatabase,
   scriptErrors,
   removeButtonRef,
+  reorderFocus,
   onToggleExpanded,
   onUpdate,
   onMove,
@@ -393,6 +398,7 @@ function PostJobScriptCard({
   );
 
   const scriptLabel = script.name.trim() || `Untitled script #${index + 1}`;
+  const panelId = `${idPrefix}-post-job-panel-${index}`;
   const nameInputId = getPostJobScriptFieldId(idPrefix, index, 'name');
   const timeoutInputId = getPostJobScriptFieldId(idPrefix, index, 'timeout_secs');
   const failureSelectId = `${idPrefix}-post-job-failure-${index}`;
@@ -419,6 +425,7 @@ function PostJobScriptCard({
           type="button"
           onClick={onToggleExpanded}
           aria-expanded={expanded}
+          aria-controls={expanded ? panelId : undefined}
           className="flex min-w-0 flex-1 items-center gap-2 text-left"
         >
           {expanded ? (
@@ -472,24 +479,17 @@ function PostJobScriptCard({
           <span className="rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-700">
             {FAILURE_POLICY_LABELS[script.on_failure]}
           </span>
-          <button
-            type="button"
-            disabled={disabled || index === 0}
-            onClick={() => onMove(-1)}
-            aria-label={`Move script ${index + 1} up`}
-            className="rounded-md border border-outline p-1 text-slate-700 transition hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-40"
-          >
-            <ArrowUp className="h-3.5 w-3.5" aria-hidden="true" />
-          </button>
-          <button
-            type="button"
-            disabled={disabled || index === totalCount - 1}
-            onClick={() => onMove(1)}
-            aria-label={`Move script ${index + 1} down`}
-            className="rounded-md border border-outline p-1 text-slate-700 transition hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-40"
-          >
-            <ArrowDown className="h-3.5 w-3.5" aria-hidden="true" />
-          </button>
+          <ReorderButtons
+            index={index}
+            totalCount={totalCount}
+            disabled={disabled}
+            moveUpLabel={`Move script ${index + 1} up`}
+            moveDownLabel={`Move script ${index + 1} down`}
+            itemLabel={scriptLabel}
+            onMove={onMove}
+            reorderFocus={reorderFocus}
+            variant="outlined"
+          />
           <button
             ref={removeButtonRef}
             type="button"
@@ -504,7 +504,10 @@ function PostJobScriptCard({
       </div>
 
       {expanded && (
-        <div className="space-y-3 border-t border-slate-200 bg-slate-50/50 px-3.5 py-3">
+        <div
+          id={panelId}
+          className="space-y-3 border-t border-slate-200 bg-slate-50/50 px-3.5 py-3"
+        >
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-12">
             <FormField
               id={nameInputId}
@@ -616,6 +619,9 @@ export function PostJobScriptsEditor({
   const addScriptBtnRef = useRef<HTMLButtonElement | null>(null);
   const { armRemovalFocus, getItemRef } = useListRemovalFocus({
     itemCount: scripts.length,
+    fallbackRef: addScriptBtnRef,
+  });
+  const reorderFocus = useListReorderFocus({
     fallbackRef: addScriptBtnRef,
   });
 
@@ -734,25 +740,34 @@ export function PostJobScriptsEditor({
         </div>
       ) : (
         <ol className="space-y-2.5">
-          {scripts.map((script, index) => (
-            <PostJobScriptCard
-              key={script.clientKey}
-              script={script}
-              index={index}
-              totalCount={scripts.length}
-              idPrefix={idPrefix}
-              disabled={disabled}
-              expanded={isExpanded(script.clientKey)}
-              sqlDialect={sqlDialect}
-              allowedDatabase={allowedDatabase}
-              scriptErrors={validation?.byClientKey[script.clientKey]}
-              removeButtonRef={getItemRef(index)}
-              onToggleExpanded={() => toggleExpanded(script.clientKey)}
-              onUpdate={(patch) => updateScript(index, patch)}
-              onMove={(delta) => moveScript(index, delta)}
-              onRemove={() => removeScript(index)}
-            />
-          ))}
+          {scripts.map((script, index) => {
+            const removalRef = getItemRef(index);
+            const reorderFallbackRef = reorderFocus.getItemFallbackRef(index);
+            const removeButtonRef = (node: HTMLButtonElement | null) => {
+              removalRef(node);
+              reorderFallbackRef(node);
+            };
+            return (
+              <PostJobScriptCard
+                key={script.clientKey}
+                script={script}
+                index={index}
+                totalCount={scripts.length}
+                idPrefix={idPrefix}
+                disabled={disabled}
+                expanded={isExpanded(script.clientKey)}
+                sqlDialect={sqlDialect}
+                allowedDatabase={allowedDatabase}
+                scriptErrors={validation?.byClientKey[script.clientKey]}
+                removeButtonRef={removeButtonRef}
+                reorderFocus={reorderFocus}
+                onToggleExpanded={() => toggleExpanded(script.clientKey)}
+                onUpdate={(patch) => updateScript(index, patch)}
+                onMove={(delta) => moveScript(index, delta)}
+                onRemove={() => removeScript(index)}
+              />
+            );
+          })}
         </ol>
       )}
     </div>

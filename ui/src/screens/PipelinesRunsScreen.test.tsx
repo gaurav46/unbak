@@ -14324,4 +14324,402 @@ describe('PipelinesRunsScreen', () => {
     expect(allChip).toHaveFocus();
     expect(liveStatus).toHaveTextContent('Showing 3 of 3 partitions.');
   });
+
+  it('preserves focus during run-history pagination fetches, hands off focus at page boundaries and single-page fallback, and updates a persistent live status region', async () => {
+    const user = userEvent.setup({ delay: null });
+
+    const makeRun = (index: number): Run => ({
+      id: `dddd0000-0000-4000-8011-${String(index).padStart(12, '0')}`,
+      pipeline_id: PIPELINE_CLAIMS,
+      pipeline_name: 'claims-to-iceberg-lake',
+      snapshot_id: null,
+      policy_version_id: '00000000-0000-4000-8009-000000000001',
+      status: 'committed',
+      read_mode: 'selective',
+      partitions_total: 4,
+      partitions_completed: 4,
+      data_committed: false,
+      post_job_results: [],
+      destination_targets: [],
+      partitions: [],
+      rows_in: 100,
+      rows_out: 100,
+      bytes_written: 512,
+      key_versions: {},
+      triggered_by: '00000000-0000-4000-8001-000000000005',
+      started_at: '2026-12-14T02:00:04Z',
+      finished_at: '2026-12-14T02:01:04Z',
+      commit_id: `commit-${index}`,
+      stage_id: `stage-${index}`,
+    });
+
+    const page1Runs = [makeRun(1), makeRun(2)];
+    const page2Runs = [makeRun(51), makeRun(52)];
+
+    const nextPageDeferred: { resolve: (() => void) | null } = { resolve: null };
+    let deferPage2 = true;
+    let shrinkToSinglePage = false;
+
+    server.use(
+      http.get(`${API_BASE}/runs`, async ({ request }) => {
+        const url = new URL(request.url);
+        const numericOffset = Number.parseInt(url.searchParams.get('offset') ?? '0', 10);
+        if (numericOffset === 0) {
+          return HttpResponse.json({
+            runs: page1Runs,
+            total: shrinkToSinglePage ? 2 : 60,
+            limit: 50,
+            offset: 0,
+            has_more: !shrinkToSinglePage,
+          });
+        }
+        if (deferPage2) {
+          await new Promise<void>((resolve) => {
+            nextPageDeferred.resolve = resolve;
+          });
+        }
+        return HttpResponse.json({
+          runs: page2Runs,
+          total: 60,
+          limit: 50,
+          offset: numericOffset,
+          has_more: false,
+        });
+      }),
+      http.get(`${API_BASE}/runs/:id`, ({ params }) => {
+        const found = [...page1Runs, ...page2Runs].find((r) => r.id === params.id);
+        return found ? HttpResponse.json(found) : undefined;
+      }),
+      http.get(`${API_BASE}/runs/:id/compliance-report`, () =>
+        HttpResponse.json({ error: { code: 'not_found', message: 'none' } }, { status: 404 }),
+      ),
+      http.get(`${API_BASE}/runs/:id/lineage`, () => HttpResponse.json([])),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+
+    const paginationNav = await screen.findByRole('navigation', {
+      name: /run history pagination/i,
+    });
+    const summaryStatus = within(paginationNav).getByRole('status');
+    expect(summaryStatus).toHaveAttribute('aria-live', 'polite');
+    expect(summaryStatus).toHaveAttribute('aria-atomic', 'true');
+    expect(summaryStatus).toHaveAttribute('tabindex', '-1');
+    expect(summaryStatus).toHaveTextContent(/Page 1 of 2 · Showing 1–2 of 60 runs/i);
+
+    const prevBtn = within(paginationNav).getByRole('button', { name: /^previous$/i });
+    const nextBtn = within(paginationNav).getByRole('button', { name: /^next$/i });
+
+    // Activate Next with keyboard: retains focus via aria-disabled + aria-busy while page 2 loads.
+    nextBtn.focus();
+    await user.keyboard('{Enter}');
+    await waitFor(() => {
+      expect(nextBtn).toHaveAttribute('aria-disabled', 'true');
+      expect(nextBtn).toHaveAttribute('aria-busy', 'true');
+    });
+    expect(nextBtn).not.toBeDisabled();
+    expect(nextBtn).toHaveFocus();
+
+    // Resolving final page disables Next and hands focus off to Previous.
+    nextPageDeferred.resolve?.();
+    await waitFor(() => {
+      expect(summaryStatus).toHaveTextContent(/Page 2 of 2 · Showing 51–52 of 60 runs/i);
+    });
+    expect(nextBtn).toBeDisabled();
+    expect(prevBtn).toBeEnabled();
+    expect(prevBtn).toHaveFocus();
+
+    // Activate Previous with keyboard: reaching page 1 disables Previous and hands focus off to Next.
+    await user.keyboard('{Enter}');
+    await waitFor(() => {
+      expect(summaryStatus).toHaveTextContent(/Page 1 of 2 · Showing 1–2 of 60 runs/i);
+    });
+    expect(prevBtn).toBeDisabled();
+    expect(nextBtn).toBeEnabled();
+    expect(nextBtn).toHaveFocus();
+
+    // Navigate back to page 2, then shrink total runs to a single page on Previous:
+    // both buttons become disabled, so focus falls back to the tabIndex={-1} summary status.
+    deferPage2 = false;
+    await user.keyboard('{Enter}');
+    await waitFor(() => {
+      expect(summaryStatus).toHaveTextContent(/Page 2 of 2/i);
+    });
+    expect(prevBtn).toHaveFocus();
+
+    shrinkToSinglePage = true;
+    await user.keyboard('{Enter}');
+    await waitFor(() => {
+      expect(summaryStatus).toHaveTextContent(/Page 1 of 1 · Showing 1–2 of 2 runs/i);
+    });
+    expect(prevBtn).toBeDisabled();
+    expect(nextBtn).toBeDisabled();
+    expect(summaryStatus).toHaveFocus();
+  });
+
+  it('retains focus during JobLogPanel Load more logs, restores focus to Job execution logs on final-page unmount, and keeps the log-count live region mounted', async () => {
+    const user = userEvent.setup({ delay: null });
+    const runId = '00000000-0000-4000-800c-000000000971';
+    const completedRun: Run = {
+      id: runId,
+      pipeline_id: PIPELINE_CLINICAL,
+      policy_version_id: '00000000-0000-4000-8009-000000000002',
+      snapshot_id: null,
+      status: 'committed',
+      read_mode: 'selective',
+      partitions: [
+        {
+          id: '00000000-0000-4000-800d-000000000971',
+          run_id: runId,
+          partition_id: 'dbo.Patients#0',
+          table_schema: 'dbo',
+          table_name: 'Patients',
+          spec: { kind: 'full_table' },
+          status: 'completed',
+          lease_owner: 'worker-01',
+          lease_expires_at: null,
+          attempts: 1,
+          max_attempts: 3,
+          error_kind: null,
+          error_detail: null,
+          write_manifest: null,
+        },
+      ],
+      partitions_total: 1,
+      partitions_completed: 1,
+      rows_in: 100,
+      rows_out: 100,
+      bytes_written: 1024,
+      key_versions: {},
+      triggered_by: '00000000-0000-4000-8001-000000000005',
+      started_at: '2026-12-06T02:00:00Z',
+      finished_at: '2026-12-06T02:01:00Z',
+      commit_id: 'commit-logs-focus-1',
+      stage_id: 'stage-logs-focus-1',
+      data_committed: true,
+      post_job_results: [],
+      destination_targets: [],
+    };
+
+    const page2Deferred: { resolve: (() => void) | null } = { resolve: null };
+
+    server.use(
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json(runListPage([completedRun]))),
+      http.get(`${API_BASE}/runs/${runId}`, () => HttpResponse.json(completedRun)),
+      http.get(`${API_BASE}/runs/${runId}/compliance-report`, () =>
+        HttpResponse.json({ error: { code: 'not_found', message: 'none' } }, { status: 404 }),
+      ),
+      http.get(`${API_BASE}/runs/${runId}/lineage`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/runs/${runId}/logs`, async ({ request }) => {
+        const url = new URL(request.url);
+        const cursor = url.searchParams.get('cursor');
+        if (cursor === '1') {
+          await new Promise<void>((resolve) => {
+            page2Deferred.resolve = resolve;
+          });
+          return HttpResponse.json({
+            run_id: runId,
+            entries: [
+              {
+                seq: 2,
+                timestamp: '2026-12-06T02:00:05Z',
+                level: 'info',
+                partition_id: 'dbo.Patients#0',
+                attempt: 1,
+                message: 'Final log line seq 2',
+              },
+            ],
+            total_retained: 2,
+            total_matching: 2,
+            dropped_count: 0,
+            truncated: false,
+            next_cursor: null,
+            available_partitions: ['dbo.Patients#0'],
+            available_attempts: [1],
+          });
+        }
+        return HttpResponse.json({
+          run_id: runId,
+          entries: [
+            {
+              seq: 1,
+              timestamp: '2026-12-06T02:00:00Z',
+              level: 'info',
+              partition_id: 'dbo.Patients#0',
+              attempt: 1,
+              message: 'Initial log line seq 1',
+            },
+          ],
+          total_retained: 2,
+          total_matching: 2,
+          dropped_count: 0,
+          truncated: false,
+          next_cursor: 1,
+          available_partitions: ['dbo.Patients#0'],
+          available_attempts: [1],
+        });
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+    const runArticle = await screen.findByRole('article', { name: `Run ${runId}` });
+    await user.click(within(runArticle).getByRole('tab', { name: /^job log$/i }));
+
+    expect(await within(runArticle).findByText('Initial log line seq 1')).toBeInTheDocument();
+    const logsRegion = within(runArticle).getByRole('region', { name: 'Job execution logs' });
+
+    const logCountStatus = within(runArticle)
+      .getAllByRole('status')
+      .find((el) => /Showing 1 of 2 lines/i.test(el.textContent ?? ''));
+    expect(logCountStatus).toBeDefined();
+    expect(logCountStatus).toHaveAttribute('aria-live', 'polite');
+    expect(logCountStatus).toHaveAttribute('aria-atomic', 'true');
+    expect(logCountStatus).toHaveAttribute('tabindex', '-1');
+
+    const loadMoreBtn = within(runArticle).getByRole('button', { name: /^load more logs$/i });
+    loadMoreBtn.focus();
+    await user.keyboard('{Enter}');
+
+    // Focus remains on the soft-disabled pending button during the request.
+    await waitFor(() => {
+      expect(loadMoreBtn).toHaveAttribute('aria-disabled', 'true');
+      expect(loadMoreBtn).toHaveAttribute('aria-busy', 'true');
+    });
+    expect(loadMoreBtn).not.toBeDisabled();
+    expect(loadMoreBtn).toHaveFocus();
+
+    // Resolving the final page unmounts the button, moves focus to Job execution logs,
+    // and keeps the same log-count live status node mounted with the updated count.
+    page2Deferred.resolve?.();
+    expect(await within(runArticle).findByText('Final log line seq 2')).toBeInTheDocument();
+    expect(
+      within(runArticle).queryByRole('button', { name: /load more logs/i }),
+    ).not.toBeInTheDocument();
+    expect(logsRegion).toHaveFocus();
+    expect(logCountStatus).toBeInTheDocument();
+    expect(logCountStatus).toHaveTextContent('Showing 2 of 2 lines');
+  });
+
+  it('retains focus during active-run Check for newer logs and announces tail status in a persistent pre-mounted live region', async () => {
+    const user = userEvent.setup({ delay: null });
+    const runId = '00000000-0000-4000-800c-000000000972';
+    const activeRun: Run = {
+      id: runId,
+      pipeline_id: PIPELINE_CLINICAL,
+      policy_version_id: '00000000-0000-4000-8009-000000000002',
+      snapshot_id: null,
+      status: 'running',
+      read_mode: 'selective',
+      partitions: [
+        {
+          id: '00000000-0000-4000-800d-000000000972',
+          run_id: runId,
+          partition_id: 'dbo.Patients#0',
+          table_schema: 'dbo',
+          table_name: 'Patients',
+          spec: { kind: 'full_table' },
+          status: 'leased',
+          lease_owner: 'worker-01',
+          lease_expires_at: null,
+          attempts: 1,
+          max_attempts: 3,
+          error_kind: null,
+          error_detail: null,
+          write_manifest: null,
+        },
+      ],
+      partitions_total: 1,
+      partitions_completed: 0,
+      rows_in: 50,
+      rows_out: 50,
+      bytes_written: 512,
+      key_versions: {},
+      triggered_by: '00000000-0000-4000-8001-000000000005',
+      started_at: '2026-12-06T02:00:00Z',
+      finished_at: null,
+      commit_id: null,
+      stage_id: 'stage-logs-tail-1',
+      data_committed: false,
+      post_job_results: [],
+      destination_targets: [],
+    };
+
+    const tailCheckDeferred: { resolve: (() => void) | null } = { resolve: null };
+
+    server.use(
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json(runListPage([activeRun]))),
+      http.get(`${API_BASE}/runs/${runId}`, () => HttpResponse.json(activeRun)),
+      http.get(`${API_BASE}/runs/${runId}/logs`, async ({ request }) => {
+        const url = new URL(request.url);
+        if (url.searchParams.get('cursor') === '1') {
+          await new Promise<void>((resolve) => {
+            tailCheckDeferred.resolve = resolve;
+          });
+          return HttpResponse.json({
+            run_id: runId,
+            entries: [],
+            total_retained: 1,
+            total_matching: 1,
+            dropped_count: 0,
+            truncated: false,
+            next_cursor: null,
+            available_partitions: ['dbo.Patients#0'],
+            available_attempts: [1],
+          });
+        }
+        return HttpResponse.json({
+          run_id: runId,
+          entries: [
+            {
+              seq: 1,
+              timestamp: '2026-12-06T02:00:00Z',
+              level: 'info',
+              partition_id: 'dbo.Patients#0',
+              attempt: 1,
+              message: 'Active tail line seq 1',
+            },
+          ],
+          total_retained: 1,
+          total_matching: 1,
+          dropped_count: 0,
+          truncated: false,
+          next_cursor: null,
+          available_partitions: ['dbo.Patients#0'],
+          available_attempts: [1],
+        });
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+    const runArticle = await screen.findByRole('article', { name: `Run ${runId}` });
+    await user.click(within(runArticle).getByRole('tab', { name: /^job log$/i }));
+
+    expect(await within(runArticle).findByText('Active tail line seq 1')).toBeInTheDocument();
+
+    const logPanel = within(runArticle).getByRole('tabpanel');
+    const statusRegionsBefore = within(logPanel).getAllByRole('status');
+    const tailLiveRegion = statusRegionsBefore.find((el) => (el.textContent ?? '').trim() === '');
+    expect(tailLiveRegion).toBeDefined();
+    expect(tailLiveRegion).toHaveAttribute('aria-live', 'polite');
+    expect(tailLiveRegion).toHaveAttribute('aria-atomic', 'true');
+
+    const checkTailBtn = within(logPanel).getByRole('button', { name: /^check for newer logs$/i });
+    checkTailBtn.focus();
+    await user.keyboard('{Enter}');
+
+    await waitFor(() => {
+      expect(checkTailBtn).toHaveAttribute('aria-disabled', 'true');
+      expect(checkTailBtn).toHaveAttribute('aria-busy', 'true');
+    });
+    expect(checkTailBtn).not.toBeDisabled();
+    expect(checkTailBtn).toHaveFocus();
+
+    tailCheckDeferred.resolve?.();
+    await waitFor(() => {
+      expect(tailLiveRegion).toHaveTextContent('No newer log lines yet.');
+    });
+    expect(checkTailBtn).toHaveFocus();
+    expect(checkTailBtn).not.toHaveAttribute('aria-busy', 'true');
+    expect(checkTailBtn).not.toHaveAttribute('aria-disabled', 'true');
+  });
 });

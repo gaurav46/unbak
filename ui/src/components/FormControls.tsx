@@ -8,8 +8,13 @@ import {
   type ComponentPropsWithRef,
   type ReactNode,
 } from 'react';
-import { CircleExclamationPoint, LoaderCircle, X } from 'lucide-react';
-import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
+import { ArrowDown, ArrowUp, CircleExclamationPoint, LoaderCircle, X } from 'lucide-react';
+import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
+import {
+  useDismissFocusRestore,
+  type ReorderDirection,
+  type UseListReorderFocusResult,
+} from '../lib/useDismissFocusRestore';
 
 function cx(...classes: readonly (string | false | null | undefined)[]): string {
   return classes.filter(Boolean).join(' ');
@@ -445,7 +450,10 @@ export function focusFirstCheckbox(target: ParentNode | string | null | undefine
   return false;
 }
 
-export type CheckboxProps = Omit<ComponentPropsWithRef<'input'>, 'type'>;
+export interface CheckboxProps extends Omit<ComponentPropsWithRef<'input'>, 'type'> {
+  /** Marks the checkbox invalid with `aria-invalid="true"` and a rose error border/ring. */
+  invalid?: boolean;
+}
 
 /**
  * Shared native checkbox that preserves `appearance: auto` and the global
@@ -454,6 +462,7 @@ export type CheckboxProps = Omit<ComponentPropsWithRef<'input'>, 'type'>;
  * receive `aria-invalid="true"` and merge the group's error ID into `aria-describedby`.
  */
 export function Checkbox({
+  invalid = false,
   className,
   disabled,
   'aria-invalid': ariaInvalid,
@@ -464,8 +473,18 @@ export function Checkbox({
   const isDisabled = Boolean(disabled || group?.disabled);
   const applyGroupError = Boolean(group?.hasError && !isDisabled);
 
-  const resolvedAriaInvalid =
-    ariaInvalid !== undefined ? ariaInvalid : applyGroupError ? true : undefined;
+  const resolvedAriaInvalid = invalid
+    ? true
+    : ariaInvalid !== undefined
+      ? ariaInvalid
+      : applyGroupError
+        ? true
+        : undefined;
+  const isInvalid = Boolean(
+    resolvedAriaInvalid !== undefined &&
+    resolvedAriaInvalid !== false &&
+    resolvedAriaInvalid !== 'false',
+  );
 
   const describedByTokens: string[] = [];
   if (ariaDescribedBy) {
@@ -484,7 +503,11 @@ export function Checkbox({
       disabled={disabled}
       aria-invalid={resolvedAriaInvalid}
       aria-describedby={resolvedAriaDescribedBy}
-      className={cx('h-4 w-4 rounded border border-outline accent-primary', className)}
+      className={cx(
+        'h-4 w-4 rounded border accent-primary',
+        isInvalid ? INVALID_BORDER_CLASS : VALID_BORDER_CLASS,
+        className,
+      )}
     />
   );
 }
@@ -888,4 +911,109 @@ const HEADING_LEVEL_CLASSES: Record<HeadingLevel, string> = {
 export function Heading({ level, as, className, ...props }: HeadingProps) {
   const Tag = as ?? (level === 'page' ? 'h1' : 'h2');
   return <Tag {...props} className={cx(HEADING_LEVEL_CLASSES[level], className)} />;
+}
+
+type ReorderButtonsVariant = 'outlined' | 'ghost';
+
+export interface ReorderButtonsProps {
+  /** 0-based index of the item in the ordered list. */
+  index: number;
+  /** Total number of items in the ordered list. */
+  totalCount: number;
+  /** Accessible name (`aria-label`) for the move-up button (WCAG 2.2 ARIA14). */
+  moveUpLabel: string;
+  /** Accessible name (`aria-label`) for the move-down button (WCAG 2.2 ARIA14). */
+  moveDownLabel: string;
+  /**
+   * Human-readable item label announced via the persistent polite live region after reordering,
+   * e.g. `"Moved Refresh Views to position 1 of 3"` (WCAG 2.2 SC 4.1.3, ARIA22).
+   */
+  itemLabel: string;
+  /** Called with `-1` (up) or `1` (down) when an enabled reorder button is activated. */
+  onMove: (delta: -1 | 1) => void;
+  /** Disables both reorder buttons (for example, in read-only mode). */
+  disabled?: boolean;
+  /**
+   * Optional `useListReorderFocus` controller for deterministic post-reorder focus management
+   * (WCAG 2.2 SC 2.4.3, G59).
+   */
+  reorderFocus?: Pick<UseListReorderFocusResult, 'getButtonRef' | 'queueReorderFocus'>;
+  /** Visual button style matching existing list editors. Defaults to `'ghost'`. */
+  variant?: ReorderButtonsVariant;
+  /** Optional extra classes merged onto each reorder button. */
+  buttonClassName?: string;
+  /** Optional `data-testid` for the move-up button. */
+  moveUpTestId?: string;
+  /** Optional `data-testid` for the move-down button. */
+  moveDownTestId?: string;
+}
+
+const REORDER_BUTTON_VARIANTS: Record<ReorderButtonsVariant, string> = {
+  outlined:
+    'rounded-md border border-outline p-1 text-slate-700 transition hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-40',
+  ghost:
+    'rounded p-1 text-slate-500 hover:bg-slate-200/70 hover:text-slate-800 disabled:opacity-35',
+};
+
+/**
+ * Shared accessible move-up and move-down buttons for ordered lists.
+ *
+ * Wires `aria-label` (ARIA14), native boundary `disabled` states, `useListReorderFocus` refs and
+ * post-commit focus handoff (WCAG 2.2 SC 2.4.3, G59), and polite `role="status"` announcements via
+ * `useLiveAnnounce` (WCAG 2.2 SC 4.1.3, ARIA22).
+ */
+export function ReorderButtons({
+  index,
+  totalCount,
+  moveUpLabel,
+  moveDownLabel,
+  itemLabel,
+  onMove,
+  disabled = false,
+  reorderFocus,
+  variant = 'ghost',
+  buttonClassName,
+  moveUpTestId,
+  moveDownTestId,
+}: ReorderButtonsProps) {
+  const announce = useLiveAnnounce();
+  const upButtonRef = reorderFocus?.getButtonRef(index, 'up');
+  const downButtonRef = reorderFocus?.getButtonRef(index, 'down');
+  const classes = cx(REORDER_BUTTON_VARIANTS[variant], buttonClassName);
+
+  const handleMove = (delta: -1 | 1) => {
+    const targetIndex = index + delta;
+    if (disabled || targetIndex < 0 || targetIndex >= totalCount) return;
+    const direction: ReorderDirection = delta === -1 ? 'up' : 'down';
+    reorderFocus?.queueReorderFocus(targetIndex, direction);
+    onMove(delta);
+    announce(`Moved ${itemLabel} to position ${targetIndex + 1} of ${totalCount}`);
+  };
+
+  return (
+    <>
+      <button
+        ref={upButtonRef}
+        type="button"
+        disabled={disabled || index === 0}
+        onClick={() => handleMove(-1)}
+        aria-label={moveUpLabel}
+        data-testid={moveUpTestId}
+        className={classes}
+      >
+        <ArrowUp className="h-3.5 w-3.5" aria-hidden="true" />
+      </button>
+      <button
+        ref={downButtonRef}
+        type="button"
+        disabled={disabled || index >= totalCount - 1}
+        onClick={() => handleMove(1)}
+        aria-label={moveDownLabel}
+        data-testid={moveDownTestId}
+        className={classes}
+      >
+        <ArrowDown className="h-3.5 w-3.5" aria-hidden="true" />
+      </button>
+    </>
+  );
 }

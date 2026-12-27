@@ -12,8 +12,6 @@ import {
   type SubmitEvent,
 } from 'react';
 import {
-  ArrowDown,
-  ArrowUp,
   ArrowUpRight,
   BookmarkPlus,
   ChevronDown,
@@ -62,7 +60,11 @@ import {
 } from '../lib/lowerEnvGuardrails';
 import { POLICY_COLUMN_ACTIONS, POLICY_ROW_OVERRIDE_ACTIONS } from '../lib/policyJson';
 import { isModifiedClick, serializeRoute } from '../lib/router';
-import { useDismissFocusRestore, useListRemovalFocus } from '../lib/useDismissFocusRestore';
+import {
+  useDismissFocusRestore,
+  useListRemovalFocus,
+  useListReorderFocus,
+} from '../lib/useDismissFocusRestore';
 import { useTokenizationKeyPicker } from '../lib/useTokenizationKeyPicker';
 import {
   actionSupportsConsistentWith,
@@ -98,6 +100,7 @@ import {
   FormErrorSummary,
   FormField,
   OutlinedButton,
+  ReorderButtons,
   Select,
   TextInput,
   Heading,
@@ -1027,6 +1030,11 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
       fallbackRefs: [closeButtonRef],
       fallbackToMainContent: false,
     });
+  const pathRuleReorderFocus = useListReorderFocus({
+    fallbackRef: addPathRuleButtonRef,
+    fallbackRefs: [closeButtonRef],
+    fallbackToMainContent: false,
+  });
 
   const updateSemiStructuredParams = (
     nextRules: PathRuleParam[],
@@ -1115,6 +1123,11 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
       fallbackRefs: [closeButtonRef],
       fallbackToMainContent: false,
     });
+  const regexRuleReorderFocus = useListReorderFocus({
+    fallbackRef: addRegexRuleButtonRef,
+    fallbackRefs: [closeButtonRef],
+    fallbackToMainContent: false,
+  });
 
   const updateRegexMaskParams = (
     nextRules: RegexRuleParam[],
@@ -2370,6 +2383,16 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                       ? 'XPath must start with `/`.'
                       : null;
 
+              const pathRuleLabel = trimmedPath
+                ? `path rule ${trimmedPath}`
+                : `path rule ${idx + 1}`;
+              const pathDeleteRef = getPathRuleDeleteBtnRef(idx);
+              const pathFallbackRef = pathRuleReorderFocus.getItemFallbackRef(idx);
+              const setPathDeleteBtnRef = (node: HTMLButtonElement | null) => {
+                pathDeleteRef(node);
+                pathFallbackRef(node);
+              };
+
               return (
                 <div
                   key={`path-rule-${idx}`}
@@ -2382,26 +2405,18 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                     </span>
                     {editable && (
                       <div className="flex items-center gap-1">
+                        <ReorderButtons
+                          index={idx}
+                          totalCount={currentPathRules.length}
+                          moveUpLabel={`Move path rule ${idx + 1} up`}
+                          moveDownLabel={`Move path rule ${idx + 1} down`}
+                          itemLabel={pathRuleLabel}
+                          onMove={(delta) => handleMovePathRule(idx, delta)}
+                          reorderFocus={pathRuleReorderFocus}
+                          variant="ghost"
+                        />
                         <button
-                          type="button"
-                          aria-label={`Move path rule ${idx + 1} up`}
-                          disabled={idx === 0}
-                          onClick={() => handleMovePathRule(idx, -1)}
-                          className="rounded p-1 text-slate-500 hover:bg-slate-200/70 hover:text-slate-800 disabled:opacity-35"
-                        >
-                          <ArrowUp className="h-3.5 w-3.5" aria-hidden="true" />
-                        </button>
-                        <button
-                          type="button"
-                          aria-label={`Move path rule ${idx + 1} down`}
-                          disabled={idx === currentPathRules.length - 1}
-                          onClick={() => handleMovePathRule(idx, 1)}
-                          className="rounded p-1 text-slate-500 hover:bg-slate-200/70 hover:text-slate-800 disabled:opacity-35"
-                        >
-                          <ArrowDown className="h-3.5 w-3.5" aria-hidden="true" />
-                        </button>
-                        <button
-                          ref={getPathRuleDeleteBtnRef(idx)}
+                          ref={setPathDeleteBtnRef}
                           type="button"
                           aria-label={`Delete path rule ${idx + 1}`}
                           disabled={currentPathRules.length <= 1}
@@ -2647,6 +2662,17 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                   : null;
               const patternError = !inspection.valid ? inspection.error : arityError;
 
+              const trimmedPattern = rule.pattern.trim();
+              const regexRuleLabel = trimmedPattern
+                ? `regex rule ${trimmedPattern}`
+                : `regex rule ${idx + 1}`;
+              const regexDeleteRef = getRegexRuleDeleteBtnRef(idx);
+              const regexFallbackRef = regexRuleReorderFocus.getItemFallbackRef(idx);
+              const setRegexDeleteBtnRef = (node: HTMLButtonElement | null) => {
+                regexDeleteRef(node);
+                regexFallbackRef(node);
+              };
+
               return (
                 <div
                   key={`regex-rule-${idx}`}
@@ -2659,26 +2685,18 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                     </span>
                     {editable && (
                       <div className="flex items-center gap-1">
+                        <ReorderButtons
+                          index={idx}
+                          totalCount={currentRegexRules.length}
+                          moveUpLabel={`Move regex rule ${idx + 1} up`}
+                          moveDownLabel={`Move regex rule ${idx + 1} down`}
+                          itemLabel={regexRuleLabel}
+                          onMove={(delta) => handleMoveRegexRule(idx, delta)}
+                          reorderFocus={regexRuleReorderFocus}
+                          variant="ghost"
+                        />
                         <button
-                          type="button"
-                          aria-label={`Move regex rule ${idx + 1} up`}
-                          disabled={idx === 0}
-                          onClick={() => handleMoveRegexRule(idx, -1)}
-                          className="rounded p-1 text-slate-500 hover:bg-slate-200/70 hover:text-slate-800 disabled:opacity-35"
-                        >
-                          <ArrowUp className="h-3.5 w-3.5" aria-hidden="true" />
-                        </button>
-                        <button
-                          type="button"
-                          aria-label={`Move regex rule ${idx + 1} down`}
-                          disabled={idx === currentRegexRules.length - 1}
-                          onClick={() => handleMoveRegexRule(idx, 1)}
-                          className="rounded p-1 text-slate-500 hover:bg-slate-200/70 hover:text-slate-800 disabled:opacity-35"
-                        >
-                          <ArrowDown className="h-3.5 w-3.5" aria-hidden="true" />
-                        </button>
-                        <button
-                          ref={getRegexRuleDeleteBtnRef(idx)}
+                          ref={setRegexDeleteBtnRef}
                           type="button"
                           aria-label={`Delete regex rule ${idx + 1}`}
                           disabled={currentRegexRules.length <= 1}

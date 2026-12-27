@@ -17,7 +17,8 @@ use tokio_util::sync::CancellationToken;
 use crate::error::Result;
 use crate::events::{EventHub, EventSeverity, RealtimeEventDraft, RealtimeEventKind};
 use crate::models::{
-    PipelineFailureAlert, ScheduledTickOutcome, TimeoutWatchdogOutcome, WorkerFleetTransition,
+    Pipeline, PipelineFailureAlert, Run, ScheduledTickOutcome, TimeoutWatchdogOutcome,
+    WorkerFleetTransition,
 };
 use crate::store::MetadataStore;
 
@@ -26,6 +27,44 @@ pub const DEFAULT_SCHEDULER_TICK_INTERVAL: Duration = Duration::from_secs(15);
 
 /// Default sweep interval for passive worker liveness transition detection (`5 s`).
 pub const DEFAULT_WORKER_SWEEP_INTERVAL: Duration = Duration::from_secs(5);
+
+const SCHEDULER_ACTOR: &str = "system:scheduler";
+
+fn publish_scheduler_event(
+    events: &EventHub,
+    kind: RealtimeEventKind,
+    resource_kind: &str,
+    resource_id: String,
+    parent_id: Option<String>,
+    summary: String,
+    severity: EventSeverity,
+) {
+    events.publish(RealtimeEventDraft {
+        kind,
+        actor_id: None,
+        actor_username: SCHEDULER_ACTOR.to_owned(),
+        actor_role: SCHEDULER_ACTOR.to_owned(),
+        resource_kind: resource_kind.to_owned(),
+        resource_id,
+        parent_id,
+        route_context: None,
+        summary,
+        affected_user_ids: None,
+        severity,
+    });
+}
+
+fn short_run_id(run_id: uuid::Uuid) -> String {
+    let full = run_id.to_string();
+    full.get(..8).unwrap_or(full.as_str()).to_owned()
+}
+
+fn pipeline_label<'a>(pipeline: Option<&'a Pipeline>, run: &'a Run) -> &'a str {
+    pipeline
+        .map(|p| p.name.as_str())
+        .or(run.pipeline_name.as_deref())
+        .unwrap_or("pipeline")
+}
 
 /// Publish a single `worker_fleet_updated` WebSocket event for a discrete worker state transition.
 pub fn publish_worker_fleet_transition(events: &EventHub, transition: &WorkerFleetTransition) {
@@ -126,19 +165,15 @@ pub async fn run_scheduler_tick(
 
     let reaped_discovery_jobs = store.reap_expired_pending_discovery_jobs(now).await?;
     for job in reaped_discovery_jobs {
-        events.publish(RealtimeEventDraft {
-            kind: RealtimeEventKind::DiscoveryJobUpdated,
-            actor_id: None,
-            actor_username: "system:scheduler".to_owned(),
-            actor_role: "system:scheduler".to_owned(),
-            resource_kind: "discovery_job".to_owned(),
-            resource_id: job.id.to_string(),
-            parent_id: Some(job.connection_id.to_string()),
-            route_context: None,
-            summary: "Discovery scan timed out waiting for an active worker".to_owned(),
-            affected_user_ids: None,
-            severity: EventSeverity::Warning,
-        });
+        publish_scheduler_event(
+            events,
+            RealtimeEventKind::DiscoveryJobUpdated,
+            "discovery_job",
+            job.id.to_string(),
+            Some(job.connection_id.to_string()),
+            "Discovery scan timed out waiting for an active worker".to_owned(),
+            EventSeverity::Warning,
+        );
     }
 
     let timeout_outcomes = store.reap_timed_out_executions(now).await?;
@@ -154,187 +189,139 @@ fn publish_pipeline_failure_alert(
     run_id: uuid::Uuid,
     alert: &PipelineFailureAlert,
 ) {
-    match alert {
-        PipelineFailureAlert::Warning { pipeline } => {
-            events.publish(RealtimeEventDraft {
-                kind: RealtimeEventKind::PipelineFailureWarning,
-                actor_id: None,
-                actor_username: "system:scheduler".to_owned(),
-                actor_role: "system:scheduler".to_owned(),
-                resource_kind: "pipeline".to_owned(),
-                resource_id: pipeline.id.to_string(),
-                parent_id: Some(run_id.to_string()),
-                route_context: None,
-                summary: format!(
-                    "Pipeline \"{}\" reached {} consecutive failures (warning threshold: {})",
-                    pipeline.name,
-                    pipeline.consecutive_failures,
-                    pipeline.failure_warning_count.unwrap_or(0),
-                ),
-                affected_user_ids: None,
-                severity: EventSeverity::Warning,
-            });
-        }
-        PipelineFailureAlert::AutoDisabled { pipeline } => {
-            events.publish(RealtimeEventDraft {
-                kind: RealtimeEventKind::PipelineAutoDisabled,
-                actor_id: None,
-                actor_username: "system:scheduler".to_owned(),
-                actor_role: "system:scheduler".to_owned(),
-                resource_kind: "pipeline".to_owned(),
-                resource_id: pipeline.id.to_string(),
-                parent_id: Some(run_id.to_string()),
-                route_context: None,
-                summary: format!(
-                    "Pipeline \"{}\" schedule auto-paused after {} consecutive failures",
-                    pipeline.name, pipeline.consecutive_failures,
-                ),
-                affected_user_ids: None,
-                severity: EventSeverity::Warning,
-            });
-        }
-    }
+    let (kind, pipeline, summary) = match alert {
+        PipelineFailureAlert::Warning { pipeline } => (
+            RealtimeEventKind::PipelineFailureWarning,
+            pipeline,
+            format!(
+                "Pipeline \"{}\" reached {} consecutive failures (warning threshold: {})",
+                pipeline.name,
+                pipeline.consecutive_failures,
+                pipeline.failure_warning_count.unwrap_or(0),
+            ),
+        ),
+        PipelineFailureAlert::AutoDisabled { pipeline } => (
+            RealtimeEventKind::PipelineAutoDisabled,
+            pipeline,
+            format!(
+                "Pipeline \"{}\" schedule auto-paused after {} consecutive failures",
+                pipeline.name, pipeline.consecutive_failures,
+            ),
+        ),
+    };
+    publish_scheduler_event(
+        events,
+        kind,
+        "pipeline",
+        pipeline.id.to_string(),
+        Some(run_id.to_string()),
+        summary,
+        EventSeverity::Warning,
+    );
 }
 
 /// Publish real-time control-plane events for runs and partitions terminated by the timeout watchdog.
 pub fn publish_timeout_watchdog_outcomes(events: &EventHub, outcomes: &[TimeoutWatchdogOutcome]) {
     for outcome in outcomes {
-        match outcome {
+        let (run, pipeline, pipeline_alert) = match outcome {
             TimeoutWatchdogOutcome::RunTimedOut {
                 run,
                 pipeline,
                 pipeline_alert,
-                timeout_secs,
-                reason,
-            } => {
-                let run_short = run.id.to_string();
-                let short_prefix = run_short.get(..8).unwrap_or(run_short.as_str());
-                let pipeline_label = pipeline
-                    .as_ref()
-                    .map(|p| p.name.as_str())
-                    .or(run.pipeline_name.as_deref())
-                    .unwrap_or("pipeline");
-                events.publish(RealtimeEventDraft {
-                    kind: RealtimeEventKind::RunFailed,
-                    actor_id: None,
-                    actor_username: "system:scheduler".to_owned(),
-                    actor_role: "system:scheduler".to_owned(),
-                    resource_kind: "run".to_owned(),
-                    resource_id: run.id.to_string(),
-                    parent_id: run.pipeline_id.map(|id| id.to_string()),
-                    route_context: None,
-                    summary: format!(
-                        "Run {short_prefix} for \"{pipeline_label}\" failed: {reason}"
-                    ),
-                    affected_user_ids: None,
-                    severity: EventSeverity::Warning,
-                });
-                if let Some(pipe) = pipeline {
-                    events.publish(RealtimeEventDraft {
-                        kind: RealtimeEventKind::PipelineUpdated,
-                        actor_id: None,
-                        actor_username: "system:scheduler".to_owned(),
-                        actor_role: "system:scheduler".to_owned(),
-                        resource_kind: "pipeline".to_owned(),
-                        resource_id: pipe.id.to_string(),
-                        parent_id: Some(run.id.to_string()),
-                        route_context: None,
-                        summary: format!(
-                            "Pipeline \"{}\" run {} exceeded {}s timeout",
-                            pipe.name, short_prefix, timeout_secs
-                        ),
-                        affected_user_ids: None,
-                        severity: EventSeverity::Warning,
-                    });
-                }
-                if let Some(alert) = pipeline_alert {
-                    publish_pipeline_failure_alert(events, run.id, alert);
-                }
+                ..
             }
-            TimeoutWatchdogOutcome::PartitionTimedOut {
-                partition,
+            | TimeoutWatchdogOutcome::PartitionTimedOut {
                 run,
                 pipeline,
                 pipeline_alert,
+                ..
+            } => (run, pipeline.as_ref(), pipeline_alert.as_ref()),
+        };
+
+        let short_prefix = short_run_id(run.id);
+        let label = pipeline_label(pipeline, run);
+
+        match outcome {
+            TimeoutWatchdogOutcome::PartitionTimedOut {
+                partition,
                 timeout_secs,
-                will_retry,
-                reason,
+                will_retry: true,
+                ..
             } => {
-                let run_short = run.id.to_string();
-                let short_prefix = run_short.get(..8).unwrap_or(run_short.as_str());
-                let pipeline_label = pipeline
-                    .as_ref()
-                    .map(|p| p.name.as_str())
-                    .or(run.pipeline_name.as_deref())
-                    .unwrap_or("pipeline");
-                if *will_retry {
-                    events.publish(RealtimeEventDraft {
-                        kind: RealtimeEventKind::RunUpdated,
-                        actor_id: None,
-                        actor_username: "system:scheduler".to_owned(),
-                        actor_role: "system:scheduler".to_owned(),
-                        resource_kind: "run".to_owned(),
-                        resource_id: run.id.to_string(),
-                        parent_id: Some(partition.id.to_string()),
-                        route_context: None,
-                        summary: format!(
-                            "Partition {} on run {} (\"{}\") timed out after {}s; retry scheduled (attempt {}/{})",
-                            partition.partition_id,
-                            short_prefix,
-                            pipeline_label,
-                            timeout_secs,
-                            partition.attempts,
-                            partition.max_attempts,
-                        ),
-                        affected_user_ids: None,
-                        severity: EventSeverity::Warning,
-                    });
-                } else {
-                    events.publish(RealtimeEventDraft {
-                        kind: RealtimeEventKind::RunFailed,
-                        actor_id: None,
-                        actor_username: "system:scheduler".to_owned(),
-                        actor_role: "system:scheduler".to_owned(),
-                        resource_kind: "run".to_owned(),
-                        resource_id: run.id.to_string(),
-                        parent_id: run.pipeline_id.map(|id| id.to_string()),
-                        route_context: None,
-                        summary: format!(
-                            "Run {short_prefix} for \"{pipeline_label}\" failed: {reason}"
-                        ),
-                        affected_user_ids: None,
-                        severity: EventSeverity::Warning,
-                    });
-                }
-                if let Some(pipe) = pipeline {
-                    events.publish(RealtimeEventDraft {
-                        kind: RealtimeEventKind::PipelineUpdated,
-                        actor_id: None,
-                        actor_username: "system:scheduler".to_owned(),
-                        actor_role: "system:scheduler".to_owned(),
-                        resource_kind: "pipeline".to_owned(),
-                        resource_id: pipe.id.to_string(),
-                        parent_id: Some(run.id.to_string()),
-                        route_context: None,
-                        summary: if *will_retry {
-                            format!(
-                                "Pipeline \"{}\" partition {} timed out after {}s (retrying)",
-                                pipe.name, partition.partition_id, timeout_secs
-                            )
-                        } else {
-                            format!(
-                                "Pipeline \"{}\" failed after partition {} exceeded {}s timeout",
-                                pipe.name, partition.partition_id, timeout_secs
-                            )
-                        },
-                        affected_user_ids: None,
-                        severity: EventSeverity::Warning,
-                    });
-                }
-                if let Some(alert) = pipeline_alert {
-                    publish_pipeline_failure_alert(events, run.id, alert);
-                }
+                publish_scheduler_event(
+                    events,
+                    RealtimeEventKind::RunUpdated,
+                    "run",
+                    run.id.to_string(),
+                    Some(partition.id.to_string()),
+                    format!(
+                        "Partition {} on run {} (\"{}\") timed out after {}s; retry scheduled (attempt {}/{})",
+                        partition.partition_id,
+                        short_prefix,
+                        label,
+                        timeout_secs,
+                        partition.attempts,
+                        partition.max_attempts,
+                    ),
+                    EventSeverity::Warning,
+                );
             }
+            TimeoutWatchdogOutcome::RunTimedOut { reason, .. }
+            | TimeoutWatchdogOutcome::PartitionTimedOut {
+                will_retry: false,
+                reason,
+                ..
+            } => {
+                publish_scheduler_event(
+                    events,
+                    RealtimeEventKind::RunFailed,
+                    "run",
+                    run.id.to_string(),
+                    run.pipeline_id.map(|id| id.to_string()),
+                    format!("Run {short_prefix} for \"{label}\" failed: {reason}"),
+                    EventSeverity::Warning,
+                );
+            }
+        }
+
+        if let Some(pipe) = pipeline {
+            let summary = match outcome {
+                TimeoutWatchdogOutcome::RunTimedOut { timeout_secs, .. } => format!(
+                    "Pipeline \"{}\" run {} exceeded {}s timeout",
+                    pipe.name, short_prefix, timeout_secs
+                ),
+                TimeoutWatchdogOutcome::PartitionTimedOut {
+                    partition,
+                    timeout_secs,
+                    will_retry: true,
+                    ..
+                } => format!(
+                    "Pipeline \"{}\" partition {} timed out after {}s (retrying)",
+                    pipe.name, partition.partition_id, timeout_secs
+                ),
+                TimeoutWatchdogOutcome::PartitionTimedOut {
+                    partition,
+                    timeout_secs,
+                    will_retry: false,
+                    ..
+                } => format!(
+                    "Pipeline \"{}\" failed after partition {} exceeded {}s timeout",
+                    pipe.name, partition.partition_id, timeout_secs
+                ),
+            };
+            publish_scheduler_event(
+                events,
+                RealtimeEventKind::PipelineUpdated,
+                "pipeline",
+                pipe.id.to_string(),
+                Some(run.id.to_string()),
+                summary,
+                EventSeverity::Warning,
+            );
+        }
+
+        if let Some(alert) = pipeline_alert {
+            publish_pipeline_failure_alert(events, run.id, alert);
         }
     }
 }
@@ -344,39 +331,30 @@ pub fn publish_scheduled_tick_outcomes(events: &EventHub, outcomes: &[ScheduledT
     for outcome in outcomes {
         match outcome {
             ScheduledTickOutcome::Started { pipeline, run } => {
-                let run_short = run.id.to_string();
-                let short_prefix = run_short.get(..8).unwrap_or(run_short.as_str());
-                events.publish(RealtimeEventDraft {
-                    kind: RealtimeEventKind::RunStarted,
-                    actor_id: None,
-                    actor_username: "system:scheduler".to_owned(),
-                    actor_role: "system:scheduler".to_owned(),
-                    resource_kind: "run".to_owned(),
-                    resource_id: run.id.to_string(),
-                    parent_id: Some(pipeline.id.to_string()),
-                    route_context: None,
-                    summary: format!(
+                let short_prefix = short_run_id(run.id);
+                publish_scheduler_event(
+                    events,
+                    RealtimeEventKind::RunStarted,
+                    "run",
+                    run.id.to_string(),
+                    Some(pipeline.id.to_string()),
+                    format!(
                         "Scheduler started run {} for \"{}\" ({} partitions)",
                         short_prefix,
                         pipeline.name,
                         run.partitions.len()
                     ),
-                    affected_user_ids: None,
-                    severity: EventSeverity::Info,
-                });
-                events.publish(RealtimeEventDraft {
-                    kind: RealtimeEventKind::PipelineUpdated,
-                    actor_id: None,
-                    actor_username: "system:scheduler".to_owned(),
-                    actor_role: "system:scheduler".to_owned(),
-                    resource_kind: "pipeline".to_owned(),
-                    resource_id: pipeline.id.to_string(),
-                    parent_id: None,
-                    route_context: None,
-                    summary: format!("Scheduler updated next run for \"{}\"", pipeline.name),
-                    affected_user_ids: None,
-                    severity: EventSeverity::Info,
-                });
+                    EventSeverity::Info,
+                );
+                publish_scheduler_event(
+                    events,
+                    RealtimeEventKind::PipelineUpdated,
+                    "pipeline",
+                    pipeline.id.to_string(),
+                    None,
+                    format!("Scheduler updated next run for \"{}\"", pipeline.name),
+                    EventSeverity::Info,
+                );
             }
             ScheduledTickOutcome::Skipped {
                 pipeline, reason, ..
@@ -426,19 +404,15 @@ pub fn publish_scheduled_tick_outcomes(events: &EventHub, outcomes: &[ScheduledT
                     }
                     other => format!("Scheduler skipped \"{}\" ({other})", pipeline.name),
                 };
-                events.publish(RealtimeEventDraft {
-                    kind: RealtimeEventKind::PipelineUpdated,
-                    actor_id: None,
-                    actor_username: "system:scheduler".to_owned(),
-                    actor_role: "system:scheduler".to_owned(),
-                    resource_kind: "pipeline".to_owned(),
-                    resource_id: pipeline.id.to_string(),
-                    parent_id: None,
-                    route_context: None,
+                publish_scheduler_event(
+                    events,
+                    RealtimeEventKind::PipelineUpdated,
+                    "pipeline",
+                    pipeline.id.to_string(),
+                    None,
                     summary,
-                    affected_user_ids: None,
-                    severity: EventSeverity::Warning,
-                });
+                    EventSeverity::Warning,
+                );
             }
             ScheduledTickOutcome::Deferred {
                 pipeline,
@@ -446,39 +420,31 @@ pub fn publish_scheduled_tick_outcomes(events: &EventHub, outcomes: &[ScheduledT
                 queued_new_job,
             } => {
                 if *queued_new_job {
-                    events.publish(RealtimeEventDraft {
-                        kind: RealtimeEventKind::DiscoveryJobUpdated,
-                        actor_id: None,
-                        actor_username: "system:scheduler".to_owned(),
-                        actor_role: "system:scheduler".to_owned(),
-                        resource_kind: "discovery_job".to_owned(),
-                        resource_id: discovery_job.id.to_string(),
-                        parent_id: Some(discovery_job.connection_id.to_string()),
-                        route_context: None,
-                        summary: format!(
+                    publish_scheduler_event(
+                        events,
+                        RealtimeEventKind::DiscoveryJobUpdated,
+                        "discovery_job",
+                        discovery_job.id.to_string(),
+                        Some(discovery_job.connection_id.to_string()),
+                        format!(
                             "Scheduler queued pre-run freshness discovery scan for \"{}\"",
                             pipeline.name
                         ),
-                        affected_user_ids: None,
-                        severity: EventSeverity::Info,
-                    });
+                        EventSeverity::Info,
+                    );
                 }
-                events.publish(RealtimeEventDraft {
-                    kind: RealtimeEventKind::PipelineUpdated,
-                    actor_id: None,
-                    actor_username: "system:scheduler".to_owned(),
-                    actor_role: "system:scheduler".to_owned(),
-                    resource_kind: "pipeline".to_owned(),
-                    resource_id: pipeline.id.to_string(),
-                    parent_id: None,
-                    route_context: None,
-                    summary: format!(
+                publish_scheduler_event(
+                    events,
+                    RealtimeEventKind::PipelineUpdated,
+                    "pipeline",
+                    pipeline.id.to_string(),
+                    None,
+                    format!(
                         "Scheduler deferred \"{}\" pending pre-run schema freshness check",
                         pipeline.name
                     ),
-                    affected_user_ids: None,
-                    severity: EventSeverity::Info,
-                });
+                    EventSeverity::Info,
+                );
             }
         }
     }
@@ -519,4 +485,362 @@ pub fn spawn_scheduler(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use jiff::Timestamp;
+    use uuid::Uuid;
+
+    use super::{
+        SCHEDULER_ACTOR, pipeline_label, publish_timeout_watchdog_outcomes,
+        publish_worker_fleet_transition, short_run_id,
+    };
+    use crate::events::{EventHub, EventSeverity, RealtimeEvent, RealtimeEventKind};
+    use crate::models::{
+        DestinationNamespaceMode, DriftPolicy, PartitionStatus, Pipeline, PipelineFailureAlert,
+        PlannedReadMode, Run, RunPartition, RunStatus, TargetMode, TimeoutWatchdogOutcome,
+        WorkerFleetTransition,
+    };
+
+    fn sample_pipeline(id: Uuid, name: &str) -> Pipeline {
+        Pipeline {
+            id,
+            name: name.to_owned(),
+            connection_id: Uuid::new_v4(),
+            sink_id: Uuid::new_v4(),
+            policy_id: Uuid::new_v4(),
+            policy_version: 1,
+            target_mode: TargetMode::Raw,
+            drift_policy: DriftPolicy::Warn,
+            pre_run_freshness_check_enabled: false,
+            pre_run_freshness_limit_secs: 900,
+            pending_freshness_discovery_job_id: None,
+            pending_freshness_scheduled_for: None,
+            pending_freshness_snapshot_at: None,
+            schedule_cron: None,
+            schedule_timezone: None,
+            schedule_enabled: false,
+            next_run_at: None,
+            last_scheduled_at: None,
+            schedules: Vec::new(),
+            consecutive_failures: 3,
+            first_failure_at: None,
+            failure_warning_sent_at: None,
+            auto_disabled_at: None,
+            auto_disable_reason: None,
+            failure_warning_count: Some(3),
+            failure_warning_window_hours: 96,
+            failure_auto_disable_count: Some(5),
+            failure_auto_disable_window_hours: 168,
+            post_job_scripts: Vec::new(),
+            retry_max_attempts: 5,
+            retry_initial_delay_secs: 10,
+            retry_max_delay_secs: 300,
+            retry_backoff_multiplier: 2.0,
+            max_concurrent_partitions: None,
+            run_timeout_secs: Some(300),
+            partition_timeout_secs: Some(60),
+            destination_namespace_mode: DestinationNamespaceMode::default(),
+            destination_namespace_format: None,
+            destination_table_prefix: None,
+            tags: Vec::new(),
+            created_by: Uuid::new_v4(),
+            created_at: Timestamp::UNIX_EPOCH,
+        }
+    }
+
+    fn sample_run(id: Uuid, pipeline_id: Option<Uuid>, pipeline_name: Option<&str>) -> Run {
+        Run {
+            id,
+            pipeline_id,
+            pipeline_name: pipeline_name.map(str::to_owned),
+            connection_id: None,
+            sink_id: None,
+            policy_id: None,
+            snapshot_id: None,
+            policy_version_id: Uuid::new_v4(),
+            status: RunStatus::Failed,
+            read_mode: PlannedReadMode::Streaming,
+            stage_id: None,
+            commit_id: None,
+            key_versions: BTreeMap::new(),
+            rows_in: 0,
+            rows_out: 0,
+            bytes_written: 0,
+            triggered_by: Uuid::new_v4(),
+            started_at: Timestamp::UNIX_EPOCH,
+            finished_at: None,
+            commit_started_at: None,
+            commit_finished_at: None,
+            post_job_started_at: None,
+            wave_order: Vec::new(),
+            partitions_total: 1,
+            partitions_completed: 0,
+            data_committed: false,
+            post_job_results: Vec::new(),
+            destination_namespace_mode: None,
+            destination_namespace_format: None,
+            destination_table_prefix: None,
+            destination_targets: Vec::new(),
+            selected_tables: None,
+            policy_tables_total: None,
+            clear_only: false,
+            failure_reason: None,
+            partitions: Vec::new(),
+        }
+    }
+
+    fn sample_partition(id: Uuid, run_id: Uuid, attempts: u32, max_attempts: u32) -> RunPartition {
+        RunPartition {
+            id,
+            run_id,
+            partition_id: "part-0001".to_owned(),
+            table_schema: "dbo".to_owned(),
+            table_name: "orders".to_owned(),
+            spec: serde_json::json!({}),
+            status: PartitionStatus::Pending,
+            lease_owner: None,
+            lease_expires_at: None,
+            next_attempt_at: None,
+            attempts,
+            max_attempts,
+            checkpoint: None,
+            write_manifest: None,
+            error_kind: None,
+            error_detail: None,
+            failure_origin: None,
+            error_category: None,
+            started_at: None,
+            finished_at: None,
+            wave_index: None,
+            attempt_history: Vec::new(),
+        }
+    }
+
+    fn drain_events(
+        rx: &mut tokio::sync::broadcast::Receiver<std::sync::Arc<crate::events::BroadcastEvent>>,
+    ) -> Vec<RealtimeEvent> {
+        let mut events = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            events.push(msg.event.clone());
+        }
+        events
+    }
+
+    fn assert_scheduler_actor(event: &RealtimeEvent) {
+        assert_eq!(event.actor_id, None);
+        assert_eq!(event.actor_username, SCHEDULER_ACTOR);
+        assert_eq!(event.actor_role, SCHEDULER_ACTOR);
+        assert_eq!(event.route_context, None);
+        assert_eq!(event.affected_user_ids, None);
+    }
+
+    #[test]
+    fn short_run_id_returns_eight_char_prefix() {
+        let id = Uuid::parse_str("12345678-9abc-def0-1234-56789abcdef0").unwrap();
+        assert_eq!(short_run_id(id), "12345678");
+    }
+
+    #[test]
+    fn pipeline_label_prefers_pipeline_then_run_snapshot_then_fallback() {
+        let pipeline = sample_pipeline(Uuid::new_v4(), "live-pipeline");
+        let run_with_name = sample_run(Uuid::new_v4(), Some(pipeline.id), Some("snapshot-name"));
+        let run_without_name = sample_run(Uuid::new_v4(), None, None);
+
+        assert_eq!(
+            pipeline_label(Some(&pipeline), &run_with_name),
+            "live-pipeline"
+        );
+        assert_eq!(pipeline_label(None, &run_with_name), "snapshot-name");
+        assert_eq!(pipeline_label(None, &run_without_name), "pipeline");
+    }
+
+    #[test]
+    fn publish_timeout_watchdog_run_timed_out_order_and_fields() {
+        let hub = EventHub::new();
+        let mut rx = hub.subscribe();
+
+        let pipeline_id = Uuid::new_v4();
+        let run_id = Uuid::parse_str("abcdef12-3456-7890-abcd-ef1234567890").unwrap();
+        let pipeline = sample_pipeline(pipeline_id, "nightly-export");
+        let run = sample_run(run_id, Some(pipeline_id), Some("nightly-export"));
+
+        publish_timeout_watchdog_outcomes(
+            &hub,
+            &[TimeoutWatchdogOutcome::RunTimedOut {
+                run,
+                pipeline: Some(pipeline.clone()),
+                pipeline_alert: Some(PipelineFailureAlert::Warning { pipeline }),
+                timeout_secs: 300,
+                reason: "run exceeded 300s timeout".to_owned(),
+            }],
+        );
+
+        let events = drain_events(&mut rx);
+        assert_eq!(events.len(), 3);
+        for event in &events {
+            assert_scheduler_actor(event);
+            assert_eq!(event.severity, EventSeverity::Warning);
+        }
+
+        assert_eq!(events[0].kind, RealtimeEventKind::RunFailed);
+        assert_eq!(events[0].resource_kind, "run");
+        assert_eq!(events[0].resource_id, run_id.to_string());
+        assert_eq!(events[0].parent_id, Some(pipeline_id.to_string()));
+        assert_eq!(
+            events[0].summary,
+            "Run abcdef12 for \"nightly-export\" failed: run exceeded 300s timeout"
+        );
+
+        assert_eq!(events[1].kind, RealtimeEventKind::PipelineUpdated);
+        assert_eq!(events[1].resource_kind, "pipeline");
+        assert_eq!(events[1].resource_id, pipeline_id.to_string());
+        assert_eq!(events[1].parent_id, Some(run_id.to_string()));
+        assert_eq!(
+            events[1].summary,
+            "Pipeline \"nightly-export\" run abcdef12 exceeded 300s timeout"
+        );
+
+        assert_eq!(events[2].kind, RealtimeEventKind::PipelineFailureWarning);
+        assert_eq!(events[2].resource_kind, "pipeline");
+        assert_eq!(events[2].resource_id, pipeline_id.to_string());
+        assert_eq!(events[2].parent_id, Some(run_id.to_string()));
+        assert_eq!(
+            events[2].summary,
+            "Pipeline \"nightly-export\" reached 3 consecutive failures (warning threshold: 3)"
+        );
+    }
+
+    #[test]
+    fn publish_timeout_watchdog_partition_retrying_order_and_fields() {
+        let hub = EventHub::new();
+        let mut rx = hub.subscribe();
+
+        let pipeline_id = Uuid::new_v4();
+        let run_id = Uuid::parse_str("feedface-0000-1111-2222-333344445555").unwrap();
+        let partition_id = Uuid::new_v4();
+        let pipeline = sample_pipeline(pipeline_id, "hourly-sync");
+        let run = sample_run(run_id, Some(pipeline_id), Some("hourly-sync"));
+        let partition = sample_partition(partition_id, run_id, 2, 5);
+
+        publish_timeout_watchdog_outcomes(
+            &hub,
+            &[TimeoutWatchdogOutcome::PartitionTimedOut {
+                partition: Box::new(partition),
+                run,
+                pipeline: Some(pipeline),
+                pipeline_alert: None,
+                timeout_secs: 60,
+                will_retry: true,
+                reason: "partition timed out".to_owned(),
+            }],
+        );
+
+        let events = drain_events(&mut rx);
+        assert_eq!(events.len(), 2);
+        for event in &events {
+            assert_scheduler_actor(event);
+            assert_eq!(event.severity, EventSeverity::Warning);
+        }
+
+        assert_eq!(events[0].kind, RealtimeEventKind::RunUpdated);
+        assert_eq!(events[0].resource_kind, "run");
+        assert_eq!(events[0].resource_id, run_id.to_string());
+        assert_eq!(events[0].parent_id, Some(partition_id.to_string()));
+        assert_eq!(
+            events[0].summary,
+            "Partition part-0001 on run feedface (\"hourly-sync\") timed out after 60s; retry scheduled (attempt 2/5)"
+        );
+
+        assert_eq!(events[1].kind, RealtimeEventKind::PipelineUpdated);
+        assert_eq!(events[1].resource_kind, "pipeline");
+        assert_eq!(events[1].resource_id, pipeline_id.to_string());
+        assert_eq!(events[1].parent_id, Some(run_id.to_string()));
+        assert_eq!(
+            events[1].summary,
+            "Pipeline \"hourly-sync\" partition part-0001 timed out after 60s (retrying)"
+        );
+    }
+
+    #[test]
+    fn publish_timeout_watchdog_partition_terminal_order_and_fields() {
+        let hub = EventHub::new();
+        let mut rx = hub.subscribe();
+
+        let pipeline_id = Uuid::new_v4();
+        let run_id = Uuid::parse_str("deadbeef-1111-2222-3333-444455556666").unwrap();
+        let partition_id = Uuid::new_v4();
+        let mut pipeline = sample_pipeline(pipeline_id, "daily-load");
+        pipeline.consecutive_failures = 5;
+        let run = sample_run(run_id, Some(pipeline_id), Some("daily-load"));
+        let partition = sample_partition(partition_id, run_id, 5, 5);
+
+        publish_timeout_watchdog_outcomes(
+            &hub,
+            &[TimeoutWatchdogOutcome::PartitionTimedOut {
+                partition: Box::new(partition),
+                run,
+                pipeline: Some(pipeline.clone()),
+                pipeline_alert: Some(PipelineFailureAlert::AutoDisabled { pipeline }),
+                timeout_secs: 60,
+                will_retry: false,
+                reason: "partition exhausted retries".to_owned(),
+            }],
+        );
+
+        let events = drain_events(&mut rx);
+        assert_eq!(events.len(), 3);
+        for event in &events {
+            assert_scheduler_actor(event);
+            assert_eq!(event.severity, EventSeverity::Warning);
+        }
+
+        assert_eq!(events[0].kind, RealtimeEventKind::RunFailed);
+        assert_eq!(events[0].resource_kind, "run");
+        assert_eq!(events[0].resource_id, run_id.to_string());
+        assert_eq!(events[0].parent_id, Some(pipeline_id.to_string()));
+        assert_eq!(
+            events[0].summary,
+            "Run deadbeef for \"daily-load\" failed: partition exhausted retries"
+        );
+
+        assert_eq!(events[1].kind, RealtimeEventKind::PipelineUpdated);
+        assert_eq!(events[1].resource_kind, "pipeline");
+        assert_eq!(events[1].resource_id, pipeline_id.to_string());
+        assert_eq!(events[1].parent_id, Some(run_id.to_string()));
+        assert_eq!(
+            events[1].summary,
+            "Pipeline \"daily-load\" failed after partition part-0001 exceeded 60s timeout"
+        );
+
+        assert_eq!(events[2].kind, RealtimeEventKind::PipelineAutoDisabled);
+        assert_eq!(events[2].resource_kind, "pipeline");
+        assert_eq!(events[2].resource_id, pipeline_id.to_string());
+        assert_eq!(events[2].parent_id, Some(run_id.to_string()));
+        assert_eq!(
+            events[2].summary,
+            "Pipeline \"daily-load\" schedule auto-paused after 5 consecutive failures"
+        );
+    }
+
+    #[test]
+    fn publish_worker_fleet_transition_keeps_worker_registry_actor() {
+        let hub = EventHub::new();
+        let mut rx = hub.subscribe();
+
+        publish_worker_fleet_transition(
+            &hub,
+            &WorkerFleetTransition::Joined {
+                worker_id: "worker-1".to_owned(),
+            },
+        );
+
+        let events = drain_events(&mut rx);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].actor_username, "system:worker-registry");
+        assert_eq!(events[0].actor_role, "system:worker-registry");
+    }
 }

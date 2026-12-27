@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, type RefObject } from 'react';
+import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
 
 interface UseDismissFocusRestoreOptions {
   /** Whether the dismissible region is currently visible. Defaults to `true`. */
@@ -41,6 +41,36 @@ interface UseListRemovalFocusResult {
   armRemovalFocus: (index: number) => void;
   /** Returns a ref callback that registers the removable item's control at `index`. */
   getItemRef: (index: number) => (node: HTMLElement | null) => void;
+}
+
+export type ReorderDirection = 'up' | 'down';
+
+interface UseListReorderFocusOptions {
+  /** Optional primary fallback element to focus when no item control at the target index is focusable. */
+  fallbackRef?: RefObject<HTMLElement | null>;
+  /** Optional ordered fallback elements tried after `fallbackRef`. */
+  fallbackRefs?: readonly RefObject<HTMLElement | null>[];
+  /**
+   * Whether to fall back to `#main-content` if no item or caller fallback is available.
+   * Defaults to `true`. Set to `false` inside modal dialogs/drawers so focus never escapes.
+   */
+  fallbackToMainContent?: boolean;
+}
+
+export interface UseListReorderFocusResult {
+  /** Queues post-commit focus for the moved item's `targetIndex` and preferred `direction`. */
+  queueReorderFocus: (targetIndex: number, direction: ReorderDirection) => void;
+  /** Returns a ref callback registering the move-up or move-down button at `index`. */
+  getButtonRef: (
+    index: number,
+    direction: ReorderDirection,
+  ) => (node: HTMLButtonElement | null) => void;
+  /** Returns a ref callback registering an optional per-item fallback control (e.g. remove button). */
+  getItemFallbackRef: (index: number) => (node: HTMLElement | null) => void;
+}
+
+function reorderButtonKey(index: number, direction: ReorderDirection): string {
+  return `${index}:${direction}`;
 }
 
 function isDisabledElement(element: Element | null): boolean {
@@ -137,6 +167,91 @@ export function useListRemovalFocus({
   }, []);
 
   return { armRemovalFocus, getItemRef };
+}
+
+/**
+ * Keeps keyboard focus on a moved item after list reordering (WCAG 2.2 SC 2.4.3, G59).
+ *
+ * Registers move-up and move-down buttons by post-commit list index and direction so it works
+ * uniformly for both stable-keyed lists (e.g. `clientKey`) and index-keyed lists. After React
+ * commits the reordered list, resolves focus candidates in deterministic order:
+ * 1. Same-direction button at `targetIndex`
+ * 2. Opposite-direction button at `targetIndex`
+ * 3. Optional per-item fallback control at `targetIndex` (such as the remove button)
+ * 4. `fallbackRef`, `fallbackRefs`, and (unless `fallbackToMainContent` is `false`) `#main-content`
+ */
+export function useListReorderFocus({
+  fallbackRef,
+  fallbackRefs,
+  fallbackToMainContent = true,
+}: UseListReorderFocusOptions = {}): UseListReorderFocusResult {
+  const buttonRefsRef = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const itemFallbackRefsRef = useRef<Map<number, HTMLElement>>(new Map());
+  const pendingReorderRef = useRef<{ targetIndex: number; direction: ReorderDirection } | null>(
+    null,
+  );
+  const [reorderTick, setReorderTick] = useState(0);
+
+  const fallbackRefRef = useRef(fallbackRef);
+  const fallbackRefsRef = useRef(fallbackRefs);
+  const fallbackToMainContentRef = useRef(fallbackToMainContent);
+
+  useEffect(() => {
+    fallbackRefRef.current = fallbackRef;
+    fallbackRefsRef.current = fallbackRefs;
+    fallbackToMainContentRef.current = fallbackToMainContent;
+  }, [fallbackRef, fallbackRefs, fallbackToMainContent]);
+
+  useEffect(() => {
+    const pending = pendingReorderRef.current;
+    if (!pending) return;
+    pendingReorderRef.current = null;
+
+    const oppositeDirection: ReorderDirection = pending.direction === 'up' ? 'down' : 'up';
+    const candidates: (HTMLElement | null | undefined)[] = [
+      buttonRefsRef.current.get(reorderButtonKey(pending.targetIndex, pending.direction)),
+      buttonRefsRef.current.get(reorderButtonKey(pending.targetIndex, oppositeDirection)),
+      itemFallbackRefsRef.current.get(pending.targetIndex),
+      fallbackRefRef.current?.current,
+      ...(fallbackRefsRef.current?.map((ref) => ref.current) ?? []),
+      fallbackToMainContentRef.current ? document.getElementById('main-content') : undefined,
+    ];
+    focusFirstAvailable(candidates);
+  }, [reorderTick]);
+
+  const queueReorderFocus = useCallback((targetIndex: number, direction: ReorderDirection) => {
+    pendingReorderRef.current = { targetIndex, direction };
+    setReorderTick((prev) => prev + 1);
+  }, []);
+
+  const getButtonRef = useCallback((index: number, direction: ReorderDirection) => {
+    const key = reorderButtonKey(index, direction);
+    let attached: HTMLButtonElement | null = null;
+    return (node: HTMLButtonElement | null) => {
+      if (node) {
+        attached = node;
+        buttonRefsRef.current.set(key, node);
+      } else if (attached && buttonRefsRef.current.get(key) === attached) {
+        buttonRefsRef.current.delete(key);
+        attached = null;
+      }
+    };
+  }, []);
+
+  const getItemFallbackRef = useCallback((index: number) => {
+    let attached: HTMLElement | null = null;
+    return (node: HTMLElement | null) => {
+      if (node) {
+        attached = node;
+        itemFallbackRefsRef.current.set(index, node);
+      } else if (attached && itemFallbackRefsRef.current.get(index) === attached) {
+        itemFallbackRefsRef.current.delete(index);
+        attached = null;
+      }
+    };
+  }, []);
+
+  return { queueReorderFocus, getButtonRef, getItemFallbackRef };
 }
 
 /**

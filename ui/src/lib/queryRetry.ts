@@ -59,5 +59,7 @@ export function shouldRetryQuery(failureCount: number, error: unknown): boolean 
 
 /** Exponential backoff delay in milliseconds for TanStack Query retries. */
 export function queryRetryDelay(attemptIndex: number): number {
-  return Math.min(queryRetryBaseDelayMs * 2 ** attemptIndex, MAX_RETRY_DELAY_MS);
+  const baseDelayMs =
+    import.meta.env.MODE === 'test' ? queryRetryBaseDelayMs : DEFAULT_QUERY_RETRY_BASE_DELAY_MS;
+  return Math.min(baseDelayMs * 2 ** attemptIndex, MAX_RETRY_DELAY_MS);
 }
