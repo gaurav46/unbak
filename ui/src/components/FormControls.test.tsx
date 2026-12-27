@@ -911,6 +911,20 @@ describe('FormControls', () => {
     expect(summary).toHaveTextContent('Invalid username or password.');
     expect(summary.querySelector('svg')).toHaveAttribute('aria-hidden', 'true');
 
+    rerender(
+      <div>
+        <TextInput id="target-field" aria-label="Target field" />
+        <div aria-live="assertive" aria-atomic="true" data-testid="assertive-wrapper">
+          <FormErrorSummary error="Submission rejected." omitAlertRole />
+        </div>
+      </div>,
+    );
+
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    const wrapper = screen.getByTestId('assertive-wrapper');
+    expect(wrapper).toHaveTextContent('Submission rejected.');
+    expect(wrapper.querySelector('svg')).toHaveAttribute('aria-hidden', 'true');
+
     focusFieldById('target-field');
     expect(screen.getByLabelText('Target field')).toHaveFocus();
 

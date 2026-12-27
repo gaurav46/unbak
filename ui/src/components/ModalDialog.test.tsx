@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
@@ -1152,5 +1152,228 @@ describe('ModalDialog', () => {
     );
 
     expect(callbackNode).toBe(region);
+  });
+
+  it('recovers focus inside the dialog when a focused button or input receives the native disabled attribute', async () => {
+    const user = userEvent.setup();
+
+    function DisabledControlHarness() {
+      const [buttonDisabled, setButtonDisabled] = useState(false);
+      const [inputDisabled, setInputDisabled] = useState(false);
+      const [softDisabled, setSoftDisabled] = useState(false);
+
+      return (
+        <ModalDialog open onClose={() => {}} labelledBy="disabled-recovery-title">
+          <h2 id="disabled-recovery-title">Disabled Control Recovery</h2>
+          <button type="button">Safe fallback</button>
+          <label htmlFor="submitting-input">Submitting field</label>
+          <input
+            id="submitting-input"
+            type="text"
+            disabled={inputDisabled}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                setInputDisabled(true);
+                // Simulate browser blurring a natively disabled input to document.body.
+                e.currentTarget.blur();
+              }
+            }}
+          />
+          <button
+            type="button"
+            disabled={buttonDisabled}
+            onClick={(e) => {
+              setButtonDisabled(true);
+              // Simulate browser blurring a natively disabled button to document.body.
+              e.currentTarget.blur();
+            }}
+          >
+            Disable self
+          </button>
+          <button
+            type="button"
+            aria-disabled={softDisabled || undefined}
+            onClick={() => setSoftDisabled(true)}
+          >
+            Soft disable self
+          </button>
+        </ModalDialog>
+      );
+    }
+
+    render(<DisabledControlHarness />);
+    const dialog = screen.getByRole('dialog', { name: 'Disabled Control Recovery' });
+    const safeFallback = screen.getByRole('button', { name: 'Safe fallback' });
+    const disableSelfBtn = screen.getByRole('button', { name: 'Disable self' });
+    const input = screen.getByLabelText('Submitting field');
+    const softDisableBtn = screen.getByRole('button', { name: 'Soft disable self' });
+
+    // Soft-disabling via aria-disabled="true" keeps focus on the control without stealing it.
+    await user.click(softDisableBtn);
+    expect(softDisableBtn).toHaveAttribute('aria-disabled', 'true');
+    await new Promise((resolveFrame) => window.setTimeout(resolveFrame, 30));
+    expect(softDisableBtn).toHaveFocus();
+
+    // Disabling a focused button recovers focus inside the dialog to the first enabled control.
+    await user.click(disableSelfBtn);
+    expect(disableSelfBtn).toBeDisabled();
+    await waitFor(() => {
+      expect(document.activeElement).not.toBe(document.body);
+      expect(dialog.contains(document.activeElement)).toBe(true);
+      expect(safeFallback).toHaveFocus();
+    });
+
+    // Disabling a focused input on Enter recovers focus inside the dialog.
+    input.focus();
+    expect(input).toHaveFocus();
+    await user.keyboard('{Enter}');
+    expect(input).toBeDisabled();
+    await waitFor(() => {
+      expect(document.activeElement).not.toBe(document.body);
+      expect(dialog.contains(document.activeElement)).toBe(true);
+      expect(safeFallback).toHaveFocus();
+    });
+  });
+
+  it('recovers focus inside the dialog when an ancestor container receives the inert attribute', async () => {
+    const user = userEvent.setup();
+
+    function InertAncestorHarness() {
+      const [sectionInert, setSectionInert] = useState(false);
+
+      return (
+        <ModalDialog open onClose={() => {}} labelledBy="inert-recovery-title">
+          <h2 id="inert-recovery-title">Inert Ancestor Recovery</h2>
+          <button type="button">Header close</button>
+          <div data-testid="inert-section" inert={sectionInert}>
+            <button type="button" onClick={() => setSectionInert(true)}>
+              Lock section
+            </button>
+          </div>
+        </ModalDialog>
+      );
+    }
+
+    render(<InertAncestorHarness />);
+    const dialog = screen.getByRole('dialog', { name: 'Inert Ancestor Recovery' });
+    const headerClose = screen.getByRole('button', { name: 'Header close' });
+    const lockBtn = screen.getByRole('button', { name: 'Lock section' });
+
+    await user.click(lockBtn);
+    expect(screen.getByTestId('inert-section')).toHaveAttribute('inert');
+
+    await waitFor(() => {
+      expect(document.activeElement).not.toBe(document.body);
+      expect(dialog.contains(document.activeElement)).toBe(true);
+      expect(headerClose).toHaveFocus();
+    });
+  });
+
+  it('falls back to the dialog container when all interactive controls become disabled and keeps Escape and Tab contained', async () => {
+    const user = userEvent.setup();
+    const onClose = vi.fn();
+
+    function AllDisabledHarness() {
+      const [pending, setPending] = useState(false);
+
+      return (
+        <ModalDialog open onClose={onClose} labelledBy="all-disabled-recovery-title">
+          <h2 id="all-disabled-recovery-title">All Disabled Recovery</h2>
+          <label htmlFor="all-disabled-input">Confirmation</label>
+          <input
+            id="all-disabled-input"
+            type="text"
+            disabled={pending}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                setPending(true);
+                e.currentTarget.blur();
+              }
+            }}
+          />
+          <button type="button" disabled={pending}>
+            Confirm
+          </button>
+        </ModalDialog>
+      );
+    }
+
+    render(<AllDisabledHarness />);
+    const dialog = screen.getByRole('dialog', { name: 'All Disabled Recovery' });
+    const input = screen.getByLabelText('Confirmation');
+
+    expect(input).toHaveFocus();
+    await user.keyboard('{Enter}');
+    expect(input).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Confirm' })).toBeDisabled();
+
+    await waitFor(() => {
+      expect(dialog).toHaveAttribute('tabindex', '-1');
+      expect(dialog).toHaveFocus();
+    });
+
+    await user.keyboard('{Tab}');
+    expect(dialog).toHaveFocus();
+    await user.keyboard('{Shift>}{Tab}{/Shift}');
+    expect(dialog).toHaveFocus();
+
+    await user.keyboard('{Escape}');
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('defers attribute-driven recovery by one frame so child focus handoff effects take precedence', async () => {
+    const user = userEvent.setup();
+
+    function ChildHandoffHarness() {
+      const [submitted, setSubmitted] = useState(false);
+      const initialRef = useRef<HTMLButtonElement | null>(null);
+      const handoffTargetRef = useRef<HTMLInputElement | null>(null);
+
+      useEffect(() => {
+        if (submitted) {
+          handoffTargetRef.current?.focus();
+        }
+      }, [submitted]);
+
+      return (
+        <ModalDialog
+          open
+          onClose={() => {}}
+          labelledBy="child-handoff-title"
+          initialFocusRef={initialRef}
+        >
+          <h2 id="child-handoff-title">Child Handoff Modal</h2>
+          <button ref={initialRef} type="button">
+            Default initial
+          </button>
+          <label htmlFor="handoff-input">Next entry</label>
+          <input ref={handoffTargetRef} id="handoff-input" type="text" />
+          <button
+            type="button"
+            disabled={submitted}
+            onClick={(e) => {
+              setSubmitted(true);
+              // Simulate browser blurring the newly disabled button before passive effects run.
+              e.currentTarget.blur();
+            }}
+          >
+            Submit and hand off
+          </button>
+        </ModalDialog>
+      );
+    }
+
+    render(<ChildHandoffHarness />);
+    const handoffInput = screen.getByLabelText('Next entry');
+    const submitBtn = screen.getByRole('button', { name: 'Submit and hand off' });
+
+    await user.click(submitBtn);
+    expect(submitBtn).toBeDisabled();
+
+    // Wait beyond one animation frame to ensure ModalDialog's deferred recovery does not override child handoff.
+    await new Promise((resolveFrame) => window.setTimeout(resolveFrame, 40));
+    expect(handoffInput).toHaveFocus();
   });
 });

@@ -191,20 +191,31 @@ export interface FormErrorSummaryProps {
   error?: string | null;
   children?: ReactNode;
   className?: string;
+  /**
+   * Omit `role="alert"` when the caller wraps `FormErrorSummary` inside a persistent
+   * `aria-live="assertive"` container so assistive technologies do not see nested alert roles.
+   */
+  omitAlertRole?: boolean;
 }
 
 /**
  * Form-level alert banner (`role="alert"`) for server-side or cross-field errors that cannot be
  * attributed to a single input (e.g. authentication failure, network error, or permission denial).
  */
-export function FormErrorSummary({ id, error, children, className }: FormErrorSummaryProps) {
+export function FormErrorSummary({
+  id,
+  error,
+  children,
+  className,
+  omitAlertRole = false,
+}: FormErrorSummaryProps) {
   const content = children ?? error;
   if (!content) return null;
 
   return (
     <div
       id={id}
-      role="alert"
+      role={omitAlertRole ? undefined : 'alert'}
       className={cx(
         'flex items-start gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-medium text-rose-800',
         className,

@@ -10,8 +10,8 @@ import {
 import { usePolicyVersion } from '../api/hooks';
 import type { Policy, PolicyVersion } from '../api/types';
 import { diffPolicyDefinitions } from '../lib/policyDiff';
-import { ActionButton, OutlinedButton, Heading } from './FormControls';
-import { LoadingStatus } from './LiveStatusRegion';
+import { ActionButton, FormErrorSummary, Heading, OutlinedButton } from './FormControls';
+import { LiveStatusRegion, LoadingStatus } from './LiveStatusRegion';
 import { ModalDialog } from './ModalDialog';
 import { NoApproverCallout } from './NoApproverCallout';
 import { PolicyDiffTable } from './PolicyDiffTable';
@@ -29,6 +29,9 @@ export interface PreSubmitDiffDialogProps {
   onClose: () => void;
   onConfirmSubmit: () => void;
 }
+
+const BASELINE_LOADING_REASON = 'Wait for the baseline diff to finish loading before submitting.';
+const BASELINE_ERROR_REASON = 'Retry loading the baseline diff before submitting.';
 
 export function PreSubmitDiffDialog({
   open,
@@ -107,6 +110,49 @@ export function PreSubmitDiffDialog({
         })`
       : `Initial version — comparing v${candidate.version} against an empty policy`;
 
+  const submitDisabledReason =
+    isLoadingBaseline || isFetchingBaseline
+      ? BASELINE_LOADING_REASON
+      : baselineError
+        ? BASELINE_ERROR_REASON
+        : undefined;
+
+  const footerStatus =
+    baselineInfo.version === null
+      ? null
+      : isLoadingBaseline || isFetchingBaseline
+        ? {
+            tone: 'info' as const,
+            message: BASELINE_LOADING_REASON,
+            icon: (
+              <LoaderCircle
+                className="h-3.5 w-3.5 shrink-0 animate-spin text-slate-600"
+                aria-hidden="true"
+              />
+            ),
+            className: 'text-xs text-slate-600',
+          }
+        : baselineError
+          ? {
+              tone: 'warning' as const,
+              message: BASELINE_ERROR_REASON,
+              icon: (
+                <CircleExclamationPoint
+                  className="h-3.5 w-3.5 shrink-0 text-rose-700"
+                  aria-hidden="true"
+                />
+              ),
+              className: 'text-xs font-medium text-rose-700',
+            }
+          : {
+              tone: 'success' as const,
+              message: `Baseline v${baselineInfo.version} diff verified`,
+              icon: (
+                <CircleCheck className="h-3.5 w-3.5 shrink-0 text-primary" aria-hidden="true" />
+              ),
+              className: 'text-xs text-slate-600',
+            };
+
   return (
     <ModalDialog
       open={open}
@@ -141,37 +187,23 @@ export function PreSubmitDiffDialog({
       bodyClassName="space-y-3 px-5 py-4"
       footer={
         <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 bg-slate-50/60 px-5 py-3.5">
-          {isLoadingBaseline || isFetchingBaseline ? (
-            <p
-              data-testid="pre-submit-footer-status"
-              className="flex items-center gap-1.5 text-xs text-slate-600"
-            >
-              <LoaderCircle className="h-3.5 w-3.5 shrink-0 animate-spin" aria-hidden="true" />
-              <span>Wait for the baseline diff to finish loading before submitting.</span>
-            </p>
-          ) : baselineError ? (
-            <p
-              data-testid="pre-submit-footer-status"
-              className="flex items-center gap-1.5 text-xs font-medium text-rose-700"
-            >
-              <CircleExclamationPoint className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-              <span>Retry loading the baseline diff before submitting.</span>
-            </p>
-          ) : baselineInfo.version !== null ? (
-            <p
-              data-testid="pre-submit-footer-status"
-              className="flex items-center gap-1.5 text-xs text-slate-600"
-            >
-              <CircleCheck className="h-3.5 w-3.5 shrink-0 text-primary" aria-hidden="true" />
-              <span>Baseline v{baselineInfo.version} diff verified</span>
-            </p>
-          ) : null}
+          {footerStatus && (
+            <LiveStatusRegion
+              variant="inline"
+              tone={footerStatus.tone}
+              message={footerStatus.message}
+              icon={footerStatus.icon}
+              className={footerStatus.className}
+              testId="pre-submit-footer-status"
+            />
+          )}
           <div className="ml-auto flex items-center gap-2.5">
             <OutlinedButton ref={cancelBtnRef} disabled={submitting} onClick={onClose}>
               Cancel
             </OutlinedButton>
             <ActionButton
               disabled={isBaselineBlocked}
+              disabledReason={submitDisabledReason}
               pending={submitting}
               pendingLabel="Submitting…"
               onClick={onConfirmSubmit}
@@ -255,14 +287,15 @@ export function PreSubmitDiffDialog({
         </>
       )}
 
-      {submitError && (
-        <div
-          role="alert"
-          className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800"
-        >
-          {submitError}
-        </div>
-      )}
+      <div
+        role={submitError ? 'alert' : undefined}
+        aria-live="assertive"
+        aria-atomic="true"
+        data-testid="pre-submit-error-region"
+        className={submitError ? undefined : 'sr-only'}
+      >
+        <FormErrorSummary error={submitError} omitAlertRole />
+      </div>
     </ModalDialog>
   );
 }

@@ -297,16 +297,34 @@ export function ModalDialog({
       recoveryHandle = null;
     };
     const isFocusLostOutsideDialog = (): boolean => {
+      if (!dialog) return false;
       const activeEl = document.activeElement;
-      return (activeEl === null || activeEl === document.body) && !dialog!.contains(activeEl);
+      return activeEl === null || activeEl === document.body;
     };
+    const isActiveElementUnfocusable = (): boolean => {
+      if (!dialog) return false;
+      const activeEl = document.activeElement;
+      if (!(activeEl instanceof HTMLElement) || !dialog.contains(activeEl)) {
+        return false;
+      }
+      return (
+        activeEl.hasAttribute('disabled') ||
+        activeEl.closest('[inert]') !== null ||
+        activeEl.matches(':disabled')
+      );
+    };
+    const needsFocusRecovery = (): boolean =>
+      isFocusLostOutsideDialog() || isActiveElementUnfocusable();
+
     if (dialog && typeof MutationObserver !== 'undefined') {
       observer = new MutationObserver((mutations) => {
         if (isClosing || !dialog.isConnected || !isTopmostDialog(dialogInstanceId)) {
           return;
         }
-        const hasRemovedNodes = mutations.some((mutation) => mutation.removedNodes.length > 0);
-        if (!hasRemovedNodes || !isFocusLostOutsideDialog() || recoveryHandle !== null) return;
+        const hasRecoveryMutation = mutations.some(
+          (mutation) => mutation.removedNodes.length > 0 || mutation.type === 'attributes',
+        );
+        if (!hasRecoveryMutation || !needsFocusRecovery() || recoveryHandle !== null) return;
 
         // Defer recovery by one frame so child passive effects (e.g. `useDismissFocusRestore`
         // with a specific `returnFocusRef`) run first; only recover if focus is still lost.
@@ -315,7 +333,7 @@ export function ModalDialog({
           if (isClosing || !dialog.isConnected || !isTopmostDialog(dialogInstanceId)) {
             return;
           }
-          if (isFocusLostOutsideDialog()) {
+          if (needsFocusRecovery()) {
             restoreModalFocus();
           }
         };
@@ -324,7 +342,12 @@ export function ModalDialog({
             ? requestAnimationFrame(runRecovery)
             : window.setTimeout(runRecovery, 0);
       });
-      observer.observe(dialog, { childList: true, subtree: true });
+      observer.observe(dialog, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ['disabled', 'inert'],
+      });
     }
 
     document.addEventListener('keydown', handleKeyDown);

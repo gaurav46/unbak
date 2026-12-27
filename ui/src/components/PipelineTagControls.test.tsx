@@ -1,13 +1,15 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { render, renderHook, screen, within } from '@testing-library/react';
+import { render, renderHook, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { useState, type ReactNode } from 'react';
 import { describe, expect, it, vi } from 'vitest';
+import { API_BASE } from '../api/client';
 import type { PipelineTag } from '../api/types';
 import { server } from '../mocks/server';
 import {
   InlinePipelineTagPicker,
+  ManagePipelineTagsModal,
   MAX_TAGS_PER_PIPELINE,
   PipelineTagSelector,
   useReconciledPipelineTagIds,
@@ -287,5 +289,59 @@ describe('InlinePipelineTagPicker', () => {
         name: /create .staging-v2./i,
       }),
     ).toBeEnabled();
+  });
+});
+
+describe('ManagePipelineTagsModal', () => {
+  it('resets the form and moves focus back to the New tag name input after pressing Enter on Create Tag', async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.post(`*${API_BASE}/pipeline-tags`, async ({ request }) => {
+        const body = (await request.json()) as { name?: string; color?: PipelineTag['color'] };
+        return HttpResponse.json(
+          {
+            id: 'tag-created',
+            name: body.name ?? 'created',
+            color: body.color ?? 'blue',
+            created_at: '2026-01-01T00:00:00Z',
+            created_by: 'casey.admin',
+          },
+          { status: 201 },
+        );
+      }),
+    );
+
+    renderWithQueryClient(
+      <ManagePipelineTagsModal
+        open
+        tags={[makeTag(1)]}
+        usageCounts={new Map()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const dialog = screen.getByTestId('manage-pipeline-tags-modal');
+    const nameInput = within(dialog).getByLabelText('New tag name');
+    const createBtn = within(dialog).getByRole('button', { name: /create tag/i });
+
+    expect(nameInput).toHaveFocus();
+    expect(createBtn).toBeDisabled();
+
+    await user.type(nameInput, 'release-candidate');
+    expect(createBtn).toBeEnabled();
+
+    createBtn.focus();
+    expect(createBtn).toHaveFocus();
+    await user.keyboard('{Enter}');
+
+    await waitFor(() => {
+      expect(nameInput).toHaveValue('');
+      expect(createBtn).toBeDisabled();
+    });
+
+    await new Promise((resolveFrame) => window.setTimeout(resolveFrame, 40));
+    expect(document.activeElement).not.toBe(document.body);
+    expect(dialog.contains(document.activeElement)).toBe(true);
+    expect(nameInput).toHaveFocus();
   });
 });

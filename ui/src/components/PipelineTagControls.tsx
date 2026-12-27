@@ -585,6 +585,7 @@ export function ManagePipelineTagsModal({
         onSuccess: () => {
           setNewName('');
           setNewColor('blue');
+          newNameRef.current?.focus();
         },
         onError: (err) => setError(errorMessage(err)),
       },
