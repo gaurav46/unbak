@@ -4544,16 +4544,68 @@ fn validate_table_template_dag(
         }
     }
     if visited < nodes.len() {
-        let cycle_cols: Vec<&str> = in_degree
-            .into_iter()
-            .filter_map(|(n, deg)| (deg > 0).then_some(n))
-            .collect();
+        let cycle_cols = find_store_template_cycle(&deps_by_col, &in_degree);
         return Err(ServerError::Validation(format!(
             "table `{table_key}` has a cyclic template column dependency involving: {}",
             cycle_cols.join(" -> ")
         )));
     }
     Ok(())
+}
+
+/// Extract a deterministic elementary cycle path via DFS over nodes with remaining
+/// `in_degree > 0`, excluding downstream nodes that are merely blocked by the cycle.
+fn find_store_template_cycle<'a>(
+    deps_by_col: &'a BTreeMap<String, BTreeSet<String>>,
+    in_degree: &BTreeMap<&'a str, usize>,
+) -> Vec<&'a str> {
+    fn dfs<'a>(
+        node: &'a str,
+        deps_by_col: &'a BTreeMap<String, BTreeSet<String>>,
+        state: &mut BTreeMap<&'a str, u8>,
+        stack: &mut Vec<&'a str>,
+    ) -> Option<Vec<&'a str>> {
+        state.insert(node, 1);
+        stack.push(node);
+        if let Some(deps) = deps_by_col.get(node) {
+            for dep in deps {
+                let dep_str = dep.as_str();
+                match state.get(dep_str).copied().unwrap_or(0) {
+                    1 => {
+                        if let Some(pos) = stack.iter().position(|&x| x == dep_str) {
+                            let mut cycle = stack[pos..].to_vec();
+                            cycle.push(dep_str);
+                            return Some(cycle);
+                        }
+                    }
+                    0 => {
+                        if let Some(cycle) = dfs(dep_str, deps_by_col, state, stack) {
+                            return Some(cycle);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        stack.pop();
+        state.insert(node, 2);
+        None
+    }
+
+    let mut state: BTreeMap<&'a str, u8> = BTreeMap::new();
+    let mut stack: Vec<&'a str> = Vec::new();
+    for (&node, &deg) in in_degree {
+        if deg == 0 || state.get(node).copied().unwrap_or(0) != 0 {
+            continue;
+        }
+        if let Some(cycle) = dfs(node, deps_by_col, &mut state, &mut stack) {
+            return cycle;
+        }
+    }
+    in_degree
+        .iter()
+        .filter_map(|(&n, &deg)| (deg > 0).then_some(n))
+        .collect()
 }
 
 /// Validate typed [`TransformParams`] against `action` and compiler/lower-env bounds.
@@ -11060,5 +11112,18 @@ mod tests {
             Some(&target_existing),
         );
         assert_eq!(applied_redact, Some(redact_preset));
+    }
+
+    #[test]
+    fn find_store_template_cycle_excludes_blocked_downstream_nodes() {
+        // Cycle: a -> b -> a; downstream c -> a (blocked by cycle, not part of cycle).
+        let mut deps_by_col: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        deps_by_col.insert("a".to_owned(), BTreeSet::from(["b".to_owned()]));
+        deps_by_col.insert("b".to_owned(), BTreeSet::from(["a".to_owned()]));
+        deps_by_col.insert("c".to_owned(), BTreeSet::from(["a".to_owned()]));
+        let in_degree = BTreeMap::from([("a", 1_usize), ("b", 1_usize), ("c", 1_usize)]);
+
+        let cycle = find_store_template_cycle(&deps_by_col, &in_degree);
+        assert_eq!(cycle, vec!["a", "b", "a"]);
     }
 }

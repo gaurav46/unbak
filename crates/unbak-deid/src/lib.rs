@@ -69,7 +69,9 @@ pub use regex_mask::regex_mask_array;
 pub use semi_structured::{
     MAX_PATH_TRAVERSAL_STEPS, SemiStructuredFormat, mask_semi_structured_array,
 };
-pub use template::{evaluate_template_array, evaluate_template_row};
+pub use template::{
+    MAX_RENDERED_TEMPLATE_BYTES, MAX_SPLIT_PARTS, evaluate_template_array, evaluate_template_row,
+};
 pub use tokenize::{tokenize_array, tokenize_str};
 pub use transform::DeidTransform;
 

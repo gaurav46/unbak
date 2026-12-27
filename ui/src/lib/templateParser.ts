@@ -11,6 +11,8 @@ export const MAX_TEMPLATE_BYTES = 4096;
 export const MAX_TEMPLATE_PARTS = 256;
 export const MAX_FILTER_CHAIN_DEPTH = 16;
 export const MAX_FILTER_ARG_BYTES = 256;
+export const MAX_RENDERED_TEMPLATE_BYTES = 65_536;
+export const MAX_SPLIT_PARTS = 4_096;
 
 export interface LiquidFilterSpec {
   name: string;
@@ -617,22 +619,67 @@ export function validateTemplateExpression(
 
 type FilterValue = { kind: 'str'; value: string } | { kind: 'list'; values: string[] };
 
+function assertByteCap(s: string): string {
+  if (utf8ByteLen(s) > MAX_RENDERED_TEMPLATE_BYTES) {
+    throw new RangeError(
+      `Template output exceeds maximum rendered size of ${MAX_RENDERED_TEMPLATE_BYTES} bytes.`,
+    );
+  }
+  return s;
+}
+
+function replaceBounded(s: string, from: string, to: string): string {
+  if (from === '') return assertByteCap(s);
+  const toBytes = utf8ByteLen(to);
+  let out = '';
+  let outBytes = 0;
+  let idx = 0;
+  while (idx <= s.length) {
+    const match = s.indexOf(from, idx);
+    if (match === -1) {
+      const tail = s.slice(idx);
+      outBytes += utf8ByteLen(tail);
+      if (outBytes > MAX_RENDERED_TEMPLATE_BYTES) {
+        throw new RangeError(
+          `Template output exceeds maximum rendered size of ${MAX_RENDERED_TEMPLATE_BYTES} bytes.`,
+        );
+      }
+      out += tail;
+      break;
+    }
+    const chunk = s.slice(idx, match);
+    outBytes += utf8ByteLen(chunk) + toBytes;
+    if (outBytes > MAX_RENDERED_TEMPLATE_BYTES) {
+      throw new RangeError(
+        `Template output exceeds maximum rendered size of ${MAX_RENDERED_TEMPLATE_BYTES} bytes.`,
+      );
+    }
+    out += chunk + to;
+    idx = match + from.length;
+  }
+  return out;
+}
+
 function asString(v: FilterValue): string {
-  return v.kind === 'str' ? v.value : v.values.join('');
+  const s = v.kind === 'str' ? v.value : v.values.join('');
+  return assertByteCap(s);
 }
 
 function applyLiquidFilter(val: FilterValue, filter: ParsedFilter): FilterValue {
   switch (filter.name) {
     case 'downcase':
-      return { kind: 'str', value: asString(val).toLowerCase() };
+      return { kind: 'str', value: assertByteCap(asString(val).toLowerCase()) };
     case 'upcase':
-      return { kind: 'str', value: asString(val).toUpperCase() };
+      return { kind: 'str', value: assertByteCap(asString(val).toUpperCase()) };
     case 'capitalize': {
       const s = asString(val);
       if (!s) return { kind: 'str', value: '' };
       const chars = Array.from(s);
       const first = chars[0] ?? '';
-      return { kind: 'str', value: first.toUpperCase() + chars.slice(1).join('').toLowerCase() };
+      return {
+        kind: 'str',
+        value: assertByteCap(first.toUpperCase() + chars.slice(1).join('').toLowerCase()),
+      };
     }
     case 'slice': {
       const chars = Array.from(asString(val));
@@ -646,13 +693,13 @@ function applyLiquidFilter(val: FilterValue, filter: ParsedFilter): FilterValue 
       const from = filter.args[0] as string;
       const to = filter.args[1] as string;
       const s = asString(val);
-      return { kind: 'str', value: from === '' ? s : s.split(from).join(to) };
+      return { kind: 'str', value: replaceBounded(s, from, to) };
     }
     case 'replace_first': {
       const from = filter.args[0] as string;
       const to = filter.args[1] as string;
       const s = asString(val);
-      return { kind: 'str', value: from === '' ? s : s.replace(from, to) };
+      return { kind: 'str', value: assertByteCap(from === '' ? s : s.replace(from, to)) };
     }
     case 'remove': {
       const sub = filter.args[0] as string;
@@ -671,9 +718,9 @@ function applyLiquidFilter(val: FilterValue, filter: ParsedFilter): FilterValue 
     case 'rstrip':
       return { kind: 'str', value: asString(val).trimEnd() };
     case 'prepend':
-      return { kind: 'str', value: `${filter.args[0] as string}${asString(val)}` };
+      return { kind: 'str', value: assertByteCap(`${filter.args[0] as string}${asString(val)}`) };
     case 'append':
-      return { kind: 'str', value: `${asString(val)}${filter.args[0] as string}` };
+      return { kind: 'str', value: assertByteCap(`${asString(val)}${filter.args[0] as string}`) };
     case 'truncate': {
       const maxLen = filter.args[0] as number;
       const ellipsis = (filter.args[1] as string | undefined) ?? '...';
@@ -681,20 +728,26 @@ function applyLiquidFilter(val: FilterValue, filter: ParsedFilter): FilterValue 
       if (chars.length <= maxLen) return { kind: 'str', value: chars.join('') };
       const ellChars = Array.from(ellipsis);
       const keep = Math.max(0, maxLen - ellChars.length);
-      return { kind: 'str', value: chars.slice(0, keep).join('') + ellipsis };
+      return { kind: 'str', value: assertByteCap(chars.slice(0, keep).join('') + ellipsis) };
     }
     case 'truncatewords': {
       const maxWords = filter.args[0] as number;
       const ellipsis = (filter.args[1] as string | undefined) ?? '...';
       const words = asString(val).trim().split(/\s+/).filter(Boolean);
       if (words.length <= maxWords) return { kind: 'str', value: words.join(' ') };
-      return { kind: 'str', value: `${words.slice(0, maxWords).join(' ')}${ellipsis}` };
+      return {
+        kind: 'str',
+        value: assertByteCap(`${words.slice(0, maxWords).join(' ')}${ellipsis}`),
+      };
     }
     case 'split': {
       const sep = filter.args[0] as string;
       const s = asString(val);
-      if (sep === '') return { kind: 'list', values: Array.from(s) };
-      return { kind: 'list', values: s.split(sep) };
+      const parts = sep === '' ? Array.from(s) : s.split(sep);
+      if (parts.length > MAX_SPLIT_PARTS) {
+        throw new RangeError(`Template split filter exceeds maximum of ${MAX_SPLIT_PARTS} parts.`);
+      }
+      return { kind: 'list', values: parts };
     }
     case 'size':
       return {
@@ -703,14 +756,19 @@ function applyLiquidFilter(val: FilterValue, filter: ParsedFilter): FilterValue 
       };
     case 'default': {
       const s = asString(val);
-      return { kind: 'str', value: s.length === 0 ? (filter.args[0] as string) : s };
+      return {
+        kind: 'str',
+        value: assertByteCap(s.length === 0 ? (filter.args[0] as string) : s),
+      };
     }
     case 'url_encode': {
       return {
         kind: 'str',
-        value: encodeURIComponent(asString(val))
-          .replace(/%20/g, '+')
-          .replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`),
+        value: assertByteCap(
+          encodeURIComponent(asString(val))
+            .replace(/%20/g, '+')
+            .replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`),
+        ),
       };
     }
     default:
@@ -726,7 +784,7 @@ export function evaluateTemplateRow(
   let out = '';
   for (const seg of segments) {
     if (seg.kind === 'literal') {
-      out += seg.text;
+      out = assertByteCap(out + seg.text);
     } else {
       const raw = lookup(seg.column);
       if (raw === null || raw === undefined) {
@@ -737,13 +795,14 @@ export function evaluateTemplateRow(
         for (const f of seg.filters) {
           cur = applyLiquidFilter(cur, f);
         }
-        out += asString(cur);
+        out = assertByteCap(out + asString(cur));
       } else {
+        assertByteCap(raw);
         let cur: FilterValue = { kind: 'str', value: raw };
         for (const f of seg.filters) {
           cur = applyLiquidFilter(cur, f);
         }
-        out += asString(cur);
+        out = assertByteCap(out + asString(cur));
       }
     }
   }

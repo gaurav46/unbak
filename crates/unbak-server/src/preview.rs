@@ -969,12 +969,19 @@ fn execute_row_aligned_preview(
                     } else if let Ok(compiled) =
                         unbak_policy::template::CompiledTemplate::parse(raw_tpl)
                     {
-                        cell_outputs[r] = evaluate_template_row(&compiled, on_null_ref, |dep| {
-                            evaluated_outputs
-                                .get(dep)
-                                .and_then(|vals| vals.get(r))
-                                .and_then(Option::as_deref)
-                        });
+                        cell_outputs[r] = evaluate_template_row(
+                            &col_rule.column,
+                            r,
+                            &compiled,
+                            on_null_ref,
+                            |dep| {
+                                evaluated_outputs
+                                    .get(dep)
+                                    .and_then(|vals| vals.get(r))
+                                    .and_then(Option::as_deref)
+                            },
+                        )
+                        .map_err(|err| ServerError::Validation(err.to_string()))?;
                     }
                     continue;
                 }
@@ -1019,12 +1026,19 @@ fn execute_row_aligned_preview(
                     if raw_opt_inputs[r].is_none() && preserve_nulls {
                         cell_outputs[r] = None;
                     } else {
-                        cell_outputs[r] = evaluate_template_row(compiled, on_null_ref, |dep| {
-                            evaluated_outputs
-                                .get(dep)
-                                .and_then(|vals| vals.get(r))
-                                .and_then(Option::as_deref)
-                        });
+                        cell_outputs[r] = evaluate_template_row(
+                            &col_rule.column,
+                            r,
+                            compiled,
+                            on_null_ref,
+                            |dep| {
+                                evaluated_outputs
+                                    .get(dep)
+                                    .and_then(|vals| vals.get(r))
+                                    .and_then(Option::as_deref)
+                            },
+                        )
+                        .map_err(|err| ServerError::Validation(err.to_string()))?;
                     }
                 }
             } else if let Some(ref val) = raw_opt_inputs[r] {

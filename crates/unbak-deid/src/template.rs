@@ -11,9 +11,27 @@ use arrow_array::builder::{LargeStringBuilder, StringBuilder};
 use arrow_array::{Array, ArrayRef, LargeStringArray, StringArray};
 use arrow_cast::display::{ArrayFormatter, FormatOptions};
 use arrow_schema::DataType;
+use unbak_core::{BudgetPermit, ByteBudget};
 use unbak_policy::{CompiledTemplate, NullReferenceBehavior, TemplateFilter, TemplateSegment};
 
 use crate::error::{DeidError, Result};
+
+/// Maximum permitted byte length for any intermediate filter value or final rendered cell.
+///
+/// Prevents `DoS` amplification via chained `replace`, `url_encode`, `prepend`/`append`, or
+/// Unicode case-folding filters.
+pub const MAX_RENDERED_TEMPLATE_BYTES: usize = 65_536;
+
+/// Maximum permitted number of elements produced by the `split` filter on a single row.
+///
+/// Prevents per-character `Vec<String>` allocation amplification (for example `split: ''` on
+/// large inputs).
+pub const MAX_SPLIT_PARTS: usize = 4_096;
+
+/// Internal marker returned when a row exceeds [`MAX_RENDERED_TEMPLATE_BYTES`] or
+/// [`MAX_SPLIT_PARTS`].
+#[derive(Debug, Clone, Copy)]
+struct OutputLimitExceeded;
 
 /// Intermediate value flowing through a placeholder's filter chain.
 enum FilterValue {
@@ -22,143 +40,347 @@ enum FilterValue {
 }
 
 impl FilterValue {
-    fn into_string(self) -> String {
+    fn into_string_bounded(
+        self,
+        max_bytes: usize,
+    ) -> std::result::Result<String, OutputLimitExceeded> {
         match self {
-            Self::Str(s) => s,
-            Self::List(parts) => parts.concat(),
+            Self::Str(s) => {
+                if s.len() > max_bytes {
+                    return Err(OutputLimitExceeded);
+                }
+                Ok(s)
+            }
+            Self::List(parts) => {
+                let mut total = 0_usize;
+                for part in &parts {
+                    total = total.checked_add(part.len()).ok_or(OutputLimitExceeded)?;
+                    if total > max_bytes {
+                        return Err(OutputLimitExceeded);
+                    }
+                }
+                let mut out = String::with_capacity(total);
+                for part in parts {
+                    out.push_str(&part);
+                }
+                Ok(out)
+            }
         }
     }
 }
 
-/// Apply one compiled [`TemplateFilter`] to `value`.
-fn apply_filter(value: FilterValue, filter: &TemplateFilter) -> FilterValue {
+/// Apply one compiled [`TemplateFilter`] to `value`, enforcing `max_bytes` on every allocation
+/// and [`MAX_SPLIT_PARTS`] on `split`.
+#[expect(clippy::too_many_lines)]
+fn apply_filter(
+    value: FilterValue,
+    filter: &TemplateFilter,
+    max_bytes: usize,
+) -> std::result::Result<FilterValue, OutputLimitExceeded> {
     match filter {
-        TemplateFilter::Downcase => FilterValue::Str(value.into_string().to_lowercase()),
-        TemplateFilter::Upcase => FilterValue::Str(value.into_string().to_uppercase()),
-        TemplateFilter::Capitalize => FilterValue::Str(apply_capitalize(&value.into_string())),
+        TemplateFilter::Downcase => {
+            let s = value.into_string_bounded(max_bytes)?;
+            Ok(FilterValue::Str(apply_downcase_bounded(&s, max_bytes)?))
+        }
+        TemplateFilter::Upcase => {
+            let s = value.into_string_bounded(max_bytes)?;
+            Ok(FilterValue::Str(apply_upcase_bounded(&s, max_bytes)?))
+        }
+        TemplateFilter::Capitalize => {
+            let s = value.into_string_bounded(max_bytes)?;
+            Ok(FilterValue::Str(apply_capitalize_bounded(&s, max_bytes)?))
+        }
         TemplateFilter::Slice { start, length } => {
-            let s = value.into_string();
-            FilterValue::Str(apply_slice(&s, *start, *length))
+            let s = value.into_string_bounded(max_bytes)?;
+            Ok(FilterValue::Str(apply_slice(&s, *start, *length)))
         }
         TemplateFilter::Replace {
             target,
             replacement,
         } => {
-            let s = value.into_string();
+            let s = value.into_string_bounded(max_bytes)?;
             if target.is_empty() {
-                FilterValue::Str(s)
+                Ok(FilterValue::Str(s))
             } else {
-                FilterValue::Str(s.replace(target.as_str(), replacement.as_str()))
+                Ok(FilterValue::Str(apply_replace_bounded(
+                    &s,
+                    target.as_str(),
+                    replacement.as_str(),
+                    max_bytes,
+                )?))
             }
         }
         TemplateFilter::ReplaceFirst {
             target,
             replacement,
         } => {
-            let s = value.into_string();
+            let s = value.into_string_bounded(max_bytes)?;
             if target.is_empty() {
-                FilterValue::Str(s)
+                Ok(FilterValue::Str(s))
             } else {
-                FilterValue::Str(s.replacen(target.as_str(), replacement.as_str(), 1))
+                Ok(FilterValue::Str(apply_replace_first_bounded(
+                    &s,
+                    target.as_str(),
+                    replacement.as_str(),
+                    max_bytes,
+                )?))
             }
         }
         TemplateFilter::Remove { target } => {
-            let s = value.into_string();
+            let s = value.into_string_bounded(max_bytes)?;
             if target.is_empty() {
-                FilterValue::Str(s)
+                Ok(FilterValue::Str(s))
             } else {
-                FilterValue::Str(s.replace(target.as_str(), ""))
+                Ok(FilterValue::Str(s.replace(target.as_str(), "")))
             }
         }
         TemplateFilter::RemoveFirst { target } => {
-            let s = value.into_string();
+            let s = value.into_string_bounded(max_bytes)?;
             if target.is_empty() {
-                FilterValue::Str(s)
+                Ok(FilterValue::Str(s))
             } else {
-                FilterValue::Str(s.replacen(target.as_str(), "", 1))
+                Ok(FilterValue::Str(s.replacen(target.as_str(), "", 1)))
             }
         }
-        TemplateFilter::Strip => FilterValue::Str(value.into_string().trim().to_owned()),
-        TemplateFilter::Lstrip => FilterValue::Str(value.into_string().trim_start().to_owned()),
-        TemplateFilter::Rstrip => FilterValue::Str(value.into_string().trim_end().to_owned()),
+        TemplateFilter::Strip => {
+            let s = value.into_string_bounded(max_bytes)?;
+            Ok(FilterValue::Str(s.trim().to_owned()))
+        }
+        TemplateFilter::Lstrip => {
+            let s = value.into_string_bounded(max_bytes)?;
+            Ok(FilterValue::Str(s.trim_start().to_owned()))
+        }
+        TemplateFilter::Rstrip => {
+            let s = value.into_string_bounded(max_bytes)?;
+            Ok(FilterValue::Str(s.trim_end().to_owned()))
+        }
         TemplateFilter::Prepend { prefix } => {
-            let s = value.into_string();
-            let mut out = String::with_capacity(prefix.len() + s.len());
+            let s = value.into_string_bounded(max_bytes)?;
+            let new_len = prefix
+                .len()
+                .checked_add(s.len())
+                .ok_or(OutputLimitExceeded)?;
+            if new_len > max_bytes {
+                return Err(OutputLimitExceeded);
+            }
+            let mut out = String::with_capacity(new_len);
             out.push_str(prefix);
             out.push_str(&s);
-            FilterValue::Str(out)
+            Ok(FilterValue::Str(out))
         }
         TemplateFilter::Append { suffix } => {
-            let mut s = value.into_string();
+            let mut s = value.into_string_bounded(max_bytes)?;
+            let new_len = s
+                .len()
+                .checked_add(suffix.len())
+                .ok_or(OutputLimitExceeded)?;
+            if new_len > max_bytes {
+                return Err(OutputLimitExceeded);
+            }
             s.push_str(suffix);
-            FilterValue::Str(s)
+            Ok(FilterValue::Str(s))
         }
         TemplateFilter::Truncate { length, ellipsis } => {
-            let s = value.into_string();
-            FilterValue::Str(apply_truncate(&s, *length, ellipsis))
+            let s = value.into_string_bounded(max_bytes)?;
+            let out = apply_truncate(&s, *length, ellipsis);
+            if out.len() > max_bytes {
+                return Err(OutputLimitExceeded);
+            }
+            Ok(FilterValue::Str(out))
         }
         TemplateFilter::TruncateWords { words, ellipsis } => {
-            let s = value.into_string();
-            FilterValue::Str(apply_truncate_words(&s, *words, ellipsis))
+            let s = value.into_string_bounded(max_bytes)?;
+            let out = apply_truncate_words(&s, *words, ellipsis);
+            if out.len() > max_bytes {
+                return Err(OutputLimitExceeded);
+            }
+            Ok(FilterValue::Str(out))
         }
         TemplateFilter::Split { delimiter, index } => {
-            apply_split(&value.into_string(), delimiter, *index)
+            let s = value.into_string_bounded(max_bytes)?;
+            apply_split_bounded(&s, delimiter, *index)
         }
         TemplateFilter::Size => match value {
-            FilterValue::Str(s) => FilterValue::Str(s.chars().count().to_string()),
-            FilterValue::List(parts) => FilterValue::Str(parts.len().to_string()),
+            FilterValue::Str(s) => Ok(FilterValue::Str(s.chars().count().to_string())),
+            FilterValue::List(parts) => Ok(FilterValue::Str(parts.len().to_string())),
         },
         TemplateFilter::Default { fallback } => {
-            let s = value.into_string();
+            let s = value.into_string_bounded(max_bytes)?;
             if s.is_empty() {
-                FilterValue::Str(fallback.clone())
+                if fallback.len() > max_bytes {
+                    return Err(OutputLimitExceeded);
+                }
+                Ok(FilterValue::Str(fallback.clone()))
             } else {
-                FilterValue::Str(s)
+                Ok(FilterValue::Str(s))
             }
         }
         TemplateFilter::UrlEncode => {
-            let s = value.into_string();
-            FilterValue::Str(url_encode_liquid(&s))
+            let s = value.into_string_bounded(max_bytes)?;
+            Ok(FilterValue::Str(url_encode_liquid_bounded(&s, max_bytes)?))
         }
     }
 }
 
-fn apply_capitalize(s: &str) -> String {
+fn push_char_bounded(
+    out: &mut String,
+    ch: char,
+    max_bytes: usize,
+) -> std::result::Result<(), OutputLimitExceeded> {
+    let next = out
+        .len()
+        .checked_add(ch.len_utf8())
+        .ok_or(OutputLimitExceeded)?;
+    if next > max_bytes {
+        return Err(OutputLimitExceeded);
+    }
+    out.push(ch);
+    Ok(())
+}
+
+fn push_str_bounded(
+    out: &mut String,
+    piece: &str,
+    max_bytes: usize,
+) -> std::result::Result<(), OutputLimitExceeded> {
+    let next = out
+        .len()
+        .checked_add(piece.len())
+        .ok_or(OutputLimitExceeded)?;
+    if next > max_bytes {
+        return Err(OutputLimitExceeded);
+    }
+    out.push_str(piece);
+    Ok(())
+}
+
+fn apply_downcase_bounded(
+    s: &str,
+    max_bytes: usize,
+) -> std::result::Result<String, OutputLimitExceeded> {
+    let mut out = String::with_capacity(s.len().min(max_bytes));
+    for c in s.chars() {
+        for lc in c.to_lowercase() {
+            push_char_bounded(&mut out, lc, max_bytes)?;
+        }
+    }
+    Ok(out)
+}
+
+fn apply_upcase_bounded(
+    s: &str,
+    max_bytes: usize,
+) -> std::result::Result<String, OutputLimitExceeded> {
+    let mut out = String::with_capacity(s.len().min(max_bytes));
+    for c in s.chars() {
+        for uc in c.to_uppercase() {
+            push_char_bounded(&mut out, uc, max_bytes)?;
+        }
+    }
+    Ok(out)
+}
+
+fn apply_capitalize_bounded(
+    s: &str,
+    max_bytes: usize,
+) -> std::result::Result<String, OutputLimitExceeded> {
     let mut chars = s.chars();
     let Some(first) = chars.next() else {
-        return String::new();
+        return Ok(String::new());
     };
-    let mut out = String::with_capacity(s.len());
+    let mut out = String::with_capacity(s.len().min(max_bytes));
     for c in first.to_uppercase() {
-        out.push(c);
+        push_char_bounded(&mut out, c, max_bytes)?;
     }
     for c in chars {
         for lc in c.to_lowercase() {
-            out.push(lc);
+            push_char_bounded(&mut out, lc, max_bytes)?;
         }
     }
-    out
+    Ok(out)
 }
 
-fn apply_split(s: &str, delimiter: &str, index: Option<isize>) -> FilterValue {
-    let parts: Vec<String> = if delimiter.is_empty() {
-        s.chars().map(|c| c.to_string()).collect()
-    } else {
-        s.split(delimiter).map(str::to_owned).collect()
+fn apply_replace_bounded(
+    s: &str,
+    target: &str,
+    replacement: &str,
+    max_bytes: usize,
+) -> std::result::Result<String, OutputLimitExceeded> {
+    let mut out = String::with_capacity(s.len().min(max_bytes));
+    let mut last_end = 0_usize;
+    for (start, matched) in s.match_indices(target) {
+        push_str_bounded(&mut out, &s[last_end..start], max_bytes)?;
+        push_str_bounded(&mut out, replacement, max_bytes)?;
+        last_end = start + matched.len();
+    }
+    push_str_bounded(&mut out, &s[last_end..], max_bytes)?;
+    Ok(out)
+}
+
+fn apply_replace_first_bounded(
+    s: &str,
+    target: &str,
+    replacement: &str,
+    max_bytes: usize,
+) -> std::result::Result<String, OutputLimitExceeded> {
+    let Some(start) = s.find(target) else {
+        return Ok(s.to_owned());
     };
-    if let Some(idx) = index {
-        let len_i = isize::try_from(parts.len()).unwrap_or(isize::MAX);
-        let resolved = if idx < 0 { len_i + idx } else { idx };
-        if resolved >= 0
-            && let Ok(u) = usize::try_from(resolved)
-            && let Some(part) = parts.get(u)
-        {
-            FilterValue::Str(part.clone())
-        } else {
-            FilterValue::Str(String::new())
+    let end = start + target.len();
+    let new_len = s
+        .len()
+        .checked_sub(target.len())
+        .and_then(|n| n.checked_add(replacement.len()))
+        .ok_or(OutputLimitExceeded)?;
+    if new_len > max_bytes {
+        return Err(OutputLimitExceeded);
+    }
+    let mut out = String::with_capacity(new_len);
+    out.push_str(&s[..start]);
+    out.push_str(replacement);
+    out.push_str(&s[end..]);
+    Ok(out)
+}
+
+fn apply_split_bounded(
+    s: &str,
+    delimiter: &str,
+    index: Option<isize>,
+) -> std::result::Result<FilterValue, OutputLimitExceeded> {
+    let mut parts: Vec<String> = Vec::new();
+    if delimiter.is_empty() {
+        for c in s.chars() {
+            if parts.len() >= MAX_SPLIT_PARTS {
+                return Err(OutputLimitExceeded);
+            }
+            parts.push(c.to_string());
         }
     } else {
-        FilterValue::List(parts)
+        for part in s.split(delimiter) {
+            if parts.len() >= MAX_SPLIT_PARTS {
+                return Err(OutputLimitExceeded);
+            }
+            parts.push(part.to_owned());
+        }
+    }
+    if let Some(idx) = index {
+        let len_i = isize::try_from(parts.len()).unwrap_or(isize::MAX);
+        let resolved = if idx < 0 {
+            len_i.checked_add(idx)
+        } else {
+            Some(idx)
+        };
+        if let Some(r) = resolved
+            && r >= 0
+            && let Ok(u) = usize::try_from(r)
+            && let Some(part) = parts.get(u)
+        {
+            Ok(FilterValue::Str(part.clone()))
+        } else {
+            Ok(FilterValue::Str(String::new()))
+        }
+    } else {
+        Ok(FilterValue::List(parts))
     }
 }
 
@@ -170,12 +392,20 @@ fn apply_slice(s: &str, start: isize, length: Option<isize>) -> String {
     if raw_len <= 0 || len == 0 {
         return String::new();
     }
-    let resolved_start = if start < 0 { len_i + start } else { start };
+    let Some(resolved_start) = (if start < 0 {
+        len_i.checked_add(start)
+    } else {
+        Some(start)
+    }) else {
+        return String::new();
+    };
     if resolved_start >= len_i {
         return String::new();
     }
     let (clamped_start, effective_len) = if resolved_start < 0 {
-        let adjusted = raw_len + resolved_start;
+        let Some(adjusted) = raw_len.checked_add(resolved_start) else {
+            return String::new();
+        };
         if adjusted <= 0 {
             return String::new();
         }
@@ -218,20 +448,34 @@ fn apply_truncate_words(s: &str, words: usize, ellipsis: &str) -> String {
     out
 }
 
-fn url_encode_liquid(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
+fn url_encode_liquid_bounded(
+    s: &str,
+    max_bytes: usize,
+) -> std::result::Result<String, OutputLimitExceeded> {
+    let mut out = String::with_capacity(s.len().min(max_bytes));
     for byte in s.as_bytes() {
         match *byte {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                if out.len() >= max_bytes {
+                    return Err(OutputLimitExceeded);
+                }
                 out.push(*byte as char);
             }
-            b' ' => out.push('+'),
+            b' ' => {
+                if out.len() >= max_bytes {
+                    return Err(OutputLimitExceeded);
+                }
+                out.push('+');
+            }
             other => {
+                if out.len().checked_add(3).is_none_or(|n| n > max_bytes) {
+                    return Err(OutputLimitExceeded);
+                }
                 let _ = write!(out, "%{other:02X}");
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// Evaluate a precompiled [`CompiledTemplate`] for a single row given a lookup closure for
@@ -239,40 +483,62 @@ fn url_encode_liquid(s: &str) -> String {
 ///
 /// Returns `Ok(None)` when `on_null_reference == NullReferenceBehavior::PropagateNull` and any
 /// referenced sibling column is `None` on this row.
-#[must_use]
+///
+/// # Errors
+/// Returns [`DeidError::TemplateOutputExceeded`] if any intermediate filter result or the
+/// rendered row exceeds [`MAX_RENDERED_TEMPLATE_BYTES`], or if `split` exceeds
+/// [`MAX_SPLIT_PARTS`].
 pub fn evaluate_template_row<'a, F>(
+    column: &str,
+    row_index: usize,
     compiled: &CompiledTemplate,
     on_null_reference: NullReferenceBehavior,
     mut lookup_sibling: F,
-) -> Option<String>
+) -> Result<Option<String>>
 where
     F: FnMut(&str) -> Option<&'a str>,
 {
+    let map_limit = |_: OutputLimitExceeded| DeidError::TemplateOutputExceeded {
+        column: column.to_owned(),
+        row_index,
+        max_bytes: MAX_RENDERED_TEMPLATE_BYTES,
+    };
     let mut out = String::new();
     for segment in &compiled.segments {
         match segment {
-            TemplateSegment::Literal(lit) => out.push_str(lit),
+            TemplateSegment::Literal(lit) => {
+                push_str_bounded(&mut out, lit, MAX_RENDERED_TEMPLATE_BYTES).map_err(map_limit)?;
+            }
             TemplateSegment::Placeholder(ph) => {
                 let raw_val = match lookup_sibling(&ph.column) {
                     Some(v) => v,
                     None => match on_null_reference {
                         NullReferenceBehavior::Empty => "",
-                        NullReferenceBehavior::PropagateNull => return None,
+                        NullReferenceBehavior::PropagateNull => return Ok(None),
                     },
                 };
+                if raw_val.len() > MAX_RENDERED_TEMPLATE_BYTES {
+                    return Err(map_limit(OutputLimitExceeded));
+                }
                 if ph.filters.is_empty() {
-                    out.push_str(raw_val);
+                    push_str_bounded(&mut out, raw_val, MAX_RENDERED_TEMPLATE_BYTES)
+                        .map_err(map_limit)?;
                 } else {
                     let mut current = FilterValue::Str(raw_val.to_owned());
                     for filter in &ph.filters {
-                        current = apply_filter(current, filter);
+                        current = apply_filter(current, filter, MAX_RENDERED_TEMPLATE_BYTES)
+                            .map_err(map_limit)?;
                     }
-                    out.push_str(&current.into_string());
+                    let rendered = current
+                        .into_string_bounded(MAX_RENDERED_TEMPLATE_BYTES)
+                        .map_err(map_limit)?;
+                    push_str_bounded(&mut out, &rendered, MAX_RENDERED_TEMPLATE_BYTES)
+                        .map_err(map_limit)?;
                 }
             }
         }
     }
-    Some(out)
+    Ok(Some(out))
 }
 
 /// Borrowed or formatted view of one transformed sibling Arrow array for template evaluation.
@@ -350,17 +616,47 @@ impl<'a> SiblingColumnView<'a> {
     }
 }
 
+fn reserve_budget_bytes(
+    budget: Option<&ByteBudget>,
+    held: &mut Option<BudgetPermit>,
+    bytes: usize,
+) -> Result<()> {
+    let Some(b) = budget else {
+        return Ok(());
+    };
+    if bytes == 0 {
+        return Ok(());
+    }
+    let permit = b
+        .try_acquire(bytes)?
+        .ok_or_else(|| unbak_core::Error::BudgetExceeded {
+            requested: bytes,
+            capacity: b.capacity(),
+        })?;
+    if let Some(existing) = held.as_mut() {
+        existing.merge(permit)?;
+    } else {
+        *held = Some(permit);
+    }
+    Ok(())
+}
+
 /// Evaluate a precompiled [`CompiledTemplate`] into a `Utf8` or `LargeUtf8` Arrow [`ArrayRef`]
 /// matching `target_arr`'s Arrow [`DataType`].
 ///
 /// `sibling_arrays` maps each referenced sibling column name to its already-transformed full-batch
 /// [`ArrayRef`]. When `row_indices` is `Some(rows)` (during conditional row-override execution),
 /// `target_arr` contains `rows.len()` rows while `sibling_arrays` are indexed at `rows[i]`.
+/// When `budget` is `Some`, output buffer allocations (offsets, null bitmap, and string data) are
+/// charged against the [`ByteBudget`] before appending.
 ///
 /// # Errors
 /// Returns [`DeidError::UnsupportedType`] if `target_arr` is not `Utf8` or `LargeUtf8`,
-/// [`DeidError::MissingColumn`] if any referenced sibling array is absent, or [`DeidError::Arrow`]
-/// if Arrow formatting fails.
+/// [`DeidError::MissingColumn`] if any referenced sibling array is absent,
+/// [`DeidError::TemplateOutputExceeded`] if any row exceeds [`MAX_RENDERED_TEMPLATE_BYTES`] or
+/// [`MAX_SPLIT_PARTS`], [`DeidError::Core`] if `budget` cannot accommodate the output buffers, or
+/// [`DeidError::Arrow`] if Arrow formatting fails.
+#[expect(clippy::too_many_arguments)]
 pub fn evaluate_template_array(
     column: &str,
     compiled: &CompiledTemplate,
@@ -369,6 +665,7 @@ pub fn evaluate_template_array(
     preserve_nulls: bool,
     on_null_reference: NullReferenceBehavior,
     row_indices: Option<&[usize]>,
+    budget: Option<&ByteBudget>,
 ) -> Result<ArrayRef> {
     let is_large = match target_arr.data_type() {
         DataType::Utf8 => false,
@@ -394,10 +691,24 @@ pub fn evaluate_template_array(
     }
 
     let n = target_arr.len();
+    let initial_data_cap = n.saturating_mul(24);
+    let offset_width = if is_large { 8_usize } else { 4_usize };
+    let metadata_bytes = n
+        .saturating_add(1)
+        .saturating_mul(offset_width)
+        .saturating_add(n.div_ceil(8));
+    let mut held_permit: Option<BudgetPermit> = None;
+    reserve_budget_bytes(
+        budget,
+        &mut held_permit,
+        metadata_bytes.saturating_add(initial_data_cap),
+    )?;
+    let mut reserved_data_bytes = initial_data_cap;
+    let mut written_data_bytes = 0_usize;
     let mut scratch = String::new();
 
     if is_large {
-        let mut builder = LargeStringBuilder::with_capacity(n, n.saturating_mul(24));
+        let mut builder = LargeStringBuilder::with_capacity(n, initial_data_cap);
         for i in 0..n {
             if preserve_nulls && target_arr.is_null(i) {
                 builder.append_null();
@@ -405,20 +716,29 @@ pub fn evaluate_template_array(
             }
             let batch_row = row_indices.map_or(i, |rows| rows[i]);
             let rendered = evaluate_row_with_views(
+                column,
                 compiled,
                 on_null_reference,
                 &views,
                 batch_row,
                 &mut scratch,
-            );
+            )?;
             match rendered {
-                Some(val) => builder.append_value(val),
+                Some(val) => {
+                    written_data_bytes = written_data_bytes.saturating_add(val.len());
+                    if written_data_bytes > reserved_data_bytes {
+                        let extra = written_data_bytes - reserved_data_bytes;
+                        reserve_budget_bytes(budget, &mut held_permit, extra)?;
+                        reserved_data_bytes = written_data_bytes;
+                    }
+                    builder.append_value(val);
+                }
                 None => builder.append_null(),
             }
         }
         Ok(Arc::new(builder.finish()))
     } else {
-        let mut builder = StringBuilder::with_capacity(n, n.saturating_mul(24));
+        let mut builder = StringBuilder::with_capacity(n, initial_data_cap);
         for i in 0..n {
             if preserve_nulls && target_arr.is_null(i) {
                 builder.append_null();
@@ -426,14 +746,23 @@ pub fn evaluate_template_array(
             }
             let batch_row = row_indices.map_or(i, |rows| rows[i]);
             let rendered = evaluate_row_with_views(
+                column,
                 compiled,
                 on_null_reference,
                 &views,
                 batch_row,
                 &mut scratch,
-            );
+            )?;
             match rendered {
-                Some(val) => builder.append_value(val),
+                Some(val) => {
+                    written_data_bytes = written_data_bytes.saturating_add(val.len());
+                    if written_data_bytes > reserved_data_bytes {
+                        let extra = written_data_bytes - reserved_data_bytes;
+                        reserve_budget_bytes(budget, &mut held_permit, extra)?;
+                        reserved_data_bytes = written_data_bytes;
+                    }
+                    builder.append_value(val);
+                }
                 None => builder.append_null(),
             }
         }
@@ -442,39 +771,60 @@ pub fn evaluate_template_array(
 }
 
 fn evaluate_row_with_views(
+    column: &str,
     compiled: &CompiledTemplate,
     on_null_reference: NullReferenceBehavior,
     views: &BTreeMap<&str, SiblingColumnView<'_>>,
     batch_row: usize,
     scratch: &mut String,
-) -> Option<String> {
+) -> Result<Option<String>> {
+    let map_limit = |_: OutputLimitExceeded| DeidError::TemplateOutputExceeded {
+        column: column.to_owned(),
+        row_index: batch_row,
+        max_bytes: MAX_RENDERED_TEMPLATE_BYTES,
+    };
     let mut out = String::new();
     for segment in &compiled.segments {
         match segment {
-            TemplateSegment::Literal(lit) => out.push_str(lit),
+            TemplateSegment::Literal(lit) => {
+                push_str_bounded(&mut out, lit, MAX_RENDERED_TEMPLATE_BYTES).map_err(map_limit)?;
+            }
             TemplateSegment::Placeholder(ph) => {
-                let view = views.get(ph.column.as_str())?;
+                let Some(view) = views.get(ph.column.as_str()) else {
+                    return Err(DeidError::MissingColumn {
+                        column: ph.column.clone(),
+                    });
+                };
                 let raw_opt = view.value_at(batch_row, scratch);
                 let raw_val = match raw_opt {
                     Some(v) => v,
                     None => match on_null_reference {
                         NullReferenceBehavior::Empty => "",
-                        NullReferenceBehavior::PropagateNull => return None,
+                        NullReferenceBehavior::PropagateNull => return Ok(None),
                     },
                 };
+                if raw_val.len() > MAX_RENDERED_TEMPLATE_BYTES {
+                    return Err(map_limit(OutputLimitExceeded));
+                }
                 if ph.filters.is_empty() {
-                    out.push_str(raw_val);
+                    push_str_bounded(&mut out, raw_val, MAX_RENDERED_TEMPLATE_BYTES)
+                        .map_err(map_limit)?;
                 } else {
                     let mut current = FilterValue::Str(raw_val.to_owned());
                     for filter in &ph.filters {
-                        current = apply_filter(current, filter);
+                        current = apply_filter(current, filter, MAX_RENDERED_TEMPLATE_BYTES)
+                            .map_err(map_limit)?;
                     }
-                    out.push_str(&current.into_string());
+                    let rendered = current
+                        .into_string_bounded(MAX_RENDERED_TEMPLATE_BYTES)
+                        .map_err(map_limit)?;
+                    push_str_bounded(&mut out, &rendered, MAX_RENDERED_TEMPLATE_BYTES)
+                        .map_err(map_limit)?;
                 }
             }
         }
     }
-    Some(out)
+    Ok(Some(out))
 }
 
 #[cfg(test)]
@@ -489,7 +839,7 @@ mod tests {
         behavior: NullReferenceBehavior,
     ) -> Option<String> {
         let compiled = CompiledTemplate::parse(expr).expect("valid template");
-        evaluate_template_row(&compiled, behavior, |_| col_val)
+        evaluate_template_row("v", 0, &compiled, behavior, |_| col_val).expect("eval ok")
     }
 
     #[test]
@@ -713,6 +1063,7 @@ mod tests {
             true,
             NullReferenceBehavior::Empty,
             None,
+            None,
         )
         .expect("eval ok");
         let out_str = out.as_any().downcast_ref::<StringArray>().expect("utf8");
@@ -729,11 +1080,131 @@ mod tests {
             false,
             NullReferenceBehavior::PropagateNull,
             None,
+            None,
         )
         .expect("eval ok");
         let propagated_str = out2.as_any().downcast_ref::<StringArray>().expect("utf8");
         assert_eq!(propagated_str.value(0), "elena.101@staging.example");
         assert!(propagated_str.is_null(1));
         assert_eq!(propagated_str.value(2), "marcus.303@staging.example");
+    }
+
+    #[test]
+    fn rejects_chained_replace_amplification_dos() {
+        // 4 chained replace filters would turn a 1-byte string into 256^4 = 4 GiB without a cap.
+        let rep = "a".repeat(256);
+        let expr = format!(
+            "{{{{ v | replace: 'a', '{rep}' | replace: 'a', '{rep}' | replace: 'a', '{rep}' | replace: 'a', '{rep}' }}}}"
+        );
+        let compiled = CompiledTemplate::parse(&expr).expect("parses within parser bounds");
+        let err = evaluate_template_row("v", 3, &compiled, NullReferenceBehavior::Empty, |_| {
+            Some("a")
+        })
+        .expect_err("must reject amplification beyond MAX_RENDERED_TEMPLATE_BYTES");
+        assert!(matches!(
+            err,
+            DeidError::TemplateOutputExceeded {
+                ref column,
+                row_index: 3,
+                max_bytes: MAX_RENDERED_TEMPLATE_BYTES,
+            } if column == "v"
+        ));
+    }
+
+    #[test]
+    fn rejects_url_encode_case_folding_and_split_empty_amplification() {
+        // url_encode expands every non-unreserved byte 3x -> 30 KiB * 3 = 90 KiB > 64 KiB.
+        let big_percent = "%".repeat(30_000);
+        let url_tpl = CompiledTemplate::parse("{{ v | url_encode }}").expect("valid");
+        let err = evaluate_template_row("u", 0, &url_tpl, NullReferenceBehavior::Empty, |_| {
+            Some(big_percent.as_str())
+        })
+        .expect_err("url_encode expansion must be capped");
+        assert!(matches!(err, DeidError::TemplateOutputExceeded { .. }));
+
+        // Unicode case-folding: 'ß' (2 UTF-8 bytes) -> "SS" (2 bytes), 'İ' (2 bytes) -> "i\u{307}" (3 bytes).
+        let big_dotted_i = "\u{0130}".repeat(25_000); // 50_000 bytes -> 75_000 bytes on downcase
+        let down_tpl = CompiledTemplate::parse("{{ v | downcase }}").expect("valid");
+        let err = evaluate_template_row("d", 1, &down_tpl, NullReferenceBehavior::Empty, |_| {
+            Some(big_dotted_i.as_str())
+        })
+        .expect_err("downcase Unicode expansion must be capped");
+        assert!(matches!(err, DeidError::TemplateOutputExceeded { .. }));
+
+        // split: '' on > MAX_SPLIT_PARTS chars must be rejected cleanly.
+        let many_chars = "x".repeat(MAX_SPLIT_PARTS + 1);
+        let split_tpl = CompiledTemplate::parse("{{ v | split: '' | size }}").expect("valid");
+        let err = evaluate_template_row("s", 2, &split_tpl, NullReferenceBehavior::Empty, |_| {
+            Some(many_chars.as_str())
+        })
+        .expect_err("split: '' beyond MAX_SPLIT_PARTS must be rejected");
+        assert!(matches!(err, DeidError::TemplateOutputExceeded { .. }));
+    }
+
+    #[test]
+    fn slice_and_split_handle_extreme_isize_without_overflow() {
+        assert_eq!(apply_slice("Elena", isize::MIN, Some(2)), "");
+        assert_eq!(apply_slice("Elena", isize::MIN, Some(isize::MAX)), "Elen");
+        assert_eq!(apply_slice("Elena", isize::MAX, Some(2)), "");
+        assert_eq!(apply_slice("Elena", -2, Some(isize::MAX)), "na");
+
+        let split_min = apply_split_bounded("a,b,c", ",", Some(isize::MIN)).expect("ok");
+        assert_eq!(split_min.into_string_bounded(64).expect("ok"), "");
+        let split_max = apply_split_bounded("a,b,c", ",", Some(isize::MAX)).expect("ok");
+        assert_eq!(split_max.into_string_bounded(64).expect("ok"), "");
+    }
+
+    #[test]
+    fn evaluate_template_array_charges_byte_budget_and_enforces_limit() {
+        let compiled =
+            CompiledTemplate::parse("{{ first_name | downcase }}@example.test").expect("valid");
+        let first_arr: ArrayRef = Arc::new(StringArray::from(vec![
+            Some("Elena"),
+            Some("Marcus"),
+            Some("Alice"),
+        ]));
+        let target_arr: ArrayRef =
+            Arc::new(StringArray::from(vec![Some("a"), Some("b"), Some("c")]));
+        let mut siblings: BTreeMap<&str, &ArrayRef> = BTreeMap::new();
+        siblings.insert("first_name", &first_arr);
+
+        // Generous budget records peak usage > 0 and releases permits after finish.
+        let budget = ByteBudget::new(1024 * 1024).expect("budget");
+        let out = evaluate_template_array(
+            "email",
+            &compiled,
+            target_arr.as_ref(),
+            &siblings,
+            true,
+            NullReferenceBehavior::Empty,
+            None,
+            Some(&budget),
+        )
+        .expect("eval ok");
+        assert_eq!(out.len(), 3);
+        let stats = budget.stats();
+        assert!(stats.peak_in_use > 0, "expected ByteBudget reservation");
+        assert_eq!(
+            stats.in_use, 0,
+            "permits must be released after builder finishes"
+        );
+
+        // Tiny budget rejects allocation cleanly with BudgetExceeded.
+        let tiny_budget = ByteBudget::new(8).expect("tiny budget");
+        let err = evaluate_template_array(
+            "email",
+            &compiled,
+            target_arr.as_ref(),
+            &siblings,
+            true,
+            NullReferenceBehavior::Empty,
+            None,
+            Some(&tiny_budget),
+        )
+        .expect_err("tiny budget must fail");
+        assert!(matches!(
+            err,
+            DeidError::Core(unbak_core::Error::BudgetExceeded { .. })
+        ));
     }
 }

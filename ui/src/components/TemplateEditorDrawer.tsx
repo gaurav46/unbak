@@ -30,6 +30,7 @@ import {
   validateTemplateExpression,
 } from '../lib/templateParser';
 import { formatColumnActionLabel } from '../lib/transformParams';
+import { ActionButton } from './FormControls';
 import { ScrollableRegion } from './ScrollableRegion';
 import { SlideOverDrawer } from './SlideOverDrawer';
 
@@ -437,7 +438,7 @@ export function TemplateEditorDrawer({
               onKeyDown={handleTextareaKeyDown}
               placeholder="{{ first_name | downcase }}.{{ last_name | downcase }}@example.test"
               spellCheck={false}
-              className={`w-full rounded-lg border bg-surface-subtle/60 px-3 py-2.5 font-mono text-[13px] leading-relaxed text-ink placeholder:text-ink-muted/60 focus:bg-white focus:outline-none focus:ring-2 ${
+              className={`w-full rounded-lg border bg-surface-subtle/60 px-3 py-2.5 font-mono text-[13px] leading-relaxed text-ink placeholder:text-ink-muted/60 focus:bg-white focus:outline-hidden focus:ring-2 ${
                 validation.valid
                   ? 'border-outline focus:border-emerald-500 focus:ring-emerald-500/20'
                   : 'border-rose-400 focus:border-rose-500 focus:ring-rose-500/20'
@@ -507,7 +508,7 @@ export function TemplateEditorDrawer({
                     onChange={(e) => setFilterQuery(e.target.value)}
                     placeholder="Filter 19 Liquid string filters..."
                     aria-label="Search Liquid filters"
-                    className="w-full rounded-md border border-outline px-2.5 py-1 text-xs text-ink focus:border-emerald-500 focus:outline-none"
+                    className="w-full rounded-md border border-outline px-2.5 py-1 text-xs text-ink focus:border-emerald-500 focus:outline-hidden"
                   />
                   <button
                     type="button"
@@ -659,7 +660,7 @@ export function TemplateEditorDrawer({
                 disabled={!editable}
                 value={onNullRef}
                 onChange={(e) => setOnNullRef(e.target.value as NullReferenceBehavior)}
-                className="w-full rounded-md border border-outline bg-white px-2.5 py-1.5 text-xs text-ink focus:border-emerald-500 focus:outline-none disabled:opacity-50"
+                className="w-full rounded-md border border-outline bg-white px-2.5 py-1.5 text-xs text-ink focus:border-emerald-500 focus:outline-hidden disabled:opacity-50"
               >
                 <option value="empty">Substitute empty string (&quot;&quot;)</option>
                 <option value="propagate_null">Propagate NULL</option>
@@ -836,14 +837,15 @@ export function TemplateEditorDrawer({
           >
             Cancel
           </button>
-          <button
+          <ActionButton
             type="button"
+            tone="success"
+            size="sm"
             disabled={!editable || !validation.valid}
             onClick={handleApply}
-            className="rounded-md bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-white shadow-xs transition-colors hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50"
           >
             Apply template
-          </button>
+          </ActionButton>
         </div>
       </div>
     </SlideOverDrawer>

@@ -13,7 +13,7 @@ use arrow_select::take::take;
 #[cfg(test)]
 use arrow_select::zip::zip;
 use futures::stream::{self, StreamExt as _, TryStreamExt as _};
-use unbak_core::{KeyProvider, SecretBytes, Transform};
+use unbak_core::{ByteBudget, KeyProvider, SecretBytes, Transform};
 use unbak_policy::{
     BoundPredicate, ColumnRule, CompiledColumnPlan, CompiledConditionalRule, CompiledTablePlan,
     CompiledTemplate, DEFAULT_MAX_CATEGORICAL_DISTINCT, EntityType, ParsedConstant, RowPredicate,
@@ -208,6 +208,7 @@ pub struct DeidTransform {
     categorical_profiles: BTreeMap<String, CategoricalProfile>,
     entity_links: Option<EntityLinkMap>,
     date_ref: DateShiftRef,
+    byte_budget: Option<Arc<ByteBudget>>,
 }
 
 impl fmt::Debug for DeidTransform {
@@ -307,7 +308,15 @@ impl DeidTransform {
             categorical_profiles: BTreeMap::new(),
             entity_links: None,
             date_ref: DateShiftRef::from_reference_date_days(DEFAULT_REFERENCE_DATE_DAYS),
+            byte_budget: None,
         })
+    }
+
+    /// Attach an optional [`ByteBudget`] so template output buffers are charged before allocation.
+    #[must_use]
+    pub fn with_byte_budget(mut self, budget: Arc<ByteBudget>) -> Self {
+        self.byte_budget = Some(budget);
+        self
     }
 
     /// Attach an optional `patient ↔ member` [`EntityLinkMap`] so `member` entities inherit their
@@ -1448,6 +1457,7 @@ impl DeidTransform {
                     *preserve_nulls,
                     *on_null_reference,
                     row_indices,
+                    self.byte_budget.as_deref(),
                 )
             }
         }

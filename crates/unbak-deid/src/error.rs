@@ -105,6 +105,19 @@ pub enum DeidError {
         max_categories: usize,
     },
 
+    /// Template rendering or intermediate filter expansion exceeded the per-row byte limit.
+    #[error(
+        "template output byte limit ({max_bytes}) exceeded on column `{column}` at row {row_index}"
+    )]
+    TemplateOutputExceeded {
+        /// Column name.
+        column: String,
+        /// Zero-based row index within the current Arrow batch.
+        row_index: usize,
+        /// Maximum permitted rendered/intermediate bytes per row.
+        max_bytes: usize,
+    },
+
     /// Policy evaluation or schema error.
     #[error(transparent)]
     Policy(#[from] unbak_policy::PolicyError),

@@ -209,4 +209,22 @@ describe('templateParser', () => {
       expect(emailRule?.transform_params?.on_null_reference).toBe('propagate_null');
     }
   });
+
+  it('enforces per-row rendered byte cap and split part cap', () => {
+    const rep = 'a'.repeat(256);
+    const ampExpr = `{{ v | replace: 'a', '${rep}' | replace: 'a', '${rep}' | replace: 'a', '${rep}' }}`;
+    const parsedAmp = parseTemplate(ampExpr);
+    expect(parsedAmp.ok).toBe(true);
+    if (parsedAmp.ok) {
+      expect(() => evaluateTemplateRow(parsedAmp.segments, 'empty', () => 'a')).toThrow(RangeError);
+    }
+
+    const parsedSplit = parseTemplate("{{ v | split: '' | size }}");
+    expect(parsedSplit.ok).toBe(true);
+    if (parsedSplit.ok) {
+      expect(() =>
+        evaluateTemplateRow(parsedSplit.segments, 'empty', () => 'x'.repeat(5000)),
+      ).toThrow(RangeError);
+    }
+  });
 });
