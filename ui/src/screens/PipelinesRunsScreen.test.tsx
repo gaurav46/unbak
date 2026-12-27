@@ -73,10 +73,10 @@ describe('PipelinesRunsScreen', () => {
     ).toBeInTheDocument();
     expect(within(form).getByRole('button', { name: /^create pipeline$/i })).toBeDisabled();
 
-    // Switch back to Lower-Env Clinical De-ID -> v2 preselected and target mode inherited as raw.
+    // Switch back to Lower-Env Clinical De-ID -> v2 preselected and target mode inherited as Raw target.
     await user.selectOptions(within(form).getByLabelText(/^policy$/i), POLICY_CLINICAL);
     await waitFor(() => expect(versionSelect).toHaveValue('2'));
-    expect(within(form).getByTestId('readonly-target-mode')).toHaveTextContent('raw');
+    expect(within(form).getByTestId('readonly-target-mode')).toHaveTextContent('Raw target');
     await user.click(within(form).getByRole('tab', { name: /^cron$/i }));
     await user.type(within(form).getByLabelText(/cron expression/i), '0 3 * * *');
     await user.click(within(form).getByRole('button', { name: /^create pipeline$/i }));
@@ -4923,7 +4923,7 @@ describe('PipelinesRunsScreen', () => {
     });
     expect(within(form).queryByLabelText(/target mode/i)).not.toBeInTheDocument();
     const targetModeBox = within(form).getByTestId('readonly-target-mode');
-    expect(targetModeBox).toHaveTextContent('raw');
+    expect(targetModeBox).toHaveTextContent('Raw target');
     expect(targetModeBox).toHaveTextContent(/inherited from policy/i);
 
     const driftSelect = within(form).getByLabelText(/schema-drift gate/i);
@@ -4977,12 +4977,12 @@ describe('PipelinesRunsScreen', () => {
 
     // Selecting POLICY_CLINICAL (raw) updates the read-only target mode badge.
     await user.selectOptions(within(createForm).getByLabelText(/^policy$/i), POLICY_CLINICAL);
-    expect(within(createForm).getByTestId('readonly-target-mode')).toHaveTextContent('raw');
+    expect(within(createForm).getByTestId('readonly-target-mode')).toHaveTextContent('Raw target');
 
     // Switching to Claims Sandbox Subset (lake, lower-env) updates the read-only target mode badge automatically.
     const claimsOption = within(createForm).getByRole('option', { name: 'Claims Sandbox Subset' });
     await user.selectOptions(within(createForm).getByLabelText(/^policy$/i), claimsOption);
-    expect(within(createForm).getByTestId('readonly-target-mode')).toHaveTextContent('lake');
+    expect(within(createForm).getByTestId('readonly-target-mode')).toHaveTextContent('Lakehouse');
 
     const createDriftSelect = within(createForm).getByLabelText(/schema-drift gate/i);
     expect(createDriftSelect).toHaveTextContent('Environment default (Block breaking)');
@@ -5003,10 +5003,10 @@ describe('PipelinesRunsScreen', () => {
     await user.click(screen.getByRole('button', { name: /clone claims-to-iceberg-lake/i }));
     const dialog = await screen.findByRole('dialog');
     expect(within(dialog).queryByLabelText(/target mode/i)).not.toBeInTheDocument();
-    expect(within(dialog).getByTestId('readonly-target-mode')).toHaveTextContent('lake');
+    expect(within(dialog).getByTestId('readonly-target-mode')).toHaveTextContent('Lakehouse');
 
     await user.selectOptions(within(dialog).getByLabelText(/^policy$/i), POLICY_CLINICAL);
-    expect(within(dialog).getByTestId('readonly-target-mode')).toHaveTextContent('raw');
+    expect(within(dialog).getByTestId('readonly-target-mode')).toHaveTextContent('Raw target');
     await waitFor(() => expect(within(dialog).getByLabelText(/policy version/i)).toHaveValue('2'));
 
     await user.click(within(dialog).getByRole('button', { name: /^clone pipeline$/i }));
@@ -5178,7 +5178,7 @@ describe('PipelinesRunsScreen', () => {
     const partitionsRegion = within(detail).getByRole('region', { name: 'Run partitions table' });
     const table = within(partitionsRegion).getByRole('table', { name: 'Run partitions' });
     expect(table).toHaveAttribute('aria-rowcount', '501');
-    expect(table).toHaveAttribute('aria-colcount', '8');
+    expect(table).toHaveAttribute('aria-colcount', '9');
 
     const initialDataRows = within(table).getAllByRole('row').slice(1);
     expect(initialDataRows.length).toBeGreaterThan(0);
@@ -6074,6 +6074,40 @@ describe('PipelinesRunsScreen', () => {
     expect(
       within(runArticle).getByText('ClickHouse HTTP 403 (exception code 497)'),
     ).toBeInTheDocument();
+    expect(within(runArticle).getAllByText('ClickHouse')).toHaveLength(2);
+    expect(within(runArticle).queryByText('clickhouse')).not.toBeInTheDocument();
+  });
+
+  it('renders plain-language labels for status filter options, pipeline target modes, and dry-run read mode while keeping raw option values', async () => {
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+
+    const statusSelect = screen.getByLabelText(/filter by status/i);
+    const options = Array.from(statusSelect.querySelectorAll('option')).map((opt) => ({
+      value: opt.value,
+      label: opt.textContent,
+    }));
+    expect(options).toEqual([
+      { value: '', label: 'All statuses' },
+      { value: 'planned', label: 'Planned' },
+      { value: 'running', label: 'Running' },
+      { value: 'committing', label: 'Committing' },
+      { value: 'post_job', label: 'Post-Job SQL' },
+      { value: 'committed', label: 'Committed' },
+      { value: 'failed', label: 'Failed' },
+      { value: 'aborted', label: 'Aborted' },
+    ]);
+
+    expect(screen.getByText(/\(Raw target\)/)).toBeInTheDocument();
+    expect(screen.getByText(/\(Lakehouse\)/)).toBeInTheDocument();
+
+    const [firstDryRunButton] = screen.getAllByRole('button', { name: /dry run/i });
+    if (!firstDryRunButton) throw new Error('Expected at least one Dry Run button');
+    await user.click(firstDryRunButton);
+    const dryRunSection = await screen.findByRole('region', { name: /dry-run execution plan/i });
+    expect(dryRunSection).toHaveTextContent(/Read mode:\s*(Selective|Streaming|Columnstore)/);
   });
 
   it('edits and validates per-pipeline Retry Policy in InlineScheduleEditor with live backoff preview', async () => {
@@ -6612,7 +6646,7 @@ describe('PipelinesRunsScreen', () => {
 
     // Runs with >= 100 partitions default to the flat All partitions virtualized table.
     const flatTable = await screen.findByRole('table', { name: 'Run partitions' });
-    expect(flatTable).toHaveAttribute('aria-colcount', '8');
+    expect(flatTable).toHaveAttribute('aria-colcount', '9');
     expect(within(flatTable).getByRole('columnheader', { name: 'Duration' })).toBeInTheDocument();
 
     // Retrying row has amber styling, countdown badge, error detail, and Retry Now action.
@@ -12686,6 +12720,248 @@ describe('PipelinesRunsScreen', () => {
     ).not.toBeInTheDocument();
   });
 
+  it('renders checkpoint progress bars, Resumed badges, and inline Reset state confirmation for operators', async () => {
+    const user = userEvent.setup();
+    const runId = '00000000-0000-4000-800d-000000009701';
+    const resetCalls: string[] = [];
+
+    let currentRun: Run = {
+      id: runId,
+      pipeline_id: PIPELINE_CLINICAL,
+      snapshot_id: '00000000-0000-4000-8003-000000000001',
+      policy_version_id: '00000000-0000-4000-8009-000000000002',
+      status: 'running',
+      read_mode: 'streaming',
+      partitions_completed: 1,
+      partitions_total: 3,
+      data_committed: false,
+      post_job_results: [],
+      destination_targets: [],
+      rows_in: 450_000,
+      rows_out: 450_000,
+      bytes_written: 64_000_000,
+      key_versions: { hmac: 3 },
+      triggered_by: '00000000-0000-4000-8001-000000000005',
+      started_at: '2026-12-26T10:00:00Z',
+      finished_at: null,
+      commit_id: null,
+      stage_id: 'stage-9701',
+      partitions: [
+        {
+          id: '00000000-0000-4000-8010-000000009701',
+          run_id: runId,
+          partition_id: 'public.orders#000',
+          table_schema: 'public',
+          table_name: 'orders',
+          spec: { kind: 'full_table' },
+          status: 'leased',
+          attempts: 2,
+          max_attempts: 3,
+          lease_owner: 'worker-eu-west-1a',
+          lease_expires_at: '2026-12-26T10:05:00Z',
+          started_at: '2026-12-26T10:01:00Z',
+          finished_at: null,
+          error_kind: null,
+          error_detail: null,
+          next_attempt_at: null,
+          write_manifest: null,
+          checkpoint: {
+            cursor: { kind: 'key_range_offset', offset: 150000 },
+            rows_processed: 150000,
+            bytes_processed: 22000000,
+            staged_artifacts: ['part-000.parquet'],
+          },
+        },
+        {
+          id: '00000000-0000-4000-8010-000000009702',
+          run_id: runId,
+          partition_id: 'public.events#001',
+          table_schema: 'public',
+          table_name: 'events',
+          spec: { kind: 'full_table' },
+          status: 'failed',
+          attempts: 2,
+          max_attempts: 3,
+          lease_owner: null,
+          lease_expires_at: null,
+          started_at: '2026-12-26T10:00:10Z',
+          finished_at: '2026-12-26T10:01:20Z',
+          error_kind: 'transient',
+          error_detail: 'transient network reset',
+          next_attempt_at: null,
+          write_manifest: null,
+          checkpoint: {
+            cursor: { kind: 'pg_ctid', block: 1420, offset: 18 },
+            rows_processed: 50000,
+            bytes_processed: 8000000,
+            staged_artifacts: ['part-001.parquet'],
+          },
+        },
+        {
+          id: '00000000-0000-4000-8010-000000009703',
+          run_id: runId,
+          partition_id: 'public.users#002',
+          table_schema: 'public',
+          table_name: 'users',
+          spec: { kind: 'full_table' },
+          status: 'completed',
+          attempts: 1,
+          max_attempts: 3,
+          lease_owner: null,
+          lease_expires_at: null,
+          started_at: '2026-12-26T10:00:05Z',
+          finished_at: '2026-12-26T10:00:45Z',
+          error_kind: null,
+          error_detail: null,
+          next_attempt_at: null,
+          write_manifest: {
+            partition_id: 'public.users#002',
+            rows_in: 250000,
+            rows_out: 250000,
+            bytes_written: 34000000,
+            artifact_ids: ['part-002.parquet'],
+          },
+          checkpoint: {
+            cursor: { kind: 'key_range_offset', offset: 250000 },
+            rows_processed: 250000,
+            bytes_processed: 34000000,
+            staged_artifacts: ['part-002.parquet'],
+          },
+        },
+      ],
+    };
+
+    server.use(
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json(runListPage([currentRun]))),
+      http.get(`${API_BASE}/runs/${runId}`, () => HttpResponse.json(currentRun)),
+      http.post(
+        `${API_BASE}/runs/${runId}/partitions/:partitionId/reset-checkpoint`,
+        ({ params }) => {
+          const pid = decodeURIComponent(String(params.partitionId));
+          resetCalls.push(pid);
+          currentRun = {
+            ...currentRun,
+            partitions: currentRun.partitions.map((p) =>
+              p.id === pid || p.partition_id === pid ? { ...p, checkpoint: null } : p,
+            ),
+          };
+          return HttpResponse.json(currentRun);
+        },
+      ),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+
+    const detail = await screen.findByRole('article', { name: `Run ${runId}` });
+    const allPartitionsBtn = within(detail).getByRole('button', { name: /^All partitions/i });
+    await user.click(allPartitionsBtn);
+
+    const table = within(detail).getByRole('table', { name: 'Run partitions' });
+    expect(within(table).getByRole('columnheader', { name: 'Checkpoint' })).toBeInTheDocument();
+    expect(within(table).getByText(/key 150000/)).toBeInTheDocument();
+    expect(within(table).getByText(/ctid \(1420,18\)/)).toBeInTheDocument();
+    expect(within(table).getByText('100% · 250K rows')).toBeInTheDocument();
+    expect(within(table).getAllByText('Resumed').length).toBeGreaterThanOrEqual(2);
+
+    const resetBtn = within(table).getByRole('button', {
+      name: /reset state for partition public\.events#001/i,
+    });
+    await user.click(resetBtn);
+
+    expect(within(table).getByText('Reset checkpoint to row 0?')).toBeInTheDocument();
+    await user.click(within(table).getByRole('button', { name: 'Cancel' }));
+    expect(within(table).queryByText('Reset checkpoint to row 0?')).not.toBeInTheDocument();
+
+    await user.click(
+      within(table).getByRole('button', {
+        name: /reset state for partition public\.events#001/i,
+      }),
+    );
+    await user.click(
+      within(table).getByRole('button', {
+        name: /confirm reset checkpoint for partition public\.events#001/i,
+      }),
+    );
+
+    await waitFor(() => {
+      expect(resetCalls).toEqual(['00000000-0000-4000-8010-000000009702']);
+      expect(within(table).queryByText(/ctid \(1420,18\)/)).not.toBeInTheDocument();
+    });
+    expect(within(table).getByText('No checkpoint')).toBeInTheDocument();
+  });
+
+  it('disables inline Reset state controls for users without runs:execute permission', async () => {
+    const user = userEvent.setup();
+    const runId = '00000000-0000-4000-800d-000000009702';
+
+    const viewerRun: Run = {
+      id: runId,
+      pipeline_id: PIPELINE_CLINICAL,
+      snapshot_id: '00000000-0000-4000-8003-000000000001',
+      policy_version_id: '00000000-0000-4000-8009-000000000002',
+      status: 'failed',
+      read_mode: 'streaming',
+      partitions_completed: 0,
+      partitions_total: 1,
+      data_committed: false,
+      post_job_results: [],
+      destination_targets: [],
+      rows_in: 50_000,
+      rows_out: 50_000,
+      bytes_written: 8_000_000,
+      key_versions: { hmac: 3 },
+      triggered_by: '00000000-0000-4000-8001-000000000005',
+      started_at: '2026-12-26T10:00:00Z',
+      finished_at: '2026-12-26T10:01:00Z',
+      commit_id: null,
+      stage_id: 'stage-9702',
+      partitions: [
+        {
+          id: '00000000-0000-4000-8010-000000009704',
+          run_id: runId,
+          partition_id: 'public.events#001',
+          table_schema: 'public',
+          table_name: 'events',
+          spec: { kind: 'full_table' },
+          status: 'failed',
+          attempts: 2,
+          max_attempts: 3,
+          lease_owner: null,
+          lease_expires_at: null,
+          started_at: '2026-12-26T10:00:10Z',
+          finished_at: '2026-12-26T10:01:00Z',
+          error_kind: 'transient',
+          error_detail: 'transient network reset',
+          next_attempt_at: null,
+          write_manifest: null,
+          checkpoint: {
+            cursor: { kind: 'pg_ctid', block: 1420, offset: 18 },
+            rows_processed: 50000,
+            bytes_processed: 8000000,
+            staged_artifacts: [],
+          },
+        },
+      ],
+    };
+
+    server.use(
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json(runListPage([viewerRun]))),
+      http.get(`${API_BASE}/runs/${runId}`, () => HttpResponse.json(viewerRun)),
+    );
+
+    renderAppAs('pat.viewer', 'pipelines');
+
+    const detail = await screen.findByRole('article', { name: `Run ${runId}` });
+    const allPartitionsBtn = within(detail).getByRole('button', { name: /^All partitions/i });
+    await user.click(allPartitionsBtn);
+
+    const table = within(detail).getByRole('table', { name: 'Run partitions' });
+    const resetBtn = within(table).getByRole('button', {
+      name: /reset state for partition public\.events#001/i,
+    });
+    expect(resetBtn).toBeDisabled();
+  });
+
   it('labels retired policy versions honestly in EditPipelineForm, warns inline, and blocks saving until an approved version is selected', async () => {
     const user = userEvent.setup();
     const clinicalPipeline = createInitialMockState().pipelines.find(
@@ -13265,5 +13541,145 @@ describe('PipelinesRunsScreen', () => {
     await user.click(rowReason);
     const detailReason = await screen.findByTestId('run-detail-failure-reason');
     expect(detailReason).toHaveTextContent('Run timed out after exceeding 3600s execution timeout');
+  });
+
+  it('blocks duplicate CreatePipelineForm submissions on repeated Enter presses and allows retry after error', async () => {
+    const user = userEvent.setup();
+    let createCalls = 0;
+    let resolveFirst: () => void = () => {};
+    server.use(
+      http.post(`${API_BASE}/pipelines`, async ({ request }) => {
+        createCalls += 1;
+        const body = (await request.json()) as { name: string };
+        if (createCalls === 1) {
+          await new Promise<void>((resolve) => {
+            resolveFirst = resolve;
+          });
+          return HttpResponse.json(
+            { error: { code: 'INTERNAL', message: 'temporary pipeline create failure' } },
+            { status: 500 },
+          );
+        }
+        return HttpResponse.json(
+          {
+            ...createInitialMockState().pipelines[0],
+            id: '00000000-0000-4000-8000-000000000099',
+            name: body.name,
+          },
+          { status: 201 },
+        );
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+    await user.click(screen.getByRole('button', { name: /new pipeline/i }));
+
+    const form = screen.getByRole('form', { name: /create pipeline/i });
+    await within(form).findByRole('option', { name: 'Lower-Env Clinical De-ID' });
+    const nameInput = within(form).getByLabelText(/pipeline name/i);
+    await user.type(nameInput, 'single-flight-pipeline');
+    await user.selectOptions(within(form).getByLabelText(/^policy$/i), POLICY_CLINICAL);
+    await waitFor(() => expect(within(form).getByLabelText(/policy version/i)).toHaveValue('2'));
+
+    nameInput.focus();
+    await user.keyboard('{Enter}{Enter}');
+    fireEvent.submit(form);
+
+    const submitBtn = await within(form).findByRole('button', { name: /creating…/i });
+    expect(createCalls).toBe(1);
+    expect(submitBtn).not.toBeDisabled();
+    expect(submitBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(submitBtn).toHaveAttribute('aria-busy', 'true');
+
+    resolveFirst();
+    expect(await within(form).findByRole('alert')).toHaveTextContent(
+      /temporary pipeline create failure/i,
+    );
+
+    // Retry after failure must succeed cleanly.
+    await user.click(within(form).getByRole('button', { name: /^create pipeline$/i }));
+    await waitFor(() => expect(createCalls).toBe(2));
+  });
+
+  it('isolates concurrent pipeline JSON exports per row so settling one does not unlock another', async () => {
+    const createObjectUrlSpy = vi
+      .spyOn(URL, 'createObjectURL')
+      .mockReturnValue('blob:mock-concurrent-export');
+    const revokeObjectUrlSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+    const callsById: Record<string, number> = {};
+    const resolversById: Record<string, () => void> = {};
+
+    server.use(
+      http.get(`${API_BASE}/pipelines/:id/export`, async ({ params }) => {
+        const id = String(params.id);
+        callsById[id] = (callsById[id] ?? 0) + 1;
+        await new Promise<void>((resolve) => {
+          resolversById[id] = resolve;
+        });
+        return HttpResponse.json({
+          schema_version: 1,
+          exported_at: '2026-12-26T00:00:00Z',
+          pipeline: { id },
+        });
+      }),
+    );
+
+    try {
+      const user = userEvent.setup();
+      renderAppAs('riley.operator', 'pipelines');
+
+      const exportClinicalBtn = await screen.findByRole('button', {
+        name: /export json for clinical-lowerenv-to-clickhouse/i,
+      });
+      const exportClaimsBtn = await screen.findByRole('button', {
+        name: /export json for claims-to-iceberg-lake/i,
+      });
+
+      // Start export on pipeline A.
+      exportClinicalBtn.focus();
+      await user.keyboard('{Enter}');
+      await waitFor(() => expect(exportClinicalBtn).toHaveTextContent('Exporting…'));
+      expect(exportClinicalBtn).toHaveFocus();
+      expect(exportClinicalBtn).not.toBeDisabled();
+      expect(exportClinicalBtn).toHaveAttribute('aria-disabled', 'true');
+      expect(exportClinicalBtn).toHaveAttribute('aria-busy', 'true');
+
+      // Start export on pipeline B while A is still in flight -> both stay busy & locked.
+      await user.click(exportClaimsBtn);
+      await waitFor(() => expect(exportClaimsBtn).toHaveTextContent('Exporting…'));
+      expect(exportClinicalBtn).toHaveTextContent('Exporting…');
+      expect(exportClinicalBtn).toHaveAttribute('aria-disabled', 'true');
+      expect(exportClinicalBtn).toHaveAttribute('aria-busy', 'true');
+      expect(exportClaimsBtn).toHaveAttribute('aria-disabled', 'true');
+      expect(exportClaimsBtn).toHaveAttribute('aria-busy', 'true');
+
+      // Re-clicking both in-flight buttons must not start duplicate exports.
+      await user.click(exportClinicalBtn);
+      await user.click(exportClaimsBtn);
+      expect(callsById[PIPELINE_CLINICAL]).toBe(1);
+      expect(callsById[PIPELINE_CLAIMS]).toBe(1);
+
+      // Settle B first -> B unlocks while A stays busy and non-reentrant.
+      resolversById[PIPELINE_CLAIMS]?.();
+      await waitFor(() => expect(exportClaimsBtn).toHaveTextContent('Export JSON'));
+      expect(exportClaimsBtn).not.toHaveAttribute('aria-disabled');
+      expect(exportClaimsBtn).not.toHaveAttribute('aria-busy');
+
+      expect(exportClinicalBtn).toHaveTextContent('Exporting…');
+      expect(exportClinicalBtn).toHaveAttribute('aria-disabled', 'true');
+      expect(exportClinicalBtn).toHaveAttribute('aria-busy', 'true');
+      await user.click(exportClinicalBtn);
+      expect(callsById[PIPELINE_CLINICAL]).toBe(1);
+
+      // Settle A -> A unlocks cleanly.
+      resolversById[PIPELINE_CLINICAL]?.();
+      await waitFor(() => expect(exportClinicalBtn).toHaveTextContent('Export JSON'));
+      expect(exportClinicalBtn).not.toHaveAttribute('aria-disabled');
+      expect(exportClinicalBtn).not.toHaveAttribute('aria-busy');
+    } finally {
+      createObjectUrlSpy.mockRestore();
+      revokeObjectUrlSpy.mockRestore();
+    }
   });
 });

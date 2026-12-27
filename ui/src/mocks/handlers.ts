@@ -24,6 +24,7 @@ import {
   validateDestinationNamingDraft,
 } from '../lib/destinationNaming';
 import { buildSubsetGraphPreview } from '../lib/subsetGraph';
+import { evaluateTemplateRow, parseTemplate } from '../lib/templateParser';
 import {
   actionSupportsKeyName,
   applyPresetTransformParams,
@@ -7304,11 +7305,88 @@ export const handlers: HttpHandler[] = [
       };
     });
 
+    // Compute transitive sibling closure for template columns in topological evaluation order.
+    const tableColByName = new Map(tableRule.columns.map((c) => [c.column, c]));
+    const evalSet = new Set(targetColumns.map((c) => c.column));
+    const evalQueue = [...targetColumns];
+    const templateDeps = new Map<string, string[]>();
+    while (evalQueue.length > 0) {
+      const col = evalQueue.pop()!;
+      const deps: string[] = [];
+      const collectFrom = (tpl?: string | null) => {
+        if (!tpl) return;
+        const parsed = parseTemplate(tpl);
+        if (!parsed.ok) return;
+        for (const dep of parsed.referencedColumns) {
+          if (tableColByName.has(dep) && dep !== col.column) {
+            deps.push(dep);
+            if (!evalSet.has(dep)) {
+              evalSet.add(dep);
+              evalQueue.push(tableColByName.get(dep)!);
+            }
+          }
+        }
+      };
+      if (col.action === 'template') {
+        collectFrom(col.transform_params?.template);
+      }
+      for (const rr of rowRules) {
+        const rawOv = rr.column_overrides?.[col.column];
+        if (rawOv) {
+          const ov = normalizeRowOverride(rawOv);
+          if (ov.action === 'template') {
+            collectFrom(ov.transform_params?.template);
+          }
+        }
+      }
+      templateDeps.set(col.column, Array.from(new Set(deps)));
+    }
+
+    const evalColumns: PolicyColumnRule[] = (() => {
+      const inDeg = new Map<string, number>();
+      const children = new Map<string, string[]>();
+      for (const name of evalSet) inDeg.set(name, 0);
+      for (const [col, deps] of templateDeps) {
+        for (const dep of deps) {
+          if (!evalSet.has(dep)) continue;
+          inDeg.set(col, (inDeg.get(col) ?? 0) + 1);
+          const list = children.get(dep) ?? [];
+          list.push(col);
+          children.set(dep, list);
+        }
+      }
+      const ready: string[] = [];
+      for (const c of tableRule.columns) {
+        if (evalSet.has(c.column) && (inDeg.get(c.column) ?? 0) === 0) {
+          ready.push(c.column);
+        }
+      }
+      const ordered: PolicyColumnRule[] = [];
+      const visited = new Set<string>();
+      while (ready.length > 0) {
+        const name = ready.shift()!;
+        visited.add(name);
+        const col = tableColByName.get(name);
+        if (col) ordered.push(col);
+        for (const child of children.get(name) ?? []) {
+          const next = (inDeg.get(child) ?? 1) - 1;
+          inDeg.set(child, next);
+          if (next === 0) ready.push(child);
+        }
+      }
+      for (const c of tableRule.columns) {
+        if (evalSet.has(c.column) && !visited.has(c.column)) {
+          ordered.push(c);
+        }
+      }
+      return ordered;
+    })();
+
     const previewRows: PreviewRow[] = filteredSourceRows.map(({ rowIndex, values }) => {
       const excluded = compiledRowRules.some((rr) => rr.exclude?.(values) === true);
       const cells: Record<string, PreviewRowCell> = {};
 
-      for (const baseColRule of targetColumns) {
+      for (const baseColRule of evalColumns) {
         let effectiveColRule: PolicyColumnRule = baseColRule;
         let overridden = false;
         if (selectedRowRule) {
@@ -7354,7 +7432,23 @@ export const handlers: HttpHandler[] = [
           effectiveColRule.entity_type?.trim() || tableRule.entity_type?.trim() || 'patient';
 
         let outputVal: string | null = null;
-        if (
+        if (effectiveColRule.action === 'template') {
+          const preserveNulls = effectiveColRule.transform_params?.preserve_nulls !== false;
+          if (rawVal === null && preserveNulls) {
+            outputVal = null;
+          } else {
+            const rawTpl = effectiveColRule.transform_params?.template ?? '';
+            const parsedTpl = parseTemplate(rawTpl);
+            if (parsedTpl.ok) {
+              const onNullRef = effectiveColRule.transform_params?.on_null_reference ?? 'empty';
+              outputVal = evaluateTemplateRow(
+                parsedTpl.segments,
+                onNullRef,
+                (dep) => cells[dep]?.output ?? null,
+              );
+            }
+          }
+        } else if (
           rawVal !== null &&
           effectiveColRule.action !== 'drop' &&
           effectiveColRule.action !== 'null'
@@ -7391,6 +7485,16 @@ export const handlers: HttpHandler[] = [
         cells,
       };
     });
+
+    // Synchronize template column sample pairs with row-aligned DAG outputs.
+    for (const colResult of results) {
+      if (colResult.action === 'template') {
+        colResult.samples = previewRows.map((row) => ({
+          input: row.cells[colResult.column]?.input ?? 'NULL',
+          output: row.cells[colResult.column]?.output ?? null,
+        }));
+      }
+    }
 
     if (body.use_unmasked && cachedTableRows) {
       for (const col of targetColumns) {
@@ -12126,6 +12230,9 @@ export const handlers: HttpHandler[] = [
       part.error_kind = null;
       part.error_detail = null;
       part.finished_at = null;
+      if (body.reset_checkpoint) {
+        part.checkpoint = null;
+      }
       part.max_attempts += additionalAttempts;
       if (wasFailed) {
         part.max_attempts += additionalAttempts;
@@ -12140,6 +12247,36 @@ export const handlers: HttpHandler[] = [
       parentId: run.pipeline_id ?? null,
       summary: `${caller.username} retried failed partitions on run ${run.id.slice(-8)}`,
       severity: 'info',
+    });
+    return run;
+  }),
+  route('post', '/runs/{id}/partitions/{partition_id}/reset-checkpoint', ({ params, caller }) => {
+    requirePermission(caller, 'runs:execute');
+    const run = findRun(params.id ?? '');
+    if (run.status !== 'failed' && run.status !== 'running') {
+      throw conflict(`cannot reset partition checkpoint for run in status ${run.status}`);
+    }
+    const target = (params.partition_id ?? '').trim();
+    if (!target) {
+      throw validation('partition_id must not be empty');
+    }
+    const part = run.partitions.find((p) => p.id === target || p.partition_id === target);
+    if (!part) {
+      throw notFound('run_partition', target);
+    }
+    if (part.status !== 'pending' && part.status !== 'failed') {
+      throw conflict(
+        `cannot reset checkpoint for partition ${part.partition_id} in status ${part.status}`,
+      );
+    }
+    part.checkpoint = null;
+    emitMockEvent(caller, {
+      kind: 'run_updated',
+      resourceKind: 'run',
+      resourceId: run.id,
+      parentId: run.pipeline_id ?? null,
+      summary: `${caller.username} reset checkpoint for ${part.partition_id} on run ${run.id.slice(-8)}`,
+      severity: 'warning',
     });
     return run;
   }),
@@ -13881,6 +14018,9 @@ function mockTransformSamples(
       }
       case 'constant': {
         return { input, output: params?.value ?? '' };
+      }
+      case 'template': {
+        return { input, output: null };
       }
       case 'categorical': {
         if (inputs.length === 0) return { input, output: null };

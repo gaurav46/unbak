@@ -3628,6 +3628,98 @@ impl StoreInner {
         Some(result)
     }
 
+    fn record_pipeline_failure(
+        &mut self,
+        pipeline_id: Uuid,
+        run_id: Uuid,
+        now: Timestamp,
+        error_kind: &str,
+    ) -> (Option<PipelineFailureAlert>, Option<AuditEvent>) {
+        let pipeline_alert = self
+            .mutate_pipeline(pipeline_id, |pipeline| {
+                let mut alert = None;
+                if pipeline.consecutive_failures == 0 || pipeline.first_failure_at.is_none() {
+                    pipeline.first_failure_at = Some(now);
+                }
+                pipeline.consecutive_failures = pipeline.consecutive_failures.saturating_add(1);
+
+                if pipeline.schedule_cron.is_some()
+                    && pipeline.schedule_enabled
+                    && let Some(first_at) = pipeline.first_failure_at
+                {
+                    let elapsed_secs = now.as_second().saturating_sub(first_at.as_second());
+                    let mut auto_disabled = false;
+
+                    if let Some(disable_count) = pipeline.failure_auto_disable_count {
+                        let required_secs = i64::from(pipeline.failure_auto_disable_window_hours)
+                            .saturating_mul(3600);
+                        if pipeline.consecutive_failures >= disable_count
+                            && elapsed_secs >= required_secs
+                        {
+                            for entry in &mut pipeline.schedules {
+                                entry.enabled = false;
+                                entry.next_run_at = None;
+                            }
+                            sync_pipeline_schedule_projections(pipeline);
+                            pipeline.auto_disabled_at = Some(now);
+                            pipeline.auto_disable_reason = Some(format_auto_disable_reason(
+                                pipeline.consecutive_failures,
+                                pipeline.failure_auto_disable_window_hours,
+                                error_kind,
+                            ));
+                            auto_disabled = true;
+                            alert = Some(PipelineFailureAlert::AutoDisabled {
+                                pipeline: pipeline.clone(),
+                            });
+                        }
+                    }
+
+                    if !auto_disabled
+                        && pipeline.failure_warning_sent_at.is_none()
+                        && let Some(warn_count) = pipeline.failure_warning_count
+                    {
+                        let required_secs =
+                            i64::from(pipeline.failure_warning_window_hours).saturating_mul(3600);
+                        if pipeline.consecutive_failures >= warn_count
+                            && elapsed_secs >= required_secs
+                        {
+                            pipeline.failure_warning_sent_at = Some(now);
+                            alert = Some(PipelineFailureAlert::Warning {
+                                pipeline: pipeline.clone(),
+                            });
+                        }
+                    }
+                }
+                alert
+            })
+            .flatten();
+
+        let audit_event =
+            if let Some(PipelineFailureAlert::AutoDisabled { ref pipeline }) = pipeline_alert {
+                Some(AuditEvent {
+                    actor_id: None,
+                    actor_role: "system:scheduler".to_owned(),
+                    action: "pipeline.schedule.auto_disabled".to_owned(),
+                    resource_kind: "pipeline".to_owned(),
+                    resource_id: pipeline.id.to_string(),
+                    metadata: json!({
+                        "pipeline_id": pipeline.id,
+                        "name": pipeline.name,
+                        "run_id": run_id,
+                        "consecutive_failures": pipeline.consecutive_failures,
+                        "window_hours": pipeline.failure_auto_disable_window_hours,
+                        "error_kind": error_kind,
+                        "reason": pipeline.auto_disable_reason,
+                    }),
+                    ..Default::default()
+                })
+            } else {
+                None
+            };
+
+        (pipeline_alert, audit_event)
+    }
+
     fn replace_pipeline(&mut self, updated: Pipeline) {
         let pipeline_id = updated.id;
         if let Some(existing) = self.pipelines.remove(&pipeline_id) {
@@ -15304,93 +15396,16 @@ impl MetadataStore for InMemoryStore {
                     }
                 }
 
-                let pipeline_alert = pipeline_id.and_then(|pid| {
-                    guard
-                        .mutate_pipeline(pid, |pipeline| {
-                            let mut alert = None;
-                            if pipeline.consecutive_failures == 0
-                                || pipeline.first_failure_at.is_none()
-                            {
-                                pipeline.first_failure_at = Some(now);
-                            }
-                            pipeline.consecutive_failures =
-                                pipeline.consecutive_failures.saturating_add(1);
-
-                            if pipeline.schedule_cron.is_some()
-                                && pipeline.schedule_enabled
-                                && let Some(first_at) = pipeline.first_failure_at
-                            {
-                                let elapsed_secs =
-                                    now.as_second().saturating_sub(first_at.as_second());
-                                let mut auto_disabled = false;
-
-                                if let Some(disable_count) = pipeline.failure_auto_disable_count {
-                                    let required_secs =
-                                        i64::from(pipeline.failure_auto_disable_window_hours)
-                                            .saturating_mul(3600);
-                                    if pipeline.consecutive_failures >= disable_count
-                                        && elapsed_secs >= required_secs
-                                    {
-                                        for entry in &mut pipeline.schedules {
-                                            entry.enabled = false;
-                                            entry.next_run_at = None;
-                                        }
-                                        sync_pipeline_schedule_projections(pipeline);
-                                        pipeline.auto_disabled_at = Some(now);
-                                        pipeline.auto_disable_reason =
-                                            Some(format_auto_disable_reason(
-                                                pipeline.consecutive_failures,
-                                                pipeline.failure_auto_disable_window_hours,
-                                                "timeout",
-                                            ));
-                                        auto_disabled = true;
-                                        alert = Some(PipelineFailureAlert::AutoDisabled {
-                                            pipeline: pipeline.clone(),
-                                        });
-                                    }
-                                }
-
-                                if !auto_disabled
-                                    && pipeline.failure_warning_sent_at.is_none()
-                                    && let Some(warn_count) = pipeline.failure_warning_count
-                                {
-                                    let required_secs =
-                                        i64::from(pipeline.failure_warning_window_hours)
-                                            .saturating_mul(3600);
-                                    if pipeline.consecutive_failures >= warn_count
-                                        && elapsed_secs >= required_secs
-                                    {
-                                        pipeline.failure_warning_sent_at = Some(now);
-                                        alert = Some(PipelineFailureAlert::Warning {
-                                            pipeline: pipeline.clone(),
-                                        });
-                                    }
-                                }
-                            }
-                            alert
-                        })
-                        .flatten()
-                });
-
-                if let Some(PipelineFailureAlert::AutoDisabled { ref pipeline }) = pipeline_alert {
-                    audit_events.push(AuditEvent {
-                        actor_id: None,
-                        actor_role: "system:scheduler".to_owned(),
-                        action: "pipeline.schedule.auto_disabled".to_owned(),
-                        resource_kind: "pipeline".to_owned(),
-                        resource_id: pipeline.id.to_string(),
-                        metadata: json!({
-                            "pipeline_id": pipeline.id,
-                            "name": pipeline.name,
-                            "run_id": run_id,
-                            "consecutive_failures": pipeline.consecutive_failures,
-                            "window_hours": pipeline.failure_auto_disable_window_hours,
-                            "error_kind": "timeout",
-                            "reason": pipeline.auto_disable_reason,
-                        }),
-                        ..Default::default()
-                    });
-                }
+                let pipeline_alert = if let Some(pid) = pipeline_id {
+                    let (alert, auto_disabled_audit) =
+                        guard.record_pipeline_failure(pid, run_id, now, "timeout");
+                    if let Some(event) = auto_disabled_audit {
+                        audit_events.push(event);
+                    }
+                    alert
+                } else {
+                    None
+                };
 
                 audit_events.push(AuditEvent {
                     actor_id: None,
@@ -15622,93 +15637,11 @@ impl MetadataStore for InMemoryStore {
                     }
 
                     if let Some(pid) = transitioned_pid {
-                        pipeline_alert = guard
-                            .mutate_pipeline(pid, |pipeline| {
-                                let mut alert = None;
-                                if pipeline.consecutive_failures == 0
-                                    || pipeline.first_failure_at.is_none()
-                                {
-                                    pipeline.first_failure_at = Some(now);
-                                }
-                                pipeline.consecutive_failures =
-                                    pipeline.consecutive_failures.saturating_add(1);
-
-                                if pipeline.schedule_cron.is_some()
-                                    && pipeline.schedule_enabled
-                                    && let Some(first_at) = pipeline.first_failure_at
-                                {
-                                    let elapsed_secs =
-                                        now.as_second().saturating_sub(first_at.as_second());
-                                    let mut auto_disabled = false;
-
-                                    if let Some(disable_count) = pipeline.failure_auto_disable_count
-                                    {
-                                        let required_secs =
-                                            i64::from(pipeline.failure_auto_disable_window_hours)
-                                                .saturating_mul(3600);
-                                        if pipeline.consecutive_failures >= disable_count
-                                            && elapsed_secs >= required_secs
-                                        {
-                                            for entry in &mut pipeline.schedules {
-                                                entry.enabled = false;
-                                                entry.next_run_at = None;
-                                            }
-                                            sync_pipeline_schedule_projections(pipeline);
-                                            pipeline.auto_disabled_at = Some(now);
-                                            pipeline.auto_disable_reason =
-                                                Some(format_auto_disable_reason(
-                                                    pipeline.consecutive_failures,
-                                                    pipeline.failure_auto_disable_window_hours,
-                                                    "timeout",
-                                                ));
-                                            auto_disabled = true;
-                                            alert = Some(PipelineFailureAlert::AutoDisabled {
-                                                pipeline: pipeline.clone(),
-                                            });
-                                        }
-                                    }
-
-                                    if !auto_disabled
-                                        && pipeline.failure_warning_sent_at.is_none()
-                                        && let Some(warn_count) = pipeline.failure_warning_count
-                                    {
-                                        let required_secs =
-                                            i64::from(pipeline.failure_warning_window_hours)
-                                                .saturating_mul(3600);
-                                        if pipeline.consecutive_failures >= warn_count
-                                            && elapsed_secs >= required_secs
-                                        {
-                                            pipeline.failure_warning_sent_at = Some(now);
-                                            alert = Some(PipelineFailureAlert::Warning {
-                                                pipeline: pipeline.clone(),
-                                            });
-                                        }
-                                    }
-                                }
-                                alert
-                            })
-                            .flatten();
-
-                        if let Some(PipelineFailureAlert::AutoDisabled { ref pipeline }) =
-                            pipeline_alert
-                        {
-                            audit_events.push(AuditEvent {
-                                actor_id: None,
-                                actor_role: "system:scheduler".to_owned(),
-                                action: "pipeline.schedule.auto_disabled".to_owned(),
-                                resource_kind: "pipeline".to_owned(),
-                                resource_id: pid.to_string(),
-                                metadata: json!({
-                                    "pipeline_id": pid,
-                                    "name": pipeline.name,
-                                    "run_id": run_id,
-                                    "consecutive_failures": pipeline.consecutive_failures,
-                                    "window_hours": pipeline.failure_auto_disable_window_hours,
-                                    "error_kind": "timeout",
-                                    "reason": pipeline.auto_disable_reason,
-                                }),
-                                ..Default::default()
-                            });
+                        let (alert, auto_disabled_audit) =
+                            guard.record_pipeline_failure(pid, run_id, now, "timeout");
+                        pipeline_alert = alert;
+                        if let Some(event) = auto_disabled_audit {
+                            audit_events.push(event);
                         }
                     }
                 }
@@ -21807,7 +21740,8 @@ impl MetadataStore for InMemoryStore {
                     | "run.commit"
                     | "run.commit_rejected"
                     | "run.abort"
-                    | "run.retry_failed" => {
+                    | "run.retry_failed"
+                    | "run.reset_partition_checkpoint" => {
                         if !want_run || entry.resource_kind != "run" {
                             continue;
                         }
@@ -22000,7 +21934,8 @@ impl MetadataStore for InMemoryStore {
                             | "run.commit"
                             | "run.commit_rejected"
                             | "run.abort"
-                            | "run.retry_failed" => TimelinePageDraft::AuditRun {
+                            | "run.retry_failed"
+                            | "run.reset_partition_checkpoint" => TimelinePageDraft::AuditRun {
                                 id: candidate.id,
                                 occurred_at: candidate.occurred_at,
                                 action: entry.action.clone(),
@@ -22307,6 +22242,15 @@ impl MetadataStore for InMemoryStore {
                                 "Run {short_id} retried failed partitions ({requeued} requeued)"
                             );
                             (summary, json!({ "requeued_pending_count": requeued }))
+                        }
+                        "run.reset_partition_checkpoint" => {
+                            let part_id = metadata
+                                .get("partition_id")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("unknown");
+                            let summary =
+                                format!("Run {short_id} reset checkpoint for partition {part_id}");
+                            (summary, json!({ "partition_id": part_id }))
                         }
                         _ => continue,
                     };
@@ -23596,6 +23540,9 @@ impl MetadataStore for InMemoryStore {
                         part.failure_origin = None;
                         part.error_category = None;
                         part.finished_at = None;
+                        if req.reset_checkpoint {
+                            part.checkpoint = None;
+                        }
                         if was_failed {
                             part.max_attempts =
                                 part.max_attempts.saturating_add(additional_attempts);
@@ -23709,10 +23656,104 @@ impl MetadataStore for InMemoryStore {
                         "retried_partition_ids": retried_partition_ids,
                         "additional_attempts": additional_attempts,
                         "requeued_pending_count": requeued_pending_count,
+                        "reset_checkpoint": req.reset_checkpoint,
                     }),
                 };
                 Ok((updated_run, audit_event))
 }).await
+    }
+
+    async fn reset_partition_checkpoint(
+        &self,
+        actor: &AuthUser,
+        run_id: Uuid,
+        partition_id: &str,
+    ) -> Result<Run> {
+        let target = partition_id.trim();
+        if target.is_empty() {
+            return Err(ServerError::Validation(
+                "partition_id must not be empty".to_owned(),
+            ));
+        }
+
+        self.audited_write(|guard| {
+            let run = guard.runs.get(&run_id).ok_or(ServerError::NotFound {
+                resource: "run",
+                id: run_id.to_string(),
+            })?;
+            if !matches!(run.status, RunStatus::Running | RunStatus::Failed) {
+                return Err(ServerError::Conflict(format!(
+                    "cannot reset partition checkpoint on run `{run_id}` with status `{:?}`",
+                    run.status
+                )));
+            }
+
+            let target_row_id = if let Ok(parsed_uuid) = Uuid::parse_str(target) {
+                guard
+                    .partitions
+                    .get(&parsed_uuid)
+                    .filter(|p| p.run_id == run_id)
+                    .map(|p| p.id)
+            } else {
+                guard.partitions_by_run.get(&run_id).and_then(|run_parts| {
+                    run_parts
+                        .range((target.to_owned(), Uuid::nil())..=(target.to_owned(), Uuid::max()))
+                        .next()
+                        .map(|(_, row_id)| *row_id)
+                })
+            }
+            .ok_or_else(|| ServerError::NotFound {
+                resource: "run_partition",
+                id: target.to_owned(),
+            })?;
+
+            let (resolved_partition_id, had_checkpoint) = {
+                let part = guard.partitions.get_mut(&target_row_id).ok_or_else(|| {
+                    ServerError::NotFound {
+                        resource: "run_partition",
+                        id: target.to_owned(),
+                    }
+                })?;
+                if !matches!(
+                    part.status,
+                    PartitionStatus::Pending | PartitionStatus::Failed
+                ) {
+                    return Err(ServerError::Conflict(format!(
+                        "cannot reset checkpoint for partition `{}` with status `{:?}`",
+                        part.partition_id, part.status
+                    )));
+                }
+                let had_cp = part.checkpoint.take().is_some();
+                (part.partition_id.clone(), had_cp)
+            };
+
+            let mut updated_run =
+                guard
+                    .runs
+                    .get(&run_id)
+                    .cloned()
+                    .ok_or(ServerError::NotFound {
+                        resource: "run",
+                        id: run_id.to_string(),
+                    })?;
+            updated_run.partitions = guard.run_partitions_for(run_id);
+
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "run.reset_partition_checkpoint".to_owned(),
+                resource_kind: "run".to_owned(),
+                resource_id: run_id.to_string(),
+                metadata: json!({
+                    "partition_id": resolved_partition_id,
+                    "partition_row_id": target_row_id,
+                    "had_checkpoint": had_checkpoint,
+                }),
+                ..Default::default()
+            };
+            Ok((updated_run, audit_event))
+        })
+        .await
     }
 
     async fn get_compliance_report(&self, run_id: Uuid) -> Result<ComplianceReport> {
@@ -24051,93 +24092,11 @@ impl MetadataStore for InMemoryStore {
                 guard.deactivate_run_indexes(run_id);
 
                 if let Some(pid) = transitioned_pipeline_id {
-                    pipeline_alert = guard
-                        .mutate_pipeline(pid, |pipeline| {
-                            let mut alert = None;
-                            if pipeline.consecutive_failures == 0
-                                || pipeline.first_failure_at.is_none()
-                            {
-                                pipeline.first_failure_at = Some(now);
-                            }
-                            pipeline.consecutive_failures =
-                                pipeline.consecutive_failures.saturating_add(1);
-
-                            if pipeline.schedule_cron.is_some()
-                                && pipeline.schedule_enabled
-                                && let Some(first_at) = pipeline.first_failure_at
-                            {
-                                let elapsed_secs =
-                                    now.as_second().saturating_sub(first_at.as_second());
-                                let mut auto_disabled = false;
-
-                                if let Some(disable_count) = pipeline.failure_auto_disable_count {
-                                    let required_secs =
-                                        i64::from(pipeline.failure_auto_disable_window_hours)
-                                            .saturating_mul(3600);
-                                    if pipeline.consecutive_failures >= disable_count
-                                        && elapsed_secs >= required_secs
-                                    {
-                                        for entry in &mut pipeline.schedules {
-                                            entry.enabled = false;
-                                            entry.next_run_at = None;
-                                        }
-                                        sync_pipeline_schedule_projections(pipeline);
-                                        pipeline.auto_disabled_at = Some(now);
-                                        pipeline.auto_disable_reason =
-                                            Some(format_auto_disable_reason(
-                                                pipeline.consecutive_failures,
-                                                pipeline.failure_auto_disable_window_hours,
-                                                &safe_error_kind,
-                                            ));
-                                        auto_disabled = true;
-                                        alert = Some(PipelineFailureAlert::AutoDisabled {
-                                            pipeline: pipeline.clone(),
-                                        });
-                                    }
-                                }
-
-                                if !auto_disabled
-                                    && pipeline.failure_warning_sent_at.is_none()
-                                    && let Some(warn_count) = pipeline.failure_warning_count
-                                {
-                                    let required_secs =
-                                        i64::from(pipeline.failure_warning_window_hours)
-                                            .saturating_mul(3600);
-                                    if pipeline.consecutive_failures >= warn_count
-                                        && elapsed_secs >= required_secs
-                                    {
-                                        pipeline.failure_warning_sent_at = Some(now);
-                                        alert = Some(PipelineFailureAlert::Warning {
-                                            pipeline: pipeline.clone(),
-                                        });
-                                    }
-                                }
-                            }
-                            alert
-                        })
-                        .flatten();
-
-                    if let Some(PipelineFailureAlert::AutoDisabled { ref pipeline }) =
-                        pipeline_alert
-                    {
-                        auto_disabled_audit_rx =
-                            Some(auto_disabled_audit_permit.enqueue(AuditEvent {
-                                actor_id: None,
-                                actor_role: "system:scheduler".to_owned(),
-                                action: "pipeline.schedule.auto_disabled".to_owned(),
-                                resource_kind: "pipeline".to_owned(),
-                                resource_id: pid.to_string(),
-                                metadata: json!({
-                                    "pipeline_id": pid,
-                                    "name": pipeline.name,
-                                    "run_id": run_id,
-                                    "consecutive_failures": pipeline.consecutive_failures,
-                                    "window_hours": pipeline.failure_auto_disable_window_hours,
-                                    "error_kind": safe_error_kind,
-                                    "reason": pipeline.auto_disable_reason,
-                                }),
-                                ..Default::default()
-                            }));
+                    let (alert, auto_disabled_audit) =
+                        guard.record_pipeline_failure(pid, run_id, now, &safe_error_kind);
+                    pipeline_alert = alert;
+                    if let Some(event) = auto_disabled_audit {
+                        auto_disabled_audit_rx = Some(auto_disabled_audit_permit.enqueue(event));
                     }
                 }
             } else if guard.is_run_active(run_id)
@@ -37799,6 +37758,7 @@ mod tests {
                 RetryFailedPartitionsRequest {
                     partition_ids: None,
                     additional_attempts: Some(0),
+                    reset_checkpoint: false,
                 },
             )
             .await
@@ -37812,6 +37772,7 @@ mod tests {
                 RetryFailedPartitionsRequest {
                     partition_ids: Some(vec![]),
                     additional_attempts: None,
+                    reset_checkpoint: false,
                 },
             )
             .await
@@ -37862,6 +37823,7 @@ mod tests {
                 RetryFailedPartitionsRequest {
                     partition_ids: Some(vec!["does-not-exist".to_owned()]),
                     additional_attempts: None,
+                    reset_checkpoint: false,
                 },
             )
             .await
@@ -37891,6 +37853,7 @@ mod tests {
                 RetryFailedPartitionsRequest {
                     partition_ids: Some(vec![p0.partition_id.clone()]),
                     additional_attempts: Some(2),
+                    reset_checkpoint: false,
                 },
             )
             .await
@@ -38058,6 +38021,7 @@ mod tests {
                 RetryFailedPartitionsRequest {
                     partition_ids: Some(vec![p0.partition_id.clone()]),
                     additional_attempts: None,
+                    reset_checkpoint: false,
                 },
             )
             .await
@@ -38373,6 +38337,7 @@ mod tests {
                 RetryFailedPartitionsRequest {
                     partition_ids: Some(vec![p1.partition_id.clone()]),
                     additional_attempts: None,
+                    reset_checkpoint: false,
                 },
             )
             .await
@@ -38555,6 +38520,7 @@ mod tests {
                 RetryFailedPartitionsRequest {
                     partition_ids: Some(vec![p0.partition_id.clone()]),
                     additional_attempts: None,
+                    reset_checkpoint: false,
                 },
             )
             .await
@@ -38581,6 +38547,7 @@ mod tests {
                 RetryFailedPartitionsRequest {
                     partition_ids: Some(vec![p0.partition_id.clone()]),
                     additional_attempts: None,
+                    reset_checkpoint: false,
                 },
             )
             .await
@@ -38595,6 +38562,7 @@ mod tests {
                 RetryFailedPartitionsRequest {
                     partition_ids: Some(vec![p1.partition_id.clone()]),
                     additional_attempts: Some(2),
+                    reset_checkpoint: false,
                 },
             )
             .await
@@ -38785,6 +38753,7 @@ mod tests {
                     RetryFailedPartitionsRequest {
                         partition_ids: Some(bad_ids),
                         additional_attempts: None,
+                        reset_checkpoint: false,
                     },
                 )
                 .await
@@ -38806,6 +38775,7 @@ mod tests {
                     RetryFailedPartitionsRequest {
                         partition_ids: Some(vec![non_canonical]),
                         additional_attempts: None,
+                        reset_checkpoint: false,
                     },
                 )
                 .await
@@ -38821,6 +38791,7 @@ mod tests {
                 RetryFailedPartitionsRequest {
                     partition_ids: Some(vec![other_part.id.to_string()]),
                     additional_attempts: None,
+                    reset_checkpoint: false,
                 },
             )
             .await
@@ -38843,6 +38814,7 @@ mod tests {
                         p2.id.to_string(),
                     ]),
                     additional_attempts: Some(2),
+                    reset_checkpoint: false,
                 },
             )
             .await
@@ -38883,6 +38855,7 @@ mod tests {
                 RetryFailedPartitionsRequest {
                     partition_ids: Some(vec![format!("  {}  ", p1.id)]),
                     additional_attempts: Some(1),
+                    reset_checkpoint: false,
                 },
             )
             .await
@@ -38914,6 +38887,190 @@ mod tests {
             json!([p1.partition_id])
         );
         assert_eq!(latest.metadata["requeued_pending_count"], json!(1));
+    }
+
+    #[tokio::test]
+    async fn retry_failed_checkpoint_preservation_and_reset_partition_checkpoint() {
+        let store = InMemoryStore::new();
+        let op = mk_fast_user(&store, "op-ckpt", vec![Role::DataSteward, Role::Operator]).await;
+        let approver = mk_fast_user(&store, "app-ckpt", vec![Role::Approver]).await;
+        let (pipe_id, _, _) = setup_retry_test_pipeline(&store, &op, &approver, "ckpt").await;
+        let run = store
+            .start_run(
+                &op,
+                pipe_id,
+                StartRunRequest {
+                    snapshot_id: None,
+                    partition_count: Some(2),
+                    selected_tables: None,
+                },
+            )
+            .await
+            .expect("run");
+
+        let now = Timestamp::now();
+        let p0 = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "w-1".to_owned(),
+                    run_id: Some(run.id),
+                    lease_ttl_secs: Some(60),
+                },
+                now,
+            )
+            .await
+            .expect("lease p0")
+            .expect("p0");
+        let ckpt_json = json!({
+            "cursor": { "kind": "key_range_offset", "offset": 450 },
+            "rows_processed": 450,
+            "bytes_processed": 3600,
+            "staged_artifacts": ["part-0-00000.parquet"]
+        });
+        let hb = store
+            .heartbeat_partition(
+                p0.id,
+                HeartbeatRequest {
+                    worker_id: "w-1".to_owned(),
+                    lease_ttl_secs: Some(60),
+                    checkpoint: Some(ckpt_json.clone()),
+                },
+                now,
+            )
+            .await
+            .expect("heartbeat");
+        assert_eq!(hb.checkpoint, Some(ckpt_json.clone()));
+
+        // Active leased partition cannot have its checkpoint reset.
+        let leased_err = store
+            .reset_partition_checkpoint(&op, run.id, &p0.id.to_string())
+            .await
+            .expect_err("cannot reset leased partition");
+        assert!(matches!(leased_err, ServerError::Conflict(_)));
+
+        // Lease p1 and record its checkpoint before failing p0 and p1.
+        let p1 = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "w-2".to_owned(),
+                    run_id: Some(run.id),
+                    lease_ttl_secs: Some(60),
+                },
+                now,
+            )
+            .await
+            .expect("lease p1")
+            .expect("p1");
+        store
+            .heartbeat_partition(
+                p1.id,
+                HeartbeatRequest {
+                    worker_id: "w-2".to_owned(),
+                    lease_ttl_secs: Some(60),
+                    checkpoint: Some(ckpt_json.clone()),
+                },
+                now,
+            )
+            .await
+            .expect("hb p1");
+
+        // Fail p0 and p1 so run transitions to Failed.
+        store
+            .fail_partition(
+                p0.id,
+                FailPartitionRequest {
+                    worker_id: "w-1".to_owned(),
+                    error_kind: "transient".to_owned(),
+                    error_detail: "boom".to_owned(),
+                    retryable: false,
+                    log_entries: vec![],
+
+                    failure_origin: None,
+                    error_category: None,
+                },
+            )
+            .await
+            .expect("fail p0");
+        store
+            .fail_partition(
+                p1.id,
+                FailPartitionRequest {
+                    worker_id: "w-2".to_owned(),
+                    error_kind: "transient".to_owned(),
+                    error_detail: "boom".to_owned(),
+                    retryable: false,
+                    log_entries: vec![],
+
+                    failure_origin: None,
+                    error_category: None,
+                },
+            )
+            .await
+            .expect("fail p1");
+
+        // 1. retry-failed with reset_checkpoint=false (default) preserves checkpoint on p0.
+        let retried_preserve = store
+            .retry_failed_partitions(
+                &op,
+                run.id,
+                RetryFailedPartitionsRequest {
+                    partition_ids: Some(vec![p0.partition_id.clone()]),
+                    additional_attempts: Some(1),
+                    reset_checkpoint: false,
+                },
+            )
+            .await
+            .expect("retry preserve");
+        let p0_after = retried_preserve
+            .partitions
+            .iter()
+            .find(|p| p.id == p0.id)
+            .expect("p0");
+        assert_eq!(p0_after.checkpoint, Some(ckpt_json.clone()));
+
+        // 2. Single-partition reset clears p0 checkpoint and emits atomic audit event.
+        let reset_run = store
+            .reset_partition_checkpoint(&op, run.id, &p0.id.to_string())
+            .await
+            .expect("reset p0 checkpoint");
+        let p0_reset = reset_run
+            .partitions
+            .iter()
+            .find(|p| p.id == p0.id)
+            .expect("p0");
+        assert_eq!(p0_reset.checkpoint, None);
+        let reset_audit = store
+            .list_audit(AuditListParams {
+                action: Some("run.reset_partition_checkpoint".to_owned()),
+                ..Default::default()
+            })
+            .await
+            .expect("audit");
+        assert_eq!(reset_audit.entries.len(), 1);
+        assert_eq!(
+            reset_audit.entries[0].metadata["partition_id"],
+            json!(p0.partition_id)
+        );
+
+        // 3. retry-failed with reset_checkpoint=true clears p1 checkpoint.
+        let retried_clear = store
+            .retry_failed_partitions(
+                &op,
+                run.id,
+                RetryFailedPartitionsRequest {
+                    partition_ids: Some(vec![p1.partition_id.clone()]),
+                    additional_attempts: Some(1),
+                    reset_checkpoint: true,
+                },
+            )
+            .await
+            .expect("retry clear");
+        let p1_after = retried_clear
+            .partitions
+            .iter()
+            .find(|p| p.id == p1.id)
+            .expect("p1");
+        assert_eq!(p1_after.checkpoint, None);
     }
 
     #[tokio::test]
@@ -47294,6 +47451,7 @@ mod tests {
                 RetryFailedPartitionsRequest {
                     partition_ids: Some(vec![p1.partition_id.clone()]),
                     additional_attempts: Some(2),
+                    reset_checkpoint: false,
                 },
             )
             .await
@@ -48253,6 +48411,7 @@ mod tests {
                 RetryFailedPartitionsRequest {
                     partition_ids: Some(vec![backed_off.partition.partition_id.clone()]),
                     additional_attempts: None,
+                    reset_checkpoint: false,
                 },
             )
             .await
@@ -49937,6 +50096,7 @@ mod tests {
                     RetryFailedPartitionsRequest {
                         partition_ids: None,
                         additional_attempts: None,
+                        reset_checkpoint: false,
                     },
                 )
                 .await
@@ -50691,6 +50851,7 @@ mod tests {
                 RetryFailedPartitionsRequest {
                     partition_ids: None,
                     additional_attempts: None,
+                    reset_checkpoint: false,
                 },
             )
             .await
@@ -50747,6 +50908,7 @@ mod tests {
                 RetryFailedPartitionsRequest {
                     partition_ids: None,
                     additional_attempts: None,
+                    reset_checkpoint: false,
                 },
             )
             .await
@@ -53378,6 +53540,95 @@ mod tests {
             assert_pipeline_schedule_and_freshness_index_parity(&guard);
             assert!(guard.scheduled_pipelines_by_next_run.is_empty());
             assert!(guard.pipelines_by_pending_freshness_job.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn record_pipeline_failure_handles_missing_pipeline_and_timeout_index_parity() {
+        let store = InMemoryStore::new();
+        let (op, template) = setup_lineage_test_pipeline(&store, simple_public_table_rules()).await;
+
+        let now = Timestamp::now();
+        {
+            let mut guard = store.write().expect("write");
+            let (alert, audit) =
+                guard.record_pipeline_failure(Uuid::new_v4(), Uuid::new_v4(), now, "timeout");
+            assert!(alert.is_none());
+            assert!(audit.is_none());
+        }
+
+        let created = store
+            .create_pipeline(
+                &op,
+                CreatePipelineRequest {
+                    name: "timeout-parity-pipe".to_owned(),
+                    connection_id: template.connection_id,
+                    sink_id: template.sink_id,
+                    policy_id: template.policy_id,
+                    policy_version: template.policy_version,
+                    target_mode: template.target_mode,
+                    drift_policy: None,
+                    pre_run_freshness_check_enabled: None,
+                    pre_run_freshness_limit_secs: None,
+                    schedule_cron: Some("0 * * * *".to_owned()),
+                    schedule_timezone: Some("UTC".to_owned()),
+                    schedules: None,
+                    post_job_scripts: Vec::new(),
+                    retry_max_attempts: Some(1),
+                    retry_initial_delay_secs: None,
+                    retry_max_delay_secs: None,
+                    retry_backoff_multiplier: None,
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
+                    tag_ids: Vec::new(),
+                    max_concurrent_partitions: None,
+                    run_timeout_secs: Some(60),
+                    partition_timeout_secs: Some(30),
+                },
+            )
+            .await
+            .expect("create scheduled pipeline");
+
+        {
+            let mut guard = store.write().expect("write");
+            guard.mutate_pipeline(created.id, |p| {
+                p.failure_auto_disable_count = Some(1);
+                p.failure_auto_disable_window_hours = 0;
+            });
+            assert_pipeline_schedule_and_freshness_index_parity(&guard);
+            assert!(
+                guard
+                    .scheduled_pipelines_by_next_run
+                    .iter()
+                    .any(|&(_, id)| id == created.id)
+            );
+        }
+
+        let started = store
+            .start_run(&op, created.id, StartRunRequest::default())
+            .await
+            .expect("start run");
+        let t_timeout = started.started_at + SignedDuration::from_secs(61);
+        let outcomes = store
+            .reap_timed_out_executions(t_timeout)
+            .await
+            .expect("reap timed out run");
+        assert_eq!(outcomes.len(), 1);
+
+        {
+            let guard = store.read().expect("read");
+            let stored = guard.pipelines.get(&created.id).expect("stored pipeline");
+            assert!(!stored.schedule_enabled);
+            assert_eq!(stored.next_run_at, None);
+            assert_eq!(stored.auto_disabled_at, Some(t_timeout));
+            assert_pipeline_schedule_and_freshness_index_parity(&guard);
+            assert!(
+                !guard
+                    .scheduled_pipelines_by_next_run
+                    .iter()
+                    .any(|&(_, id)| id == created.id)
+            );
         }
     }
 

@@ -1,4 +1,4 @@
-import { useId, useRef, useState, type ReactNode, type RefObject } from 'react';
+import { useId, useRef, useState, type ReactNode, type RefObject, type SubmitEvent } from 'react';
 import { Trash } from 'lucide-react';
 import { ActionButton, OutlinedButton, TextInput, Heading } from './FormControls';
 import { ModalDialog } from './ModalDialog';
@@ -38,7 +38,7 @@ export function DeleteResourceDialog({
       describedBy={descriptionId}
       initialFocusRef={inputRef}
       preventClose={deleting}
-      className={`w-full ${impactNotice ? 'max-w-lg' : 'max-w-md'} p-5 space-y-4`}
+      className={`w-full ${impactNotice ? 'max-w-lg' : 'max-w-md'} p-5`}
     >
       <DeleteResourceDialogBody
         titleId={titleId}
@@ -88,8 +88,14 @@ function DeleteResourceDialogBody({
   const [typedName, setTypedName] = useState('');
   const matchesName = typedName === resourceName;
 
+  const handleSubmit = (event: SubmitEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!matchesName || deleting) return;
+    onConfirm();
+  };
+
   return (
-    <>
+    <form onSubmit={handleSubmit} className="space-y-4">
       <div className="flex items-start gap-3">
         <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-rose-100 text-rose-700">
           <Trash className="h-4 w-4" aria-hidden="true" />
@@ -141,20 +147,20 @@ function DeleteResourceDialogBody({
       )}
 
       <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
-        <OutlinedButton disabled={deleting} onClick={onCancel}>
+        <OutlinedButton type="button" disabled={deleting} onClick={onCancel}>
           Cancel
         </OutlinedButton>
         <ActionButton
+          type="submit"
           tone="danger"
           pending={deleting}
           pendingLabel="Deleting…"
           disabled={!matchesName}
           icon={<Trash className="h-3.5 w-3.5" aria-hidden="true" />}
-          onClick={onConfirm}
         >
           Delete {resourceLabel}
         </ActionButton>
       </div>
-    </>
+    </form>
   );
 }

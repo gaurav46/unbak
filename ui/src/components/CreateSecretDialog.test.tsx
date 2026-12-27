@@ -1149,4 +1149,267 @@ describe('CreateSecretDialog active KEK discovery and secret preservation', () =
       expect(capturedBodies[0]?.kek_id).toBe('manual-kek-override');
     });
   });
+
+  describe('pending submit guards', () => {
+    it('ignores rapid duplicate submits while PQC sealing and POST /keys are pending', async () => {
+      const user = userEvent.setup();
+      const { generateMlKem768Keypair } = await import('../lib/pqcMock');
+      const kp = await generateMlKem768Keypair();
+      let challengeRequests = 0;
+      let createRequests = 0;
+      let resolveChallenge!: () => void;
+      const challengeGate = new Promise<void>((resolve) => {
+        resolveChallenge = resolve;
+      });
+      let resolveCreate!: () => void;
+      const createGate = new Promise<void>((resolve) => {
+        resolveCreate = resolve;
+      });
+
+      server.use(
+        http.get(`${API_BASE}/keys/metadata`, () =>
+          HttpResponse.json({ active_kek_id: 'dev-kek-01' }),
+        ),
+        http.get(`${API_BASE}/crypto/pqc-keys`, () =>
+          HttpResponse.json({
+            credential_kem: {
+              active: true,
+              algorithm: 'ML-KEM-768',
+              created_at: '2026-12-21T00:00:00Z',
+              fingerprint_sha256: kp.fingerprintSha256,
+              key_id: 'kem-guard-1',
+              public_key_b64: kp.publicKeyB64,
+              purpose: 'credential_kem',
+              rotated_at: null,
+              standard: 'NIST FIPS 203',
+            },
+            audit_signing: {
+              active: true,
+              algorithm: 'ML-DSA-65',
+              created_at: '2026-12-21T00:00:00Z',
+              fingerprint_sha256:
+                'fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210',
+              key_id: 'dsa-audit-v1',
+              public_key_b64: 'BBBB',
+              purpose: 'audit_signing',
+              rotated_at: null,
+              standard: 'NIST FIPS 204',
+            },
+            token_signing: {
+              active: true,
+              algorithm: 'ML-DSA-65',
+              created_at: '2026-12-21T00:00:00Z',
+              fingerprint_sha256:
+                'abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789',
+              key_id: 'dsa-token-v1',
+              public_key_b64: 'CCCC',
+              purpose: 'token_signing',
+              rotated_at: null,
+              standard: 'NIST FIPS 204',
+            },
+            retired_signing_keys: [],
+          }),
+        ),
+        http.post(`${API_BASE}/crypto/pqc-challenge`, async () => {
+          challengeRequests += 1;
+          await challengeGate;
+          return HttpResponse.json({
+            challenge: 'chal-create-guard-1',
+            key_id: 'kem-guard-1',
+            expires_at: '2026-12-21T00:05:00Z',
+          });
+        }),
+        http.post(`${API_BASE}/keys`, async ({ request }) => {
+          createRequests += 1;
+          const body = (await request.json()) as Record<string, unknown>;
+          await createGate;
+          return HttpResponse.json(
+            {
+              id: 'sec-create-guard-1',
+              name: String(body.name),
+              purpose: String(body.purpose),
+              kek_id: 'dev-kek-01',
+              algorithm: 'AES-256-GCM',
+              version: 1,
+              created_by: 'u-admin',
+              created_at: new Date().toISOString(),
+              rotated_at: null,
+            },
+            { status: 201 },
+          );
+        }),
+      );
+
+      render(<CreateSecretHarness defaultPurpose="webhook_signing" />);
+      await user.click(screen.getByRole('button', { name: /launch secret modal/i }));
+
+      const dialog = screen.getByRole('dialog');
+      const form = within(dialog).getByRole('form', {
+        name: /create envelope-encrypted key or secret/i,
+      });
+      await user.click(within(dialog).getByLabelText(/secret name/i));
+      await user.paste('dup-guard-webhook');
+      await user.click(within(dialog).getByLabelText(/secret value/i));
+      await user.paste('webhook-signing-secret-value');
+
+      // Synchronous duplicate submits before React re-renders.
+      fireEvent.submit(form);
+      fireEvent.submit(form);
+      await waitFor(() => {
+        expect(challengeRequests).toBe(1);
+      });
+
+      // Another click while PQC challenge is still pending must be ignored.
+      await user.click(within(dialog).getByRole('button', { name: /encrypting/i }));
+      expect(challengeRequests).toBe(1);
+      expect(createRequests).toBe(0);
+
+      // Release sealing and wait for POST /keys to start, then trigger duplicate submits again.
+      resolveChallenge();
+      await waitFor(() => {
+        expect(createRequests).toBe(1);
+      });
+      fireEvent.submit(form);
+      await user.click(within(dialog).getByRole('button', { name: /encrypting/i }));
+      expect(challengeRequests).toBe(1);
+      expect(createRequests).toBe(1);
+
+      resolveCreate();
+      await waitFor(() => {
+        expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      });
+      expect(challengeRequests).toBe(1);
+      expect(createRequests).toBe(1);
+    });
+
+    it('releases the submit lock after validation, PQC challenge, and POST /keys errors so retry succeeds', async () => {
+      const user = userEvent.setup();
+      const { generateMlKem768Keypair } = await import('../lib/pqcMock');
+      const kp = await generateMlKem768Keypair();
+      let challengeRequests = 0;
+      let createRequests = 0;
+
+      server.use(
+        http.get(`${API_BASE}/keys/metadata`, () =>
+          HttpResponse.json({ active_kek_id: 'dev-kek-01' }),
+        ),
+        http.get(`${API_BASE}/crypto/pqc-keys`, () =>
+          HttpResponse.json({
+            credential_kem: {
+              active: true,
+              algorithm: 'ML-KEM-768',
+              created_at: '2026-12-21T00:00:00Z',
+              fingerprint_sha256: kp.fingerprintSha256,
+              key_id: 'kem-retry-1',
+              public_key_b64: kp.publicKeyB64,
+              purpose: 'credential_kem',
+              rotated_at: null,
+              standard: 'NIST FIPS 203',
+            },
+            audit_signing: {
+              active: true,
+              algorithm: 'ML-DSA-65',
+              created_at: '2026-12-21T00:00:00Z',
+              fingerprint_sha256:
+                'fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210',
+              key_id: 'dsa-audit-v1',
+              public_key_b64: 'BBBB',
+              purpose: 'audit_signing',
+              rotated_at: null,
+              standard: 'NIST FIPS 204',
+            },
+            token_signing: {
+              active: true,
+              algorithm: 'ML-DSA-65',
+              created_at: '2026-12-21T00:00:00Z',
+              fingerprint_sha256:
+                'abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789',
+              key_id: 'dsa-token-v1',
+              public_key_b64: 'CCCC',
+              purpose: 'token_signing',
+              rotated_at: null,
+              standard: 'NIST FIPS 204',
+            },
+            retired_signing_keys: [],
+          }),
+        ),
+        http.post(`${API_BASE}/crypto/pqc-challenge`, () => {
+          challengeRequests += 1;
+          if (challengeRequests === 1) {
+            return HttpResponse.json(
+              { error: { code: 'service_unavailable', message: 'Challenge service busy' } },
+              { status: 503 },
+            );
+          }
+          return HttpResponse.json({
+            challenge: `chal-retry-${challengeRequests}`,
+            key_id: 'kem-retry-1',
+            expires_at: '2026-12-21T00:05:00Z',
+          });
+        }),
+        http.post(`${API_BASE}/keys`, async ({ request }) => {
+          createRequests += 1;
+          const body = (await request.json()) as Record<string, unknown>;
+          if (createRequests === 1) {
+            return HttpResponse.json(
+              { error: { code: 'internal_error', message: 'Temporary key store failure' } },
+              { status: 500 },
+            );
+          }
+          return HttpResponse.json(
+            {
+              id: 'sec-retry-ok',
+              name: String(body.name),
+              purpose: String(body.purpose),
+              kek_id: 'dev-kek-01',
+              algorithm: 'AES-256-GCM',
+              version: 1,
+              created_by: 'u-admin',
+              created_at: new Date().toISOString(),
+              rotated_at: null,
+            },
+            { status: 201 },
+          );
+        }),
+      );
+
+      render(<CreateSecretHarness defaultPurpose="webhook_signing" />);
+      await user.click(screen.getByRole('button', { name: /launch secret modal/i }));
+
+      const dialog = screen.getByRole('dialog');
+      const saveBtn = within(dialog).getByRole('button', { name: /save secret/i });
+
+      // 1. Validation failure must not lock resubmission.
+      await user.click(saveBtn);
+      expect(within(dialog).getByText(/secret name is required/i)).toBeInTheDocument();
+      expect(challengeRequests).toBe(0);
+
+      await user.click(within(dialog).getByLabelText(/secret name/i));
+      await user.paste('retry-webhook-secret');
+      await user.click(within(dialog).getByLabelText(/secret value/i));
+      await user.paste('retry-secret-payload');
+
+      // 2. PQC challenge failure must release the lock.
+      await user.click(saveBtn);
+      expect(await within(dialog).findByRole('alert')).toHaveTextContent(/challenge service busy/i);
+      expect(challengeRequests).toBe(1);
+      expect(createRequests).toBe(0);
+
+      // 3. POST /keys failure must release the lock.
+      await user.click(within(dialog).getByRole('button', { name: /save secret/i }));
+      expect(await within(dialog).findByRole('alert')).toHaveTextContent(
+        /temporary key store failure/i,
+      );
+      expect(challengeRequests).toBe(2);
+      expect(createRequests).toBe(1);
+
+      // 4. Subsequent retry succeeds and closes the dialog.
+      await user.click(within(dialog).getByRole('button', { name: /save secret/i }));
+      await waitFor(() => {
+        expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      });
+      expect(challengeRequests).toBe(3);
+      expect(createRequests).toBe(2);
+    });
+  });
 });

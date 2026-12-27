@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { fireEvent, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
@@ -248,5 +248,53 @@ describe('UnsavedChangesDialog', () => {
 
     await user.click(saveBtn);
     expect(onSaveAndContinue).toHaveBeenCalledTimes(1);
+  });
+
+  it('restores focus to returnFocusRef when the original trigger unmounts before Stay', async () => {
+    const user = userEvent.setup();
+
+    function UnmountingTriggerHarness() {
+      const [showTrigger, setShowTrigger] = useState(true);
+      const [open, setOpen] = useState(false);
+      const fallbackRef = useRef<HTMLButtonElement | null>(null);
+
+      return (
+        <div>
+          <button ref={fallbackRef} type="button">
+            Fallback target
+          </button>
+          {showTrigger && (
+            <button
+              type="button"
+              onClick={() => {
+                setShowTrigger(false);
+                setOpen(true);
+              }}
+            >
+              Transient trigger
+            </button>
+          )}
+          <UnsavedChangesDialog
+            open={open}
+            title="Unsaved policy changes"
+            description="You have unsaved draft edits."
+            saving={false}
+            saveError={null}
+            returnFocusRef={fallbackRef}
+            onStay={() => setOpen(false)}
+            onDiscard={() => setOpen(false)}
+            onSaveAndContinue={vi.fn()}
+          />
+        </div>
+      );
+    }
+
+    render(<UnmountingTriggerHarness />);
+    await user.click(screen.getByRole('button', { name: /transient trigger/i }));
+    expect(screen.getByRole('button', { name: /^stay$/i })).toHaveFocus();
+
+    await user.click(screen.getByRole('button', { name: /^stay$/i }));
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /fallback target/i })).toHaveFocus();
   });
 });

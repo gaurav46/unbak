@@ -4,9 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
-#[cfg(test)]
-use std::sync::Arc;
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use arrow_array::RecordBatch;
@@ -19,11 +17,12 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use unbak_core::{
-    BudgetPermit, CommitInfo, Ctx, DestinationNamingConfig, DestinationSinkKind, Error,
-    MAX_BUDGET_CAPACITY, Partition, PartitionWrite, PostCommitSqlOutcome, PostCommitSqlRequest,
-    ResolvedDestination, Result, RunId, SendableBatchStream, Sensitive, Sink, StageHandle, TableId,
-    TargetSchema, TypeMapper, WriteMode, Zeroizing, resolve_destination_target,
-    validate_clickhouse_post_commit_sql, validate_commit_writes,
+    BudgetPermit, CheckpointTracker, CommitInfo, Ctx, DestinationNamingConfig, DestinationSinkKind,
+    Error, MAX_BUDGET_CAPACITY, Partition, PartitionCheckpoint, PartitionWrite,
+    PostCommitSqlOutcome, PostCommitSqlRequest, ResolvedDestination, Result, RunId,
+    SendableBatchStream, Sensitive, Sink, StageHandle, TableId, TargetSchema, TypeMapper,
+    WriteMode, Zeroizing, resolve_destination_target, validate_clickhouse_post_commit_sql,
+    validate_commit_writes,
 };
 
 use crate::native::{AppendBoundedOutcome, CachedNativeSchema, PreparedNativeBlock};
@@ -452,9 +451,38 @@ struct WriteTotals {
     rows_written: u64,
     bytes_written: u64,
     completed_artifacts: BTreeMap<u64, String>,
+    checkpoint_tracker: Option<Arc<CheckpointTracker>>,
 }
 
 impl WriteTotals {
+    fn from_checkpoint(
+        checkpoint: Option<&PartitionCheckpoint>,
+        tracker: Option<Arc<CheckpointTracker>>,
+    ) -> Result<Self> {
+        let fallback_reset = tracker.as_ref().is_some_and(|t| t.was_fallback_reset());
+        if let Some(cp) = checkpoint
+            && !fallback_reset
+        {
+            cp.validate()?;
+            let mut completed_artifacts = BTreeMap::new();
+            for (idx, artifact) in cp.staged_artifacts.iter().enumerate() {
+                let seq = u64::try_from(idx).unwrap_or(u64::MAX);
+                completed_artifacts.insert(seq, artifact.clone());
+            }
+            return Ok(Self {
+                next_flush_idx: u64::try_from(cp.staged_artifacts.len()).unwrap_or(0),
+                rows_written: cp.rows_processed,
+                bytes_written: cp.bytes_processed,
+                completed_artifacts,
+                checkpoint_tracker: tracker,
+            });
+        }
+        Ok(Self {
+            checkpoint_tracker: tracker,
+            ..Self::default()
+        })
+    }
+
     fn record_flush(
         &mut self,
         joined: std::result::Result<Result<CompletedFlush>, tokio::task::JoinError>,
@@ -474,6 +502,14 @@ impl WriteTotals {
             .ok_or_else(|| {
                 Error::data("sink-clickhouse::write", "partition bytes_written overflow")
             })?;
+        if let Some(tracker) = &self.checkpoint_tracker {
+            tracker.record_sequenced_sink_flush(
+                completed.flush_idx,
+                completed.rows,
+                completed.bytes,
+                completed.dedup_token.clone(),
+            );
+        }
         self.completed_artifacts
             .insert(completed.flush_idx, completed.dedup_token);
         Ok(())
@@ -1267,12 +1303,14 @@ impl ClickHouseSink {
         Ok(())
     }
 
+    #[expect(clippy::too_many_arguments)]
     async fn write_inner(
         &self,
         ctx: &Ctx,
         handle: &StageHandle,
         part: &Partition,
         mut batches: SendableBatchStream,
+        checkpoint: Option<&PartitionCheckpoint>,
         in_flight: &mut JoinSet<Result<CompletedFlush>>,
         worker: &mut Option<PersistentEncoderWorker>,
     ) -> Result<PartitionWrite> {
@@ -1294,7 +1332,8 @@ impl ClickHouseSink {
             .min(self.config.batch_budget_bytes);
         check_flush_threshold_fits_budget(flush_threshold, budget_capacity)?;
 
-        let mut totals = WriteTotals::default();
+        let mut totals =
+            WriteTotals::from_checkpoint(checkpoint, ctx.checkpoint_tracker().cloned())?;
         let mut pending = PendingPayload::default();
 
         loop {
@@ -1661,10 +1700,21 @@ impl Sink for ClickHouseSink {
         part: &Partition,
         batches: SendableBatchStream,
     ) -> Result<PartitionWrite> {
+        let checkpoint = ctx
+            .checkpoint_tracker()
+            .and_then(|tracker| tracker.initial_checkpoint());
         let mut in_flight = JoinSet::new();
         let mut worker: Option<PersistentEncoderWorker> = None;
         let result = self
-            .write_inner(ctx, handle, part, batches, &mut in_flight, &mut worker)
+            .write_inner(
+                ctx,
+                handle,
+                part,
+                batches,
+                checkpoint.as_ref(),
+                &mut in_flight,
+                &mut worker,
+            )
             .await;
         if let Some(worker) = worker.take() {
             worker.shutdown_async().await;

@@ -2189,6 +2189,21 @@ export function useRetryFailedPartitions() {
   });
 }
 
+export function useResetPartitionCheckpoint() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ runId, partitionId }: { runId: string; partitionId: string }) =>
+      apiCall('post', '/runs/{id}/partitions/{partition_id}/reset-checkpoint', {
+        path: { id: runId, partition_id: partitionId },
+      }),
+    onSuccess: (run) => {
+      queryClient.setQueryData(['runs', run.id], run);
+      void invalidateRunsList(queryClient);
+      void queryClient.invalidateQueries({ queryKey: ['pipeline-timeline'] });
+    },
+  });
+}
+
 export function useComplianceReport(runId: string | null, enabled: boolean) {
   return useQuery({
     queryKey: ['runs', runId, 'compliance-report'],

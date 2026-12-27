@@ -1,8 +1,8 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { act, render, screen } from '@testing-library/react';
+import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { apiCall, hasBearerToken, setBearerToken } from '../api/client';
+import { apiCall, getBearerToken, hasBearerToken, setBearerToken } from '../api/client';
 import { clearAllPolicyDrafts, loadPolicyDraft, savePolicyDraft } from '../lib/policyDraftStorage';
 import { MOCK_PASSWORD, MOCK_USERS } from '../mocks/data';
 import { SessionProvider, useCurrentUser, useSession } from './SessionContext';
@@ -10,8 +10,10 @@ import { SessionProvider, useCurrentUser, useSession } from './SessionContext';
 function SessionConsumer() {
   const {
     user,
+    tokenVersion,
     hasAnyRole,
     login,
+    changePassword,
     logout,
     revokeSession,
     sessionEndedReason,
@@ -22,6 +24,7 @@ function SessionConsumer() {
   return (
     <div>
       <span data-testid="username">{user?.username ?? 'none'}</span>
+      <span data-testid="token-version">{tokenVersion}</span>
       <span data-testid="can-approve">{String(hasAnyRole('approver'))}</span>
       <span data-testid="reason">{sessionEndedReason ?? ''}</span>
       <span data-testid="end-kind">{sessionEndKind ?? ''}</span>
@@ -34,6 +37,12 @@ function SessionConsumer() {
       </button>
       <button type="button" onClick={() => void login('alex.steward', MOCK_PASSWORD)}>
         Switch to steward
+      </button>
+      <button
+        type="button"
+        onClick={() => void changePassword(MOCK_PASSWORD, 'RotatedPassword!2026')}
+      >
+        Change password
       </button>
       <button type="button" onClick={logout}>
         Log out
@@ -173,5 +182,43 @@ describe('SessionContext', () => {
     expect(screen.getByTestId('end-kind')).toHaveTextContent('voluntary');
     expect(screen.getByTestId('last-user-id')).toHaveTextContent('');
     expect(loadPolicyDraft(alex.id, policyId)).toBeNull();
+  });
+
+  it('invalidates auth tokens, auth sessions, users, and audit caches after rotating the bearer token on password change', async () => {
+    const user = userEvent.setup();
+    const queryClient = new QueryClient();
+    const tokensSeenDuringInvalidate: Array<string | null> = [];
+    const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries').mockImplementation(() => {
+      tokensSeenDuringInvalidate.push(getBearerToken());
+      return Promise.resolve();
+    });
+
+    renderWithProvider(queryClient);
+    await user.click(screen.getByRole('button', { name: /^log in$/i }));
+    await screen.findByText('morgan.approver');
+
+    const initialToken = getBearerToken();
+    expect(initialToken).not.toBeNull();
+    const initialTokenVersion = Number(screen.getByTestId('token-version').textContent);
+
+    invalidateSpy.mockClear();
+    tokensSeenDuringInvalidate.length = 0;
+
+    await user.click(screen.getByRole('button', { name: /change password/i }));
+    await waitFor(() => {
+      expect(Number(screen.getByTestId('token-version').textContent)).toBe(initialTokenVersion + 1);
+    });
+
+    const rotatedToken = getBearerToken();
+    expect(rotatedToken).not.toBeNull();
+    expect(rotatedToken).not.toBe(initialToken);
+    expect(screen.getByTestId('username')).toHaveTextContent('morgan.approver');
+
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['auth', 'tokens'] });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['auth', 'sessions'] });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['users'] });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['audit'] });
+    expect(tokensSeenDuringInvalidate).toHaveLength(4);
+    expect(tokensSeenDuringInvalidate.every((token) => token === rotatedToken)).toBe(true);
   });
 });

@@ -307,5 +307,6 @@ const fn rule_kind_label(rule: &ColumnRule) -> &'static str {
         ColumnRule::Constant { .. } => "constant",
         ColumnRule::Categorical { .. } => "categorical",
         ColumnRule::CustomCategorical { .. } => "custom_categorical",
+        ColumnRule::Template { .. } => "template",
     }
 }

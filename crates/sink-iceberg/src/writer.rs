@@ -608,7 +608,15 @@ impl PartitionParquetWriter {
         )
     }
 
-    fn with_initial_file_seq(
+    /// Create a new rolling [`PartitionParquetWriter`] starting at `initial_file_seq`.
+    ///
+    /// Used when resuming a partition from a prior [`unbak_core::PartitionCheckpoint`] so newly
+    /// flushed Parquet files continue after prior staged file sequence numbers.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidInput`] if `run_id`, `zstd_level`, `target_file_size_bytes`,
+    /// `max_row_group_bytes`, `batch_budget_bytes`, or schema annotation is invalid.
+    pub(crate) fn with_initial_file_seq(
         table_location: &Path,
         run_id: &str,
         partition_id: &PartitionId,

@@ -175,7 +175,7 @@ describe('Pipelines & Runs', () => {
       }),
     );
     const plan = await screen.findByRole('region', { name: /dry-run execution plan/i });
-    expect(within(plan).getByText('selective')).toBeInTheDocument();
+    expect(within(plan).getByText('Selective')).toBeInTheDocument();
 
     await user.click(
       screen.getByRole('button', { name: /start run clinical-lowerenv-to-clickhouse/i }),

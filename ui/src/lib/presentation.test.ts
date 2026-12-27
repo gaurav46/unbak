@@ -4,15 +4,26 @@ import type {
   ColumnAction,
   LookupTableMode,
   OutOfSubsetTableMode,
+  PlannedReadMode,
+  PolicyEnvironment,
+  PolicyVersionState,
+  RunStatus,
   TableMode,
+  TargetMode,
 } from '../api/types';
 import {
   formatActorName,
   formatClassificationLabel,
   formatColumnAction,
+  formatDestinationKind,
   formatLookupTableMode,
   formatOutOfSubsetTableMode,
+  formatPolicyEnvironment,
+  formatPolicyVersionState,
+  formatReadMode,
+  formatRunStatus,
   formatTableMode,
+  formatTargetMode,
 } from './presentation';
 
 describe('presentation helpers', () => {
@@ -105,5 +116,85 @@ describe('presentation helpers', () => {
     expect(formatActorName({ id: '00000000-0000-4000-8001-000000000099' }, 'u-2')).toBe(
       'Former user',
     );
+  });
+
+  it.each<[RunStatus, string]>([
+    ['planned', 'Planned'],
+    ['running', 'Running'],
+    ['committing', 'Committing'],
+    ['post_job', 'Post-Job SQL'],
+    ['committed', 'Committed'],
+    ['failed', 'Failed'],
+    ['aborted', 'Aborted'],
+  ])('maps run status %s to %s', (status, expected) => {
+    expect(formatRunStatus(status)).toBe(expected);
+  });
+
+  it('falls back cleanly for unknown or blank run statuses', () => {
+    expect(formatRunStatus('queued_v2')).toBe('queued_v2');
+    expect(formatRunStatus('   ')).toBe('—');
+  });
+
+  it.each<[PolicyVersionState, string]>([
+    ['draft', 'Draft'],
+    ['in_review', 'In Review'],
+    ['approved', 'Approved'],
+    ['rejected', 'Rejected'],
+    ['retired', 'Retired'],
+  ])('maps policy version state %s to %s', (state, expected) => {
+    expect(formatPolicyVersionState(state)).toBe(expected);
+  });
+
+  it('falls back cleanly for unknown or blank policy version states', () => {
+    expect(formatPolicyVersionState('archived_v2')).toBe('archived_v2');
+    expect(formatPolicyVersionState('')).toBe('—');
+  });
+
+  it.each<[PolicyEnvironment, string]>([
+    ['lower-env', 'Lower environment'],
+    ['prod-analytics', 'Production analytics'],
+  ])('maps policy environment %s to %s', (environment, expected) => {
+    expect(formatPolicyEnvironment(environment)).toBe(expected);
+  });
+
+  it('falls back cleanly for unknown or blank policy environments', () => {
+    expect(formatPolicyEnvironment('staging-eu')).toBe('staging-eu');
+    expect(formatPolicyEnvironment(' ')).toBe('—');
+  });
+
+  it.each<[TargetMode, string]>([
+    ['raw', 'Raw target'],
+    ['lake', 'Lakehouse'],
+  ])('maps target mode %s to %s', (mode, expected) => {
+    expect(formatTargetMode(mode)).toBe(expected);
+  });
+
+  it('falls back cleanly for unknown or blank target modes', () => {
+    expect(formatTargetMode('warehouse')).toBe('warehouse');
+    expect(formatTargetMode('')).toBe('—');
+  });
+
+  it.each<[PlannedReadMode, string]>([
+    ['streaming', 'Streaming'],
+    ['selective', 'Selective'],
+    ['columnstore', 'Columnstore'],
+  ])('maps planned read mode %s to %s', (mode, expected) => {
+    expect(formatReadMode(mode)).toBe(expected);
+  });
+
+  it('falls back cleanly for unknown or blank read modes', () => {
+    expect(formatReadMode('hybrid_scan')).toBe('hybrid_scan');
+    expect(formatReadMode('')).toBe('—');
+  });
+
+  it.each<[string, string]>([
+    ['clickhouse', 'ClickHouse'],
+    ['ClickHouse', 'ClickHouse'],
+    ['iceberg', 'Apache Iceberg'],
+    ['ICEBERG', 'Apache Iceberg'],
+    ['snowflake', 'snowflake'],
+    ['   ', '—'],
+  ])('maps destination kind %s to %s', (kind, expected) => {
+    expect(formatDestinationKind(kind)).toBe(expected);
   });
 });

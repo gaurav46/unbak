@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -823,5 +823,239 @@ describe('EditSecretDialog', () => {
 
     await user.click(within(dialog).getByRole('button', { name: /^close$/i }));
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('ignores rapid duplicate submits while PQC sealing and PATCH /keys/:id are pending', async () => {
+    const user = userEvent.setup();
+    const { generateMlKem768Keypair } = await import('../lib/pqcMock');
+    const kp = await generateMlKem768Keypair();
+    const onUpdated = vi.fn();
+    let challengeRequests = 0;
+    let patchRequests = 0;
+    let resolveChallenge!: () => void;
+    const challengeGate = new Promise<void>((resolve) => {
+      resolveChallenge = resolve;
+    });
+    let resolvePatch!: () => void;
+    const patchGate = new Promise<void>((resolve) => {
+      resolvePatch = resolve;
+    });
+
+    server.use(
+      http.get(`${API_BASE}/crypto/pqc-keys`, () =>
+        HttpResponse.json({
+          credential_kem: {
+            active: true,
+            algorithm: 'ML-KEM-768',
+            created_at: '2026-12-21T00:00:00Z',
+            fingerprint_sha256: kp.fingerprintSha256,
+            key_id: 'kem-edit-guard-1',
+            public_key_b64: kp.publicKeyB64,
+            purpose: 'credential_kem',
+            rotated_at: null,
+            standard: 'NIST FIPS 203',
+          },
+          audit_signing: {
+            active: true,
+            algorithm: 'ML-DSA-65',
+            created_at: '2026-12-21T00:00:00Z',
+            fingerprint_sha256: 'fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210',
+            key_id: 'dsa-audit-v1',
+            public_key_b64: 'BBBB',
+            purpose: 'audit_signing',
+            rotated_at: null,
+            standard: 'NIST FIPS 204',
+          },
+          token_signing: {
+            active: true,
+            algorithm: 'ML-DSA-65',
+            created_at: '2026-12-21T00:00:00Z',
+            fingerprint_sha256: 'abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789',
+            key_id: 'dsa-token-v1',
+            public_key_b64: 'CCCC',
+            purpose: 'token_signing',
+            rotated_at: null,
+            standard: 'NIST FIPS 204',
+          },
+          retired_signing_keys: [],
+        }),
+      ),
+      http.post(`${API_BASE}/crypto/pqc-challenge`, async () => {
+        challengeRequests += 1;
+        await challengeGate;
+        return HttpResponse.json({
+          challenge: 'chal-edit-guard-1',
+          key_id: 'kem-edit-guard-1',
+          expires_at: '2026-12-21T00:05:00Z',
+        });
+      }),
+      http.patch(`${API_BASE}/keys/:id`, async () => {
+        patchRequests += 1;
+        await patchGate;
+        return HttpResponse.json({
+          ...CONNECTION_CRED_SECRET,
+          version: 2,
+          rotated_at: new Date().toISOString(),
+        });
+      }),
+    );
+
+    render(<EditSecretHarness initialSecret={CONNECTION_CRED_SECRET} onUpdated={onUpdated} />);
+    const dialog = screen.getByRole('dialog');
+    const form = within(dialog).getByRole('form', {
+      name: /edit envelope-encrypted secret/i,
+    });
+
+    await user.click(within(dialog).getByLabelText(/new secret value/i));
+    await user.paste('updated-secret-value');
+    await user.click(within(dialog).getByLabelText(/update reason/i));
+    await user.paste('Routine credential update');
+
+    // Synchronous duplicate submits before React re-renders.
+    fireEvent.submit(form);
+    fireEvent.submit(form);
+    await waitFor(() => {
+      expect(challengeRequests).toBe(1);
+    });
+
+    // Clicking the pending button during sealing must be ignored.
+    await user.click(within(dialog).getByRole('button', { name: /encrypting/i }));
+    expect(challengeRequests).toBe(1);
+    expect(patchRequests).toBe(0);
+
+    // Release sealing and wait for PATCH /keys/:id to start, then trigger duplicate submits again.
+    resolveChallenge();
+    await waitFor(() => {
+      expect(patchRequests).toBe(1);
+    });
+    fireEvent.submit(form);
+    await user.click(within(dialog).getByRole('button', { name: /encrypting|saving/i }));
+    expect(challengeRequests).toBe(1);
+    expect(patchRequests).toBe(1);
+
+    resolvePatch();
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+    expect(challengeRequests).toBe(1);
+    expect(patchRequests).toBe(1);
+    expect(onUpdated).toHaveBeenCalledTimes(1);
+  });
+
+  it('releases the submit lock after validation, PQC challenge, and PATCH /keys/:id errors so retry succeeds', async () => {
+    const user = userEvent.setup();
+    const { generateMlKem768Keypair } = await import('../lib/pqcMock');
+    const kp = await generateMlKem768Keypair();
+    const onUpdated = vi.fn();
+    let challengeRequests = 0;
+    let patchRequests = 0;
+
+    server.use(
+      http.get(`${API_BASE}/crypto/pqc-keys`, () =>
+        HttpResponse.json({
+          credential_kem: {
+            active: true,
+            algorithm: 'ML-KEM-768',
+            created_at: '2026-12-21T00:00:00Z',
+            fingerprint_sha256: kp.fingerprintSha256,
+            key_id: 'kem-edit-retry-1',
+            public_key_b64: kp.publicKeyB64,
+            purpose: 'credential_kem',
+            rotated_at: null,
+            standard: 'NIST FIPS 203',
+          },
+          audit_signing: {
+            active: true,
+            algorithm: 'ML-DSA-65',
+            created_at: '2026-12-21T00:00:00Z',
+            fingerprint_sha256: 'fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210',
+            key_id: 'dsa-audit-v1',
+            public_key_b64: 'BBBB',
+            purpose: 'audit_signing',
+            rotated_at: null,
+            standard: 'NIST FIPS 204',
+          },
+          token_signing: {
+            active: true,
+            algorithm: 'ML-DSA-65',
+            created_at: '2026-12-21T00:00:00Z',
+            fingerprint_sha256: 'abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789',
+            key_id: 'dsa-token-v1',
+            public_key_b64: 'CCCC',
+            purpose: 'token_signing',
+            rotated_at: null,
+            standard: 'NIST FIPS 204',
+          },
+          retired_signing_keys: [],
+        }),
+      ),
+      http.post(`${API_BASE}/crypto/pqc-challenge`, () => {
+        challengeRequests += 1;
+        if (challengeRequests === 1) {
+          return HttpResponse.json(
+            { error: { code: 'service_unavailable', message: 'Challenge backend unavailable' } },
+            { status: 503 },
+          );
+        }
+        return HttpResponse.json({
+          challenge: `chal-edit-retry-${challengeRequests}`,
+          key_id: 'kem-edit-retry-1',
+          expires_at: '2026-12-21T00:05:00Z',
+        });
+      }),
+      http.patch(`${API_BASE}/keys/:id`, () => {
+        patchRequests += 1;
+        if (patchRequests === 1) {
+          return HttpResponse.json(
+            { error: { code: 'internal_error', message: 'Update failed transiently' } },
+            { status: 500 },
+          );
+        }
+        return HttpResponse.json({
+          ...CONNECTION_CRED_SECRET,
+          version: 2,
+          rotated_at: new Date().toISOString(),
+        });
+      }),
+    );
+
+    render(<EditSecretHarness initialSecret={CONNECTION_CRED_SECRET} onUpdated={onUpdated} />);
+    const dialog = screen.getByRole('dialog');
+    const saveBtn = within(dialog).getByRole('button', { name: /save & encrypt/i });
+
+    // 1. Missing audit reason fails validation without locking the form.
+    await user.click(saveBtn);
+    expect(within(dialog).getByText(/an audit reason is required/i)).toBeInTheDocument();
+    expect(challengeRequests).toBe(0);
+
+    await user.click(within(dialog).getByLabelText(/new secret value/i));
+    await user.paste('retry-edit-secret');
+    await user.click(within(dialog).getByLabelText(/update reason/i));
+    await user.paste('Retry rotation reason');
+
+    // 2. PQC challenge error releases the lock.
+    await user.click(saveBtn);
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent(
+      /challenge backend unavailable/i,
+    );
+    expect(challengeRequests).toBe(1);
+    expect(patchRequests).toBe(0);
+
+    // 3. PATCH error releases the lock.
+    await user.click(within(dialog).getByRole('button', { name: /save & encrypt/i }));
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent(
+      /update failed transiently/i,
+    );
+    expect(challengeRequests).toBe(2);
+    expect(patchRequests).toBe(1);
+
+    // 4. Subsequent retry succeeds.
+    await user.click(within(dialog).getByRole('button', { name: /save & encrypt/i }));
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+    expect(challengeRequests).toBe(3);
+    expect(patchRequests).toBe(2);
+    expect(onUpdated).toHaveBeenCalledTimes(1);
   });
 });
