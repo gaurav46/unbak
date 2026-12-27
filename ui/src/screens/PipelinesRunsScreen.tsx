@@ -4,7 +4,6 @@ import {
   Suspense,
   useCallback,
   useEffect,
-  useId,
   useMemo,
   useRef,
   useState,
@@ -153,6 +152,7 @@ import {
 } from '../components/FormControls';
 import { InlineConfirmAction } from '../components/InlineConfirmAction';
 import { InlineDisclosure } from '../components/InlineDisclosure';
+import { LazyModalLoadingFallback } from '../components/LazyModalLoadingFallback';
 import { LiveStatusRegion, LoadingStatus } from '../components/LiveStatusRegion';
 import { ModalDialog } from '../components/ModalDialog';
 import { PermissionGateNotice } from '../components/PermissionGateNotice';
@@ -319,50 +319,6 @@ function LazyInlineSection({
         {children}
       </Suspense>
     </ErrorBoundary>
-  );
-}
-
-function LazyModalLoadingFallback({
-  title,
-  loadingLabel,
-  returnFocusRef,
-  onClose,
-}: {
-  title: string;
-  loadingLabel: string;
-  returnFocusRef: RefObject<HTMLElement | null>;
-  onClose: () => void;
-}) {
-  const titleId = useId();
-  const cancelButtonRef = useRef<HTMLButtonElement | null>(null);
-
-  return (
-    <ModalDialog
-      open={true}
-      onClose={onClose}
-      labelledBy={titleId}
-      initialFocusRef={cancelButtonRef}
-      returnFocusRef={returnFocusRef}
-      className="w-full max-w-md p-6"
-    >
-      <div className="flex flex-col gap-4">
-        <Heading level="dialog" id={titleId}>
-          {title}
-        </Heading>
-        <LoadingStatus className="flex items-center gap-2.5 text-sm text-on-surface-variant">
-          <LoaderCircle
-            className="h-4 w-4 shrink-0 animate-spin text-indigo-600"
-            aria-hidden="true"
-          />
-          <span>{loadingLabel}</span>
-        </LoadingStatus>
-        <div className="flex items-center justify-end pt-2">
-          <OutlinedButton ref={cancelButtonRef} tone="neutral" onClick={onClose}>
-            Cancel
-          </OutlinedButton>
-        </div>
-      </div>
-    </ModalDialog>
   );
 }
 
