@@ -900,6 +900,39 @@ fn parse_yyyy_mm_dd(s: &str) -> Option<(i32, u32, u32)> {
     Some((y, m, d))
 }
 
+fn parse_two_ascii_digits(bytes: &[u8]) -> Option<u8> {
+    let [d0, d1] = *bytes else {
+        return None;
+    };
+    if !d0.is_ascii_digit() || !d1.is_ascii_digit() {
+        return None;
+    }
+    Some((d0 - b'0') * 10 + (d1 - b'0'))
+}
+
+fn is_valid_iso_tz(tz: &str) -> bool {
+    if tz.is_empty() || tz == "Z" {
+        return true;
+    }
+    let bytes = tz.as_bytes();
+    if !matches!(bytes.first(), Some(b'+' | b'-')) {
+        return false;
+    }
+    let offset = &bytes[1..];
+    match offset.len() {
+        2 => parse_two_ascii_digits(offset).is_some_and(|h| h < 24),
+        4 => {
+            parse_two_ascii_digits(&offset[0..2]).is_some_and(|h| h < 24)
+                && parse_two_ascii_digits(&offset[2..4]).is_some_and(|m| m < 60)
+        }
+        5 if offset[2] == b':' => {
+            parse_two_ascii_digits(&offset[0..2]).is_some_and(|h| h < 24)
+                && parse_two_ascii_digits(&offset[3..5]).is_some_and(|m| m < 60)
+        }
+        _ => false,
+    }
+}
+
 fn parse_iso_time_suffix(rest: &str) -> Option<(char, u32, u32, u32, &str)> {
     let mut chars = rest.chars();
     let sep = chars.next()?;
@@ -941,7 +974,7 @@ fn parse_iso_time_suffix(rest: &str) -> Option<(char, u32, u32, u32, &str)> {
         }
     }
     let tz = after_sep.get(idx..)?;
-    if !(tz.is_empty() || tz == "Z" || tz.starts_with('+') || tz.starts_with('-')) {
+    if !is_valid_iso_tz(tz) {
         return None;
     }
     Some((sep, hour, minute, second, tz))
@@ -5466,5 +5499,75 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn parse_iso_time_suffix_validates_timezone_offsets_strictly() {
+        for tz in [
+            "", "Z", "+00:00", "-08:00", "+05:30", "+23:59", "+0530", "-0800", "+05", "-00", "+23",
+        ] {
+            let input = format!("T14:37:22.456{tz}");
+            assert_eq!(
+                parse_iso_time_suffix(&input),
+                Some(('T', 14, 37, 22, tz)),
+                "expected valid timezone suffix: {tz:?}"
+            );
+        }
+
+        for bad_tz in [
+            "+",
+            "-",
+            "+5",
+            "+05:3",
+            "+5:30",
+            "+24:00",
+            "+05:60",
+            "+2400",
+            "+0560",
+            "+24",
+            "++5",
+            "+05:30:00",
+            "+garbage",
+            "-secret",
+            "+05:30 extra",
+            "UTC",
+        ] {
+            let input = format!("T14:37:22{bad_tz}");
+            assert_eq!(
+                parse_iso_time_suffix(&input),
+                None,
+                "expected invalid timezone suffix to be rejected: {bad_tz:?}"
+            );
+        }
+
+        let mut out = String::new();
+        generalize_leaf_into(
+            "2026-08-19T14:37:22.456+05:30",
+            GeneralizeMode::MinuteOnly,
+            &mut out,
+        );
+        assert_eq!(out, "2026-08-19T14:37:00+05:30");
+
+        generalize_leaf_into(
+            "2026-08-19T14:37:22-0800",
+            GeneralizeMode::HourOnly,
+            &mut out,
+        );
+        assert_eq!(out, "2026-08-19T14:00:00-0800");
+
+        generalize_leaf_into(
+            "2026-08-19T14:37:22+05",
+            GeneralizeMode::SecondOnly,
+            &mut out,
+        );
+        assert_eq!(out, "2026-08-19T14:37:22+05");
+
+        let malformed = "2026-08-19T14:37:22+garbage";
+        generalize_leaf_into(malformed, GeneralizeMode::HourOnly, &mut out);
+        assert_eq!(out, redact_str(malformed, '*', 0));
+
+        let out_of_range = "2026-08-19T14:37:22+24:00";
+        generalize_leaf_into(out_of_range, GeneralizeMode::HourOnly, &mut out);
+        assert_eq!(out, redact_str(out_of_range, '*', 0));
     }
 }
