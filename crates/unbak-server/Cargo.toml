@@ -120,3 +120,7 @@ harness = false
 [[bench]]
 name = "audit_query_latency"
 harness = false
+
+[[bench]]
+name = "pipeline_mutation_contention"
+harness = false

@@ -34,8 +34,8 @@ use unbak_server::models::{
 use unbak_server::{AppState, InMemoryStore, MetadataStore, NewUser, build_router, secret_string};
 use unbak_types::{LogicalType, TypeError};
 use unbak_worker::{
-    DiscoveryLeaseClient, HttpLeaseClient, PartitionLeaseClient, ProbeLeaseClient,
-    Result as WorkerResult, WorkerConfig, WorkerError, WorkerRunner,
+    DiscoveryLeaseClient, HttpLeaseClient, LoginRetryPolicy, PartitionLeaseClient,
+    ProbeLeaseClient, Result as WorkerResult, WorkerConfig, WorkerError, WorkerRunner,
 };
 use uuid::Uuid;
 
@@ -1081,10 +1081,12 @@ async fn server_abort_run_revokes_lease_and_stops_active_worker_source_reads() {
         let _ = axum::serve(listener, app).await;
     });
 
-    let client = HttpLeaseClient::with_credentials(
+    let client = HttpLeaseClient::with_credentials_and_policy(
         format!("http://{addr}"),
         "abort-operator",
         unbak_core::Sensitive::new(unbak_core::Zeroizing::new(operator_pw.to_owned())),
+        LoginRetryPolicy::default(),
+        CancellationToken::new(),
     )
     .await
     .expect("worker login");

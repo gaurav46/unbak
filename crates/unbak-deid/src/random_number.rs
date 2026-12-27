@@ -16,9 +16,9 @@
 use std::fmt;
 use std::sync::Arc;
 
-use arrow_array::builder::{Decimal128Builder, PrimitiveBuilder};
+use arrow_array::builder::PrimitiveBuilder;
 use arrow_array::types::{
-    Float32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type,
+    Decimal128Type, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type,
 };
 use arrow_array::{Array, ArrayRef, ArrowPrimitiveType, PrimitiveArray};
 use arrow_schema::DataType;
@@ -197,6 +197,20 @@ fn map_u128_to_f32(bits: u128, min: f64, max: f64) -> f32 {
     if val == 0.0 { 0.0 } else { val }
 }
 
+fn map_bits_to_i128(column: &str, bits: u128, lo: i128, span: u128) -> Result<i128> {
+    let offset = map_u128_to_span(bits, span);
+    lo.checked_add_unsigned(offset)
+        .ok_or_else(|| DeidError::IntegerOverflow {
+            column: column.to_owned(),
+            operation: OP_RANDOM_NUMBER,
+        })
+}
+
+fn canonical_f64_bytes(value: f64) -> [u8; 8] {
+    let canonical = if value == 0.0 { 0.0 } else { value };
+    canonical.to_be_bytes()
+}
+
 fn invalid_bounds_err(column: &str, reason: String) -> DeidError {
     DeidError::Policy(PolicyError::InvalidRule {
         table: "<runtime>".to_owned(),
@@ -205,30 +219,182 @@ fn invalid_bounds_err(column: &str, reason: String) -> DeidError {
     })
 }
 
-#[expect(clippy::cast_possible_truncation, clippy::too_many_arguments)]
-fn integer_bounds(
-    column: &str,
-    type_name: &str,
-    min: f64,
-    max: f64,
-    type_min_f: f64,
-    type_max_f: f64,
-    type_min_i: i128,
-    type_max_i: i128,
-) -> Result<(i128, u128)> {
-    if min < type_min_f || max > type_max_f {
+fn validate_finite_bounds(column: &str, min: f64, max: f64) -> Result<()> {
+    if !min.is_finite() || !max.is_finite() || min >= max {
         return Err(invalid_bounds_err(
             column,
-            format!("`random_number` bounds [{min}, {max}) exceed `{type_name}` range"),
+            format!("`random_number` requires finite bounds with min ({min}) < max ({max})"),
         ));
     }
-    let lo = (min.ceil() as i128).clamp(type_min_i, type_max_i);
-    let hi_excl = (max.ceil() as i128).clamp(type_min_i, type_max_i.saturating_add(1));
+    Ok(())
+}
+
+fn validate_ref_keys_len(
+    column: &str,
+    array_len: usize,
+    ref_keys: Option<&EntityKeyColumn<'_>>,
+    row_indices: Option<&[usize]>,
+) -> Result<()> {
+    if let Some(rk) = ref_keys {
+        if let Some(idxs) = row_indices {
+            if idxs.len() != array_len {
+                return Err(DeidError::LengthMismatch {
+                    column: column.to_owned(),
+                    expected: array_len,
+                    actual: idxs.len(),
+                });
+            }
+        } else if rk.len() != array_len {
+            return Err(DeidError::LengthMismatch {
+                column: column.to_owned(),
+                expected: array_len,
+                actual: rk.len(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn resolve_sampler<'a>(
+    column: &str,
+    entity_type: &EntityType,
+    key: Option<&SecretBytes>,
+    ref_keys: Option<&'a EntityKeyColumn<'a>>,
+    row_indices: Option<&'a [usize]>,
+    precompiled: Option<&'a CompiledRandomNumberPrefixes>,
+    owned_prefixes: &'a mut Option<CompiledRandomNumberPrefixes>,
+) -> RandomSampler<'a> {
+    match (key, ref_keys) {
+        (None, _) => RandomSampler::Unkeyed,
+        (Some(k), Some(rk)) => {
+            let compiled =
+                if let Some(p @ CompiledRandomNumberPrefixes::CrossColumn { .. }) = precompiled {
+                    p
+                } else {
+                    owned_prefixes.insert(CompiledRandomNumberPrefixes::compile(
+                        column,
+                        entity_type,
+                        k,
+                        true,
+                    ))
+                };
+            match compiled {
+                CompiledRandomNumberPrefixes::CrossColumn {
+                    present_prefix,
+                    absent_bits,
+                } => RandomSampler::CrossColumn {
+                    present_prefix,
+                    absent_bits: *absent_bits,
+                    ref_keys: rk,
+                    row_indices,
+                },
+                CompiledRandomNumberPrefixes::SelfConsistent(_) => unreachable!(),
+            }
+        }
+        (Some(k), None) => {
+            let compiled =
+                if let Some(p @ CompiledRandomNumberPrefixes::SelfConsistent(_)) = precompiled {
+                    p
+                } else {
+                    owned_prefixes.insert(CompiledRandomNumberPrefixes::compile(
+                        column,
+                        entity_type,
+                        k,
+                        false,
+                    ))
+                };
+            match compiled {
+                CompiledRandomNumberPrefixes::SelfConsistent(prefix) => {
+                    RandomSampler::SelfConsistent(prefix)
+                }
+                CompiledRandomNumberPrefixes::CrossColumn { .. } => unreachable!(),
+            }
+        }
+    }
+}
+
+struct IntegerBoundsSpec {
+    name: &'static str,
+    min_f: f64,
+    max_f: f64,
+    min_i: i128,
+    max_i: i128,
+}
+
+const INT8_SPEC: IntegerBoundsSpec = IntegerBoundsSpec {
+    name: "Int8",
+    min_f: i8::MIN as f64,
+    max_f: i8::MAX as f64,
+    min_i: i8::MIN as i128,
+    max_i: i8::MAX as i128,
+};
+
+const INT16_SPEC: IntegerBoundsSpec = IntegerBoundsSpec {
+    name: "Int16",
+    min_f: i16::MIN as f64,
+    max_f: i16::MAX as f64,
+    min_i: i16::MIN as i128,
+    max_i: i16::MAX as i128,
+};
+
+const INT32_SPEC: IntegerBoundsSpec = IntegerBoundsSpec {
+    name: "Int32",
+    min_f: i32::MIN as f64,
+    max_f: i32::MAX as f64,
+    min_i: i32::MIN as i128,
+    max_i: i32::MAX as i128,
+};
+
+#[expect(clippy::cast_precision_loss)]
+const INT64_SPEC: IntegerBoundsSpec = IntegerBoundsSpec {
+    name: "Int64",
+    min_f: i64::MIN as f64,
+    max_f: i64::MAX as f64,
+    min_i: i64::MIN as i128,
+    max_i: i64::MAX as i128,
+};
+
+const UINT8_SPEC: IntegerBoundsSpec = IntegerBoundsSpec {
+    name: "UInt8",
+    min_f: 0.0,
+    max_f: u8::MAX as f64,
+    min_i: 0,
+    max_i: u8::MAX as i128,
+};
+
+struct ArraySampleCtx<'a> {
+    column: &'a str,
+    array: &'a dyn Array,
+    min: f64,
+    max: f64,
+    preserve_nulls: bool,
+    sampler: &'a RandomSampler<'a>,
+}
+
+#[expect(clippy::cast_possible_truncation)]
+fn integer_bounds(
+    column: &str,
+    spec: &IntegerBoundsSpec,
+    min: f64,
+    max: f64,
+) -> Result<(i128, u128)> {
+    if min < spec.min_f || max > spec.max_f {
+        return Err(invalid_bounds_err(
+            column,
+            format!(
+                "`random_number` bounds [{min}, {max}) exceed `{}` range",
+                spec.name
+            ),
+        ));
+    }
+    let lo = (min.ceil() as i128).clamp(spec.min_i, spec.max_i);
+    let hi_excl = (max.ceil() as i128).clamp(spec.min_i, spec.max_i.saturating_add(1));
     if lo >= hi_excl {
         return Err(invalid_bounds_err(
             column,
             format!(
-                "`random_number` bounds [{min}, {max}) contain no representable integer for `{type_name}`"
+                "`random_number` bounds [{min}, {max}) contain no representable integer for `{}`",
+                spec.name
             ),
         ));
     }
@@ -236,19 +402,45 @@ fn integer_bounds(
     Ok((lo, span))
 }
 
-#[expect(clippy::too_many_arguments)]
+fn sample_primitive_array<T, B, ToBytes, MapBits>(
+    ctx: &ArraySampleCtx<'_>,
+    rng: &mut CsprngStream,
+    to_bytes: ToBytes,
+    map_bits: MapBits,
+) -> Result<ArrayRef>
+where
+    T: ArrowPrimitiveType,
+    B: AsRef<[u8]>,
+    ToBytes: Fn(T::Native) -> B,
+    MapBits: Fn(u128) -> Result<T::Native>,
+{
+    let typed = downcast::<PrimitiveArray<T>>(ctx.array, ctx.column, OP_RANDOM_NUMBER)?;
+    let mut builder = PrimitiveBuilder::<T>::with_capacity(typed.len())
+        .with_data_type(ctx.array.data_type().clone());
+    for row in 0..typed.len() {
+        if typed.is_null(row) {
+            if ctx.preserve_nulls {
+                builder.append_null();
+            } else {
+                let bits = ctx
+                    .sampler
+                    .sample_u128(ctx.column, row, ENTITY_KEY_ABSENT_TAG, rng)?;
+                builder.append_value(map_bits(bits)?);
+            }
+        } else {
+            let bytes = to_bytes(typed.value(row));
+            let bits = ctx
+                .sampler
+                .sample_u128(ctx.column, row, bytes.as_ref(), rng)?;
+            builder.append_value(map_bits(bits)?);
+        }
+    }
+    Ok(Arc::new(builder.finish()))
+}
+
 fn generate_integer_array<T, Conv, ToBytes>(
-    column: &str,
-    array: &dyn Array,
-    type_name: &str,
-    min: f64,
-    max: f64,
-    type_min_f: f64,
-    type_max_f: f64,
-    type_min_i: i128,
-    type_max_i: i128,
-    preserve_nulls: bool,
-    sampler: &RandomSampler<'_>,
+    ctx: &ArraySampleCtx<'_>,
+    spec: &IntegerBoundsSpec,
     rng: &mut CsprngStream,
     to_bytes: ToBytes,
     convert: Conv,
@@ -258,40 +450,49 @@ where
     ToBytes: Fn(T::Native) -> [u8; 8],
     Conv: Fn(i128) -> T::Native,
 {
-    let (lo, span) = integer_bounds(
-        column, type_name, min, max, type_min_f, type_max_f, type_min_i, type_max_i,
-    )?;
-    let typed = downcast::<PrimitiveArray<T>>(array, column, OP_RANDOM_NUMBER)?;
-    let mut builder = PrimitiveBuilder::<T>::with_capacity(typed.len());
-    for row in 0..typed.len() {
-        if typed.is_null(row) {
-            if preserve_nulls {
-                builder.append_null();
-            } else {
-                let bits = sampler.sample_u128(column, row, ENTITY_KEY_ABSENT_TAG, rng)?;
-                let offset = map_u128_to_span(bits, span);
-                let val =
-                    lo.checked_add_unsigned(offset)
-                        .ok_or_else(|| DeidError::IntegerOverflow {
-                            column: column.to_owned(),
-                            operation: OP_RANDOM_NUMBER,
-                        })?;
-                builder.append_value(convert(val));
-            }
-        } else {
-            let bytes = to_bytes(typed.value(row));
-            let bits = sampler.sample_u128(column, row, &bytes, rng)?;
-            let offset = map_u128_to_span(bits, span);
-            let val =
-                lo.checked_add_unsigned(offset)
-                    .ok_or_else(|| DeidError::IntegerOverflow {
-                        column: column.to_owned(),
-                        operation: OP_RANDOM_NUMBER,
-                    })?;
-            builder.append_value(convert(val));
-        }
+    let (lo, span) = integer_bounds(ctx.column, spec, ctx.min, ctx.max)?;
+    sample_primitive_array::<T, [u8; 8], _, _>(ctx, rng, to_bytes, |bits| {
+        Ok(convert(map_bits_to_i128(ctx.column, bits, lo, span)?))
+    })
+}
+
+#[expect(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+fn generate_decimal128_array(
+    ctx: &ArraySampleCtx<'_>,
+    precision: u8,
+    scale: i8,
+    rng: &mut CsprngStream,
+) -> Result<ArrayRef> {
+    let factor = 10_f64.powi(i32::from(scale));
+    let max_abs = 10_i128
+        .checked_pow(u32::from(precision))
+        .map_or(i128::MAX, |p| p - 1);
+    let max_f = max_abs as f64;
+    let max_val_dec = max_f / factor;
+    if ctx.min < -max_val_dec || ctx.max > max_val_dec {
+        return Err(invalid_bounds_err(
+            ctx.column,
+            format!(
+                "`random_number` bounds [{}, {}) exceed `Decimal128({precision}, {scale})` range",
+                ctx.min, ctx.max
+            ),
+        ));
     }
-    Ok(Arc::new(builder.finish()))
+    let lo = ((ctx.min * factor).ceil() as i128).clamp(-max_abs, max_abs);
+    let hi_excl = ((ctx.max * factor).ceil() as i128).clamp(-max_abs, max_abs.saturating_add(1));
+    if lo >= hi_excl {
+        return Err(invalid_bounds_err(
+            ctx.column,
+            format!(
+                "`random_number` bounds [{}, {}) contain no representable value for `Decimal128({precision}, {scale})`",
+                ctx.min, ctx.max
+            ),
+        ));
+    }
+    let span = hi_excl.abs_diff(lo);
+    sample_primitive_array::<Decimal128Type, [u8; 16], _, _>(ctx, rng, i128::to_be_bytes, |bits| {
+        map_bits_to_i128(ctx.column, bits, lo, span)
+    })
 }
 
 /// Generate a single bounded `f64` scalar in `[min, max)` (used for JSON/XML/regex leaf sub-rules).
@@ -307,20 +508,9 @@ pub(crate) fn random_number_scalar_f64(
     consistent_prefix: Option<&FramedHmacPrefix>,
     rng: &mut CsprngStream,
 ) -> Result<f64> {
-    if !min.is_finite() || !max.is_finite() || min >= max {
-        return Err(invalid_bounds_err(
-            column,
-            format!("`random_number` requires finite bounds with min ({min}) < max ({max})"),
-        ));
-    }
-    let bits = if let Some(prefix) = consistent_prefix {
-        let digest = Zeroizing::new(prefix.finalize_with(&[canonical_value_bytes]));
-        digest_to_u128(&digest)
-    } else {
-        let hi = rng.next_u64(column, OP_RANDOM_NUMBER)?;
-        let lo = rng.next_u64(column, OP_RANDOM_NUMBER)?;
-        (u128::from(hi) << 64) | u128::from(lo)
-    };
+    validate_finite_bounds(column, min, max)?;
+    let sampler = consistent_prefix.map_or(RandomSampler::Unkeyed, RandomSampler::SelfConsistent);
+    let bits = sampler.sample_u128(column, 0, canonical_value_bytes, rng)?;
     Ok(map_u128_to_f64(bits, min, max))
 }
 
@@ -361,12 +551,7 @@ pub fn random_number_array(
     )
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    clippy::too_many_lines,
-    clippy::cast_possible_truncation,
-    clippy::cast_precision_loss
-)]
+#[expect(clippy::too_many_arguments, clippy::cast_possible_truncation)]
 pub(crate) fn random_number_array_with_ref(
     column: &str,
     array: &dyn Array,
@@ -382,153 +567,60 @@ pub(crate) fn random_number_array_with_ref(
 ) -> Result<ArrayRef> {
     let min_val = min.get();
     let max_val = max.get();
-    if !min_val.is_finite() || !max_val.is_finite() || min_val >= max_val {
-        return Err(invalid_bounds_err(
-            column,
-            format!(
-                "`random_number` requires finite bounds with min ({min_val}) < max ({max_val})"
-            ),
-        ));
-    }
+    validate_finite_bounds(column, min_val, max_val)?;
+    validate_ref_keys_len(column, array.len(), ref_keys, row_indices)?;
 
-    if let Some(rk) = ref_keys {
-        if let Some(idxs) = row_indices {
-            if idxs.len() != array.len() {
-                return Err(DeidError::LengthMismatch {
-                    column: column.to_owned(),
-                    expected: array.len(),
-                    actual: idxs.len(),
-                });
-            }
-        } else if rk.len() != array.len() {
-            return Err(DeidError::LengthMismatch {
-                column: column.to_owned(),
-                expected: array.len(),
-                actual: rk.len(),
-            });
-        }
-    }
-
-    let owned_prefixes;
-    let sampler = match (key, ref_keys) {
-        (None, _) => RandomSampler::Unkeyed,
-        (Some(k), Some(rk)) => {
-            let compiled =
-                if let Some(p @ CompiledRandomNumberPrefixes::CrossColumn { .. }) = precompiled {
-                    p
-                } else {
-                    owned_prefixes =
-                        CompiledRandomNumberPrefixes::compile(column, entity_type, k, true);
-                    &owned_prefixes
-                };
-            match compiled {
-                CompiledRandomNumberPrefixes::CrossColumn {
-                    present_prefix,
-                    absent_bits,
-                } => RandomSampler::CrossColumn {
-                    present_prefix,
-                    absent_bits: *absent_bits,
-                    ref_keys: rk,
-                    row_indices,
-                },
-                CompiledRandomNumberPrefixes::SelfConsistent(_) => unreachable!(),
-            }
-        }
-        (Some(k), None) => {
-            let compiled =
-                if let Some(p @ CompiledRandomNumberPrefixes::SelfConsistent(_)) = precompiled {
-                    p
-                } else {
-                    owned_prefixes =
-                        CompiledRandomNumberPrefixes::compile(column, entity_type, k, false);
-                    &owned_prefixes
-                };
-            match compiled {
-                CompiledRandomNumberPrefixes::SelfConsistent(prefix) => {
-                    RandomSampler::SelfConsistent(prefix)
-                }
-                CompiledRandomNumberPrefixes::CrossColumn { .. } => unreachable!(),
-            }
-        }
+    let mut owned_prefixes = None;
+    let sampler = resolve_sampler(
+        column,
+        entity_type,
+        key,
+        ref_keys,
+        row_indices,
+        precompiled,
+        &mut owned_prefixes,
+    );
+    let ctx = ArraySampleCtx {
+        column,
+        array,
+        min: min_val,
+        max: max_val,
+        preserve_nulls,
+        sampler: &sampler,
     };
 
     match array.data_type() {
         DataType::Int8 => generate_integer_array::<Int8Type, _, _>(
-            column,
-            array,
-            "Int8",
-            min_val,
-            max_val,
-            f64::from(i8::MIN),
-            f64::from(i8::MAX),
-            i128::from(i8::MIN),
-            i128::from(i8::MAX),
-            preserve_nulls,
-            &sampler,
+            &ctx,
+            &INT8_SPEC,
             rng,
             |v| i64::from(v).to_be_bytes(),
             |v| v as i8,
         ),
         DataType::Int16 => generate_integer_array::<Int16Type, _, _>(
-            column,
-            array,
-            "Int16",
-            min_val,
-            max_val,
-            f64::from(i16::MIN),
-            f64::from(i16::MAX),
-            i128::from(i16::MIN),
-            i128::from(i16::MAX),
-            preserve_nulls,
-            &sampler,
+            &ctx,
+            &INT16_SPEC,
             rng,
             |v| i64::from(v).to_be_bytes(),
             |v| v as i16,
         ),
         DataType::Int32 => generate_integer_array::<Int32Type, _, _>(
-            column,
-            array,
-            "Int32",
-            min_val,
-            max_val,
-            f64::from(i32::MIN),
-            f64::from(i32::MAX),
-            i128::from(i32::MIN),
-            i128::from(i32::MAX),
-            preserve_nulls,
-            &sampler,
+            &ctx,
+            &INT32_SPEC,
             rng,
             |v| i64::from(v).to_be_bytes(),
             |v| v as i32,
         ),
         DataType::Int64 => generate_integer_array::<Int64Type, _, _>(
-            column,
-            array,
-            "Int64",
-            min_val,
-            max_val,
-            i64::MIN as f64,
-            i64::MAX as f64,
-            i128::from(i64::MIN),
-            i128::from(i64::MAX),
-            preserve_nulls,
-            &sampler,
+            &ctx,
+            &INT64_SPEC,
             rng,
             i64::to_be_bytes,
             |v| v as i64,
         ),
         DataType::UInt8 => generate_integer_array::<UInt8Type, _, _>(
-            column,
-            array,
-            "UInt8",
-            min_val,
-            max_val,
-            0.0,
-            f64::from(u8::MAX),
-            0,
-            i128::from(u8::MAX),
-            preserve_nulls,
-            &sampler,
+            &ctx,
+            &UINT8_SPEC,
             rng,
             |v| u64::from(v).to_be_bytes(),
             |v| u8::try_from(v).unwrap_or(0),
@@ -540,106 +632,21 @@ pub(crate) fn random_number_array_with_ref(
                     format!("`random_number` bounds [{min_val}, {max_val}) exceed `Float32` range"),
                 ));
             }
-            let typed = downcast::<PrimitiveArray<Float32Type>>(array, column, OP_RANDOM_NUMBER)?;
-            let mut builder = PrimitiveBuilder::<Float32Type>::with_capacity(typed.len());
-            for row in 0..typed.len() {
-                if typed.is_null(row) {
-                    if preserve_nulls {
-                        builder.append_null();
-                    } else {
-                        let bits = sampler.sample_u128(column, row, ENTITY_KEY_ABSENT_TAG, rng)?;
-                        builder.append_value(map_u128_to_f32(bits, min_val, max_val));
-                    }
-                } else {
-                    let raw = f64::from(typed.value(row));
-                    let canonical = if raw == 0.0 { 0.0 } else { raw };
-                    let bytes = canonical.to_be_bytes();
-                    let bits = sampler.sample_u128(column, row, &bytes, rng)?;
-                    builder.append_value(map_u128_to_f32(bits, min_val, max_val));
-                }
-            }
-            Ok(Arc::new(builder.finish()))
+            sample_primitive_array::<Float32Type, [u8; 8], _, _>(
+                &ctx,
+                rng,
+                |v| canonical_f64_bytes(f64::from(v)),
+                |bits| Ok(map_u128_to_f32(bits, min_val, max_val)),
+            )
         }
-        DataType::Float64 => {
-            let typed = downcast::<PrimitiveArray<Float64Type>>(array, column, OP_RANDOM_NUMBER)?;
-            let mut builder = PrimitiveBuilder::<Float64Type>::with_capacity(typed.len());
-            for row in 0..typed.len() {
-                if typed.is_null(row) {
-                    if preserve_nulls {
-                        builder.append_null();
-                    } else {
-                        let bits = sampler.sample_u128(column, row, ENTITY_KEY_ABSENT_TAG, rng)?;
-                        builder.append_value(map_u128_to_f64(bits, min_val, max_val));
-                    }
-                } else {
-                    let raw = typed.value(row);
-                    let canonical = if raw == 0.0 { 0.0 } else { raw };
-                    let bytes = canonical.to_be_bytes();
-                    let bits = sampler.sample_u128(column, row, &bytes, rng)?;
-                    builder.append_value(map_u128_to_f64(bits, min_val, max_val));
-                }
-            }
-            Ok(Arc::new(builder.finish()))
-        }
+        DataType::Float64 => sample_primitive_array::<Float64Type, [u8; 8], _, _>(
+            &ctx,
+            rng,
+            canonical_f64_bytes,
+            |bits| Ok(map_u128_to_f64(bits, min_val, max_val)),
+        ),
         DataType::Decimal128(precision, scale) => {
-            let factor = 10_f64.powi(i32::from(*scale));
-            let max_abs = 10_i128
-                .checked_pow(u32::from(*precision))
-                .map_or(i128::MAX, |p| p - 1);
-            let max_f = max_abs as f64;
-            let max_val_dec = max_f / factor;
-            if min_val < -max_val_dec || max_val > max_val_dec {
-                return Err(invalid_bounds_err(
-                    column,
-                    format!(
-                        "`random_number` bounds [{min_val}, {max_val}) exceed `Decimal128({precision}, {scale})` range"
-                    ),
-                ));
-            }
-            let lo = ((min_val * factor).ceil() as i128).clamp(-max_abs, max_abs);
-            let hi_excl =
-                ((max_val * factor).ceil() as i128).clamp(-max_abs, max_abs.saturating_add(1));
-            if lo >= hi_excl {
-                return Err(invalid_bounds_err(
-                    column,
-                    format!(
-                        "`random_number` bounds [{min_val}, {max_val}) contain no representable value for `Decimal128({precision}, {scale})`"
-                    ),
-                ));
-            }
-            let span = hi_excl.abs_diff(lo);
-            let typed = downcast::<arrow_array::Decimal128Array>(array, column, OP_RANDOM_NUMBER)?;
-            let mut builder = Decimal128Builder::with_capacity(typed.len())
-                .with_data_type(DataType::Decimal128(*precision, *scale));
-            for row in 0..typed.len() {
-                if typed.is_null(row) {
-                    if preserve_nulls {
-                        builder.append_null();
-                    } else {
-                        let bits = sampler.sample_u128(column, row, ENTITY_KEY_ABSENT_TAG, rng)?;
-                        let offset = map_u128_to_span(bits, span);
-                        let unscaled = lo.checked_add_unsigned(offset).ok_or_else(|| {
-                            DeidError::IntegerOverflow {
-                                column: column.to_owned(),
-                                operation: OP_RANDOM_NUMBER,
-                            }
-                        })?;
-                        builder.append_value(unscaled);
-                    }
-                } else {
-                    let bytes = typed.value(row).to_be_bytes();
-                    let bits = sampler.sample_u128(column, row, &bytes, rng)?;
-                    let offset = map_u128_to_span(bits, span);
-                    let unscaled = lo.checked_add_unsigned(offset).ok_or_else(|| {
-                        DeidError::IntegerOverflow {
-                            column: column.to_owned(),
-                            operation: OP_RANDOM_NUMBER,
-                        }
-                    })?;
-                    builder.append_value(unscaled);
-                }
-            }
-            Ok(Arc::new(builder.finish()))
+            generate_decimal128_array(&ctx, *precision, *scale, rng)
         }
         other => Err(DeidError::UnsupportedType {
             column: column.to_owned(),
@@ -1015,5 +1022,187 @@ mod tests {
         let large_offset = span - 1;
         assert!(large_offset > i128::MAX as u128);
         assert_eq!(lo.checked_add_unsigned(large_offset), Some(max_abs));
+    }
+
+    #[test]
+    fn random_number_float_canonicalizes_negative_zero() {
+        let key = SecretBytes::new((1_u8..=32).collect::<Vec<_>>());
+
+        let f32_arr = Float32Array::from(vec![Some(-0.0_f32), Some(0.0_f32)]);
+        let out_f32 = random_number_array(
+            "metric_f32",
+            &f32_arr,
+            ff(-50.0),
+            ff(50.0),
+            true,
+            &EntityType::Patient,
+            Some(&key),
+            None,
+        )
+        .expect("f32 negative zero");
+        let vals_f32 = out_f32
+            .as_any()
+            .downcast_ref::<Float32Array>()
+            .expect("f32");
+        assert_eq!(vals_f32.value(0).to_bits(), vals_f32.value(1).to_bits());
+
+        let f64_arr = Float64Array::from(vec![Some(-0.0_f64), Some(0.0_f64)]);
+        let out_f64 = random_number_array(
+            "metric_f64",
+            &f64_arr,
+            ff(-50.0),
+            ff(50.0),
+            true,
+            &EntityType::Patient,
+            Some(&key),
+            None,
+        )
+        .expect("f64 negative zero");
+        let vals_f64 = out_f64
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .expect("f64");
+        assert_eq!(vals_f64.value(0).to_bits(), vals_f64.value(1).to_bits());
+    }
+
+    #[test]
+    fn random_number_scalar_f64_keyed_and_unkeyed_parity() {
+        let key = SecretBytes::new((10_u8..42).collect::<Vec<_>>());
+        let compiled =
+            CompiledRandomNumberPrefixes::compile("score", &EntityType::Patient, &key, false);
+        let prefix = match &compiled {
+            CompiledRandomNumberPrefixes::SelfConsistent(p) => p,
+            CompiledRandomNumberPrefixes::CrossColumn { .. } => unreachable!(),
+        };
+
+        let mut rng = CsprngStream::default();
+        let canonical = canonical_f64_bytes(42.25);
+        let scalar_a =
+            random_number_scalar_f64("score", &canonical, 0.0, 100.0, Some(prefix), &mut rng)
+                .expect("keyed scalar first");
+        let scalar_b =
+            random_number_scalar_f64("score", &canonical, 0.0, 100.0, Some(prefix), &mut rng)
+                .expect("keyed scalar second");
+        assert_eq!(scalar_a.to_bits(), scalar_b.to_bits());
+
+        let arr = Float64Array::from(vec![Some(42.25)]);
+        let out_arr = random_number_array(
+            "score",
+            &arr,
+            ff(0.0),
+            ff(100.0),
+            true,
+            &EntityType::Patient,
+            Some(&key),
+            None,
+        )
+        .expect("keyed array");
+        let arr_val = out_arr
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .expect("f64")
+            .value(0);
+        assert_eq!(scalar_a.to_bits(), arr_val.to_bits());
+
+        let unkeyed = random_number_scalar_f64("score", &canonical, -25.0, 25.0, None, &mut rng)
+            .expect("unkeyed scalar");
+        assert!((-25.0..25.0).contains(&unkeyed));
+
+        assert!(
+            random_number_scalar_f64("score", &canonical, f64::NAN, 10.0, None, &mut rng).is_err()
+        );
+        assert!(
+            random_number_scalar_f64("score", &canonical, 0.0, f64::INFINITY, None, &mut rng)
+                .is_err()
+        );
+        assert!(random_number_scalar_f64("score", &canonical, 10.0, 10.0, None, &mut rng).is_err());
+    }
+
+    #[test]
+    fn random_number_null_fill_behavior_across_numeric_types() {
+        let key = SecretBytes::new((20_u8..52).collect::<Vec<_>>());
+
+        let int_arr = Int32Array::from(vec![None, Some(7), None]);
+        let int_filled = random_number_array(
+            "col_int",
+            &int_arr,
+            ff(-100.0),
+            ff(100.0),
+            false,
+            &EntityType::Patient,
+            Some(&key),
+            None,
+        )
+        .expect("int null fill");
+        let int_out = int_filled
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .expect("i32");
+        assert!(!int_out.is_null(0) && !int_out.is_null(2));
+        assert_eq!(int_out.value(0), int_out.value(2));
+        assert!((-100..100).contains(&int_out.value(0)));
+
+        let f32_arr = Float32Array::from(vec![None, Some(3.5), None]);
+        let f32_filled = random_number_array(
+            "col_f32",
+            &f32_arr,
+            ff(0.0),
+            ff(10.0),
+            false,
+            &EntityType::Patient,
+            Some(&key),
+            None,
+        )
+        .expect("f32 null fill");
+        let f32_out = f32_filled
+            .as_any()
+            .downcast_ref::<Float32Array>()
+            .expect("f32");
+        assert!(!f32_out.is_null(0) && !f32_out.is_null(2));
+        assert_eq!(f32_out.value(0).to_bits(), f32_out.value(2).to_bits());
+        assert!((0.0..10.0).contains(&f32_out.value(0)));
+
+        let f64_arr = Float64Array::from(vec![None, Some(3.5), None]);
+        let f64_filled = random_number_array(
+            "col_f64",
+            &f64_arr,
+            ff(0.0),
+            ff(10.0),
+            false,
+            &EntityType::Patient,
+            Some(&key),
+            None,
+        )
+        .expect("f64 null fill");
+        let f64_out = f64_filled
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .expect("f64");
+        assert!(!f64_out.is_null(0) && !f64_out.is_null(2));
+        assert_eq!(f64_out.value(0).to_bits(), f64_out.value(2).to_bits());
+        assert!((0.0..10.0).contains(&f64_out.value(0)));
+
+        let dec_arr = Decimal128Array::from(vec![None, Some(500), None])
+            .with_precision_and_scale(10, 2)
+            .expect("Decimal128(10, 2)");
+        let dec_filled = random_number_array(
+            "col_dec",
+            &dec_arr,
+            ff(0.0),
+            ff(1000.0),
+            false,
+            &EntityType::Patient,
+            Some(&key),
+            None,
+        )
+        .expect("dec null fill");
+        assert_eq!(dec_filled.data_type(), &DataType::Decimal128(10, 2));
+        let dec_out = dec_filled
+            .as_any()
+            .downcast_ref::<Decimal128Array>()
+            .expect("dec");
+        assert!(!dec_out.is_null(0) && !dec_out.is_null(2));
+        assert_eq!(dec_out.value(0), dec_out.value(2));
+        assert!((0..100_000).contains(&dec_out.value(0)));
     }
 }

@@ -98,7 +98,10 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     per-pipeline partition retry backoff settings: `retry_max_attempts` (`1..=20`, default `5`),
     `retry_initial_delay_secs` (`1..=3600`, default `10`), `retry_max_delay_secs`
     (`>= retry_initial_delay_secs`, `<= 86_400`, default `300`), and `retry_backoff_multiplier`
-    (`1.0..=10.0`, default `2.0`). `POST /api/pipelines` (`CreatePipelineRequest`),
+    (`1.0..=10.0`, default `2.0`), along with optional per-pipeline execution limits
+    (`max_concurrent_partitions` in `1..=1000`, `run_timeout_secs` in `60..=604800`, and
+    `partition_timeout_secs` in `30..=86400`, with `partition_timeout_secs <= run_timeout_secs`;
+    added in `migrations/0026_pipeline_execution_limits.up.sql`). `POST /api/pipelines` (`CreatePipelineRequest`),
     `PATCH /api/pipelines/{id}` (`UpdatePipelineRequest`), `PATCH /api/pipelines/{id}/schedule`
     (`UpdatePipelineScheduleRequest`), `POST /api/pipelines/{id}/clone` (`ClonePipelineRequest`),
     and v1 `PipelineExport` bundles (`GET /api/pipelines/{id}/export` and
@@ -121,7 +124,11 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     emitting `pipeline_updated`), inspect chronological run, schedule/config, auto-pause, and
     schema-change history via `GET /api/pipelines/{id}/timeline` (`catalog:read`, with optional
     `event_types` (`run`, `config_schedule`, `auto_pause`, `schema_change`), `from`, `to`, `limit`,
-    and `offset` filters), and queue destination clear-only runs via `POST /api/pipelines/{id}/clear`
+    and `offset` filters), inspect or reset incremental table watermarks via
+    `GET /api/pipelines/{id}/watermarks` (`catalog:read`),
+    `GET /api/pipelines/{id}/watermarks/{schema}/{table}` (`catalog:read`), and
+    `DELETE /api/pipelines/{id}/watermarks/{schema}/{table}` (`pipelines:manage`), and queue
+    destination clear-only runs via `POST /api/pipelines/{id}/clear`
     (`runs:execute`, HTTP `201`, accepting an optional `ClearPipelineRequest` with `selected_tables`
     to target a subset of qualified `schema.table` identifiers or omitting it to clear all policy
     tables, emitting `run_started`).
@@ -273,7 +280,9 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   `unbak-deid` transforms (`tokenize_array`, `date_shift_array`, `fake_array_with_link_group`,
   `redact_array`, `generalize_array`, `null_array`, `cast_array`, `mask_semi_structured_array`,
   `character_scramble_array`, `regex_mask_array`, `noise_array`, `constant_array`,
-  `categorical_array`, `custom_categorical_array`) on `tokio::task::spawn_blocking` with
+  `categorical_array`, `categorical_array_partitioned`, `custom_categorical_array`,
+  `sequential_integer_array`, `random_number_array`, `evaluate_template_row`) on
+  `tokio::task::spawn_blocking` with
   deterministic ephemeral keys derived via `unbak-keys` (never touching production key material) over
   cached `masked_samples` (capped at 10 values per column, 64 columns per request, 128 KiB request
   body, and deterministic type-matched synthetic fallback when a column has no suggestion). Cached
@@ -319,8 +328,11 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   `json_mask` / `xml_mask` (`path_rules`, `on_parse_error`), `regex_mask` (`regex_rules`,
   `replace_all`, `on_no_match`), `noise` (`noise_mode`, `scale`, `min`, `max`, `preserve_nulls`,
   `consistent`, `consistent_with`), `constant` (`value`, `preserve_nulls`), `categorical`
-  (`max_categories`, `consistent`, `consistent_with`), and `custom_categorical` (`values`,
-  `consistent`, `consistent_with`). Workspace transform presets reject table-scoped
+  (`max_categories`, `partition_by`, `max_partitions`, `consistent`, `consistent_with`),
+  `custom_categorical` (`values`, `consistent`, `consistent_with`), `sequential_integer` (`start`,
+  `step`, `preserve_nulls`), `random_number` (`min`, `max`, `preserve_nulls`, `consistent`,
+  `consistent_with`), and `template` (`template`, `preserve_nulls`, `on_null_reference`). Workspace
+  transform presets reject table-scoped
   `consistent_with` bindings (`validate_custom_transform_preset`).
 - **Schema-change summary & draft preview (`GET /api/schema-changes/summary`, `POST /api/schema-changes/preview-draft`):**
   `GET /api/schema-changes/summary` (`catalog:read`, with optional `connection_id` filter) returns
@@ -347,12 +359,15 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     output; when `false`, omits `version.definition` and populates `table_count`), `limit`, and
     `offset`.
 - **Append-only PQC-signed hash-chained audit log:** every mutating endpoint appends a SHA-256
-  hash-chained entry with a detached FIPS 204 `ML-DSA-65` signature verifiable via
+  hash-chained entry (`AuditEntry`, recording `status` (`succeeded` or `failed`) and optional
+  sanitized `error_message`; added in `migrations/0028_audit_log_status_and_error.up.sql`) with a
+  detached FIPS 204 `ML-DSA-65` signature verifiable via
   [`audit::verify_chain_with_pqc_decoded`] and `GET /api/audit/verify`.
   - `GET /api/audit` supports pagination (`limit` default `100` / max `500`, `offset` default `0`,
     returning `total`, `limit`, `offset`, and `has_more`), `order` sorting (`AuditSortOrder`: `Asc`
     oldest-first default or `Desc` newest-first), optional server-side filters
-    (`actor_id`, `actor_role`, `action` prefix, `resource_kind`, `from`, `to`), and incremental
+    (`actor_id`, `actor_role`, `action` prefix, `status` (`succeeded` or `failed`),
+    `resource_kind`, `resource_id`, `from`, `to`), and incremental
     verified-prefix checkpointing so repeated reads verify only newly appended entries while
     preserving global SHA-256 + `ML-DSA-65` chain status across filtered views. `GET /api/audit/verify`
     always performs full-chain verification.
@@ -407,6 +422,9 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     metadata (`RunListResponse`: `runs`, `total`, `limit`, `offset`, `has_more`).
   - `POST /api/runs/{id}/retry-failed` (`runs:execute`) requeues failed partitions on an existing
     run in place and broadcasts `run_updated`.
+  - `POST /api/runs/{id}/partitions/{partition_id}/reset-checkpoint` (`runs:execute`) clears a
+    partition's stored checkpoint so the next attempt restarts from the beginning and broadcasts
+    `run_updated`.
   - **Post-commit SQL stage (`POST /api/runs/{id}/post-job`, `POST /api/runs/{id}/post-job/results`):**
     pipelines carry optional ordered `Pipeline.post_job_scripts` validated against bounded limits
     (`MAX_POST_JOB_SCRIPTS_PER_PIPELINE` = `32` scripts max, `MAX_POST_JOB_SCRIPT_SQL_BYTES` =
@@ -432,7 +450,9 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   - `RunPartition.error_detail` is sanitized and bounded on persistence via
     [`store::sanitize_error_detail`] (stripping control characters, scrubbing URI userinfo,
     `Bearer`/`Basic` tokens, `unbak_tok_`/`unbak_pqt_` tokens, and credential key-value pairs, and
-    capping length to `MAX_ERROR_DETAIL_CHARS` = `512`).
+    capping length to `MAX_ERROR_DETAIL_CHARS` = `512`). Both `RunPartition` and
+    `FailPartitionRequest` also carry optional `failure_origin` (`"source"`, `"sink"`, `"policy"`,
+    `"worker"`, or `"control_plane"`) to classify where a partition failure originated.
 - **Worker-driven asynchronous snapshot discovery queue:** `unbak-server` stays completely
   decoupled from source I/O crates (`source-mssql-bak`, `source-postgres`). Operators enqueue scans
   via `POST /api/connections/{id}/discover` (`connections:manage`, HTTP `202`), monitor progress
@@ -598,3 +618,6 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   - On startup, `log_in_memory_storage_warnings` (`crates/unbak-server/src/main.rs`) emits a `WARN` log noting that `unbak-server` runs with ephemeral `InMemoryStore` (state resets on restart) and emits a second `WARN` log listing `ignored_env_vars` whenever `DATABASE_URL` or `UNBAK_DB_MAX_CONNECTIONS` is set to a non-empty value.
 - **OpenAPI 3.1:** served at `GET /api/openapi.json` and exported to `docs/api/openapi.json` so
   `ui/` generates TypeScript types directly from the server contract.
+- **Cargo features (`crates/unbak-server/Cargo.toml`):** `default = []`; optional `test-support`
+  gates integration-test helpers on `AppState`, `InMemoryStore`, `EventHub`, `probes`, and
+  `notifications` so production binaries omit test-only configuration overrides and hooks.

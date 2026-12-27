@@ -12,7 +12,7 @@ export function sanitizeCsvCell(value: CsvCellValue): string {
   const neutralized =
     /^[=+\-@\t\r\n]/.test(raw) || /^[=+\-@]/.test(raw.trimStart()) ? `'${raw}` : raw;
   if (/[",\n\r]/.test(neutralized)) {
-    return `"${neutralized.replace(/"/g, '""')}"`;
+    return `"${neutralized.replaceAll('"', '""')}"`;
   }
   return neutralized;
 }

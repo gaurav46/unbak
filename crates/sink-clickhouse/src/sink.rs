@@ -105,15 +105,10 @@ pub struct ClickHouseConfig {
     /// Optional least-privilege credentials used exclusively for [`Sink::execute_post_commit_sql`].
     ///
     /// When `None` and `insert_credentials` or `commit_credentials` is configured, post-commit SQL
-    /// execution is rejected unless `allow_commit_credentials_for_post_commit_sql` is explicitly
-    /// set to `true`.
+    /// execution is rejected.
     pub post_commit_credentials: Option<ClickHouseCredentials>,
     /// Whether ClickHouse post-commit SQL execution is enabled for this sink (default `false`).
     pub post_commit_sql_enabled: bool,
-    /// Explicit opt-in allowing [`Sink::execute_post_commit_sql`] to fall back to
-    /// `commit_credentials` (or `insert_credentials`) when `post_commit_credentials` is `None`
-    /// (default `false`).
-    pub allow_commit_credentials_for_post_commit_sql: bool,
     /// Maximum encoded Native block size in bytes (enforced alongside `ctx.budget()`).
     pub batch_budget_bytes: usize,
     /// Target byte size for coalescing multiple encoded Native blocks into a single HTTP `INSERT`
@@ -155,7 +150,6 @@ impl ClickHouseConfig {
             commit_credentials: None,
             post_commit_credentials: None,
             post_commit_sql_enabled: false,
-            allow_commit_credentials_for_post_commit_sql: false,
             batch_budget_bytes: DEFAULT_BATCH_BUDGET_BYTES,
             target_insert_bytes: DEFAULT_TARGET_INSERT_BYTES,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
@@ -191,14 +185,6 @@ impl ClickHouseConfig {
     #[must_use]
     pub const fn with_post_commit_sql_enabled(mut self, enabled: bool) -> Self {
         self.post_commit_sql_enabled = enabled;
-        self
-    }
-
-    /// Explicitly allow [`Sink::execute_post_commit_sql`] to reuse `commit_credentials` when
-    /// `post_commit_credentials` is not configured (default `false`).
-    #[must_use]
-    pub const fn with_allow_commit_credentials_for_post_commit_sql(mut self, allow: bool) -> Self {
-        self.allow_commit_credentials_for_post_commit_sql = allow;
         self
     }
 
@@ -1123,18 +1109,12 @@ impl ClickHouseSink {
             CredentialRole::PostCommit => {
                 if let Some(creds) = self.config.post_commit_credentials.as_ref() {
                     Ok(Some(creds))
-                } else if self.config.allow_commit_credentials_for_post_commit_sql {
-                    Ok(self
-                        .config
-                        .commit_credentials
-                        .as_ref()
-                        .or(self.config.insert_credentials.as_ref()))
                 } else if self.config.commit_credentials.is_some()
                     || self.config.insert_credentials.is_some()
                 {
                     Err(Error::data(
                         context,
-                        "ClickHouse post-commit SQL requires dedicated least-privilege post_commit_credentials (or explicit allow_commit_credentials_for_post_commit_sql opt-in)",
+                        "ClickHouse post-commit SQL requires dedicated least-privilege post_commit_credentials",
                     ))
                 } else {
                     Ok(None)
@@ -2729,7 +2709,7 @@ mod tests {
                                 let Ok(n) = s.read(&mut tmp).await else { return };
                                 if n == 0 { return; }
                                 buf.extend_from_slice(&tmp[..n]);
-                                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                if let Some(pos) = buf.array_windows().position(|w| w == b"\r\n\r\n") {
                                     break pos;
                                 }
                             };
@@ -3288,7 +3268,7 @@ SYSTEM REFRESH VIEW mv_two;
                                 let Ok(n) = s.read(&mut tmp).await else { return };
                                 if n == 0 { return; }
                                 buf.extend_from_slice(&tmp[..n]);
-                                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                if let Some(pos) = buf.array_windows().position(|w| w == b"\r\n\r\n") {
                                     break pos;
                                 }
                             };

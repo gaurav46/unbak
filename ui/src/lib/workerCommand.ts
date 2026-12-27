@@ -152,7 +152,7 @@ export function validateWorkerPath(raw: string, label: string): WorkerPathValida
 }
 
 export function escapePosixSingleQuoted(value: string): string {
-  return `'${value.replace(/'/g, "'\\''")}'`;
+  return `'${value.replaceAll("'", "'\\''")}'`;
 }
 
 export function buildWorkerRemediationCommand(options?: WorkerRemediationCommandOptions): string {

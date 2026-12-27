@@ -48,6 +48,21 @@ streams without restoring the backup to a running SQL Server instance:
   pre-reserved `ByteBudget` permits), bounded `tokio::sync::mpsc` streaming with per-batch
   `ByteBudget` backpressure, and `CancellationToken` cooperation.
 
+## Cargo Features
+
+- `default = []`: enables the SQL Server `.bak` `Source` connector, container/MTF/page/columnstore
+  decoders, catalog discovery, selective reader, and streaming fuzzy-LSN accumulator with no
+  test-only exports.
+- `test-support = []`: exports test-only helpers (`FuzzyLsnTracker`, `measure_fuzzy_backup`,
+  `LobPageStore`, `ReassembledLob`, and `PageSet`) for downstream integration tests and benches.
+
+Downstream crates can enable `test-support` in `[dev-dependencies]`:
+
+```toml
+[dev-dependencies]
+source-mssql-bak = { path = "../source-mssql-bak", features = ["test-support"] }
+```
+
 ## Safety and Security Invariants
 
 1. `#![forbid(unsafe_code)]` with `clippy::pedantic` enabled across the entire crate.

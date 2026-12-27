@@ -32,7 +32,7 @@
 ```
 crates/
   unbak-core/          traits (Source, Sink, Transform, KeyProvider), byte budget, pipeline runtime, partitions, checkpoints
-  unbak-types/         logical type system + Arrow mapping; per-connector type mappers register here
+  unbak-types/         logical type system, Arrow mapping, TypeMapper trait, and MssqlTypeMapper
   unbak-policy/        policy model, compiler (policy → projection + row predicate + transform plan)
   unbak-deid/          tokenize (HMAC-SHA256, 8-round mixed-radix Feistel FPE), fakers, date shift, generalize
   unbak-keys/          envelope encryption (AES-256-GCM + ML-KEM-768/ML-DSA-65 PQC): file KEK provider, DEK wrap/unwrap, safe zeroizing SecretBytes (#![forbid(unsafe_code)])

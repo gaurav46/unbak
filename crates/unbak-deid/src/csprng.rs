@@ -192,7 +192,7 @@ mod tests {
         assert_eq!(stream.counter(), 2);
         assert_eq!(stream.seed_count(), 1);
         assert_eq!(stream.rng_pos, 8);
-        assert!(seen.windows(2).any(|w| w[0] != w[1]));
+        assert!(seen.array_windows().any(|[a, b]| a != b));
 
         // Advance to an unaligned position near the end of the buffer (3 bytes remaining)
         // and verify next_u64 spans across the refill boundary cleanly.

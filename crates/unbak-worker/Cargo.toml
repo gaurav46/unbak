@@ -81,6 +81,10 @@ name = "subset_hot_path"
 harness = false
 
 [[bench]]
+name = "watermark_hot_path"
+harness = false
+
+[[bench]]
 name = "wave_shared_pool"
 harness = false
 
