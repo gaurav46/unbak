@@ -1735,9 +1735,11 @@ describe('ClassificationQueueScreen', () => {
     await user.click(clinicalSwitch);
     await user.click(billingSwitch);
 
-    expect(clinicalSwitch).toBeDisabled();
+    expect(clinicalSwitch).not.toBeDisabled();
+    expect(clinicalSwitch).toHaveAttribute('aria-disabled', 'true');
     expect(clinicalSwitch).toHaveAttribute('aria-busy', 'true');
-    expect(billingSwitch).toBeDisabled();
+    expect(billingSwitch).not.toBeDisabled();
+    expect(billingSwitch).toHaveAttribute('aria-disabled', 'true');
     expect(billingSwitch).toHaveAttribute('aria-busy', 'true');
     expect(screen.getAllByText(/saving…/i)).toHaveLength(2);
 
@@ -1749,14 +1751,17 @@ describe('ClassificationQueueScreen', () => {
     expect(alert).toHaveTextContent(
       /failed to update clinical-custom-ids: rule store unavailable/i,
     );
-    expect(clinicalSwitch).toBeEnabled();
-    expect(billingSwitch).toBeDisabled();
+    expect(clinicalSwitch).not.toHaveAttribute('aria-disabled');
+    expect(clinicalSwitch).not.toHaveAttribute('aria-busy');
+    expect(billingSwitch).toHaveAttribute('aria-disabled', 'true');
+    expect(billingSwitch).toHaveAttribute('aria-busy', 'true');
     expect(screen.getAllByText(/saving…/i)).toHaveLength(1);
 
     // Resolve regional-billing-codes -> succeeds without hiding clinical-custom-ids error.
     gates.get('00000000-0000-4000-8020-000000000011')?.();
     await waitFor(() => {
-      expect(billingSwitch).toBeEnabled();
+      expect(billingSwitch).not.toHaveAttribute('aria-disabled');
+      expect(billingSwitch).not.toHaveAttribute('aria-busy');
       expect(billingSwitch).toHaveAttribute('aria-checked', 'true');
     });
     expect(screen.getByRole('alert')).toHaveTextContent(
@@ -3714,5 +3719,271 @@ describe('ClassificationQueueScreen', () => {
     ).toBeInTheDocument();
     expect(screenRenderSpy).toHaveBeenCalledTimes(0);
     expect(snapshotPickerSpy).toHaveBeenCalledTimes(0);
+  });
+
+  it('soft-disables Load more suggestions, announces intermediate and final pages, and hands off focus on final page', async () => {
+    const user = userEvent.setup();
+    const allItems = makeSyntheticSuggestions(6);
+    const pageSize = 2;
+    const pageGates = new Map<number, () => void>();
+
+    server.use(
+      http.get(`${API_BASE}/snapshots/:id/classifications`, async ({ request }) => {
+        const url = new URL(request.url);
+        const offset = Number(url.searchParams.get('offset') ?? '0');
+        if (offset > 0) {
+          await new Promise<void>((resolve) => {
+            pageGates.set(offset, resolve);
+          });
+        }
+        const pageItems = allItems.slice(offset, offset + pageSize);
+        return HttpResponse.json(
+          makeClassificationPage(pageItems, {
+            limit: pageSize,
+            offset,
+            total: allItems.length,
+            snapshot_total: allItems.length,
+            tables: [...new Set(allItems.map((i) => i.table_ref))].sort(),
+            has_more: offset + pageItems.length < allItems.length,
+          }),
+        );
+      }),
+    );
+
+    renderAppAs('alex.steward', 'classifications');
+    await screen.findByRole('article', {
+      name: /classification suggestion for dbo\.Table_00\.col_0000/i,
+    });
+
+    const loadMoreBtn = screen.getByRole('button', {
+      name: /load more suggestions \(4 remaining\)/i,
+    });
+    loadMoreBtn.focus();
+    expect(loadMoreBtn).toHaveFocus();
+
+    // Activate intermediate page via keyboard Enter.
+    await user.keyboard('{Enter}');
+    await waitFor(() => expect(pageGates.has(2)).toBe(true));
+
+    expect(loadMoreBtn).not.toBeDisabled();
+    expect(loadMoreBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(loadMoreBtn).toHaveAttribute('aria-busy', 'true');
+    expect(loadMoreBtn).toHaveFocus();
+
+    // Resolve intermediate page: focus stays on button and live region announces count.
+    pageGates.get(2)?.();
+    await waitFor(() => {
+      expect(screen.getByTestId('live-announcer')).toHaveTextContent(
+        'Loaded 2 more suggestions. Showing 4 of 6 matching suggestions.',
+      );
+    });
+    expect(loadMoreBtn).not.toHaveAttribute('aria-disabled');
+    expect(loadMoreBtn).not.toHaveAttribute('aria-busy');
+    expect(loadMoreBtn).toHaveFocus();
+
+    // Activate final page via keyboard Space.
+    await user.keyboard(' ');
+    await waitFor(() => expect(pageGates.has(4)).toBe(true));
+
+    expect(loadMoreBtn).not.toBeDisabled();
+    expect(loadMoreBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(loadMoreBtn).toHaveAttribute('aria-busy', 'true');
+    expect(loadMoreBtn).toHaveFocus();
+
+    // Resolve final page: button unmounts, live region announces count, focus moves to first newly appended heading.
+    pageGates.get(4)?.();
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('button', { name: /load more suggestions|loading more suggestions/i }),
+      ).not.toBeInTheDocument();
+    });
+    expect(screen.getByTestId('live-announcer')).toHaveTextContent(
+      'Loaded 2 more suggestions. Showing 6 of 6 matching suggestions.',
+    );
+    const firstNewHeading = screen.getByRole('heading', {
+      name: /dbo\.Table_04\.col_0004/i,
+    });
+    await waitFor(() => {
+      expect(firstNewHeading).toHaveFocus();
+    });
+  });
+
+  it('announces scroll-triggered pagination without moving keyboard focus', async () => {
+    const allItems = makeSyntheticSuggestions(6);
+    const pageSize = 4;
+
+    server.use(
+      http.get(`${API_BASE}/snapshots/:id/classifications`, ({ request }) => {
+        const url = new URL(request.url);
+        const offset = Number(url.searchParams.get('offset') ?? '0');
+        const pageItems = allItems.slice(offset, offset + pageSize);
+        return HttpResponse.json(
+          makeClassificationPage(pageItems, {
+            limit: pageSize,
+            offset,
+            total: allItems.length,
+            snapshot_total: allItems.length,
+            tables: [...new Set(allItems.map((i) => i.table_ref))].sort(),
+            has_more: offset + pageItems.length < allItems.length,
+          }),
+        );
+      }),
+    );
+
+    renderAppAs('alex.steward', 'classifications');
+    await screen.findByRole('article', {
+      name: /classification suggestion for dbo\.Table_00\.col_0000/i,
+    });
+
+    const filterGroup = screen.getByRole('group', { name: /filter by status/i });
+    const allFilterButton = within(filterGroup).getByRole('button', { name: /^all$/i });
+    allFilterButton.focus();
+    expect(allFilterButton).toHaveFocus();
+
+    const scrollContainer = screen.getByTestId('classification-suggestion-list');
+    Object.defineProperty(scrollContainer, 'scrollHeight', { value: 1200, configurable: true });
+    Object.defineProperty(scrollContainer, 'clientHeight', { value: 600, configurable: true });
+    Object.defineProperty(scrollContainer, 'scrollTop', {
+      value: 500,
+      writable: true,
+      configurable: true,
+    });
+
+    fireEvent.scroll(scrollContainer);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('live-announcer')).toHaveTextContent(
+        'Loaded 2 more suggestions. Showing 6 of 6 matching suggestions.',
+      );
+    });
+    expect(allFilterButton).toHaveFocus();
+  });
+
+  it('restores focus to QueryErrorBanner Retry instead of document.body when next-page fetch fails', async () => {
+    const user = userEvent.setup();
+    const allItems = makeSyntheticSuggestions(6);
+    const pageSize = 4;
+
+    server.use(
+      http.get(`${API_BASE}/snapshots/:id/classifications`, ({ request }) => {
+        const url = new URL(request.url);
+        const offset = Number(url.searchParams.get('offset') ?? '0');
+        if (offset > 0) {
+          return HttpResponse.json(
+            { error: { code: 'internal', message: 'page 2 query failed' } },
+            { status: 500 },
+          );
+        }
+        const pageItems = allItems.slice(offset, offset + pageSize);
+        return HttpResponse.json(
+          makeClassificationPage(pageItems, {
+            limit: pageSize,
+            offset,
+            total: allItems.length,
+            snapshot_total: allItems.length,
+            tables: [...new Set(allItems.map((i) => i.table_ref))].sort(),
+            has_more: true,
+          }),
+        );
+      }),
+    );
+
+    renderAppAs('alex.steward', 'classifications');
+    await screen.findByRole('article', {
+      name: /classification suggestion for dbo\.Table_00\.col_0000/i,
+    });
+
+    const loadMoreBtn = screen.getByRole('button', {
+      name: /load more suggestions \(2 remaining\)/i,
+    });
+    loadMoreBtn.focus();
+    await user.keyboard('{Enter}');
+
+    const errorBanner = await screen.findByRole('alert');
+    expect(errorBanner).toHaveTextContent(/page 2 query failed/i);
+    const retryBtn = within(errorBanner).getByRole('button', { name: /^retry$/i });
+    await waitFor(() => {
+      expect(retryBtn).toHaveFocus();
+    });
+    expect(document.activeElement).not.toBe(document.body);
+  });
+
+  it('keeps keyboard focus on custom rule pack Switch during and after Space and Enter toggles', async () => {
+    const user = userEvent.setup();
+    let enabled = false;
+    const patchGates: (() => void)[] = [];
+
+    server.use(
+      http.get(`${API_BASE}/classification-rules`, () =>
+        HttpResponse.json([
+          {
+            id: '00000000-0000-4000-8020-000000000011',
+            name: 'regional-billing-codes',
+            description: 'Regional payer account identifiers',
+            built_in: false,
+            enabled,
+            version: 2,
+            rules: [],
+          },
+        ]),
+      ),
+      http.patch(`${API_BASE}/classification-rules/:id`, async ({ request }) => {
+        const body = (await request.json()) as { enabled?: boolean };
+        await new Promise<void>((resolve) => {
+          patchGates.push(resolve);
+        });
+        enabled = Boolean(body.enabled);
+        return HttpResponse.json({
+          id: '00000000-0000-4000-8020-000000000011',
+          name: 'regional-billing-codes',
+          description: 'Regional payer account identifiers',
+          built_in: false,
+          enabled,
+          version: 2,
+          rules: [],
+        });
+      }),
+    );
+
+    renderAppAs('alex.steward', 'classifications');
+    await user.click(await screen.findByRole('tab', { name: /custom rules/i }));
+
+    const billingSwitch = await screen.findByRole('switch', {
+      name: /enable regional-billing-codes/i,
+    });
+    billingSwitch.focus();
+    expect(billingSwitch).toHaveFocus();
+
+    // Toggle on via Space.
+    await user.keyboard(' ');
+    await waitFor(() => expect(patchGates).toHaveLength(1));
+    expect(billingSwitch).not.toBeDisabled();
+    expect(billingSwitch).toHaveAttribute('aria-disabled', 'true');
+    expect(billingSwitch).toHaveAttribute('aria-busy', 'true');
+    expect(billingSwitch).toHaveFocus();
+
+    patchGates.shift()?.();
+    await waitFor(() => {
+      expect(billingSwitch).not.toHaveAttribute('aria-disabled');
+      expect(billingSwitch).not.toHaveAttribute('aria-busy');
+      expect(billingSwitch).toHaveAttribute('aria-checked', 'true');
+    });
+    expect(billingSwitch).toHaveFocus();
+
+    // Toggle off via Enter.
+    await user.keyboard('{Enter}');
+    await waitFor(() => expect(patchGates).toHaveLength(1));
+    expect(billingSwitch).not.toBeDisabled();
+    expect(billingSwitch).toHaveAttribute('aria-disabled', 'true');
+    expect(billingSwitch).toHaveAttribute('aria-busy', 'true');
+    expect(billingSwitch).toHaveFocus();
+
+    patchGates.shift()?.();
+    await waitFor(() => {
+      expect(billingSwitch).not.toHaveAttribute('aria-disabled');
+      expect(billingSwitch).not.toHaveAttribute('aria-busy');
+      expect(billingSwitch).toHaveAttribute('aria-checked', 'false');
+    });
+    expect(billingSwitch).toHaveFocus();
   });
 });
