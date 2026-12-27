@@ -25,8 +25,8 @@ use unbak_server::models::{
 };
 use unbak_types::{LogicalType, TypeError};
 use unbak_worker::{
-    DiscoveryLeaseClient, PartitionLeaseClient, Result as WorkerResult, WorkerConfig, WorkerError,
-    WorkerRunner,
+    DiscoveryLeaseClient, FailureOrigin, PartitionLeaseClient, Result as WorkerResult,
+    WorkerConfig, WorkerError, WorkerRunner,
 };
 use uuid::Uuid;
 
@@ -317,7 +317,13 @@ async fn execute_partition_covers_read_error_transform_error_cancellation_budget
         .execute_partition(&ctx, &err_src, &[], &sink, &stage, &part)
         .await
         .expect_err("source error must fail");
-    assert!(matches!(err, WorkerError::Core(Error::Transient { .. })));
+    assert!(matches!(
+        err,
+        WorkerError::Stage {
+            origin: unbak_worker::FailureOrigin::Source,
+            source: Error::Transient { .. },
+        }
+    ));
 
     // 2. Mid-stream cancellation halts execution cleanly.
     let cancel = CancellationToken::new();
@@ -363,7 +369,13 @@ async fn execute_partition_covers_read_error_transform_error_cancellation_budget
         .execute_partition(&ctx, &ok_src, &transforms, &sink, &stage, &part)
         .await
         .expect_err("transform error must fail");
-    assert!(matches!(err, WorkerError::Core(Error::InvalidInput { .. })));
+    assert!(matches!(
+        err,
+        WorkerError::Stage {
+            origin: unbak_worker::FailureOrigin::Policy,
+            source: Error::InvalidInput { .. },
+        }
+    ));
 
     // 5. Budget exceeded during batch reservation fails cleanly.
     let ctx = Ctx::new(
@@ -451,7 +463,13 @@ async fn coordinated_pool_handles_zero_workers_cancellation_errors_and_panics() 
     )
     .await
     .expect_err("worker error must fail pool");
-    assert!(matches!(err, WorkerError::Core(Error::InvalidInput { .. })));
+    assert!(matches!(
+        err,
+        WorkerError::Stage {
+            origin: unbak_worker::FailureOrigin::Source,
+            source: Error::InvalidInput { .. },
+        }
+    ));
     assert!(ctx_err.is_cancelled());
     assert!(sink_err.aborted.load(Ordering::SeqCst));
 
@@ -539,6 +557,8 @@ fn mk_run_partition(pid: &str) -> RunPartition {
         write_manifest: None,
         error_kind: None,
         error_detail: None,
+        failure_origin: None,
+        error_category: None,
         started_at: None,
         finished_at: None,
         wave_index: None,
@@ -1272,4 +1292,128 @@ async fn worker_emits_redacted_lifecycle_logs_before_complete_and_fail_and_fails
         0,
         "expected cancellation flush to exercise and absorb the failing push_partition_logs call"
     );
+}
+
+#[tokio::test]
+async fn execute_partition_attributes_source_policy_and_sink_failure_origins() {
+    struct FailingKeyTransform;
+
+    impl Transform for FailingKeyTransform {
+        fn name(&self) -> &'static str {
+            "failing-key-transform"
+        }
+
+        fn output_schema(&self, input: &SchemaRef) -> unbak_core::Result<SchemaRef> {
+            Ok(Arc::clone(input))
+        }
+
+        fn apply(&self, _batch: RecordBatch) -> unbak_core::Result<RecordBatch> {
+            Err(Error::KeyNotFound {
+                key_id: "kms/deid-key-v1".to_owned(),
+            })
+        }
+    }
+
+    struct FailingSink {
+        mapper: StubMapper,
+        err_msg: &'static str,
+    }
+
+    #[async_trait]
+    impl Sink for FailingSink {
+        fn kind(&self) -> &'static str {
+            "failing-sink"
+        }
+
+        async fn prepare(
+            &self,
+            _ctx: &Ctx,
+            _schema: &TargetSchema,
+            _mode: WriteMode,
+        ) -> unbak_core::Result<StageHandle> {
+            Ok(test_stage())
+        }
+
+        async fn write(
+            &self,
+            _ctx: &Ctx,
+            _stage: &StageHandle,
+            _part: &Partition,
+            mut batches: SendableBatchStream,
+        ) -> unbak_core::Result<PartitionWrite> {
+            let _ = batches.next().await;
+            Err(Error::transient("sink_write", self.err_msg))
+        }
+
+        async fn commit(
+            &self,
+            _ctx: &Ctx,
+            _stage: StageHandle,
+            _writes: Vec<PartitionWrite>,
+        ) -> unbak_core::Result<CommitInfo> {
+            Ok(CommitInfo {
+                commit_id: "unused".to_owned(),
+                partitions_committed: 0,
+                total_rows: 0,
+                total_bytes: 0,
+            })
+        }
+
+        async fn abort(&self, _ctx: &Ctx, _stage: StageHandle) -> unbak_core::Result<()> {
+            Ok(())
+        }
+
+        fn type_mapper(&self) -> &dyn TypeMapper {
+            &self.mapper
+        }
+    }
+
+    let runner = WorkerRunner::new(WorkerConfig::new("w-origin-test")).expect("runner");
+    let budget = Arc::new(ByteBudget::new(16 * 1024 * 1024).expect("budget"));
+    let ctx = Ctx::new(
+        RunId::new("run-origin-test"),
+        budget,
+        CancellationToken::new(),
+    );
+    let part = test_partition(0);
+    let stage = test_stage();
+    let noop_sink = ConfigurableSink::new(false);
+
+    // 1. Source read failure -> FailureOrigin::Source + auth category.
+    let src_fail = ConfigurableSource::new(SourceBehavior::Batches(vec![Err(Error::data(
+        "read",
+        "credential rejected (HTTP 401)",
+    ))]));
+    let err = runner
+        .execute_partition(&ctx, &src_fail, &[], &noop_sink, &stage, &part)
+        .await
+        .expect_err("source failure");
+    assert_eq!(err.failure_origin(), FailureOrigin::Source);
+    assert_eq!(err.error_category(), "auth");
+    assert_eq!(err.kind_label(), "auth");
+
+    // 2. Transform policy key failure -> FailureOrigin::Policy + config category.
+    let src_ok = ConfigurableSource::new(SourceBehavior::Batches(vec![Ok(test_batch(vec![1, 2]))]));
+    let transforms: Vec<Arc<dyn Transform>> = vec![Arc::new(FailingKeyTransform)];
+    let err = runner
+        .execute_partition(&ctx, &src_ok, &transforms, &noop_sink, &stage, &part)
+        .await
+        .expect_err("policy key failure");
+    assert_eq!(err.failure_origin(), FailureOrigin::Policy);
+    assert_eq!(err.error_category(), "config");
+
+    // 3. Sink write rate-limit failure -> FailureOrigin::Sink + rate_limit category.
+    let src_ok2 =
+        ConfigurableSource::new(SourceBehavior::Batches(vec![Ok(test_batch(vec![1, 2]))]));
+    let sink_rl = FailingSink {
+        mapper: StubMapper,
+        err_msg: "HTTP 429 too many requests",
+    };
+    let err = runner
+        .execute_partition(&ctx, &src_ok2, &[], &sink_rl, &stage, &part)
+        .await
+        .expect_err("sink rate-limit failure");
+    assert_eq!(err.failure_origin(), FailureOrigin::Sink);
+    assert_eq!(err.error_category(), "rate_limit");
+    assert!(err.is_retryable());
 }

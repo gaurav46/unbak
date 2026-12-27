@@ -1501,7 +1501,10 @@ export function validateTransformParams(
   const hasSemiStructured = params.path_rules !== undefined || params.on_parse_error !== undefined;
   const hasCharScrambleOnly = params.preserve_case !== undefined;
   const hasConsistent = params.consistent !== undefined;
-  const hasCategorical = params.max_categories !== undefined;
+  const hasCategorical =
+    params.max_categories !== undefined ||
+    params.partition_by !== undefined ||
+    params.max_partitions !== undefined;
   const hasCustomCategorical = params.values !== undefined;
   const hasRegexMask =
     params.regex_rules !== undefined ||
@@ -1580,7 +1583,29 @@ export function validateTransformParams(
     }
   }
   if (hasCategorical && action !== 'categorical') {
-    return `${context}: categorical parameter (\`max_categories\`) is only valid for action \`categorical\`, not \`${action}\``;
+    return `${context}: categorical parameters (\`max_categories\`, \`partition_by\`, \`max_partitions\`) are only valid for action \`categorical\`, not \`${action}\``;
+  }
+  if (
+    params.max_partitions !== undefined &&
+    params.max_partitions !== null &&
+    (!Number.isInteger(params.max_partitions) ||
+      params.max_partitions < 1 ||
+      params.max_partitions > 10000)
+  ) {
+    return `${context}: \`max_partitions\` must be an integer between 1 and 10000`;
+  }
+  if (Array.isArray(params.partition_by)) {
+    const seen = new Set<string>();
+    for (const col of params.partition_by) {
+      const trimmed = col.trim();
+      if (!trimmed) {
+        return `${context}: \`partition_by\` cannot contain empty column names`;
+      }
+      if (seen.has(trimmed)) {
+        return `${context}: \`partition_by\` contains duplicate column \`${trimmed}\``;
+      }
+      seen.add(trimmed);
+    }
   }
   if (hasCustomCategorical && action !== 'custom_categorical') {
     return `${context}: custom_categorical parameter (\`values\`) is only valid for action \`custom_categorical\`, not \`${action}\``;
@@ -2382,6 +2407,9 @@ export function createInitialMockState(): MockState {
       retry_initial_delay_secs: 10,
       retry_max_delay_secs: 300,
       retry_backoff_multiplier: 2,
+      max_concurrent_partitions: 4,
+      run_timeout_secs: 3600,
+      partition_timeout_secs: 600,
       destination_namespace_mode: 'destination_defined',
       destination_namespace_format: null,
       destination_table_prefix: null,
@@ -2442,6 +2470,9 @@ export function createInitialMockState(): MockState {
       retry_initial_delay_secs: 10,
       retry_max_delay_secs: 300,
       retry_backoff_multiplier: 2,
+      max_concurrent_partitions: null,
+      run_timeout_secs: null,
+      partition_timeout_secs: null,
       destination_namespace_mode: 'source_defined',
       destination_namespace_format: null,
       destination_table_prefix: null,

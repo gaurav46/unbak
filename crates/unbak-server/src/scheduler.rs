@@ -16,7 +16,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::Result;
 use crate::events::{EventHub, EventSeverity, RealtimeEventDraft, RealtimeEventKind};
-use crate::models::{ScheduledTickOutcome, WorkerFleetTransition};
+use crate::models::{
+    PipelineFailureAlert, ScheduledTickOutcome, TimeoutWatchdogOutcome, WorkerFleetTransition,
+};
 use crate::store::MetadataStore;
 
 /// Default tick interval for the in-process pipeline cron scheduler (`15 s`).
@@ -139,9 +141,202 @@ pub async fn run_scheduler_tick(
         });
     }
 
+    let timeout_outcomes = store.reap_timed_out_executions(now).await?;
+    publish_timeout_watchdog_outcomes(events, &timeout_outcomes);
+
     let outcomes = store.evaluate_scheduled_pipelines(now).await?;
     publish_scheduled_tick_outcomes(events, &outcomes);
     Ok(outcomes)
+}
+
+fn publish_pipeline_failure_alert(
+    events: &EventHub,
+    run_id: uuid::Uuid,
+    alert: &PipelineFailureAlert,
+) {
+    match alert {
+        PipelineFailureAlert::Warning { pipeline } => {
+            events.publish(RealtimeEventDraft {
+                kind: RealtimeEventKind::PipelineFailureWarning,
+                actor_id: None,
+                actor_username: "system:scheduler".to_owned(),
+                actor_role: "system:scheduler".to_owned(),
+                resource_kind: "pipeline".to_owned(),
+                resource_id: pipeline.id.to_string(),
+                parent_id: Some(run_id.to_string()),
+                route_context: None,
+                summary: format!(
+                    "Pipeline \"{}\" reached {} consecutive failures (warning threshold: {})",
+                    pipeline.name,
+                    pipeline.consecutive_failures,
+                    pipeline.failure_warning_count.unwrap_or(0),
+                ),
+                affected_user_ids: None,
+                severity: EventSeverity::Warning,
+            });
+        }
+        PipelineFailureAlert::AutoDisabled { pipeline } => {
+            events.publish(RealtimeEventDraft {
+                kind: RealtimeEventKind::PipelineAutoDisabled,
+                actor_id: None,
+                actor_username: "system:scheduler".to_owned(),
+                actor_role: "system:scheduler".to_owned(),
+                resource_kind: "pipeline".to_owned(),
+                resource_id: pipeline.id.to_string(),
+                parent_id: Some(run_id.to_string()),
+                route_context: None,
+                summary: format!(
+                    "Pipeline \"{}\" schedule auto-paused after {} consecutive failures",
+                    pipeline.name, pipeline.consecutive_failures,
+                ),
+                affected_user_ids: None,
+                severity: EventSeverity::Warning,
+            });
+        }
+    }
+}
+
+/// Publish real-time control-plane events for runs and partitions terminated by the timeout watchdog.
+pub fn publish_timeout_watchdog_outcomes(events: &EventHub, outcomes: &[TimeoutWatchdogOutcome]) {
+    for outcome in outcomes {
+        match outcome {
+            TimeoutWatchdogOutcome::RunTimedOut {
+                run,
+                pipeline,
+                pipeline_alert,
+                timeout_secs,
+                reason,
+            } => {
+                let run_short = run.id.to_string();
+                let short_prefix = run_short.get(..8).unwrap_or(run_short.as_str());
+                let pipeline_label = pipeline
+                    .as_ref()
+                    .map(|p| p.name.as_str())
+                    .or(run.pipeline_name.as_deref())
+                    .unwrap_or("pipeline");
+                events.publish(RealtimeEventDraft {
+                    kind: RealtimeEventKind::RunFailed,
+                    actor_id: None,
+                    actor_username: "system:scheduler".to_owned(),
+                    actor_role: "system:scheduler".to_owned(),
+                    resource_kind: "run".to_owned(),
+                    resource_id: run.id.to_string(),
+                    parent_id: run.pipeline_id.map(|id| id.to_string()),
+                    route_context: None,
+                    summary: format!(
+                        "Run {short_prefix} for \"{pipeline_label}\" failed: {reason}"
+                    ),
+                    affected_user_ids: None,
+                    severity: EventSeverity::Warning,
+                });
+                if let Some(pipe) = pipeline {
+                    events.publish(RealtimeEventDraft {
+                        kind: RealtimeEventKind::PipelineUpdated,
+                        actor_id: None,
+                        actor_username: "system:scheduler".to_owned(),
+                        actor_role: "system:scheduler".to_owned(),
+                        resource_kind: "pipeline".to_owned(),
+                        resource_id: pipe.id.to_string(),
+                        parent_id: Some(run.id.to_string()),
+                        route_context: None,
+                        summary: format!(
+                            "Pipeline \"{}\" run {} exceeded {}s timeout",
+                            pipe.name, short_prefix, timeout_secs
+                        ),
+                        affected_user_ids: None,
+                        severity: EventSeverity::Warning,
+                    });
+                }
+                if let Some(alert) = pipeline_alert {
+                    publish_pipeline_failure_alert(events, run.id, alert);
+                }
+            }
+            TimeoutWatchdogOutcome::PartitionTimedOut {
+                partition,
+                run,
+                pipeline,
+                pipeline_alert,
+                timeout_secs,
+                will_retry,
+                reason,
+            } => {
+                let run_short = run.id.to_string();
+                let short_prefix = run_short.get(..8).unwrap_or(run_short.as_str());
+                let pipeline_label = pipeline
+                    .as_ref()
+                    .map(|p| p.name.as_str())
+                    .or(run.pipeline_name.as_deref())
+                    .unwrap_or("pipeline");
+                if *will_retry {
+                    events.publish(RealtimeEventDraft {
+                        kind: RealtimeEventKind::RunUpdated,
+                        actor_id: None,
+                        actor_username: "system:scheduler".to_owned(),
+                        actor_role: "system:scheduler".to_owned(),
+                        resource_kind: "run".to_owned(),
+                        resource_id: run.id.to_string(),
+                        parent_id: Some(partition.id.to_string()),
+                        route_context: None,
+                        summary: format!(
+                            "Partition {} on run {} (\"{}\") timed out after {}s; retry scheduled (attempt {}/{})",
+                            partition.partition_id,
+                            short_prefix,
+                            pipeline_label,
+                            timeout_secs,
+                            partition.attempts,
+                            partition.max_attempts,
+                        ),
+                        affected_user_ids: None,
+                        severity: EventSeverity::Warning,
+                    });
+                } else {
+                    events.publish(RealtimeEventDraft {
+                        kind: RealtimeEventKind::RunFailed,
+                        actor_id: None,
+                        actor_username: "system:scheduler".to_owned(),
+                        actor_role: "system:scheduler".to_owned(),
+                        resource_kind: "run".to_owned(),
+                        resource_id: run.id.to_string(),
+                        parent_id: run.pipeline_id.map(|id| id.to_string()),
+                        route_context: None,
+                        summary: format!(
+                            "Run {short_prefix} for \"{pipeline_label}\" failed: {reason}"
+                        ),
+                        affected_user_ids: None,
+                        severity: EventSeverity::Warning,
+                    });
+                }
+                if let Some(pipe) = pipeline {
+                    events.publish(RealtimeEventDraft {
+                        kind: RealtimeEventKind::PipelineUpdated,
+                        actor_id: None,
+                        actor_username: "system:scheduler".to_owned(),
+                        actor_role: "system:scheduler".to_owned(),
+                        resource_kind: "pipeline".to_owned(),
+                        resource_id: pipe.id.to_string(),
+                        parent_id: Some(run.id.to_string()),
+                        route_context: None,
+                        summary: if *will_retry {
+                            format!(
+                                "Pipeline \"{}\" partition {} timed out after {}s (retrying)",
+                                pipe.name, partition.partition_id, timeout_secs
+                            )
+                        } else {
+                            format!(
+                                "Pipeline \"{}\" failed after partition {} exceeded {}s timeout",
+                                pipe.name, partition.partition_id, timeout_secs
+                            )
+                        },
+                        affected_user_ids: None,
+                        severity: EventSeverity::Warning,
+                    });
+                }
+                if let Some(alert) = pipeline_alert {
+                    publish_pipeline_failure_alert(events, run.id, alert);
+                }
+            }
+        }
+    }
 }
 
 /// Publish real-time control-plane events for a batch of scheduled pipeline outcomes.

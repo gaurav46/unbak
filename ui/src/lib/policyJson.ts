@@ -107,6 +107,8 @@ const ALLOWED_TRANSFORM_PARAM_KEYS: ReadonlySet<string> = new Set([
   'preserve_nulls',
   'values',
   'max_categories',
+  'partition_by',
+  'max_partitions',
 ]);
 const ALLOWED_ROW_OVERRIDE_KEYS: ReadonlySet<string> = new Set([
   'action',
@@ -131,7 +133,15 @@ function validateGeneralizeMode(
   raw: unknown,
   context: string,
 ): { ok: true; value: GeneralizeMode } | { ok: false; error: string } {
-  if (raw === 'zip3_safe_harbor' || raw === 'year_only') {
+  if (
+    raw === 'zip3_safe_harbor' ||
+    raw === 'year_only' ||
+    raw === 'month_only' ||
+    raw === 'day_only' ||
+    raw === 'hour_only' ||
+    raw === 'minute_only' ||
+    raw === 'second_only'
+  ) {
     return { ok: true, value: raw };
   }
   if (isRecord(raw) && typeof raw.bucket === 'number' && Number.isInteger(raw.bucket)) {
@@ -142,7 +152,7 @@ function validateGeneralizeMode(
   }
   return {
     ok: false,
-    error: `Invalid transform_params.mode for ${context}: expected "zip3_safe_harbor", "year_only", or {"bucket": integer}.`,
+    error: `Invalid transform_params.mode for ${context}: expected "zip3_safe_harbor", "year_only", "month_only", "day_only", "hour_only", "minute_only", "second_only", or {"bucket": integer}.`,
   };
 }
 
@@ -398,6 +408,50 @@ function validateTransformParams(
       };
     }
     params.max_categories = raw.max_categories;
+  }
+  if (raw.partition_by !== undefined && raw.partition_by !== null) {
+    if (!Array.isArray(raw.partition_by)) {
+      return {
+        ok: false,
+        error: `Invalid transform_params.partition_by for ${context}: expected an array of non-empty column names.`,
+      };
+    }
+    const parsedPartitionBy: string[] = [];
+    const seen = new Set<string>();
+    for (const entry of raw.partition_by) {
+      if (typeof entry !== 'string' || entry.trim().length === 0) {
+        return {
+          ok: false,
+          error: `Invalid transform_params.partition_by for ${context}: expected non-empty column names.`,
+        };
+      }
+      const trimmed = entry.trim();
+      if (seen.has(trimmed)) {
+        return {
+          ok: false,
+          error: `Invalid transform_params.partition_by for ${context}: duplicate column "${trimmed}".`,
+        };
+      }
+      seen.add(trimmed);
+      parsedPartitionBy.push(trimmed);
+    }
+    if (parsedPartitionBy.length > 0) {
+      params.partition_by = parsedPartitionBy;
+    }
+  }
+  if (raw.max_partitions !== undefined && raw.max_partitions !== null) {
+    if (
+      typeof raw.max_partitions !== 'number' ||
+      !Number.isInteger(raw.max_partitions) ||
+      raw.max_partitions < 1 ||
+      raw.max_partitions > 10000
+    ) {
+      return {
+        ok: false,
+        error: `Invalid transform_params.max_partitions for ${context}: expected an integer between 1 and 10000.`,
+      };
+    }
+    params.max_partitions = raw.max_partitions;
   }
   if (raw.values !== undefined && raw.values !== null) {
     if (!Array.isArray(raw.values) || raw.values.length === 0 || raw.values.length > 1024) {
