@@ -11,6 +11,7 @@ import { BookOpen, Plus, Search, Trash } from 'lucide-react';
 import type { SecretRef } from '../api/types';
 import { isGuideSectionId, type GuideSectionId } from '../lib/connectorSetupGuides';
 import { formatRbacRequirement } from '../lib/rbacGuidance';
+import { useFilteredResultAnnouncement } from '../lib/useFilteredResultAnnouncement';
 import { AsyncSection } from './AsyncSection';
 import { TestResultBox } from './ConnectorFormFields';
 import { useSetupGuideVisibility } from './ConnectorSetupGuidePanel';
@@ -627,9 +628,24 @@ export function ConnectorResourceSection<
     normalizedQuery,
   ]);
 
+  const resourceSingularLabel = resourcePluralLabel.endsWith('s')
+    ? resourcePluralLabel.slice(0, -1)
+    : resourcePluralLabel;
+
+  const { notifyFilterChange } = useFilteredResultAnnouncement({
+    filteredCount: filteredItems.length,
+    totalCount: items.length,
+    singularLabel: resourceSingularLabel,
+    pluralLabel: resourcePluralLabel,
+    emptyMessage: `No ${resourcePluralLabel} match the current filter.`,
+    isLoading,
+    isError: Boolean(error),
+  });
+
   const handleClearFilters = () => {
     setSearchQuery('');
     setSelectedKind(null);
+    notifyFilterChange('immediate');
     searchInputRef.current?.focus();
   };
 
@@ -796,8 +812,14 @@ export function ConnectorResourceSection<
             ref={searchInputRef}
             type="search"
             value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            onClear={() => setSearchQuery('')}
+            onChange={(e) => {
+              setSearchQuery(e.target.value);
+              notifyFilterChange('debounced');
+            }}
+            onClear={() => {
+              setSearchQuery('');
+              notifyFilterChange('immediate');
+            }}
             placeholder={searchPlaceholder ?? `Search ${resourcePluralLabel}…`}
             aria-label={`Search ${resourcePluralLabel}`}
             clearLabel={`Clear ${resourcePluralLabel} search`}
@@ -814,7 +836,12 @@ export function ConnectorResourceSection<
               <button
                 type="button"
                 aria-pressed={effectiveSelectedKind === null}
-                onClick={() => setSelectedKind(null)}
+                onClick={() => {
+                  if (effectiveSelectedKind !== null) {
+                    setSelectedKind(null);
+                    notifyFilterChange('immediate');
+                  }
+                }}
                 className={`rounded px-2.5 py-1 text-xs font-medium transition-colors focus-ring-visible cursor-pointer ${
                   effectiveSelectedKind === null
                     ? 'bg-indigo-600 text-white'
@@ -830,7 +857,10 @@ export function ConnectorResourceSection<
                     key={kind}
                     type="button"
                     aria-pressed={isActive}
-                    onClick={() => setSelectedKind(isActive ? null : kind)}
+                    onClick={() => {
+                      setSelectedKind(isActive ? null : kind);
+                      notifyFilterChange('immediate');
+                    }}
                     className={`rounded px-2.5 py-1 text-xs font-mono transition-colors focus-ring-visible cursor-pointer ${
                       isActive
                         ? 'bg-indigo-600 text-white font-medium'

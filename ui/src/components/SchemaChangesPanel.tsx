@@ -47,6 +47,10 @@ import { useSession } from '../context/SessionContext';
 import { formatChangeKindLabel } from '../lib/presentation';
 import { formatRbacRequirement } from '../lib/rbacGuidance';
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
+import {
+  useFilteredResultAnnouncement,
+  type FilterAnnouncementMode,
+} from '../lib/useFilteredResultAnnouncement';
 import { observeElementRectWithFallback } from '../lib/virtualizer';
 import { ApplyDriftToDraftDrawer } from './ApplyDriftToDraftDrawer';
 import { AsyncSection } from './AsyncSection';
@@ -505,7 +509,27 @@ export function SchemaChangesPanel({
     });
   };
 
-  const applyFilterChange = (nextPatch: Partial<SchemaChangeFilters>) => {
+  const pendingPrunedAnnouncementRef = useRef<string | null>(null);
+  const { notifyFilterChange } = useFilteredResultAnnouncement({
+    filteredCount: filteredChanges.length,
+    totalCount: allChanges.length,
+    isLoading: changesQuery.isLoading,
+    isError: changesQuery.isError,
+    formatMessage: ({ filteredCount, totalCount = allChanges.length }) => {
+      const baseMessage =
+        filteredCount === 0
+          ? 'No schema changes match the current filters.'
+          : `Showing ${filteredCount} of ${totalCount} ${totalCount === 1 ? 'schema change' : 'schema changes'}.`;
+      const prunedNotice = pendingPrunedAnnouncementRef.current;
+      pendingPrunedAnnouncementRef.current = null;
+      return prunedNotice ? `${baseMessage} ${prunedNotice}` : baseMessage;
+    },
+  });
+
+  const applyFilterChange = (
+    nextPatch: Partial<SchemaChangeFilters>,
+    mode: FilterAnnouncementMode = 'immediate',
+  ) => {
     if (selectedIds.size > 0) {
       const nextFilters: SchemaChangeFilters = {
         searchTerm,
@@ -535,7 +559,7 @@ export function SchemaChangesPanel({
         setConfirmBreakingBulk(false);
         const notice = `Cleared ${removedCount} hidden ${removedCount === 1 ? 'selection' : 'selections'} after updating filters.`;
         setPrunedSelectionNotice(notice);
-        announce(notice);
+        pendingPrunedAnnouncementRef.current = notice;
       } else if (selectedIds.size !== retainedIds.length) {
         setSelectedIds(new Set(retainedIds));
         if (retainedIds.length === 0) {
@@ -547,6 +571,7 @@ export function SchemaChangesPanel({
     if (nextPatch.searchTerm !== undefined) setSearchTerm(nextPatch.searchTerm);
     if (nextPatch.statusFilter !== undefined) setStatusFilter(nextPatch.statusFilter);
     if (nextPatch.severityFilter !== undefined) setSeverityFilter(nextPatch.severityFilter);
+    notifyFilterChange(mode);
   };
 
   const handleClearFilters = () => {
@@ -1012,7 +1037,7 @@ export function SchemaChangesPanel({
               type="search"
               aria-label="Filter schema changes"
               value={searchTerm}
-              onChange={(e) => applyFilterChange({ searchTerm: e.target.value })}
+              onChange={(e) => applyFilterChange({ searchTerm: e.target.value }, 'debounced')}
               placeholder="Filter by table, column, policy, or detail…"
               className="w-full rounded-md pl-8 pr-3 py-1.5 text-sm"
             />
@@ -1080,6 +1105,7 @@ export function SchemaChangesPanel({
               aria-label="Dismiss selection notice"
               onClick={() => {
                 armPrunedSelectionNoticeFocusRestore();
+                pendingPrunedAnnouncementRef.current = null;
                 setPrunedSelectionNotice(null);
               }}
               className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-xs font-medium text-slate-600 hover:bg-slate-200 hover:text-slate-900 transition-colors cursor-pointer"

@@ -3106,4 +3106,34 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     expect(challengeCalls).toBe(2);
     expect(resetCalls).toBe(1);
   });
+
+  it('announces filtered user counts, zero-match empty state, reset filters, and merges discrete pinned-row feedback without announcing on mount', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'users');
+
+    const alexCard = await screen.findByRole('article', { name: /user alex\.steward/i });
+    const announcer = screen.getByTestId('live-announcer');
+    expect(announcer.textContent).not.toMatch(/showing \d+ of \d+ user|no user accounts match/i);
+
+    // Make Alex's editor dirty, then change a discrete role filter that hides Alex:
+    // filter count and pinned-row notice are combined into one announcement.
+    await user.click(within(alexCard).getByRole('button', { name: /edit access/i }));
+    const displayNameInput = within(alexCard).getByLabelText(/display name/i);
+    await user.type(displayNameInput, '!');
+
+    await user.selectOptions(screen.getByLabelText(/filter by role/i), 'admin');
+    expect(announcer).toHaveTextContent(/showing 1 of \d+ users\..*pinned while editing/i);
+
+    // Typing a zero-match search announces the empty state after debounce.
+    const searchInput = screen.getByRole('searchbox', { name: /search users/i });
+    await user.type(searchInput, 'nobody-matches-xyz');
+    await waitFor(() => {
+      expect(announcer).toHaveTextContent('No user accounts match the current filters.');
+    });
+
+    // Clicking Reset filters immediately announces restored count and restores focus to search.
+    await user.click(screen.getByRole('button', { name: /reset filters/i }));
+    expect(announcer).toHaveTextContent(/showing \d+ of \d+ users\./i);
+    expect(searchInput).toHaveFocus();
+  });
 });
