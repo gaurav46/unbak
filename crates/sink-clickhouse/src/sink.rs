@@ -1700,18 +1700,9 @@ impl Sink for ClickHouseSink {
         part: &Partition,
         batches: SendableBatchStream,
     ) -> Result<PartitionWrite> {
-        self.write_from_checkpoint(ctx, handle, part, batches, None)
-            .await
-    }
-
-    async fn write_from_checkpoint(
-        &self,
-        ctx: &Ctx,
-        handle: &StageHandle,
-        part: &Partition,
-        batches: SendableBatchStream,
-        checkpoint: Option<&PartitionCheckpoint>,
-    ) -> Result<PartitionWrite> {
+        let checkpoint = ctx
+            .checkpoint_tracker()
+            .and_then(|tracker| tracker.initial_checkpoint());
         let mut in_flight = JoinSet::new();
         let mut worker: Option<PersistentEncoderWorker> = None;
         let result = self
@@ -1720,7 +1711,7 @@ impl Sink for ClickHouseSink {
                 handle,
                 part,
                 batches,
-                checkpoint,
+                checkpoint.as_ref(),
                 &mut in_flight,
                 &mut worker,
             )

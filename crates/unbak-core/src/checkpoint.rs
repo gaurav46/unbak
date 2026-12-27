@@ -5,16 +5,22 @@
 //! resume mid-partition without duplicating rows or storing any raw row values / PII.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::path::{Component, Path};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::error::{Error, Result};
 
 /// Maximum number of staged artifact references permitted in a single [`PartitionCheckpoint`].
-pub const MAX_CHECKPOINT_ARTIFACTS: usize = 100_000;
+pub const MAX_CHECKPOINT_ARTIFACTS: usize = 4_096;
 
 /// Maximum length in bytes of a single staged artifact identifier in a [`PartitionCheckpoint`].
 pub const MAX_CHECKPOINT_ARTIFACT_ID_LEN: usize = 1024;
+
+/// Maximum cumulative byte length across all `staged_artifacts` entries in a single
+/// [`PartitionCheckpoint`] (`512 KiB`), keeping checkpoint metadata strictly bounded outside
+/// [`crate::ByteBudget`].
+pub const MAX_CHECKPOINT_TOTAL_ARTIFACT_BYTES: usize = 512 * 1024;
 
 /// Value-free cursor position within a single leased partition.
 ///
@@ -89,6 +95,7 @@ impl PartitionCheckpoint {
                 ),
             ));
         }
+        let mut total_artifact_bytes: usize = 0;
         for artifact in &self.staged_artifacts {
             if artifact.is_empty()
                 || artifact.len() > MAX_CHECKPOINT_ARTIFACT_ID_LEN
@@ -97,6 +104,24 @@ impl PartitionCheckpoint {
                 return Err(Error::data(
                     "PartitionCheckpoint::validate",
                     "staged_artifacts entries must be non-empty, bounded, and free of control characters",
+                ));
+            }
+            if Path::new(artifact)
+                .components()
+                .any(|component| matches!(component, Component::ParentDir))
+            {
+                return Err(Error::data(
+                    "PartitionCheckpoint::validate",
+                    "staged_artifacts entries must not contain parent-directory traversal (`..`)",
+                ));
+            }
+            total_artifact_bytes = total_artifact_bytes.saturating_add(artifact.len());
+            if total_artifact_bytes > MAX_CHECKPOINT_TOTAL_ARTIFACT_BYTES {
+                return Err(Error::data(
+                    "PartitionCheckpoint::validate",
+                    format!(
+                        "total staged_artifacts bytes ({total_artifact_bytes}) exceeds maximum ({MAX_CHECKPOINT_TOTAL_ARTIFACT_BYTES})"
+                    ),
                 ));
             }
         }
@@ -113,11 +138,19 @@ struct SequencedFlush {
 
 #[derive(Debug, Default)]
 struct TrackerState {
-    /// Pending cursors emitted by the source, in batch emission order.
-    source_cursors: VecDeque<CheckpointCursor>,
-    /// Cumulative output row watermark and cursor for each batch handed to the sink in this
-    /// attempt.
-    sink_batches: VecDeque<(u64, CheckpointCursor)>,
+    /// Initial checkpoint supplied when starting this partition attempt, if any.
+    /// Cleared if [`CheckpointTracker::mark_fallback_reset`] is triggered.
+    initial_checkpoint: Option<PartitionCheckpoint>,
+    /// Prior staged artifact references captured when a fallback reset clears `initial_checkpoint`
+    /// so the sink can clean up orphaned partial files before restarting from row 0.
+    fallback_artifacts: Vec<String>,
+    /// Pending cursors emitted by the source, in batch emission order. `None` marks a source batch
+    /// without an extractable cursor so FIFO alignment with `commit_source_batch_to_sink` never
+    /// desynchronizes for subsequent batches.
+    source_cursors: VecDeque<Option<CheckpointCursor>>,
+    /// Cumulative output row watermark and optional cursor for each batch handed to the sink in
+    /// this attempt.
+    sink_batches: VecDeque<(u64, Option<CheckpointCursor>)>,
     /// Cumulative output rows handed to the sink so far in this attempt.
     sink_rows_enqueued: u64,
     /// Cumulative rows durably flushed by the sink in this attempt.
@@ -128,12 +161,14 @@ struct TrackerState {
     total_bytes_flushed: u64,
     /// Ordered staged artifact references across prior + current attempts.
     staged_artifacts: Vec<String>,
+    /// Cumulative byte length of `staged_artifacts` for O(1) bound enforcement.
+    staged_artifact_bytes: usize,
     /// Next contiguous sequence number expected for out-of-order concurrent sink flushes.
     next_flush_seq: u64,
     /// Completed out-of-order flushes awaiting earlier sequences.
     pending_flushes: BTreeMap<u64, SequencedFlush>,
-    /// Latest durably flushed checkpoint ready to be sent on the next worker heartbeat.
-    latest_flushed: Option<PartitionCheckpoint>,
+    /// Latest durably flushed cursor ready to be sent on the next worker heartbeat.
+    latest_cursor: Option<CheckpointCursor>,
 }
 
 /// Thread-safe per-partition coordinator bridging source batch cursors, sink durable flush
@@ -149,14 +184,19 @@ impl CheckpointTracker {
     #[must_use]
     pub fn new(initial: Option<PartitionCheckpoint>) -> Self {
         let state = match initial {
-            Some(cp) => TrackerState {
-                total_rows_flushed: cp.rows_processed,
-                total_bytes_flushed: cp.bytes_processed,
-                staged_artifacts: cp.staged_artifacts.clone(),
-                next_flush_seq: u64::try_from(cp.staged_artifacts.len()).unwrap_or(u64::MAX),
-                latest_flushed: Some(cp),
-                ..TrackerState::default()
-            },
+            Some(cp) => {
+                let staged_artifact_bytes = cp.staged_artifacts.iter().map(String::len).sum();
+                TrackerState {
+                    total_rows_flushed: cp.rows_processed,
+                    total_bytes_flushed: cp.bytes_processed,
+                    staged_artifacts: cp.staged_artifacts.clone(),
+                    staged_artifact_bytes,
+                    next_flush_seq: u64::try_from(cp.staged_artifacts.len()).unwrap_or(u64::MAX),
+                    latest_cursor: Some(cp.cursor),
+                    initial_checkpoint: Some(cp),
+                    ..TrackerState::default()
+                }
+            }
             None => TrackerState::default(),
         };
         Self {
@@ -165,8 +205,37 @@ impl CheckpointTracker {
         }
     }
 
+    /// Return the initial [`PartitionCheckpoint`] configured for this attempt, or `None` if no
+    /// checkpoint was provided or if [`Self::mark_fallback_reset`] cleared it.
+    #[must_use]
+    pub fn initial_checkpoint(&self) -> Option<PartitionCheckpoint> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|guard| guard.initial_checkpoint.clone())
+    }
+
+    /// Return prior staged artifact references captured when [`Self::mark_fallback_reset`] ran.
+    #[must_use]
+    pub fn fallback_artifacts(&self) -> Vec<String> {
+        self.state
+            .lock()
+            .ok()
+            .map(|guard| guard.fallback_artifacts.clone())
+            .unwrap_or_default()
+    }
+
     /// Record the structural cursor at the end of a source-emitted batch.
     pub fn record_source_batch_cursor(&self, cursor: CheckpointCursor) {
+        self.record_source_batch_cursor_opt(Some(cursor));
+    }
+
+    /// Record an optional structural cursor at the end of a source-emitted batch.
+    ///
+    /// Passing `None` reserves the batch's FIFO position in the source queue so
+    /// [`Self::commit_source_batch_to_sink`] remains aligned for subsequent batches even when a
+    /// batch has no extractable cursor (for example, all-null key values).
+    pub fn record_source_batch_cursor_opt(&self, cursor: Option<CheckpointCursor>) {
         if let Ok(mut guard) = self.state.lock() {
             guard.source_cursors.push_back(cursor);
         }
@@ -174,15 +243,15 @@ impl CheckpointTracker {
 
     /// Bind the next source batch cursor to a batch of `rows_out` rows forwarded to the sink.
     ///
-    /// If the source did not emit a cursor for this batch (for example, a non-checkpointing
+    /// If the source did not emit a cursor entry for this batch (for example, a non-checkpointing
     /// source), this is a no-op.
     pub fn commit_source_batch_to_sink(&self, rows_out: u64) {
         if let Ok(mut guard) = self.state.lock()
-            && let Some(cursor) = guard.source_cursors.pop_front()
+            && let Some(cursor_opt) = guard.source_cursors.pop_front()
         {
             guard.sink_rows_enqueued = guard.sink_rows_enqueued.saturating_add(rows_out);
             let watermark = guard.sink_rows_enqueued;
-            guard.sink_batches.push_back((watermark, cursor));
+            guard.sink_batches.push_back((watermark, cursor_opt));
         }
     }
 
@@ -228,11 +297,23 @@ impl CheckpointTracker {
     }
 
     /// Mark that the source fell back to row 0 (for example after an invalidated PostgreSQL
-    /// `ctid` cursor), clearing any prior checkpoint totals and staged artifact references.
+    /// `ctid` cursor), clearing any prior checkpoint totals and staged artifact references while
+    /// retaining prior artifact IDs in [`Self::fallback_artifacts`] for sink cleanup.
     pub fn mark_fallback_reset(&self) {
         self.fallback_reset.store(true, Ordering::SeqCst);
         if let Ok(mut guard) = self.state.lock() {
-            *guard = TrackerState::default();
+            let mut prior_artifacts = std::mem::take(&mut guard.fallback_artifacts);
+            if let Some(initial) = guard.initial_checkpoint.take() {
+                for artifact in initial.staged_artifacts {
+                    if !prior_artifacts.contains(&artifact) {
+                        prior_artifacts.push(artifact);
+                    }
+                }
+            }
+            *guard = TrackerState {
+                fallback_artifacts: prior_artifacts,
+                ..TrackerState::default()
+            };
         }
     }
 
@@ -245,10 +326,14 @@ impl CheckpointTracker {
     /// Return a snapshot of the latest durably flushed [`PartitionCheckpoint`], if any.
     #[must_use]
     pub fn latest_checkpoint(&self) -> Option<PartitionCheckpoint> {
-        self.state
-            .lock()
-            .ok()
-            .and_then(|guard| guard.latest_flushed.clone())
+        self.state.lock().ok().and_then(|guard| {
+            guard.latest_cursor.map(|cursor| PartitionCheckpoint {
+                cursor,
+                rows_processed: guard.total_rows_flushed,
+                bytes_processed: guard.total_bytes_flushed,
+                staged_artifacts: guard.staged_artifacts.clone(),
+            })
+        })
     }
 }
 
@@ -261,31 +346,34 @@ fn apply_contiguous_flush(
     state.attempt_rows_flushed = state.attempt_rows_flushed.saturating_add(flushed_rows);
     state.total_rows_flushed = state.total_rows_flushed.saturating_add(flushed_rows);
     state.total_bytes_flushed = state.total_bytes_flushed.saturating_add(flushed_bytes);
-    if !artifact_id.is_empty() {
+    if !artifact_id.is_empty()
+        && artifact_id.len() <= MAX_CHECKPOINT_ARTIFACT_ID_LEN
+        && state.staged_artifacts.len() < MAX_CHECKPOINT_ARTIFACTS
+        && state
+            .staged_artifact_bytes
+            .saturating_add(artifact_id.len())
+            <= MAX_CHECKPOINT_TOTAL_ARTIFACT_BYTES
+    {
+        state.staged_artifact_bytes = state
+            .staged_artifact_bytes
+            .saturating_add(artifact_id.len());
         state.staged_artifacts.push(artifact_id);
     }
 
     let mut advanced_cursor = None;
-    while let Some(&(batch_watermark, cursor)) = state.sink_batches.front() {
+    while let Some(&(batch_watermark, cursor_opt)) = state.sink_batches.front() {
         if batch_watermark <= state.attempt_rows_flushed {
             let _ = state.sink_batches.pop_front();
-            advanced_cursor = Some(cursor);
+            if let Some(cursor) = cursor_opt {
+                advanced_cursor = Some(cursor);
+            }
         } else {
             break;
         }
     }
 
     if let Some(cursor) = advanced_cursor {
-        state.latest_flushed = Some(PartitionCheckpoint {
-            cursor,
-            rows_processed: state.total_rows_flushed,
-            bytes_processed: state.total_bytes_flushed,
-            staged_artifacts: state.staged_artifacts.clone(),
-        });
-    } else if let Some(existing) = state.latest_flushed.as_mut() {
-        existing.rows_processed = state.total_rows_flushed;
-        existing.bytes_processed = state.total_bytes_flushed;
-        existing.staged_artifacts = state.staged_artifacts.clone();
+        state.latest_cursor = Some(cursor);
     }
 }
 
@@ -387,5 +475,61 @@ mod tests {
             staged_artifacts: vec![String::new()],
         };
         assert!(bad_artifact.validate().is_err());
+
+        let traversal_artifact = PartitionCheckpoint {
+            cursor: CheckpointCursor::KeyRangeOffset { offset: 10 },
+            rows_processed: 10,
+            bytes_processed: 100,
+            staged_artifacts: vec!["/tmp/table/../../etc/passwd".to_owned()],
+        };
+        assert!(traversal_artifact.validate().is_err());
+
+        let oversized_artifacts = PartitionCheckpoint {
+            cursor: CheckpointCursor::KeyRangeOffset { offset: 10 },
+            rows_processed: 10,
+            bytes_processed: 100,
+            staged_artifacts: vec!["a".repeat(MAX_CHECKPOINT_ARTIFACT_ID_LEN); 513],
+        };
+        assert!(oversized_artifacts.validate().is_err());
+    }
+
+    #[test]
+    fn tracker_preserves_fifo_alignment_when_batch_has_no_cursor() {
+        let tracker = CheckpointTracker::new(None);
+        // Batch 0 has no extractable cursor (e.g. all-null key values), batch 1 has offset 200.
+        tracker.record_source_batch_cursor_opt(None);
+        tracker
+            .record_source_batch_cursor_opt(Some(CheckpointCursor::KeyRangeOffset { offset: 200 }));
+
+        tracker.commit_source_batch_to_sink(50);
+        tracker.commit_source_batch_to_sink(50);
+
+        // Flushing only batch 0 (50 rows) must NOT prematurely publish batch 1's cursor (200).
+        tracker.record_sink_flush(50, 500, "part-00000.parquet".to_owned());
+        assert_eq!(tracker.latest_checkpoint(), None);
+
+        // Flushing batch 1 (50 more rows, 100 total) publishes offset 200.
+        tracker.record_sink_flush(50, 500, "part-00001.parquet".to_owned());
+        let cp = tracker.latest_checkpoint().expect("checkpoint published");
+        assert_eq!(cp.cursor, CheckpointCursor::KeyRangeOffset { offset: 200 });
+        assert_eq!(cp.rows_processed, 100);
+    }
+
+    #[test]
+    fn tracker_fallback_reset_retains_fallback_artifacts_and_clears_initial() {
+        let initial = PartitionCheckpoint {
+            cursor: CheckpointCursor::PgCtid {
+                block: 5,
+                offset: 2,
+            },
+            rows_processed: 500,
+            bytes_processed: 4096,
+            staged_artifacts: vec!["part-00000.parquet".to_owned()],
+        };
+        let tracker = CheckpointTracker::new(Some(initial));
+        assert!(tracker.initial_checkpoint().is_some());
+        tracker.mark_fallback_reset();
+        assert!(tracker.initial_checkpoint().is_none());
+        assert_eq!(tracker.fallback_artifacts(), vec!["part-00000.parquet"]);
     }
 }

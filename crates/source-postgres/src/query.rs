@@ -487,11 +487,17 @@ pub fn build_copy_query(
     order_by: Option<&str>,
     limit: Option<usize>,
 ) -> PgResult<(CopyQuery, Option<ParsedPredicate>)> {
-    build_copy_query_with_ctid(table, selection, key_range, None, order_by, limit)
+    build_copy_query_with_ctid(table, selection, key_range, None, false, order_by, limit)
 }
 
 /// Build an injection-safe PostgreSQL `COPY (SELECT ...) TO STDOUT (FORMAT binary)` query
-/// with an optional `ctid` checkpoint lower-bound filter for streaming resumption.
+/// with optional `ctid` checkpoint lower-bound filtering and real `ctid` system-column
+/// projection for streaming resumption.
+///
+/// When `include_ctid` is `true`, the PostgreSQL `ctid` system column is appended as the trailing
+/// selected expression (to be decoded as a 6-byte `tid` and stripped before yielding batches).
+/// Whenever `include_ctid` is `true` or `ctid_after` is `Some(_)`, `ORDER BY ctid ASC` takes
+/// precedence over `order_by` to guarantee monotonic `ctid` cursor ordering.
 ///
 /// # Errors
 /// Returns [`PgSourceError`] if any identifier, projected column, key-range column, `order_by`
@@ -501,6 +507,7 @@ pub fn build_copy_query_with_ctid(
     selection: &Selection,
     key_range: Option<&KeyRangeFilter>,
     ctid_after: Option<&CtidFilter>,
+    include_ctid: bool,
     order_by: Option<&str>,
     limit: Option<usize>,
 ) -> PgResult<(CopyQuery, Option<ParsedPredicate>)> {
@@ -508,7 +515,8 @@ pub fn build_copy_query_with_ctid(
     let table_q = quote_ident(&table.id.name)?;
 
     // Validate every projected column against discovered catalog metadata (ADR 0006).
-    let mut select_items = Vec::with_capacity(selection.projection.len());
+    let mut select_items =
+        Vec::with_capacity(selection.projection.len() + usize::from(include_ctid));
     for col_name in selection.projection.columns() {
         if !table.columns.iter().any(|c| c.name == *col_name) {
             return Err(PgSourceError::Core(CoreError::UnknownColumn {
@@ -517,6 +525,9 @@ pub fn build_copy_query_with_ctid(
             }));
         }
         select_items.push(quote_ident(col_name)?);
+    }
+    if include_ctid {
+        select_items.push("ctid".to_owned());
     }
 
     let mut where_clauses = Vec::new();
@@ -553,7 +564,9 @@ pub fn build_copy_query_with_ctid(
         inner.push_str(&where_clauses.join(" AND "));
     }
 
-    if let Some(order_col) = order_by {
+    if include_ctid || ctid_after.is_some() {
+        inner.push_str(" ORDER BY ctid ASC");
+    } else if let Some(order_col) = order_by {
         if !table.columns.iter().any(|c| c.name == order_col) {
             return Err(PgSourceError::Core(CoreError::UnknownColumn {
                 table: table.id.to_string(),
@@ -564,8 +577,6 @@ pub fn build_copy_query_with_ctid(
         inner.push_str(" ORDER BY ");
         inner.push_str(&order_q);
         inner.push_str(" ASC");
-    } else if ctid_after.is_some() {
-        inner.push_str(" ORDER BY ctid ASC");
     }
 
     if let Some(max_rows) = limit {
@@ -1352,6 +1363,43 @@ mod tests {
                 .evaluate_mask(&non_empty_batch, &table.id)
                 .expect("bound empty excl"),
             all_true
+        );
+    }
+
+    #[test]
+    fn build_copy_query_with_ctid_prioritizes_ctid_ordering_over_pk_order_by() {
+        let table = sample_table();
+        let sel = Selection::new(
+            table.id.clone(),
+            Projection::new(vec!["patient_id".to_owned(), "zip_code".to_owned()]).expect("proj"),
+        );
+        let ctid = CtidFilter::new(3, 17).expect("ctid");
+        let (q, _) = build_copy_query_with_ctid(
+            &table,
+            &sel,
+            None,
+            Some(&ctid),
+            true,
+            Some("patient_id"),
+            None,
+        )
+        .expect("query");
+        assert!(
+            q.sql()
+                .contains(r#"SELECT "patient_id", "zip_code", ctid FROM"#),
+            "expected ctid selected: {}",
+            q.sql()
+        );
+        assert!(
+            q.sql().contains("WHERE (ctid > '(3,17)'::tid)"),
+            "expected ctid predicate: {}",
+            q.sql()
+        );
+        assert!(
+            q.sql().contains("ORDER BY ctid ASC")
+                && !q.sql().contains(r#"ORDER BY "patient_id" ASC"#),
+            "expected ORDER BY ctid ASC to take precedence over order_by: {}",
+            q.sql()
         );
     }
 }

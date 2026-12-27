@@ -577,15 +577,12 @@ impl WorkerRunner {
             .clone()
             .with_checkpoint_tracker(Arc::clone(&active_tracker));
 
-        let mut source_stream = source
-            .read_from_checkpoint(&exec_ctx, partition, checkpoint)
-            .await?;
+        let mut source_stream = source.read(&exec_ctx, partition).await?;
         let (tx, rx) =
             mpsc::channel::<unbak_core::Result<BudgetedBatch>>(self.config.channel_capacity);
 
         let sink_stream: SendableBatchStream = Box::pin(BudgetedBatchStream { rx });
-        let sink_fut =
-            sink.write_from_checkpoint(&exec_ctx, stage, partition, sink_stream, checkpoint);
+        let sink_fut = sink.write(&exec_ctx, stage, partition, sink_stream);
 
         let budget = Arc::clone(exec_ctx.budget());
         let cancel = exec_ctx.cancel().clone();
@@ -2854,42 +2851,35 @@ mod tests {
             async fn write(
                 &self,
                 ctx: &Ctx,
-                stage: &StageHandle,
-                part: &Partition,
-                stream: SendableBatchStream,
-            ) -> unbak_core::Result<PartitionWrite> {
-                self.write_from_checkpoint(ctx, stage, part, stream, None)
-                    .await
-            }
-
-            async fn write_from_checkpoint(
-                &self,
-                ctx: &Ctx,
                 _stage: &StageHandle,
                 part: &Partition,
                 mut stream: SendableBatchStream,
-                checkpoint: Option<&PartitionCheckpoint>,
             ) -> unbak_core::Result<PartitionWrite> {
                 let fallback_reset = ctx
                     .checkpoint_tracker()
                     .is_some_and(|t| t.was_fallback_reset());
+                let checkpoint = ctx
+                    .checkpoint_tracker()
+                    .and_then(|t| t.initial_checkpoint());
                 if fallback_reset {
                     self.committed_ids.lock().expect("lock").clear();
                 }
                 let mut rows_written = if fallback_reset {
                     0
                 } else {
-                    checkpoint.map_or(0, |cp| cp.rows_processed)
+                    checkpoint.as_ref().map_or(0, |cp| cp.rows_processed)
                 };
                 let mut bytes_written = if fallback_reset {
                     0
                 } else {
-                    checkpoint.map_or(0, |cp| cp.bytes_processed)
+                    checkpoint.as_ref().map_or(0, |cp| cp.bytes_processed)
                 };
                 let mut artifact_ids = if fallback_reset {
                     Vec::new()
                 } else {
-                    checkpoint.map_or_else(Vec::new, |cp| cp.staged_artifacts.clone())
+                    checkpoint
+                        .as_ref()
+                        .map_or_else(Vec::new, |cp| cp.staged_artifacts.clone())
                 };
                 let mut batch_idx = 0usize;
                 let fail_after = self

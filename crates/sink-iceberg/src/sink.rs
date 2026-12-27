@@ -12,10 +12,9 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use unbak_core::{
     CommitInfo, Ctx, DestinationNamingConfig, DestinationSinkKind, Error, MAX_BUDGET_CAPACITY,
-    Partition, PartitionCheckpoint, PartitionId, PartitionWrite, PostCommitSqlOutcome,
-    PostCommitSqlRequest, Result, SendableBatchStream, Sink, StageHandle, TableId, TargetSchema,
-    TypeMapper, WriteMode, resolve_destination_target, validate_commit_writes,
-    validate_post_commit_sql,
+    Partition, PartitionId, PartitionWrite, PostCommitSqlOutcome, PostCommitSqlRequest, Result,
+    SendableBatchStream, Sink, StageHandle, TableId, TargetSchema, TypeMapper, WriteMode,
+    resolve_destination_target, validate_commit_writes, validate_post_commit_sql,
 };
 use unbak_types::LOGICAL_TYPE_METADATA_KEY;
 
@@ -484,10 +483,28 @@ impl IcebergSink {
     }
 
     async fn cleanup_fallback_artifacts(&self, table_location: &Path, artifacts: &[String]) {
+        let Ok(canonical_root) = tokio::fs::canonicalize(table_location).await else {
+            return;
+        };
         for artifact in artifacts {
             let path = Path::new(artifact);
-            if path.starts_with(table_location) {
-                let _ = tokio::fs::remove_file(path).await;
+            if path
+                .components()
+                .any(|component| matches!(component, Component::ParentDir))
+            {
+                continue;
+            }
+            let Ok(meta) = tokio::fs::symlink_metadata(path).await else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                continue;
+            }
+            let Ok(canonical_path) = tokio::fs::canonicalize(path).await else {
+                continue;
+            };
+            if canonical_path.starts_with(&canonical_root) && canonical_path != canonical_root {
+                let _ = tokio::fs::remove_file(&canonical_path).await;
             }
         }
     }
@@ -496,25 +513,27 @@ impl IcebergSink {
         &self,
         ctx: &Ctx,
         table_location: &Path,
-        checkpoint: Option<&PartitionCheckpoint>,
     ) -> Result<(u64, u64, Vec<String>, u64, bool)> {
-        let fallback_reset = ctx
-            .checkpoint_tracker()
-            .is_some_and(|tracker| tracker.was_fallback_reset());
-        let Some(cp) = checkpoint else {
+        let Some(tracker) = ctx.checkpoint_tracker() else {
+            return Ok((0, 0, Vec::new(), 0, false));
+        };
+        if tracker.was_fallback_reset() {
+            let prior_artifacts = tracker.fallback_artifacts();
+            if !prior_artifacts.is_empty() {
+                self.cleanup_fallback_artifacts(table_location, &prior_artifacts)
+                    .await;
+            }
+            return Ok((0, 0, Vec::new(), 0, false));
+        }
+        let Some(cp) = tracker.initial_checkpoint() else {
             return Ok((0, 0, Vec::new(), 0, false));
         };
         cp.validate()?;
-        if fallback_reset {
-            self.cleanup_fallback_artifacts(table_location, &cp.staged_artifacts)
-                .await;
-            return Ok((0, 0, Vec::new(), 0, false));
-        }
         let seq = u64::try_from(cp.staged_artifacts.len()).unwrap_or(0);
         Ok((
             cp.rows_processed,
             cp.bytes_processed,
-            cp.staged_artifacts.clone(),
+            cp.staged_artifacts,
             seq,
             true,
         ))
@@ -526,7 +545,6 @@ impl IcebergSink {
         handle: &StageHandle,
         part: &Partition,
         mut batches: SendableBatchStream,
-        checkpoint: Option<&PartitionCheckpoint>,
     ) -> Result<PartitionWrite> {
         if ctx.is_cancelled() {
             return Err(Error::Cancelled);
@@ -542,7 +560,7 @@ impl IcebergSink {
         }
 
         let (mut rows_written, mut bytes_written, mut artifact_ids, initial_file_seq, resumed) =
-            self.resolve_checkpoint_state(ctx, &meta.table_location, checkpoint)
+            self.resolve_checkpoint_state(ctx, &meta.table_location)
                 .await?;
 
         let mut entries: Vec<DataFileEntry> = Vec::new();
@@ -865,20 +883,7 @@ impl Sink for IcebergSink {
         part: &Partition,
         batches: SendableBatchStream,
     ) -> Result<PartitionWrite> {
-        self.write_with_checkpoint(ctx, handle, part, batches, None)
-            .await
-    }
-
-    async fn write_from_checkpoint(
-        &self,
-        ctx: &Ctx,
-        handle: &StageHandle,
-        part: &Partition,
-        batches: SendableBatchStream,
-        checkpoint: Option<&PartitionCheckpoint>,
-    ) -> Result<PartitionWrite> {
-        self.write_with_checkpoint(ctx, handle, part, batches, checkpoint)
-            .await
+        self.write_with_checkpoint(ctx, handle, part, batches).await
     }
 
     async fn commit(
@@ -3143,7 +3148,7 @@ mod tests {
             .with_checkpoint_tracker(Arc::clone(&tracker1));
         let b1 = make_int64_batch(&arrow_schema, vec![1, 2, 3]);
         let err = sink
-            .write_from_checkpoint(
+            .write(
                 &ctx1,
                 &handle,
                 &p0,
@@ -3151,7 +3156,6 @@ mod tests {
                     Ok(b1),
                     Err(Error::transient("test", "simulated worker crash")),
                 ])),
-                None,
             )
             .await
             .expect_err("attempt 1 fails mid-stream");
@@ -3173,13 +3177,7 @@ mod tests {
             .with_checkpoint_tracker(Arc::clone(&tracker2));
         let b2 = make_int64_batch(&arrow_schema, vec![4, 5, 6]);
         let write = sink
-            .write_from_checkpoint(
-                &ctx2,
-                &handle,
-                &p0,
-                Box::pin(stream::iter(vec![Ok(b2)])),
-                Some(&cp),
-            )
+            .write(&ctx2, &handle, &p0, Box::pin(stream::iter(vec![Ok(b2)])))
             .await
             .expect("resumed write succeeds");
         assert_eq!(write.rows_written, 6);
@@ -3203,17 +3201,62 @@ mod tests {
         let ctx_fb = base_ctx.with_checkpoint_tracker(tracker_fb);
         let full_batch = make_int64_batch(&arrow_schema, vec![1, 2, 3, 4, 5, 6]);
         let fb_write = sink
-            .write_from_checkpoint(
+            .write(
                 &ctx_fb,
                 &handle_fb,
                 &p0,
                 Box::pin(stream::iter(vec![Ok(full_batch)])),
-                Some(&cp_fb),
             )
             .await
             .expect("fallback write succeeds");
         assert!(!std::path::Path::new(&cp_fb.staged_artifacts[1]).exists());
         assert_eq!((fb_write.rows_written, fb_write.artifact_ids.len()), (6, 1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cleanup_fallback_artifacts_rejects_path_traversal_outside_table_location() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbak-iceberg-fallback-traversal-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let table_dir = dir.join("dbo").join("tbl");
+        std::fs::create_dir_all(&table_dir).expect("mkdir");
+
+        let outside_file = dir.join("outside_sentinel.parquet");
+        std::fs::write(&outside_file, b"keep-me").expect("write outside sentinel");
+        let inside_file = table_dir.join("part-00000.parquet");
+        std::fs::write(&inside_file, b"remove-me").expect("write inside file");
+
+        let traversal_path = table_dir
+            .join("..")
+            .join("..")
+            .join("outside_sentinel.parquet")
+            .to_string_lossy()
+            .into_owned();
+
+        let catalog = Arc::new(InMemorySqlCatalog::new("ckpt_lake").expect("catalog"));
+        let sink = IcebergSink::new(
+            IcebergConfig::new(&dir, "dbo"),
+            Arc::clone(&catalog) as Arc<dyn LakeCatalog>,
+        )
+        .expect("sink");
+
+        sink.cleanup_fallback_artifacts(
+            &table_dir,
+            &[traversal_path, inside_file.to_string_lossy().into_owned()],
+        )
+        .await;
+
+        assert!(
+            outside_file.exists(),
+            "path traversal outside table_location must not be deleted"
+        );
+        assert!(
+            !inside_file.exists(),
+            "legitimate staged file inside table_location must be deleted"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
