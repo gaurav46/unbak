@@ -1,10 +1,9 @@
-//! Fuzz target for MSSQL PAGE compression, ZSTD decoding, and columnstore segments.
+//! Fuzz target for MSSQL PAGE compression and ZSTD decoding.
 
 #![no_main]
 #![forbid(unsafe_code)]
 
 use libfuzzer_sys::fuzz_target;
-use source_mssql_bak::columnstore::{ColumnstoreDictionary, ColumnstoreSegment};
 use source_mssql_bak::page::{PAGE_SIZE, Page};
 use source_mssql_bak::page_compression::{
     PageCompressionInfoRef, PageDictionary, resolve_page_cd_column_ref,
@@ -90,28 +89,10 @@ fuzz_target!(|data: &[u8]| {
         }
     }
 
-    // 4. Fuzz ZSTD bomb-capped decoder and columnstore segment/dictionary parsers + slice decode.
+    // 4. Fuzz ZSTD bomb-capped decoder.
     let _ = ZstdChunkDecoder::new().decompress_into(
         data,
         MAX_ZSTD_CHUNK_OUTPUT.min(16_384),
         &mut scratch,
     );
-    if let Ok(budget) = unbak_core::ByteBudget::new(64 * 1024) {
-        let parsed_dict = ColumnstoreDictionary::parse_budgeted(data, &budget).ok();
-        if let Ok(seg) = ColumnstoreSegment::parse(data) {
-            let total_rows = usize::try_from(seg.header().row_count).unwrap_or(0);
-            let slice_rows = total_rows.min(64);
-            let dict_ref = parsed_dict.as_ref().map(|(d, _)| d);
-            for ty in [
-                unbak_types::LogicalType::Boolean,
-                unbak_types::LogicalType::Int32,
-                unbak_types::LogicalType::Int64,
-                unbak_types::LogicalType::Float64,
-                unbak_types::LogicalType::Utf8,
-                unbak_types::LogicalType::Binary,
-            ] {
-                let _ = seg.decode_slice_to_arrow(&ty, dict_ref, 0, slice_rows, &budget);
-            }
-        }
-    }
 });

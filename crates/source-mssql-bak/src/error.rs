@@ -57,13 +57,6 @@ pub enum BakError {
         detail: &'static str,
     },
 
-    /// Corrupt or malformed SQL Server columnstore segment or dictionary.
-    #[error("invalid columnstore structure: {detail}")]
-    InvalidColumnstore {
-        /// Value-free description of the columnstore failure.
-        detail: &'static str,
-    },
-
     /// Decompressed output or loop iteration exceeded configured bomb-protection caps.
     #[error("decompression limit exceeded in {context}: {actual} > cap {limit}")]
     DecompressionBomb {

@@ -4,31 +4,22 @@
 //! 2. P3 `PAGE` compression (`CI` at slot 0, Anchor Record, Column Prefix matching, Page
 //!    Dictionary `0xB` symbols) decoded end-to-end through `MssqlBakSource` with mandatory
 //!    projection pushdown (unselected corrupt `0xB` column never fails the scan!).
-//! 3. P3 Columnstore segments & dictionaries (`RLE` + bit-packed dictionary-encoded rowgroups)
-//!    decoded in bounded row slices under `ByteBudget` with deterministic
-//!    `PartitionSpec::Columnstore` rowgroup partitioning.
 
 #![forbid(unsafe_code)]
 #![expect(clippy::expect_used)]
 
 mod common;
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arrow_array::RecordBatch;
 use arrow_array::cast::AsArray;
-use arrow_array::types::{Float64Type, Int32Type, Int64Type};
-use arrow_schema::{DataType, Field, Schema};
+use arrow_array::types::Int32Type;
 use common::{
     MssqlBakCompression, MssqlBakTrailer, MssqlBakV2Options, build_boot_page, build_data_page,
     make_int_record, make_sys_record, wrap_mtf_in_mssqlbak_v2, wrap_pages_in_mtf,
 };
 use futures::TryStreamExt;
-use source_mssql_bak::columnstore::{
-    ColumnstoreColumnData, ColumnstoreDictionary, ColumnstoreRowgroup, RowgroupMeta,
-    RowgroupPartitionSpec, encode_bitpacked_segment, encode_rle_segment, plan_rowgroup_partitions,
-};
 use source_mssql_bak::container::MSSQLBAK_HEADER_SIZE;
 use source_mssql_bak::page_compression::{
     PAGE_FLAG_HAS_CI, PAGE_SYM_ANCHOR_PREFIX, PAGE_SYM_COMPACT_DICT_BIT, PAGE_SYM_DICT_LITERAL,
@@ -40,7 +31,6 @@ use source_mssql_bak::{
 };
 use tokio_util::sync::CancellationToken;
 use unbak_core::{ByteBudget, Ctx, Projection, RunId, Selection, Source, TableId};
-use unbak_types::LogicalType;
 
 struct ColSpec<'a> {
     col_id: i32,
@@ -253,7 +243,7 @@ async fn zstd_mssqlbak_v2_end_to_end_source_discover_plan_read() {
     );
 
     let source = MssqlBakSource::from_bytes(zstd_bak);
-    assert!(source.capabilities().columnstore);
+    assert!(!source.capabilities().columnstore);
     let budget = Arc::new(ByteBudget::new(32 * 1024 * 1024).expect("budget"));
     let ctx = Ctx::new(
         RunId::new("zstd-e2e"),
@@ -440,122 +430,5 @@ async fn page_compressed_table_decodes_end_to_end_via_mssql_bak_source_with_proj
     );
     assert_eq!(b.column(2).as_string::<i32>().value(0), "RADIOLOGY");
     assert_eq!(b.column(2).as_string::<i32>().value(1), "NEUROLOGY");
-    assert_eq!(budget.stats().in_use, 0);
-}
-
-#[test]
-fn columnstore_rowgroups_partition_and_decode_within_byte_budget() {
-    let table_id = TableId::new("dbo", "fact_telemetry");
-    let proj = Projection::for_table(
-        &table_id,
-        vec![
-            "event_id".to_owned(),
-            "facility".to_owned(),
-            "reading".to_owned(),
-        ],
-    )
-    .expect("proj");
-    let sel = Selection::new(table_id, proj.clone());
-
-    let metas = vec![
-        RowgroupMeta {
-            rowgroup_id: 0,
-            row_count: 64,
-            compressed_bytes: 4096,
-        },
-        RowgroupMeta {
-            rowgroup_id: 1,
-            row_count: 64,
-            compressed_bytes: 4096,
-        },
-        RowgroupMeta {
-            rowgroup_id: 2,
-            row_count: 64,
-            compressed_bytes: 4096,
-        },
-    ];
-    let parts = plan_rowgroup_partitions("mssql-bak", &sel, &metas, 2);
-    assert_eq!(parts.len(), 2);
-    assert_eq!(
-        RowgroupPartitionSpec::from_partition_spec(&parts[0].spec).expect("spec 0"),
-        RowgroupPartitionSpec {
-            start_rowgroup: 0,
-            end_rowgroup: 2,
-        }
-    );
-
-    let fac_dict =
-        ColumnstoreDictionary::from_utf8(["NORTH_CLINIC", "SOUTH_CLINIC"]).expect("fac dict");
-    let reading_dict = ColumnstoreDictionary::Float64(vec![98.6, 99.1, 100.4]);
-
-    let ids: Vec<u64> = (0..64).collect();
-    let readings: Vec<u64> = (0..64).map(|i| (i % 3) as u64).collect();
-    let mut columns = BTreeMap::new();
-    columns.insert(
-        "event_id".to_owned(),
-        ColumnstoreColumnData {
-            logical_type: LogicalType::Int64,
-            segment_bytes: encode_bitpacked_segment(1, 1, 0, false, 6, 5000, &ids, None)
-                .expect("id seg"),
-            dictionary_bytes: None,
-        },
-    );
-    columns.insert(
-        "facility".to_owned(),
-        ColumnstoreColumnData {
-            logical_type: LogicalType::Utf8,
-            segment_bytes: encode_rle_segment(2, 2, 0, true, 0, &[(0, 40), (1, 24)], None)
-                .expect("fac seg"),
-            dictionary_bytes: Some(fac_dict.to_bytes().expect("fac dict")),
-        },
-    );
-    columns.insert(
-        "reading".to_owned(),
-        ColumnstoreColumnData {
-            logical_type: LogicalType::Float64,
-            segment_bytes: encode_bitpacked_segment(3, 3, 0, true, 2, 0, &readings, None)
-                .expect("reading seg"),
-            dictionary_bytes: Some(reading_dict.to_bytes().expect("reading dict")),
-        },
-    );
-
-    let rg = ColumnstoreRowgroup {
-        rowgroup_id: 0,
-        row_count: 64,
-        columns,
-    };
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("event_id", DataType::Int64, false),
-        Field::new("facility", DataType::Utf8, false),
-        Field::new("reading", DataType::Float64, false),
-    ]));
-    let budget = ByteBudget::new(64 * 1024).expect("budget");
-    let slices = rg
-        .decode_projected_slices(&schema, &proj, 20, &budget, &CancellationToken::new())
-        .expect("decode");
-    assert_eq!(slices.len(), 4); // 20 + 20 + 20 + 4 = 64
-
-    let mut total_rows = 0usize;
-    for (batch, permits) in slices {
-        let ids_col = batch.column(0).as_primitive::<Int64Type>();
-        let fac_col = batch.column(1).as_string::<i32>();
-        let rdg_col = batch.column(2).as_primitive::<Float64Type>();
-        for r in 0..batch.num_rows() {
-            let idx = total_rows + r;
-            assert_eq!(ids_col.value(r), 5000 + i64::try_from(idx).expect("i64"));
-            assert_eq!(
-                fac_col.value(r),
-                if idx < 40 {
-                    "NORTH_CLINIC"
-                } else {
-                    "SOUTH_CLINIC"
-                }
-            );
-            assert!((rdg_col.value(r) - [98.6, 99.1, 100.4][idx % 3]).abs() < f64::EPSILON);
-        }
-        total_rows += batch.num_rows();
-        drop(permits);
-    }
-    assert_eq!(total_rows, 64);
     assert_eq!(budget.stats().in_use, 0);
 }

@@ -21,9 +21,9 @@ streams without restoring the backup to a running SQL Server instance:
   `arrow_builder`): 8 KiB page headers, reverse slot arrays, uncompressed (`NONE`), `ROW` (`CD`),
   and `PAGE` (`CI` Anchor + Column Prefix + Page Dictionary `0xB`) data records, and all
   P0–P3 SQL Server types.
-- **Columnstore segments & dictionaries** (`columnstore`): clean-room `CSSG` / `CSDC` segment and
-  dictionary reader supporting RLE and bit-packed encodings, decoded in bounded row slices under
-  `ByteBudget` with deterministic `PartitionSpec::Columnstore` rowgroup partitioning.
+- **Columnstore status**: columnstore segment and dictionary decoding is not currently wired into
+  `source-mssql-bak`; `MssqlBakSource::capabilities().columnstore` is `false` and
+  `PartitionSpec::Columnstore` is rejected.
 - **Row-overflow & in-row LOBs** (`lob`, `source`): 24-byte `RowOverflowPointer` and `InRowLobRoot`
   multi-chunk reassembly over `TextMix` (`3`) / `TextTree` (`4`) pages with cycle detection,
   bomb caps, `ByteBudget` reservation, zero fetches for unselected columns, and on-demand
@@ -50,9 +50,9 @@ streams without restoring the backup to a running SQL Server instance:
 
 ## Cargo Features
 
-- `default = []`: enables the SQL Server `.bak` `Source` connector, container/MTF/page/columnstore
-  decoders, catalog discovery, selective reader, and streaming fuzzy-LSN accumulator with no
-  test-only exports.
+- `default = []`: enables the SQL Server `.bak` `Source` connector, container/MTF/page decoders,
+  catalog discovery, selective reader, and streaming fuzzy-LSN accumulator with no test-only
+  exports.
 - `test-support = []`: exports test-only helpers (`FuzzyLsnTracker`, `measure_fuzzy_backup`,
   `LobPageStore`, `ReassembledLob`, and `PageSet`) for downstream integration tests and benches.
 
