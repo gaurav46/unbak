@@ -1,4 +1,13 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type ReactNode,
+} from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   Check,
@@ -1555,6 +1564,47 @@ const FullPolicyColumnRow = memo(function FullPolicyColumnRow({
 });
 FullPolicyColumnRow.displayName = 'FullPolicyColumnRow';
 
+interface VirtualizedSpanRowProps {
+  rowIndex: number;
+  start: number;
+  colCount: number;
+  measureRef: (node: HTMLDivElement | null) => void;
+  rowClassName: string;
+  cellClassName: string;
+  children: ReactNode;
+}
+
+function VirtualizedSpanRow({
+  rowIndex,
+  start,
+  colCount,
+  measureRef,
+  rowClassName,
+  cellClassName,
+  children,
+}: VirtualizedSpanRowProps) {
+  return (
+    <div
+      ref={measureRef}
+      role="row"
+      aria-rowindex={rowIndex + 2}
+      data-index={rowIndex}
+      style={{
+        position: 'absolute',
+        top: 0,
+        left: 0,
+        width: '100%',
+        transform: `translateY(${start}px)`,
+      }}
+      className={rowClassName}
+    >
+      <div role="cell" aria-colindex={1} aria-colspan={colCount} className={cellClassName}>
+        {children}
+      </div>
+    </div>
+  );
+}
+
 interface FullPolicyTableListProps {
   tables: readonly PolicyTableRule[];
   policyId: string;
@@ -1731,124 +1781,85 @@ const FullPolicyTableList = memo(function FullPolicyTableList({
             switch (item.kind) {
               case 'table-header':
                 return (
-                  <div
+                  <VirtualizedSpanRow
                     key={item.key}
-                    ref={rowVirtualizer.measureElement}
-                    role="row"
-                    aria-rowindex={virtualRow.index + 2}
-                    data-index={virtualRow.index}
-                    style={{
-                      position: 'absolute',
-                      top: 0,
-                      left: 0,
-                      width: '100%',
-                      transform: `translateY(${virtualRow.start}px)`,
-                    }}
-                    className={`border-b border-slate-200 bg-slate-50 text-xs ${
+                    rowIndex={virtualRow.index}
+                    start={virtualRow.start}
+                    colCount={colCount}
+                    measureRef={rowVirtualizer.measureElement}
+                    rowClassName={`border-b border-slate-200 bg-slate-50 text-xs ${
                       item.isFirst ? '' : 'border-t'
                     }`}
+                    cellClassName="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5"
                   >
-                    <div
-                      role="cell"
-                      aria-colindex={1}
-                      aria-colspan={colCount}
-                      className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5"
-                    >
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span
-                          role="heading"
-                          aria-level={3}
-                          className="font-mono font-semibold text-slate-900"
-                        >
-                          {item.tableName}
-                        </span>
-                        <span className="rounded-full border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-600">
-                          {item.columnCount} {item.columnCount === 1 ? 'column' : 'columns'}
-                        </span>
-                        <span
-                          className={`rounded-full border px-2 py-0.5 text-[11px] font-medium ${tableModeBadgeClass(item.mode)}`}
-                        >
-                          {formatTableMode(item.mode)}
-                        </span>
-                      </div>
-                      <span className="text-[11px] text-slate-600">
-                        {item.binding ? (
-                          <>
-                            Entity binding:{' '}
-                            <span className="font-mono text-slate-800">{item.binding}</span>
-                          </>
-                        ) : (
-                          'No entity binding'
-                        )}
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span
+                        role="heading"
+                        aria-level={3}
+                        className="font-mono font-semibold text-slate-900"
+                      >
+                        {item.tableName}
+                      </span>
+                      <span className="rounded-full border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-600">
+                        {item.columnCount} {item.columnCount === 1 ? 'column' : 'columns'}
+                      </span>
+                      <span
+                        className={`rounded-full border px-2 py-0.5 text-[11px] font-medium ${tableModeBadgeClass(item.mode)}`}
+                      >
+                        {formatTableMode(item.mode)}
                       </span>
                     </div>
-                  </div>
+                    <span className="text-[11px] text-slate-600">
+                      {item.binding ? (
+                        <>
+                          Entity binding:{' '}
+                          <span className="font-mono text-slate-800">{item.binding}</span>
+                        </>
+                      ) : (
+                        'No entity binding'
+                      )}
+                    </span>
+                  </VirtualizedSpanRow>
                 );
 
               case 'table-mode-notice':
                 return (
-                  <div
+                  <VirtualizedSpanRow
                     key={item.key}
-                    ref={rowVirtualizer.measureElement}
-                    role="row"
-                    aria-rowindex={virtualRow.index + 2}
-                    data-index={virtualRow.index}
-                    style={{
-                      position: 'absolute',
-                      top: 0,
-                      left: 0,
-                      width: '100%',
-                      transform: `translateY(${virtualRow.start}px)`,
-                    }}
-                    className={`border-b text-xs ${
+                    rowIndex={virtualRow.index}
+                    start={virtualRow.start}
+                    colCount={colCount}
+                    measureRef={rowVirtualizer.measureElement}
+                    rowClassName={`border-b text-xs ${
                       item.mode === 'truncate'
                         ? 'border-amber-200 bg-amber-50 text-amber-900'
                         : item.mode === 'incremental'
                           ? 'border-emerald-200 bg-emerald-50 text-emerald-950'
                           : 'border-sky-200 bg-sky-50 text-sky-950'
                     }`}
+                    cellClassName="px-3.5 py-2"
                   >
-                    <div
-                      role="cell"
-                      aria-colindex={1}
-                      aria-colspan={colCount}
-                      className="px-3.5 py-2"
-                    >
-                      {item.mode === 'truncate'
-                        ? 'Truncate mode skips source row scanning and emits an empty output table matching the allow-listed output schema.'
-                        : item.mode === 'incremental'
-                          ? `Incremental watermark mode streams new and updated rows${item.incrementalSummary ? ` (${item.incrementalSummary})` : ''}.`
-                          : 'Preserve destination skips source reads and leaves existing destination rows untouched. Saved column and row rules are kept read-only until switched back to De-identify.'}
-                    </div>
-                  </div>
+                    {item.mode === 'truncate'
+                      ? 'Truncate mode skips source row scanning and emits an empty output table matching the allow-listed output schema.'
+                      : item.mode === 'incremental'
+                        ? `Incremental watermark mode streams new and updated rows${item.incrementalSummary ? ` (${item.incrementalSummary})` : ''}.`
+                        : 'Preserve destination skips source reads and leaves existing destination rows untouched. Saved column and row rules are kept read-only until switched back to De-identify.'}
+                  </VirtualizedSpanRow>
                 );
 
               case 'empty-columns':
                 return (
-                  <div
+                  <VirtualizedSpanRow
                     key={item.key}
-                    ref={rowVirtualizer.measureElement}
-                    role="row"
-                    aria-rowindex={virtualRow.index + 2}
-                    data-index={virtualRow.index}
-                    style={{
-                      position: 'absolute',
-                      top: 0,
-                      left: 0,
-                      width: '100%',
-                      transform: `translateY(${virtualRow.start}px)`,
-                    }}
-                    className="border-b border-slate-100 bg-white text-xs text-slate-600"
+                    rowIndex={virtualRow.index}
+                    start={virtualRow.start}
+                    colCount={colCount}
+                    measureRef={rowVirtualizer.measureElement}
+                    rowClassName="border-b border-slate-100 bg-white text-xs text-slate-600"
+                    cellClassName="px-3.5 py-2.5"
                   >
-                    <div
-                      role="cell"
-                      aria-colindex={1}
-                      aria-colspan={colCount}
-                      className="px-3.5 py-2.5"
-                    >
-                      No columns allowed in this table.
-                    </div>
-                  </div>
+                    No columns allowed in this table.
+                  </VirtualizedSpanRow>
                 );
 
               case 'column': {
@@ -1873,69 +1884,43 @@ const FullPolicyTableList = memo(function FullPolicyTableList({
 
               case 'row-rules-empty':
                 return (
-                  <div
+                  <VirtualizedSpanRow
                     key={item.key}
-                    ref={rowVirtualizer.measureElement}
-                    role="row"
-                    aria-rowindex={virtualRow.index + 2}
-                    data-index={virtualRow.index}
-                    style={{
-                      position: 'absolute',
-                      top: 0,
-                      left: 0,
-                      width: '100%',
-                      transform: `translateY(${virtualRow.start}px)`,
-                    }}
-                    className="bg-slate-50/50 text-xs"
+                    rowIndex={virtualRow.index}
+                    start={virtualRow.start}
+                    colCount={colCount}
+                    measureRef={rowVirtualizer.measureElement}
+                    rowClassName="bg-slate-50/50 text-xs"
+                    cellClassName="px-3.5 py-2"
                   >
-                    <div
-                      role="cell"
-                      aria-colindex={1}
-                      aria-colspan={colCount}
-                      className="px-3.5 py-2"
-                    >
-                      <span className="font-semibold text-slate-700">Row rules: </span>
-                      <span className="text-slate-600">None (all rows included)</span>
-                    </div>
-                  </div>
+                    <span className="font-semibold text-slate-700">Row rules: </span>
+                    <span className="text-slate-600">None (all rows included)</span>
+                  </VirtualizedSpanRow>
                 );
 
               case 'row-rules':
                 return (
-                  <div
+                  <VirtualizedSpanRow
                     key={item.key}
-                    ref={rowVirtualizer.measureElement}
-                    role="row"
-                    aria-rowindex={virtualRow.index + 2}
-                    data-index={virtualRow.index}
-                    style={{
-                      position: 'absolute',
-                      top: 0,
-                      left: 0,
-                      width: '100%',
-                      transform: `translateY(${virtualRow.start}px)`,
-                    }}
-                    className="bg-slate-50/50 text-xs"
+                    rowIndex={virtualRow.index}
+                    start={virtualRow.start}
+                    colCount={colCount}
+                    measureRef={rowVirtualizer.measureElement}
+                    rowClassName="bg-slate-50/50 text-xs"
+                    cellClassName="px-3.5 py-2"
                   >
-                    <div
-                      role="cell"
-                      aria-colindex={1}
-                      aria-colspan={colCount}
-                      className="px-3.5 py-2"
+                    <div className="font-semibold text-slate-700">Row rules:</div>
+                    <ul
+                      aria-label={`Row rules for ${item.tableName}`}
+                      className="mt-1 list-disc space-y-1 pl-4 font-mono text-[11px] text-slate-800"
                     >
-                      <div className="font-semibold text-slate-700">Row rules:</div>
-                      <ul
-                        aria-label={`Row rules for ${item.tableName}`}
-                        className="mt-1 list-disc space-y-1 pl-4 font-mono text-[11px] text-slate-800"
-                      >
-                        {item.descriptions.map((description, ruleIdx) => (
-                          <li key={`${item.key}:${ruleIdx}`} className="wrap-break-word">
-                            {description}
-                          </li>
-                        ))}
-                      </ul>
-                    </div>
-                  </div>
+                      {item.descriptions.map((description, ruleIdx) => (
+                        <li key={`${item.key}:${ruleIdx}`} className="wrap-break-word">
+                          {description}
+                        </li>
+                      ))}
+                    </ul>
+                  </VirtualizedSpanRow>
                 );
 
               default: {

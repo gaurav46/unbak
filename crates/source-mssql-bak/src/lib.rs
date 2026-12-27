@@ -7,8 +7,9 @@
 //! # Capabilities (P0 / P1 / P2 / P3)
 //! - Uncompressed MTF (`TAPE`), XPRESS (`3`), and SQL Server 2025 ZSTD (`4`) `MSSQLBAK` v2
 //!   containers with strict bomb limits and [`unbak_core::ByteBudget`] accounting.
-//! - Pure-Rust AES-256-CBC/CTR backup stream & TDE 8 KiB page decryption consuming keys strictly
-//!   as [`unbak_core::SecretBytes`] via [`unbak_core::KeyProvider`] (refusing EKM keys upfront).
+//! - Encrypted backup streams and TDE page decryption are not currently wired into
+//!   `source-mssql-bak`; [`MtfStreamParser`] rejects encrypted MTF streams with
+//!   [`BakError::UnsupportedFeature`].
 //! - Uncompressed (`NONE`), `ROW`-compressed (`CD`), and `PAGE`-compressed (`CI` Anchor + Column
 //!   Prefix + Page Dictionary) SQL Server data records.
 //! - Columnstore segment & dictionary reader (RLE and bit-packed) with bounded row-slice Arrow
@@ -34,7 +35,6 @@ pub mod arrow_builder;
 pub mod catalog;
 pub mod columnstore;
 pub mod container;
-pub mod crypto;
 pub mod error;
 pub mod fuzzy;
 pub mod lob;
@@ -61,11 +61,6 @@ pub use columnstore::{
 pub use container::{
     BakContainer, CONTAINER_HEADER_READ_BUF_BYTES, CompressedChunkDesc, CompressionAlgorithm,
     ContainerFormat, MAX_TOTAL_UNCOMPRESSED_BYTES, SeekIndexEntry, detect_format,
-};
-pub use crypto::{
-    AES_256_KEY_LEN, AES_BLOCK_LEN, BackupCipherMode, BackupStreamDecryptor,
-    EKM_UNSUPPORTED_DETAIL, EncryptionKeySource, PAGE_FLAG_CHECKSUM, TDE_PAGE_BODY_LEN,
-    TdePageDecryptor, compute_page_checksum, decrypt_backup_stream, derive_tde_page_iv,
 };
 pub use error::{BakError, BakResult};
 pub use fuzzy::{FuzzyBackupReport, StreamingFuzzyLsnAccumulator};

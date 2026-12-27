@@ -1,5 +1,5 @@
 //! Unit and property tests for `unbak-policy` compilation, deny-by-default, lower-env guards,
-//! JSON/YAML round-tripping, and row-predicate parsing & Arrow evaluation.
+//! JSON round-tripping, and row-predicate parsing & Arrow evaluation.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -256,7 +256,7 @@ fn requires_approved_state_and_classifications_and_blocks_conditional_keep_in_lo
 }
 
 #[test]
-fn policy_spec_round_trips_json_and_yaml() {
+fn policy_spec_round_trips_json() {
     let policy = PolicySpec {
         subsetting: None,
         id: "healthcare-lowerenv".to_owned(),
@@ -342,13 +342,9 @@ fn policy_spec_round_trips_json_and_yaml() {
         }],
     };
 
-    let json = policy.to_json().expect("to_json");
-    let from_json = PolicySpec::from_json(&json).expect("from_json");
+    let json = serde_json::to_string_pretty(&policy).expect("to_json");
+    let from_json: PolicySpec = serde_json::from_str(&json).expect("from_json");
     assert_eq!(from_json, policy);
-
-    let yaml = policy.to_yaml().expect("to_yaml");
-    let from_yaml = PolicySpec::from_yaml(&yaml).expect("from_yaml");
-    assert_eq!(from_yaml, policy);
 }
 
 #[test]

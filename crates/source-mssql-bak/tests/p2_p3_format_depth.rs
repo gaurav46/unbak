@@ -1,13 +1,10 @@
 //! End-to-end integration tests for P2 W2.3 + P3 `.bak` Format Breadth & Depth:
 //! 1. SQL Server 2025 ZSTD `MSSQLBAK` v2 container (`alg = 4`) through `MssqlBakSource` (`discover`,
 //!    `plan`, `read`) + decompression-bomb rejection.
-//! 2. Pure-Rust AES-256-CBC/CTR backup stream & TDE 8 KiB page decryption consuming keys strictly
-//!    as `unbak_core::SecretBytes` from `unbak_keys::EnvelopeKeyProvider`, refusing EKM keys
-//!    upfront, and verifying zero key leakage.
-//! 3. P3 `PAGE` compression (`CI` at slot 0, Anchor Record, Column Prefix matching, Page
+//! 2. P3 `PAGE` compression (`CI` at slot 0, Anchor Record, Column Prefix matching, Page
 //!    Dictionary `0xB` symbols) decoded end-to-end through `MssqlBakSource` with mandatory
 //!    projection pushdown (unselected corrupt `0xB` column never fails the scan!).
-//! 4. P3 Columnstore segments & dictionaries (`RLE` + bit-packed dictionary-encoded rowgroups)
+//! 3. P3 Columnstore segments & dictionaries (`RLE` + bit-packed dictionary-encoded rowgroups)
 //!    decoded in bounded row slices under `ByteBudget` with deterministic
 //!    `PartitionSpec::Columnstore` rowgroup partitioning.
 
@@ -33,23 +30,16 @@ use source_mssql_bak::columnstore::{
     RowgroupPartitionSpec, encode_bitpacked_segment, encode_rle_segment, plan_rowgroup_partitions,
 };
 use source_mssql_bak::container::MSSQLBAK_HEADER_SIZE;
-use source_mssql_bak::crypto::{
-    AES_256_KEY_LEN, BackupCipherMode, BackupStreamDecryptor, EKM_UNSUPPORTED_DETAIL,
-    EncryptionKeySource, TdePageDecryptor, encrypt_backup_stream, encrypt_tde_page,
-    stamp_page_checksum,
-};
 use source_mssql_bak::page_compression::{
     PAGE_FLAG_HAS_CI, PAGE_SYM_ANCHOR_PREFIX, PAGE_SYM_COMPACT_DICT_BIT, PAGE_SYM_DICT_LITERAL,
     PAGE_SYM_DICT_PREFIX, build_ci_bytes,
 };
 use source_mssql_bak::record_cd::{CD_FLAG_HAS_LONG_DATA, CD_TAG_PRIMARY};
 use source_mssql_bak::{
-    BakError, CompressionAlgorithm, ContainerFormat, MssqlBakSource, PAGE_SIZE, PageLsn,
-    detect_format,
+    CompressionAlgorithm, ContainerFormat, MssqlBakSource, PAGE_SIZE, PageLsn, detect_format,
 };
 use tokio_util::sync::CancellationToken;
-use unbak_core::{ByteBudget, Ctx, Projection, RunId, SecretBytes, Selection, Source, TableId};
-use unbak_keys::{EnvelopeKeyProvider, FileKekProvider};
+use unbak_core::{ByteBudget, Ctx, Projection, RunId, Selection, Source, TableId};
 use unbak_types::LogicalType;
 
 struct ColSpec<'a> {
@@ -297,97 +287,6 @@ async fn zstd_mssqlbak_v2_end_to_end_source_discover_plan_read() {
         }
     }
     assert_eq!(values, vec![11, 22, 33]);
-    assert_eq!(budget.stats().in_use, 0);
-}
-
-#[tokio::test]
-async fn aes256_backup_and_tde_decryption_via_envelope_key_provider_and_ekm_refusal() {
-    let kek = FileKekProvider::from_map(
-        "kek-p2",
-        BTreeMap::from([("kek-p2".to_owned(), vec![0x55u8; 32])]),
-    )
-    .expect("kek");
-    let provider = EnvelopeKeyProvider::new(Arc::new(kek));
-
-    let stream_key = [0xA1u8; AES_256_KEY_LEN];
-    let tde_dek = [0xB2u8; AES_256_KEY_LEN];
-    let _ = provider
-        .wrap_and_store("backup-cert-2026", "mssql-backup-key", &stream_key)
-        .await
-        .expect("wrap stream key");
-    let _ = provider
-        .wrap_and_store("tde-dek-2026", "mssql-tde-dek", &tde_dek)
-        .await
-        .expect("wrap dek");
-
-    // 1. EKM-held keys refused upfront.
-    let ekm = EncryptionKeySource::ExtensibleKeyManagement {
-        provider_name: "ExternalHsmProvider".to_owned(),
-    };
-    let err =
-        BackupStreamDecryptor::from_key_provider(&provider, &ekm, BackupCipherMode::Aes256Cbc)
-            .await
-            .expect_err("EKM refused");
-    assert!(matches!(
-        err,
-        BakError::UnsupportedFeature {
-            detail: EKM_UNSUPPORTED_DETAIL
-        }
-    ));
-
-    // 2. Round-trip encrypted MTF stream (AES-256-CBC) + TDE encrypted 8 KiB page (AES-256-CTR).
-    let lsn = PageLsn {
-        vlf_seq: 8,
-        block_offset: 16,
-        slot_number: 1,
-    };
-    let mut data_page = build_data_page(4001, 1, 1, 120, 0, lsn, &[make_int_record(777)]);
-    let _ = stamp_page_checksum(&mut data_page).expect("stamp");
-
-    let enc_page = encrypt_tde_page(
-        &data_page,
-        &SecretBytes::new(tde_dek.to_vec()),
-        BackupCipherMode::Aes256Ctr,
-        None,
-    )
-    .expect("enc tde");
-    let tde_dec = TdePageDecryptor::from_key_provider(
-        &provider,
-        &EncryptionKeySource::DatabaseEncryptionKey {
-            key_id: "tde-dek-2026".to_owned(),
-        },
-        BackupCipherMode::Aes256Ctr,
-    )
-    .await
-    .expect("tde dec");
-    assert_eq!(
-        tde_dec.decrypt_page(&enc_page, None).expect("dec tde"),
-        data_page
-    );
-
-    let iv = [0x0Du8; 16];
-    let enc_stream = encrypt_backup_stream(
-        &data_page,
-        &iv,
-        &SecretBytes::new(stream_key.to_vec()),
-        BackupCipherMode::Aes256Cbc,
-    )
-    .expect("enc stream");
-    let stream_dec = BackupStreamDecryptor::from_key_provider(
-        &provider,
-        &EncryptionKeySource::Certificate {
-            key_id: "backup-cert-2026".to_owned(),
-        },
-        BackupCipherMode::Aes256Cbc,
-    )
-    .await
-    .expect("stream dec");
-    let budget = ByteBudget::new(64 * 1024).expect("budget");
-    let (pt, permit) = stream_dec
-        .decrypt_stream(&enc_stream, &iv, Some(&budget))
-        .expect("dec stream");
-    assert_eq!(pt.as_slice(), data_page.as_slice());
-    drop(permit);
     assert_eq!(budget.stats().in_use, 0);
 }
 

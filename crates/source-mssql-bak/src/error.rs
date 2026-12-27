@@ -57,13 +57,6 @@ pub enum BakError {
         detail: &'static str,
     },
 
-    /// Backup stream or TDE page encryption/decryption failure (never contains key bytes or plaintext).
-    #[error("backup/TDE cryptographic error: {detail}")]
-    Crypto {
-        /// Value-free description of the cryptographic failure.
-        detail: &'static str,
-    },
-
     /// Corrupt or malformed SQL Server columnstore segment or dictionary.
     #[error("invalid columnstore structure: {detail}")]
     InvalidColumnstore {
